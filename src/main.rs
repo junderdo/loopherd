@@ -1842,10 +1842,14 @@ fn run_broker_restart(lead: &str) -> Result<i32> {
     let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
     // A broker, or a command its request runs, would wait on itself.
     let in_a_broker = std::env::var_os(broker::BROKER_ENV).is_some();
-    if in_a_broker || !matches!(caller, Ok(None)) || own_broker().is_some() || ledger.read_only()? {
-        bail!(
-            "refused: broker-restart is the shepherd's or the human's, and a lead runs this loopherd"
-        );
+    let why = "broker-restart is the shepherd's or the human's";
+    if in_a_broker || !matches!(caller, Ok(None)) {
+        bail!("refused: {why}, and a lead runs this loopherd");
+    }
+    // Before the pane: a pane plus an unwritable ledger is as likely bad permissions as a lead.
+    broker::refuse_from_lead(None, &ledger, &process::ProcFs, why, false)?;
+    if own_broker().is_some() {
+        bail!("refused: {why}, and a lead runs this loopherd");
     }
     broker::restart_broker(&paths, lead, &exe, &mut Printed)?;
     Ok(0)
