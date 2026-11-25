@@ -190,6 +190,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D181](decisions/D181.md) | Amends D57, D143. A prompt that is only `<task-notification>` blocks (optionally under the `[SYSTEM NOTIFICATION - NOT USER INPUT]` preamble) and in-session `<agent-message>` reports, such as a subagent's hand-back, neither answers a lead's wait nor clears its pane label; typed prompts, tells, relays and text quoting those shapes still do. |
 | [D182](decisions/D182.md) | A reused detached worktree is moved to origin's default branch after a fetch, keeping untracked files; one with tracked changes or commits not on that branch is refused, untouched (LH-450). |
 | [D183](decisions/D183.md) | Amends D132 and D179. A local tracker's batch grill posts its batch as a commit on the member's own branch (appended under the issue file's `## Comments`, `Status:` set to `needs-info`), pushed with no PR, so nothing reaches the default branch before the answer; `done` passes on origin/main resolved or origin/{branch} needs-info. The shepherd or lead who relays the human's answer appends it on that branch, pushes it and runs `loopherd release --keep-branch`. From a batch grill accepted on LH-605. |
+| [D184](decisions/D184.md) | Amends D130. Minors and nits are gathered at the first of pass, merge or round-limit question, or merge; before gathering, check the tracker and PR for an existing follow-up or nit comment; the shepherd's handoff records gathered state too; one nit comment per PR. |
 
 ## Emerging model
 

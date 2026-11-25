@@ -232,9 +232,12 @@ Init never launches an agent.
    minor, <k> nit`, plus the file's path. Its reply lands in your context
    and the file doesn't, so read the file only to forward findings, to
    gather minors and nits, or to write a merge question. Gather minors and
-   nits once, when the PR passes or you write its merge question: from
-   every round's review file, not only the passing one, into one follow-up
-   and one nit comment, each routed as below. Later rounds don't repeat
+   nits once, when the PR passes, when you write its merge or round-limit
+   question, or at merge if neither came first: from every round's review
+   file, not only the last one, into one follow-up and one nit comment,
+   each routed as below. First check for a follow-up citing PR <n> and a
+   nit comment on it: a restart before the handoff leaves no record of a
+   gathering. Later rounds don't repeat
    earlier rounds' minors and nits, so a failed round's live only in its
    file. Your handoff records each PR whose minors and nits are gathered,
    so whoever picks it up doesn't refile them. Parallel reviews of one PR
@@ -453,7 +456,8 @@ and, once per session past your limit, adds `shepherd handoff <n>k over
 3. Write your handoff to `$XDG_STATE_HOME/loopherd/handoffs/shepherd/handoff.md`
    (`~/.local/state` when it's unset; no member may be named `shepherd`), in the outline above: what each
    member is doing and what you owe it (verifications running, PRs to
-   check after merge), with each report from step 2 listed under State,
+   check after merge, and whether each PR's minors and nits are gathered),
+   with each report from step 2 listed under State,
    then next steps, then gotchas.
 4. Tell the human, with the path spelled out in full:
    > I'm past my context limit and wrote my handoff.
@@ -948,9 +952,12 @@ Shepherd section has the detail):
    `fail <head sha>: <b> blocking, <m> minor, <k> nit`, plus the file's
    path. Read the file only to forward findings, to gather minors and nits,
    or to write a merge question. Gather minors and nits once, when the PR
-   passes or you write its merge question: from every round's review file,
-   not only the passing one, into one follow-up and one PR comment marked
-   non-blocking for the nits. The follow-up goes where Review rounds says:
+   passes, when you write its merge or round-limit question, or at merge if
+   neither came first: from every round's review file, not only the last
+   one, into one follow-up and one PR comment marked non-blocking for the
+   nits. First check for a follow-up citing PR <n> and a nit comment on
+   it: a restart before the handoff leaves no record of a gathering. The
+   follow-up goes where Review rounds says:
    one follow-up task per PR, or the member's next PR in the same card's
    stack; with `new_cards` off, a question to the human. Later rounds don't
    repeat earlier rounds' minors and nits, so a failed round's live only in
@@ -1160,8 +1167,7 @@ What differs from the shepherd:
   give the reviewer this bar. Every other finding, whatever its severity,
   is handled as a minor or, when trivial, a nit. Only blocking findings
   fail a round, and only they go back to the member while it fails, in a
-  PR comment holding just those. Post nits in a separate PR comment marked
-  non-blocking; they are not tasks. Minor findings from any round never
+  PR comment holding just those. Minor findings from any round never
   hold the merge: they go to one follow-up task per PR, or, when the
   member has a next PR in the same card's stack, into that PR's scope.
   With `new_cards` off, list the follow-up minors in a question to the
@@ -1180,9 +1186,13 @@ What differs from the shepherd:
   human's decision, changes a decision's direction, or carries a finding
   the reviewer called out of scope or design. File any other follow-up as
   with `follow_ups_ready` off. Gather minors and nits once, when the PR
-  passes or you write its merge question: from every round's review file,
-  not only the passing one, into one follow-up and one nit comment, each
-  routed as above. Later rounds don't repeat earlier rounds' minors and
+  passes, when you write its merge or round-limit question, or at merge if
+  neither came first: from every round's review file, not only the last
+  one, into one follow-up and one nit comment marked non-blocking; the
+  follow-up is routed as above, and nits are not tasks. First check for a
+  follow-up citing PR <n> and a nit comment on it: a restart before the
+  handoff leaves no record of a gathering. Later rounds don't repeat
+  earlier rounds' minors and
   nits, so a failed round's live only in its file. Your handoff records
   each PR whose minors and nits are gathered, so a restarted lead doesn't
   refile them. Each
