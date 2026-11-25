@@ -106,7 +106,7 @@ fn read_with(
         crate::subagents::fill(&mut view, &entries, subagents);
     }
     let mut problems: Vec<String> = problem.into_iter().collect();
-    problems.extend(pinned.refusals.into_inner());
+    problems.extend(pinned.into_refusals());
     if let Some(pauses) = pauses {
         let in_ledger = entries.values().filter_map(|e| e.herd.clone());
         let (mut readings, warning) = pauses.of(in_ledger);
@@ -343,15 +343,19 @@ fn mark_waits(view: &mut View, mailboxes: &Subagents) {
 }
 
 /// Members' branches, each repo's git pinned and its worktree config checked
-/// once, and why a repo's were refused, one line per repo.
+/// once, and why any were refused: one line per refused repo, and one per
+/// member whose own checkout was refused.
 #[derive(Default)]
-struct Branches {
+pub(crate) struct Branches {
     pinned: RefCell<HashMap<PathBuf, Option<PinnedGit>>>,
     refusals: RefCell<Vec<String>>,
 }
 
 impl Branches {
-    fn of(&self, record: &AgentRecord) -> Option<String> {
+    /// The worktree's checked-out branch, `detached`, or `None` when there's no
+    /// worktree or git can't say. The repo's own branch says nothing about the agent's.
+    /// The worktree may be a lead's to write, so git runs in its guarded form.
+    pub(crate) fn of(&self, record: &AgentRecord) -> Option<String> {
         let dir = record.worktree.as_deref().filter(|d| d.is_dir())?;
         let mut pinned = self.pinned.borrow_mut();
         let git = pinned.entry(record.repo.clone()).or_insert_with(|| {
@@ -376,14 +380,10 @@ impl Branches {
             .ok()?;
         branch_in(command)
     }
-}
 
-/// The worktree's checked-out branch, `detached`, or `None` when there's no
-/// worktree or git can't say. The repo's own branch says nothing about the agent's.
-/// The worktree may be a lead's to write, so git runs in its guarded form.
-pub(crate) fn branch(record: &AgentRecord) -> Option<String> {
-    let dir = record.worktree.as_deref().filter(|d| d.is_dir())?;
-    branch_in(PinnedGit::new(&record.repo).ok()?.command(dir).ok()?)
+    pub(crate) fn into_refusals(self) -> Vec<String> {
+        self.refusals.into_inner()
+    }
 }
 
 /// The branch `git`, run guarded in a worktree, says is checked out there.
@@ -1808,6 +1808,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 linked.to_str().unwrap(),
             ],
         );
+        let branch = |record: &AgentRecord| Branches::default().of(record);
         let on_branch = checkout("a", &repo, &repo);
         assert_eq!(branch(&on_branch).as_deref(), Some("main"));
         assert_eq!(
