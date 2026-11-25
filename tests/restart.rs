@@ -299,3 +299,33 @@ fn self_restart_under_a_planted_path_leaves_the_kept_path_as_it_was() {
 
     assert_eq!(fs::read_to_string(&record).unwrap(), kept);
 }
+
+#[test]
+fn a_lead_whose_claude_pid_places_it_as_the_shepherd_is_not_armed_as_the_shepherd() {
+    let state = tempfile::tempdir().unwrap();
+    write_shepherd(state.path());
+    write_member(state.path());
+    let settings = state.path().join("config/sandbox/lh-1.json");
+    let mut shell = Command::new("/bin/sh");
+    // The trailing exit keeps sh from exec'ing loopherd in its own place.
+    shell
+        .arg("-c")
+        .arg("\"$LOOPHERD\" restart --self; exit $?")
+        .args(["sh", "--settings"])
+        .arg(&settings)
+        .env("LOOPHERD", env!("CARGO_BIN_EXE_loopherd"));
+    let loopherd = command(state.path(), &[]);
+    for (key, value) in loopherd.get_envs() {
+        if let Some(value) = value {
+            shell.env(key, value);
+        }
+    }
+    shell.env("CLAUDE_PID", std::process::id().to_string());
+
+    let out = shell.output().unwrap();
+
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(!said.contains("Armed: you restart yourself"), "{out:?}");
+    let saved = fs::read_to_string(state.path().join("loopherd/shepherd.json")).unwrap();
+    assert!(!saved.contains(r#""state": "pending""#), "{saved}");
+}

@@ -1703,7 +1703,10 @@ const WAITER_FD: &str = "LOOPHERD_RESTART_WAITER_FD";
 fn run_restart_self() -> Result<i32> {
     let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
     let state = ledger.dir()?;
-    if let Some(place) = shepherd_here(&state, own_pane().as_deref()) {
+    let caller = sandbox::calling_lead(&Paths::from_env()?, &process::ProcFs, std::process::id());
+    if matches!(caller, Ok(None))
+        && let Some(place) = shepherd_here(&state, own_pane().as_deref())
+    {
         let armed = arm_shepherd(&ledger, &state, &place)?;
         spawn_waiter(context::SHEPHERD, armed.waiter)?;
         println!("{}", armed.message);
