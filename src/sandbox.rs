@@ -2013,7 +2013,7 @@ fn settings_on(
     let state = paths.state_dir();
     // Only its own: a broker takes every request in its folder as its lead's.
     let mut allow_write = vec![
-        worktree,
+        worktree.clone(),
         handoff::dir(state, name),
         crate::broker::requests_dir(paths, name),
     ];
@@ -2021,7 +2021,13 @@ fn settings_on(
         allow_write.push(paths.home.join(".local/bin"));
     }
     let deny_write = [config.to_path_buf(), claude.clone()];
-    let mut deny = vec![edit_rule(config), edit_rule(&claude)];
+    // The sandbox already mounts it read-only; under `auto` only a classifier would stop the file tools.
+    let own_claude = worktree.join(".claude");
+    let mut deny = vec![
+        edit_rule(config),
+        edit_rule(&claude),
+        edit_rule(&own_claude),
+    ];
     deny.extend(KEPT_FROM_FILE_TOOLS.map(|(path, dir)| match dir {
         true => edit_rule(&state.join(path)),
         false => file_rule(&state.join(path)),

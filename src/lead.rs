@@ -823,7 +823,7 @@ mod tests {
             settings["permissions"]["deny"]
                 .as_array_mut()
                 .unwrap()
-                .split_off(8),
+                .split_off(9),
         );
         if cfg!(target_os = "linux") {
             assert_eq!(
@@ -866,6 +866,7 @@ mod tests {
                     "deny": [
                         format!("Edit(/{root}/config/**)"),
                         "Edit(//home/me/.claude/**)",
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/**)"),
                         format!("Edit(/{root}/state/reports/**)"),
                         format!("Edit(/{root}/state/paused/**)"),
                         format!("Edit(/{root}/state/shepherd.json)"),
