@@ -291,6 +291,57 @@ fn a_record_it_cant_write_is_warned_about_and_the_install_finishes() {
 }
 
 #[test]
+fn a_read_only_config_dir_keeps_its_old_record_and_the_warning_says_update_would_act_on_it() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root writes past file modes, so the config dir can't be made read-only to it.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let sandbox = Sandbox::new(false);
+    fs::create_dir_all(sandbox.config()).unwrap();
+    let old = "kind = \"release\"\ntag = \"v0.3.0\"\n";
+    fs::write(sandbox.config().join("install.toml"), old).unwrap();
+    fs::set_permissions(sandbox.config(), fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = sandbox.install(&["--no-extras"]);
+
+    fs::set_permissions(sandbox.config(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(sandbox.record().unwrap(), old);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(&format!(
+            "couldn't record the install in {}/install.toml, which still names an earlier install \
+             that loopherd update would act on; fix the permissions on {} and run scripts/install again",
+            sandbox.config().display(),
+            sandbox.config().display()
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("loopherd update will refuse"), "{said}");
+}
+
+#[test]
+fn a_record_it_cant_write_over_is_removed_so_update_refuses() {
+    let sandbox = Sandbox::new(false);
+    fs::create_dir_all(sandbox.config().join("install.toml.tmp")).unwrap();
+    fs::write(
+        sandbox.config().join("install.toml"),
+        "kind = \"release\"\ntag = \"v0.3.0\"\n",
+    )
+    .unwrap();
+
+    let out = sandbox.install(&["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(sandbox.record(), None);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("loopherd update will refuse"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn a_failed_build_leaves_the_old_binary() {
     let sandbox = Sandbox::new(true);
     fs::create_dir_all(sandbox.installed().parent().unwrap()).unwrap();

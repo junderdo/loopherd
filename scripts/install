@@ -187,7 +187,15 @@ if [[ -z "$settings" ]]; then
         ! commit=$(git -C "$root" rev-parse HEAD 2>/dev/null) || printf 'commit = "%s"\n' "$commit"
       } >"$config/install.toml.tmp" &&
       mv -f "$config/install.toml.tmp" "$config/install.toml"
-  } || echo "install: couldn't record the install in $config/install.toml; loopherd update will refuse" >&2
+  } || {
+    # An older record left behind would have update act on the wrong install.
+    rm -f "$config/install.toml" 2>/dev/null || :
+    if [[ -e "$config/install.toml" ]]; then
+      echo "install: couldn't record the install in $config/install.toml, which still names an earlier install that loopherd update would act on; fix the permissions on $config and run scripts/install again" >&2
+    else
+      echo "install: couldn't record the install in $config/install.toml; loopherd update will refuse" >&2
+    fi
+  }
 fi
 
 [[ "$setup" != ask ]] || "$bin_dir/loopherd" setup || echo "install: setup failed; run loopherd setup once config.toml is fixed" >&2

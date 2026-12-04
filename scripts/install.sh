@@ -98,6 +98,16 @@ record_install() {
     mv -f "$config/install.toml.tmp" "$config/install.toml"
 }
 
+# After a failed record_install: an older record left behind would have update act on the wrong install.
+unrecord_install() {
+  rm -f "$config/install.toml" 2>/dev/null || :
+  if [ -e "$config/install.toml" ]; then
+    say "couldn't record the install in $config/install.toml, which still names an earlier install that loopherd update would act on; fix the permissions on $config and run this installer again"
+  else
+    say "couldn't record the install in $config/install.toml; loopherd update will refuse"
+  fi
+}
+
 warn_missing() {
   for tool in herdr claude; do
     command -v "$tool" >/dev/null || say "warning: $tool isn't on PATH; loopherd needs it to run a herd"
@@ -182,8 +192,7 @@ main() {
   "$bin_dir/loopherd" install-hook </dev/null
   run_extras offers
   # Only once the hooks are in, so a failed install leaves the old record and update retries it.
-  record_install "$tag" ||
-    say "couldn't record the install in $config/install.toml; loopherd update will refuse"
+  record_install "$tag" || unrecord_install
   "$bin_dir/loopherd" setup </dev/null || say "setup failed; run loopherd setup once config.toml is fixed"
 
   warn_missing
