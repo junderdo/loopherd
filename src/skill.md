@@ -368,7 +368,9 @@ herd. A lead restarts itself (below): after its `handoff` and `finished`
 lines, a `start` from it should follow within a few watch polls. If none
 does (it forgot `--self`, or `--self` refused), or a `self-restart` note
 arrives, restart the lead yourself; the locks make that safe beside a
-waiter. For anyone else, wait for its `finished` line, then `loopherd
+waiter. A lead's handoff before a revive has no `--self` behind it, so no
+`start` follows: don't restart it; after the revive, the human forces its
+restart (below). For anyone else, wait for its `finished` line, then `loopherd
 restart <name>`. It
 sends `/clear`, waits for the ledger to follow the new session, and prompts
 the member to read its handoff, which it moves to `prev.md` beside it so no
@@ -402,8 +404,8 @@ It also refuses, even with `--force` and before any `/clear`, a lead whose
 herd file or `config.toml` can't be read, or that has no herd or `[lead]`:
 fix the herd, then run restart again.
 
-**A lead restarts itself.** After reporting `--kind handoff` and stopping
-every background shell and Monitor it started, it runs `loopherd restart --self` from its own pane and ends its
+**A lead restarts itself.** In a handoff turn, after reporting `--kind
+handoff` and stopping every background shell and Monitor it started, it runs `loopherd restart --self` from its own pane and ends its
 turn. That checks it is a lead with a handoff file and a `handoff` report
 since its last start with no stop since (so run it in the handoff turn),
 starts a detached waiter, and returns at once. The
@@ -422,7 +424,8 @@ revive, the human forces it). Only a lead runs `--self`; for any other
 member it refuses, and whoever reads its `handoff` line restarts it.
 
 A lead stops every background shell and Monitor it started (TaskStop
-each), its `loopherd watch` among them, before ending its handoff turn:
+each), its `loopherd watch` among them, before ending a handoff turn that
+runs `restart --self`:
 any one left running, a wait loop as much as the watch, makes its stop read
 `paused`, and restart refuses it. After a herdr restart, `revive`'s start makes
 restart refuse a member that handed off before it: check `loopherd reports
@@ -1273,8 +1276,9 @@ What differs from the shepherd:
   fails. Stopping background shells and Monitors applies only before
   `restart --self`, whose stop must read finished. Any handoff you write,
   for any reason, is followed by `loopherd report --kind handoff`, never a
-  plain `note`: a plain `loopherd restart` refuses a member that hasn't
-  handed off since it started.
+  plain `note`: the revive's start makes a plain `loopherd restart` refuse
+  you anyway, so the report is what the shepherd or human checks in
+  `loopherd reports --all <name>` before `loopherd restart <name> --force`.
 - **Your checkout** is detached; refresh it with `git fetch origin && git
   checkout --detach origin/<default branch>` rather than `git pull`, and
   never commit in it.
