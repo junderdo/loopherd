@@ -149,7 +149,7 @@ fn other_doc(desc: Option<String>) -> Result<String> {
 }
 
 /// The tracker the doc's title names in mattpocock-skills' words, in any case.
-fn kind_named(doc: &str) -> Kind {
+pub(super) fn kind_named(doc: &str) -> Kind {
     match title_kind(doc).as_deref() {
         Some("github") => Kind::GitHub,
         Some("local markdown") => Kind::Local,
