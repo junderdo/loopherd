@@ -97,7 +97,7 @@ pub fn update(
         eprintln!("loopherd update: {e:#}");
         2
     });
-    match crate::herd::pending(&places.paths) {
+    match crate::herd::pending(&places.paths, &crate::init::tracker_is_local) {
         Ok(pending) if pending.is_empty() => {}
         Ok(pending) => {
             let features = pending.iter().map(|(_, ids)| ids.len()).sum();

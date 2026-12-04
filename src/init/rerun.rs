@@ -66,6 +66,7 @@ pub(super) fn rerun(
         now: SystemTime::now(),
         terminal: ask.terminal.then_some(&mut input as &mut dyn BufRead),
         render: &|herd, template| super::template(paths, herd, template),
+        local_tracker: &super::tracker_is_local,
     };
     let mut out: Box<dyn Write> = match ask.terminal {
         true => Box::new(std::io::stderr()),
@@ -113,7 +114,6 @@ fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<H
         repo: repo.to_path_buf(),
         name: name.to_string(),
         github,
-        tracker,
         branch: recorded.branch.clone()?,
         checks: recorded.checks.clone(),
         max: recorded.max.unwrap_or(3),
@@ -127,7 +127,10 @@ fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<H
         groom: recorded.groom,
         grill: recorded.grill,
         wayfinding: recorded.wayfinding,
-        grill_batch: recorded.grill_batch,
+        // A tracker doc swapped for a local one after init leaves the herd's
+        // grill-batch behind, which init never writes for a local tracker.
+        grill_batch: recorded.grill_batch && tracker.kind != tracker::Kind::Local,
+        tracker,
     })
 }
 
