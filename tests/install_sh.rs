@@ -641,7 +641,7 @@ fn on_a_terminal_the_offers_are_asked_there_and_yes_installs() {
     for offer in [
         "Install loopherd's agent types",
         "Install the mattpocock-skills plugin",
-        "Update loopherd's herdr plugin",
+        "Reinstall loopherd's herdr plugin at v0.2.0",
         "Add herdr key bindings",
     ] {
         assert!(said.contains(offer), "{offer}\n---\n{said}");
@@ -812,13 +812,76 @@ impl Release {
     /// A `herdr` on PATH that logs its arguments and lists loopherd's plugin
     /// at `version` from `kind` ("github" or "local").
     fn herdr_lists_plugin(&self, version: &str, kind: &str) {
+        self.herdr_lists_plugin_from(version, &format!(r#"{{"kind":"{kind}"}}"#), true);
+    }
+
+    /// A `herdr` on PATH that logs its arguments and lists loopherd's plugin
+    /// at `version` with herdr's `source` JSON; its `plugin install --help`
+    /// names `--ref` when `takes_ref`. Its `plugin install` over the plugin
+    /// relists it at the shipped version and ref, unless `herdr_install_ends`
+    /// says otherwise.
+    fn herdr_lists_plugin_from(&self, version: &str, source: &str, takes_ref: bool) {
+        let help = if takes_ref {
+            "      --ref <REF>"
+        } else {
+            "  -y, --yes"
+        };
+        let listed = |version: &str, source: &str| {
+            format!(
+                r#"{{"result":{{"plugins":[{{"plugin_id":"loopherd","version":"{version}","source":{source},"plugin_root":"/plugins/loopherd"}}]}}}}"#
+            )
+        };
+        fs::write(self.herdr_listing(), listed(version, source)).unwrap();
+        let installed = listed(
+            &shipped_plugin_version(),
+            r#"{"kind":"github","requested_ref":"'"$5"'"}"#,
+        );
+        let ends = self.dir.path().join("herdr-install-ends");
         executable(
             &self.fake_bin.join("herdr"),
             format!(
-                "#!/bin/sh\necho \"herdr $*\" >> '{log}'\n[ \"$1\" != --version ] || {{ echo 'herdr 0.9.5'; exit 0; }}\n[ \"$1 $2\" = 'plugin list' ] || exit 0\necho '{{\"result\":{{\"plugins\":[{{\"plugin_id\":\"loopherd\",\"version\":\"{version}\",\"source\":{{\"kind\":\"{kind}\"}},\"plugin_root\":\"/plugins/loopherd\"}}]}}}}'\n",
+                r#"#!/bin/sh
+echo "herdr $*" >> '{log}'
+case "$*" in
+  --version) echo 'herdr 0.9.5' ;;
+  'plugin install --help') echo '{help}' ;;
+  'plugin list'*) cat '{listing}' ;;
+  'plugin uninstall loopherd') echo '{{"result":{{"plugins":[]}}}}' > '{listing}' ;;
+  'plugin install '*)
+    case "$(cat '{ends}' 2>/dev/null)" in
+      failed) echo 'herdr: no network' >&2; exit 1 ;;
+      declined) echo 'plugin install cancelled' ;;
+      *) echo '{installed}' > '{listing}' ;;
+    esac ;;
+esac
+"#,
                 log = self.herdr_log().display(),
+                listing = self.herdr_listing().display(),
+                ends = ends.display(),
             ),
         );
+    }
+
+    /// Makes the fake herdr's `plugin install` end `failed` (exit 1) or
+    /// `declined` (its preview answered no: exit 0, nothing changed).
+    fn herdr_install_ends(&self, how: &str) {
+        fs::write(self.dir.path().join("herdr-install-ends"), how).unwrap();
+    }
+
+    fn herdr_listing(&self) -> PathBuf {
+        self.dir.path().join("herdr-listing.json")
+    }
+
+    /// The version and requested ref of the plugin herdr lists at the end.
+    fn listed_plugin(&self) -> (String, String) {
+        let listing: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(self.herdr_listing()).unwrap()).unwrap();
+        let plugin = &listing["result"]["plugins"][0];
+        let field = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+        (
+            field(&plugin["version"]),
+            field(&plugin["source"]["requested_ref"]),
+        )
     }
 
     /// A `herdr` on PATH that logs its arguments and lists no loopherd plugin;
@@ -874,11 +937,113 @@ fn without_a_terminal_an_older_herdr_plugin_is_skipped_saying_how_to_be_asked() 
     assert_eq!(release.herdr_changes(), Vec::<String>::new());
 }
 
+const INSTALL_AT_RELEASE: &str = "herdr plugin install junderdo/loopherd/herdr-plugin --ref v0.2.0";
+
 #[test]
-fn on_a_terminal_yes_updates_an_older_herdr_plugin() {
+fn on_a_terminal_yes_moves_a_plugin_pinned_to_an_older_tag_to_the_release() {
+    let release = Release::new("Linux", "x86_64");
+    release.agents_and_skills_installed();
+    release.herdr_lists_plugin_from(
+        "0.1.1",
+        r#"{"kind":"github","requested_ref":"v0.1.1"}"#,
+        true,
+    );
+
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+        eprintln!("skipped: needs util-linux script");
+        return;
+    };
+
+    let ours = shipped_plugin_version();
+    assert!(
+        said.contains(&format!(
+            "Reinstall loopherd's herdr plugin at v0.2.0 (installed 0.1.1, this release {ours})? [y/N]"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("loopherd's herdr plugin is now {ours}")),
+        "{said}"
+    );
+    assert_eq!(release.herdr_changes(), [INSTALL_AT_RELEASE], "{said}");
+    assert_eq!(release.listed_plugin(), (ours, "v0.2.0".to_string()));
+}
+
+#[test]
+fn on_a_terminal_yes_moves_a_plugin_from_the_default_branch_to_the_release() {
+    let release = Release::new("Linux", "x86_64");
+    release.agents_and_skills_installed();
+    release.herdr_lists_plugin_from("0.1.1", r#"{"kind":"github"}"#, true);
+
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+        eprintln!("skipped: needs util-linux script");
+        return;
+    };
+
+    assert_eq!(release.herdr_changes(), [INSTALL_AT_RELEASE], "{said}");
+    assert_eq!(
+        release.listed_plugin(),
+        (shipped_plugin_version(), "v0.2.0".to_string())
+    );
+}
+
+#[test]
+fn a_failed_move_to_the_release_leaves_the_old_plugin_and_says_how_to_move_it() {
     let release = Release::new("Linux", "x86_64");
     release.agents_and_skills_installed();
     release.herdr_lists_plugin("0.1.1", "github");
+    release.herdr_install_ends("failed");
+
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+        eprintln!("skipped: needs util-linux script");
+        return;
+    };
+
+    assert!(
+        said.contains(
+            "install: herdr plugin reinstall failed; the rest of the install is unaffected"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("install: loopherd's herdr plugin is left at 0.1.1; to move it to v0.2.0: herdr plugin install junderdo/loopherd/herdr-plugin --ref v0.2.0"),
+        "{said}"
+    );
+    assert_eq!(release.herdr_changes(), [INSTALL_AT_RELEASE], "{said}");
+    assert_eq!(
+        release.listed_plugin(),
+        ("0.1.1".to_string(), String::new())
+    );
+}
+
+#[test]
+fn a_declined_herdr_preview_leaves_the_old_plugin_and_says_so() {
+    let release = Release::new("Linux", "x86_64");
+    release.agents_and_skills_installed();
+    release.herdr_lists_plugin("0.1.1", "github");
+    release.herdr_install_ends("declined");
+
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+        eprintln!("skipped: needs util-linux script");
+        return;
+    };
+
+    assert!(
+        said.contains("loopherd's herdr plugin is still 0.1.1; to move it to v0.2.0: herdr plugin install junderdo/loopherd/herdr-plugin --ref v0.2.0"),
+        "{said}"
+    );
+    assert!(!said.contains("is now"), "{said}");
+    assert_eq!(
+        release.listed_plugin(),
+        ("0.1.1".to_string(), String::new())
+    );
+}
+
+#[test]
+fn a_herdr_that_cant_install_at_a_ref_updates_an_older_plugin() {
+    let release = Release::new("Linux", "x86_64");
+    release.agents_and_skills_installed();
+    release.herdr_lists_plugin_from("0.1.1", r#"{"kind":"github"}"#, false);
 
     let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
         eprintln!("skipped: needs util-linux script");
@@ -895,26 +1060,6 @@ fn on_a_terminal_yes_updates_an_older_herdr_plugin() {
     assert_eq!(
         release.herdr_changes(),
         vec!["herdr plugin update loopherd".to_string()],
-        "{said}"
-    );
-}
-
-#[test]
-fn an_update_that_leaves_the_version_says_to_reinstall_at_the_release() {
-    let release = Release::new("Linux", "x86_64");
-    release.agents_and_skills_installed();
-    release.herdr_lists_plugin("0.1.1", "github");
-
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
-        eprintln!("skipped: needs util-linux script");
-        return;
-    };
-
-    let ours = shipped_plugin_version();
-    assert!(
-        said.contains(&format!(
-            "loopherd's herdr plugin is still 0.1.1 after the update, not this release's {ours}: herdr updates from the ref it installed. For a pinned ref, reinstall it by hand: herdr plugin uninstall loopherd && herdr plugin install junderdo/loopherd/herdr-plugin --ref v0.2.0"
-        )),
         "{said}"
     );
 }

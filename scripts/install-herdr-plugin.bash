@@ -50,7 +50,13 @@ offer_herdr_plugin() {
     echo "loopherd's herdr plugin $version is newer than $from's $ours; left as is"
     return 0
   fi
-  if [[ -n "$version" ]] && ! herdr_has_plugin_update; then
+  local at_ref=
+  if [[ -n "$release" ]]; then
+    local install_help
+    install_help=$(herdr plugin install --help 2>/dev/null) || install_help=
+    [[ "$install_help" != *--ref* ]] || at_ref=1
+  fi
+  if [[ -n "$version" && -z "$at_ref" ]] && ! herdr_has_plugin_update; then
     local herdr_says
     herdr_says=$(herdr --version 2>/dev/null | head -n 1) || herdr_says=
     echo "loopherd's herdr plugin $version is older than $from's $ours, and ${herdr_says:-this herdr} has no plugin update (0.9.4 or later); reinstall it by hand: $herdr_plugin_reinstall"
@@ -66,20 +72,21 @@ offer_herdr_plugin() {
   fi
   local verb=install question="Install loopherd's herdr plugin ($herdr_plugin_source)?"
   local run=(herdr plugin install "$herdr_plugin_source")
-  if [[ -n "$version" ]]; then
+  if [[ -n "$version" && -n "$at_ref" ]]; then
+    # update refetches the ref herdr installed from, never the new tag; an
+    # install over a GitHub plugin replaces it, and a failed one leaves it.
+    verb=reinstall question="Reinstall loopherd's herdr plugin at $release (installed $version, $from $ours)?"
+    run+=(--ref "$release")
+  elif [[ -n "$version" ]]; then
     # herdr updates from the ref it installed, which may not be this checkout's version.
     verb=update question="Update loopherd's herdr plugin (installed $version, $from $ours)?"
     run=(herdr plugin update loopherd)
+  elif [[ -n "$at_ref" ]]; then
+    run+=(--ref "$release")
   elif [[ -n "$release" ]]; then
-    local install_help
-    install_help=$(herdr plugin install --help 2>/dev/null) || install_help=
-    if [[ "$install_help" == *--ref* ]]; then
-      run+=(--ref "$release")
-    else
-      local herdr_says
-      herdr_says=$(herdr --version 2>/dev/null | head -n 1) || herdr_says=
-      echo "${herdr_says:-this herdr} can't install a plugin at a ref, so loopherd's herdr plugin comes from GitHub's default branch, not $release"
-    fi
+    local herdr_says
+    herdr_says=$(herdr --version 2>/dev/null | head -n 1) || herdr_says=
+    echo "${herdr_says:-this herdr} can't install a plugin at a ref, so loopherd's herdr plugin comes from GitHub's default branch, not $release"
   fi
   if [[ "$want" == ask ]]; then
     read -r -p "$question [y/N] " answer || answer=
@@ -103,7 +110,26 @@ offer_herdr_plugin() {
     echo "install: herdr plugin $verb failed; the rest of the install is unaffected" >&2
   else
     herdr_plugin_installed=1
-    [[ "$verb" != update ]] || say_updated_herdr_plugin "$version" "$ours" "$from"
+    case $verb in
+      update) say_updated_herdr_plugin "$version" "$ours" "$from" ;;
+      reinstall) say_reinstalled_herdr_plugin "$version" "$release" ;;
+    esac
+    return 0
+  fi
+  [[ "$verb" != reinstall ]] ||
+    echo "install: loopherd's herdr plugin is left at $version; to move it to $release: herdr plugin install $herdr_plugin_source --ref $release" >&2
+}
+
+# Usage: say_reinstalled_herdr_plugin <the version before> <the release tag>
+say_reinstalled_herdr_plugin() {
+  local listed now before=$1 release=$2
+  listed=$(list_herdr_plugin) || return 0
+  IFS=$'\x1f' read -r now _ <<<"$listed"
+  # herdr exits 0 when its own install preview is declined.
+  if [[ "$now" == "$before" ]]; then
+    echo "loopherd's herdr plugin is still $before; to move it to $release: herdr plugin install $herdr_plugin_source --ref $release"
+  elif [[ -n "$now" ]]; then
+    echo "loopherd's herdr plugin is now $now"
   fi
 }
 
