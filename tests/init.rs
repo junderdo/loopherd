@@ -4550,11 +4550,10 @@ fn an_existing_local_markdown_tracker_doc_gets_the_local_snippets() {
 impl Fixture {
     /// Swaps the fake gh for one that fails on any call, logging it.
     fn fail_gh(&self) {
-        fs::write(
-            self.gh_dir().join("gh"),
+        executable(
+            &self.gh_dir().join("gh"),
             "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls\"\nexit 1\n",
-        )
-        .unwrap();
+        );
     }
 
     /// Pushes `issues` to a bare repo and makes it origin, with origin/HEAD at main.
@@ -6248,11 +6247,10 @@ fn an_other_tracker_behind_an_ssh_host_alias_warns_to_pass_repo_and_without_an_o
 
 /// Replaces the fake gh with one that logs its call and fails.
 fn fail_every_gh_call(fixture: &Fixture) {
-    fs::write(
-        fixture.gh_dir().join("gh"),
+    executable(
+        &fixture.gh_dir().join("gh"),
         "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls\"\nexit 1\n",
-    )
-    .unwrap();
+    );
 }
 
 #[test]

@@ -14,6 +14,7 @@ use serde_json::Value;
 mod events;
 
 mod brokers;
+mod fakes;
 
 use brokers::{Broker, leashed};
 
@@ -4207,15 +4208,13 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
     assert!(out.status.success(), "{out:?}");
     // The arm reads its UserPromptSubmit hook from these settings, not the human's.
     let arm = root.path().join("arm.sh");
-    std::fs::write(
+    fakes::executable(
         &arm,
         format!(
             "#!/bin/sh\nCLAUDE_CONFIG_DIR={} exec {loopherd} restart --self\n",
             claude.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&arm, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
 
     let name = format!("lh-live-shepherd-{}", std::process::id());
     let tab = herdr_ok(&[
