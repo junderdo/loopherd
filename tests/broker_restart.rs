@@ -918,3 +918,163 @@ fn a_non_executable_loopherd_earlier_on_path_doesnt_stop_the_broker_following() 
     world.wait_until_runs(reinstalled);
     assert!(notes(&world).is_empty(), "{:?}", notes(&world));
 }
+
+/// What credentials a guarded lead's broker sets, as `credentials::lead_env` and `broker::lead_env` do.
+const CREDENTIALS_VARIABLES: [&str; 5] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "SSH_AUTH_SOCK",
+    "GIT_CONFIG_COUNT",
+    "GIT_SSH_COMMAND",
+];
+
+impl World {
+    /// Makes herd k guard merges by credentials, with its key, token and
+    /// ssh Host block in place and a repo whose origin is on github.com.
+    fn guard_by_credentials(&self) {
+        let repo = self.root.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["remote", "add", "origin", "git@github.com:o/r.git"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let config = self.config();
+        fs::create_dir_all(config.join("herds")).unwrap();
+        fs::write(
+            config.join("herds/k.toml"),
+            format!(
+                "repo = \"{}\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        let key = config.join("credentials/k.key");
+        fs::create_dir_all(key.parent().unwrap()).unwrap();
+        fs::write(&key, "key").unwrap();
+        fs::write(config.join("credentials/k.token"), "the-token\n").unwrap();
+        fs::create_dir_all(config.join("ssh")).unwrap();
+        fs::write(
+            config.join("ssh/config"),
+            format!(
+                "Host loopherd-k\n  HostName github.com\n  User git\n  IdentityFile \"{}\"\n  \
+                 IdentitiesOnly yes\n  IdentityAgent none\n",
+                key.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A loopherd that appends the environment of each broker it serves as to `seen`, then runs this build.
+    fn env_recording_install(&self, seen: &Path) -> std::path::PathBuf {
+        let wrapper = self.root.path().join("recording");
+        executable(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = broker ] && [ $# -eq 2 ]; then env >> {seen}; fi\n\
+                 exec {dev_build} \"$@\"\n",
+                seen = seen.display(),
+                dev_build = env!("CARGO_BIN_EXE_loopherd"),
+            ),
+        );
+        wrapper
+    }
+}
+
+#[test]
+fn a_move_after_the_herd_left_the_credentials_guard_leaves_no_credentials_in_the_new_broker() {
+    let world = World::new();
+    world.guard_by_credentials();
+    let installed = world.install();
+    let mut loopherd = world.loopherd_at(&installed, None, &[]);
+    for name in CREDENTIALS_VARIABLES {
+        loopherd.env_remove(name);
+    }
+    let _broker = Broker::start(loopherd, &world.config(), "lead-k", "k");
+    world.wait_until_runs(file_id(&installed));
+
+    fs::write(world.config().join("herds/k.toml"), "repo = \"/\"\n").unwrap();
+    let seen = world.root.path().join("seen");
+    world.install_from(&world.env_recording_install(&seen));
+    assert_eq!(world.read_as_lead(), "served\n");
+    world.wait_until_runs(file_id(Path::new(env!("CARGO_BIN_EXE_loopherd"))));
+
+    let seen = fs::read_to_string(&seen).unwrap();
+    for name in CREDENTIALS_VARIABLES.iter().chain(&["GIT_CONFIG_KEY_0"]) {
+        assert!(
+            !seen.lines().any(|l| l.starts_with(&format!("{name}="))),
+            "{name} survived the move:\n{seen}"
+        );
+    }
+}
+
+/// Children of `pid` left as zombies.
+fn zombies_of(pid: u32) -> Vec<u32> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|child| {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{child}/stat")) else {
+                return false;
+            };
+            let mut fields = stat[stat.rfind(')').unwrap() + 1..].split_whitespace();
+            let state = fields.next();
+            let parent = fields.next().and_then(|p| p.parse::<u32>().ok());
+            state == Some("Z") && parent == Some(pid)
+        })
+        .collect()
+}
+
+#[test]
+fn a_restart_waiter_spawned_before_a_move_is_reaped_once_it_exits() {
+    let world = World::new();
+    let handoff = world
+        .root
+        .path()
+        .join("state/loopherd/handoffs/lead-k/handoff.md");
+    fs::create_dir_all(handoff.parent().unwrap()).unwrap();
+    fs::write(&handoff, "## State\n").unwrap();
+    let installed = world.install();
+    let broker = world.broker_from(&installed);
+    world.wait_until_runs(file_id(&installed));
+    let claim = world
+        .root
+        .path()
+        .join("state/loopherd/restarts/lead-k.waiter.lock");
+    let reported = world.run(Some("w1:p1"), &["report", "--kind", "handoff", "at step 3"]);
+    assert!(reported.status.success(), "{reported:?}");
+    let restart = world.run(Some("w1:p1"), &["restart", "--self"]);
+    assert!(restart.status.success(), "{restart:?}");
+    assert!(held(&File::open(&claim).unwrap()));
+
+    world.install();
+    let reinstalled = file_id(&installed);
+    assert_eq!(world.read_as_lead(), "served\n");
+    world.wait_until_runs(reinstalled);
+    fs::remove_file(&handoff).unwrap();
+    let given_up = Instant::now() + Duration::from_secs(10);
+    while held(&File::open(&claim).unwrap()) {
+        assert!(Instant::now() < given_up, "the waiter never exited");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let given_up = Instant::now() + Duration::from_secs(2);
+    while !zombies_of(broker.pid()).is_empty() {
+        assert!(
+            Instant::now() < given_up,
+            "the broker left {:?} unreaped",
+            zombies_of(broker.pid())
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

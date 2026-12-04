@@ -2112,8 +2112,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Replaces this process with `exe` serving `lead`, handing it `lock` so no
 /// client sees the lead without a broker. First runs `exe broker <lead>
 /// --check`, so a binary that is missing, can't run, or can't serve `lead`'s
-/// config leaves this one serving. Returns only when `exe` couldn't take over.
-pub fn reexec(exe: &Path, lead: &str, lock: &Lock) -> anyhow::Error {
+/// config leaves this one serving. `exe` gets `outer_env` back as this
+/// broker was started with it, unset where it was unset. Returns only when
+/// `exe` couldn't take over.
+pub fn reexec(
+    exe: &Path,
+    lead: &str,
+    lock: &Lock,
+    outer_env: &[(String, Option<std::ffi::OsString>)],
+) -> anyhow::Error {
     use std::os::unix::process::CommandExt;
     let probed = FileId::of(exe);
     if let Err(e) = probe(exe, lead) {
@@ -2128,6 +2135,12 @@ pub fn reexec(exe: &Path, lead: &str, lock: &Lock) -> anyhow::Error {
         return anyhow!(std::io::Error::last_os_error()).context("hand over the broker's lock");
     }
     let mut command = std::process::Command::new(exe);
+    for (name, value) in outer_env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
     command
         .args(["broker", lead])
         .env(LOCK_FD_ENV, fd.to_string());
