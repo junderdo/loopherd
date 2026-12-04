@@ -89,9 +89,9 @@ offer_herdr_plugin() {
     run+=(--yes)
   fi
   local timed=
-  # Without a terminal a hung clone or wedged server mustn't hang the install;
-  # on one, timeout(1) would swallow Ctrl-C, even with stdin redirected.
-  if ! (: </dev/tty) 2>/dev/null && command -v timeout >/dev/null; then
+  # Unless Ctrl-C can reach herdr, a hung clone or wedged server mustn't hang the
+  # install; when it can, timeout(1) would swallow it, even with stdin redirected.
+  if ! herdr_plugin_in_foreground && command -v timeout >/dev/null; then
     timed=1
     run=(timeout "$herdr_plugin_timeout" "${run[@]}")
   fi
@@ -120,6 +120,15 @@ say_updated_herdr_plugin() {
   elif [[ -n "$now" ]]; then
     echo "loopherd's herdr plugin is now $now"
   fi
+}
+
+# True when this shell is in its controlling terminal's foreground process group,
+# so the terminal's Ctrl-C reaches it; false with no terminal, or backgrounded.
+herdr_plugin_in_foreground() {
+  local pgid tpgid
+  (: </dev/tty) 2>/dev/null || return 1
+  read -r pgid tpgid < <(ps -o pgid= -o tpgid= -p $$ 2>/dev/null) || return 0
+  [[ -z "$tpgid" || "$pgid" == "$tpgid" ]]
 }
 
 # True when herdr is 0.9.4 or later, the first with `herdr plugin update`.

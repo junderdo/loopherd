@@ -268,6 +268,17 @@ exec "$@"
     /// Runs the installer on a pty under `path`, typing `answers`, and returns
     /// what it printed; None where util-linux `script` isn't available.
     fn on_terminal_with_path(&self, path: &str, args: &[&str], answers: &str) -> Option<String> {
+        let shell = format!(
+            "exec '{}' {}",
+            self.root.join("scripts/install").display(),
+            args.join(" ")
+        );
+        self.shell_on_terminal(path, &shell, answers)
+    }
+
+    /// Runs `shell` on a pty under `path`, typing `answers`, and returns what
+    /// it printed; None where util-linux `script` isn't available.
+    fn shell_on_terminal(&self, path: &str, shell: &str, answers: &str) -> Option<String> {
         let util_linux = Command::new("script")
             .arg("--version")
             .output()
@@ -276,13 +287,8 @@ exec "$@"
             eprintln!("skipped: needs util-linux script");
             return None;
         }
-        let shell = format!(
-            "exec '{}' {}",
-            self.root.join("scripts/install").display(),
-            args.join(" ")
-        );
         let mut cmd = self.command(Path::new("script"), path);
-        cmd.args(["-qec", &shell, "/dev/null"])
+        cmd.args(["-qec", shell, "/dev/null"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -845,6 +851,28 @@ fn on_a_terminal_with_stdin_redirected_the_install_still_runs_without_a_timeout(
     let runs = sandbox.timed_out_runs();
     assert!(
         !runs.iter().any(|r| r.contains("plugin install")),
+        "{runs:?}"
+    );
+}
+
+#[test]
+fn a_background_install_on_a_terminal_runs_herdr_under_a_timeout() {
+    let sandbox = Sandbox::new();
+    // set -m puts the job in its own process group, out of the terminal's foreground.
+    let shell = format!(
+        "exec bash -c \"set -m; '{}' --with-herdr-plugin </dev/null & wait \\$!\"",
+        sandbox.root.join("scripts/install").display()
+    );
+
+    let Some(_) = sandbox.shell_on_terminal(&sandbox.path(), &shell, "") else {
+        return;
+    };
+
+    assert_eq!(sandbox.changes(), [format!("{INSTALL} --yes")]);
+    let runs = sandbox.timed_out_runs();
+    assert!(
+        runs.iter()
+            .any(|r| r.starts_with("timeout ") && r.ends_with(&format!("{INSTALL} --yes"))),
         "{runs:?}"
     );
 }
