@@ -75,8 +75,7 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
   refused or flagged for open sockets, though `require` still refuses it
   when the sandbox can't start at all.
 - **What still gets past it.** Workers run unsandboxed, so a lead can have
-  one act for it (LH-284), and most of the state dir stays writable to it
-  (LH-298).
+  one act for it, and most of the state dir stays writable to it.
 - **The broker.** Its `tell`, `read`, `status`, `feed`, `add`, `prompt`,
   `restart`, `retire`, `release` and `gate` run in its broker, a process
   `loopherd lead` starts outside the sandbox, which acts only on the lead's
@@ -154,8 +153,8 @@ placeholders and `{herd}`; `prompt`, `done` and `merged` also take
 `{name}`, `{branch}`, `{worktree}` and `{pane}`. A param used in `name`,
 `branch` or `worktree`, or any param of a template with no `name`, must be a
 plain word (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`). A `[queue]`, a `[lead]`
-table and the rest are what `init` writes; start from its output, from
-[herd-file.md](herd-file.md), or from [examples/](examples/).
+table and the rest are what `init` writes; start from its output or from
+[herd-file.md](herd-file.md).
 
 An optional top-level `stalled_after = <minutes>` (default 30, at least 1)
 sets how long a member may sit idle after a paused stop before a watch
@@ -177,10 +176,7 @@ holds no `max` slot, is never asked to hand off, and is left out of
 
 A grill runs interactively or in batch: the `grill:batch` label picks
 batch, where it answers every question with its pick and the human accepts
-or overrides by number once ([D132](decisions/D132.md));
-[examples/loopherd-cards-grill.toml](examples/loopherd-cards-grill.toml)
-and [examples/loopherd-cards-routed.toml](examples/loopherd-cards-routed.toml)
-show both.
+or overrides by number once ([D132](decisions/D132.md)).
 
 ### Slotless templates
 

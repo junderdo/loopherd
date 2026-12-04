@@ -65,11 +65,10 @@ most workers it runs at once, and its lead's settings.
 
 **Queue**:
 Where a herd's tasks come from: a command that lists the tasks ready to work, so
-any issue tracker can serve as one. loopherd's own herd reads cards from a Trello
-board.
+any issue tracker can serve as one.
 
 **Task**:
-One piece of work from a queue, such as a Trello card.
+One piece of work from a queue, such as an issue or card.
 _Avoid_: job, ticket
 
 **Wayfinding**:
