@@ -13,6 +13,8 @@ use crate::herd::Paths;
 
 const RELEASES: &str = "https://github.com/junderdo/loopherd/releases";
 const RESTART_VIEW: &str = "restart any open `loopherd view`: a running view keeps the old binary";
+/// The first release whose binary has `herd upgrade`.
+const FIRST_HERD_UPGRADE: [u64; 3] = [0, 2, 1];
 
 /// What `loopherd update` was asked for.
 pub enum Want {
@@ -67,7 +69,7 @@ pub fn record_path(config_dir: &Path) -> PathBuf {
 /// Runs the update, returning the exit code: with [`Want::Check`], 0 up to
 /// date, 1 behind and 2 when it couldn't check, then the herds' pending
 /// upgrades; otherwise 0 once installed or up to date, then the installed
-/// binary's `herd upgrade`. `on_path` says whether a program is on PATH.
+/// binary's `herd upgrade` unless `--version` named a release without it. `on_path` says whether a program is on PATH.
 pub fn update(
     places: &Places,
     want: Want,
@@ -75,8 +77,20 @@ pub fn update(
     out: &mut dyn Write,
 ) -> Result<i32> {
     if !matches!(want, Want::Check) {
+        let lacks_upgrade = match &want {
+            Want::Version(version) => parse_tag(version)
+                .filter(|v| *v < FIRST_HERD_UPGRADE)
+                .map(|[a, b, c]| format!("v{a}.{b}.{c}")),
+            _ => None,
+        };
         let code = run(places, want, on_path, out)?;
-        upgrade_herds(&places.installed, out)?;
+        match lacks_upgrade {
+            Some(tag) => writeln!(
+                out,
+                "{tag} has no herd upgrade, so herds weren't offered new features"
+            )?,
+            None => upgrade_herds(&places.installed, out)?,
+        }
         return Ok(code);
     }
     let code = run(places, want, on_path, out).unwrap_or_else(|e| {

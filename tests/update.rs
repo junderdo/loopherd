@@ -1135,6 +1135,35 @@ fn a_failed_herd_upgrade_leaves_the_update_succeeded_naming_the_command() {
 }
 
 #[test]
+fn a_version_older_than_herd_upgrade_skips_it_saying_why() {
+    let releases = Releases::new();
+    releases.installed_at("v0.2.1");
+    releases.publish("v0.2.0");
+
+    let out = releases.run(&["--version", "v0.2.0"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(releases.upgrades(), "");
+    let said = stdout(&out);
+    assert!(
+        said.ends_with("v0.2.0 has no herd upgrade, so herds weren't offered new features\n"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_version_with_herd_upgrade_runs_it() {
+    let releases = Releases::new();
+    releases.installed_at("v0.2.0");
+    releases.publish("v0.2.1");
+
+    let out = releases.run(&["--version", "v0.2.1"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(releases.upgrades(), "herd upgrade\n");
+}
+
+#[test]
 fn check_runs_no_herd_upgrade() {
     let releases = Releases::new();
     releases.installed_at("v0.1.0");
