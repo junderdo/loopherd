@@ -4,7 +4,7 @@
 mod brokers;
 mod fakes;
 
-use brokers::Broker;
+use brokers::{Broker, leashed};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -623,7 +623,7 @@ fn a_credentials_herds_broker_without_its_token_fails_to_start_naming_the_fix() 
     )
     .unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_loopherd"))
+    let out = leashed(&mut Command::new(env!("CARGO_BIN_EXE_loopherd")))
         .args(["broker", "lead-k"])
         .env("XDG_STATE_HOME", state.path())
         .env("LOOPHERD_CONFIG_DIR", state.path().join("config"))

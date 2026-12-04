@@ -5,11 +5,12 @@
 mod brokers;
 mod fakes;
 
-use brokers::{Broker, held};
+use brokers::{Broker, LEASH_ENV, held, leashed};
 use fakes::{copied, executable};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -17,7 +18,8 @@ use std::time::{Duration, Instant};
 const SOCKET: &str = "/run/herdr-test.sock";
 
 /// lead-k leads herd k from pane w1:p1, with worker lh-1 in w1:p2, and a stub
-/// herdr whose `agent read` prints `served`, once no `hold` file sits in the root. Dropping it retires lead-k, which
+/// herdr whose `agent read` prints `served`, once no `hold` file sits in the root
+/// or after a minute, so a killed test's broker isn't held serving it. Dropping it retires lead-k, which
 /// stops any broker a restart left running, and waits until it has.
 struct World {
     root: tempfile::TempDir,
@@ -41,7 +43,7 @@ impl World {
             format!(
                 "#!/bin/sh\ncase \"$1 $2\" in\n\
                  'agent list') echo '{{\"result\": {{\"agents\": [{}, {}]}}}}' ;;\n\
-                 'agent read') while [ -e '{}' ]; do sleep 0.05; done; echo served ;;\nesac\n",
+                 'agent read') n=0; while [ -e '{}' ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done; echo served ;;\nesac\n",
                 agent("lead-k", "w1:p1"),
                 agent("lh-1", "w1:p2"),
                 root.path().join("hold").display()
@@ -74,6 +76,7 @@ impl World {
             .env("HERDR_SOCKET_PATH", SOCKET)
             .env_remove("CLAUDE_PID");
         cmd.env_remove("LOOPHERD_BROKER_OF");
+        leashed(&mut cmd);
         match pane {
             Some(pane) => cmd.env("HERDR_PANE_ID", pane),
             None => cmd.env_remove("HERDR_PANE_ID"),
@@ -1076,5 +1079,148 @@ fn a_restart_waiter_spawned_before_a_move_is_reaped_once_it_exits() {
             zombies_of(broker.pid())
         );
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A process standing in for a test that starts a broker; SIGKILLed on drop.
+struct Leash(Child);
+
+impl Leash {
+    fn new() -> Leash {
+        Leash(Command::new("sleep").arg("600").spawn().unwrap())
+    }
+
+    fn pid(&self) -> String {
+        self.0.id().to_string()
+    }
+
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for Leash {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+impl World {
+    fn broker_leashed_to(&self, leash: &Leash) -> Broker {
+        let mut loopherd = self.loopherd(None, &[]);
+        loopherd.env(LEASH_ENV, leash.pid());
+        Broker::start(loopherd, &self.config(), "lead-k", "k")
+    }
+
+    fn read_as_lead_in_flight(&self) -> Child {
+        self.loopherd(Some("w1:p1"), &["read", "lh-1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn stops_serving_within(&self, within: Duration) -> bool {
+        let given_up = Instant::now() + within;
+        while self.serving() {
+            if Instant::now() >= given_up {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+}
+
+#[test]
+fn a_broker_exits_and_frees_its_lock_once_the_process_it_is_leashed_to_is_killed() {
+    let world = World::new();
+    let mut leash = Leash::new();
+    let mut broker = world.broker_leashed_to(&leash);
+    assert_eq!(
+        stdout(&world.run(Some("w1:p1"), &["read", "lh-1"])),
+        "served\n"
+    );
+
+    leash.kill();
+
+    assert!(broker.wait_exited(Duration::from_secs(2)));
+    assert!(!world.serving());
+}
+
+#[test]
+fn a_request_in_flight_when_the_leash_dies_is_answered_before_the_broker_exits() {
+    let world = World::new();
+    fs::write(world.hold(), "").unwrap();
+    let mut leash = Leash::new();
+    let mut broker = world.broker_leashed_to(&leash);
+    let in_flight = world.read_as_lead_in_flight();
+    std::thread::sleep(Duration::from_millis(300));
+
+    leash.kill();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !broker.wait_exited(Duration::ZERO),
+        "exited with a request in flight"
+    );
+    fs::remove_file(world.hold()).unwrap();
+
+    let read = wait_with_timeout(in_flight, Duration::from_secs(10));
+    assert_eq!(stdout(&read), "served\n");
+    assert!(broker.wait_exited(Duration::from_secs(2)));
+}
+
+#[test]
+fn a_broker_broker_restart_starts_carries_the_leash_it_was_run_with() {
+    let world = World::new();
+    drop(world.broker());
+    let mut leash = Leash::new();
+
+    let started = world
+        .loopherd(None, &["broker-restart", "lead-k"])
+        .env(LEASH_ENV, leash.pid())
+        .output()
+        .unwrap();
+    let pid = pid_in(&stdout(&started), "\n");
+    assert!(world.serving());
+
+    leash.kill();
+
+    assert!(world.stops_serving_within(Duration::from_secs(2)));
+    let given_up = Instant::now() + Duration::from_secs(2);
+    while !exited(pid) {
+        assert!(Instant::now() < given_up, "broker pid {pid} still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_broker_with_no_usable_leash_serves_as_it_did_before() {
+    let world = World::new();
+    for leash in [None, Some(""), Some("not-a-pid"), Some("0")] {
+        let mut loopherd = world.loopherd(None, &[]);
+        match leash {
+            Some(value) => loopherd.env(LEASH_ENV, value),
+            None => loopherd.env_remove(LEASH_ENV),
+        };
+        // Unleashed by design, so killed with this test's thread instead.
+        // SAFETY: prctl is async-signal-safe.
+        unsafe {
+            loopherd.pre_exec(
+                || match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    _ => Ok(()),
+                },
+            );
+        }
+        let mut broker = Broker::start(loopherd, &world.config(), "lead-k", "k");
+
+        assert!(!broker.wait_exited(Duration::from_millis(500)), "{leash:?}");
+        assert_eq!(
+            stdout(&world.run(Some("w1:p1"), &["read", "lh-1"])),
+            "served\n",
+            "{leash:?}"
+        );
     }
 }
