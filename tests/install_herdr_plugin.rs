@@ -933,7 +933,7 @@ fn an_update_that_leaves_the_version_is_said() {
 
     assert!(
         out.contains(
-            "loopherd's herdr plugin is still 0.2.9 after the update, not this checkout's 0.3.0: herdr updates from the ref it installed, or GitHub doesn't have 0.3.0 yet (a branch, or an unpushed main), which no reinstall fixes until it's pushed. For a pinned ref, reinstall it by hand: herdr plugin uninstall loopherd && herdr plugin install junderdo/loopherd/herdr-plugin\n"
+            "loopherd's herdr plugin is still 0.2.9 after the update, not this checkout's 0.3.0: herdr updates from the ref it installed, or GitHub main doesn't have 0.3.0 yet (a branch, or an unpushed main), which no reinstall fixes until it's on main. For a pinned ref, reinstall it by hand: herdr plugin uninstall loopherd && herdr plugin install junderdo/loopherd/herdr-plugin\n"
         ),
         "{out}"
     );

@@ -114,7 +114,7 @@ say_updated_herdr_plugin() {
   IFS=$'\x1f' read -r now _ <<<"$listed"
   # A release's tag is on GitHub; a checkout may be a branch or unpushed.
   [[ -n "${LOOPHERD_EXTRAS_RELEASE:-}" ]] ||
-    why="$why, or GitHub doesn't have $ours yet (a branch, or an unpushed main), which no reinstall fixes until it's pushed"
+    why="$why, or GitHub main doesn't have $ours yet (a branch, or an unpushed main), which no reinstall fixes until it's on main"
   if [[ "$now" == "$before" ]]; then
     echo "loopherd's herdr plugin is still $before after the update, not $from's $ours: $why. For a pinned ref, reinstall it by hand: $herdr_plugin_reinstall"
   elif [[ -n "$now" ]]; then
