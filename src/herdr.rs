@@ -152,9 +152,12 @@ pub trait Herdr {
         env: &[(&str, &str)],
     ) -> Result<String>;
     fn close_pane(&self, pane_id: &str) -> Result<()>;
-    /// Moves `pane_id` beside `target` on `side`, taking `share` of the split,
-    /// keeping its process and leaving focus where it was.
-    fn dock(&self, pane_id: &str, target: &str, side: Side, share: f64) -> Result<()>;
+    /// Moves `pane_id`, keeping its ID and process, without focusing it or
+    /// its tab; herdr closes a tab the move empties.
+    fn move_pane(&self, pane_id: &str, to: MoveTo) -> Result<Moved>;
+    /// Swaps `pane_id` into `target`'s place, the split's share staying with
+    /// the slot, leaving focus where it was.
+    fn swap_into(&self, pane_id: &str, target: &str) -> Result<()>;
     /// Starts a Claude agent named `name` in `pane_id`.
     fn start_claude(
         &self,
@@ -255,6 +258,96 @@ fn target_ratio(side: Side, share: f64) -> Result<String> {
         false => 1.0 - share,
     }
     .to_string())
+}
+
+/// Where [`Herdr::move_pane`] puts a pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MoveTo<'a> {
+    /// A new tab of its own, in the background.
+    NewTab,
+    /// Into `target`'s tab, split right of or below it as `side` runs, with
+    /// the ratio that leaves it `share` once a pane bound left or above swaps.
+    Beside {
+        target: &'a str,
+        side: Side,
+        share: f64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Moved {
+    Changed,
+    /// herdr left the pane where it was, for the reason it gave.
+    Unchanged(String),
+}
+
+/// Moves `pane_id` beside `target` on `side`, taking `share` of the split,
+/// keeping its process, with focus in their tab on `target`. A failure
+/// says which step it reached, its error naming that step.
+pub fn dock(
+    herdr: &dyn Herdr,
+    pane_id: &str,
+    target: &str,
+    side: Side,
+    share: f64,
+) -> std::result::Result<(), DockFailed> {
+    let failed = |at: DockStep| move |error| DockFailed { at, error };
+    let moved = |to: MoveTo, step: String| -> Result<()> {
+        match herdr.move_pane(pane_id, to).context(step.clone())? {
+            Moved::Changed => Ok(()),
+            Moved::Unchanged(reason) => {
+                bail!(
+                    "{step}: herdr left it where it was ({reason}{})",
+                    hint(&reason)
+                )
+            }
+        }
+    };
+    // herdr won't re-dock a pane within its own tab, so it leaves through a tab of its own.
+    moved(
+        MoveTo::NewTab,
+        format!("move {pane_id} out to a tab of its own"),
+    )
+    .map_err(failed(DockStep::MoveOut))?;
+    let beside = MoveTo::Beside {
+        target,
+        side,
+        share,
+    };
+    moved(beside, format!("move {pane_id} back beside {target}"))
+        .map_err(failed(DockStep::MoveBack))?;
+    if side.swaps() {
+        herdr
+            .swap_into(pane_id, target)
+            .with_context(|| format!("swap {pane_id} to the {side:?} of {target}"))
+            .map_err(failed(DockStep::Swap))?;
+    }
+    Ok(())
+}
+
+/// The step of [`dock`] that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockStep {
+    /// The pane is where it was.
+    MoveOut,
+    /// The pane may be left in a tab of its own.
+    MoveBack,
+    /// The pane is beside the target, on the side opposite the one asked for.
+    Swap,
+}
+
+#[derive(Debug)]
+pub struct DockFailed {
+    pub at: DockStep,
+    pub error: anyhow::Error,
+}
+
+/// What the human can do about a move herdr refused for `reason`.
+fn hint(reason: &str) -> &'static str {
+    match reason {
+        "zoomed_tab" => "; unzoom the tab and try again",
+        _ => "",
+    }
 }
 
 /// How to resize a split's target after a split, which opens at half, so
@@ -785,43 +878,43 @@ impl Herdr for CliHerdr {
         self.call_ok(&["pane", "close", pane_id]).map(drop)
     }
 
-    fn dock(&self, pane_id: &str, target: &str, side: Side, share: f64) -> Result<()> {
-        let ratio = target_ratio(side, share)?;
-        let tab = self.pane(target)?.tab_id;
-        let moved = |args: &[&str], step: &str| -> Result<()> {
-            let result = self.call_ok(args).with_context(|| step.to_string())?;
-            match result["move_result"]["changed"].as_bool() {
-                Some(true) => Ok(()),
-                _ => bail!("{step}: herdr left it where it was"),
+    fn move_pane(&self, pane_id: &str, to: MoveTo) -> Result<Moved> {
+        let result = match to {
+            MoveTo::NewTab => {
+                self.call_ok(&["pane", "move", pane_id, "--new-tab", "--no-focus"])?
+            }
+            MoveTo::Beside {
+                target,
+                side,
+                share,
+            } => {
+                let ratio = target_ratio(side, share)?;
+                let tab = self.pane(target)?.tab_id;
+                self.call_ok(&[
+                    "pane",
+                    "move",
+                    pane_id,
+                    "--tab",
+                    &tab,
+                    "--target-pane",
+                    target,
+                    "--split",
+                    side.direction(),
+                    "--ratio",
+                    &ratio,
+                    "--no-focus",
+                ])?
             }
         };
-        // herdr won't re-dock a pane within its own tab, so it leaves through a tab of its own.
-        moved(
-            &["pane", "move", pane_id, "--new-tab", "--no-focus"],
-            &format!("move {pane_id} out to a tab of its own"),
-        )?;
-        moved(
-            &[
-                "pane",
-                "move",
-                pane_id,
-                "--tab",
-                &tab,
-                "--target-pane",
-                target,
-                "--split",
-                side.direction(),
-                "--ratio",
-                &ratio,
-                "--no-focus",
-            ],
-            &format!("move {pane_id} back beside {target}"),
-        )?;
-        if side.swaps() {
-            self.swap(target, pane_id, false)
-                .with_context(|| format!("swap {pane_id} to the {side:?} of {target}"))?;
-        }
-        Ok(())
+        let moved = &result["move_result"];
+        Ok(match moved["changed"].as_bool() {
+            Some(true) => Moved::Changed,
+            _ => Moved::Unchanged(moved["reason"].as_str().unwrap_or("no reason given").into()),
+        })
+    }
+
+    fn swap_into(&self, pane_id: &str, target: &str) -> Result<()> {
+        self.swap(target, pane_id, false)
     }
 
     fn start_claude(

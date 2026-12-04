@@ -4060,43 +4060,74 @@ fn s_starts_the_shepherd_then_focuses_it(layout: Option<&str>) {
     );
 
     let claude = claude_in(started);
-    herdr_quiet(&["pane", "send-keys", &view, "v"]);
+    let others = match layout {
+        None => ["stacked", "side-by-side"],
+        Some(_) => ["side-by-side", "stacked"],
+    };
+    for (press, switched_to) in others.into_iter().enumerate() {
+        let tabs = herdr_ok(&["tab", "list", "--workspace", &workspace])["result"]["tabs"].clone();
+        let active_tab = |workspaces: Value| {
+            let workspaces = workspaces["result"]["workspaces"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let here = workspaces
+                .into_iter()
+                .find(|w| w["workspace_id"] == workspace.as_str());
+            here.unwrap()["active_tab_id"].clone()
+        };
+        let active = active_tab(herdr_ok(&["workspace", "list"]));
+        herdr_quiet(&["pane", "send-keys", &view, "v"]);
 
-    let switched_to = match layout {
-        None => "stacked",
-        Some(_) => "side-by-side",
-    };
-    poll(15, || {
-        visible(&view)
-            .contains(&format!("switched to {switched_to}"))
-            .then_some(())
-    })
-    .unwrap_or_else(|| panic!("{}", visible(&view)));
-    let tab_layout = herdr_ok(&["pane", "layout", "--pane", &view]);
-    let panes = tab_layout["result"]["layout"]["panes"].as_array().unwrap();
-    let rect = |pane: &str| panes.iter().find(|p| p["pane_id"] == pane).unwrap()["rect"].clone();
-    let (shepherd, view_rect) = (rect(started), rect(&view));
-    let (along, across, size) = match layout {
-        None => ("y", "x", "height"),
-        Some(_) => ("x", "y", "width"),
-    };
-    assert_eq!(shepherd[across], view_rect[across], "{tab_layout}");
-    let shepherd_first = shepherd[along].as_u64() < view_rect[along].as_u64();
-    assert_eq!(shepherd_first, layout.is_some(), "{tab_layout}");
-    assert!(
-        view_rect[size].as_u64() < shepherd[size].as_u64(),
-        "{tab_layout}"
-    );
-    assert_eq!(
-        claude_in(started),
-        claude,
-        "the shepherd's Claude restarted"
-    );
-    let saved = std::fs::read_to_string(config.path().join("config.toml")).unwrap();
-    assert!(
-        saved.contains(&format!("layout = \"{switched_to}\"")),
-        "{saved}"
-    );
+        poll(15, || {
+            let saved = std::fs::read_to_string(config.path().join("config.toml")).ok()?;
+            let shown = visible(&view).contains(&format!("switched to {switched_to}"));
+            (shown && saved.contains(&format!("layout = \"{switched_to}\""))).then_some(())
+        })
+        .unwrap_or_else(|| panic!("press {press}: {}", visible(&view)));
+        let tab_layout = herdr_ok(&["pane", "layout", "--pane", &view]);
+        let panes = tab_layout["result"]["layout"]["panes"].as_array().unwrap();
+        let rect =
+            |pane: &str| panes.iter().find(|p| p["pane_id"] == pane).unwrap()["rect"].clone();
+        let (shepherd, view_rect) = (rect(started), rect(&view));
+        let (along, across, size) = match switched_to {
+            "stacked" => ("y", "x", "height"),
+            _ => ("x", "y", "width"),
+        };
+        assert_eq!(shepherd[across], view_rect[across], "{tab_layout}");
+        let shepherd_first = shepherd[along].as_u64() < view_rect[along].as_u64();
+        assert_eq!(
+            shepherd_first,
+            switched_to == "side-by-side",
+            "{tab_layout}"
+        );
+        assert!(
+            view_rect[size].as_u64() < shepherd[size].as_u64(),
+            "{tab_layout}"
+        );
+        assert_eq!(
+            tab_layout["result"]["layout"]["focused_pane_id"],
+            view.as_str(),
+            "press {press} left focus off the view: {tab_layout}"
+        );
+        assert_eq!(
+            active_tab(herdr_ok(&["workspace", "list"])),
+            active,
+            "press {press} brought a tab forward"
+        );
+        let tabs_after =
+            herdr_ok(&["tab", "list", "--workspace", &workspace])["result"]["tabs"].clone();
+        assert_eq!(
+            tabs_after.as_array().unwrap().len(),
+            tabs.as_array().unwrap().len(),
+            "press {press} left a tab behind: {tabs_after}"
+        );
+        assert_eq!(
+            claude_in(started),
+            claude,
+            "the shepherd's Claude restarted"
+        );
+    }
 }
 
 /// `pane`'s top-level Claude: the shell's child running `claude`.
