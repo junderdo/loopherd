@@ -60,6 +60,10 @@ pub struct Member {
     /// A lead's oldest unanswered question or gate request; filled by the caller.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
+    /// A worker that reported done since its latest start and has stopped
+    /// since; filled by the caller.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_review: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -250,8 +254,12 @@ fn strays(
 
 /// The lead, then what needs the human first.
 fn sorted(mut members: Vec<Member>) -> Vec<Member> {
-    members.sort_by_key(|m| (!m.lead, rank(m), m.name.clone()));
+    sort(&mut members);
     members
+}
+
+pub(crate) fn sort(members: &mut [Member]) {
+    members.sort_by_key(|m| (!m.lead, rank(m), m.name.clone()));
 }
 
 /// Entries with no readable retirement time go last.
@@ -272,6 +280,7 @@ fn rank(member: &Member) -> u8 {
     }
     match member.status {
         AgentStatus::Blocked => 0,
+        _ if member.in_review => 1,
         AgentStatus::Done => 1,
         AgentStatus::Idle => 2,
         AgentStatus::Working => 3,
@@ -312,6 +321,7 @@ pub(crate) fn member(
         subagents: vec![],
         stalled: None,
         waiting: None,
+        in_review: false,
     }
 }
 

@@ -1,8 +1,8 @@
 //! `loopherd status`: ledger members grouped by herd with herdr's live status.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -10,9 +10,10 @@ use anyhow::Result;
 use crate::feed::{claimable_count, run_in_repo, run_source};
 use crate::herd::{self, Paths};
 use crate::herd_view::{Herd, Member, Options, QueueTasks, Tasks, View, Waiting, view};
-use crate::herdr::{Herdr, MalformedReply};
+use crate::herdr::{AgentStatus, Herdr, MalformedReply};
 use crate::ledger::{AgentRecord, Ledger};
 use crate::pause;
+use crate::report::Body;
 use crate::stall;
 pub use crate::subagents::Subagents;
 use crate::watch::printable;
@@ -53,7 +54,8 @@ pub fn read(
     options: Options,
     subagents: Option<&Subagents>,
 ) -> Result<Read> {
-    let mut read = read_with(herdr, ledger, Some(pauses), options, None, true, subagents)?;
+    let mailboxes = subagents.map(|s| (s, true));
+    let mut read = read_with(herdr, ledger, Some(pauses), options, None, true, mailboxes)?;
     if let Some(mailboxes) = subagents {
         mark_waits(&mut read.view, mailboxes);
     }
@@ -66,6 +68,7 @@ pub fn read_statuses(herdr: &dyn Herdr, ledger: &dyn Ledger, options: Options) -
     read_with(herdr, ledger, None, options, None, false, None)
 }
 
+/// `mailboxes` marks members in review, and with `true` lists their subagents.
 fn read_with(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
@@ -73,7 +76,7 @@ fn read_with(
     options: Options,
     only: Option<&str>,
     branches: bool,
-    subagents: Option<&Subagents>,
+    mailboxes: Option<(&Subagents, bool)>,
 ) -> Result<Read> {
     let mut entries = ledger.entries()?;
     if let Some(herd) = only {
@@ -102,8 +105,11 @@ fn read_with(
     let branch = |record: &AgentRecord| branches.then(|| pinned.of(record)).flatten();
     let mut view = view(&entries, agents.as_deref(), options, branch);
     view.herdr_reachable = agents.is_some() || malformed;
-    if let Some(subagents) = subagents {
-        crate::subagents::fill(&mut view, &entries, subagents);
+    if let Some((mailboxes, list_subagents)) = mailboxes {
+        if list_subagents {
+            crate::subagents::fill(&mut view, &entries, mailboxes);
+        }
+        mark_reviews(&mut view, &entries, mailboxes.mailboxes);
     }
     let mut problems: Vec<String> = problem.into_iter().collect();
     problems.extend(pinned.into_refusals());
@@ -264,12 +270,12 @@ fn status_of(
     only: Option<&str>,
     subagents: Option<&Subagents>,
 ) -> Result<Output> {
-    let listed = subagents.filter(|_| format == Format::Json);
+    let mailboxes = subagents.map(|s| (s, format == Format::Json));
     let Read {
         mut view,
         problem,
         code,
-    } = read_with(herdr, ledger, Some(pauses), options, only, true, listed)?;
+    } = read_with(herdr, ledger, Some(pauses), options, only, true, mailboxes)?;
     if let Some(mailboxes) = subagents {
         mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths));
         mark_waits(&mut view, mailboxes);
@@ -320,6 +326,38 @@ fn mark_stalls(view: &mut View, mailboxes: &Subagents, paths: Option<&Paths>) {
             }
         }
     }
+}
+
+/// Marks each open worker in review and sorts it where a done one goes.
+/// Leads and slotless members wait on no review, so they keep herdr's status.
+fn mark_reviews(view: &mut View, entries: &BTreeMap<String, AgentRecord>, mailboxes: &Path) {
+    let groups = view.herds.iter_mut().map(|h| &mut h.members);
+    for members in groups.chain([&mut view.ungrouped]) {
+        for member in members.iter_mut() {
+            let reviewable = entries.get(&member.name).is_some_and(herd::holds_slot);
+            let stopped = matches!(member.status, AgentStatus::Idle | AgentStatus::Done);
+            member.in_review =
+                reviewable && stopped && !member.gone && done_since_start(mailboxes, &member.name);
+        }
+        crate::herd_view::sort(members);
+    }
+}
+
+/// Whether `name`'s latest done report came after its latest start; an
+/// unreadable mailbox says no.
+fn done_since_start(mailboxes: &Path, name: &str) -> bool {
+    let Ok((entries, _)) = crate::report::history(mailboxes, name) else {
+        return false;
+    };
+    entries
+        .iter()
+        .rev()
+        .find_map(|e| match e.body {
+            Body::Done { .. } => Some(true),
+            Body::Start { .. } => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 /// Marks each open lead waiting on a question or gate request with its age.
@@ -494,6 +532,7 @@ fn label_aged(member: &Member, aged: bool) -> String {
         (None, false) => {
             let status = match member.stalled {
                 Some(minutes) => format!("stalled{}", age(minutes)),
+                None if member.in_review => "in review".into(),
                 None => member.status.as_str().into(),
             };
             match member.waiting {
@@ -589,6 +628,7 @@ mod tests {
     use crate::herdr::{Agent, AgentStatus};
     use crate::ledger::{AgentRecord, MemLedger};
     use crate::pause::Pauses;
+    use crate::report::Body;
     use std::path::Path;
 
     fn entry(name: &str, herd: Option<&str>, worktree: &str) -> AgentRecord {
@@ -1568,7 +1608,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
 
     #[test]
     fn a_lead_s_row_shows_how_long_its_oldest_question_or_gate_request_has_waited() {
-        use crate::report::{Body, Kind};
+        use crate::report::Kind;
         let mailboxes = tempfile::tempdir().unwrap();
         let m = mailboxes.path();
         let herdr =
@@ -1699,6 +1739,182 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         let named = |name: &str| members.iter().find(|m| m["name"] == name).unwrap();
         assert_eq!(named("zpr-1")["stalled"], 40);
         assert_eq!(named("zpr-2").get("stalled"), None);
+    }
+
+    fn status_text(herdr: &FakeHerdr, ledger: &MemLedger, mailboxes: &Path) -> String {
+        let mailboxes = Subagents {
+            mailboxes,
+            now: humantime::parse_rfc3339("2026-11-25T12:00:00Z").unwrap(),
+        };
+        let options = Options::default();
+        let out = status(
+            herdr,
+            ledger,
+            &not_paused(),
+            None,
+            options,
+            PLAIN,
+            Some(&mailboxes),
+        );
+        out.unwrap().stdout
+    }
+
+    fn started_then_done(mailboxes: &Path, name: &str) {
+        post(
+            mailboxes,
+            name,
+            "2026-11-25T10:00:00Z",
+            Body::Start { resumed: false },
+        );
+        let done = Body::Done {
+            text: "PR #9 open".into(),
+        };
+        post(mailboxes, name, "2026-11-25T11:00:00Z", done);
+    }
+
+    #[test]
+    fn a_member_idle_or_done_after_reporting_done_since_its_start_reads_in_review() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        started_then_done(m, "zpr-1");
+        started_then_done(m, "zpr-2");
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", AgentStatus::Idle))
+            .with_raw_agent(agent(Some("zpr-2"), "w1:pzpr-2", AgentStatus::Done))
+            .with_raw_agent(agent(Some("lh-42"), "w1:plh-42", AgentStatus::Idle));
+
+        let text = status_text(&herdr, &ledger(), m);
+
+        assert!(text.contains("  zpr-1  in review  "), "{text}");
+        assert!(text.contains("  zpr-2  in review  "), "{text}");
+        assert!(text.contains("  lh-42  idle  "), "{text}");
+    }
+
+    #[test]
+    fn a_member_in_review_reads_working_while_herdr_shows_it_working_then_in_review_again() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        started_then_done(m, "zpr-1");
+        let herdr = herdr();
+
+        herdr.set_status("zpr-1", AgentStatus::Working);
+        let text = status_text(&herdr, &ledger(), m);
+        assert!(text.contains("  zpr-1  working  "), "{text}");
+
+        herdr.set_status("zpr-1", AgentStatus::Idle);
+        let text = status_text(&herdr, &ledger(), m);
+        assert!(text.contains("  zpr-1  in review  "), "{text}");
+    }
+
+    #[test]
+    fn a_restart_or_revive_after_the_done_report_clears_in_review_until_it_reports_done_again() {
+        for resumed in [false, true] {
+            let mailboxes = tempfile::tempdir().unwrap();
+            let m = mailboxes.path();
+            started_then_done(m, "zpr-1");
+            post(m, "zpr-1", "2026-11-25T11:30:00Z", Body::Start { resumed });
+            let herdr = herdr();
+            herdr.set_status("zpr-1", AgentStatus::Done);
+
+            let text = status_text(&herdr, &ledger(), m);
+            assert!(
+                text.contains("  zpr-1  done  "),
+                "resumed {resumed}: {text}"
+            );
+
+            let done = Body::Done {
+                text: "PR #9 fixed".into(),
+            };
+            post(m, "zpr-1", "2026-11-25T11:45:00Z", done);
+            let text = status_text(&herdr, &ledger(), m);
+            assert!(
+                text.contains("  zpr-1  in review  "),
+                "resumed {resumed}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn leads_and_slotless_members_that_reported_done_read_herdrs_status() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        let mut ledger = ledger();
+        let mut lead = entry("lead-prs", Some("prs"), "lead-prs");
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        ledger.0.get_mut("zpr-1").unwrap().no_slot = true;
+        ledger.0.get_mut("zpr-2").unwrap().attended = Some(Default::default());
+        for name in ["lead-prs", "zpr-1", "zpr-2", "lh-42"] {
+            started_then_done(m, name);
+        }
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("lead-prs"), "w1:plead-prs", AgentStatus::Done))
+            .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", AgentStatus::Idle))
+            .with_raw_agent(agent(Some("zpr-2"), "w1:pzpr-2", AgentStatus::Done))
+            .with_raw_agent(agent(Some("lh-42"), "w1:plh-42", AgentStatus::Idle));
+
+        let text = status_text(&herdr, &ledger, m);
+
+        let status_of = |name: &str| {
+            let line = text.lines().find(|l| l.trim_start().starts_with(name));
+            line.unwrap()
+                .split("  ")
+                .filter(|c| !c.is_empty())
+                .nth(1)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        assert_eq!(status_of("lead-prs (lead)"), "done", "{text}");
+        assert_eq!(status_of("zpr-1"), "idle", "{text}");
+        assert_eq!(status_of("zpr-2 (attended)"), "done", "{text}");
+        assert_eq!(status_of("lh-42"), "in review", "{text}");
+    }
+
+    #[test]
+    fn a_member_in_review_sorts_where_a_done_member_does_and_json_marks_it() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        let mut ledger = ledger();
+        for name in ["prs-a", "prs-b", "prs-c"] {
+            let e = entry(name, Some("prs"), name);
+            ledger.0.insert(e.name.clone(), e);
+        }
+        started_then_done(m, "prs-c");
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", AgentStatus::Working))
+            .with_raw_agent(agent(Some("zpr-2"), "w1:pzpr-2", AgentStatus::Done))
+            .with_raw_agent(agent(Some("prs-a"), "w1:pprs-a", AgentStatus::Idle))
+            .with_raw_agent(agent(Some("prs-b"), "w1:pprs-b", AgentStatus::Blocked))
+            .with_raw_agent(agent(Some("prs-c"), "w1:pprs-c", AgentStatus::Idle));
+        let mailboxes = Subagents {
+            mailboxes: m,
+            now: humantime::parse_rfc3339("2026-11-25T12:00:00Z").unwrap(),
+        };
+        let json = |format| {
+            let options = Options::default();
+            let out = status(
+                &herdr,
+                &ledger,
+                &not_paused(),
+                None,
+                options,
+                format,
+                Some(&mailboxes),
+            );
+            out.unwrap().stdout
+        };
+
+        let json: serde_json::Value = serde_json::from_str(&json(Format::Json)).unwrap();
+        let members = json["herds"][0]["members"].as_array().unwrap();
+        let order: Vec<_> = members
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(order, ["prs-b", "prs-c", "zpr-2", "prs-a", "zpr-1"]);
+        assert_eq!(members[1]["in_review"], true);
+        assert_eq!(members[1]["status"], "idle");
+        assert_eq!(members[2].get("in_review"), None);
     }
 
     #[test]

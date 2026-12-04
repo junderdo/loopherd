@@ -206,6 +206,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D197](decisions/D197.md) | Amends D109. `Lock::wait` names the holders in the first two byte-identical `/proc/locks` listings in a row, or every pid any of five listings showed when none match, each once (LH-547). |
 | [D198](decisions/D198.md) | Extends D155 to workers. A sandboxed worker whose worktree is inside Claude Code's temp dir is refused under `require` (and in a `credentials` herd) and warned under `prefer`, at start and on run; `doctor` reports it as `herd <h> worker sandbox repo`; a worker's start warnings are noted in its mailbox (LH-551). |
 | [D199](decisions/D199.md) | Amends D143 and D156. A lead waits only while a mark names it; only its own pane per the ledger answers; a start clears its marks; marks are locked per pane and written atomically; the view's time in status ignores wait and stall minutes (LH-560). |
+| [D200](decisions/D200.md) | `status` and the view show a slotted worker whose latest `done` report follows its latest `start`, and that herdr shows idle or done, as `in review`, sorted and glyphed like `done`; JSON adds `in_review` and keeps herdr's status (LH-575). |
 
 ## Emerging model
 

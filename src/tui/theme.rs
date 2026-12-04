@@ -318,6 +318,7 @@ impl Theme {
                 SPINNER[frame % SPINNER.len()],
                 self.fg(self.colors().accent),
             ),
+            _ if member.in_review => ("✓", self.fg(self.colors().soft)),
             AgentStatus::Idle => ("○", self.fg(self.colors().soft)),
             AgentStatus::Done => ("✓", self.fg(self.colors().soft)),
             AgentStatus::Blocked => ("⚠", self.plain_fg(Color::Yellow)),
@@ -356,6 +357,7 @@ mod tests {
             subagents: vec![],
             stalled: None,
             waiting: None,
+            in_review: false,
         };
         let selected = theme.selected();
         let wordmark = theme.wordmark("ab");

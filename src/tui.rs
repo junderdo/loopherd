@@ -2350,6 +2350,49 @@ max = 3
     }
 
     #[test]
+    fn a_worker_that_reported_done_since_its_start_reads_in_review_where_done_would_sit() {
+        let mut ledger = ledger();
+        for name in ["d", "e"] {
+            let e = entry(name, Some("prs"));
+            ledger.0.insert(e.name.clone(), e);
+        }
+        let herdr = herdr()
+            .with_raw_agent(agent(Some("d"), "w1:pd", AgentStatus::Idle))
+            .with_raw_agent(agent(Some("e"), "w1:pe", AgentStatus::Idle));
+        let now = Instant::now();
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "d", done("PR #9 open"));
+        let mut app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        // Off the members, so no glyph takes the selection's colors.
+        press(&mut app, &[KeyCode::Down; 10], &herdr, &ledger);
+
+        let terminal = render_at(&app, now, 120, 30);
+        let shown = lines(&terminal);
+        let at = |name: &str| {
+            let pane = format!("w1:p{name}");
+            let row = shown.iter().position(|l| l.contains(&pane));
+            row.unwrap_or_else(|| panic!("{name} in {shown:#?}"))
+        };
+        let row = |name: &str| {
+            shown[at(name)]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(row("d").contains("✓ d in review -"), "{shown:#?}");
+        assert!(row("e").contains("○ e idle -"), "{shown:#?}");
+        assert!(row("b").contains("⚠ b blocked -"), "{shown:#?}");
+        assert!(at("b") < at("d") && at("d") < at("e") && at("e") < at("a"));
+        assert_eq!(glyph(&terminal, "d").fg, SOFT_VIOLET);
+
+        herdr.set_status("d", AgentStatus::Working);
+        refresh_with_mail(&mut app, &herdr, &ledger, mail.path(), now);
+        let shown = lines(&render_at(&app, now, 120, 30));
+        let d = shown.iter().find(|l| l.contains(" d ")).unwrap();
+        assert!(d.contains(" d     working "), "{shown:#?}");
+    }
+
+    #[test]
     fn the_working_spinner_advances_each_tick() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let app = app(&herdr, &ledger, now);
@@ -3666,7 +3709,7 @@ max = 3
         assert_eq!(
             shown[..9],
             [
-                "done for 3m",
+                "in review for 3m",
                 "feat · worker",
                 "branch feat/x",
                 worktree.as_str(),
