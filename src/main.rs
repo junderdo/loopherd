@@ -2551,7 +2551,14 @@ fn run_prompt_hook() -> Result<i32> {
         }
     }
     let mailboxes = ledger.reports_dir()?;
-    if let Err(e) = awaiting::prompted(&mailboxes, &pane, &input, SystemTime::now()) {
+    if let Err(e) = awaiting::prompted(
+        &ledger,
+        &mailboxes,
+        &pane,
+        &own_lineage(),
+        &input,
+        SystemTime::now(),
+    ) {
         eprintln!("loopherd prompt-hook: warning: answer the lead's wait: {e:#}");
     }
     pane_label::prompted(&CliHerdr, &mailboxes, &pane, &input)?;

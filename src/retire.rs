@@ -2255,6 +2255,12 @@ mod tests {
         std::fs::write(mailboxes.join(format!("{member}.merges.lock")), "").unwrap();
     }
 
+    fn marks_in(dir: &Path) -> Vec<String> {
+        let mut names = files_in(dir);
+        names.retain(|n| !n.ends_with(".lock"));
+        names
+    }
+
     fn files_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
@@ -2316,7 +2322,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(files_in(&mailboxes), [".awaiting-p-other"]);
+        assert_eq!(marks_in(&mailboxes), [".awaiting-p-other"]);
     }
 
     #[test]
@@ -2347,7 +2353,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(files_in(&mailboxes), [] as [String; 0]);
+        assert_eq!(marks_in(&mailboxes), [] as [String; 0]);
     }
 
     #[test]
