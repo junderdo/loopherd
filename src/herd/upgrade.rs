@@ -659,6 +659,11 @@ fn upgrade_herd(
                     for line in new.table.lines() {
                         writeln!(out, "  {line}")?;
                     }
+                    writeln!(
+                        out,
+                        "Or delete {} to have this change offered again.",
+                        path.display()
+                    )?;
                     ask(input, out, "Stop offering this?", false)?
                 } else {
                     let (was, now) = (doc.to_string(), after.to_string());
@@ -689,11 +694,17 @@ fn upgrade_herd(
                             add_template(doc, name, &new.table)?;
                             Ok(true)
                         });
-                        if let Err(e) = added {
-                            if let Some((path, _)) = &prompt {
-                                let _ = fs::remove_file(path);
-                            }
-                            return Err(e);
+                        if !matches!(added, Ok(true))
+                            && let Some((path, _)) = &prompt
+                        {
+                            let _ = fs::remove_file(path);
+                        }
+                        if !added? {
+                            writeln!(
+                                out,
+                                "Not applied: {} changed while the offer waited.",
+                                file.display()
+                            )?;
                         }
                         false
                     } else {
@@ -1403,6 +1414,7 @@ merge = false # the human merges
                  The template belongs in {file}:\n\
                  \x20 # Started live.\n  [template.grill]\n  params = [\"number\"]\n  attended = true\n  \
                  prompt_file = \"h-grill.md\"\n\
+                 Or delete {prompt} to have this change offered again.\n\
                  Stop offering this? [y/N] "
             )),
             "{printed}"
@@ -1412,6 +1424,56 @@ merge = false # the human merges
             fs::read_to_string(paths.herds.join("h-grill.md")).unwrap(),
             "mine\n"
         );
+    }
+
+    /// Runs an upgrade of h answering yes, with the herd file rewritten to
+    /// `meanwhile` while the grill's offer waits.
+    fn grill_applied_after(paths: &Paths, meanwhile: &str) -> Result<String> {
+        let file = paths.herds.join("h.toml");
+        let render = |herd: &str, template: &str| {
+            fs::write(&file, meanwhile).unwrap();
+            render(herd, template)
+        };
+        let running_leads = BTreeSet::new();
+        let mut input = "\n".as_bytes();
+        let how = Upgrade {
+            running_leads: &running_leads,
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: Some(&mut input),
+            render: &render,
+        };
+        let mut out = vec![];
+        upgrade(paths, Some("h"), how, &mut out)?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn a_grill_added_by_hand_while_the_offer_waits_leaves_no_prompt_behind() {
+        let (_dir, paths) = herds(GRILLLESS);
+        let by_hand = format!("{GRILLLESS}\n[template.grill]\nparams = []\nprompt = \"mine\"\n");
+
+        let printed = grill_applied_after(&paths, &by_hand).unwrap();
+
+        assert!(
+            printed.ends_with(&format!(
+                "Apply? [Y/n] Not applied: {} changed while the offer waited.\n",
+                paths.herds.join("h.toml").display()
+            )),
+            "{printed}"
+        );
+        assert_eq!(text(&paths), by_hand);
+        assert!(!paths.herds.join("h-grill.md").exists());
+    }
+
+    #[test]
+    fn a_grill_whose_herd_file_fails_to_edit_leaves_no_prompt_behind() {
+        let (_dir, paths) = herds(GRILLLESS);
+        let broken = format!("{GRILLLESS}[template.issue\n");
+
+        assert!(grill_applied_after(&paths, &broken).is_err());
+
+        assert_eq!(text(&paths), broken);
+        assert!(!paths.herds.join("h-grill.md").exists());
     }
 
     const UNROUTED: &str = "# Herd h\nrepo = \"/src/repo\"\n\n[queue]\ntemplate = \"issue\"\n\
