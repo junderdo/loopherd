@@ -51,6 +51,10 @@ per run, which relayed the probe's output (its per-target lines, or the
 traceback with `Exit code 1`); and the server's `.hits` files, which gained a
 line for each socket only at the control run's time.
 
+The unsandboxed baseline row isn't recorded: its output wasn't saved, and the
+`.hits` files hold no line from it, only the control run's. It rests on the
+prober's unrecorded observation.
+
 | Run | listed | unlisted | ssh agent |
 |---|---|---|---|
 | Unsandboxed baseline | connected | connected | connected |
@@ -72,10 +76,14 @@ probe didn't try them separately.
   (the same inode), so the npm run executed the native binary and the two
   installs are one test. The 2.1.330 package has no `vendor/seccomp/`
   directory; the native binary carries its own filter.
-- **D105's npm sentence is outdated as of 2.1.330.** D105 says an npm-installed
+- **D105's npm sentence was wrong when written.** D105 says an npm-installed
   Claude Code looks for `vendor/seccomp/<arch>/apply-seccomp` and runs without
-  blocking when it's missing. That doesn't hold for 2.1.330, whose npm package
-  ships the native binary, which blocks sockets without it.
+  blocking when it's missing. The npm package has run the native binary, which
+  blocks sockets without it, since 2.1.113: up to 2.1.112 the registry shows
+  `bin: cli.js`, no postinstall, and `vendor/seccomp/` in the tarball; from
+  2.1.113 on, `bin: bin/claude.exe`, `postinstall: node install.cjs`, and the
+  platform `optionalDependencies`. So the sentence was already wrong for the
+  2.1.329 D105 was written against.
 - Why a list can't work here: the filter denies `socket(AF_UNIX, ...)`, and a
   seccomp-bpf filter can't read the path in `connect`'s `sockaddr` (a
   user-memory pointer). The settings reference says the same ("the seccomp
