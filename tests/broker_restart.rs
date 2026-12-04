@@ -801,6 +801,8 @@ fn an_install_landing_while_the_new_image_starts_still_ends_with_the_newest_serv
     let installed = world.install();
     let _broker = world.broker_from(&installed);
     world.wait_until_runs(file_id(&installed));
+    // Held so the newest install can't reuse its inode and pass for it in the old record.
+    fs::hard_link(&installed, world.root.path().join("original")).unwrap();
     let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
     let first = world.root.path().join("first");
     // Copied by a child, as `install_from` does, so no fork holds it open for writing.
