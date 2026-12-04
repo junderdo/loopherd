@@ -197,7 +197,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D188](decisions/D188.md) | Amends D55. On `<herd> drained` a lead writes its handoff and reports `--kind handoff` before its done, without restarting; on `all drained` the shepherd writes its own handoff before telling the human; after `loopherd resume` the shepherd restarts a drained lead onto its handoff (LH-515). |
 | [D189](decisions/D189.md) | Amends D89 and D100. A lead's settings deny its file tools the entries of its worktree's `.claude` that the sandbox already mounts read-only (settings files, agents, skills, commands, hooks, workflows); under `auto`, only a classifier would otherwise gate them. Not all of `.claude`, since an Edit deny also binds Bash and would leave a refreshed checkout stale (LH-518). |
 | [D190](decisions/D190.md) | Amends D98. A broker leashed by `LOOPHERD_BROKER_LEASH_PID` stops as on retirement once that pid is gone; tests set it to their own pid, so a killed test's brokers, including ones `broker-restart` started, don't serve on (LH-516). |
-| [D191](decisions/D191.md) | Amends D150. The herdr plugin timeout keys on a controlling terminal (`/dev/tty` opens), not stdin; an update that doesn't move names a pinned ref and, for a checkout, a GitHub main behind it, ending on the by-hand reinstall (LH-530). |
+| [D192](decisions/D192.md) | Amends D150. The herdr plugin timeout keys on a controlling terminal (`/dev/tty` opens), not stdin; an update that doesn't move names a pinned ref and, for a checkout, a GitHub main behind it, ending on the by-hand reinstall (LH-530). |
 
 ## Emerging model
 
