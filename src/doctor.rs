@@ -227,11 +227,23 @@ fn lead_path_check(paths: &Paths, lead: &str) -> Option<Check> {
 /// Only ever warns: loopherd runs without its record; only update needs it.
 fn install_record_check(paths: &Paths) -> Check {
     let record = crate::update::record_path(paths.config_dir());
-    match record.exists() {
-        true => ok("install record", record.display().to_string()),
-        false => {
-            let (why, fix) = crate::update::no_record(&record);
-            warning("install record", why, fix)
+    if !record.exists() {
+        let (why, fix) = crate::update::no_record(&record);
+        return warning("install record", why, fix);
+    }
+    match crate::update::read_record(paths.config_dir()) {
+        Ok(_) => ok("install record", record.display().to_string()),
+        Err(e) => {
+            let (_, fix) = crate::update::no_record(&record);
+            warning(
+                "install record",
+                format!(
+                    "loopherd update can't read {}: {}",
+                    record.display(),
+                    e.root_cause().to_string().trim_end()
+                ),
+                fix,
+            )
         }
     }
 }
@@ -475,13 +487,18 @@ fn worker_guard_checks(paths: &Paths, herd: &str) -> Vec<Check> {
         "drop it (a sandboxed worker takes only {})",
         crate::sandbox::ALLOWED_ARGS
     );
+    // A credentials herd under prefer is invalid, so it needs hook as well, as feed says.
+    let hook = match crate::herd::guards_by_credentials(paths, herd).unwrap_or(false) {
+        true => format!("loopherd herd set {herd} lead.merge_guard '\"hook\"' and "),
+        false => String::new(),
+    };
     checks.extend(disallowed.into_iter().map(|line| match worker.sandbox {
         WorkerSandbox::Require => failure(
             &name,
             line,
             format!(
-                "{fix}, or loopherd herd set {herd} worker.sandbox '\"prefer\"' to start its \
-                 workers with it as a warning"
+                "{fix}, or {hook}loopherd herd set {herd} worker.sandbox '\"prefer\"' to start \
+                 its workers with it as a warning"
             ),
         ),
         _ => warning(&name, line, fix.clone()),
@@ -3380,6 +3397,38 @@ mod tests {
             .collect();
         assert_eq!(failed, ["herd off", "herd pre", "herd unset"]);
         assert!(!checks.iter().any(|c| c.name.ends_with(" workers")));
+    }
+
+    #[test]
+    fn a_credentials_herds_worker_args_under_require_name_the_switches_feed_names() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\nargs = [\"--add-dir\", \"/a\"]\n[template.t]\nparams = []\n\
+                 prompt = \"go\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n\
+                 [worker]\nsandbox = \"require\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        let problems = problems(&m, &herdr());
+
+        let allowed = crate::sandbox::ALLOWED_ARGS;
+        assert_eq!(
+            problems
+                .iter()
+                .filter(|p| p.contains("worker args"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            [format!(
+                "failure herd h worker args: --add-dir /a, from herd h's args; fix: drop it (a \
+                 sandboxed worker takes only {allowed}), or loopherd herd set h \
+                 lead.merge_guard '\"hook\"' and loopherd herd set h worker.sandbox \
+                 '\"prefer\"' to start its workers with it as a warning"
+            )]
+        );
     }
 
     #[test]

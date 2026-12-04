@@ -195,6 +195,28 @@ fn a_missing_install_record_warns_naming_both_installers() {
 }
 
 #[test]
+fn an_install_record_it_cant_parse_warns_naming_both_installers() {
+    let s = sandbox(Some("0.9.5"));
+    s.install_hooks();
+    let record = s.dir.path().join("config/install.toml");
+    fs::write(&record, "kind = \"release\"\ntag = \"v0.1").unwrap();
+    let out = s.doctor(&[]);
+    let said = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(
+        said.contains(&format!(
+            "warning install record: loopherd update can't read {}",
+            record.display()
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains("junderdo.dev/loopherd/install.sh | sh"),
+        "{said}"
+    );
+}
+
+#[test]
 fn missing_hooks_in_the_given_settings_fail_naming_install_hook_and_exit_1() {
     let s = sandbox(Some("0.9.5"));
     let out = s.doctor(&[]);
