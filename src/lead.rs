@@ -47,6 +47,8 @@ pub fn lead(
     // Before the sandbox, so its checks read the worktree's project settings.
     let worktree = worktree_path(&spawn_req.repo, &spawn_req.name);
     let fresh = !worktree.exists();
+    // Nothing records which attempt wrote a file, so one an earlier failed
+    // spawn kept counts as pre-existing here, and this attempt's failure keeps it too.
     let new_files: Vec<PathBuf> = sandbox::launch_files(paths, &spawn_req.name)
         .into_iter()
         .filter(|file| !file.exists())
@@ -127,9 +129,9 @@ struct Created {
     worktree: bool,
 }
 
-/// `err`, after removing what this call `new`ly made for a lead whose spawn
-/// failed. A lead the ledger recorded, or one live in this herdr, may run on
-/// them, so they stay, as they do when either can't say.
+/// `err`, after removing the launch files and worktree this call `new`ly made
+/// for a lead whose spawn failed. They stay while the ledger holds an unretired
+/// entry by its name or herdr lists an agent by it, or when either can't say.
 fn discard_unstarted(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
@@ -317,7 +319,7 @@ mod tests {
 
     use super::*;
     use crate::herd::Paths;
-    use crate::herdr::fake::FakeHerdr;
+    use crate::herdr::fake::{FakeHerdr, Startup};
     use crate::ledger::{AgentRecord, MemLedger, Role};
     use crate::sandbox::{Sockets, Unavailable};
     use crate::worktree::testing;
@@ -523,6 +525,37 @@ mod tests {
 
         assert!(result.is_err(), "its prompt found no agent");
         assert!(!ledger.0["lead-h"].retired);
+        for file in ["lead-h.lead.json", "lead-h.mcp.json", "lead-h.json"] {
+            let file = setup.root.join("config/sandbox").join(file);
+            assert!(file.exists(), "{} was removed", file.display());
+        }
+        assert!(setup.worktree().exists(), "its worktree was removed");
+    }
+
+    #[test]
+    fn a_failed_spawn_keeps_its_launch_files_and_worktree_while_herdr_cant_list_its_agents() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let herdr = std::sync::Arc::new_cyclic(|me: &std::sync::Weak<FakeHerdr>| {
+            let me = me.clone();
+            let mut herdr = herdr();
+            herdr.startup = Startup::Fails;
+            herdr.on_start = Some(Box::new(move || {
+                me.upgrade().unwrap().set_malformed(true);
+            }));
+            herdr
+        });
+        let mut ledger = MemLedger::default();
+
+        let result = lead(
+            &*herdr,
+            &mut ledger,
+            &setup.paths(),
+            &request(&[]),
+            Some("w1"),
+        );
+
+        assert!(result.is_err(), "its start failed");
+        assert!(!ledger.0.contains_key("lead-h"), "it was recorded");
         for file in ["lead-h.lead.json", "lead-h.mcp.json", "lead-h.json"] {
             let file = setup.root.join("config/sandbox").join(file);
             assert!(file.exists(), "{} was removed", file.display());
