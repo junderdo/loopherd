@@ -234,12 +234,18 @@ Init never launches an agent.
    minor, <k> nit`, plus the file's path. Its reply lands in your context
    and the file doesn't, so read the file only to forward findings, to
    gather minors and nits, or to write a merge question. Gather minors and
-   nits once, when the PR passes, when you write its merge or round-limit
-   question, or at merge if neither came first: from every round's review
-   file, not only the last one, into one follow-up and one nit comment,
-   each routed as below. First check for a follow-up citing PR <n> and a
-   nit comment on it: a restart before the handoff leaves no record of a
-   gathering. Later rounds don't repeat
+   nits once, at the first of: the PR passes, you write its merge
+   question, the human answers its round-limit question with merge as-is,
+   or it merges; when the human merges while a review is still running,
+   wait for that post-merge verification to finish, so its minors are
+   gathered too. Gather from every round's review file, not only the last
+   one, into one follow-up and one nit comment, each routed as below.
+   First check for everything an earlier gathering can leave: a follow-up
+   citing PR <n>, a question to the human listing its follow-up minors, its minors in the
+   member's next PR's scope, and a nit comment on it; file only what's
+   missing, since a restart before the handoff leaves no record of a
+   gathering.
+   Later rounds don't repeat
    earlier rounds' minors and nits, so a failed round's live only in its
    file. Your handoff records each PR whose minors and nits are gathered,
    so whoever picks it up doesn't refile them. Parallel reviews of one PR
@@ -285,11 +291,12 @@ Init never launches an agent.
    verifier at the merge commit in a detached worktree under the PR's
    directory, since reaping removes the member's. Last, on every merge,
    once the tracker, dependents, feed and any post-merge verification are
-   done: stop (TaskStop) every background shell or Monitor still running for
+   done: gather the PR's minors and nits if not yet gathered (see Verify),
+   stop (TaskStop) every background shell or Monitor still running for
    that PR's review, then `git worktree remove --force` each verify worktree
    under `<scratch>/pr<n>/`, then delete that directory. A shell left waiting
    on a file there never finishes and holds your stops open. Same for a PR
-   closed unmerged.
+   closed unmerged, except that it gathers nothing.
 6. **Triage** a herd running low on ready work (D60, D116). A lead's
    triage arrives as its `question`: relay it to the human. In an unled
    herd, act when `status` shows claimable at or below `low_at` (as
@@ -344,7 +351,9 @@ per session naming the file; fix it (`loopherd herds` validates both).
 
 Before handing off, a member that verifies PRs removes the `<scratch>/pr<n>/`
 directories of PRs that already merged or closed (see After merge): first
-stop (TaskStop) every background shell or Monitor still running for that PR's
+gather a merged PR's minors and nits if not yet gathered, once any
+post-merge verification finishes, then stop (TaskStop) every background
+shell or Monitor still running for that PR's
 review, then remove its worktrees and the directory. It also lists
 each one still in use by absolute path under State, naming each PR's
 current review file and whether its minors and nits are gathered. A
@@ -968,12 +977,17 @@ Shepherd section has the detail):
    `pass <head sha>: <m> minor, <k> nit` when nothing is blocking, else
    `fail <head sha>: <b> blocking, <m> minor, <k> nit`, plus the file's
    path. Read the file only to forward findings, to gather minors and nits,
-   or to write a merge question. Gather minors and nits once, when the PR
-   passes, when you write its merge or round-limit question, or at merge if
-   neither came first: from every round's review file, not only the last
-   one, into one follow-up and one PR comment marked non-blocking for the
-   nits. First check for a follow-up citing PR <n> and a nit comment on
-   it: a restart before the handoff leaves no record of a gathering. The
+   or to write a merge question. Gather minors and nits once, at the first
+   of: the PR passes, you write its merge question, the human answers its
+   round-limit question with merge as-is, or it merges; when the human
+   merges while a review is still running, wait for that post-merge
+   verification to finish, so its minors are gathered too. Gather from
+   every round's review file, not only the last one, into one follow-up
+   and one PR comment marked non-blocking for the nits. First check for
+   everything an earlier gathering can leave: a follow-up citing PR <n>, a
+   question to the human listing its follow-up minors, its minors in the member's next PR's
+   scope, and a nit comment on it; file only what's missing, since a restart
+   before the handoff leaves no record of a gathering. The
    follow-up goes where Review rounds says:
    one follow-up task per PR, or the member's next PR in the same card's
    stack; with `new_cards` off, a question to the human. Later rounds don't
@@ -1001,8 +1015,9 @@ Shepherd section has the detail):
    reaches your pane, and `status` shows `gate waiting <age>` on your row.
 5. **After merge** (`gh pr view <n> --json state`): close out the task in
    the tracker, unblock dependents, run `loopherd feed <herd>` (it runs
-   `after_merge`; do by hand what its note says didn't run), then stop
-   (TaskStop) every background shell or Monitor still running for that PR's
+   `after_merge`; do by hand what its note says didn't run), gather the
+   PR's minors and nits if not yet gathered, once any post-merge
+   verification finishes, then stop (TaskStop) every background shell or Monitor still running for that PR's
    review, `git worktree remove --force` each verify worktree under
    `<scratch>/pr<n>/`, and delete that directory.
 6. **Handoff:** write your handoff with `loopherd handoff <<'EOF'`, which
@@ -1202,13 +1217,18 @@ What differs from the shepherd:
   records why not"). It doesn't qualify if any criterion needs the
   human's decision, changes a decision's direction, or carries a finding
   the reviewer called out of scope or design. File any other follow-up as
-  with `follow_ups_ready` off. Gather minors and nits once, when the PR
-  passes, when you write its merge or round-limit question, or at merge if
-  neither came first: from every round's review file, not only the last
-  one, into one follow-up and one nit comment marked non-blocking; the
-  follow-up is routed as above, and nits are not tasks. First check for a
-  follow-up citing PR <n> and a nit comment on it: a restart before the
-  handoff leaves no record of a gathering. Later rounds don't repeat
+  with `follow_ups_ready` off. Gather minors and nits once, at the first
+  of: the PR passes, you write its merge question, the human answers its
+  round-limit question with merge as-is, or it merges; when the human
+  merges while a review is still running, wait for that post-merge
+  verification to finish, so its minors are gathered too. Gather from
+  every round's review file, not only the last one, into one follow-up
+  and one nit comment marked non-blocking; the follow-up is routed as
+  above, and nits are not tasks. First check for everything an earlier
+  gathering can leave: a follow-up citing PR <n>, a question to the human
+  listing its follow-up minors, its minors in the member's next PR's scope, and a nit comment
+  on it; file only what's missing, since a restart before the handoff leaves no
+  record of a gathering. Later rounds don't repeat
   earlier rounds' minors and
   nits, so a failed round's live only in its file. Your handoff records
   each PR whose minors and nits are gathered, so a restarted lead doesn't
