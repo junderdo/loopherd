@@ -5279,6 +5279,29 @@ mod tests {
         assert!(herdr.tabs().is_empty());
     }
 
+    #[test]
+    fn a_lead_s_add_won_t_reuse_a_worktree_only_an_earlier_run_of_its_herd_records() {
+        let world = World::new();
+        let (_root, repo) = branch_herd(&world);
+        let moved = checked_out(&repo, "moved");
+        let mut released = worker_at("b-moved", "h", &repo, &moved);
+        released.retired = true;
+        let mut current = worker_at("b-moved", "h", &repo, &checked_out(&repo, "now"));
+        current.earlier = vec![released];
+        world.add(current);
+        let serving = world.serve(FakeHerdr::new(&[("w1", "main")]));
+
+        let err = world.client().call(&add_branch("moved", true)).unwrap_err();
+
+        let why = format!(
+            "adding b-moved would reuse worktree {}, which no ledger entry of herd h records",
+            moved.display()
+        );
+        assert!(format!("{err:#}").ends_with(&why), "{err:#}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
     /// Herd h's retired `b-earlier` and herd g's live `g-shared` both record
     /// the worktree of branch `shared`, which feeding h would start.
     fn shared_with_g(world: &World, repo: &Path) -> PathBuf {
