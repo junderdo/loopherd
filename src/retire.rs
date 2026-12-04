@@ -320,7 +320,7 @@ pub fn retire_and_close(
 /// `state`, else the attended member's return pane, if the human is looking
 /// at its pane `pane_id`: a reap hours after the merge mustn't pull them off
 /// other work. When neither takes focus, herdr picks the next tab, and the
-/// last line warns why.
+/// last line warns why. A shepherd in another herdr is warned of either way.
 fn return_focus(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
@@ -337,13 +337,16 @@ fn return_focus(
         Err(e) => return vec![format!("warning: read the focused pane: {e:#}")],
     }
     let mut why = vec![];
+    let mut elsewhere = None;
     let shepherd = match live_shepherd(herdr, procs, state) {
         Ok(Live::Here(pane)) => Some(pane),
         Ok(Live::Elsewhere(place)) => {
-            why.push(format!(
+            let outside = format!(
                 "the shepherd runs outside this herdr, in pane {}",
                 place.pane
-            ));
+            );
+            elsewhere = Some(format!("warning: {outside}"));
+            why.push(outside);
             None
         }
         Ok(Live::Gone) => {
@@ -366,9 +369,13 @@ fn return_focus(
         }
         match herdr.focus(&pane) {
             Ok(()) => {
-                return failed
+                return elsewhere
                     .into_iter()
-                    .map(|(pane, e)| format!("warning: focus {pane}: {e}"))
+                    .chain(
+                        failed
+                            .into_iter()
+                            .map(|(pane, e)| format!("warning: focus {pane}: {e}")),
+                    )
                     .chain([format!("focused {pane}")])
                     .collect();
             }
@@ -1222,6 +1229,12 @@ mod tests {
             if return_pane_focuses {
                 assert_eq!(herdr.focused(), [pane, "w8:p8".to_string()]);
                 assert!(out.contains(&"focused w8:p8".to_string()), "{out:?}");
+                assert!(
+                    out.contains(
+                        &"warning: the shepherd runs outside this herdr, in pane w7:p7".to_string()
+                    ),
+                    "{out:?}"
+                );
             } else {
                 assert_eq!(herdr.focused(), [pane]);
                 let warning = out
