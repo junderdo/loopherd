@@ -301,7 +301,8 @@ fn judge(
         (None, Some(worktree)) => {
             let own = settings(paths, name, herd, worktree)?;
             // A worktree not yet checked out has no project settings to read.
-            let loosened = loosenings(&paths.home, worktree, &own);
+            let repo = herd::repo(paths, herd)?;
+            let loosened = loosenings(&paths.home, worktree, &repo, &own);
             let why = settings_loosen(&loosened);
             if !loosened.is_empty()
                 && let Some(refused) =
@@ -829,7 +830,7 @@ pub fn check_running(paths: &Paths, record: &AgentRecord) -> Result<(Option<Stri
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| json!({})),
         Err(_) => settings(paths, name, herd, worktree)?,
     };
-    let loosened = loosenings(&paths.home, worktree, &own);
+    let loosened = loosenings(&paths.home, worktree, &herd::repo(paths, herd)?, &own);
     let credentials = herd::guards_by_credentials(paths, herd)?;
     let refusal = |why: &str| loosened_refusal(name, herd, credentials, worker.sandbox, "run", why);
     if !disallowed.is_empty() {
@@ -1508,6 +1509,38 @@ mod tests {
                 local.display()
             )
         );
+    }
+
+    #[test]
+    fn a_common_git_dir_not_named_dot_git_names_no_main_checkout_settings() {
+        let h = herd_with_args("sandbox = \"require\"", "", "");
+        let worktree = worktree_of(&h);
+        let separate = h.repo.with_extension("git");
+        let admin = separate.join("worktrees/feat-x");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        let unrelated = separate
+            .parent()
+            .unwrap()
+            .join(".claude/settings.local.json");
+        std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        std::fs::write(&unrelated, r#"{"permissions": {"allow": ["Write"]}}"#).unwrap();
+
+        let launch = prepare(
+            &h.paths,
+            "w1",
+            &member(Some(&worktree)),
+            ArgsFrom::Fresh,
+            &blocked,
+        )
+        .unwrap();
+
+        assert_eq!(launch.warnings("w1"), Vec::<String>::new());
     }
 
     #[test]
