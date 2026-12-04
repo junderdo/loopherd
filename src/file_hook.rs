@@ -209,7 +209,8 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let sub = cwd.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
-        let climb = "../".repeat(sub.components().count());
+        // The target climbs from where sub really is, past any linked TMPDIR.
+        let climb = "../".repeat(std::fs::canonicalize(&sub).unwrap().components().count());
         let target = format!("{climb}proc/self/task/999999999/environ");
         std::os::unix::fs::symlink(target, sub.join("x")).unwrap();
 
