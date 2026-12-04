@@ -6734,12 +6734,8 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
              commits or edits to <path>\" >&2; false)) && `\nand end it, before any `# <reason>`, \
              with ` && git push -q origin HEAD:main`"
         ),
-        "- mark ready: `sed -i 's/^Status:.*/& ready-for-agent/' <path> && git commit -qm \
-         \"Mark <path> ready\" -- <path>`"
-            .into(),
-        "- close: `sed -i 's/^Status:.*/Status: closed/' <path> && git commit -qm \
-         \"Close <path>\" -- <path>  # <reason>`"
-            .into(),
+        "& ready-for-agent/' <path> && git commit -qm \"Mark <path> ready\" -- <path>`".into(),
+        "\\1 closed/' <path> && git commit -qm \"Close <path>\" -- <path>  # <reason>`".into(),
         "Never change a Status: line".into(),
     ] {
         assert!(
@@ -6794,106 +6790,141 @@ fn an_unknown_with_is_refused_before_anything_is_written() {
 
 #[test]
 fn on_a_terminal_init_asks_for_a_groom_template_and_enter_adds_it() {
-    let fixture = Fixture::new(&["acme"]);
+    for tracker in TRACKERS {
+        let fixture = Fixture::new(&["acme"]);
 
-    let out = fixture.init_on_terminal(&[], "\n");
+        let out = fixture.init_on_terminal(tracker, "acme/widgets");
 
-    assert_ok(&out);
-    let shown = text(&out.stdout);
-    assert!(
-        shown.contains(
-            "Add a groom template, to triage unready tasks when the herd runs low? [Y/n]: "
-        ),
-        "{shown}"
-    );
-    assert!(shown.contains("  groom   yes\r\n"), "{shown}");
-    assert_eq!(groom(&fixture)["slot"].as_bool(), Some(false));
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(
+            shown.contains(
+                "Add a groom template, to triage unready tasks when the herd runs low? [Y/n]: "
+            ),
+            "{tracker:?}: {shown}"
+        );
+        assert!(shown.contains("  groom   yes\r\n"), "{tracker:?}: {shown}");
+        assert_eq!(
+            groom(&fixture)["slot"].as_bool(),
+            Some(false),
+            "{tracker:?}"
+        );
+    }
 }
 
 #[test]
 fn on_a_terminal_answering_no_to_groom_writes_none() {
-    let fixture = Fixture::new(&["acme"]);
-    let typed = [
-        "", "",  // repo, herd name
-        "",  // tracker
-        "",  // owner/name
-        "",  // max
-        "",  // lead
-        "",  // merge_guard
-        "",  // context_limit
-        "",  // gh account
-        "",  // default branch
-        "n", // groom
-        "",  // wayfinding
-        "",  // grill-batch
-        "",  // confirm
-    ];
+    for tracker in TRACKERS {
+        let fixture = Fixture::new(&["acme"]);
 
-    let out = fixture.on_terminal(&["--check", "cargo test"], &(typed.join("\n") + "\n"));
+        let typed = [
+            "",
+            "",             // repo, herd name
+            "acme/widgets", // GitHub repo
+            "",             // max
+            "",             // lead
+            "",             // merge_guard
+            "",             // context_limit
+            "",             // gh account
+            "",             // default branch
+            "n",            // groom
+            "",             // wayfinding
+            "",             // grill-batch, or confirm
+            "",             // confirm
+        ];
 
-    assert_ok(&out);
-    assert!(
-        text(&out.stdout).contains("  groom   no\r\n"),
-        "{}",
-        text(&out.stdout)
-    );
-    assert!(herd_toml(&fixture)["template"].get("groom").is_none());
+        let out = fixture.on_terminal(
+            &[&["--check", "cargo test"], tracker].concat(),
+            &(typed.join("\n") + "\n"),
+        );
+
+        assert_ok(&out);
+        assert!(
+            text(&out.stdout).contains("  groom   no\r\n"),
+            "{tracker:?}: {}",
+            text(&out.stdout)
+        );
+        assert!(
+            herd_toml(&fixture)["template"].get("groom").is_none(),
+            "{tracker:?}"
+        );
+    }
 }
 
 #[test]
 fn on_a_terminal_with_groom_answers_the_question() {
-    let fixture = Fixture::new(&["acme"]);
+    for tracker in TRACKERS {
+        let fixture = Fixture::new(&["acme"]);
 
-    let out = fixture.init_on_terminal(&["--with", "groom"], "\n");
+        let out =
+            fixture.init_on_terminal(&[tracker, &["--with", "groom"]].concat(), "acme/widgets");
 
-    assert_ok(&out);
-    assert!(
-        !text(&out.stdout).contains("Add a groom template"),
-        "{}",
-        text(&out.stdout)
-    );
-    assert!(herd_toml(&fixture)["template"].get("groom").is_some());
+        assert_ok(&out);
+        assert!(
+            !text(&out.stdout).contains("Add a groom template"),
+            "{tracker:?}: {}",
+            text(&out.stdout)
+        );
+        assert!(
+            herd_toml(&fixture)["template"].get("groom").is_some(),
+            "{tracker:?}"
+        );
+    }
 }
 
 #[test]
 fn diff_reads_a_groom_template_back_and_shows_its_drift() {
-    let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&["--with", "groom"]));
-    assert_ok(&fixture.init(&["--diff"]));
-    let herd_file = fixture.herds().join("widgets.toml");
-    let edited = fs::read_to_string(&herd_file)
-        .unwrap()
-        .replace("worktree = \"groom-{herd}\"\n", "worktree = \"g\"\n");
-    fs::write(&herd_file, &edited).unwrap();
+    for tracker in TRACKERS {
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(&[tracker, &["--with", "groom"]].concat()));
+        assert_ok(&fixture.init(&["--diff"]));
+        let herd_file = fixture.herds().join("widgets.toml");
+        let edited = fs::read_to_string(&herd_file)
+            .unwrap()
+            .replace("worktree = \"groom-{herd}\"\n", "worktree = \"g\"\n");
+        fs::write(&herd_file, &edited).unwrap();
 
-    let out = fixture.init(&["--diff"]);
+        let out = fixture.init(&["--diff"]);
 
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    assert!(
-        text(&out.stdout).contains("\n-worktree = \"g\"\n+worktree = \"groom-{herd}\"\n"),
-        "{}",
-        text(&out.stdout)
-    );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{tracker:?}: {}",
+            text(&out.stderr)
+        );
+        assert!(
+            text(&out.stdout).contains("\n-worktree = \"g\"\n+worktree = \"groom-{herd}\"\n"),
+            "{tracker:?}: {}",
+            text(&out.stdout)
+        );
+    }
 }
 
 #[test]
 fn diff_with_groom_shows_the_groom_template_init_would_add() {
-    let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&[]));
+    for tracker in TRACKERS {
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(tracker));
 
-    let out = fixture.init(&["--diff", "--with", "groom"]);
+        let out = fixture.init(&["--diff", "--with", "groom"]);
 
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    assert!(
-        text(&out.stdout).contains("\n+[template.groom]\n"),
-        "{}",
-        text(&out.stdout)
-    );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{tracker:?}: {}",
+            text(&out.stderr)
+        );
+        assert!(
+            text(&out.stdout).contains("\n+[template.groom]\n"),
+            "{tracker:?}: {}",
+            text(&out.stdout)
+        );
+    }
 }
 
-/// The local groom prompt's mark-ready line for `path`, with the prefix and
+/// The local groom prompt's `form` line for `path`, with the prefix and
 /// suffix it says every command takes.
-fn local_mark_ready(fixture: &Fixture, path: &str) -> String {
+fn local_groom_line(fixture: &Fixture, form: &str, path: &str) -> String {
     let prompt = groom(fixture)["prompt"].as_str().unwrap().to_string();
     let between = |start: &str, end: &str| {
         let from = prompt
@@ -6904,8 +6935,9 @@ fn local_mark_ready(fixture: &Fixture, path: &str) -> String {
     };
     let prefix = between("Start each command with `", "`\n");
     let suffix = between("before any `# <reason>`, with `", "`");
-    let form = between("- mark ready: `", "`\n");
-    format!("{prefix}{form}{suffix}").replace("<path>", path)
+    let command = between(&format!("- {form}: `"), "`");
+    let command = command.split("  # <reason>").next().unwrap();
+    format!("{prefix}{command}{suffix}").replace("<path>", path)
 }
 
 fn origin_main(fixture: &Fixture) -> String {
@@ -6929,9 +6961,9 @@ fn run_batch_line(fixture: &Fixture, line: &str) -> Output {
     isolate_git_config(&mut command).output().unwrap()
 }
 
-fn local_groom_fixture() -> Fixture {
+fn local_groom_fixture(issues: &[(&str, &str)]) -> Fixture {
     let fixture = Fixture::new(&["acme"]);
-    fixture.push_local_issues_to_plain_origin(LOCAL_ISSUES);
+    fixture.push_local_issues_to_plain_origin(issues);
     fixture.fail_gh();
     git(
         &fixture.repo(),
@@ -6945,10 +6977,10 @@ const LOGIN: &str = ".scratch/auth/issues/01-login-form.md";
 
 #[test]
 fn a_local_mark_ready_line_on_a_clean_up_to_date_main_pushes_only_its_own_commit() {
-    let fixture = local_groom_fixture();
+    let fixture = local_groom_fixture(LOCAL_ISSUES);
     let before = origin_main(&fixture);
 
-    let out = run_batch_line(&fixture, &local_mark_ready(&fixture, LOGIN));
+    let out = run_batch_line(&fixture, &local_groom_line(&fixture, "mark ready", LOGIN));
 
     assert_ok(&out);
     assert_eq!(
@@ -6959,7 +6991,7 @@ fn a_local_mark_ready_line_on_a_clean_up_to_date_main_pushes_only_its_own_commit
 
 #[test]
 fn a_local_mark_ready_line_refuses_a_checkout_with_an_unpushed_commit() {
-    let fixture = local_groom_fixture();
+    let fixture = local_groom_fixture(LOCAL_ISSUES);
     fs::write(fixture.repo().join("wip.txt"), "wip\n").unwrap();
     git(&fixture.repo(), &["add", "wip.txt"]);
     git(
@@ -6976,7 +7008,7 @@ fn a_local_mark_ready_line_refuses_a_checkout_with_an_unpushed_commit() {
     );
     let before = origin_main(&fixture);
 
-    let out = run_batch_line(&fixture, &local_mark_ready(&fixture, LOGIN));
+    let out = run_batch_line(&fixture, &local_groom_line(&fixture, "mark ready", LOGIN));
 
     assert!(!out.status.success(), "{}", text(&out.stderr));
     assert!(
@@ -6989,13 +7021,13 @@ fn a_local_mark_ready_line_refuses_a_checkout_with_an_unpushed_commit() {
 
 #[test]
 fn a_local_mark_ready_line_refuses_an_issue_file_with_uncommitted_edits() {
-    let fixture = local_groom_fixture();
+    let fixture = local_groom_fixture(LOCAL_ISSUES);
     let issue = fixture.repo().join(LOGIN);
     let edited = fs::read_to_string(&issue).unwrap() + "my edit\n";
     fs::write(&issue, &edited).unwrap();
     let before = origin_main(&fixture);
 
-    let out = run_batch_line(&fixture, &local_mark_ready(&fixture, LOGIN));
+    let out = run_batch_line(&fixture, &local_groom_line(&fixture, "mark ready", LOGIN));
 
     assert!(!out.status.success(), "{}", text(&out.stderr));
     assert!(
@@ -7005,6 +7037,46 @@ fn a_local_mark_ready_line_refuses_an_issue_file_with_uncommitted_edits() {
     );
     assert_eq!(origin_main(&fixture), before);
     assert_eq!(fs::read_to_string(&issue).unwrap(), edited);
+}
+
+#[test]
+fn local_mark_ready_and_close_lines_rewrite_only_the_first_status_line_in_any_form_the_backlog_reads()
+ {
+    let bold = ".scratch/auth/issues/05-bold-status.md";
+    let two = ".scratch/auth/issues/06-two-statuses.md";
+    let issues = [
+        (bold, "# 05: Bold status\n\n**Status:** needs-triage\n"),
+        (
+            two,
+            "# 06: Two statuses\n\nstatus: needs-triage\n\nStatus: see above\n\n## Comments\n\nStatus: an old note\n",
+        ),
+    ];
+
+    for (form, bold_after, two_after) in [
+        (
+            "mark ready",
+            "# 05: Bold status\n\n**Status:** needs-triage ready-for-agent\n",
+            "# 06: Two statuses\n\nstatus: needs-triage ready-for-agent\n\nStatus: see above\n\n## Comments\n\nStatus: an old note\n",
+        ),
+        (
+            "close",
+            "# 05: Bold status\n\n**Status:** closed\n",
+            "# 06: Two statuses\n\nstatus: closed\n\nStatus: see above\n\n## Comments\n\nStatus: an old note\n",
+        ),
+    ] {
+        let fixture = local_groom_fixture(&issues);
+
+        for (path, after) in [(bold, bold_after), (two, two_after)] {
+            let out = run_batch_line(&fixture, &local_groom_line(&fixture, form, path));
+
+            assert_ok(&out);
+            assert_eq!(
+                fs::read_to_string(fixture.repo().join(path)).unwrap(),
+                after,
+                "{form} {path}"
+            );
+        }
+    }
 }
 
 const GROOM_EXPLANATION: &str = "A groomer triages unready tasks when the herd runs low, for you to approve.\r\n\

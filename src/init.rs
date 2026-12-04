@@ -177,9 +177,9 @@ const LOCAL_GROOM_FORMS: &str = "\
 Start each command with `cd @CHECKOUT@ && ([ \"$(git branch --show-current)\" = @BRANCH@ ] && git pull -q --ff-only origin @BRANCH@ && [ -z \"$(git rev-list origin/@BRANCH@..HEAD)\" ] && git diff --quiet HEAD -- <path> || (echo \"not run: check out @BRANCH@ with no unpushed commits or edits to <path>\" >&2; false)) && `
 and end it, before any `# <reason>`, with ` && git push -q origin HEAD:@BRANCH@`, so it commits only
 its own edit, on an up-to-date @BRANCH@ with nothing unpushed:
-- mark ready: `sed -i 's/^Status:.*/& @READY_FOR_AGENT@/' <path> && git commit -qm \"Mark <path> ready\" -- <path>`
+- mark ready: `sed -i -E -e '/^#+[ \\t]*comments[ \\t]*$/I,$b' -e '0,/^[ \\t*_]*status[ \\t*_]*:.*/I s//& @READY_FOR_AGENT@/' <path> && git commit -qm \"Mark <path> ready\" -- <path>`
 - needs spec: `(grep -q '^## Comments' <path> || printf '\\n## Comments\\n' >> <path>) && printf '\\n%s\\n' \"<what's missing>\" >> <path> && git commit -qm \"Comment on <path>\" -- <path>`
-- close: `sed -i 's/^Status:.*/Status: closed/' <path> && git commit -qm \"Close <path>\" -- <path>  # <reason>`";
+- close: `sed -i -E -e '/^#+[ \\t]*comments[ \\t]*$/I,$b' -e '0,/^([ \\t*_]*status[ \\t*_]*:[*_]*).*/I s//\\1 closed/' <path> && git commit -qm \"Close <path>\" -- <path>  # <reason>`";
 const LOCAL_GROOM_NEVER: &str = "Never change a Status: line, which marks a task ready, closes it and holds @NEEDS_INFO@ and\nblocked, and commit nothing.";
 const OTHER_GROOM_READ: &str = "with the tracker's own command (fill in)";
 const OTHER_GROOM_FORMS: &str = "\
