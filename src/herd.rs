@@ -287,8 +287,8 @@ const FEED_LOCK_GRACE: Duration = Duration::from_secs(1);
 /// the paused herds' files.
 #[derive(Debug, Clone)]
 pub struct Paths {
-    /// Looks up the environment variables that move the human's credentials;
-    /// this process's own under [`Paths::from_env`]; tests supply their own.
+    /// Looks up the environment variables that move the human's credentials
+    /// and Claude Code's temp dir; this process's own under [`Paths::from_env`]; tests supply their own.
     pub env: fn(&str) -> Option<std::ffi::OsString>,
     pub herds: PathBuf,
     pub home: PathBuf,

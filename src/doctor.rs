@@ -3792,6 +3792,76 @@ mod tests {
     }
 
     #[test]
+    fn a_leads_repo_inside_claudes_temp_dir_fails_under_require_and_warns_under_prefer() {
+        let mut m = machine(&ALL);
+        m.setup.as_mut().unwrap().paths.env = crate::test_fakes::claude_tmpdir_env(m.dir.path());
+        let root = m.dir.path().join(crate::test_fakes::claude_uid_dir());
+        let repo = root.join("proj");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let lead = |mode: &str| {
+            format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\nsandbox = \"{mode}\"\n",
+                repo.to_str().unwrap()
+            )
+        };
+        let exposed = format!(
+            "its worktree {} is inside {}, which Claude Code's sandbox opens to writes, so the \
+             herd's other worktrees and main checkout there are writable",
+            root.join("proj-worktrees/lead-h").display(),
+            root.display()
+        );
+
+        m.herd_file("h", &lead("require"));
+        assert_eq!(
+            problems(&m, &herdr()),
+            [format!(
+                "failure herd h sandbox repo: {exposed}; fix: move its repo out of it, or \
+                 loopherd herd set h lead.sandbox '\"prefer\"' to start its lead with it as a \
+                 warning"
+            )]
+        );
+
+        m.herd_file("h", &lead("prefer"));
+        let found = problems(&m, &herdr());
+        assert!(
+            found.contains(&format!(
+                "warning herd h sandbox repo: {exposed}; fix: move its repo out of it"
+            )),
+            "{found:?}"
+        );
+
+        // Its settings pin the temp dir its Claude uses, whatever doctor's shell has.
+        let settings = m.dir.path().join("config/sandbox/lead-h.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &settings,
+            r#"{"env": {"CLAUDE_CODE_TMPDIR": "/srv/elsewhere"}}"#,
+        )
+        .unwrap();
+        let found = problems(&m, &herdr());
+        assert!(
+            !found.iter().any(|p| p.contains("sandbox repo")),
+            "{found:?}"
+        );
+
+        // A pinned base too long for its commands' temp dir opens the pinned OS one too.
+        let long = "/srv/a-claude-code-temp-dir-too-long-for-commands";
+        let os = m.dir.path().display().to_string();
+        std::fs::write(
+            &settings,
+            format!(r#"{{"env": {{"CLAUDE_CODE_TMPDIR": {long:?}, "TMPDIR": {os:?}}}}}"#),
+        )
+        .unwrap();
+        let found = problems(&m, &herdr());
+        assert!(
+            found.contains(&format!(
+                "warning herd h sandbox repo: {exposed}; fix: move its repo out of it"
+            )),
+            "{found:?}"
+        );
+    }
+
+    #[test]
     fn zero_byte_sandbox_placeholders_for_a_leads_settings_are_no_finding() {
         let m = machine(&ALL);
         let repo = m.herd("h");

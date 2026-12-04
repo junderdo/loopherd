@@ -601,7 +601,9 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   them as data, `--settings <file>` checks another settings file. Exits 0
   clean or warnings only, 1 on any failure, 2 when it couldn't run or
   `<herd>` is unknown (D63).
-- `loopherd status` lists members by herd with herdr's live status;
+- `loopherd status` lists members by herd with herdr's live status, except
+  that a worker whose latest report since its start is `done`, and that has
+  stopped, reads `in review` (D200);
   `--all` adds retired entries, each row's status reading `retired <time>`
   (a bare `retired` when the ledger has no time), and `--strays` lists live agents missing from the ledger. `--json` gives
   each member a `retired` field: its retirement time (`unknown` if the

@@ -48,6 +48,8 @@ for yourself. The herds run themselves in between.
   sandboxed lead, outside the sandbox.
 - `watch` says when a member has stalled: idle after a paused stop for
   `stalled_after` minutes (30 by default).
+- `status` and the view show a worker that reported `done` and has stopped
+  as `in review`, not herdr's `done`.
 
 ## Requirements
 
