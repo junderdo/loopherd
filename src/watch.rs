@@ -689,16 +689,16 @@ impl Stalls<'_> {
                 continue;
             };
             let name = &member.name;
-            if member.lead && lead_watch_running(self.dir, name).unwrap_or(false) {
-                fired.end_stall(name)?;
-                continue;
-            }
             let busy_at = self.busy_at.get(name).copied();
             let Ok(parked) = stall::parked(self.dir, name, member.status, busy_at, self.now) else {
                 continue;
             };
+            let parked = parked.filter(|p| p.idle >= after(herd));
+            // Probed only now: a watch starting while the probe holds its lock fails.
+            let watching = || lead_watch_running(self.dir, name).unwrap_or(false);
+            let parked = parked.filter(|_| !(member.lead && watching()));
             let prefix = stall_prefix(name);
-            let event = parked.filter(|p| p.idle >= after(herd)).map(|p| Event {
+            let event = parked.map(|p| Event {
                 key: format!("{prefix}{}", p.stop_at),
                 line: format!(
                     "{name} {}  paused {}m: {}",
@@ -7093,6 +7093,23 @@ mod tests {
 
     #[test]
     fn a_report_after_the_paused_stop_means_no_stall() {
+        let world = parked();
+        put_at(
+            &world.reports(),
+            "lh-1",
+            "2026-11-01T09:10:00Z",
+            Body::report(Kind::Done, "shipped"),
+        );
+
+        assert_eq!(
+            world.lead_once_at("2026-11-01T10:00:00Z").unwrap(),
+            ["lh-1 done 2026-11-01 09:10 UTC shipped"]
+        );
+        assert_eq!(world.lead_once_at("2026-11-01T11:00:00Z"), None);
+    }
+
+    #[test]
+    fn a_finishing_stop_after_the_paused_stop_means_no_stall() {
         let world = parked();
         put_at(&world.reports(), "lh-1", "2026-11-01T09:10:00Z", stop(0, 0));
 
