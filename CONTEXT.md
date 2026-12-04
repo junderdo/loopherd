@@ -34,13 +34,18 @@ _Avoid_: proxy, daemon
 
 **Member**:
 An agent session that loopherd started and tracks, each with its own terminal
-pane, worktree and branch. A member is either a worker or a lead. It usually
-belongs to a herd but doesn't have to.
+pane, worktree and branch. A member is a worker, a lead or an attended
+member. It usually belongs to a herd but doesn't have to.
 _Avoid_: agent (too broad)
 
 **Worker**:
 A member doing one task from its herd's queue. It reports to its herd's lead, or
 to the shepherd if the herd has no lead.
+
+**Attended member**:
+A member the shepherd starts with `add` for the human, tied to a card, such as
+a grill; the human works in its pane. loopherd tracks it only so its merge
+reaches the herd's watch: it holds no slot, and feed never starts one (D112).
 
 **Subagent**:
 A short-lived helper an agent launches inside its own session, such as a builder,
@@ -75,8 +80,9 @@ document, not a feature.
 **Grilling**:
 Questioning the human about a plan until the open questions are settled. A
 grill, an attended member in its own pane, runs it live, one question at a
-time or as one batch the human accepts or overrides; a batch grill can also
-run unattended and post its batch on the card. The shepherd starts and closes
+time or as one batch the human accepts or overrides. A `grill-batch`, an
+ordinary member a feed starts, runs it unattended and posts its batch on the
+card for the human to answer there. The shepherd starts and closes
 out a grill but never grills in its own pane. Grilling always needs the
 human's answers.
 

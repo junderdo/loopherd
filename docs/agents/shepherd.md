@@ -206,7 +206,7 @@ branch.
 - **On your watch's `grill-<n> merged`** with no line from the grill, or the
   human reports the merge with no line from the grill or note from the lead:
   find the branch in grill-<n>'s row under
-  loopherd-cards in `loopherd status` (or `git worktree list | grep LH-<n>`) and
+  loopherd-cards in `loopherd status` (or `git worktree list | grep "/LH-<n>-"`) and
   its PR with
   `GH_TOKEN=$(gh auth token --user junderdo) gh pr list --head <branch> --state all`.
   Check `gh pr view <pr> --json state` (as junderdo) reads MERGED, then move
