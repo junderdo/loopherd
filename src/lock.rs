@@ -73,8 +73,8 @@ fn try_flock(file: &File) -> io::Result<bool> {
     }
 }
 
-/// The most times [`held_by`] reads `/proc/locks` looking for two reads in a
-/// row that agree on the holders, since a listing past a page isn't one snapshot.
+/// The most times [`held_by`] reads `/proc/locks` looking for two listings in
+/// a row that match, since a listing past a page isn't one snapshot.
 #[cfg(target_os = "linux")]
 const PROC_LOCKS_READS: usize = 5;
 
@@ -99,7 +99,7 @@ fn read_listing(mut source: impl io::Read) -> io::Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn held_by(file: &File, mut proc_locks: impl FnMut() -> io::Result<String>) -> String {
+fn held_by(file: &File, proc_locks: impl FnMut() -> io::Result<String>) -> String {
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = file.metadata() else {
         return "; holder unknown".to_string();
@@ -111,24 +111,23 @@ fn held_by(file: &File, mut proc_locks: impl FnMut() -> io::Result<String>) -> S
         libc::minor(dev),
         meta.ino()
     );
-    let listed = agreed_holders(|| proc_locks().map(|locks| holders(&locks, &id)));
-    named(listed, meta.ino())
+    named(agreed_holders(proc_locks, &id), meta.ino())
 }
 
-/// The holders two reads in a row agree on. A read that skipped the holder's
-/// line disagrees with one that didn't; reads that never agree within
-/// [`PROC_LOCKS_READS`] yield every pid any of them listed.
+/// The holders of `id` in the first two listings in a row that match byte for
+/// byte, or every pid any listing named when none match within
+/// [`PROC_LOCKS_READS`]. Two matching listings can't have both skipped a line.
 #[cfg(target_os = "linux")]
-fn agreed_holders(mut read: impl FnMut() -> io::Result<Vec<u32>>) -> io::Result<Vec<u32>> {
+fn agreed_holders(mut read: impl FnMut() -> io::Result<String>, id: &str) -> io::Result<Vec<u32>> {
     let mut seen = std::collections::BTreeSet::new();
-    let mut last = None;
+    let mut last: Option<String> = None;
     for _ in 0..PROC_LOCKS_READS {
-        let pids = read()?;
-        if last.as_ref() == Some(&pids) {
-            return Ok(pids);
+        let listing = read()?;
+        if last.as_ref() == Some(&listing) {
+            return Ok(holders(&listing, id));
         }
-        seen.extend(pids.iter().copied());
-        last = Some(pids);
+        seen.extend(holders(&listing, id));
+        last = Some(listing);
     }
     Ok(seen.into_iter().collect())
 }
@@ -290,39 +289,84 @@ mod tests {
         let (dev, ino) = (meta.dev(), meta.ino());
         let id = format!("{:02x}:{:02x}:{ino}", libc::major(dev), libc::minor(dev));
         let held = format!("1: FLOCK  ADVISORY  WRITE 4242 {id} 0 EOF\n");
-        let mut reads = vec![String::new(), held.clone(), held].into_iter();
 
-        let found = held_by(&file, || Ok(reads.next().unwrap()));
+        let found = held_by(&file, serve(vec![String::new(), held]));
 
         assert_eq!(found, " by pid 4242");
     }
 
+    /// Serves `reads` in order, then repeats the last, as a listing that settles.
+    fn serve(reads: Vec<String>) -> impl FnMut() -> io::Result<String> {
+        let mut reads = reads.into_iter();
+        let mut last = String::new();
+        move || {
+            if let Some(read) = reads.next() {
+                last = read;
+            }
+            Ok(last.clone())
+        }
+    }
+
+    /// A `/proc/locks` listing: a lock on an unrelated inode for each of
+    /// `others`, then a flock on 08:20:77 by each of `holders`.
+    fn listing(others: &[u32], holders: &[u32]) -> String {
+        let others = others
+            .iter()
+            .map(|pid| format!("1: POSIX  ADVISORY  WRITE {pid} 08:20:1 0 EOF\n"));
+        let holders = holders
+            .iter()
+            .map(|pid| format!("2: FLOCK  ADVISORY  WRITE {pid} 08:20:77 0 EOF\n"));
+        others.chain(holders).collect()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn holders_are_taken_from_the_first_two_reads_in_a_row_that_agree() {
-        let mut reads = vec![vec![], vec![7], vec![], vec![7], vec![7], vec![9]].into_iter();
+    fn a_holder_seen_once_is_named_though_later_reads_skip_it() {
+        let reads = vec![
+            listing(&[1], &[7]),
+            listing(&[2], &[]),
+            listing(&[3], &[]),
+            listing(&[4], &[]),
+            listing(&[5], &[]),
+        ];
 
-        let agreed = agreed_holders(|| Ok(reads.next().unwrap()));
+        let agreed = agreed_holders(serve(reads), "08:20:77");
 
         assert_eq!(agreed.unwrap(), [7]);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn two_empty_reads_in_a_row_agree_the_holder_is_gone() {
-        let mut reads = vec![vec![7], vec![], vec![]].into_iter();
+    fn a_holder_skipped_by_two_reads_is_named_once_the_listing_settles() {
+        let reads = vec![listing(&[1], &[]), listing(&[2], &[]), listing(&[3], &[7])];
 
-        let agreed = agreed_holders(|| Ok(reads.next().unwrap()));
+        let agreed = agreed_holders(serve(reads), "08:20:77");
+
+        assert_eq!(agreed.unwrap(), [7]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_matching_listings_without_the_holder_say_it_let_go() {
+        let reads = vec![listing(&[1], &[7]), listing(&[1], &[]), listing(&[1], &[])];
+
+        let agreed = agreed_holders(serve(reads), "08:20:77");
 
         assert_eq!(agreed.unwrap(), Vec::<u32>::new());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn reads_that_never_agree_name_every_pid_any_of_them_listed() {
-        let mut reads = vec![vec![], vec![8], vec![], vec![7], vec![]].into_iter();
+    fn listings_that_never_match_name_every_pid_any_of_them_listed() {
+        let reads = vec![
+            listing(&[1], &[]),
+            listing(&[2], &[8]),
+            listing(&[3], &[]),
+            listing(&[4], &[7]),
+            listing(&[5], &[]),
+        ];
 
-        let agreed = agreed_holders(|| Ok(reads.next().unwrap()));
+        let agreed = agreed_holders(serve(reads), "08:20:77");
 
         assert_eq!(agreed.unwrap(), [7, 8]);
     }
