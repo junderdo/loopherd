@@ -193,6 +193,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D184](decisions/D184.md) | Amends D130. Minors and nits are gathered at the first of pass, merge or round-limit question, or merge; before gathering, check the tracker and PR for an existing follow-up or nit comment; the shepherd's handoff records gathered state too; one nit comment per PR. |
 | [D185](decisions/D185.md) | Amends D122. A source update with nothing to pull says up to date before any refusal; `--check` names every refusal, the fast-forward one included; `scripts/install` records the kind and checkout right after replacing the binary, keeping only this checkout's commit, and the commit once hook and extras succeed (LH-524). |
 | [D186](decisions/D186.md) | Amends D124, D142. A broker re-execs with the environment it was started with, so no credentials outlive a herd leaving the guard; restart waiters are double-forked so no zombie outlives a move; the probe-to-exec gap after D142's dev/ino check is accepted (LH-490). |
+| [D187](decisions/D187.md) | Amends D55. On `<herd> drained` a lead writes its handoff and reports `--kind handoff` before its done, without restarting; on `all drained` the shepherd writes its own handoff before telling the human; after `loopherd resume` the shepherd restarts a drained lead onto its handoff (LH-515). |
 
 ## Emerging model
 

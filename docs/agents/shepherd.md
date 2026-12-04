@@ -286,6 +286,15 @@ may run a command it planted; loopherd's git for a herd's members
 doesn't (D89). Check a hand-spawned entry's `repo` in the ledger before
 `retire --close` or `release` on it.
 
+**A drained lead hands off** (D187). On `loopherd-cards drained` the lead
+writes its handoff, reports `--kind handoff` and then `done`, and stops
+without restarting itself; leave it stopped while the herd is paused. On
+`all drained`, write your own handoff before telling the human. After
+`loopherd resume loopherd-cards`, re-arm your watch and run `loopherd
+restart lead-loopherd-cards`, which starts it fresh on that handoff. A lead
+whose prompt predates this stops on `drained` without a handoff; restart
+refuses it, so `loopherd tell` it to re-arm instead.
+
 ## Notify
 
 The human's `[notify]` table in `~/.config/loopherd/config.toml` decides
