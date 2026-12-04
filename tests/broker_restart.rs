@@ -844,6 +844,39 @@ fn an_install_landing_while_the_new_image_starts_still_ends_with_the_newest_serv
 }
 
 #[test]
+fn an_install_replaced_during_its_check_is_followed_without_a_note() {
+    let world = World::new();
+    let installed = world.install();
+    let _broker = world.broker_from(&installed);
+    world.wait_until_runs(file_id(&installed));
+    let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
+    let replacing = world.root.path().join("replacing");
+    let part = installed.with_extension("part");
+    executable(
+        &replacing,
+        format!(
+            "#!/bin/sh\n\
+             cp {dev_build} {part} && mv {part} {installed}\n\
+             exec {dev_build} \"$@\"\n",
+            dev_build = dev_build.display(),
+            part = part.display(),
+            installed = installed.display(),
+        ),
+    );
+
+    let script = file_id(&world.install_from(&replacing));
+    let given_up = Instant::now() + Duration::from_secs(10);
+    while file_id(&installed) == script {
+        assert!(Instant::now() < given_up, "the install was never checked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    world.wait_until_runs(file_id(&installed));
+
+    assert_eq!(notes(&world), Vec::<String>::new());
+    assert_eq!(world.read_as_lead(), "served\n");
+}
+
+#[test]
 fn an_install_that_cant_serve_the_leads_config_is_noted_and_the_old_broker_serves_on() {
     let world = World::new();
     let installed = world.install();

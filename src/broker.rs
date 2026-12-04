@@ -1115,7 +1115,7 @@ impl Installs<'_> {
     /// Re-execs the loopherd on PATH when it is another file than this
     /// broker runs and not one that already failed to take over. Returns
     /// only when it didn't move, noting the lead's mailbox and returning the
-    /// install if it tried.
+    /// install if it tried, unless the install changed during its check.
     fn move_onto_newer(&mut self, paths: &Paths, lead: &str, lock: &Lock) -> Option<FileId> {
         self.looked = Instant::now();
         let exe = (self.follow.installed)()?;
@@ -1124,6 +1124,9 @@ impl Installs<'_> {
             return None;
         }
         let e = (self.follow.reexec)(&exe, lead, lock);
+        if e.is::<ChangedDuringCheck>() {
+            return None;
+        }
         self.failed = Some(file);
         let text = format!(
             "{lead}'s broker couldn't move onto the loopherd installed at {}, so it serves on \
@@ -2143,7 +2146,7 @@ pub fn reexec(
         return e;
     }
     let Some(file) = probed.filter(|&file| FileId::of(exe) == Some(file)) else {
-        return anyhow!("{} changed during its startup check", exe.display());
+        return ChangedDuringCheck(exe.to_path_buf()).into();
     };
     let fd = lock.as_raw_fd();
     // SAFETY: fcntl only changes close-on-exec on a descriptor `lock` keeps open.
@@ -2170,6 +2173,18 @@ pub fn reexec(
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     anyhow!(e).context(format!("exec {}", exe.display()))
 }
+
+/// An install replaced while it was probed, which the next look probes afresh.
+#[derive(Debug)]
+struct ChangedDuringCheck(PathBuf);
+
+impl std::fmt::Display for ChangedDuringCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} changed during its startup check", self.0.display())
+    }
+}
+
+impl std::error::Error for ChangedDuringCheck {}
 
 fn probe(exe: &Path, lead: &str) -> Result<()> {
     let mut child = std::process::Command::new(exe)
