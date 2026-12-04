@@ -1656,14 +1656,59 @@ mod tests {
 
     #[test]
     fn a_launch_flag_in_the_herds_args_and_the_command_line_is_dropped_from_both() {
+        let both = "give herd h a [lead].args without it, since its workers take the herd's \
+                    args too, and drop it from the command line";
+        for (herd_flag, command_line, why) in [
+            (
+                "\"--settings\", \"workers.json\"",
+                ["--settings", "mine.json"],
+                format!(
+                    "lead-h's args pass --settings, which its sandbox's settings file takes; \
+                     {both}, and put those settings in ~/.claude/settings.json"
+                ),
+            ),
+            (
+                "\"--mcp-config\", \"workers-mcp.json\"",
+                ["--mcp-config", "mine.json"],
+                format!(
+                    "lead-h's args pass --mcp-config, which its launch takes; {both}, and name \
+                     the servers it may use in [lead] mcp_servers"
+                ),
+            ),
+            (
+                "\"--strict-mcp-config\"",
+                ["--strict-mcp-config", "--verbose"],
+                format!(
+                    "lead-h's args pass --strict-mcp-config, which its launch takes; {both}, \
+                     and name the servers it may use in [lead] mcp_servers"
+                ),
+            ),
+        ] {
+            let setup = Setup::with_lead(PROMPT);
+            let file = setup.root.join("config/herds/h.toml");
+            let text = fs::read_to_string(&file).unwrap().replacen(
+                "args = [\"--model\", \"opus\"]",
+                &format!("args = [{herd_flag}]"),
+                1,
+            );
+            fs::write(&file, text).unwrap();
+
+            let err = dry_run(
+                &herdr(),
+                &MemLedger::default(),
+                &setup.paths(),
+                &request(&command_line),
+                Some("w1"),
+            )
+            .unwrap_err();
+
+            assert_eq!(format!("{err:#}"), format!("sandbox: {why}"));
+        }
+    }
+
+    #[test]
+    fn a_launch_flag_only_on_the_command_line_is_dropped_from_the_command_line() {
         let setup = Setup::with_lead(PROMPT);
-        let file = setup.root.join("config/herds/h.toml");
-        let text = fs::read_to_string(&file).unwrap().replacen(
-            "args = [\"--model\", \"opus\"]",
-            "args = [\"--mcp-config\", \"workers-mcp.json\"]",
-            1,
-        );
-        fs::write(&file, text).unwrap();
 
         let err = dry_run(
             &herdr(),
@@ -1676,9 +1721,8 @@ mod tests {
 
         assert_eq!(
             format!("{err:#}"),
-            "sandbox: lead-h's args pass --mcp-config, which its launch takes; give herd h a \
-             [lead].args without it, since its workers take the herd's args too, and drop it \
-             from the command line, and name the servers it may use in [lead] mcp_servers"
+            "sandbox: lead-h's args pass --mcp-config, which its launch takes; drop it from \
+             the command line, and name the servers it may use in [lead] mcp_servers"
         );
     }
 
