@@ -191,12 +191,24 @@ feeds, and its reap (`retire --close grill-<n>`) closes the grill's pane,
 worktree and branch before the grill runs its close-out. The lead then leaves
 you a note, `grill-<n> merged: LH-<n> closed out`, which your watch prints as
 `lead-loopherd-cards note …`; take that as the close-out and do nothing more.
+The grill moves its card to Review when it opens its PR, so the lead's
+heartbeat check of each Review card's PR finds the merge too when its watch
+missed it.
+
 The lead runs its own copy of its prompt
 (`~/.config/loopherd/herds/loopherd-cards-lead.md`), so once D145 lands, have
-the human carry its after-merge note sentence from
+the human carry two edits from
 [examples/loopherd-cards-lead.md](../examples/loopherd-cards-lead.md) into
-that copy by hand (a copy-over drops their local edits), then restart the
-lead. For an unled herd, close out either way below; feed's `after_merge` and
+that copy by hand (a copy-over drops their local edits): the "After-merge
+steps" paragraph, and item 3's `On <member> merged` sentence, which now
+points at it. A restart re-renders the prompt file, so then have the lead
+restart onto it:
+
+```bash
+loopherd tell lead-loopherd-cards "Your prompt file changed: stop every background shell and Monitor you started, write your handoff, report --kind handoff, then run loopherd restart --self."
+```
+
+For an unled herd, close out either way below; feed's `after_merge` and
 the reap (once the card is in Done) then close the grill's pane, worktree and
 branch.
 
@@ -220,7 +232,11 @@ branch.
   Done, the lead already did.
 
 Check grill-<n>'s row in `loopherd status` on each watch wake until one of
-these closes it out. Neither path needs the tab ID: the reap finds grill-<n>'s tab from its record.
+these closes it out. This fallback is best-effort in a led herd: your watch
+runs no member checks there (D72) and a reaped grill's `gone` prints
+nothing, so you see it only on your next wake for anything else, at the
+latest your watch's `--timeout 3600` exit, about an hour after the merge,
+unless the human reports it first. Neither path needs the tab ID: the reap finds grill-<n>'s tab from its record.
 If the PR reads anything but MERGED, close nothing out.
 
 Closing a grill tab by hand (`herdr tab close`) while the human is in it
