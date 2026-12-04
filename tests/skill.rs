@@ -927,3 +927,20 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
         );
     }
 }
+
+#[test]
+fn the_skill_gives_d178s_context_window_order() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
+    for wording in [
+        "never over 80% of the context window: that file's `context_windows.<model>` for the \
+         session's model, else its `context_window`, else the model's from loopherd's table of \
+         known models; a model not in the table gets 200000 and a `note` once per session",
+        "(`context_window`, `context_windows.<model>`, `default_context_limit`, `shepherd.context_limit`)",
+        "never over 80% of your context window, found the same way as a member's",
+    ] {
+        assert!(flat.contains(wording), "{wording}");
+    }
+    assert!(!flat.contains("1M for 4.7 and later"), "{flat}");
+}

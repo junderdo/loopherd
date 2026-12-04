@@ -329,13 +329,15 @@ handoff an older loopherd left flat at `handoffs/<name>.md` is still read,
 and moves to `handoffs/<name>/prev.md` once used. The
 limit is the template's or `[lead]`'s `context_limit`, else `default_context_limit` in
 `$LOOPHERD_CONFIG_DIR/config.toml`, else 250000, never over 80% of the
-context window: that file's `context_window` if set, else the session's
-model's (1M for 4.7 and later, else 200000). An unknown model gets 200000
-and a `note` once per session. A limit is tokens or a percentage of that
+context window: that file's `context_windows.<model>` for the session's
+model, else its `context_window`, else the model's from loopherd's table of
+known models; a model not in the table gets 200000 and a `note` once per
+session. Set `context_windows.<model>` to fix one model's window;
+`context_window` widens every model's. A limit is tokens or a percentage of that
 window (`context_limit = "65%"`). `loopherd setup --context` sets
 the three `config.toml` values and `loopherd config get|set|unset
-<key>` reads or writes one (`context_window`, `default_context_limit`,
-`shepherd.context_limit`); change them only when the human says so. A
+<key>` reads or writes one (`context_window`, `context_windows.<model>`,
+`default_context_limit`, `shepherd.context_limit`); change them only when the human says so. A
 broken `config.toml` or herd
 file falls back to 160000, and the hook leaves a `note` from the member once
 per session naming the file; fix it (`loopherd herds` validates both).
@@ -443,8 +445,8 @@ from no member's pane, each watch checks your Claude's context as it exits
 and, once per session past your limit, adds `shepherd handoff <n>k over
 <limit>k`. Your limit is `[shepherd] context_limit` in
 `$LOOPHERD_CONFIG_DIR/config.toml`, else that file's
-`default_context_limit`, else 250000, never over 80% of its
-`context_window`, else of your model's window. When the line comes:
+`default_context_limit`, else 250000, never over 80% of your
+context window, found the same way as a member's (see Handoffs). When the line comes:
 
 1. Handle the other lines it came with, but feed nothing new and don't
    re-arm the watch. Members and leads keep working; what they report
