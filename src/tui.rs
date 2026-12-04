@@ -3709,7 +3709,7 @@ max = 3
         assert_eq!(
             shown[..9],
             [
-                "in review for 3m",
+                "done for 3m",
                 "feat · worker",
                 "branch feat/x",
                 worktree.as_str(),

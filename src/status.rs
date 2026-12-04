@@ -343,18 +343,20 @@ fn mark_reviews(view: &mut View, entries: &BTreeMap<String, AgentRecord>, mailbo
     }
 }
 
-/// Whether `name`'s latest done report came after its latest start; an
-/// unreadable mailbox says no.
+/// Whether `name`'s latest report since its latest start is a done report;
+/// an unreadable mailbox says no.
 fn done_since_start(mailboxes: &Path, name: &str) -> bool {
-    let Ok((entries, _)) = crate::report::history(mailboxes, name) else {
+    let Ok((mut entries, _)) = crate::report::history(mailboxes, name) else {
         return false;
     };
+    // An older release may still append to the flat file, which reads first.
+    entries.sort_by(|a, b| a.at.cmp(&b.at));
     entries
         .iter()
         .rev()
-        .find_map(|e| match e.body {
-            Body::Done { .. } => Some(true),
-            Body::Start { .. } => Some(false),
+        .find_map(|e| match (&e.body, e.report()) {
+            (Body::Start { .. }, _) => Some(false),
+            (_, Some((kind, _))) => Some(kind == crate::report::Kind::Done),
             _ => None,
         })
         .unwrap_or(false)
@@ -1831,6 +1833,24 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 text.contains("  zpr-1  in review  "),
                 "resumed {resumed}: {text}"
             );
+        }
+    }
+
+    #[test]
+    fn any_report_after_the_done_report_ends_in_review() {
+        use crate::report::Kind;
+        for kind in [Kind::Question, Kind::Handoff, Kind::Gate, Kind::Note] {
+            let mailboxes = tempfile::tempdir().unwrap();
+            let m = mailboxes.path();
+            started_then_done(m, "zpr-1");
+            let later = Body::report(kind, "which base, main or next?");
+            post(m, "zpr-1", "2026-11-25T11:30:00Z", later);
+            let herdr = herdr();
+            herdr.set_status("zpr-1", AgentStatus::Idle);
+
+            let text = status_text(&herdr, &ledger(), m);
+
+            assert!(text.contains("  zpr-1  idle  "), "{kind:?}: {text}");
         }
     }
 
