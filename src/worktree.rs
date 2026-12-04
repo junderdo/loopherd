@@ -751,10 +751,10 @@ fn has_commit(repo: &Path, sha: &str) -> bool {
     git(repo, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok()
 }
 
-/// A commit merged with origin's default branch in a detached worktree.
+/// A commit merged with an origin branch in a detached worktree.
 pub struct Merged {
     pub path: PathBuf,
-    /// Origin's default branch, as `origin/<branch>`.
+    /// The branch merged in, as `origin/<branch>`: the one asked for, else origin's default.
     pub base: String,
     pub base_sha: String,
     /// The files a conflicting merge left unmerged; the worktree is then at `sha`.
@@ -772,11 +772,16 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
             let tip = origin_heads(repo)?
                 .into_iter()
                 .find(|(_, name)| name == branch)
-                .map(|(tip, _)| tip)
-                .filter(|tip| has_commit(repo, tip));
+                .map(|(tip, _)| tip);
             let Some(tip) = tip else {
-                bail!("refused: origin has no branch {branch} fetched here");
+                bail!("refused: origin has no branch {branch}");
             };
+            if !has_commit(repo, &tip) {
+                bail!(
+                    "refused: origin's {branch} is at {tip}, which isn't fetched here: \
+                     gate again if it moved since the fetch, else fetch it into this clone"
+                );
+            }
             (format!("origin/{branch}"), tip)
         }
         None => {
@@ -824,6 +829,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
         "--quiet",
         "--no-edit",
         "--no-gpg-sign",
+        "--no-verify-signatures",
         &base_sha,
     ];
     let merged = in_worktree(&merge);
@@ -3258,5 +3264,36 @@ mod tests {
         assert!(format!("{err:#}").contains("update-ref"), "{err:#}");
         assert!(has_branch(&repo, "feat/new"));
         assert_ne!(head_of(&repo, "feat/new"), checked);
+    }
+
+    #[test]
+    fn a_base_that_moved_since_the_fetch_isn_t_called_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let sha = head(&repo);
+        let seed = root.path().join("seed");
+        git_in(&seed, &["checkout", "--quiet", "feature/existing"]);
+        commit(&seed, "moved");
+        let origin = root.path().join("origin.git");
+        git_in(
+            &seed,
+            &[
+                "push",
+                "--quiet",
+                origin.to_str().unwrap(),
+                "feature/existing",
+            ],
+        );
+
+        let refused = merge_with_base(&repo, "gate", &sha, Some("feature/existing"))
+            .err()
+            .unwrap();
+
+        let refused = format!("{refused:#}");
+        assert!(!refused.contains("has no branch"), "{refused}");
+        assert!(
+            refused.contains("refused: origin's feature/existing is at"),
+            "{refused}"
+        );
     }
 }
