@@ -823,7 +823,7 @@ mod tests {
             settings["permissions"]["deny"]
                 .as_array_mut()
                 .unwrap()
-                .split_off(9),
+                .split_off(15),
         );
         if cfg!(target_os = "linux") {
             assert_eq!(
@@ -866,7 +866,13 @@ mod tests {
                     "deny": [
                         format!("Edit(/{root}/config/**)"),
                         "Edit(//home/me/.claude/**)",
-                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/**)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/settings.json)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/settings.local.json)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/agents/**)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/skills/**)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/commands/**)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/hooks/**)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/workflows/**)"),
                         format!("Edit(/{root}/state/reports/**)"),
                         format!("Edit(/{root}/state/paused/**)"),
                         format!("Edit(/{root}/state/shepherd.json)"),

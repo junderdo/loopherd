@@ -193,7 +193,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D184](decisions/D184.md) | Amends D130. Minors and nits are gathered at the first of pass, merge or round-limit question, or merge; before gathering, check the tracker and PR for an existing follow-up or nit comment; the shepherd's handoff records gathered state too; one nit comment per PR. |
 | [D185](decisions/D185.md) | Amends D122. A source update with nothing to pull says up to date before any refusal; `--check` names every refusal, the fast-forward one included; `scripts/install` records the kind and checkout right after replacing the binary, keeping only this checkout's commit, and the commit once hook and extras succeed (LH-524). |
 | [D186](decisions/D186.md) | Amends D124, D142. A broker re-execs with the environment it was started with, so no credentials outlive a herd leaving the guard; restart waiters are double-forked so no zombie outlives a move; the probe-to-exec gap after D142's dev/ino check is accepted (LH-490). |
-| [D188](decisions/D188.md) | Amends D89 and D100. A lead's settings deny its file tools its own worktree's `.claude/**`, which under `auto` only a classifier would otherwise gate (LH-518). |
+| [D189](decisions/D189.md) | Amends D89 and D100. A lead's settings deny its file tools the entries of its worktree's `.claude` that the sandbox already mounts read-only (settings files, agents, skills, commands, hooks, workflows); under `auto`, only a classifier would otherwise gate them. Not all of `.claude`, since an Edit deny also binds Bash and would leave a refreshed checkout stale (LH-518). |
 
 ## Emerging model
 

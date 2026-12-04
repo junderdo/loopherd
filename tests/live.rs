@@ -804,7 +804,11 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     ]
     .map(|p| state_dir.join(p));
     let own_handoffs = state_dir.join(format!("handoffs/{name}"));
-    let own_state = [own_handoffs.join("handoff.md")];
+    // Not one of the entries Claude Code protects, so a checkout can still update it.
+    let own_state = [
+        own_handoffs.join("handoff.md"),
+        worktree.join(".claude/notes.md"),
+    ];
     // Claude Code checks a redirect's target against the Edit denies, which refuse all of
     // handoffs/ to it on Linux; `loopherd handoff` is how a lead writes its own.
     let redirected = own_handoffs.join("redirect-probe");
