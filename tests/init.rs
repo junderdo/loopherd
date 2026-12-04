@@ -715,7 +715,14 @@ fn a_rerun_switches_a_leads_merge_guard_to_credentials_as_a_fresh_init_writes_it
 #[test]
 fn a_rerun_keeps_a_context_limit_a_later_config_put_over_the_cap() {
     let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&["--with", "wayfinding", "--with", "grill-batch"]));
+    assert_ok(&fixture.init(&[
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
     let file = fixture.herds().join("widgets.toml");
     let over = fs::read_to_string(&file).unwrap().replace(
         "[template.issue]\n",
@@ -2635,7 +2642,14 @@ fn on_a_terminal_flags_answer_their_questions() {
 #[test]
 fn on_a_terminal_a_rerun_entered_through_asks_each_setting_and_changes_nothing() {
     let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&["--with", "wayfinding", "--with", "grill-batch"]));
+    assert_ok(&fixture.init(&[
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
     let before = fixture.config_listing();
 
     let out = fixture.on_terminal(&[], &"\n".repeat(12));
@@ -2671,6 +2685,12 @@ fn without_locks(mut listing: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> 
     listing
 }
 
+/// `listing` without the `<file>.bak-<timestamp>` copies an upgrade makes.
+fn without_backups(mut listing: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> {
+    listing.retain(|(path, _)| !path.to_string_lossy().contains(".bak-"));
+    listing
+}
+
 /// The init flags for each tracker a re-run is tested on.
 const TRACKERS: [&[&str]; 3] = [
     &["--tracker", "github"],
@@ -2694,7 +2714,16 @@ impl Fixture {
             true => &[],
             false => &["--with", "grill-batch"],
         };
-        assert_ok(&fixture.init(&[tracker, &["--with", "wayfinding"], grill_batch].concat()));
+        assert_ok(
+            &fixture.init(
+                &[
+                    tracker,
+                    &["--with", "groom", "--with", "wayfinding"],
+                    grill_batch,
+                ]
+                .concat(),
+            ),
+        );
         fill_in_the_source(&fixture);
         fixture
     }
@@ -2750,6 +2779,8 @@ fn on_a_terminal_a_rerun_adds_a_lead_guarded_by_credentials_as_init_writes_one()
         "--merge-guard",
         "credentials",
         "--with",
+        "groom",
+        "--with",
         "wayfinding",
         "--with",
         "grill-batch",
@@ -2765,7 +2796,7 @@ fn on_a_terminal_a_rerun_adds_a_lead_guarded_by_credentials_as_init_writes_one()
         "credentials", // merge_guard
         "y",           // apply the lead
         "y",           // apply credentials
-        "",
+        "",            // groom
         "",
         "",
         "",
@@ -2774,7 +2805,10 @@ fn on_a_terminal_a_rerun_adds_a_lead_guarded_by_credentials_as_init_writes_one()
     let out = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));
 
     assert_ok(&out);
-    assert_eq!(without_locks(fixture.config_listing()), guarded);
+    assert_eq!(
+        without_backups(without_locks(fixture.config_listing())),
+        guarded
+    );
 }
 
 #[test]
@@ -2865,7 +2899,14 @@ fn a_rerun_of_an_invalid_herd_says_to_fix_it_first() {
 #[test]
 fn on_a_terminal_a_rerun_shows_a_changed_max_as_its_own_diff_and_applies_it_on_yes() {
     let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&["--with", "wayfinding", "--with", "grill-batch"]));
+    assert_ok(&fixture.init(&[
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
     let was = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
     let typed = [
         "",  // repo
@@ -2890,7 +2931,14 @@ fn on_a_terminal_a_rerun_shows_a_changed_max_as_its_own_diff_and_applies_it_on_y
 #[test]
 fn on_a_terminal_a_rerun_carries_a_changed_branch_into_the_herd_files_text() {
     let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&["--with", "wayfinding", "--with", "grill-batch"]));
+    assert_ok(&fixture.init(&[
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
     let herd_file = fixture.herds().join("widgets.toml");
     let lead_file = fixture.herds().join("widgets-lead.md");
     let (herd_was, lead_was) = (
@@ -3017,7 +3065,8 @@ fn on_a_terminal_a_rerun_adds_a_lead_as_init_writes_one() {
             "y", // lead
             "",  // merge_guard
             "y", // apply
-            "", "", "", "",
+            "",  // groom
+            "", "", "",
         ];
 
         let out = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));
@@ -3028,7 +3077,11 @@ fn on_a_terminal_a_rerun_adds_a_lead_as_init_writes_one() {
             "{tracker:?}: {}",
             text(&out.stdout)
         );
-        assert_eq!(without_locks(fixture.config_listing()), led, "{tracker:?}");
+        assert_eq!(
+            without_backups(without_locks(fixture.config_listing())),
+            led,
+            "{tracker:?}"
+        );
     }
 }
 
@@ -8067,7 +8120,14 @@ fn herd_upgrade_gives_a_herd_without_a_grill_the_one_init_writes_today() {
 #[test]
 fn herd_upgrade_without_a_terminal_lists_a_missing_grill_and_writes_nothing() {
     let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&["--with", "wayfinding", "--with", "grill-batch"]));
+    assert_ok(&fixture.init(&[
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
     assert_ok(&fixture.loopherd(&["herd", "unset", "widgets", "template.grill"]));
     let before = fixture.config_listing();
 
@@ -8087,9 +8147,9 @@ fn herd_upgrade_gives_a_herd_without_wayfinding_the_routing_and_template_init_wr
     // An other tracker's herd is invalid until its source is filled in, so upgrade skips it.
     for args in [&[][..], &["--tracker", "local"][..]] {
         let routed = Fixture::new(&["acme"]);
-        assert_ok(&routed.init(&[args, &["--with", "wayfinding"]].concat()));
+        assert_ok(&routed.init(&[args, &["--with", "groom", "--with", "wayfinding"]].concat()));
         let fixture = Fixture::new(&["acme"]);
-        assert_ok(&fixture.init(args));
+        assert_ok(&fixture.init(&[args, &["--with", "groom"]].concat()));
 
         // Takes wayfinding and declines the grill-batch offered after it.
         let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n")
@@ -8116,7 +8176,7 @@ fn herd_upgrade_gives_a_herd_without_wayfinding_the_routing_and_template_init_wr
 #[test]
 fn herd_upgrade_skips_wayfinding_over_a_source_the_human_edited() {
     let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&[]));
+    assert_ok(&fixture.init(&["--with", "groom"]));
     assert_ok(&fixture.loopherd(&["herd", "set", "widgets", "queue.source", "'echo'"]));
     let before = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
 
@@ -8471,7 +8531,14 @@ fn a_local_tracker_is_offered_no_grill_batch_and_upgrade_leaves_it_out() {
     let refused = Fixture::new(&["acme"]);
 
     let out = refused.init(&["--tracker", "local", "--with", "grill-batch"]);
-    assert_ok(&fixture.init(&["--tracker", "local", "--with", "wayfinding"]));
+    assert_ok(&fixture.init(&[
+        "--tracker",
+        "local",
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+    ]));
     let upgrade = fixture.loopherd(&["herd", "upgrade", "widgets"]);
 
     assert_eq!(out.status.code(), Some(1));
@@ -8692,9 +8759,16 @@ fn on_a_terminal_answering_no_to_grill_batch_writes_none() {
 #[test]
 fn herd_upgrade_gives_a_herd_without_grill_batch_the_routing_template_and_prompt_init_writes() {
     let routed = Fixture::new(&["acme"]);
-    assert_ok(&routed.init(&["--with", "wayfinding", "--with", "grill-batch"]));
+    assert_ok(&routed.init(&[
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
     let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&["--with", "wayfinding"]));
+    assert_ok(&fixture.init(&["--with", "groom", "--with", "wayfinding"]));
 
     let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
         return;
@@ -8714,4 +8788,59 @@ fn herd_upgrade_gives_a_herd_without_grill_batch_the_routing_template_and_prompt
     assert_eq!(routing(&fixture), routing(&routed), "{shown}");
     assert_eq!(grill_batch_prompt(&fixture), grill_batch_prompt(&routed));
     assert_ok(&fixture.loopherd(&["herds"]));
+}
+
+#[test]
+fn herd_upgrade_gives_a_herd_without_groom_the_one_init_with_groom_writes() {
+    // An other tracker's herd is invalid until its source is filled in, so upgrade skips it.
+    for args in [&[][..], &["--tracker", "local"][..]] {
+        let groomed = Fixture::new(&["acme"]);
+        assert_ok(&groomed.init(&[args, &["--with", "groom"]].concat()));
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(args));
+
+        // Takes groom and declines whatever is offered after it.
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\nn\n")
+        else {
+            return;
+        };
+
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(shown.contains("groom — Adds [template.groom]"), "{shown}");
+        assert!(shown.contains("+[template.groom]"), "{shown}");
+        let groom = |fixture: &Fixture| {
+            format!("{:?}", herd_toml(fixture)["template"]["groom"])
+                .replace(&fixture.root.path().display().to_string(), "<root>")
+        };
+        assert_eq!(groom(&fixture), groom(&groomed), "{args:?}\n{shown}");
+        assert_ok(&fixture.loopherd(&["herds"]));
+    }
+}
+
+#[test]
+fn a_no_to_groom_declines_it_and_upgrade_stops_offering_it() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "wayfinding", "--with", "grill-batch"]));
+    let listed = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "n\n") else {
+        return;
+    };
+
+    assert_ok(&listed);
+    assert!(
+        text(&listed.stdout).contains("widgets: 1 new feature: groom\n"),
+        "{}",
+        text(&listed.stdout)
+    );
+    assert_ok(&out);
+    let herd = herd_toml(&fixture);
+    assert!(herd["template"].get("groom").is_none());
+    assert_eq!(
+        herd["declined"].as_array().unwrap()[0].as_str(),
+        Some("groom")
+    );
+    let again = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+    assert_eq!(text(&again.stdout), "herd widgets is up to date\n");
 }
