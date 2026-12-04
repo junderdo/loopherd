@@ -214,7 +214,10 @@ fn beside(herdr: &dyn Herdr, pane: &str, side: Side, env: &[(&str, &str)]) -> Re
         share: SHARE,
         focus: off_screen,
     };
-    let env: Vec<_> = [(BESIDE, pane)].into_iter().chain(env.iter().copied()).collect();
+    let env: Vec<_> = [(BESIDE, pane)]
+        .into_iter()
+        .chain(env.iter().copied())
+        .collect();
     Ok(
         match (herdr.open_plugin_pane(VIEW, &placement, &env)?, off_screen) {
             (Landed::Unswapped(why), _) => How::Unswapped { why },

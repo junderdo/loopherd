@@ -47,30 +47,42 @@ pub fn forget(state: &Path, pane: &str) -> Result<()> {
     }
 }
 
-/// After a restart of the herdr at `socket`, reopens each view recorded on it
-/// whose pane herdr restored, closing that bare pane and splitting a new view
-/// off the pane it sat beside, on `layout`'s side. One line per view.
-pub fn reopen(herdr: &dyn Herdr, state: &Path, socket: &Path, layout: Layout) -> Vec<String> {
+/// When herdr at `socket` started after a restart, not after a live handoff,
+/// which `handed_off` says, asked only when a view is recorded on it: reopens
+/// each such view whose pane herdr restored, closing that bare pane and
+/// splitting a new view off the pane it sat beside, on `layout`'s side. One
+/// line per view.
+pub fn reopen(
+    herdr: &dyn Herdr,
+    state: &Path,
+    socket: &Path,
+    layout: Layout,
+    handed_off: &mut dyn FnMut() -> bool,
+) -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir(state)) else {
         return vec![];
     };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
     let mut lines = vec![];
+    let mut views = vec![];
     for path in paths {
-        let Some(view) = fs::read(&path)
+        match fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<OpenView>(&bytes).ok())
-        else {
-            lines.push(format!(
+        {
+            Some(view) if view.socket == socket => views.push((path, view)),
+            Some(_) => {}
+            None => lines.push(format!(
                 "warning: {} isn't a view record; left as it is",
                 path.display()
-            ));
-            continue;
-        };
-        if view.socket != socket {
-            continue;
+            )),
         }
+    }
+    if views.is_empty() || handed_off() {
+        return lines;
+    }
+    for (path, view) in views {
         // Read once: the reopened view records itself afresh.
         if let Err(e) = fs::remove_file(&path) {
             lines.push(format!("warning: remove {}: {e}", path.display()));
@@ -164,6 +176,7 @@ mod tests {
             state.path(),
             Path::new(FAKE_SOCKET),
             Layout::Stacked,
+            &mut || false,
         );
 
         assert!(!herdr.has_pane("w1:p2"), "{lines:?}");
@@ -179,7 +192,13 @@ mod tests {
     }
 
     fn reopen_here(herdr: &FakeHerdr, state: &Path) -> Vec<String> {
-        reopen(herdr, state, Path::new(FAKE_SOCKET), Layout::SideBySide)
+        reopen(
+            herdr,
+            state,
+            Path::new(FAKE_SOCKET),
+            Layout::SideBySide,
+            &mut || false,
+        )
     }
 
     #[test]
@@ -277,5 +296,44 @@ mod tests {
 
         assert!(herdr.plugin_panes().is_empty());
         assert!(path(state.path(), "w1:p2").exists());
+    }
+
+    #[test]
+    fn after_a_live_handoff_the_running_view_is_left_and_stays_recorded() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+
+        let lines = reopen(
+            &herdr,
+            state.path(),
+            Path::new(FAKE_SOCKET),
+            Layout::SideBySide,
+            &mut || true,
+        );
+
+        assert_eq!(lines, Vec::<String>::new());
+        assert!(herdr.has_pane("w1:p2"));
+        assert!(herdr.plugin_panes().is_empty());
+        assert!(path(state.path(), "w1:p2").exists());
+    }
+
+    #[test]
+    fn with_no_view_recorded_on_this_herdr_the_handoff_isnt_asked_about() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        let elsewhere = OpenView {
+            socket: PathBuf::from("/elsewhere.sock"),
+            ..view_in("w1:p2", "w1:p1")
+        };
+        record(state.path(), &elsewhere).unwrap();
+
+        reopen(
+            &herdr,
+            state.path(),
+            Path::new(FAKE_SOCKET),
+            Layout::SideBySide,
+            &mut || panic!("asked whether herdr handed off"),
+        );
     }
 }

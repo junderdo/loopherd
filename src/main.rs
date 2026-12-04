@@ -1336,12 +1336,15 @@ fn run_revive(dry_run: bool, name: Option<String>, startup: bool) -> Result<i32>
 fn reopen_views(state: &Path, socket: &Path) {
     let mut warnings = vec![];
     let server = std::os::unix::process::parent_id();
-    if revive::live_handoff(&CliHerdr, &process::ProcFs, server, &mut warnings) {
-        return;
-    }
     let layout = config_path().map_or(Default::default(), |c| config::view_layout(&c).0);
-    let lines = view_pane::restore::reopen(&CliHerdr, state, socket, layout);
-    for line in warnings.iter().map(|w| format!("warning: {w}")).chain(lines) {
+    let lines = view_pane::restore::reopen(&CliHerdr, state, socket, layout, &mut || {
+        revive::live_handoff(&CliHerdr, &process::ProcFs, server, &mut warnings)
+    });
+    for line in warnings
+        .iter()
+        .map(|w| format!("warning: {w}"))
+        .chain(lines)
+    {
         println!("{line}");
     }
 }

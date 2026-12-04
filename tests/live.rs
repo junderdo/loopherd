@@ -3390,7 +3390,10 @@ fn view_beside_the_shepherd(server: &IsolatedServer) -> (u32, String) {
 }
 
 fn pane_ids(server: &IsolatedServer) -> Vec<String> {
-    let mut ids: Vec<_> = panes_across(server).into_iter().map(|(id, ..)| id).collect();
+    let mut ids: Vec<_> = panes_across(server)
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect();
     ids.sort();
     ids
 }
