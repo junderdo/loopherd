@@ -2408,18 +2408,15 @@ fn warn_of_another_binary(
         true => on_path(exe, path),
         false => Some(exe.to_path_buf()),
     };
-    let Some(exe) = exe else {
-        return;
-    };
-    let runs = match recorded_binary(paths, lead) {
-        Some(b) if FileId::of(&exe).is_none_or(|file| file == b.file) => return,
-        Some(b) => format!(
+    let runs = match (recorded_binary(paths, lead), exe) {
+        (Some(b), Some(exe)) if FileId::of(&exe).is_some_and(|file| file != b.file) => format!(
             "runs {} ({}), not {}",
             b.path.display(),
             b.version,
             exe.display()
         ),
-        None => "records no binary, as a loopherd older than this one does".into(),
+        (Some(_), _) => return,
+        (None, _) => "records no binary, as a loopherd older than this one does".into(),
     };
     sink.err(&format!(
         "warning: pid {pid} took {lead}'s broker lock first and {runs}; run loopherd \
@@ -6577,6 +6574,29 @@ mod tests {
         );
 
         assert!(said.err.is_empty(), "{:?}", said.err);
+    }
+
+    #[test]
+    fn a_restart_from_a_bare_exe_name_path_lacks_still_warns_of_a_broker_that_records_no_binary() {
+        let world = World::new();
+        let empty = tempfile::tempdir().unwrap();
+
+        let said = restarted_from(
+            &world,
+            Path::new("loopherd"),
+            Some(empty.path().as_os_str()),
+            Started::Another(7),
+            None,
+        );
+
+        assert_eq!(
+            said.err,
+            [
+                "warning: pid 7 took lead-h's broker lock first and records no binary, as a \
+              loopherd older than this one does; run loopherd broker-restart lead-h again to \
+              replace it"
+            ]
+        );
     }
 
     #[test]
