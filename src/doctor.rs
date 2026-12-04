@@ -1008,20 +1008,26 @@ fn state_checks(
             .filter(|r| !r.retired && r.is_lead())
             .filter_map(|lead| lead_path_check(&setup.paths, &lead.name)),
     );
-    // A lead known to be on another herdr has its broker under that herdr's
-    // config dir; one whose herdr can't be told apart is checked, as revive starts it.
     let here = reached.as_ref().and_then(|(_, socket)| socket.as_deref());
-    let leads_here: Vec<&str> = members
+    let leads: Vec<_> = members
         .iter()
         .filter(|r| !r.retired && r.is_lead())
-        .filter(|lead| here.is_none_or(|here| !elsewhere(Some(here), lead)))
+        .collect();
+    // Only leads shown to be on this herdr count; with its socket unknown, a
+    // lead recorded on any socket can't be.
+    let notified: Vec<&str> = leads
+        .iter()
+        .filter(|lead| !elsewhere(here, lead))
         .map(|lead| lead.name.as_str())
         .collect();
-    checks.extend(lead_notify_check(&setup.paths, &leads_here));
+    checks.extend(lead_notify_check(&setup.paths, &notified));
+    // A lead known to be on another herdr has its broker under that herdr's
+    // config dir; one whose herdr can't be told apart is checked, as revive starts it.
     checks.extend(
-        leads_here
+        leads
             .iter()
-            .filter_map(|lead| broker_check(&setup.paths, lead, binary)),
+            .filter(|lead| here.is_none_or(|here| !elsewhere(Some(here), lead)))
+            .filter_map(|lead| broker_check(&setup.paths, &lead.name, binary)),
     );
     if let Some((herdr, socket)) = reached {
         let unretired: Vec<_> = members.iter().filter(|r| !r.retired).collect();
@@ -5004,6 +5010,14 @@ mod tests {
 
         assert_eq!(notify_warnings(&m, &here), warned("[notify] is off"));
 
+        let mut socketless = herdr();
+        socketless.socket = None;
+        assert_eq!(notify_warnings(&m, &socketless), warned("[notify] is off"));
+
+        let unreachable = herdr();
+        unreachable.set_unreachable(true);
+        assert_eq!(notify_warnings(&m, &unreachable), warned("[notify] is off"));
+
         std::fs::write(&config, format!("{CONFIG}[notify]\nenabled = false\n")).unwrap();
         assert_eq!(notify_warnings(&m, &here), warned("[notify] is off"));
 
@@ -5022,6 +5036,9 @@ mod tests {
             format!("{CONFIG}[notify]\nenabled = true\nkinds = ['question']\n"),
         )
         .unwrap();
+        assert_eq!(notify_warnings(&m, &here), Vec::<String>::new());
+
+        std::fs::write(&config, format!("{CONFIG}[notify]\nenabled = true\n")).unwrap();
         assert_eq!(notify_warnings(&m, &here), Vec::<String>::new());
     }
 
