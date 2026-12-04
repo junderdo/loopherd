@@ -687,9 +687,13 @@ fn upgrade_herd(
                         if let Some((path, text)) = &prompt {
                             write_new(path, text)?;
                         }
+                        let mut named = false;
                         let added = edit(paths, herd, |doc| {
                             // Added since it was read, by hand or another run.
                             if doc.get("template").and_then(|t| t.get(name)).is_some() {
+                                named = prompt
+                                    .as_ref()
+                                    .is_some_and(|(path, _)| names_prompt(doc, paths, path));
                                 return Ok(false);
                             }
                             if let Some(queue) = &new.queue {
@@ -702,6 +706,7 @@ fn upgrade_herd(
                             Ok(true)
                         });
                         if !matches!(added, Ok(true))
+                            && !named
                             && let Some((path, _)) = &prompt
                         {
                             let _ = fs::remove_file(path);
@@ -741,6 +746,21 @@ fn upgrade_herd(
         }
     }
     Ok(())
+}
+
+/// Whether the lead or a template of `doc` names `prompt` as its prompt file.
+fn names_prompt(doc: &DocumentMut, paths: &Paths, prompt: &Path) -> bool {
+    let templates = doc.get("template").and_then(Item::as_table_like);
+    let tables = templates
+        .into_iter()
+        .flat_map(|t| t.iter().map(|(_, item)| item))
+        .chain(doc.get("lead"));
+    tables
+        .filter_map(|t| t.as_table_like()?.get("prompt_file")?.as_str())
+        .map(|f| paths.herds.join(expand_home(f, &paths.home)))
+        .any(|f| {
+            f == prompt || fs::canonicalize(&f).is_ok_and(|f| Some(f) == prompt.canonicalize().ok())
+        })
 }
 
 fn add_declined(doc: &mut DocumentMut, id: &str) {
@@ -1470,6 +1490,22 @@ merge = false # the human merges
         );
         assert_eq!(text(&paths), by_hand);
         assert!(!paths.herds.join("h-grill.md").exists());
+    }
+
+    #[test]
+    fn a_grill_pasted_by_hand_while_the_offer_waits_keeps_the_prompt_it_names() {
+        let (_dir, paths) = herds(GRILLLESS);
+        let by_hand = format!(
+            "{GRILLLESS}\n[template.grill]\nparams = [\"number\"]\nprompt_file = \"h-grill.md\"\n"
+        );
+
+        grill_applied_after(&paths, &by_hand).unwrap();
+
+        assert_eq!(text(&paths), by_hand);
+        assert_eq!(
+            fs::read_to_string(paths.herds.join("h-grill.md")).unwrap(),
+            "grill {number}\n"
+        );
     }
 
     #[test]
