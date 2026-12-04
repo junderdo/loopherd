@@ -9,11 +9,11 @@
 //! brokers don't serve on. Production never sets it.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -2286,16 +2286,25 @@ fn adopt_lock(paths: &Paths, lead: &str, file: std::fs::File) -> Option<Lock> {
 /// one running, after as long as its lead waits on a feed. `exe` is resolved
 /// by the caller up front, since a reinstall during the wait renames over it.
 pub fn restart_broker(paths: &Paths, lead: &str, exe: &Path, sink: &mut dyn Sink) -> Result<()> {
-    restart_broker_with(paths, lead, FEED_WITHIN, exe, sink, &mut || {
-        spawn(paths, lead, exe)
-    })
+    let path = std::env::var_os("PATH");
+    restart_broker_with(
+        paths,
+        lead,
+        FEED_WITHIN,
+        exe,
+        path.as_deref(),
+        sink,
+        &mut || spawn(paths, lead, exe),
+    )
 }
 
+/// `path` is the PATH a bare `exe` is found on, as the start spawning it finds it.
 fn restart_broker_with(
     paths: &Paths,
     lead: &str,
     within: Duration,
     exe: &Path,
+    path: Option<&OsStr>,
     sink: &mut dyn Sink,
     start: &mut dyn FnMut() -> Result<Started>,
 ) -> Result<()> {
@@ -2318,7 +2327,7 @@ fn restart_broker_with(
         if !running(paths, lead) {
             let started = start().with_context(|| format!("start {lead}'s broker"))?;
             sink.out(&format!("started {lead}'s broker: pid {}", started.pid()));
-            warn_of_another_binary(paths, lead, started, exe, sink);
+            warn_of_another_binary(paths, lead, started, exe, path, sink);
             return Ok(());
         }
         if let Some(pid) = serving_pid(paths, lead) {
@@ -2370,7 +2379,7 @@ fn restart_broker_with(
         "restarted {lead}'s broker: pid {old} stopped, pid {} serves",
         new.pid()
     ));
-    warn_of_another_binary(paths, lead, new, exe, sink);
+    warn_of_another_binary(paths, lead, new, exe, path, sink);
     Ok(())
 }
 
@@ -2383,33 +2392,46 @@ impl Started {
 }
 
 /// Warns when the broker that took the lock before the restart's own runs another binary than
-/// `exe`; silent when `exe` is a bare name, as a reinstalled binary's is, since a stat would
-/// resolve it against the cwd, not PATH.
+/// `exe`, finding a bare name, as a reinstalled binary's is, on `path`.
 fn warn_of_another_binary(
     paths: &Paths,
     lead: &str,
     started: Started,
     exe: &Path,
+    path: Option<&OsStr>,
     sink: &mut dyn Sink,
 ) {
     let Started::Another(pid) = started else {
         return;
     };
-    let runs = match recorded_binary(paths, lead) {
-        Some(_) if exe.parent() == Some(Path::new("")) => return,
-        Some(b) if FileId::of(exe).is_none_or(|file| file == b.file) => return,
-        Some(b) => format!(
+    let exe = match exe.parent() == Some(Path::new("")) {
+        true => on_path(exe, path),
+        false => Some(exe.to_path_buf()),
+    };
+    let runs = match (recorded_binary(paths, lead), exe) {
+        (Some(b), Some(exe)) if FileId::of(&exe).is_some_and(|file| file != b.file) => format!(
             "runs {} ({}), not {}",
             b.path.display(),
             b.version,
             exe.display()
         ),
-        None => "records no binary, as a loopherd older than this one does".into(),
+        (Some(_), _) => return,
+        (None, _) => "records no binary, as a loopherd older than this one does".into(),
     };
     sink.err(&format!(
         "warning: pid {pid} took {lead}'s broker lock first and {runs}; run loopherd \
          broker-restart {lead} again to replace it"
     ));
+}
+
+/// The first executable file named `name` in `path`'s dirs, the one a spawn of `name` runs.
+fn on_path(name: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path?)
+        .map(|dir| dir.join(name))
+        .find(|file| {
+            file.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// How long a restart past its bound still waits for the broker to let go of its lock.
@@ -6091,6 +6113,7 @@ mod tests {
                     "lead-h",
                     Duration::from_secs(10),
                     &std::env::current_exe().unwrap(),
+                    None,
                     &mut said,
                     &mut || {
                         // A gap between the old broker's exit and the new one's lock.
@@ -6254,6 +6277,7 @@ mod tests {
             "lead-h",
             Duration::from_secs(10),
             &std::env::current_exe().unwrap(),
+            None,
             &mut said,
             &mut || {
                 started = Some(world.serve(FakeHerdr::new(&[])));
@@ -6280,6 +6304,7 @@ mod tests {
             "lead-h",
             Duration::from_secs(10),
             &std::env::current_exe().unwrap(),
+            None,
             &mut Kept::default(),
             &mut || {
                 stop_at_start = Some(stop.exists());
@@ -6305,6 +6330,7 @@ mod tests {
             "lead-h",
             Duration::from_secs(10),
             &std::env::current_exe().unwrap(),
+            None,
             &mut Kept::default(),
             &mut || panic!("no new broker starts while the old one runs"),
         )
@@ -6337,6 +6363,7 @@ mod tests {
             "lead-h",
             Duration::from_secs(10),
             &std::env::current_exe().unwrap(),
+            None,
             &mut said,
             &mut || Ok(Started::Own(4242)),
         )
@@ -6372,6 +6399,7 @@ mod tests {
                 "lead-h",
                 Duration::from_secs(60),
                 &std::env::current_exe().unwrap(),
+                None,
                 &mut said,
                 &mut || Ok(Started::Another(1)),
             );
@@ -6417,12 +6445,19 @@ mod tests {
     }
 
     fn restarted_with(world: &World, started: Started, binary: Option<(&str, FileId)>) -> Kept {
-        restarted_from(world, &std::env::current_exe().unwrap(), started, binary)
+        restarted_from(
+            world,
+            &std::env::current_exe().unwrap(),
+            None,
+            started,
+            binary,
+        )
     }
 
     fn restarted_from(
         world: &World,
         exe: &Path,
+        path: Option<&OsStr>,
         started: Started,
         binary: Option<(&str, FileId)>,
     ) -> Kept {
@@ -6433,6 +6468,7 @@ mod tests {
             "lead-h",
             Duration::from_secs(10),
             exe,
+            path,
             &mut said,
             &mut || {
                 lock = Some(locked_by(&world.paths, binary));
@@ -6490,9 +6526,83 @@ mod tests {
         assert!(own.err.is_empty(), "{:?}", own.err);
     }
 
+    /// A dir to put on PATH holding an executable `loopherd`, and that file's id.
+    fn installed_loopherd() -> (tempfile::TempDir, FileId) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("loopherd");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = FileId::of(&exe).unwrap();
+        (dir, file)
+    }
+
     #[test]
-    fn a_restart_from_a_bare_exe_name_warns_nothing_whatever_the_cwd_holds() {
+    fn a_restart_from_a_bare_exe_name_warns_when_path_s_binary_is_not_the_one_that_beat_it() {
         let world = World::new();
+        let (bin, _) = installed_loopherd();
+        let other = FileId::of(Path::new("/")).unwrap();
+
+        let said = restarted_from(
+            &world,
+            Path::new("loopherd"),
+            Some(bin.path().as_os_str()),
+            Started::Another(7),
+            Some(("/old/loopherd", other)),
+        );
+
+        assert_eq!(
+            said.err,
+            [format!(
+                "warning: pid 7 took lead-h's broker lock first and runs /old/loopherd (v0), \
+                 not {}; run loopherd broker-restart lead-h again to replace it",
+                bin.path().join("loopherd").display()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_restart_from_a_bare_exe_name_warns_nothing_when_path_s_binary_beat_it() {
+        let world = World::new();
+        let (bin, installed) = installed_loopherd();
+
+        let said = restarted_from(
+            &world,
+            Path::new("loopherd"),
+            Some(bin.path().as_os_str()),
+            Started::Another(7),
+            Some(("/old/loopherd", installed)),
+        );
+
+        assert!(said.err.is_empty(), "{:?}", said.err);
+    }
+
+    #[test]
+    fn a_restart_from_a_bare_exe_name_path_lacks_still_warns_of_a_broker_that_records_no_binary() {
+        let world = World::new();
+        let empty = tempfile::tempdir().unwrap();
+
+        let said = restarted_from(
+            &world,
+            Path::new("loopherd"),
+            Some(empty.path().as_os_str()),
+            Started::Another(7),
+            None,
+        );
+
+        assert_eq!(
+            said.err,
+            [
+                "warning: pid 7 took lead-h's broker lock first and records no binary, as a \
+              loopherd older than this one does; run loopherd broker-restart lead-h again to \
+              replace it"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_restart_from_a_bare_exe_name_resolves_it_through_path_not_the_cwd() {
+        let world = World::new();
+        let (bin, _) = installed_loopherd();
         let other = FileId::of(Path::new("/")).unwrap();
         // Tests run in the crate root, so this bare name resolves to a file there.
         let bare = Path::new("Cargo.toml");
@@ -6501,6 +6611,7 @@ mod tests {
         let said = restarted_from(
             &world,
             bare,
+            Some(bin.path().as_os_str()),
             Started::Another(7),
             Some(("/old/loopherd", other)),
         );
@@ -6541,6 +6652,7 @@ mod tests {
             "lead-h",
             Duration::from_millis(200),
             &std::env::current_exe().unwrap(),
+            None,
             &mut Kept::default(),
             &mut || panic!("no new broker starts while the old one runs"),
         )
@@ -6653,6 +6765,7 @@ mod tests {
             "lead-h",
             Duration::from_millis(200),
             &std::env::current_exe().unwrap(),
+            None,
             &mut said,
             &mut || Ok(Started::Own(4242)),
         )
