@@ -3978,14 +3978,6 @@ fn edit_shepherd_json(state: &Path, change: impl FnOnce(&mut Value)) {
     std::fs::write(state.join("loopherd/shepherd.json"), record.to_string()).unwrap();
 }
 
-fn wait_until(what: &str, timeout_secs: u64, mut done: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    while !done() {
-        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
-}
-
 #[test]
 fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff() {
     if !live_enabled() {
@@ -4102,12 +4094,37 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
             arm.display()
         ),
     ]);
-    wait_until("the arm and the turn's stop", 120, || {
+    let screen = || {
+        let out = dev("herdr")
+            .args([
+                "pane", "read", &pane, "--source", "visible", "--format", "text",
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // The turn's end, not a guess at its length: a dialog never ends it, so a blocked agent fails now.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let record = loop {
         let record = shepherd_json(&state);
-        let armed = record["self_restart"]["armed"].as_str().map(str::to_string);
-        let stopped = record["stop"]["at"].as_str().map(str::to_string);
-        matches!((armed, stopped), (Some(a), Some(s)) if s >= a)
-    });
+        if record["stop"]["at"].is_string() {
+            break record;
+        }
+        let status = herdr_ok(&["agent", "get", &name])["result"]["agent"]["agent_status"].clone();
+        assert_ne!(status, "blocked", "blocked before its stop:\n{}", screen());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no stop (status {status}): {record}\n{}",
+            screen()
+        );
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    };
+    let armed = record["self_restart"]["armed"].as_str();
+    assert!(
+        armed.is_some_and(|a| record["stop"]["at"].as_str().unwrap() >= a),
+        "the turn ended unarmed: {record}\n{}",
+        screen()
+    );
     // Past the human's 5 minutes, which aren't configurable.
     edit_shepherd_json(&state, |record| {
         let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(6 * 60);
@@ -4118,15 +4135,6 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
             .into();
     });
 
-    let screen = || {
-        let out = dev("herdr")
-            .args([
-                "pane", "read", &pane, "--source", "visible", "--format", "text",
-            ])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         let record = shepherd_json(&state);
