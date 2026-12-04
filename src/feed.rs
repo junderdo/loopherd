@@ -1185,23 +1185,7 @@ mod tests {
         }
 
         fn request(&self, dry_run: bool, pane: Option<&str>) -> FeedRequest<'static> {
-            FeedRequest {
-                herd: "prs".into(),
-                dry_run,
-                ready_timeout: Duration::from_secs(60),
-                command_timeout: Duration::from_secs(1),
-                own_pane: pane.map(str::to_string),
-                own_socket: pane.map(|_| PathBuf::from("/s")),
-                mailboxes: self.config.path().join("reports"),
-                claude_dir: None,
-                after_merge_timeout: Duration::from_secs(2),
-                after_merge_wait: Duration::from_secs(10),
-                owner: OWNER,
-                procs: &*LIVE,
-                lead: None,
-                own_lineage: vec![],
-                sandbox: || Ok(crate::sandbox::Sockets::Blocked),
-            }
+            request_to(self.config.path().join("reports"), dry_run, pane)
         }
 
         /// A herd `prs` whose template `pr` has done and merged checks
@@ -3381,6 +3365,27 @@ mod tests {
         assert_eq!(setup.read("log"), None);
     }
 
+    /// The request [`Setup::request`] makes, with notes going to `mailboxes`.
+    fn request_to(mailboxes: PathBuf, dry_run: bool, pane: Option<&str>) -> FeedRequest<'static> {
+        FeedRequest {
+            herd: "prs".into(),
+            dry_run,
+            ready_timeout: Duration::from_secs(60),
+            command_timeout: Duration::from_secs(1),
+            own_pane: pane.map(str::to_string),
+            own_socket: pane.map(|_| PathBuf::from("/s")),
+            mailboxes,
+            claude_dir: None,
+            after_merge_timeout: Duration::from_secs(2),
+            after_merge_wait: Duration::from_secs(10),
+            owner: OWNER,
+            procs: &*LIVE,
+            lead: None,
+            own_lineage: vec![],
+            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+        }
+    }
+
     /// A feed's after_merge of `commands`, left pending for `members`.
     fn pending_fed(setup: &Setup, commands: &[&str], members: &[&str]) -> Fed {
         Fed {
@@ -3505,32 +3510,44 @@ mod tests {
             .iter()
             .map(|m| member(m, Some("prs"), false))
             .collect();
-        let (lines, free_after) = std::thread::scope(|scope| {
-            let mut fed = pending_fed(&setup, &["echo >> runs"], &members);
-            let feeding = scope.spawn(|| {
-                // Generous, so a member slowed by load never times out and skips its run.
-                let req = FeedRequest {
-                    after_merge_timeout: Duration::from_secs(60),
-                    ..setup.request(false, None)
-                };
-                run_after_merge(&mut ledger(&records), &setup.paths(), &req, &mut fed).unwrap();
-                fed.lines
-            });
-            let file = fs::File::create(&lock).unwrap();
-            // Spins rather than waits: a feed retaking the lock between members wins any waiter.
-            // Checked first, so a finished feed has already dropped its lock.
-            let free_after = loop {
-                let finished = feeding.is_finished();
-                if ran() == 0 && !finished {
-                    continue;
-                }
-                if let Some(_held) = Lock::try_take(file.try_clone().unwrap()).unwrap() {
-                    break ran();
-                }
-                assert!(!finished, "the lock never came free");
+        let mut fed = pending_fed(&setup, &["echo >> runs"], &members);
+        let paths = setup.paths();
+        let mailboxes = setup.config.path().join("reports");
+        // Not scoped: a scope joins its threads even after a failed assert, so a stuck feed would hang.
+        let feeding = std::thread::spawn(move || {
+            // Generous, so a member slowed by load never times out and skips its run.
+            let req = FeedRequest {
+                after_merge_timeout: Duration::from_secs(60),
+                ..request_to(mailboxes, false, None)
             };
-            (feeding.join().unwrap(), free_after)
+            run_after_merge(&mut ledger(&records), &paths, &req, &mut fed).unwrap();
+            fed.lines
         });
+        let file = fs::File::create(&lock).unwrap();
+        // Only bounds a feed that never finishes: 20 `echo`s take milliseconds.
+        let limit = Duration::from_secs(300);
+        let deadline = std::time::Instant::now() + limit;
+        let in_time = || std::time::Instant::now() < deadline;
+        // Spins rather than waits: a feed retaking the lock between members wins any waiter.
+        // Checked first, so a finished feed has already dropped its lock.
+        let free_after = loop {
+            assert!(in_time(), "the feed didn't finish within {limit:?}");
+            let finished = feeding.is_finished();
+            if ran() == 0 && !finished {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            // No yield: under load it lets a lock freed between members go unseen.
+            if let Some(_held) = Lock::try_take(file.try_clone().unwrap()).unwrap() {
+                break ran();
+            }
+            assert!(!finished, "the lock never came free");
+        };
+        while !feeding.is_finished() {
+            assert!(in_time(), "the feed didn't finish within {limit:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let lines = feeding.join().unwrap();
 
         let failed: Vec<_> = lines.iter().filter(|l| !l.ends_with(": ok")).collect();
         assert!(failed.is_empty(), "{failed:?}");
