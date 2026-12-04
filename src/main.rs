@@ -1291,6 +1291,9 @@ fn run_revive(dry_run: bool, name: Option<String>, startup: bool) -> Result<i32>
         }
     };
     let mut ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
+    if let Some(socket) = startup.as_deref().filter(|_| !dry_run) {
+        reopen_views(&ledger.dir()?, socket);
+    }
     let req = ReviveRequest {
         name,
         dry_run,
@@ -1326,6 +1329,21 @@ fn run_revive(dry_run: bool, name: Option<String>, startup: bool) -> Result<i32>
         println!("{message}");
     }
     Ok(code)
+}
+
+/// Reopens the views a restart of the herdr at `socket` killed; a live
+/// handoff leaves them running.
+fn reopen_views(state: &Path, socket: &Path) {
+    let mut warnings = vec![];
+    let server = std::os::unix::process::parent_id();
+    if revive::live_handoff(&CliHerdr, &process::ProcFs, server, &mut warnings) {
+        return;
+    }
+    let layout = config_path().map_or(Default::default(), |c| config::view_layout(&c).0);
+    let lines = view_pane::restore::reopen(&CliHerdr, state, socket, layout);
+    for line in warnings.iter().map(|w| format!("warning: {w}")).chain(lines) {
+        println!("{line}");
+    }
 }
 
 fn run_status(all: bool, strays: bool, json: bool) -> Result<i32> {
@@ -1428,6 +1446,7 @@ fn run_view(all: bool, strays: bool) -> Result<i32> {
         }),
         None => None,
     };
+    let recorded = record_view(&state);
     let dirs = tui::Dirs {
         pauses: pause::Pauses::from_env()?,
         herds,
@@ -1436,7 +1455,8 @@ fn run_view(all: bool, strays: bool) -> Result<i32> {
         state,
         view_pane,
     };
-    tui::run(
+    let state = dirs.state.clone();
+    let code = tui::run(
         CliHerdr,
         subscriber,
         ledger,
@@ -1449,7 +1469,32 @@ fn run_view(all: bool, strays: bool) -> Result<i32> {
         std::env::var(view_pane::NOTE)
             .ok()
             .filter(|n| !n.is_empty()),
-    )
+    )?;
+    // A signal, herdr going down among them, leaves the record for a restart to reopen.
+    if let (0, Some(pane)) = (code, recorded)
+        && let Err(e) = view_pane::restore::forget(&state, &pane)
+    {
+        eprintln!("loopherd view: warning: {e:#}");
+    }
+    Ok(code)
+}
+
+/// Records a view split off a pane, so a herdr restart reopens it; its pane, if recorded.
+fn record_view(state: &Path) -> Option<String> {
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    let view = view_pane::restore::OpenView {
+        pane: own_pane()?,
+        tab: var("HERDR_TAB_ID")?,
+        socket: socket_from_env()?,
+        beside: var(view_pane::BESIDE)?,
+    };
+    match view_pane::restore::record(state, &view) {
+        Ok(()) => Some(view.pane),
+        Err(e) => {
+            eprintln!("loopherd view: warning: a herdr restart won't reopen this view: {e:#}");
+            None
+        }
+    }
 }
 
 fn env_path(dir: Option<&Path>) -> Result<String> {
