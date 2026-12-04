@@ -2101,6 +2101,14 @@ mod tests {
     }
 
     #[test]
+    fn closing_an_entry_of_a_role_from_another_version_removes_the_leads_launch_files() {
+        assert_eq!(
+            close_over_a_retired_lead(Some(Role::Unknown("reviewer".into()))),
+            ["lead-h.lead.json"]
+        );
+    }
+
+    #[test]
     fn an_unreadable_kept_lead_record_stops_no_retire() {
         let root = tempfile::tempdir().unwrap();
         let (herdr, mut ledger, repo, guard) = herd_member(root.path(), None);
