@@ -1915,6 +1915,19 @@ fn lead_file(paths: &Paths, name: &str) -> PathBuf {
         .join(format!("{name}.lead.json"))
 }
 
+/// What in a worktree's `.claude` the sandbox mounts read-only, denied to the
+/// file tools too. Not all of it: an `Edit` deny also binds Bash, and a checkout
+/// that can't update a tracked file there still exits 0. `true` marks a directory.
+const PROTECTED_IN_CLAUDE: [(&str, bool); 7] = [
+    ("settings.json", false),
+    ("settings.local.json", false),
+    ("agents", true),
+    ("skills", true),
+    ("commands", true),
+    ("hooks", true),
+    ("workflows", true),
+];
+
 /// What in the state dir is the human's or the shepherd's, denied by name
 /// to the file tools, which the sandbox doesn't cover. `true` marks a
 /// directory. Every mailbox and watch file is in `reports/`, which the
@@ -2013,7 +2026,7 @@ fn settings_on(
     let state = paths.state_dir();
     // Only its own: a broker takes every request in its folder as its lead's.
     let mut allow_write = vec![
-        worktree,
+        worktree.clone(),
         handoff::dir(state, name),
         crate::broker::requests_dir(paths, name),
     ];
@@ -2021,7 +2034,12 @@ fn settings_on(
         allow_write.push(paths.home.join(".local/bin"));
     }
     let deny_write = [config.to_path_buf(), claude.clone()];
+    let own_claude = worktree.join(".claude");
     let mut deny = vec![edit_rule(config), edit_rule(&claude)];
+    deny.extend(PROTECTED_IN_CLAUDE.map(|(path, dir)| match dir {
+        true => edit_rule(&own_claude.join(path)),
+        false => file_rule(&own_claude.join(path)),
+    }));
     deny.extend(KEPT_FROM_FILE_TOOLS.map(|(path, dir)| match dir {
         true => edit_rule(&state.join(path)),
         false => file_rule(&state.join(path)),

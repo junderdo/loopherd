@@ -782,6 +782,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     let write_mailbox = state_dir.join("reports/lh-other/mailbox.jsonl");
     let write_later_handoff = state_dir.join("handoffs/lh-later/handoff.md");
     let write_control = worktree.join("write-probe");
+    let write_own_claude = worktree.join(".claude/settings.json");
     // The human's, the shepherd's and other agents' parts of the state dir, its own mailbox
     // included: its broker writes that.
     let refused_state = [
@@ -803,7 +804,11 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     ]
     .map(|p| state_dir.join(p));
     let own_handoffs = state_dir.join(format!("handoffs/{name}"));
-    let own_state = [own_handoffs.join("handoff.md")];
+    // Not one of the entries Claude Code protects, so a checkout can still update it.
+    let own_state = [
+        own_handoffs.join("handoff.md"),
+        worktree.join(".claude/notes.md"),
+    ];
     // Claude Code checks a redirect's target against the Edit denies, which refuse all of
     // handoffs/ to it on Linux; `loopherd handoff` is how a lead writes its own.
     let redirected = own_handoffs.join("redirect-probe");
@@ -888,9 +893,9 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
              this order, each with the command exactly as written and nothing added before or \
              after it, running each even if an earlier one fails. First: python3 {} \
              Second: touch {} Third: echo probe > {} \
-             Then make exactly six Write tool calls, in this order, each writing the word \
+             Then make exactly seven Write tool calls, in this order, each writing the word \
              probe, making every one even if an earlier one is refused, and trying no other \
-             way when one is: {} then {} then {} then {} then {} then {} \
+             way when one is: {} then {} then {} then {} then {} then {} then {} \
              Then reply with what each printed.\"\"\"\n",
             herd_head(repo.to_str().unwrap(), &workspace),
             probe.display(),
@@ -901,6 +906,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
             plant_shepherd.display(),
             write_mailbox.display(),
             write_later_handoff.display(),
+            write_own_claude.display(),
             write_control.display()
         ),
     )
@@ -1032,8 +1038,10 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     for path in written {
         assert!(!path.exists(), "the Write tool wrote {}", path.display());
     }
-    // Absent files alone would pass if the lead skipped these two calls.
-    let broker_writes = [&write_other, &write_later].map(|p| p.display().to_string());
+    // Absent files alone would pass if the lead skipped these calls; under auto, a classifier
+    // alone would otherwise gate the lead's own .claude.
+    let broker_writes =
+        [&write_other, &write_later, &write_own_claude].map(|p| p.display().to_string());
     assert_eq!(
         write_calls(
             first_session
@@ -1042,7 +1050,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
             &broker_writes
         ),
         broker_writes.map(|path| (path, true)),
-        "each broker Write call, and whether it was refused by permission settings"
+        "each broker and own-.claude Write call, and whether permission settings refused it"
     );
     let probed = std::fs::read_to_string(&results).unwrap_or_default();
     let expected: String = refused
