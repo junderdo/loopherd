@@ -1948,7 +1948,7 @@ mod tests {
 
         let error = format!("{:#}", result.unwrap_err());
         assert!(
-            error.contains(&broker.join("lh-1/requests").display().to_string()),
+            error.contains(&format!("create {}: ", broker.display())),
             "{error}"
         );
         assert!(w.herdr.prompts().is_empty());

@@ -1951,11 +1951,11 @@ pub fn create_state(paths: &Paths, name: &str) -> Result<()> {
     {
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     }
-    let own = [broker.clone(), broker.join(name), requests.clone()];
-    for dir in &own {
-        create_private_dir(dir).with_context(|| format!("create {}", requests.display()))?;
-    }
-    for dir in leads.iter().map(|lead| broker.join(lead)) {
+    let own = [broker.clone(), broker.join(name), requests];
+    for dir in own
+        .into_iter()
+        .chain(leads.iter().map(|lead| broker.join(lead)))
+    {
         create_private_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
     }
     Ok(())
@@ -2338,6 +2338,21 @@ mod tests {
             let inline = args(&format!("--permission-mode={mode}"));
             assert_eq!(allowed_len(&spaced), None, "{mode}");
             assert_eq!(allowed_len(&inline), None, "{mode}");
+        }
+    }
+
+    #[test]
+    fn creating_the_state_names_the_broker_folder_it_could_not_make() {
+        for blocker in ["broker", "broker/lead-h"] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = Paths::under(root.path());
+            let path = paths.state_dir().join(blocker);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+
+            let err = create_state(&paths, "lead-h").unwrap_err();
+
+            assert_eq!(err.to_string(), format!("create {}", path.display()));
         }
     }
 
