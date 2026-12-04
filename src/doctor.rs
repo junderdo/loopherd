@@ -977,7 +977,7 @@ fn state_checks(
         .collect();
     if let Ok(dir) = setup.ledger.reports_dir() {
         for member in &members {
-            checks.extend(mailbox_check(&dir, &member.name));
+            checks.extend(mailbox_checks(&dir, &member.name));
         }
         for member in members.iter().filter(|r| !r.retired) {
             checks.extend(window_check(&dir, &member.name));
@@ -1233,30 +1233,33 @@ fn pause_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
         .collect()
 }
 
-/// A failure when `name`'s mailbox can't be read or has a line that doesn't parse.
-fn mailbox_check(dir: &Path, name: &str) -> Option<Check> {
-    let (detail, fix) = match crate::report::history(dir, name) {
-        Err(e) => (
-            message(&e),
-            format!("make {} readable", crate::report::shown_mailbox(dir, name)),
-        ),
-        Ok((_, skipped)) => {
-            if let Some(e) = skipped.unreadable_flat_file {
-                let flat = crate::report::flat_mailbox_path(dir, name);
-                (message(&e), format!("make {} readable", flat.display()))
-            } else {
-                let detail = match skipped.bad_lines.as_slice() {
-                    [] => return None,
-                    [one] => one.clone(),
-                    [first, rest @ ..] => {
-                        format!("{first} (and {} more bad lines)", rest.len())
-                    }
-                };
-                (detail, "fix the mailbox's bad lines by hand".into())
-            }
+/// A failure each for `name`'s mailbox being unreadable, its flat file
+/// being unreadable, and its lines that don't parse.
+fn mailbox_checks(dir: &Path, name: &str) -> Vec<Check> {
+    let check = format!("mailbox {name}");
+    let skipped = match crate::report::history(dir, name) {
+        Ok((_, skipped)) => skipped,
+        Err(e) => {
+            let fix = format!("make {} readable", crate::report::shown_mailbox(dir, name));
+            return vec![failure(&check, message(&e), fix)];
         }
     };
-    Some(failure(&format!("mailbox {name}"), detail, fix))
+    let mut checks = vec![];
+    if let Some(e) = skipped.unreadable_flat_file {
+        let flat = crate::report::flat_mailbox_path(dir, name);
+        let fix = format!("make {} readable", flat.display());
+        checks.push(failure(&check, message(&e), fix));
+    }
+    let bad_lines = match skipped.bad_lines.as_slice() {
+        [] => None,
+        [one] => Some(one.clone()),
+        [first, rest @ ..] => Some(format!("{first} (and {} more bad lines)", rest.len())),
+    };
+    if let Some(detail) = bad_lines {
+        let fix = "fix the mailbox's bad lines by hand".into();
+        checks.push(failure(&check, detail, fix));
+    }
+    checks
 }
 
 /// The context window `name`'s last stop was measured against, and its source.
@@ -5020,6 +5023,32 @@ mod tests {
         );
         assert!(
             problems[0].ends_with(&format!("; fix: make {} readable", flat.display())),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_flat_mailbox_still_reports_the_new_ones_bad_lines() {
+        let m = machine(&ALL);
+        let herdr = herdr().with_live_agent(Some("a"), None, "w1:p1");
+        m.ledger(&[member("a", "h", "w1:p1", None)]);
+        let reports = m.state().join("reports");
+        std::fs::create_dir_all(reports.join("a")).unwrap();
+        std::fs::write(reports.join("a/mailbox.jsonl"), "nope\nnor this\n").unwrap();
+        let flat = reports.join("a.jsonl");
+        std::fs::create_dir(&flat).unwrap();
+        let problems = problems(&m, &herdr);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems[0].ends_with(&format!("; fix: make {} readable", flat.display())),
+            "{problems:?}"
+        );
+        assert!(
+            problems[1].contains("(and 1 more bad lines)"),
+            "{problems:?}"
+        );
+        assert!(
+            problems[1].ends_with("; fix: fix the mailbox's bad lines by hand"),
             "{problems:?}"
         );
     }
