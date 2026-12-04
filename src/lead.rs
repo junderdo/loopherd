@@ -13,7 +13,7 @@ use crate::report::{self, Body, Entry};
 use crate::sandbox::{self, Probe};
 use crate::spawn::{Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, spawn};
 use crate::template::Template;
-use crate::worktree::{ensure_detached_worktree, remove_worktree, worktree_path};
+use crate::worktree::{remove_worktree, worktree_path};
 
 pub struct LeadRequest {
     pub herd: String,
@@ -53,7 +53,8 @@ pub fn lead(
         .into_iter()
         .filter(|file| !file.exists())
         .collect();
-    ensure_detached_worktree(&spawn_req.repo, &spawn_req.name).context("worktree")?;
+    let checkout = spawn_req.worktree.take().context("a lead has a worktree")?;
+    spawn_req.worktree = Some(checkout.ensured(&spawn_req.repo).context("worktree")?);
     let launch = match sandbox::prepare(paths, &spawn_req.name, &kept, req.sandbox) {
         Ok(launch) => launch,
         // A retry would reuse the worktree as it is, not as origin then has it.
@@ -322,7 +323,7 @@ mod tests {
     use crate::herdr::fake::{FakeHerdr, Startup};
     use crate::ledger::{AgentRecord, MemLedger, Role};
     use crate::sandbox::{Sockets, Unavailable};
-    use crate::worktree::testing;
+    use crate::worktree::{ensure_detached_worktree, testing};
 
     struct Setup {
         _root: tempfile::TempDir,
@@ -673,6 +674,30 @@ mod tests {
         assert_eq!(rec.template, None);
         assert_eq!(rec.worktree.as_deref(), Some(wt.as_path()));
         assert_eq!(rec.claude_args[..4], ["--model", "opus", "--effort", "max"]);
+    }
+
+    #[test]
+    fn a_lead_start_asks_origin_for_its_worktree_once() {
+        let setup = Setup::with_lead(PROMPT);
+        let one_ensure = {
+            let root = tempfile::tempdir().unwrap();
+            let repo = testing::repo_with_origin(root.path());
+            let calls = testing::count_origin_calls(root.path(), &repo);
+            ensure_detached_worktree(&repo, "lead-x").unwrap();
+            calls()
+        };
+        let calls = testing::count_origin_calls(&setup.root, &setup.repo);
+
+        lead(
+            &herdr(),
+            &mut MemLedger::default(),
+            &setup.paths(),
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        assert_eq!(calls(), one_ensure);
     }
 
     /// The `--settings` file a lead's Claude was started with, parsed.

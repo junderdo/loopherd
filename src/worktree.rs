@@ -668,12 +668,22 @@ fn is_ancestor(repo: &Path, commit: &str, of: &str) -> Result<bool> {
 
 /// Returns a worktree at `slug`'s path detached at origin's default branch,
 /// after a fetch. A worktree already there is moved to it, keeping untracked
-/// files; one with tracked changes or commits not on it is refused, untouched.
-/// Creates no local branch.
+/// files; one with tracked changes, commits not on it, or an untracked file in
+/// the way of one it tracks is refused, untouched, as is any reuse while origin
+/// can't be fetched. Creates no local branch.
 pub fn ensure_detached_worktree(repo: &Path, slug: &str) -> Result<PathBuf> {
     let path = worktree_path(repo, slug);
     let reused = is_worktree(repo, &path)?;
-    fetch(repo)?;
+    if reused {
+        fetch(repo).with_context(|| {
+            format!(
+                "can't fetch origin to move {} to its default branch",
+                path.display()
+            )
+        })?;
+    } else {
+        fetch(repo)?;
+    }
     let base = default_branch(repo)?;
     if reused {
         let tracked_changes = git_at(
@@ -689,6 +699,13 @@ pub fn ensure_detached_worktree(repo: &Path, slug: &str) -> Result<PathBuf> {
                 path.display()
             );
         }
+        if let Some((untracked, tracked)) = untracked_in_the_way(repo, &path, &base)? {
+            bail!(
+                "{} has untracked file {untracked} where {base} tracks {tracked}; \
+                 save or remove it, or remove the worktree, so it can start at {base}",
+                path.display()
+            );
+        }
         git_at(repo, &path, &["checkout", "--quiet", "--detach", &base])?;
         return Ok(path);
     }
@@ -698,6 +715,41 @@ pub fn ensure_detached_worktree(repo: &Path, slug: &str) -> Result<PathBuf> {
         &["worktree", "add", "--quiet", "--detach", path_str, &base],
     )?;
     Ok(path)
+}
+
+/// The first untracked, not ignored, file in the worktree at `path` that
+/// checking out `rev` would overwrite, with the path `rev` tracks there: the
+/// file itself, a file where its directory is, or a file inside it.
+fn untracked_in_the_way(repo: &Path, path: &Path, rev: &str) -> Result<Option<(String, String)>> {
+    let untracked = git_at(
+        repo,
+        path,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?;
+    let tree = git_at(repo, path, &["ls-tree", "-r", "-z", rev])?;
+    // A submodule's path holds its own checkout, which git leaves alone.
+    let tracked: BTreeSet<&str> = tree
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'))
+        .filter(|(meta, _)| !meta.starts_with("160000 "))
+        .map(|(_, path)| path)
+        .collect();
+    for file in untracked.split('\0').filter(|p| !p.is_empty()) {
+        let itself_or_a_parent = Path::new(file)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .find(|p| tracked.contains(p));
+        if let Some(tracked) = itself_or_a_parent {
+            return Ok(Some((file.to_string(), tracked.to_string())));
+        }
+        let dir = format!("{file}/");
+        if let Some(inside) = tracked.range(dir.as_str()..).next()
+            && inside.starts_with(&dir)
+        {
+            return Ok(Some((file.to_string(), inside.to_string())));
+        }
+    }
+    Ok(None)
 }
 
 /// Turns off the hooks in the shared `.git`, which a lead can write.
@@ -1494,6 +1546,29 @@ pub mod testing {
         run(&origin, &["symbolic-ref", "HEAD", "refs/heads/gone"]);
     }
 
+    /// Routes the origin of [`repo_with_origin`] through a script that logs a
+    /// line per call, returning a function that counts those calls.
+    pub fn count_origin_calls(root: &Path, repo: &Path) -> impl Fn() -> usize + use<> {
+        let log = root.join("origin-calls");
+        let script = root.join("origin-logging");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho >> '{}'\nexec \"$@\"\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let origin = root.join("origin.git");
+        let url = format!("ext::{} %S {}", script.display(), origin.display());
+        git_in(repo, &["config", "protocol.ext.allow", "always"]);
+        git_in(repo, &["remote", "set-url", "origin", &url]);
+        move || {
+            std::fs::read_to_string(&log)
+                .map(|calls| calls.lines().count())
+                .unwrap_or(0)
+        }
+    }
+
     /// Like [`repo_with_origin`], but a `--single-branch` clone of `main`.
     pub fn single_branch_repo(root: &Path) -> PathBuf {
         let full = repo_with_origin(root);
@@ -1887,6 +1962,106 @@ mod tests {
             std::fs::read_to_string(wt.join("README")).unwrap(),
             "edited"
         );
+    }
+
+    /// Lands a commit on origin's `main` that tracks `file`, as a merged PR would.
+    fn land_tracked_file(root: &Path, repo: &Path, file: &str) {
+        let wt = ensure_worktree(repo, "feat/file").unwrap();
+        let path = wt.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "from origin").unwrap();
+        git_in(&wt, &["add", "--force", file]);
+        commit(&wt, "track it");
+        push_head(&wt, "feat/file");
+        merge_on_origin(root, "feat/file");
+    }
+
+    #[test]
+    fn a_reused_detached_worktree_with_an_untracked_file_origin_now_tracks_is_refused() {
+        for (untracked, tracked) in [
+            ("new.txt", "new.txt"),
+            ("dir", "dir/new.txt"),
+            ("file/inside.txt", "file"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+            let start = head(&wt);
+            let mine = wt.join(untracked);
+            std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+            std::fs::write(&mine, "mine").unwrap();
+            land_tracked_file(root.path(), &repo, tracked);
+
+            let err = ensure_detached_worktree(&repo, "groom-h").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{} has untracked file {untracked} where origin/main tracks {tracked}; \
+                     save or remove it, or remove the worktree, so it can start at origin/main",
+                    wt.display()
+                )
+            );
+            assert_eq!(head(&wt), start);
+            assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+        }
+    }
+
+    #[test]
+    fn a_reused_detached_worktree_moves_over_an_ignored_file_origin_now_tracks() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+        std::fs::write(common_dir(&repo).unwrap().join("info/exclude"), "*.log\n").unwrap();
+        std::fs::write(wt.join("debug.log"), "mine").unwrap();
+        land_tracked_file(root.path(), &repo, "debug.log");
+
+        ensure_detached_worktree(&repo, "groom-h").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(wt.join("debug.log")).unwrap(),
+            "from origin"
+        );
+    }
+
+    #[test]
+    fn a_reused_detached_worktree_moves_with_untracked_files_where_origin_now_has_a_submodule() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::write(wt.join("sub/x"), "mine").unwrap();
+        let feat = ensure_worktree(&repo, "feat/sub").unwrap();
+        let gitlink = format!("160000,{},sub", head(&feat));
+        git_in(&feat, &["update-index", "--add", "--cacheinfo", &gitlink]);
+        commit(&feat, "add a submodule");
+        push_head(&feat, "feat/sub");
+        merge_on_origin(root.path(), "feat/sub");
+
+        ensure_detached_worktree(&repo, "groom-h").unwrap();
+
+        assert_eq!(head(&wt), head(&feat));
+        assert_eq!(std::fs::read_to_string(wt.join("sub/x")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_reused_detached_worktree_needs_origin_and_is_left_alone_without_it() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+        let start = head(&wt);
+        git_in(&repo, &["remote", "set-url", "origin", "/nowhere"]);
+
+        let err = ensure_detached_worktree(&repo, "groom-h").unwrap_err();
+
+        assert!(
+            format!("{err:#}").starts_with(&format!(
+                "can't fetch origin to move {} to its default branch: ",
+                wt.display()
+            )),
+            "{err:#}"
+        );
+        assert_eq!(head(&wt), start);
     }
 
     #[test]
