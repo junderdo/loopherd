@@ -937,8 +937,11 @@ fn the_skill_gives_d178s_context_window_order() {
         "never over 80% of the context window: that file's `context_windows.<model>` for the \
          session's model, else its `context_window`, else the model's from loopherd's table of \
          known models; a model not in the table gets 200000 and a `note` once per session",
-        "(`context_window`, `context_windows.<model>`, `default_context_limit`, `shepherd.context_limit`)",
-        "never over 80% of your context window, found the same way as a member's",
+        "`loopherd setup --context` sets `context_window`, `default_context_limit` and \
+         `shepherd.context_limit` in `config.toml`, and `loopherd config get|set|unset <key>` \
+         reads or writes one of those or `context_windows.<model>`",
+        "found in the same order as a member's (see Handoffs), except that an unknown model gets \
+         200000 with no `note`",
     ] {
         assert!(flat.contains(wording), "{wording}");
     }

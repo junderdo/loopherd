@@ -335,9 +335,9 @@ known models; a model not in the table gets 200000 and a `note` once per
 session. Set `context_windows.<model>` to fix one model's window;
 `context_window` widens every model's. A limit is tokens or a percentage of that
 window (`context_limit = "65%"`). `loopherd setup --context` sets
-the three `config.toml` values and `loopherd config get|set|unset
-<key>` reads or writes one (`context_window`, `context_windows.<model>`,
-`default_context_limit`, `shepherd.context_limit`); change them only when the human says so. A
+`context_window`, `default_context_limit` and `shepherd.context_limit` in
+`config.toml`, and `loopherd config get|set|unset <key>` reads or writes
+one of those or `context_windows.<model>`; change them only when the human says so. A
 broken `config.toml` or herd
 file falls back to 160000, and the hook leaves a `note` from the member once
 per session naming the file; fix it (`loopherd herds` validates both).
@@ -446,7 +446,9 @@ and, once per session past your limit, adds `shepherd handoff <n>k over
 <limit>k`. Your limit is `[shepherd] context_limit` in
 `$LOOPHERD_CONFIG_DIR/config.toml`, else that file's
 `default_context_limit`, else 250000, never over 80% of your
-context window, found the same way as a member's (see Handoffs). When the line comes:
+context window. That window is found in the same order as a member's (see
+Handoffs), except that an unknown model gets 200000 with no `note`: if your
+model isn't in the table, have the human set its `context_windows.<model>`. When the line comes:
 
 1. Handle the other lines it came with, but feed nothing new and don't
    re-arm the watch. Members and leads keep working; what they report
