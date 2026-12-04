@@ -2045,7 +2045,8 @@ fn settings_on(
         false => file_rule(&state.join(path)),
     }));
     if cfg!(target_os = "linux") {
-        // The Linux sandbox skips glob denies, so these reach only the file tools.
+        // The Linux sandbox skips glob write denies (it expands only Read globs),
+        // so these reach only the file tools.
         deny.push(file_rule(&state.join("broker/*")));
         deny.push(file_rule(&state.join("handoffs/*")));
     } else {
@@ -2838,12 +2839,15 @@ mod tests {
 
     #[test]
     fn this_machines_mounts_are_read_from_proc() {
-        let read = |m: &crate::credentials::Machine| (m.mounts)().map_err(|e| e.kind());
+        let direct = || std::fs::read("/proc/mounts").map_err(|e| e.kind());
+        let paths = Paths::under(Path::new("/"));
 
-        assert_eq!(
-            read(&this_machine(&Paths::under(Path::new("/")))),
-            std::fs::read("/proc/mounts").map_err(|e| e.kind())
-        );
+        let before = direct();
+        let read = (this_machine(&paths).mounts)().map_err(|e| e.kind());
+        let after = direct();
+
+        // A mount made between reads changes the file, so either side matching is enough.
+        assert!(read == before || read == after, "{read:?}");
     }
 
     #[test]

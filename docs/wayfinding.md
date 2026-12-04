@@ -199,6 +199,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D190](decisions/D190.md) | Amends D98. A broker leashed by `LOOPHERD_BROKER_LEASH_PID` stops as on retirement once that pid is gone; tests set it to their own pid, so a killed test's brokers, including ones `broker-restart` started, don't serve on (LH-516). |
 | [D191](decisions/D191.md) | Amends D93 and D94. A view running in a pane, typed or split off one, records itself until it quits. After a herdr restart (not a live handoff), `revive --startup` opens a plugin view beside the pane it sat beside, else in its own restored pane, then closes that bare pane. The shepherd's pane is trusted by its recorded ID and tab, since D94's same-shell check fails after any restart (LH-480). |
 | [D192](decisions/D192.md) | Amends D150. The herdr plugin timeout keys on a controlling terminal (`/dev/tty` opens), not stdin; an update that doesn't move names a pinned ref and, for a checkout, a GitHub main behind it, ending on the by-hand reinstall (LH-530). |
+| [D193](decisions/D193.md) | Amends D144. A `store --file` path is followed as sh expands it (`~` unquoted at a word's start, `$HOME` unquoted or double-quoted), `!git credential-store` and `npm_config_userconfig` are covered, doctor warns when a sandbox hides `~/.claude.json`, and Claude Code 2.1.336 still skips Linux glob write denies (LH-502). |
 
 ## Emerging model
 
