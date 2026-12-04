@@ -1575,7 +1575,7 @@ max = 3
     }
 
     #[test]
-    fn a_long_pause_reason_leaves_the_switch_chips_and_its_start_in_view_at_120_columns() {
+    fn a_long_pause_reason_shows_ahead_of_the_switch_chips_at_120_columns() {
         let herd = "repo = \"/r\"\n[lead]\nprompt = \"lead\"\n";
         let root = config_dir(&[("prs", herd)], None);
         std::fs::create_dir(root.path().join("paused")).unwrap();
@@ -1588,8 +1588,28 @@ max = 3
 
         let terminal = render_at(&app, now, 120, 30);
         assert!(
-            title_row(&terminal, "prs")
-                .starts_with("│╭ prs  merge install rebase cards design dialogs ready  ⏸ xxxxxx"),
+            title_row(&terminal, "prs").starts_with(&format!("│╭ prs  ⏸ {}╮", "x".repeat(68))),
+            "{:#?}",
+            lines(&terminal)
+        );
+    }
+
+    #[test]
+    fn a_paused_herd_with_a_long_name_keeps_its_badge_and_reason_ahead_of_the_chips_at_120_columns()
+    {
+        let herd = "repo = \"/r\"\n[lead]\nprompt = \"lead\"\n";
+        let root = config_dir(&[("loopherd-cards", herd)], None);
+        std::fs::create_dir(root.path().join("paused")).unwrap();
+        let pause = r#"{"since": "2026-11-05T09:00:00Z", "reason": "freeze for release"}"#;
+        std::fs::write(root.path().join("paused/loopherd-cards"), pause).unwrap();
+        let now = Instant::now();
+
+        let app = app_in(root.path(), &herdr(), &ledger(), now);
+
+        let terminal = render_at(&app, now, 120, 30);
+        assert!(
+            title_row(&terminal, "loopherd-cards")
+                .starts_with("│╭ loopherd-cards  ⏸ freeze for release  merge install"),
             "{:#?}",
             lines(&terminal)
         );
@@ -1613,7 +1633,7 @@ max = 3
         let terminal = render_at(&app, now, 250, 30);
         assert!(
             title_row(&terminal, "loopherd-ui").starts_with(
-                "│╭ loopherd-ui  merge install rebase cards design dialogs ready  ⏸ freeze ╮╭ b "
+                "│╭ loopherd-ui  ⏸ freeze  merge install rebase cards design dialogs ready ╮╭ b "
             ),
             "{:#?}",
             lines(&terminal)
