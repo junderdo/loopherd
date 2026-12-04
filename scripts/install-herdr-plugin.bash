@@ -178,8 +178,9 @@ herdr_plugin_skip() {
 list_herdr_plugin() {
   local wait=()
   # A wedged herdr server mustn't hang the install; macOS has no timeout(1).
-  ! command -v timeout >/dev/null || wait=(timeout 10)
-  ${wait[@]+"${wait[@]}"} herdr plugin list --plugin loopherd --json 2>/dev/null |
+  # stdin off the terminal: a herdr reading it would stop there.
+  ! command -v timeout >/dev/null || wait=(timeout -k 5 10)
+  ${wait[@]+"${wait[@]}"} herdr plugin list --plugin loopherd --json </dev/null 2>/dev/null |
     jq -er 'first(.result.plugins[] | select(.plugin_id == "loopherd") |
       [.version // "", .source.kind // "", .plugin_root // ""] | join("\u001f")) // ""' 2>/dev/null
 }
