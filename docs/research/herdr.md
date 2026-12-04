@@ -59,6 +59,12 @@ Claude integration hook installed:
   names a Claude typed by hand there (checked 2026-11-19, herdr 0.9.5).
   Renaming to the name it already has succeeds; renaming another agent to
   a held name fails with `agent_name_taken`, naming the holder's pane.
+- While a managed launch (`agent start`) is pending, herdr refuses every
+  rename of that agent, its own name included, with `agent_launch_pending`;
+  `agent list` meanwhile shows the start's name and `launch_pending: true`.
+  The flag clears once herdr sees the agent idle after the settle delay, or
+  at the start's `--timeout` deadline, which also clears the name (herdr
+  0.9.5, src/app/agents.rs, src/terminal/state.rs; D146, LH-412).
 - `agent prompt <pane-id> <text>` takes a pane ID as its target too, so
   an agent is prompted with or without a name (checked 2026-11-19, herdr
   0.9.5, by the shepherd self-restart live test).
