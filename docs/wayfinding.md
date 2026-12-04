@@ -210,6 +210,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D201](decisions/D201.md) | Revive ends a lead's watch that outlived its Claude: the lock's one writing holder per `/proc/locks`, outside the lead's pane and running `loopherd watch`, is SIGTERMed and the lead re-armed; anything it can't confirm is left alone (LH-580). |
 | [D202](decisions/D202.md) | Amends D28. A `done` passing while `merged` fails retires the member `closed` silently; feed instead rechecks `merged` for members retired so within 24 hours and warns and notes once that after_merge never ran if it now passes (LH-610). |
 | [D203](decisions/D203.md) | Amends D112. A reap whose shepherd runs in another herdr warns so even when `return_pane` takes focus (LH-651). |
+| [D204](decisions/D204.md) | `revive` fails at once on an entry whose session a background Claude Code session holds ("Move to background and exit"), naming it and how to stop it, rather than waiting out herdr's start timeout; it never stops the session itself (LH-584). |
 
 ## Emerging model
 
