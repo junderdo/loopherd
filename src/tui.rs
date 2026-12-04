@@ -258,7 +258,7 @@ struct Row {
 struct Panel {
     title: Line<'static>,
     rows: Vec<Row>,
-    /// Columns a herd table needs to show its rows whole; 0 for the strays.
+    /// Columns a herd table needs to show its title and rows whole; 0 for the strays.
     width: u16,
     /// Columns that show every column before the branch and the branch's
     /// first [`BRANCH_SHOWN`] characters; 0 for the strays.
@@ -1013,15 +1013,16 @@ impl App {
                 .map(|r| r.line.width())
                 .max()
                 .unwrap_or(0);
-            let width = (widest + 2).min(u16::MAX as usize) as u16;
+            let title = match view.herds.get(i) {
+                Some(herd) => self.outlines.title(herd, self.theme),
+                None => Line::styled(format!(" {name} "), Modifier::BOLD),
+            };
+            let width = (widest.max(title.width()) + 2).min(u16::MAX as usize) as u16;
             let glyph_and_borders = 3 + 2;
             let before_branch: usize = widths[..branch].iter().map(|w| w + 2).sum();
             let least = glyph_and_borders + before_branch + widths[branch].min(BRANCH_SHOWN);
             panels.push(Panel {
-                title: match view.herds.get(i) {
-                    Some(herd) => self.outlines.title(herd, self.theme),
-                    None => Line::styled(format!(" {name} "), Modifier::BOLD),
-                },
+                title,
                 rows,
                 width,
                 least: width.min(least.min(u16::MAX as usize) as u16),
@@ -1574,7 +1575,7 @@ max = 3
     }
 
     #[test]
-    fn a_long_pause_reason_leaves_the_switch_chips_and_its_badge_in_view_beside_the_detail() {
+    fn a_long_pause_reason_leaves_the_switch_chips_and_its_start_in_view_at_120_columns() {
         let herd = "repo = \"/r\"\n[lead]\nprompt = \"lead\"\n";
         let root = config_dir(&[("prs", herd)], None);
         std::fs::create_dir(root.path().join("paused")).unwrap();
@@ -1588,7 +1589,32 @@ max = 3
         let terminal = render_at(&app, now, 120, 30);
         assert!(
             title_row(&terminal, "prs")
-                .starts_with("│╭ prs  merge install rebase cards design dialogs ready  ⏸╮╭ b "),
+                .starts_with("│╭ prs  merge install rebase cards design dialogs ready  ⏸ xxxxxx"),
+            "{:#?}",
+            lines(&terminal)
+        );
+    }
+
+    #[test]
+    fn a_paused_herds_badge_shows_whole_beside_the_detail_on_a_wide_pane() {
+        let herd = "repo = \"/r\"\n[lead]\nprompt = \"lead\"\n";
+        let root = config_dir(&[("loopherd-ui", herd)], None);
+        std::fs::create_dir(root.path().join("paused")).unwrap();
+        let pause = r#"{"since": "2026-11-05T09:00:00Z", "reason": "freeze"}"#;
+        std::fs::write(root.path().join("paused/loopherd-ui"), pause).unwrap();
+        let mut ledger = ledger();
+        for name in ["a", "b"] {
+            ledger.0.get_mut(name).unwrap().herd = Some("loopherd-ui".into());
+        }
+        let now = Instant::now();
+
+        let app = app_in(root.path(), &herdr(), &ledger, now);
+
+        let terminal = render_at(&app, now, 250, 30);
+        assert!(
+            title_row(&terminal, "loopherd-ui").starts_with(
+                "│╭ loopherd-ui  merge install rebase cards design dialogs ready  ⏸ freeze ╮╭ b "
+            ),
             "{:#?}",
             lines(&terminal)
         );
