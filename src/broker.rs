@@ -385,7 +385,7 @@ fn report(ctx: &mut Ctx, kind: Kind, text: &str, sink: &mut dyn Sink) -> Result<
         && let Err(e) = mark_awaiting(&*ctx.ledger, &mailboxes, &lead.name)
     {
         sink.err(&format!(
-            "loopherd report: warning: the report went out, but nothing will time its wait: {e:#}"
+            "loopherd report: warning: the report went out, but it won't show as waiting and no prompt will answer it: {e:#}"
         ));
     }
     if kind != Kind::Question || !crate::notify::labels_panes(&crate::herd::config_file(ctx.paths))

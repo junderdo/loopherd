@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::herd_view::{Member, View};
 use crate::herdr::AgentStatus;
-use crate::status::{label, sections};
+use crate::status::{ageless_label, sections};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Since(BTreeMap<String, Seen>);
@@ -29,7 +29,7 @@ impl Since {
         Since(
             members
                 .map(|m| {
-                    let status = label(m);
+                    let status = ageless_label(m);
                     let since = match self.0.get(&m.name) {
                         _ if m.retired.is_some() => None,
                         Some(seen) if seen.status == status => seen.since,
@@ -270,5 +270,34 @@ mod tests {
             .observe(&view(AgentStatus::Done), t0 + secs(1));
         assert_eq!(since.of("h", t0 + secs(2)), Some(secs(1)));
         assert_eq!(since.of("r", t0 + secs(2)), Some(secs(1)));
+    }
+
+    #[test]
+    fn a_wait_or_stall_growing_older_keeps_the_clock() {
+        let t0 = Instant::now();
+        let waiting = |minutes| Member {
+            lead: true,
+            waiting: Some(crate::herd_view::Waiting {
+                kind: crate::report::Kind::Gate,
+                minutes,
+            }),
+            ..member("l", AgentStatus::Working, false)
+        };
+        let stalled = |minutes| Member {
+            stalled: Some(minutes),
+            ..member("s", AgentStatus::Idle, false)
+        };
+        let since = Since::default()
+            .observe(
+                &snapshot(vec![
+                    member("l", AgentStatus::Idle, false),
+                    member("s", AgentStatus::Working, false),
+                ]),
+                t0,
+            )
+            .observe(&snapshot(vec![waiting(0), stalled(10)]), t0 + secs(2))
+            .observe(&snapshot(vec![waiting(1), stalled(11)]), t0 + secs(62));
+        assert_eq!(since.of("l", t0 + secs(2) + mins(31)), Some(mins(31)));
+        assert_eq!(since.of("s", t0 + secs(2) + mins(31)), Some(mins(31)));
     }
 }
