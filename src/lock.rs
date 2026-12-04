@@ -73,23 +73,24 @@ fn try_flock(file: &File) -> io::Result<bool> {
     }
 }
 
-/// How many times [`held_by`] reads `/proc/locks` before saying the holder
-/// isn't there, for a listing past a page that [`read_proc_locks`] can't
-/// read as one snapshot.
+/// The most times [`held_by`] reads `/proc/locks` looking for two reads in a
+/// row that agree on the holders, since a listing past a page isn't one snapshot.
 #[cfg(target_os = "linux")]
-const PROC_LOCKS_READS: usize = 3;
+const PROC_LOCKS_READS: usize = 5;
 
-/// `/proc/locks` in reads of a page or more. Each `read()` restarts the
+fn read_proc_locks() -> io::Result<String> {
+    read_listing(File::open("/proc/locks")?)
+}
+
+/// A seq_file listing in reads of a page or more. Each `read()` restarts the
 /// listing by position, so small reads (as `read_to_string`'s first ones are)
 /// skip a line when a lock ahead of it drops between them; one read returns up
 /// to a page as a consistent snapshot.
-fn read_proc_locks() -> io::Result<String> {
-    use std::io::Read;
-    let mut file = File::open("/proc/locks")?;
+fn read_listing(mut source: impl io::Read) -> io::Result<String> {
     let mut listing = vec![];
     let mut chunk = vec![0; 64 * 1024];
     loop {
-        match file.read(&mut chunk)? {
+        match source.read(&mut chunk)? {
             0 => break,
             n => listing.extend_from_slice(&chunk[..n]),
         }
@@ -110,14 +111,26 @@ fn held_by(file: &File, mut proc_locks: impl FnMut() -> io::Result<String>) -> S
         libc::minor(dev),
         meta.ino()
     );
-    let mut listed = Ok(vec![]);
-    for _ in 0..PROC_LOCKS_READS {
-        listed = proc_locks().map(|locks| holders(&locks, &id));
-        if !matches!(&listed, Ok(pids) if pids.is_empty()) {
-            break;
-        }
-    }
+    let listed = agreed_holders(|| proc_locks().map(|locks| holders(&locks, &id)));
     named(listed, meta.ino())
+}
+
+/// The holders two reads in a row agree on. A read that skipped the holder's
+/// line disagrees with one that didn't; reads that never agree within
+/// [`PROC_LOCKS_READS`] yield every pid any of them listed.
+#[cfg(target_os = "linux")]
+fn agreed_holders(mut read: impl FnMut() -> io::Result<Vec<u32>>) -> io::Result<Vec<u32>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut last = None;
+    for _ in 0..PROC_LOCKS_READS {
+        let pids = read()?;
+        if last.as_ref() == Some(&pids) {
+            return Ok(pids);
+        }
+        seen.extend(pids.iter().copied());
+        last = Some(pids);
+    }
+    Ok(seen.into_iter().collect())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -125,11 +138,12 @@ fn held_by(_: &File, _: impl FnMut() -> io::Result<String>) -> String {
     "; holder unknown".to_string()
 }
 
-/// The pids `/proc/locks` text lists holding a flock on `id`, `<major>:<minor>:<inode>`.
+/// The pids `/proc/locks` text lists holding a flock on `id`, `<major>:<minor>:<inode>`,
+/// sorted and each once: a lock added between reads can repeat a line.
 #[cfg(target_os = "linux")]
 fn holders(locks: &str, id: &str) -> Vec<u32> {
     // A blocked waiter's line carries "->"; it doesn't hold the lock.
-    locks
+    let pids: std::collections::BTreeSet<u32> = locks
         .lines()
         .filter(|line| !line.contains("->"))
         .filter_map(|line| {
@@ -139,7 +153,8 @@ fn holders(locks: &str, id: &str) -> Vec<u32> {
                 _ => None,
             }
         })
-        .collect()
+        .collect();
+    pids.into_iter().collect()
 }
 
 /// How the timeout names the holders: their pids, or why there are none. The
@@ -274,15 +289,108 @@ mod tests {
         let meta = file.metadata().unwrap();
         let (dev, ino) = (meta.dev(), meta.ino());
         let id = format!("{:02x}:{:02x}:{ino}", libc::major(dev), libc::minor(dev));
-        let mut reads = vec![
-            String::new(),
-            format!("1: FLOCK  ADVISORY  WRITE 4242 {id} 0 EOF\n"),
-        ]
-        .into_iter();
+        let held = format!("1: FLOCK  ADVISORY  WRITE 4242 {id} 0 EOF\n");
+        let mut reads = vec![String::new(), held.clone(), held].into_iter();
 
         let found = held_by(&file, || Ok(reads.next().unwrap()));
 
         assert_eq!(found, " by pid 4242");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn holders_are_taken_from_the_first_two_reads_in_a_row_that_agree() {
+        let mut reads = vec![vec![], vec![7], vec![], vec![7], vec![7], vec![9]].into_iter();
+
+        let agreed = agreed_holders(|| Ok(reads.next().unwrap()));
+
+        assert_eq!(agreed.unwrap(), [7]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_empty_reads_in_a_row_agree_the_holder_is_gone() {
+        let mut reads = vec![vec![7], vec![], vec![]].into_iter();
+
+        let agreed = agreed_holders(|| Ok(reads.next().unwrap()));
+
+        assert_eq!(agreed.unwrap(), Vec::<u32>::new());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_that_never_agree_name_every_pid_any_of_them_listed() {
+        let mut reads = vec![vec![], vec![8], vec![], vec![7], vec![]].into_iter();
+
+        let agreed = agreed_holders(|| Ok(reads.next().unwrap()));
+
+        assert_eq!(agreed.unwrap(), [7, 8]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_holder_listed_twice_is_named_once() {
+        let locks = "1: FLOCK  ADVISORY  WRITE 7 08:20:77 0 EOF\n\
+                     1: FLOCK  ADVISORY  WRITE 7 08:20:77 0 EOF\n";
+
+        let named = named(Ok(holders(locks, "08:20:77")), 77);
+
+        assert_eq!(named, " by pid 7");
+    }
+
+    /// Serves `chunks` one per `read()`, recording each buffer's length.
+    struct Chunked {
+        chunks: std::vec::IntoIter<&'static str>,
+        asked: Vec<usize>,
+    }
+
+    impl io::Read for Chunked {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.asked.push(buf.len());
+            let chunk = self.chunks.next().unwrap_or("").as_bytes();
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn the_listing_is_read_whole_a_page_or_more_at_a_time() {
+        let mut source = Chunked {
+            chunks: vec!["1: FLOCK a\n", "2: FLOCK b\n"].into_iter(),
+            asked: vec![],
+        };
+
+        let listing = read_listing(&mut source).unwrap();
+
+        assert_eq!(listing, "1: FLOCK a\n2: FLOCK b\n");
+        assert_eq!(source.asked.len(), 3);
+        assert!(
+            source.asked.iter().all(|&n| n >= 4096),
+            "{:?}",
+            source.asked
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_listing_shows_a_lock_this_process_holds() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let held = Lock::try_take(open(&dir.path().join("x.lock")))
+            .unwrap()
+            .unwrap();
+        let ino = held.metadata().unwrap().ino();
+
+        let listing = read_proc_locks().unwrap();
+
+        let pid = std::process::id().to_string();
+        assert!(
+            listing
+                .lines()
+                .any(|line| line.contains(&format!(":{ino} "))
+                    && line.split_whitespace().any(|f| f == pid)),
+            "{listing}"
+        );
     }
 
     #[cfg(target_os = "linux")]
