@@ -537,12 +537,12 @@ with the human's credentials, so a merge the human didn't make shows up.
 The lead's first lookup only marks where its window starts, so no earlier
 merge is sent; later ones run at most once a minute across its watches,
 only while `kinds` holds `merge_alert`, and a re-armed watch catches up on
-merges it missed. An attended member's merge sends none: its branch is
-skipped while the member is open or retired within the lookup's window,
-and the watch prints `<name> merged` only while it is open (D140, D186). A lookup that fails
+merges it missed. An attended member's merge sends none, retired or not, unless a later
+member of the herd took its branch; the watch prints `<name> merged` only
+while it is open (D140, D186). A lookup that fails
 warns on the watch's stderr. Not covered: pushes straight to the branch,
 merges after the lead's watch stops for good (a drained lead), and an
-attended member retired before its merge, which prints no `merged`. A `credentials` lead can't merge, so it
+attended member retired before its merge, which nothing announces. A `credentials` lead can't merge, so it
 gets no alert.
 
 To guard a `merge = false` lead with split credentials instead, set
