@@ -124,6 +124,7 @@ pub trait Herdr {
     fn agent(&self, name: &str) -> Result<Agent>;
     fn tabs_in(&self, workspace_id: &str) -> Result<Vec<Tab>>;
     fn panes_in(&self, workspace_id: &str) -> Result<Vec<Pane>>;
+    /// Fails with [`events::PaneNotFound`] only when herdr says no such pane exists.
     fn pane(&self, pane_id: &str) -> Result<Pane>;
     /// The active tab of the workspace the human's client shows, if herdr knows one.
     fn visible_tab(&self) -> Result<Option<String>>;
@@ -609,7 +610,14 @@ impl Herdr for CliHerdr {
     }
 
     fn pane(&self, pane_id: &str) -> Result<Pane> {
-        let result = self.call_ok(&["pane", "get", pane_id])?;
+        let args = ["pane", "get", pane_id];
+        let result = match self.call(&args)? {
+            Err(e) if e.code == "pane_not_found" => {
+                return Err(anyhow::Error::new(events::PaneNotFound)
+                    .context(format!("herdr pane get: {}", e.message)));
+            }
+            reply => ok_reply(&args, reply)?,
+        };
         Ok(parse::<PaneJson>(&result["pane"], "pane get")?.into())
     }
 
