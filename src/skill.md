@@ -241,7 +241,7 @@ Init never launches an agent.
    gathered too. Gather from every round's review file, not only the last
    one, into one follow-up and one nit comment, each routed as below.
    First check for everything an earlier gathering can leave: a follow-up
-   citing PR <n>, a question to the human naming it, its minors in the
+   citing PR <n>, a question to the human listing its follow-up minors, its minors in the
    member's next PR's scope, and a nit comment on it; file only what's
    missing, since a restart before the handoff leaves no record of a
    gathering.
@@ -985,7 +985,7 @@ Shepherd section has the detail):
    every round's review file, not only the last one, into one follow-up
    and one PR comment marked non-blocking for the nits. First check for
    everything an earlier gathering can leave: a follow-up citing PR <n>, a
-   question to the human naming it, its minors in the member's next PR's
+   question to the human listing its follow-up minors, its minors in the member's next PR's
    scope, and a nit comment on it; file only what's missing, since a restart
    before the handoff leaves no record of a gathering. The
    follow-up goes where Review rounds says:
@@ -1226,7 +1226,7 @@ What differs from the shepherd:
   and one nit comment marked non-blocking; the follow-up is routed as
   above, and nits are not tasks. First check for everything an earlier
   gathering can leave: a follow-up citing PR <n>, a question to the human
-  naming it, its minors in the member's next PR's scope, and a nit comment
+  listing its follow-up minors, its minors in the member's next PR's scope, and a nit comment
   on it; file only what's missing, since a restart before the handoff leaves no
   record of a gathering. Later rounds don't repeat
   earlier rounds' minors and
