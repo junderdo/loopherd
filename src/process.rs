@@ -17,6 +17,10 @@ pub trait Procs {
     fn cmdline(&self, pid: u32) -> Option<Vec<String>>;
     /// `path` as `pid` would open it: relative to its cwd, symlinks followed.
     fn resolve(&self, pid: u32, path: &str) -> Option<PathBuf>;
+    /// The pids holding a flock on `path`; `None` where the system doesn't list them.
+    fn flock_holders(&self, _path: &Path) -> Option<Vec<u32>> {
+        None
+    }
 }
 
 pub struct ProcFs;
@@ -40,6 +44,11 @@ impl Procs for ProcFs {
 
     fn resolve(&self, pid: u32, path: &str) -> Option<PathBuf> {
         std::fs::canonicalize(os::cwd(pid)?.join(path)).ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn flock_holders(&self, path: &Path) -> Option<Vec<u32>> {
+        crate::lock::flock_holders(path).ok()
     }
 }
 
@@ -331,6 +340,15 @@ pub fn claim(
     })
 }
 
+pub fn terminate(pid: u32) -> Result<()> {
+    let pid = libc::pid_t::try_from(pid)?;
+    // SAFETY: kill takes no pointers.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 pub fn is_herdr(exe: &Path) -> bool {
     let name = exe.file_name().and_then(|n| n.to_str());
     name.is_some_and(|n| n.strip_suffix(" (deleted)").unwrap_or(n) == "herdr")
@@ -373,12 +391,14 @@ mod fake {
 
     use super::*;
 
-    /// pid → (exe, parent, start), pid → cmdline, and path → resolved path.
+    /// pid → (exe, parent, start), pid → cmdline, path → resolved path, and
+    /// lock file → the pids holding it.
     #[derive(Default)]
     pub struct FakeProcs(
         pub BTreeMap<u32, (PathBuf, u32, u64)>,
         pub BTreeMap<u32, Vec<String>>,
         pub BTreeMap<String, PathBuf>,
+        pub BTreeMap<PathBuf, Vec<u32>>,
     );
 
     /// The shell of [`FakeProcs::pane`].
@@ -445,6 +465,9 @@ mod fake {
         fn resolve(&self, _pid: u32, path: &str) -> Option<PathBuf> {
             self.2.get(path).cloned()
         }
+        fn flock_holders(&self, path: &Path) -> Option<Vec<u32>> {
+            self.3.get(path).cloned()
+        }
     }
 }
 
@@ -452,6 +475,17 @@ mod fake {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn terminate_sends_sigterm() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        terminate(child.id()).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+    }
 
     #[test]
     fn the_real_proc_reads_this_process() {

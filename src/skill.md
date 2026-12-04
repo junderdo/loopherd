@@ -1249,7 +1249,8 @@ What differs from the shepherd:
 - **After a restart** the shepherd, or the herdr plugin's startup hook,
   runs `loopherd revive`, which prompts you
   to re-arm whenever nothing holds `watch-<your name>.lock`, whether herdr
-  resumed you or revive did. Re-read `loopherd status` and `loopherd reports
+  resumed you or revive did. A watch holding it that outlived your Claude
+  is ended first (`ended stale watch pid <n>`). Re-read `loopherd status` and `loopherd reports
   --all --tail 40` (for a fuller history, `--since <time>` or plain
   `--all`) and the skill's Lead section (`loopherd --skill --section
   lead`, not the whole skill), then arm your watch again.
