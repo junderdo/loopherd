@@ -1802,6 +1802,18 @@ mod tests {
             ledger.0["zpr-1"].unsandboxed.as_deref(),
             Some("it has no worktree of its own, and its sandbox won't open the main checkout")
         );
+        let (mailbox, _) =
+            crate::report::history(&setup.config.path().join("reports"), "zpr-1").unwrap();
+        assert!(
+            mailbox.iter().any(|e| e.body
+                == crate::report::Body::Note {
+                    text: "zpr-1 runs unsandboxed (it has no worktree of its own, and its \
+                           sandbox won't open the main checkout); give herd prs's template \
+                           pr a branch"
+                        .into()
+                }),
+            "{mailbox:?}"
+        );
     }
 
     #[test]
