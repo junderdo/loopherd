@@ -7094,6 +7094,23 @@ mod tests {
     #[test]
     fn a_report_after_the_paused_stop_means_no_stall() {
         let world = parked();
+        put_at(
+            &world.reports(),
+            "lh-1",
+            "2026-11-01T09:10:00Z",
+            Body::report(Kind::Done, "shipped"),
+        );
+
+        assert_eq!(
+            world.lead_once_at("2026-11-01T10:00:00Z").unwrap(),
+            ["lh-1 done 2026-11-01 09:10 UTC shipped"]
+        );
+        assert_eq!(world.lead_once_at("2026-11-01T11:00:00Z"), None);
+    }
+
+    #[test]
+    fn a_finishing_stop_after_the_paused_stop_means_no_stall() {
+        let world = parked();
         put_at(&world.reports(), "lh-1", "2026-11-01T09:10:00Z", stop(0, 0));
 
         assert_eq!(
