@@ -80,7 +80,7 @@ pub fn install(path: &Path, defaults: &str, now: SystemTime) -> Result<Outcome<S
             .is_some_and(Item::is_value)
     {
         bail!(
-            "keys.command is an inline array in {}; bind the keys by hand (see loopherd's README)",
+            "keys.command is an inline array in {}; bind the keys by hand (see docs/install.md in loopherd's repo)",
             path.display()
         );
     }
