@@ -90,8 +90,8 @@ offer_herdr_plugin() {
   fi
   local timed=
   # Without a terminal a hung clone or wedged server mustn't hang the install;
-  # on one, timeout(1) would swallow Ctrl-C.
-  if [[ ! -t 0 ]] && command -v timeout >/dev/null; then
+  # on one, timeout(1) would swallow Ctrl-C, even with stdin redirected.
+  if ! (: </dev/tty) 2>/dev/null && command -v timeout >/dev/null; then
     timed=1
     run=(timeout "$herdr_plugin_timeout" "${run[@]}")
   fi
@@ -103,17 +103,20 @@ offer_herdr_plugin() {
     echo "install: herdr plugin $verb failed; the rest of the install is unaffected" >&2
   else
     herdr_plugin_installed=1
-    [[ "$verb" != update ]] || say_updated_herdr_plugin "$version"
+    [[ "$verb" != update ]] || say_updated_herdr_plugin "$version" "$ours" "$from"
   fi
 }
 
-# Usage: say_updated_herdr_plugin <the version before the update>
+# Usage: say_updated_herdr_plugin <the version before the update> <ours> <whose ours is>
 say_updated_herdr_plugin() {
-  local listed now
+  local listed now before=$1 ours=$2 from=$3 why="herdr updates from the ref it installed"
   listed=$(list_herdr_plugin) || return 0
   IFS=$'\x1f' read -r now _ <<<"$listed"
-  if [[ "$now" == "$1" ]]; then
-    echo "loopherd's herdr plugin is still $1 after the update; herdr updates from the ref it installed, so reinstall it by hand: $herdr_plugin_reinstall"
+  # A release's tag is on GitHub; a checkout may be a branch or unpushed.
+  [[ -n "${LOOPHERD_EXTRAS_RELEASE:-}" ]] ||
+    why="$why, or GitHub doesn't have $ours yet (a branch, or an unpushed main), which no reinstall fixes until it's pushed"
+  if [[ "$now" == "$before" ]]; then
+    echo "loopherd's herdr plugin is still $before after the update, not $from's $ours: $why. For a pinned ref, reinstall it by hand: $herdr_plugin_reinstall"
   elif [[ -n "$now" ]]; then
     echo "loopherd's herdr plugin is now $now"
   fi

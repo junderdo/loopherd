@@ -229,6 +229,16 @@ for what 0.7.0 already had, and the changelog.
   `open` switches to the target's tab too. `workspace list` gives each
   workspace's `focused` and `active_tab_id` (LH-290).
 
+- **Plugin panes across a restart** (LH-480, 0.9.5, probed 2026-12-03 on
+  an isolated server). After `server stop` and a start, a split plugin
+  pane comes back under its old ID, tab and label (`loopherd view`), but
+  running a bare login shell in the plugin's root, not its command. herdr
+  no longer counts it as a plugin pane: `plugin pane focus` answers
+  `plugin_pane_not_found`. A plugin pane closed before the stop isn't
+  restored. A split plugin pane's command gets `HERDR_TAB_ID` and
+  `HERDR_WORKSPACE_ID` beside `HERDR_PANE_ID`. The startup hook runs after
+  the panes are restored, so it sees the bare pane.
+
 ## Key bindings in config.toml (0.9.5, LH-424)
 
 Checked 2026-11-21 against herdr 0.9.5's source (`src/config/io.rs`,
