@@ -510,10 +510,11 @@ enum Command {
     /// files and their repos, the ledger, pause files, mailboxes and members'
     /// panes, and with `--trackers` each herd's `source` and `backlog`. Only
     /// reads. Prints each warning and failure with the command that fixes
-    /// it, then `doctor: <n> ok, <n> warnings, <n> failures`. Exits 0 when
-    /// clean or only warnings, 1 on any failure, 2 when it couldn't run.
+    /// it, and an info line per herd with new features from `herd upgrade`,
+    /// then `doctor: <n> ok, <n> warnings, <n> failures`. Exits 0 when clean,
+    /// or only info or warnings, 1 on any failure, 2 when it couldn't run.
     Doctor {
-        /// List every check, not only the problems.
+        /// List every check, not only the info lines, warnings and failures.
         #[arg(long)]
         verbose: bool,
         /// Print every check and the counts as JSON.
@@ -546,10 +547,14 @@ enum Command {
     /// install.sh, never moving to an older release unless --version names
     /// it. A source install fast-forwards its checkout's default branch and
     /// runs scripts/install --update, refusing a dirty tree or another branch.
-    /// Either replaces ~/.local/bin/loopherd.
+    /// Either replaces ~/.local/bin/loopherd, then runs that binary's
+    /// `loopherd herd upgrade`, which on a terminal offers each herd's new
+    /// features and asks `Apply? [Y/n]`; skipped for a release older than
+    /// v0.2.1, which lacks it.
     Update {
-        /// Only report whether a newer release or commits are out: exits 0 up
-        /// to date, 1 behind, 2 when it couldn't check.
+        /// Only report whether a newer release or commits are out, and how
+        /// many new features herds have waiting for `herd upgrade`: exits 0
+        /// up to date, 1 behind, 2 when it couldn't check.
         #[arg(long, conflicts_with = "version")]
         check: bool,
         /// Install this release, older or the current one included; release
