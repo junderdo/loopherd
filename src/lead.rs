@@ -335,6 +335,46 @@ mod tests {
         fn with_lead(lead: &str) -> Setup {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().to_path_buf();
+            Setup::at(dir, root, lead)
+        }
+
+        /// [`Setup::with_lead`] inside Claude Code's temp dir, with paths that find it there.
+        fn in_claude_temp_dir(lead: &str) -> (Setup, Paths) {
+            let dir = tempfile::tempdir().unwrap();
+            let env = crate::test_fakes::claude_tmpdir_env(dir.path());
+            let root = dir.path().join(crate::test_fakes::claude_uid_dir());
+            fs::create_dir_all(&root).unwrap();
+            let setup = Setup::at(dir, root, lead);
+            let paths = Paths {
+                env,
+                ..setup.paths()
+            };
+            (setup, paths)
+        }
+
+        /// [`Setup::with_lead`] in the OS temp dir's `claude-<uid>`, with paths whose
+        /// `CLAUDE_CODE_TMPDIR` is too long for sandboxed commands' temp dir.
+        fn in_os_temp_dir_beside_a_long_claude_one(lead: &str) -> (Setup, Paths) {
+            let dir = tempfile::tempdir().unwrap();
+            let long = dir
+                .path()
+                .join("a-claude-code-temp-dir-too-long-for-commands");
+            let os = dir.path().join("os");
+            let env = crate::test_fakes::fake_env(&[
+                ("CLAUDE_CODE_TMPDIR", long.as_path()),
+                ("TMPDIR", os.as_path()),
+            ]);
+            let root = os.join(crate::test_fakes::claude_uid_dir());
+            fs::create_dir_all(&root).unwrap();
+            let setup = Setup::at(dir, root, lead);
+            let paths = Paths {
+                env,
+                ..setup.paths()
+            };
+            (setup, paths)
+        }
+
+        fn at(dir: tempfile::TempDir, root: PathBuf, lead: &str) -> Setup {
             let repo = testing::repo_with_origin(&root);
             fs::create_dir_all(root.join("config/herds")).unwrap();
             let mut herd = format!(
@@ -1824,6 +1864,151 @@ mod tests {
                 }),
             "{mailbox:?}"
         );
+    }
+
+    fn exposed(setup: &Setup) -> String {
+        format!(
+            "its worktree {} is inside {}, which Claude Code's sandbox opens to writes, so the \
+             herd's other worktrees and main checkout there are writable; move herd h's repo \
+             out of it",
+            setup.worktree().display(),
+            setup.root.display()
+        )
+    }
+
+    #[test]
+    fn require_refuses_a_lead_whose_worktree_is_inside_claudes_temp_dir() {
+        let (setup, paths) = Setup::in_claude_temp_dir(PROMPT);
+        let herdr = herdr();
+
+        let err = lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "sandbox: lead-h can't run sandboxed: {}, or set [lead] sandbox = \"prefer\" \
+                 in herd h to start it with them as warnings",
+                exposed(&setup)
+            )
+        );
+        assert!(herdr.tabs().is_empty());
+        assert_left_nothing(&setup);
+    }
+
+    #[test]
+    fn a_long_claude_temp_dir_also_judges_the_os_one_its_commands_get_and_pins_it() {
+        let (setup, paths) = Setup::in_os_temp_dir_beside_a_long_claude_one(PROMPT);
+
+        let err = lead(
+            &herdr(),
+            &mut MemLedger::default(),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap_err();
+
+        assert!(format!("{err:#}").contains(&exposed(&setup)), "{err:#}");
+        assert_left_nothing(&setup);
+
+        let (setup, paths) =
+            Setup::in_os_temp_dir_beside_a_long_claude_one("prompt = \"go\"\nsandbox = \"prefer\"");
+        run(
+            &herdr(),
+            &mut MemLedger::default(),
+            &paths,
+            &request(&[]),
+            false,
+            Some("w1"),
+        )
+        .unwrap();
+        let settings: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(setup.root.join("config/sandbox/lead-h.json")).unwrap(),
+        )
+        .unwrap();
+        let os = setup.root.parent().unwrap();
+        let long = os.with_file_name("a-claude-code-temp-dir-too-long-for-commands");
+        assert_eq!(
+            settings["env"],
+            serde_json::json!({
+                "CLAUDE_CODE_TMPDIR": long.display().to_string(),
+                "TMPDIR": os.display().to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_credentials_lead_inside_claudes_temp_dir_isnt_started_even_under_prefer() {
+        let (setup, paths) = Setup::in_claude_temp_dir(&credentials("sandbox = \"prefer\""));
+        origin_on_github(&setup, "https://github.com/acme/widgets.git");
+        store_credentials(&setup, true, Some("github_pat_1\n"));
+        let herdr = herdr();
+
+        let err = lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "sandbox: lead-h can't start with merge_guard = \"credentials\": {}, or set \
+                 [lead] merge_guard = \"hook\" in herd h",
+                exposed(&setup)
+            )
+        );
+        assert!(herdr.tabs().is_empty());
+    }
+
+    #[test]
+    fn prefer_starts_a_lead_inside_claudes_temp_dir_warning_in_its_mailbox_and_pinning_the_dir() {
+        let (setup, paths) = Setup::in_claude_temp_dir("prompt = \"go\"\nsandbox = \"prefer\"");
+        let herdr = herdr();
+
+        let (out, code) = run(
+            &herdr,
+            &mut MemLedger::default(),
+            &paths,
+            &request(&[]),
+            false,
+            Some("w1"),
+        )
+        .unwrap();
+
+        let warning = format!(
+            "lead-h's sandbox can't keep it out of herd h's other worktrees: its worktree {} is \
+             inside {}, which Claude Code's sandbox opens to writes, so the herd's other \
+             worktrees and main checkout there are writable; move the repo out of it",
+            setup.worktree().display(),
+            setup.root.display()
+        );
+        assert_eq!(code, 0);
+        assert!(out.starts_with(&format!("warning: {warning}\n")), "{out}");
+        let (mailbox, _) = report::history(&setup.root.join("state/reports"), "lead-h").unwrap();
+        assert!(
+            mailbox.iter().any(|e| e.body
+                == Body::Note {
+                    text: warning.clone()
+                }),
+            "{mailbox:?}"
+        );
+        let settings: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(setup.root.join("config/sandbox/lead-h.json")).unwrap(),
+        )
+        .unwrap();
+        let base = setup.root.parent().unwrap().display().to_string();
+        assert_eq!(settings["env"]["CLAUDE_CODE_TMPDIR"], base.as_str());
     }
 
     #[test]

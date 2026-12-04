@@ -22,6 +22,35 @@ pub(crate) fn executable(path: &Path, contents: impl AsRef<[u8]>) {
     );
 }
 
+thread_local! {
+    static FAKE_ENV: std::cell::RefCell<Vec<(&'static str, std::ffi::OsString)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An env lookup, for `Paths::env`, holding only `CLAUDE_CODE_TMPDIR` as `dir`
+/// on this test's thread, so the lead's sandbox finds its temp dir there.
+pub(crate) fn claude_tmpdir_env(dir: &Path) -> fn(&str) -> Option<std::ffi::OsString> {
+    fake_env(&[("CLAUDE_CODE_TMPDIR", dir)])
+}
+
+/// An env lookup, for `Paths::env`, holding only `vars` on this test's thread.
+pub(crate) fn fake_env(vars: &[(&'static str, &Path)]) -> fn(&str) -> Option<std::ffi::OsString> {
+    FAKE_ENV.set(vars.iter().map(|(k, v)| (*k, v.into())).collect());
+    |name| {
+        FAKE_ENV.with_borrow(|vars| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.clone())
+        })
+    }
+}
+
+/// `claude-<uid>`, the dir Claude Code makes for this user in its temp base.
+pub(crate) fn claude_uid_dir() -> String {
+    // SAFETY: getuid can't fail and touches no memory.
+    format!("claude-{}", unsafe { libc::getuid() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
