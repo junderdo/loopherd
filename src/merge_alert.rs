@@ -81,8 +81,8 @@ impl MergeAlerts {
     /// over [`STALE_AFTER`] without a successful one, the merges not yet sent
     /// come as one summary. On a `waking` round a lookup waits, up to
     /// [`WAKES_HOLD_OFF`]. Repeats are left to `notify::send`'s marks. A
-    /// merge from the branch of an attended member of the herd in `ledger`,
-    /// retired or not, sends nothing. A failure warns once a streak.
+    /// merge from a branch whose newest record in the herd in `ledger`
+    /// is an attended member's, retired or not, sends nothing. A failure warns once a streak.
     pub fn poll(
         &mut self,
         paths: &Paths,
@@ -160,12 +160,16 @@ impl MergeAlerts {
             }
         };
         let total = prs.len();
+        // Grill and worker templates share a branch pattern, so a later worker may reuse one.
         let attended = |head: &str| {
-            entries.values().any(|e| {
-                e.attended.is_some()
-                    && e.herd.as_deref() == Some(self.herd.as_str())
-                    && e.branch.as_deref() == Some(head)
-            })
+            entries
+                .values()
+                .filter(|e| {
+                    e.herd.as_deref() == Some(self.herd.as_str())
+                        && e.branch.as_deref() == Some(head)
+                })
+                .max_by_key(|e| humantime::parse_rfc3339_weak(&e.created).ok())
+                .is_some_and(|newest| newest.attended.is_some())
         };
         let prs: Vec<_> = prs.into_iter().filter(|pr| !attended(&pr.head)).collect();
         let stale = now

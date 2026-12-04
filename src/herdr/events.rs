@@ -45,14 +45,14 @@ pub enum Pushed {
     Ended,
 }
 
-/// A subscribed pane doesn't exist, which rejects the whole request. Find it
-/// with `anyhow::Error::is`.
+/// herdr has no pane by an id it was given: a subscribe naming one rejects
+/// the whole request. Find it with `anyhow::Error::is`.
 #[derive(Debug)]
 pub struct PaneNotFound;
 
 impl std::fmt::Display for PaneNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("herdr has no pane by a subscribed id")
+        f.write_str("herdr has no pane by that id")
     }
 }
 
