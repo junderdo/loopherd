@@ -53,8 +53,9 @@ curl -fsSL https://junderdo.dev/loopherd/install.sh | LOOPHERD_NO_SPLASH=1 sh
 `--version vX.Y.Z` to pick a release, older ones included). It offers
 none of the extras: it refreshes only the agent types loopherd installed
 and prints the skills plugin's update command. `loopherd setup` still asks,
-on a terminal, for any setting still unset, including one where you pressed
-Enter to keep the default, since that writes nothing. After it
+on a terminal, about each group of settings that is still wholly unset. The
+handoff context limits stay unset if you pressed Enter through all three, so
+an update asks them again. After it
 installs, or finds nothing new, it runs the installed binary's
 `loopherd herd upgrade`, which offers each herd what newer init writes;
 `--check` counts those instead.

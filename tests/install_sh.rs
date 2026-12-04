@@ -1002,7 +1002,7 @@ fn an_update_says_once_that_it_offers_nothing() {
 
     assert!(out.status.success(), "{out:?}");
     let said = String::from_utf8_lossy(&out.stdout);
-    let line = "install: LOOPHERD_UPDATE=1 is set, so this updates without offering the extras; unset it for a fresh install's offers";
+    let line = "install: updating without offering the extras (LOOPHERD_UPDATE=1); for a fresh install's offers, run without it";
     assert_eq!(said.matches(line).count(), 1, "{said}");
 }
 

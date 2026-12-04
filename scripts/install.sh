@@ -155,7 +155,7 @@ main() {
   [ "$#" -eq 0 ] || die "takes no options; it asks about each extra as it installs"
   # A variable left in a shell would otherwise hide a fresh install's offers silently.
   [ "${LOOPHERD_UPDATE:-}" != 1 ] ||
-    say "LOOPHERD_UPDATE=1 is set, so this updates without offering the extras; unset it for a fresh install's offers"
+    say "updating without offering the extras (LOOPHERD_UPDATE=1); for a fresh install's offers, run without it"
   need_tools
   target=$(target)
   base=${LOOPHERD_RELEASE_BASE:-https://github.com/junderdo/loopherd/releases}
