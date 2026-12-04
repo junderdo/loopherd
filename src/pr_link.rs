@@ -84,10 +84,14 @@ fn owner(
         None
     });
     if let Some(head) = head {
+        let branches = status::Branches::default();
         let on_head: Vec<&AgentRecord> = entries
             .values()
-            .filter(|r| on_branch(r, &head.branch) && in_repo(r, &head.repo, heads))
+            .filter(|r| on_branch(r, &head.branch, &branches) && in_repo(r, &head.repo, heads))
             .collect();
+        for refusal in branches.into_refusals() {
+            eprintln!("loopherd pr: {refusal}");
+        }
         if !on_head.is_empty() {
             return on_head.iter().find(|r| !r.retired).map(|r| r.name.clone());
         }
@@ -97,10 +101,10 @@ fn owner(
 
 /// `record` is on `branch`: its recorded branch or, for a detached spawn,
 /// its worktree's branch now.
-fn on_branch(record: &AgentRecord, branch: &str) -> bool {
+fn on_branch(record: &AgentRecord, branch: &str, branches: &status::Branches) -> bool {
     match record.branch.as_deref() {
         Some(recorded) if !recorded.is_empty() => recorded == branch,
-        _ => !record.retired && status::branch(record).is_some_and(|now| now == branch),
+        _ => !record.retired && branches.of(record).is_some_and(|now| now == branch),
     }
 }
 

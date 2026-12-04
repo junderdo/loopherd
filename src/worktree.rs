@@ -1251,7 +1251,8 @@ pub(crate) struct PinnedGit {
     common: PathBuf,
     /// Whether git reads `config.worktree` files at all.
     worktree_config: bool,
-    /// The git dirs whose `config.worktree` [`PinnedGit::new`] checked.
+    /// The git dirs whose `config.worktree` [`PinnedGit::new`] checked,
+    /// canonical so any spelling of one matches.
     checked: Vec<PathBuf>,
 }
 
@@ -1296,7 +1297,10 @@ impl PinnedGit {
         Ok(Self {
             common,
             worktree_config,
-            checked: git_dirs,
+            checked: git_dirs
+                .iter()
+                .filter_map(|d| d.canonicalize().ok())
+                .collect(),
         })
     }
 
@@ -1328,7 +1332,10 @@ impl PinnedGit {
             return Ok(());
         };
         let git_dir = git_dir(&checkout)?;
-        if self.checked.contains(&git_dir) {
+        if git_dir
+            .canonicalize()
+            .is_ok_and(|dir| self.checked.contains(&dir))
+        {
             return Ok(());
         }
         refuse_config_worktree(
@@ -3127,6 +3134,64 @@ mod tests {
             "{err:#}"
         );
         assert!(wt.exists());
+    }
+
+    #[test]
+    fn pinned_git_reads_each_admin_dir_once_however_the_repo_or_gitdir_is_spelled() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        git(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let below_root = |p: &Path| p.strip_prefix(root.path()).unwrap().to_path_buf();
+        let up = "../".repeat(below_root(&wt).components().count());
+        let admin = below_root(&repo).join(".git/worktrees/feat-x");
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {up}{}\n", admin.display()),
+        )
+        .unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+
+        for spelled in [&repo, &link] {
+            let pinned = PinnedGit::new(spelled).unwrap();
+            let planted = repo.join(".git/worktrees/feat-x/config.worktree");
+            std::fs::write(&planted, "[core]\n\tfsmonitor = true\n").unwrap();
+
+            let checked = pinned.command(&wt);
+
+            std::fs::remove_file(&planted).unwrap();
+            assert!(
+                checked.is_ok(),
+                "{}: {:#}",
+                spelled.display(),
+                checked.unwrap_err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkout_whose_git_dir_lies_outside_the_common_dir_has_its_own_config_checked() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        git(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let redirected = root.path().join("gd");
+        std::fs::create_dir(&redirected).unwrap();
+        let planted = redirected.join("config.worktree");
+        std::fs::write(&planted, "[core]\n\tfsmonitor = true\n").unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", redirected.display()),
+        )
+        .unwrap();
+
+        let err = PinnedGit::new(&repo).unwrap().command(&wt).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains(&planted.display().to_string()),
+            "{err:#}"
+        );
     }
 
     #[test]
