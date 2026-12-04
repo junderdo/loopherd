@@ -69,8 +69,11 @@ impl Sandbox {
             &root.join("scripts/install"),
             fs::read_to_string(format!("{REPO}/scripts/install")).unwrap(),
         );
+        fakes::copied(
+            format!("{REPO}/scripts/install-extras"),
+            root.join("scripts/install-extras"),
+        );
         for file in [
-            "install-extras",
             "install-agents.bash",
             "install-skills.bash",
             "install-herdr-plugin.bash",
