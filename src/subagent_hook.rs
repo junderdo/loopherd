@@ -239,7 +239,8 @@ mod tests {
     }
 
     fn bodies(dir: &Path, name: &str) -> Vec<Body> {
-        let (entries, bad) = history(dir, name).unwrap();
+        let (entries, skipped) = history(dir, name).unwrap();
+        let bad: Vec<_> = skipped.into_iter().collect();
         assert!(bad.is_empty(), "{bad:?}");
         entries.into_iter().map(|e| e.body).collect()
     }

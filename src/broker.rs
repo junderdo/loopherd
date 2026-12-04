@@ -2349,7 +2349,8 @@ impl Started {
 }
 
 /// Warns when the broker that took the lock before the restart's own runs another binary than
-/// `exe`; silent when `exe` is a bare name, as a reinstalled binary's is, since it can't be compared.
+/// `exe`; silent when `exe` is a bare name, as a reinstalled binary's is, since a stat would
+/// resolve it against the cwd, not PATH.
 fn warn_of_another_binary(
     paths: &Paths,
     lead: &str,
@@ -2361,6 +2362,7 @@ fn warn_of_another_binary(
         return;
     };
     let runs = match recorded_binary(paths, lead) {
+        Some(_) if exe.parent() == Some(Path::new("")) => return,
         Some(b) if FileId::of(exe).is_none_or(|file| file == b.file) => return,
         Some(b) => format!(
             "runs {} ({}), not {}",
@@ -6321,14 +6323,22 @@ mod tests {
     }
 
     fn restarted_with(world: &World, started: Started, binary: Option<(&str, FileId)>) -> Kept {
-        let exe = std::env::current_exe().unwrap();
+        restarted_from(world, &std::env::current_exe().unwrap(), started, binary)
+    }
+
+    fn restarted_from(
+        world: &World,
+        exe: &Path,
+        started: Started,
+        binary: Option<(&str, FileId)>,
+    ) -> Kept {
         let mut said = Kept::default();
         let mut lock = None;
         restart_broker_with(
             &world.paths,
             "lead-h",
             Duration::from_secs(10),
-            &exe,
+            exe,
             &mut said,
             &mut || {
                 lock = Some(locked_by(&world.paths, binary));
@@ -6384,6 +6394,24 @@ mod tests {
 
         assert!(same.err.is_empty(), "{:?}", same.err);
         assert!(own.err.is_empty(), "{:?}", own.err);
+    }
+
+    #[test]
+    fn a_restart_from_a_bare_exe_name_warns_nothing_whatever_the_cwd_holds() {
+        let world = World::new();
+        let other = FileId::of(Path::new("/")).unwrap();
+        // Tests run in the crate root, so this bare name resolves to a file there.
+        let bare = Path::new("Cargo.toml");
+        assert!(FileId::of(bare).is_some_and(|file| file != other));
+
+        let said = restarted_from(
+            &world,
+            bare,
+            Started::Another(7),
+            Some(("/old/loopherd", other)),
+        );
+
+        assert!(said.err.is_empty(), "{:?}", said.err);
     }
 
     #[test]
