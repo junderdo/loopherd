@@ -1247,8 +1247,25 @@ struct LockRecord {
 }
 
 impl LockRecord {
+    /// Rewrites the record in place, as renaming over it would drop the lock
+    /// on it. Padding a shorter record with blank lines before trimming it
+    /// keeps every read whole: old, padded, or new.
     fn write(&self) {
-        let _ = std::fs::write(&self.path, &self.text);
+        use std::os::unix::fs::FileExt;
+        let Ok(file) = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&self.path)
+        else {
+            return;
+        };
+        let old = file.metadata().map_or(0, |m| m.len());
+        let mut bytes = self.text.clone().into_bytes();
+        bytes.resize(bytes.len().max(old as usize), b'\n');
+        if file.write_all_at(&bytes, 0).is_ok() {
+            let _ = file.set_len(self.text.len() as u64);
+        }
     }
 
     fn clear(&self) {
@@ -6131,6 +6148,43 @@ mod tests {
             *tried.lock().unwrap(),
             vec![(installed.clone(), "lead-h".to_string(), true)]
         );
+    }
+
+    #[test]
+    fn a_reader_never_sees_a_lock_record_empty_or_missing_a_line_while_it_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lead-h.lock");
+        let mut record = LockRecord {
+            path: path.clone(),
+            text: "30\nmarks\nfile 1 2\n".into(),
+        };
+        record.write();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut torn = vec![];
+                while !done.load(Ordering::SeqCst) {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    if !text.starts_with("30\nmarks\nfile 1 2\n") {
+                        torn.push(text);
+                    }
+                }
+                torn
+            });
+            for ino in 0..20_000u64 {
+                // Alternating widths, so a rewrite both shortens and lengthens it.
+                let ino = if ino % 2 == 0 { ino } else { u64::MAX - ino };
+                record.failed(FileId { dev: 1, ino });
+            }
+            done.store(true, Ordering::SeqCst);
+            let torn = reader.join().unwrap();
+            assert!(
+                torn.is_empty(),
+                "{} torn reads, as {:?}",
+                torn.len(),
+                torn.first()
+            );
+        });
     }
 
     #[test]
