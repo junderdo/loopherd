@@ -838,3 +838,55 @@ fn install_hook_names_every_hook_it_installs_and_removes() {
     let help = stdout(&loopherd(home.path(), &["install-hook", "--help"]));
     assert!(help.contains("SubagentStart and SubagentStop"), "{help}");
 }
+
+#[test]
+fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let shepherd = flat_section(&printed, "\n## Shepherd\n", "\n## Lead\n");
+    assert!(
+        shepherd.contains(
+            "| `<herd> drained` | Lead's watch only: your herd is paused and has no open (non-retired) worker."
+        ),
+        "{shepherd}"
+    );
+    assert!(
+        shepherd.contains(
+            "Write your handoff and report `--kind handoff`, then report done, and stop without \
+             restarting: no `loopherd restart --self`, and don't re-arm. After `loopherd resume`, \
+             the shepherd restarts you onto it. |"
+        ),
+        "{shepherd}"
+    );
+    assert!(
+        shepherd.contains(
+            "| `all drained` | Every herd your watch reads is paused with no open worker"
+        ),
+        "{shepherd}"
+    );
+    assert!(
+        shepherd.contains(
+            "Write your own handoff (steps 2 and 3 of Your own handoff), then tell the human to run \
+             `/clear` and paste step 4's `continue as the loopherd shepherd from <path>` line, with \
+             the path spelled out: a `go` alone resumes nothing here, since only a `shepherd \
+             handoff` line records the resume. Arm no `restart --self`; don't re-arm."
+        ),
+        "{shepherd}"
+    );
+    assert!(
+        shepherd.contains(
+            "after `loopherd resume`, re-arm yours by hand, and run `loopherd restart lead-<herd>` \
+             for a lead that handed off on `<herd> drained`"
+        ),
+        "{shepherd}"
+    );
+    let lead = flat_section(&printed, "\n## Lead\n", "\n## Groom\n");
+    assert!(
+        lead.contains(
+            "On `<herd> drained` (your herd is paused and no worker is open), stop every \
+             background shell and Monitor you started, write your handoff, report `--kind \
+             handoff`, then report done, and stop without restarting"
+        ),
+        "{lead}"
+    );
+}

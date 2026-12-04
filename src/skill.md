@@ -182,7 +182,7 @@ Init never launches an agent.
    | `<member> question <time> <text>` | It stopped on a question. Relay it to the human; a lead relays it with its own question report, unless it's a design question and `design_escalation` is on. A lead's question waits until a prompt reaches its pane (yours by `tell`, or the human typing), which `reports --all` records as `<lead> answered <time>`; until then `status` shows `question waiting <age>` on its row (D143). |
    | `<member> note <time> <text>` | Information only, except a `self-restart …` note: that member's handoff is still waiting on a restart (see Handoffs), and a lead's note naming a follow-up it filed ready: tell the human, who may veto it; on a veto, drop the task's ready label, or retire its worker once one claimed it. |
    | `<lead> gate <time> <text>` | A lead's gate request, for a herd whose shepherd runs its gates: run the gate on the named PR and sha and send the lead the result. Until a prompt reaches its pane, `status` shows `gate waiting <age>` on its row. |
-   | `<member> handoff <time> <text>` | It passed its context limit and wrote its handoff. Restart it (see Handoffs) if you read it; a lead restarts itself. |
+   | `<member> handoff <time> <text>` | It passed its context limit and wrote its handoff. Restart it (see Handoffs) if you read it; a lead restarts itself. A lead's handoff followed by its `done` is a drained lead's (its herd is paused): restart it only after `loopherd resume`. |
    | `<member> paused  1 shell, 1 cron` | Turn ended with work in flight that can wake it again. Another paused stop is quiet. |
    | `<member> paused  background unknown` | Turn ended and Claude didn't say what's in flight (also `crons unknown`, or `1 shell; crons unknown`). |
    | `<member> finished` | Turn ended with nothing in flight, after a `done` or `question`. |
@@ -200,8 +200,8 @@ Init never launches an agent.
    | `<member> blocked` | A dialog only the human answers: tell them. loopherd never answers it. |
    | `<member> gone` | Its pane exited or closed, its tab or workspace closed with it inside, or it had no agent for two polls in a row after this watch saw it live. A `gone` recorded when a tab or workspace closed, and then retracted because the member's pane had moved out of it, prints nothing; `reports --all` shows it followed by `moved`. |
    | `<lead> no broker` | Your own watch only: an unretired lead on your herdr has had no broker running for two polls in a row (one is a start or `broker-restart` gap), so its `feed`, `status` and `report` fail and it can't even ask. Once per streak: it prints again only after its broker runs again. Run `loopherd broker-restart <lead>`, which starts one when none runs. |
-   | `<herd> drained` | Lead's watch only: your herd is paused and has no open (non-retired) worker. A member of an attended or `slot = false` template is no worker here, nor for `no workers open`, `out of work` or `all drained` (D116), but while a `slot = false` one may still work (as `all drained` says) it holds both drained lines off; an attended one only until its `gone` line prints (D140). Report done, stop, and don't re-arm. |
-   | `all drained` | Every herd your watch reads is paused with no open worker, and no member it reads, a slot-less one included but not an attended one, may still work: none is working, blocked or unknown (now or on the poll before), died since the watch started without its `gone` line yet, or last stopped failed or with work in flight. Tell the human; don't re-arm. An unled herd's open attended member's `merged` then goes unprinted until a watch runs again (D140). |
+   | `<herd> drained` | Lead's watch only: your herd is paused and has no open (non-retired) worker. A member of an attended or `slot = false` template is no worker here, nor for `no workers open`, `out of work` or `all drained` (D116), but while a `slot = false` one may still work (as `all drained` says) it holds both drained lines off; an attended one only until its `gone` line prints (D140). Stop every background shell and Monitor you started (TaskStop each). Write your handoff and report `--kind handoff`, then report done, and stop without restarting: no `loopherd restart --self`, and don't re-arm. After `loopherd resume`, the shepherd restarts you onto it. |
+   | `all drained` | Every herd your watch reads is paused with no open worker, and no member it reads, a slot-less one included but not an attended one, may still work: none is working, blocked or unknown (now or on the poll before), died since the watch started without its `gone` line yet, or last stopped failed or with work in flight. Write your own handoff (steps 2 and 3 of Your own handoff), then tell the human to run `/clear` and paste step 4's `continue as the loopherd shepherd from <path>` line, with the path spelled out: a `go` alone resumes nothing here, since only a `shepherd handoff` line records the resume. Arm no `restart --self`; don't re-arm. An unled herd's open attended member's `merged` then goes unprinted until a watch runs again (D140). |
    | `shepherd handoff 171k over 160k` | Your own watch only, once per session: your context is past your limit. Hand off (see Your own handoff). |
 
    A report's text runs on in indented lines. A turn you prompt into a member
@@ -808,8 +808,10 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   finished members and spawns none; in-flight workers carry on, so it
   drains by itself. `resume` prints the next step. Neither prompts anyone.
   A watch that exited `drained` stays down: after `loopherd resume`, re-arm
-  yours by hand, and `loopherd tell` a lead that stopped on `<herd> drained`
-  to re-arm its own.
+  yours by hand, and run `loopherd restart lead-<herd>` for a lead that
+  handed off on `<herd> drained`, which starts it fresh on its handoff and
+  re-arms its watch (D188). A lead that stopped on `drained` without a
+  handoff, which restart refuses, you `loopherd tell` to re-arm its own.
 - **After a merge that changes the broker**, nothing: once it is
   installed, each lead's broker moves onto the new `loopherd` on its PATH
   by itself, between requests (D124).
@@ -1232,7 +1234,10 @@ What differs from the shepherd:
   hand what its note says. Each wakes you
   once, so a claimable task you don't feed then shows up again only in the
   heartbeat's dry run. On `<herd> drained` (your herd is paused and no
-  worker is open), report done, stop, and don't re-arm. Exit 2 is a
+  worker is open), stop every background shell and Monitor you started,
+  write your handoff, report `--kind handoff`, then report done, and stop
+  without restarting: no `restart --self`, and don't re-arm. After
+  `loopherd resume` the shepherd restarts you onto that handoff. Exit 2 is a
   heartbeat, not idleness: still check each PR waiting on review (`gh pr
   view <n> --json state`), run the after-merge steps for any the human
   merged, and run `loopherd feed <herd> --dry-run`. After every exit, run
