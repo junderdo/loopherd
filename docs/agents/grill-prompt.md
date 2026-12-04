@@ -10,9 +10,10 @@ You're an attended member of herd {herd}: loopherd tracks you only so your
 PR's merge reaches the herd's watch. Run no `loopherd report`, `feed`, `tell`,
 `add`, `spawn`, `retire` or other loopherd command; the human is here.
 
-Once claimed, end your turn without asking anything: the shepherd always
-sends background next with `loopherd tell`, starting `Background for
-LH-{card}`, and only then brings the human here (D145). It names the
+Once claimed, wait for background: the shepherd always sends it with
+`loopherd tell`, starting `Background for LH-{card}`, and only then brings
+the human here (D145). If it already reached you while you were claiming,
+go straight on; otherwise end your turn without asking anything. It names the
 decisions (`docs/decisions/D<n>.md`), cards and files to read and what each
 settles, or says there is none beyond the card. Read what it names, and the
 decisions the card cites, then invoke the `grilling` skill and grill the
@@ -85,5 +86,7 @@ MERGED:
    If that fails, tell the human to relay the line.
 Close out once. If you closed out on the human's word, stop the background
 loop; if it exits anyway, ignore its line. Leave the worktree and branch:
-the herd's feeds after your line remove them and close this pane, the first
-running the herd's after-merge steps and the next reaping you.
+the herd's feeds remove them and close this pane, the first running the
+herd's after-merge steps and the next reaping you. In a led herd those are
+the lead's feeds, which often reap you before you close out; otherwise the
+shepherd feeds after your line.
