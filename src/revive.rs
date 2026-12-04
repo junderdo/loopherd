@@ -59,6 +59,8 @@ pub struct ReviveRequest {
     pub brokers_only: bool,
     /// Sends SIGTERM to a lead's stale watch.
     pub terminate: fn(u32) -> Result<()>,
+    /// The short id of the background Claude Code session holding a session, if one runs.
+    pub backgrounded: fn(&str) -> Option<String>,
 }
 
 /// One line per entry, and whether any entry failed.
@@ -940,6 +942,18 @@ fn revive_one(
     let Some(session) = &record.session_id else {
         return Outcome::Skipped("no session ID recorded".into());
     };
+    // Claude refuses to resume it with args and exits, which herdr waits out as a startup timeout.
+    if let Some(short) = (req.backgrounded)(session) {
+        let name = &record.name;
+        return Outcome::Failed {
+            step: "start",
+            error: anyhow!(
+                "session {session} is running in the background as {short}; \
+                 stop it with claude stop {short} (or claude attach {short} and quit it), \
+                 then run loopherd revive --name {name}"
+            ),
+        };
+    }
     let reusable = match shell_pane(herdr, &workspace.id, &record.name, cwd) {
         Ok(pane) => pane,
         Err(error) => {
@@ -1123,6 +1137,7 @@ mod tests {
             restart_broker: |_, _| Ok(()),
             brokers_only: false,
             terminate: terminate_watch,
+            backgrounded: |_| None,
         }
     }
 
@@ -2431,6 +2446,27 @@ mod tests {
             assert_eq!(code, 1);
             assert!(herdr.prompts().is_empty());
         }
+    }
+
+    #[test]
+    fn a_lead_whose_session_runs_in_the_background_fails_at_once_naming_it() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            backgrounded: |s| (s == "sess-lead-h").then(|| "9dcf060f".into()),
+            ..request()
+        };
+        let (out, code) = run(&herdr, &mut ledger, &req);
+        assert_eq!(
+            out,
+            "failed lead-h: start: session sess-lead-h is running in the background \
+             as 9dcf060f; stop it with claude stop 9dcf060f (or claude attach 9dcf060f \
+             and quit it), then run loopherd revive --name lead-h"
+        );
+        assert_eq!(code, 1);
+        assert!(herdr.started().is_empty());
+        assert!(herdr.tabs().iter().all(|t| t.label != "lead-h"));
     }
 
     #[test]

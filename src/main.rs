@@ -1,4 +1,5 @@
 mod awaiting;
+mod background;
 mod broker;
 mod config;
 mod context;
@@ -1326,6 +1327,7 @@ fn run_revive(dry_run: bool, name: Option<String>, startup: bool) -> Result<i32>
         },
         brokers_only,
         terminate: process::terminate,
+        backgrounded: background::backgrounded,
     };
     let (message, code) = revive(
         &CliHerdr,

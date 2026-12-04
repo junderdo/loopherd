@@ -414,6 +414,120 @@ fn revives_an_agent_whose_tab_was_closed_under_its_name_and_session() {
     );
 }
 
+/// Stops a background Claude Code session when dropped.
+struct StopBackground(String);
+
+impl Drop for StopBackground {
+    fn drop(&mut self) {
+        let _ = Command::new("claude").args(["stop", &self.0]).output();
+        // The stop returns before `claude agents` stops listing the session.
+        for _ in 0..50 {
+            let out = Command::new("claude")
+                .args(["agents", "--json"])
+                .output()
+                .unwrap();
+            let listed = serde_json::from_slice::<Vec<Value>>(&out.stdout)
+                .unwrap_or_default()
+                .iter()
+                .any(|a| a["id"] == self.0.as_str());
+            if !listed {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
+#[test]
+fn revive_fails_at_once_on_a_session_running_in_the_background_and_resumes_it_once_stopped() {
+    if !live_enabled() {
+        return;
+    }
+    let workspace = assert_dev_session();
+    let state = tempfile::tempdir().unwrap();
+    let name = format!("lh-live-bg-{}", std::process::id());
+    let _cleanup = CloseTab(name.clone());
+    let out = spawn(
+        state.path(),
+        &[
+            "--repo",
+            env!("CARGO_MANIFEST_DIR"),
+            "--name",
+            &name,
+            "--workspace",
+            &workspace,
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    herdr_ok(&[
+        "agent",
+        "prompt",
+        &name,
+        "Reply with just the word ok. Do not use tools.",
+        "--wait",
+        "--timeout",
+        "120000",
+    ]);
+    let session = ledger_entry(state.path(), &name)["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tab = herdr_ok(&["agent", "get", &name])["result"]["agent"]["tab_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    herdr_ok(&["tab", "close", &tab]);
+    // What "Move to background and exit" leaves: the conversation running under Claude's supervisor.
+    let bg = Command::new("claude")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--bg", "--resume", &session])
+        .args(MODEL)
+        .output()
+        .unwrap();
+    assert!(
+        bg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bg.stderr)
+    );
+    let short = session[..8].to_string();
+    let stop = StopBackground(short.clone());
+
+    let started = std::time::Instant::now();
+    let out = revive(state.path(), &["--name", &name]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout.lines().next(),
+        Some(
+            format!(
+                "failed {name}: start: session {session} is running in the background as {short}; \
+                 stop it with claude stop {short} (or claude attach {short} and quit it), \
+                 then run loopherd revive --name {name}"
+            )
+            .as_str()
+        )
+    );
+    drop(stop);
+
+    let out = revive(state.path(), &["--name", &name]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with(&format!("resumed {name} ")), "{stdout}");
+    let agent = &herdr_ok(&["agent", "get", &name])["result"]["agent"];
+    assert_eq!(agent["agent_session"]["value"], session.as_str());
+}
+
 #[test]
 fn adds_a_member_from_a_temp_herd_file() {
     if !live_enabled() {
