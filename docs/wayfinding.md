@@ -211,6 +211,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D202](decisions/D202.md) | Amends D28. A `done` passing while `merged` fails retires the member `closed` silently; feed instead rechecks `merged` for members retired so within 24 hours and warns and notes once that after_merge never ran if it now passes (LH-610). |
 | [D203](decisions/D203.md) | Amends D112. A reap whose shepherd runs in another herdr warns so even when `return_pane` takes focus (LH-651). |
 | [D204](decisions/D204.md) | `revive` fails at once on an entry whose session a background Claude Code session holds ("Move to background and exit"), naming it and how to stop it, rather than waiting out herdr's start timeout; it never stops the session itself (LH-584). |
+| [D205](decisions/D205.md) | D179's `grill-batch` migration skips a herd by its repo's tracker doc naming a local tracker, not by its `[queue] source`; init's re-run drops a recorded grill-batch over a now-local tracker instead of panicking. A shown-only template also shows its prompt file, and the migration prints what it leaves unwritten: the lead's batch-grill line, the `## Batch grills` section and the `gh label create` commands. |
 
 ## Emerging model
 

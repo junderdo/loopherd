@@ -1503,6 +1503,18 @@ struct Rendered {
     grill_batch: String,
 }
 
+/// Whether the tracker doc of `repo`'s checkout names a local tracker, whose
+/// herd init gives no grill-batch; a repo without a readable one is not.
+pub fn tracker_is_local(repo: &Path) -> bool {
+    let Ok(root) = checkout_root(repo) else {
+        return false;
+    };
+    matches!(
+        tracker::read(&root.join(tracker::TRACKER_DOC)),
+        Ok(Some(doc)) if tracker::kind_named(&doc) == tracker::Kind::Local
+    )
+}
+
 /// `template` as init would write it now for the existing `herd`, rendered as
 /// `init --diff` renders over the herd's files.
 pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTemplate> {
@@ -1554,6 +1566,7 @@ pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTe
             table: rendered.groom,
             prompt: None,
             queue: None,
+            elsewhere: vec![],
         });
     }
     let prompt_file = grill_file(paths, &herd.name);
@@ -1567,6 +1580,7 @@ pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTe
         table: rendered.grill,
         prompt: Some((format!("{}-grill.md", herd.name), prompt)),
         queue: None,
+        elsewhere: vec![],
     })
 }
 
@@ -1596,22 +1610,72 @@ fn routed(paths: &Paths, herd: &mut Herd, template: Template) -> Result<herd::Ne
     };
     let (before, _) = render(false)?;
     let (after, rendered) = render(true)?;
-    let (table, prompt) = match template {
+    let (table, prompt, elsewhere) = match template {
         Template::GrillBatch => {
             let prompt = rendered
                 .files
                 .into_iter()
                 .find(|(path, _)| *path == batch_file)
                 .map(|(_, text)| (format!("{}-grill-batch.md", herd.name), text));
-            (rendered.grill_batch, prompt)
+            (rendered.grill_batch, prompt, grill_batch_elsewhere(herd))
         }
-        _ => (rendered.wayfinding, None),
+        _ => (rendered.wayfinding, None, vec![]),
     };
     Ok(herd::NewTemplate {
         table,
         prompt,
         queue: Some(herd::RoutedQueue { before, after }),
+        elsewhere,
     })
+}
+
+/// What init writes for a batch grill outside the herd file and its prompt,
+/// each headed by where: the lead's word on it, `docs/agents/loopherd.md`'s
+/// section, and the labels.
+fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
+    let needs_info = herd.tracker.labels.needs_info.as_str();
+    let mut elsewhere = vec![];
+    if herd.lead {
+        elsewhere.push((
+            format!(
+                "Not changed: the lead's prompt ([lead]'s prompt or prompt_file). \
+                 Init writes this in place of {LEAD_GRILLING:?}:"
+            ),
+            fill(LEAD_GRILL_BATCH, &[("NEEDS_INFO", needs_info)]),
+        ));
+    }
+    elsewhere.push((
+        format!(
+            "Not changed: docs/agents/loopherd.md, or {} where init wrote it. \
+             Init writes this section in each:",
+            tracker::TRACKER_DOC
+        ),
+        sections(herd.tracker.kind, false, true, needs_info)
+            .trim()
+            .to_string(),
+    ));
+    if let Some(github) = &herd.github
+        && herd.tracker.kind == tracker::Kind::GitHub
+    {
+        let creates = wanted_labels(&herd.tracker.labels, false, true)
+            .into_iter()
+            .filter(|(name, ..)| ["grilling", "grill:batch"].contains(name))
+            .map(|(name, description, color)| {
+                format!(
+                    "GH_TOKEN=$(gh auth token --user {}) gh label create {name} --repo {} \
+                     --description {description:?} --color {color}",
+                    github.account, github.slug
+                )
+            });
+        elsewhere.push((
+            format!(
+                "Not created: labels on {}. Init creates each where missing with:",
+                github.slug
+            ),
+            creates.collect::<Vec<_>>().join("\n"),
+        ));
+    }
+    elsewhere
 }
 
 fn grill_file(paths: &Paths, herd: &str) -> PathBuf {

@@ -27,6 +27,8 @@ pub struct Upgrade<'a> {
     pub terminal: Option<&'a mut dyn BufRead>,
     /// Renders a herd's named template as init would write it, only when offered.
     pub render: &'a dyn Fn(&str, &str) -> Result<NewTemplate>,
+    /// Whether a repo's tracker is local, which init gives no grill-batch.
+    pub local_tracker: &'a dyn Fn(&Path) -> bool,
 }
 
 /// A template as init would write it for one herd.
@@ -37,6 +39,9 @@ pub struct NewTemplate {
     pub prompt: Option<(String, String)>,
     /// For a template the queue routes tasks to, the routing it needs.
     pub queue: Option<RoutedQueue>,
+    /// What init also writes for it beyond the herd file and its prompt, each
+    /// a heading naming where, and the text; shown, never written.
+    pub elsewhere: Vec<(String, String)>,
 }
 
 /// The `[queue]` init writes without and with a routed template. The template
@@ -62,6 +67,7 @@ struct Herd<'a> {
     doc: &'a DocumentMut,
     defaults: &'a SwitchValues,
     paths: &'a Paths,
+    local_tracker: &'a dyn Fn(&Path) -> bool,
 }
 
 enum State {
@@ -146,16 +152,14 @@ static MIGRATIONS: [Migration; 8] = [
     },
 ];
 
-/// Not for a local tracker's herd, whose source init writes to read `.scratch/`
-/// issue files: init offers it no batch grill.
+/// Not for a local tracker's herd: init offers it no batch grill.
 fn grill_batch(herd: &Herd) -> State {
-    let source = herd
+    let repo = herd
         .doc
-        .get("queue")
-        .and_then(|q| q.get("source"))
+        .get("repo")
         .and_then(Item::as_str)
         .unwrap_or_default();
-    match source.contains(" -- .scratch)") {
+    match (herd.local_tracker)(&expand_home(repo, &herd.paths.home)) {
         true => State::Current,
         false => template(herd, "grill-batch"),
     }
@@ -451,14 +455,17 @@ pub fn upgrade(
 
 /// Each valid herd's pending migration ids, declined ones left out, for
 /// the herds that have any.
-pub fn pending(paths: &Paths) -> Result<Vec<(String, Vec<&'static str>)>> {
+pub fn pending(
+    paths: &Paths,
+    local_tracker: &dyn Fn(&Path) -> bool,
+) -> Result<Vec<(String, Vec<&'static str>)>> {
     let defaults = lead_defaults(paths)?;
     let mut pending = vec![];
     for herd in names(&paths.herds)? {
         if super::checked(&file_of(&paths.herds, &herd)?, paths).is_err() {
             continue;
         }
-        let ids = offered(paths, &herd, &defaults)?;
+        let ids = offered(paths, &herd, &defaults, local_tracker)?;
         if !ids.is_empty() {
             pending.push((herd, ids.iter().map(|m| m.id).collect()));
         }
@@ -474,7 +481,12 @@ pub fn new_features(n: usize) -> String {
     }
 }
 
-fn offered(paths: &Paths, herd: &str, defaults: &SwitchValues) -> Result<Vec<&'static Migration>> {
+fn offered(
+    paths: &Paths,
+    herd: &str,
+    defaults: &SwitchValues,
+    local_tracker: &dyn Fn(&Path) -> bool,
+) -> Result<Vec<&'static Migration>> {
     let declined = load(&paths.herds, herd)?.declined;
     let doc = read(&file_of(&paths.herds, herd)?)?;
     Ok(MIGRATIONS
@@ -485,6 +497,7 @@ fn offered(paths: &Paths, herd: &str, defaults: &SwitchValues) -> Result<Vec<&'s
                 doc: &doc,
                 defaults,
                 paths,
+                local_tracker,
             };
             !matches!((m.state)(&herd), State::Current)
         })
@@ -505,9 +518,10 @@ fn upgrade_herd(
             doc,
             defaults: &defaults,
             paths,
+            local_tracker: how.local_tracker,
         })
     };
-    let pending = offered(paths, herd, &defaults)?;
+    let pending = offered(paths, herd, &defaults, how.local_tracker)?;
     if pending.is_empty() {
         writeln!(out, "herd {herd} is up to date")?;
         return Ok(());
@@ -652,6 +666,21 @@ fn upgrade_herd(
                             line => writeln!(out, "  {line}")?,
                         }
                     }
+                    match &prompt {
+                        Some((path, _)) if fs::symlink_metadata(path).is_ok() => writeln!(
+                            out,
+                            "The prompt it names, {}, exists and is kept.",
+                            path.display()
+                        )?,
+                        Some((path, text)) => {
+                            writeln!(out, "And the prompt it names:")?;
+                            let diff = similar::TextDiff::from_lines("", text.as_str());
+                            let shown = path.display().to_string();
+                            write!(out, "{}", diff.unified_diff().header("/dev/null", &shown))?;
+                        }
+                        None => {}
+                    }
+                    show_elsewhere(out, &new.elsewhere)?;
                     ask(input, out, "Stop offering this?", false)?
                 } else if let Some((path, _)) = prompt
                     .as_ref()
@@ -671,6 +700,7 @@ fn upgrade_herd(
                         "Or delete {} to have this change offered again.",
                         path.display()
                     )?;
+                    show_elsewhere(out, &new.elsewhere)?;
                     ask(input, out, "Stop offering this?", false)?
                 } else {
                     let (was, now) = (doc.to_string(), after.to_string());
@@ -682,6 +712,7 @@ fn upgrade_herd(
                         let shown = path.display().to_string();
                         write!(out, "{}", diff.unified_diff().header("/dev/null", &shown))?;
                     }
+                    show_elsewhere(out, &new.elsewhere)?;
                     if ask(input, out, "Apply?", true)? {
                         backups.take(&file)?;
                         if let Some((path, text)) = &prompt {
@@ -743,6 +774,19 @@ fn upgrade_herd(
                 add_declined(doc, migration.id);
                 Ok(true)
             })?;
+        }
+    }
+    Ok(())
+}
+
+fn show_elsewhere(out: &mut dyn Write, elsewhere: &[(String, String)]) -> Result<()> {
+    for (heading, text) in elsewhere {
+        writeln!(out, "{heading}")?;
+        for line in text.lines() {
+            match line {
+                "" => writeln!(out)?,
+                line => writeln!(out, "  {line}")?,
+            }
         }
     }
     Ok(())
@@ -938,6 +982,7 @@ merge = false # the human merges
                         .into(),
                 prompt: Some(("h-grill.md".into(), "grill {number}\n".into())),
                 queue: None,
+                elsewhere: vec![],
             },
             "wayfinding" => NewTemplate {
                 table:
@@ -953,6 +998,7 @@ merge = false # the human merges
                          source = \"routed list\"\nmax = 2\n",
                     ),
                 }),
+                elsewhere: vec![],
             },
             _ => bail!("no template {template}"),
         })
@@ -973,6 +1019,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &render,
+            local_tracker: &|_| false,
         };
         upgrade(paths, herd, how, &mut out).unwrap();
         String::from_utf8(out).unwrap()
@@ -1207,6 +1254,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &render,
+            local_tracker: &|_| false,
         };
         upgrade(&paths, Some("h"), how, &mut vec![]).unwrap();
         assert_eq!(text(&paths), set_by_hand);
@@ -1220,6 +1268,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &render,
+            local_tracker: &|_| false,
         };
         upgrade(paths, herd, how, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
@@ -1262,6 +1311,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: None,
             render: &render,
+            local_tracker: &|_| false,
         };
         upgrade(&paths, None, how, &mut out).unwrap();
         assert_eq!(
@@ -1288,6 +1338,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: None,
             render: &render,
+            local_tracker: &|_| false,
         };
         upgrade(&paths, Some("h"), how, &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "herd h is up to date\n");
@@ -1468,6 +1519,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &render,
+            local_tracker: &|_| false,
         };
         let mut out = vec![];
         upgrade(paths, Some("h"), how, &mut out)?;
@@ -1661,6 +1713,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &|_, _| bail!("no origin"),
+            local_tracker: &|_| false,
         };
         upgrade(paths, Some("h"), how, &mut out).unwrap();
         String::from_utf8(out).unwrap()
@@ -1974,6 +2027,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &render,
+            local_tracker: &|_| false,
         };
         upgrade(&paths, Some("h"), how, &mut out).unwrap();
         let printed = String::from_utf8(out).unwrap();

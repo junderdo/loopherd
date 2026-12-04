@@ -8899,3 +8899,124 @@ fn a_no_to_groom_declines_it_and_upgrade_stops_offering_it() {
     let again = fixture.loopherd(&["herd", "upgrade", "widgets"]);
     assert_eq!(text(&again.stdout), "herd widgets is up to date\n");
 }
+
+#[test]
+fn a_rerun_of_a_grill_batch_herd_whose_repo_now_names_a_local_tracker_doesnt_panic() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "grill-batch"]));
+    fs::write(
+        fixture.repo().join("docs/agents/issue-tracker.md"),
+        "# Issue tracker: Local Markdown\n",
+    )
+    .unwrap();
+
+    let out = fixture.loopherd(&["init"]);
+
+    assert_ok(&out);
+}
+
+#[test]
+fn herd_upgrade_offers_no_grill_batch_to_a_local_tracker_whatever_its_source() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[
+        "--tracker",
+        "local",
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+    ]));
+    assert_ok(&fixture.loopherd(&["herd", "set", "widgets", "queue.source", "'echo'"]));
+
+    let out = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+
+    assert_ok(&out);
+    assert_eq!(text(&out.stdout), "herd widgets is up to date\n");
+}
+
+#[test]
+fn herd_upgrade_offers_grill_batch_to_a_github_tracker_whose_source_reads_scratch() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom", "--with", "wayfinding"]));
+    assert_ok(&fixture.loopherd(&[
+        "herd",
+        "set",
+        "widgets",
+        "queue.source",
+        "'(cat issues -- .scratch)'",
+    ]));
+
+    let out = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+
+    assert_ok(&out);
+    assert!(
+        text(&out.stdout).contains("widgets: 1 new feature: grill-batch\n"),
+        "{}",
+        text(&out.stdout)
+    );
+}
+
+#[test]
+fn herd_upgrade_skips_grill_batch_over_a_source_the_human_edited_and_shows_its_prompt() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom", "--with", "wayfinding"]));
+    assert_ok(&fixture.loopherd(&["herd", "set", "widgets", "queue.source", "'echo'"]));
+    let before = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+    let prompt = fixture.herds().join("widgets-grill-batch.md");
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("Not applied: [queue]'s source isn't the one init writes for this herd."),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("prompt_file = \"widgets-grill-batch.md\""),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("+++ {}", prompt.display())),
+        "{shown}"
+    );
+    assert!(shown.contains("+You're {name}, batch-grilling"), "{shown}");
+    assert_eq!(
+        fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap(),
+        before
+    );
+    assert!(!prompt.exists());
+}
+
+#[test]
+fn herd_upgrade_names_what_grill_batch_needs_beyond_the_herd_file() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom", "--with", "wayfinding"]));
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("Grilling is the human's, but for a batch grill"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("in place of \"Grilling is always the human's.\""),
+        "{shown}"
+    );
+    assert!(shown.contains("docs/agents/loopherd.md"), "{shown}");
+    assert!(shown.contains("## Batch grills"), "{shown}");
+    assert!(
+        shown.contains("gh label create grill:batch --repo acme/widgets"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("gh label create grilling --repo acme/widgets"),
+        "{shown}"
+    );
+}
