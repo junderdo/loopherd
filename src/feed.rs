@@ -503,6 +503,12 @@ fn reap(
                         Some(Ok(false)) | None => Outcome::Closed,
                     }
                 };
+                if outcome == Outcome::Merged && merged.is_some() {
+                    lines.push(format!(
+                        "kept {name}: it merged after its merged check ran; after_merge runs next feed"
+                    ));
+                    continue;
+                }
                 let mut out = vec![];
                 let own_pane = req.own_pane.as_deref().map(|id| Pane {
                     id,
@@ -3882,6 +3888,14 @@ mod tests {
         let herdr = herdr();
         let mut ledger = fed_one(&setup, &herdr);
 
+        let kept = setup.feed(&herdr, &mut ledger, false).unwrap();
+        assert_eq!(
+            kept.lines[0],
+            "kept zpr-1: it merged after its merged check ran; after_merge runs next feed"
+        );
+        assert!(!ledger.0["zpr-1"].retired);
+        setup.feed(&herdr, &mut ledger, false).unwrap();
+        assert_eq!(setup.read("log").as_deref(), Some("ran\n"));
         setup.feed(&herdr, &mut ledger, false).unwrap();
 
         assert!(ledger.0["zpr-1"].retired);
