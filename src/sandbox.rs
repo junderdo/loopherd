@@ -876,17 +876,21 @@ pub fn launch_flag_refusals(
     herd_args: Option<(&str, &[String])>,
 ) -> Vec<String> {
     let drop = |flag: &str| match herd_args {
-        Some((herd, shared)) if launch_flags_in(shared).contains(&flag) => {
+        Some((herd, shared)) => {
             let command_line = &args[shared.len().min(args.len())..];
-            match launch_flags_in(command_line).contains(&flag) {
-                true => format!(
+            match (
+                launch_flags_in(shared).contains(&flag),
+                launch_flags_in(command_line).contains(&flag),
+            ) {
+                (true, true) => format!(
                     "{}, and drop it from the command line",
                     herd_args_fix(herd, "it")
                 ),
-                false => herd_args_fix(herd, "it"),
+                (true, false) => herd_args_fix(herd, "it"),
+                (false, _) => "drop it from the command line".into(),
             }
         }
-        _ => "drop it from [lead].args, the herd's args and the command line".into(),
+        None => "drop it from [lead].args, the herd's args and the command line".into(),
     };
     launch_flags_in(args)
         .into_iter()
@@ -2303,6 +2307,20 @@ pub fn file_rule(file: &Path) -> String {
 mod tests {
     use super::*;
     use crate::ledger::Role;
+
+    #[test]
+    fn a_launch_flag_only_on_the_command_line_is_dropped_there_beside_one_in_the_herds_args() {
+        let shared = ["--settings", "a"].map(String::from);
+        let args = ["--settings", "a", "--mcp-config", "b"].map(String::from);
+
+        let refusals = launch_flag_refusals("lead-h", &args, Some(("h", &shared)));
+
+        assert_eq!(
+            refusals[1],
+            "lead-h's args pass --mcp-config, which its launch takes; drop it from the \
+             command line, and name the servers it may use in [lead] mcp_servers"
+        );
+    }
 
     fn entry(name: &str, role: Option<Role>) -> AgentRecord {
         AgentRecord {
