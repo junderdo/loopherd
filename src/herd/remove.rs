@@ -1,6 +1,6 @@
 //! `loopherd herd remove`: delete a finished herd and its members' history.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -290,11 +290,22 @@ fn present(path: &Path) -> Result<bool> {
 fn own_prompts(paths: &Paths, herd: &str, file: &Path) -> Vec<Result<Option<PathBuf>, String>> {
     let mut named = prompt_files(paths, file).unwrap_or_default();
     named.sort();
-    named.dedup();
+    let mut seen = BTreeSet::from([entry(file)]);
     named
         .into_iter()
+        .filter(|n| seen.insert(entry(n)))
         .map(|n| owned_prompt(paths, herd, n))
         .collect()
+}
+
+/// `path` with its directory resolved, so two spellings of one directory
+/// entry compare equal while two symlinks to one file stay apart.
+fn entry(path: &Path) -> PathBuf {
+    let dir = path.parent().and_then(|d| d.canonicalize().ok());
+    match (dir, path.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 fn owned_prompt(paths: &Paths, herd: &str, named: PathBuf) -> Result<Option<PathBuf>, String> {
@@ -578,6 +589,41 @@ mod tests {
             "{out}"
         );
         assert_eq!(out.matches("old-lead.md").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn removes_a_prompt_named_through_a_parent_dir_once() {
+        let mut s = Setup::new();
+        s.write(
+            "herds/old.toml",
+            "repo = \"/r\"\n[lead]\nprompt_file = \"old-lead.md\"\n\
+             [template.again]\nprompt_file = \"sub/../old-lead.md\"\n",
+        );
+        s.write("herds/old-lead.md", "lead\n");
+        s.write("herds/sub/keep.md", "keep\n");
+
+        let out = s.remove("old", Removal::default()).unwrap();
+
+        assert_eq!(
+            exists(&s, &["herds/old.toml", "herds/old-lead.md"]),
+            [false; 2],
+            "{out}"
+        );
+        assert_eq!(out.matches("old-lead.md").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn removes_a_herd_file_its_own_template_names_as_a_prompt_once() {
+        let mut s = Setup::new();
+        s.write(
+            "herds/old.toml",
+            "repo = \"/r\"\n[template.self]\nprompt_file = \"old.toml\"\n",
+        );
+
+        let out = s.remove("old", Removal::default()).unwrap();
+
+        assert!(!s.path("herds/old.toml").exists(), "{out}");
+        assert_eq!(out.matches("old.toml").count(), 1, "{out}");
     }
 
     #[test]

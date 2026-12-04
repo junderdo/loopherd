@@ -1533,7 +1533,16 @@ pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTe
     };
     let ask = ask::Asker { terminal: false };
     let repo = ask_repo(&repo, &ask)?;
-    let mut herd = settle(paths, repo, req, &ask, Mode::Diff)?;
+    let mut herd = settle(paths, repo, req, &ask, Mode::Diff).map_err(|e| {
+        match e.downcast::<Unmatched>() {
+            Ok(unmatched) => anyhow::anyhow!(
+                "{}; name the account with `gh auth token --user <login>` in \
+                 [template.issue]'s merged check",
+                unmatched.reason()
+            ),
+            Err(e) => e,
+        }
+    })?;
     match template {
         "wayfinding" => return routed(paths, &mut herd, Template::Wayfinding),
         "grill-batch" => return routed(paths, &mut herd, Template::GrillBatch),
@@ -2329,21 +2338,49 @@ fn account(owner: &str, wanted: Option<&str>, ask: &ask::Asker) -> Result<String
     }
     let found = logins.join(", ");
     let logged_in = |name: &str| logins.iter().find(|l| l.eq_ignore_ascii_case(name));
+    let unmatched = Unmatched {
+        owner: owner.to_string(),
+        found: found.clone(),
+    };
+    if wanted.is_none() && !ask.terminal && logged_in(owner).is_none() {
+        return Err(unmatched.into());
+    }
     ask.value(
         &format!("gh account (logged in: {found})"),
         explain::GH_ACCOUNT,
         wanted,
         logged_in(owner).copied(),
-        &format!(
-            "no logged-in gh account matches the remote owner {owner} \
-             (found: {found}); pass --gh-account <login>"
-        ),
+        &unmatched.to_string(),
         |wanted| match logged_in(wanted) {
             Some(login) => Ok(login.to_string()),
             None => bail!("gh has no logged-in account {wanted} (found: {found})"),
         },
     )
 }
+
+/// No logged-in gh account matches the remote's owner, and none was named.
+#[derive(Debug)]
+struct Unmatched {
+    owner: String,
+    found: String,
+}
+
+impl Unmatched {
+    fn reason(&self) -> String {
+        format!(
+            "no logged-in gh account matches the remote owner {} (found: {})",
+            self.owner, self.found
+        )
+    }
+}
+
+impl std::fmt::Display for Unmatched {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}; pass --gh-account <login>", self.reason())
+    }
+}
+
+impl std::error::Error for Unmatched {}
 
 /// The labels the herd's queue and workers use: name, description and color.
 fn wanted_labels(
