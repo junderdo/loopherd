@@ -1936,15 +1936,16 @@ max = 3
     fn an_unreadable_flat_mailbox_warns_naming_that_file() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let mail = quiet_mail(&ledger);
-        std::fs::create_dir(mail.path().join("old.jsonl")).unwrap();
-        let terminal = render_tall(&app_with_mail(&herdr, &ledger, mail.path(), now), now);
-        let shown = text(&terminal);
-        assert!(
-            shown.contains(
-                &"warning: old: unreadable old.jsonl: Is a directory (os error 21)".to_string()
-            ),
-            "{shown:#?}"
+        let flat = mail.path().join("old.jsonl");
+        std::fs::create_dir(&flat).unwrap();
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let shown = text(&render_at(&app, now, 400, 30));
+        let flat = flat.display();
+        let warning = format!(
+            "warning: old: unreadable {flat}: Is a directory (os error 21); \
+             fix: make {flat} readable"
         );
+        assert!(shown.contains(&warning), "{shown:#?}");
         assert!(!shown.iter().any(|l| l.contains("bad line")), "{shown:#?}");
     }
 
