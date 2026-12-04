@@ -1855,7 +1855,8 @@ mod tests {
             // With every template init offers, so `herd upgrade` has nothing to offer it.
             let templates = "[template.grill]\nparams = []\nattended = true\nprompt = \"grill\"\n\
                              [template.wayfinding]\nparams = []\nprompt = \"answer\"\n\
-                             [template.grill-batch]\nparams = []\nprompt = \"batch\"\n";
+                             [template.grill-batch]\nparams = []\nprompt = \"batch\"\n\
+                             [template.groom]\nparams = []\nslot = false\nprompt = \"groom\"\n";
             self.herd_file(
                 herd,
                 &format!("repo = {:?}\n{templates}", repo.to_str().unwrap()),
