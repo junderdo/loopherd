@@ -405,6 +405,9 @@ fn reap(
         }
         held_back = gate(ledger, paths, req, &queue.after_merge)?;
     }
+    if !queue.after_merge.is_empty() {
+        late_merges(ledger, queue, req, lines)?;
+    }
     let members = ledger.entries().context("ledger")?.into_values();
     let workers = members.filter(|e| !e.retired && !e.is_lead());
     for member in workers.filter(|e| e.herd.as_deref() == Some(&req.herd)) {
@@ -472,13 +475,6 @@ fn reap(
             Ok(command) => run_check(&command, &queue.repo, req.command_timeout),
             Err(e) => Err(format!("{e:#}")),
         };
-        if finished == Ok(true) && merged.is_some() {
-            let never = "its done check passed before its merged check did, so after_merge never ran for it; if it merged, run its commands by hand";
-            lines.push(format!("warning: {name}: {never}"));
-            if !req.dry_run {
-                note(req, name, &format!("after_merge never ran: {never}"), lines);
-            }
-        }
         match finished {
             Ok(false) => lines.push(format!("still open {name}")),
             Err(why) => lines.push(format!("warning: check failed {name}: {why}")),
@@ -544,6 +540,60 @@ fn reap(
         }
     }
     Ok(reaped)
+}
+
+/// How long after `done` retired a member unmerged feed still checks
+/// whether it merged after all (D201).
+const LATE_MERGE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Warns about, and notes once, each member of the herd that `done` retired
+/// unmerged within [`LATE_MERGE_WINDOW`] and whose `merged` check passes now:
+/// its after_merge never ran.
+fn late_merges(
+    ledger: &mut dyn Ledger,
+    queue: &Queue,
+    req: &FeedRequest,
+    lines: &mut Vec<String>,
+) -> Result<()> {
+    let since = SystemTime::now() - LATE_MERGE_WINDOW;
+    let recent = |at: &Option<String>| {
+        at.as_deref()
+            .and_then(|at| humantime::parse_rfc3339(at).ok())
+            .is_some_and(|at| at >= since)
+    };
+    let members = ledger.entries().context("ledger")?.into_values();
+    let candidates = members.filter(|e| {
+        e.retired
+            && !e.is_lead()
+            && e.herd.as_deref() == Some(&req.herd)
+            && e.outcome == Some(Outcome::Closed)
+            && e.after_merge.is_none()
+            && recent(&e.retired_at)
+    });
+    for member in candidates {
+        let name = &member.name;
+        let check = member.template.as_deref().and_then(|t| queue.merged.get(t));
+        let (Some(check), Some(params)) = (check, &member.params) else {
+            continue;
+        };
+        let passed = match check.render(&member, params) {
+            Ok(command) => run_check(&command, &queue.repo, req.command_timeout),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        match passed {
+            Ok(false) => {}
+            Err(why) => lines.push(format!("warning: merged check failed {name}: {why}")),
+            Ok(true) => {
+                let never = "it merged after its done check retired it, so after_merge never ran for it; run its commands by hand";
+                lines.push(format!("warning: {name}: {never}"));
+                if !req.dry_run {
+                    set_after_merge(ledger, name, AfterMerge::Noted).context("ledger")?;
+                    note(req, name, &format!("after_merge never ran: {never}"), lines);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A command of after_merge that the lead running feed may not run.
@@ -3663,7 +3713,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_done_before_its_merged_check_passes_retires_with_a_warning_and_a_note() {
+    fn a_member_done_while_unmerged_retires_without_an_after_merge_warning() {
         let checks = "done = \"exit 0\"\nmerged = \"exit 1\"\n";
         let setup = Setup::after_merge_checks(r#"["echo ran >> log"]"#, checks, "");
         let herdr = herdr();
@@ -3671,14 +3721,83 @@ mod tests {
 
         let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
 
-        let never = "its done check passed before its merged check did, so after_merge never ran for it; if it merged, run its commands by hand";
-        assert_eq!(fed.lines[0], format!("warning: zpr-1: {never}"));
-        assert!(fed.lines[1].starts_with("retired zpr-1"), "{:?}", fed.lines);
+        assert!(fed.lines[0].starts_with("retired zpr-1"), "{:?}", fed.lines);
+        assert!(
+            !fed.lines.iter().any(|l| l.contains("after_merge")),
+            "{:?}",
+            fed.lines
+        );
+        assert_eq!(setup.notes("zpr-1"), Vec::<String>::new());
+        assert_eq!(ledger.0["zpr-1"].outcome, Some(Outcome::Closed));
+        assert_eq!(setup.read("log"), None);
+    }
+
+    const LATE: &str = "it merged after its done check retired it, so after_merge never ran for it; run its commands by hand";
+
+    fn retired_unmerged(setup: &Setup, herdr: &FakeHerdr) -> MemLedger {
+        let mut ledger = fed_one(setup, herdr);
+        setup.touch("done-1");
+        setup.feed(herdr, &mut ledger, false).unwrap();
+        assert!(ledger.0["zpr-1"].retired);
+        ledger
+    }
+
+    #[test]
+    fn a_member_merging_after_done_retired_it_is_warned_about_once() {
+        let setup = Setup::after_merge_checks(r#"["echo ran >> log"]"#, BOTH_CHECKS, "");
+        let herdr = herdr();
+        let mut ledger = retired_unmerged(&setup, &herdr);
+        setup.touch("merged-1");
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+        let again = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(fed.lines[0], format!("warning: zpr-1: {LATE}"));
         assert_eq!(
             setup.notes("zpr-1"),
-            [format!("after_merge never ran: {never}")]
+            [format!("after_merge never ran: {LATE}")]
+        );
+        assert_eq!(ledger.0["zpr-1"].after_merge, Some(AfterMerge::Noted));
+        assert!(
+            !again.lines.iter().any(|l| l.contains(LATE)),
+            "{:?}",
+            again.lines
         );
         assert_eq!(setup.read("log"), None);
+    }
+
+    #[test]
+    fn a_dry_run_warns_of_a_late_merge_and_records_nothing() {
+        let setup = Setup::after_merge_checks(r#"["echo ran >> log"]"#, BOTH_CHECKS, "");
+        let herdr = herdr();
+        let mut ledger = retired_unmerged(&setup, &herdr);
+        setup.touch("merged-1");
+
+        let fed = setup.feed(&herdr, &mut ledger, true).unwrap();
+
+        assert_eq!(fed.lines[0], format!("warning: zpr-1: {LATE}"));
+        assert_eq!(setup.notes("zpr-1"), Vec::<String>::new());
+        assert_eq!(ledger.0["zpr-1"].after_merge, None);
+    }
+
+    #[test]
+    fn a_member_retired_over_a_day_ago_is_no_longer_checked_for_a_late_merge() {
+        let setup = Setup::after_merge_checks(r#"["echo ran >> log"]"#, BOTH_CHECKS, "");
+        let herdr = herdr();
+        let mut ledger = retired_unmerged(&setup, &herdr);
+        let long_ago = SystemTime::now() - LATE_MERGE_WINDOW - Duration::from_secs(60);
+        ledger.0.get_mut("zpr-1").unwrap().retired_at =
+            Some(humantime::format_rfc3339_seconds(long_ago).to_string());
+        setup.touch("merged-1");
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert!(
+            !fed.lines.iter().any(|l| l.contains(LATE)),
+            "{:?}",
+            fed.lines
+        );
+        assert_eq!(ledger.0["zpr-1"].after_merge, None);
     }
 
     const BOTH_CHECKS: &str =
