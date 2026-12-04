@@ -1714,3 +1714,66 @@ fn a_failed_install_hook_after_the_rename_leaves_the_install_record_as_it_was() 
     assert!(sandbox.installed().exists());
     assert_eq!(sandbox.record().unwrap(), before);
 }
+
+#[test]
+fn a_failure_after_replacing_a_release_binary_records_a_source_install_without_a_commit() {
+    let sandbox = Sandbox::new(false);
+    fs::create_dir_all(sandbox.config()).unwrap();
+    fs::write(
+        sandbox.config().join("install.toml"),
+        "kind = \"release\"\ntag = \"v0.1.0\"\n",
+    )
+    .unwrap();
+    sandbox.exits("install-hook", 1);
+
+    let out = sandbox.install(&["--no-extras"]);
+
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        sandbox.record().unwrap(),
+        format!(
+            "kind = \"source\"\ncheckout = \"{}\"\n",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    );
+}
+
+#[test]
+fn a_failure_after_replacing_the_binary_keeps_this_checkout_s_recorded_commit() {
+    let sandbox = Sandbox::new(false);
+    fs::create_dir_all(sandbox.config()).unwrap();
+    let record = format!(
+        "kind = \"source\"\ncheckout = \"{}\"\ncommit = \"0123abc\"\n",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    fs::write(sandbox.config().join("install.toml"), &record).unwrap();
+    sandbox.exits("install-hook", 1);
+
+    let out = sandbox.install(&["--no-extras"]);
+
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(sandbox.record().unwrap(), record);
+}
+
+#[test]
+fn a_failure_after_replacing_another_checkout_s_binary_drops_its_commit() {
+    let sandbox = Sandbox::new(false);
+    fs::create_dir_all(sandbox.config()).unwrap();
+    fs::write(
+        sandbox.config().join("install.toml"),
+        "kind = \"source\"\ncheckout = \"/elsewhere\"\ncommit = \"0123abc\"\n",
+    )
+    .unwrap();
+    sandbox.exits("install-hook", 1);
+
+    let out = sandbox.install(&["--no-extras"]);
+
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        sandbox.record().unwrap(),
+        format!(
+            "kind = \"source\"\ncheckout = \"{}\"\n",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    );
+}
