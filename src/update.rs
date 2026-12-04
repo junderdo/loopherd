@@ -206,30 +206,6 @@ fn update_source(
     let default = default_branch(&git).map_err(|e| refuse(format!("{e:#}")))?;
     let local = format!("refs/heads/{default}");
     let upstream = format!("refs/remotes/origin/{default}");
-    let blocker = {
-        let branch = git
-            .output(&["symbolic-ref", "-q", "HEAD"])
-            .unwrap_or_default();
-        if branch != local {
-            let what = branch
-                .strip_prefix("refs/heads/")
-                .unwrap_or("a detached HEAD");
-            Some(format!("{what} is checked out, not {default}"))
-        } else if !git
-            .output(&["status", "--porcelain", "--untracked-files=no"])?
-            .is_empty()
-        {
-            Some("the checkout has uncommitted changes".to_string())
-        } else {
-            None
-        }
-    };
-    let checking = matches!(want, Want::Check);
-    if let Some(why) = &blocker
-        && !checking
-    {
-        return Err(refuse(why.clone()));
-    }
     git.output(&["fetch", "-q", "origin"])?;
     let target = git.output(&["rev-parse", "--verify", &format!("{upstream}^{{commit}}")])?;
     // A failed install leaves the record on the commit before the pull.
@@ -244,16 +220,39 @@ fn update_source(
         .output(&["rev-list", "--count", &format!("{installed}..{target}")])?
         .parse()
         .context("count the commits behind")?;
+    // Before the refusals: with nothing to pull, a dirty tree or another branch doesn't matter.
     if behind == 0 {
         writeln!(out, "loopherd is up to date ({})", short(&installed)?)?;
         return Ok(0);
     }
+    let blocker = {
+        let branch = git
+            .output(&["symbolic-ref", "-q", "HEAD"])
+            .unwrap_or_default();
+        if branch != local {
+            let what = branch
+                .strip_prefix("refs/heads/")
+                .unwrap_or("a detached HEAD");
+            Some(format!("{what} is checked out, not {default}"))
+        } else if !git
+            .output(&["status", "--porcelain", "--untracked-files=no"])?
+            .is_empty()
+        {
+            Some("the checkout has uncommitted changes".to_string())
+        } else if !git.succeeds(&["merge-base", "--is-ancestor", &local, &target])? {
+            Some(format!(
+                "{default} has commits origin/{default} doesn't, so the pull isn't a fast-forward"
+            ))
+        } else {
+            None
+        }
+    };
     let commits = match behind {
         1 => "1 commit".to_string(),
         n => format!("{n} commits"),
     };
     let (old, new) = (short(&installed)?, short(&target)?);
-    if checking {
+    if matches!(want, Want::Check) {
         let next = match &blocker {
             Some(why) => format!("loopherd update would refuse: {why}"),
             None => "run loopherd update".to_string(),
@@ -261,10 +260,8 @@ fn update_source(
         writeln!(out, "{old} → {new}: {commits} behind; {next}")?;
         return Ok(1);
     }
-    if !git.succeeds(&["merge-base", "--is-ancestor", &local, &target])? {
-        return Err(refuse(format!(
-            "{default} has commits origin/{default} doesn't, so the pull isn't a fast-forward"
-        )));
+    if let Some(why) = blocker {
+        return Err(refuse(why));
     }
     writeln!(out, "{old} → {new}, {commits}")?;
     say_which_loopherd(places, out)?;
