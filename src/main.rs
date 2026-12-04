@@ -1316,6 +1316,7 @@ fn run_revive(dry_run: bool, name: Option<String>, startup: bool) -> Result<i32>
             broker::restart_broker(paths, lead, &exe, &mut Printed)
         },
         brokers_only,
+        terminate: process::terminate,
     };
     let (message, code) = revive(
         &CliHerdr,
