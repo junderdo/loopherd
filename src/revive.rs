@@ -996,6 +996,7 @@ mod tests {
         .unwrap();
         Paths {
             env: |_| None,
+            credential_helpers: |_| String::new(),
             herds,
             home: PathBuf::from("/home/me"),
             feed_lock: root.join("state/feed.lock"),

@@ -290,6 +290,9 @@ pub struct Paths {
     /// Looks up the environment variables that move the human's credentials
     /// and Claude Code's temp dir; this process's own under [`Paths::from_env`]; tests supply their own.
     pub env: fn(&str) -> Option<std::ffi::OsString>,
+    /// Every `credential.helper` the human's git config, read from `home`, sets, one per line;
+    /// [`crate::credentials::git_credential_helpers`] under [`Paths::from_env`]; tests supply their own.
+    pub credential_helpers: fn(&Path) -> String,
     pub herds: PathBuf,
     pub home: PathBuf,
     pub feed_lock: PathBuf,
@@ -319,6 +322,7 @@ impl Paths {
         let home = PathBuf::from(env_var("HOME").context("HOME is not set")?);
         Ok(Paths {
             env: |name| std::env::var_os(name),
+            credential_helpers: crate::credentials::git_credential_helpers,
             herds: herds_dir().context("HOME is not set")?,
             home,
             feed_lock: FileLedger::default_path()?.with_file_name("feed.lock"),
@@ -359,6 +363,7 @@ impl Paths {
     pub fn under(root: &Path) -> Paths {
         Paths {
             env: |_| None,
+            credential_helpers: |_| String::new(),
             herds: root.join("herds"),
             home: PathBuf::from("/home/me"),
             feed_lock: root.join("feed.lock"),
@@ -1778,6 +1783,7 @@ args = ["--model", "opus"]
         fn paths(&self) -> Paths {
             Paths {
                 env: |_| None,
+                credential_helpers: |_| String::new(),
                 herds: self.dir.path().join("herds"),
                 home: PathBuf::from("/home/me"),
                 feed_lock: self.dir.path().join("feed.lock"),
@@ -1814,13 +1820,27 @@ args = ["--model", "opus"]
 
     #[test]
     fn paths_from_the_env_look_up_this_processs_environment() {
-        // from_env needs a home to build its paths.
-        if env_var("HOME").is_none() {
-            return;
-        }
-        let paths = Paths::from_env().unwrap();
+        let paths = Paths::from_env().expect("from_env needs HOME set");
 
         assert_eq!((paths.env)("HOME"), std::env::var_os("HOME"));
+    }
+
+    #[test]
+    fn paths_from_the_env_read_the_credential_helpers_a_homes_git_config_sets() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".gitconfig"),
+            "[credential]\n\thelper = store --file=/srv/from-home\n",
+        )
+        .unwrap();
+        let paths = Paths::from_env().expect("from_env needs HOME set");
+
+        let helpers = (paths.credential_helpers)(home.path());
+
+        assert!(
+            helpers.lines().any(|h| h == "store --file=/srv/from-home"),
+            "{helpers:?}"
+        );
     }
 
     #[test]

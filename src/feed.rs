@@ -1215,6 +1215,7 @@ mod tests {
         fn paths(&self) -> Paths {
             Paths {
                 env: |_| None,
+                credential_helpers: |_| String::new(),
                 herds: self.config.path().join("herds"),
                 home: PathBuf::from("/home/me"),
                 feed_lock: self.config.path().join("feed.lock"),
@@ -2292,6 +2293,7 @@ mod tests {
         };
         let paths = Paths {
             env: |_| None,
+            credential_helpers: |_| String::new(),
             herds: config.path().join("herds"),
             home: PathBuf::from("/home/me"),
             feed_lock: config.path().join("feed.lock"),

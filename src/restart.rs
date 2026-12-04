@@ -996,6 +996,7 @@ mod tests {
             let config = self.state.path().join("config");
             Paths {
                 env: |_| None,
+                credential_helpers: |_| String::new(),
                 herds: config.join("herds"),
                 home: self.state.path().join("home"),
                 feed_lock: config.join("feed.lock"),

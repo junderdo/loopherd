@@ -2110,17 +2110,13 @@ fn settings(paths: &Paths, name: &str, herd: &str) -> Result<Value> {
     settings_on(paths, name, herd, &this_machine(paths))
 }
 
-/// The machine a credentials member is confined on, its environment read
-/// through `paths`. Unit tests run under a fake home, so the runner's real git
-/// config stays out.
+/// The machine a credentials member is confined on, its environment and git
+/// credential helpers read through `paths`.
 pub fn this_machine(paths: &Paths) -> crate::credentials::Machine<'_> {
     crate::credentials::Machine {
         env: &paths.env,
         mounts: &|| std::fs::read("/proc/mounts"),
-        credential_helpers: &|home| match cfg!(test) {
-            true => String::new(),
-            false => crate::credentials::git_credential_helpers(home),
-        },
+        credential_helpers: &paths.credential_helpers,
     }
 }
 
@@ -2979,6 +2975,23 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_leads_settings_deny_the_store_files_its_paths_git_helpers_name() {
+        let root = tempfile::tempdir().unwrap();
+        let mut paths = credentials_lead(root.path());
+        paths.credential_helpers = |_| "store --file=/srv/git-store".to_string();
+
+        let settings = settings(&paths, "lead-h", "h").unwrap();
+
+        let deny_read = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap();
+        assert!(
+            deny_read.contains(&json!("/srv/git-store")),
+            "{deny_read:?}"
+        );
+    }
+
+    #[test]
     fn this_machines_mounts_are_read_from_proc() {
         let direct = || std::fs::read("/proc/mounts").map_err(|e| e.kind());
         let paths = Paths::under(Path::new("/"));
@@ -3244,6 +3257,7 @@ mod tests {
         let root = dir.path().join(crate::test_fakes::claude_uid_dir());
         let paths = |base: &Path| Paths {
             env: crate::test_fakes::fake_env(&[("CLAUDE_CODE_TMPDIR", base), ("TMPDIR", base)]),
+            credential_helpers: |_| String::new(),
             herds: dir.path().join("config/herds"),
             home: dir.path().join("home"),
             feed_lock: dir.path().join("state/feed.lock"),
@@ -3264,6 +3278,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             env: |_| None,
+            credential_helpers: |_| String::new(),
             herds: dir.path().join("config/herds"),
             home: dir.path().join("home"),
             feed_lock: dir.path().join("state/feed.lock"),

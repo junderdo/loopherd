@@ -4127,6 +4127,7 @@ mod tests {
             fs::write(repo.path().join("tasks"), "").unwrap();
             let paths = crate::herd::Paths {
                 env: |_| None,
+                credential_helpers: |_| String::new(),
                 herds: config.path().join("herds"),
                 home: PathBuf::from("/home/me"),
                 feed_lock: config.path().join("feed.lock"),
