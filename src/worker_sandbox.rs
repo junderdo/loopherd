@@ -2348,9 +2348,27 @@ mod tests {
             serde_json::to_string(&kept).unwrap(),
         )
         .unwrap();
+        let record = running_worker(&h, &worktree);
+
+        let err = check_running(&h.paths, &record).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "w1 can't run with merge_guard = \"credentials\": your Claude settings loosen \
+                 its sandbox: {}: sandbox.excludedCommands runs \"docker\" outside it; remove \
+                 those, or set [lead] merge_guard = \"hook\" in herd h to run it with them as \
+                 warnings",
+                user.display()
+            )
+        );
+    }
+
+    /// Worker `w1` of herd `h`, running sandboxed in `worktree` on its kept settings file.
+    fn running_worker(h: &Herd, worktree: &Path) -> AgentRecord {
         let file = settings_file(&h.paths, "w1");
         std::fs::write(&file, "{}").unwrap();
-        let record = AgentRecord {
+        AgentRecord {
             name: "w1".into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,
@@ -2358,7 +2376,7 @@ mod tests {
             tab_id: None,
             session_id: None,
             repo: h.repo.clone(),
-            worktree: Some(worktree.clone()),
+            worktree: Some(worktree.to_path_buf()),
             branch: None,
             workspace: "w1".into(),
             workspace_label: None,
@@ -2387,19 +2405,32 @@ mod tests {
             sockets_unblocked: None,
             earlier: vec![],
             unknown: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_running_credentials_herds_worker_its_kept_args_loosen_is_refused_under_prefer() {
+        let h = credentials_herd("sandbox = \"prefer\"");
+        let worktree = worktree_of(&h);
+        let kept = with_args(&worktree, &["--add-dir", "~/.config/gh"]);
+        std::fs::create_dir_all(h.paths.config_dir().join("sandbox")).unwrap();
+        std::fs::write(
+            member_file(&h.paths, "w1"),
+            serde_json::to_string(&kept).unwrap(),
+        )
+        .unwrap();
+        let record = running_worker(&h, &worktree);
 
         let err = check_running(&h.paths, &record).unwrap_err();
 
         assert_eq!(
             format!("{err:#}"),
-            format!(
-                "w1 can't run with merge_guard = \"credentials\": your Claude settings loosen \
-                 its sandbox: {}: sandbox.excludedCommands runs \"docker\" outside it; remove \
-                 those, or set [lead] merge_guard = \"hook\" in herd h to run it with them as \
-                 warnings",
-                user.display()
-            )
+            "w1 can't run with merge_guard = \"credentials\": its args may loosen its sandbox \
+             or permissions: --add-dir ~/.config/gh, from the args it was started with; a \
+             sandboxed worker takes only --model, --effort, --verbose and --permission-mode \
+             default, manual, auto or plan, so retire it and add it again from herd h's \
+             template t, without those, or set [lead] merge_guard = \"hook\" in herd h to run \
+             it with them as warnings"
         );
     }
 }
