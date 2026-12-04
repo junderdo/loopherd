@@ -36,8 +36,10 @@ impl Mail {
             match history(dir, name) {
                 Ok((entries, skipped)) => {
                     if let Some(e) = &skipped.unreadable_flat_file {
+                        let flat = crate::report::flat_mailbox_path(dir, name);
+                        let flat = flat.display();
                         mail.warnings.push(format!(
-                            "warning: {name}: unreadable {name}.jsonl: {}",
+                            "warning: {name}: unreadable {flat}: {}; fix: make {flat} readable",
                             e.root_cause()
                         ));
                     }
