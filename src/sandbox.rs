@@ -1033,7 +1033,8 @@ fn start(
             }
         }
     }
-    let worktree = worktree_path(&herd::repo(paths, &lead.herd)?, name);
+    let repo = herd::repo(paths, &lead.herd)?;
+    let worktree = worktree_path(&repo, name);
     let writable = [worktree.as_path(), paths.state_dir()];
     if let Some(entry) = plantable_path_entry(path, &writable) {
         bail!(
@@ -1044,7 +1045,7 @@ fn start(
     // Before its settings, which name what it makes.
     create_state(paths, name)?;
     let own = settings(paths, name, &lead.herd)?;
-    let loosened = loosenings(&paths.home, &worktree, &own);
+    let loosened = loosenings(&paths.home, &worktree, &repo, &own);
     if let Some(refusal) = loosened_refusal(paths, name, &lead.herd, &loosened)? {
         return Err(refusal);
     }
@@ -1172,8 +1173,9 @@ pub fn user_mcp_servers(paths: &Paths) -> Result<serde_json::Map<String, Value>>
 /// failure to build them doesn't hide these.
 pub fn loosened(paths: &Paths, name: &str, herd: &str) -> Result<Vec<String>> {
     let own = settings(paths, name, herd).unwrap_or_else(|_| json!({}));
-    let worktree = worktree_path(&herd::repo(paths, herd)?, name);
-    Ok(loosenings(&paths.home, &worktree, &own))
+    let repo = herd::repo(paths, herd)?;
+    let worktree = worktree_path(&repo, name);
+    Ok(loosenings(&paths.home, &worktree, &repo, &own))
 }
 
 /// Why lead `name`'s sandbox can't keep it out of its herd's other worktrees
@@ -1582,8 +1584,8 @@ const WRITING_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 /// settings are `own`: one line per loosening entry, naming its file. Of the
 /// worktree's project and local settings only the permissions count, since
 /// `--settings` locks their sandbox keys out. D100 says which keys reach a
-/// lead, and why.
-pub fn loosenings(home: &Path, worktree: &Path, own: &Value) -> Vec<String> {
+/// lead, and why. `repo` is the one `worktree` is or will be cut from.
+pub fn loosenings(home: &Path, worktree: &Path, repo: &Path, own: &Value) -> Vec<String> {
     let own_writes: Vec<PathBuf> = entries(&own["sandbox"]["filesystem"]["allowWrite"])
         .into_iter()
         .map(PathBuf::from)
@@ -1614,7 +1616,7 @@ pub fn loosenings(home: &Path, worktree: &Path, own: &Value) -> Vec<String> {
     ];
     // Claude Code keeps a worktree's local settings at its main checkout, but
     // anchors their `/` rules at the worktree.
-    if let Some(main) = main_checkout(worktree) {
+    if let Some(main) = main_checkout(worktree, repo) {
         project_files.push(main.join(".claude/settings.local.json"));
     }
     for file in project_files {
@@ -1632,13 +1634,20 @@ pub fn loosenings(home: &Path, worktree: &Path, own: &Value) -> Vec<String> {
     found
 }
 
-/// The main checkout `worktree` is linked from; `None` when it is one itself
-/// or isn't a git checkout.
-fn main_checkout(worktree: &Path) -> Option<PathBuf> {
-    let main = crate::worktree::common_dir(worktree)
-        .ok()?
-        .parent()?
-        .to_path_buf();
+/// The main checkout `worktree` is linked from, or for a worktree not yet
+/// checked out, `repo`'s; `None` when that is `worktree` itself, isn't a git
+/// checkout, or keeps its git dir apart, where no checkout root is known.
+fn main_checkout(worktree: &Path, repo: &Path) -> Option<PathBuf> {
+    let checkout = if worktree.join(".git").exists() {
+        worktree
+    } else {
+        repo
+    };
+    let common = crate::worktree::common_dir(checkout).ok()?;
+    if common.file_name() != Some(".git".as_ref()) {
+        return None;
+    }
+    let main = common.parent()?.to_path_buf();
     (!same_dir(&main, worktree)).then_some(main)
 }
 
@@ -1989,8 +1998,14 @@ pub fn check_running(
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     // Judged against what the running Claude started with, which may predate the switches.
-    let worktree = worktree_path(&herd::repo(paths, herd)?, name);
-    let loosened = loosenings(&paths.home, &worktree, on_disk.as_ref().unwrap_or(&current));
+    let repo = herd::repo(paths, herd)?;
+    let worktree = worktree_path(&repo, name);
+    let loosened = loosenings(
+        &paths.home,
+        &worktree,
+        &repo,
+        on_disk.as_ref().unwrap_or(&current),
+    );
     if let Some(refusal) = loosened_refusal(paths, name, herd, &loosened)? {
         return Err(refusal);
     }

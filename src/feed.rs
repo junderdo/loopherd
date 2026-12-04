@@ -1744,6 +1744,54 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_says_a_required_worker_the_main_checkouts_local_settings_loosen_would_not_start() {
+        let setup = Setup::new("printf '1\\n'", 5);
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let file = setup.config.path().join("herds/prs.toml");
+        let herd = fs::read_to_string(&file).unwrap().replace(
+            &format!("repo = {:?}\n", setup.repo.path().display().to_string()),
+            &format!("repo = {repo:?}\n"),
+        );
+        let herd = herd.replace(
+            "[queue]",
+            "branch = \"feat/{number}\"\n[worker]\nsandbox = \"require\"\n[queue]",
+        );
+        fs::write(file, herd).unwrap();
+        let local = repo.join(".claude/settings.local.json");
+        fs::create_dir(local.parent().unwrap()).unwrap();
+        fs::write(&local, r#"{"permissions": {"allow": ["Write"]}}"#).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: home.path().to_path_buf(),
+            ..setup.paths()
+        };
+        let req = FeedRequest {
+            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            ..setup.request(true, None)
+        };
+
+        let fed = feed(
+            &herdr(),
+            &mut MemLedger::default(),
+            &paths,
+            &req,
+            Some("w1"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fed.lines[0],
+            format!(
+                "would not start: 1: zpr-1 can't start sandboxed: your Claude settings loosen \
+                 its sandbox: {}: permissions.allow opens Write to writes; remove those, or set \
+                 [worker] sandbox = \"prefer\" in herd prs to start it with them as warnings",
+                local.display()
+            )
+        );
+    }
+
+    #[test]
     fn a_lead_named_worker_is_refused_in_an_off_herd_by_a_dry_run_and_a_feed() {
         let setup = Setup::new("printf 'b\\n'", 5);
         let file = setup.config.path().join("herds/prs.toml");
