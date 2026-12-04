@@ -15,7 +15,7 @@ mod events;
 
 mod brokers;
 
-use brokers::Broker;
+use brokers::{Broker, leashed};
 
 const HERDR_IDS: [&str; 4] = [
     "HERDR_ENV",
@@ -42,7 +42,8 @@ fn dev_socket() -> PathBuf {
 }
 
 /// A command whose herdr calls reach only the dev session, and which never
-/// reads the human's loopherd config or measures the calling Claude.
+/// reads the human's loopherd config or measures the calling Claude. Brokers
+/// it starts through `lead` or `revive` are leashed to this test.
 fn dev(program: impl AsRef<std::ffi::OsStr>) -> Command {
     static CONFIG: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     let config = CONFIG.get_or_init(|| tempfile::tempdir().unwrap());
@@ -53,6 +54,7 @@ fn dev(program: impl AsRef<std::ffi::OsStr>) -> Command {
     for var in HERDR_IDS {
         cmd.env_remove(var);
     }
+    leashed(&mut cmd);
     cmd
 }
 
@@ -1515,7 +1517,7 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
     )
     .unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_loopherd"))
+    let out = leashed(&mut Command::new(env!("CARGO_BIN_EXE_loopherd")))
         .env("XDG_STATE_HOME", state.path())
         .env("LOOPHERD_CONFIG_DIR", &config)
         .env("HERDR_SOCKET_PATH", &server.socket)
@@ -1672,7 +1674,8 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
     .unwrap();
     let loopherd = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_loopherd"));
-        cmd.env("XDG_STATE_HOME", state.path())
+        leashed(&mut cmd)
+            .env("XDG_STATE_HOME", state.path())
             .env("LOOPHERD_CONFIG_DIR", &config)
             .env("HERDR_SOCKET_PATH", &server.socket)
             .env_remove("HERDR_PANE_ID")

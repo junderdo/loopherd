@@ -3302,6 +3302,7 @@ mod tests {
                 spawn_waiter: |_, _| Ok(()),
                 prs: &crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None)),
                 follow: None,
+                leash: None,
             };
             let poll = Duration::from_millis(10);
             crate::broker::serve(&host, &ledger, &paths, "lead-up", poll, None)
