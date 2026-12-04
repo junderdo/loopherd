@@ -387,9 +387,11 @@ const PASS_WHEN_NOTHING_BLOCKS: [&str; 2] = [
     "the file only to forward findings, to gather minors and nits, or to write a merge question",
 ];
 
-const GATHER_MINORS_ONCE: [&str; 5] = [
-    "Gather minors and nits once, when the PR passes, when you write its merge or round-limit question, or at merge if neither came first: from every round's review file, not only the last one, into one follow-up and one nit comment",
-    "First check for a follow-up citing PR <n> and a nit comment on it: a restart before the handoff leaves no record of a gathering",
+const GATHER_MINORS_ONCE: [&str; 7] = [
+    "Gather minors and nits once, at the first of: the PR passes, you write its merge question, the human answers its round-limit question with merge as-is, or it merges",
+    "when the human merges while a review is still running, wait for that post-merge verification to finish, so its minors are gathered too",
+    "Gather from every round's review file, not only the last one, into one follow-up and one nit comment",
+    "First check for everything an earlier gathering can leave: a follow-up citing PR <n>, a question to the human naming it, its minors in the member's next PR's scope, and a nit comment on it; file only what's missing, since a restart before the handoff leaves no record of a gathering",
     "Later rounds don't repeat earlier rounds' minors and nits, so a failed round's live only in its file",
     "records each PR whose minors and nits are gathered",
     "doesn't refile them",
@@ -435,14 +437,13 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
             "{section}: {text}"
         );
     }
-    for rule in [
-        "Gather minors and nits once, when the PR passes, when you write its merge or round-limit question, or at merge if neither came first",
-        "from every round's review file, not only the last one, into one follow-up and one PR comment marked non-blocking for the nits",
-        "First check for a follow-up citing PR <n> and a nit comment on it",
+    for rule in GATHER_MINORS_ONCE[..2].iter().chain(&[
+        "Gather from every round's review file, not only the last one, into one follow-up and one PR comment marked non-blocking for the nits",
+        GATHER_MINORS_ONCE[3],
         "one follow-up task per PR, or the member's next PR in the same card's stack",
         "with `new_cards` off, a question to the human",
         "Later rounds don't repeat earlier rounds' minors and nits",
-    ] {
+    ]) {
         assert!(brief.contains(rule), "Task life misses {rule:?}");
     }
     assert!(
@@ -491,8 +492,100 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         "route the minors",
         "Post nits in a separate PR comment",
         "not only the passing one",
+        "or at merge if neither came first",
+        "First check for a follow-up citing PR <n> and a nit comment on it",
+        "merge or round-limit question",
     ] {
         assert!(!flat.contains(gone), "skill still says {gone:?}");
+    }
+}
+
+fn assert_gathers_before_deleting(section: &str, text: &str, gather: &str, delete: &str) {
+    let gathered = text
+        .find(gather)
+        .unwrap_or_else(|| panic!("{section} misses {gather:?}: {text}"));
+    let deleted = text
+        .find(delete)
+        .unwrap_or_else(|| panic!("{section} misses {delete:?}: {text}"));
+    assert!(
+        gathered < deleted,
+        "{section} deletes before gathering: {text}"
+    );
+}
+
+#[test]
+fn cleanup_gathers_a_merged_prs_minors_and_nits_before_deleting_its_scratch_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let gather = "gather the PR's minors and nits if not yet gathered";
+    let shepherd = flat_section(&printed, "5. **After merge**", "6. **Triage**");
+    assert_gathers_before_deleting(
+        "Shepherd after merge",
+        &shepherd,
+        gather,
+        "delete that directory",
+    );
+    assert_gathers_before_deleting(
+        "Shepherd after merge",
+        &shepherd,
+        "any post-merge verification are done",
+        gather,
+    );
+    assert!(
+        shepherd.contains("Same for a PR closed unmerged, except that it gathers nothing"),
+        "{shepherd}"
+    );
+    let brief = flat_section(&printed, "**Task life, in brief**", "6. **Handoff:**");
+    let lead = flat_section(&brief, "5. **After merge**", "\u{0}");
+    assert_gathers_before_deleting("Lead after merge", &lead, gather, "delete that directory");
+    assert!(
+        lead.contains(&format!(
+            "{gather}, once any post-merge verification finishes"
+        )),
+        "{lead}"
+    );
+    let handoffs = flat_section(&printed, "\n### Handoffs\n", "\n### Your own handoff\n");
+    assert_gathers_before_deleting(
+        "Handoffs",
+        &handoffs,
+        "first gather a merged PR's minors and nits if not yet gathered, once any post-merge verification finishes",
+        "remove its worktrees and the directory",
+    );
+}
+
+#[test]
+fn round_limit_gathering_waits_for_merge_as_is_in_d184() {
+    let d184 =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/decisions/D184.md"))
+            .unwrap();
+    let d184 = d184.split_whitespace().collect::<Vec<_>>().join(" ");
+    for rule in [
+        "the human answers its round-limit question with merge as-is",
+        "once that post-merge verification finishes",
+        "a question to the human naming it, its minors in the member's next PR's scope",
+        "files only what's missing",
+        "before deleting its scratch directory",
+    ] {
+        assert!(d184.contains(rule), "D184 misses {rule:?}");
+    }
+    assert!(
+        d184.contains("The round-limit question itself gathers nothing"),
+        "{d184}"
+    );
+    let wayfinding =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/wayfinding.md"))
+            .unwrap();
+    let row = wayfinding
+        .lines()
+        .find(|line| line.starts_with("| [D184]"))
+        .expect("D184 row");
+    for rule in [
+        "a merge-as-is answer to the round-limit question",
+        "after any post-merge verification",
+        "before cleanup deletes a merged PR's scratch dir",
+        "(follow-up, question, next PR's scope, nit comment) and file only what's missing",
+    ] {
+        assert!(row.contains(rule), "D184 row misses {rule:?}");
     }
 }
 
