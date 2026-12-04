@@ -549,7 +549,7 @@ fn reap(
 }
 
 /// How long after `done` retired a member unmerged feed still checks
-/// whether it merged after all (D201).
+/// whether it merged after all (D202).
 const LATE_MERGE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Warns about, and notes once, each member of the herd that `done` retired
