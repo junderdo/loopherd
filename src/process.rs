@@ -17,8 +17,10 @@ pub trait Procs {
     fn cmdline(&self, pid: u32) -> Option<Vec<String>>;
     /// `path` as `pid` would open it: relative to its cwd, symlinks followed.
     fn resolve(&self, pid: u32, path: &str) -> Option<PathBuf>;
-    /// The pids holding a flock on `path`; `None` where the system doesn't list them.
-    fn flock_holders(&self, _path: &Path) -> Option<Vec<u32>> {
+    /// The pids holding a flock on `path` through a descriptor open for
+    /// writing, as a watch holds its lock and a read-only probe doesn't;
+    /// `None` where the system doesn't list flock holders.
+    fn flock_writers(&self, _path: &Path) -> Option<Vec<u32>> {
         None
     }
 }
@@ -47,14 +49,16 @@ impl Procs for ProcFs {
     }
 
     #[cfg(target_os = "linux")]
-    fn flock_holders(&self, path: &Path) -> Option<Vec<u32>> {
-        crate::lock::flock_holders(path).ok()
+    fn flock_writers(&self, path: &Path) -> Option<Vec<u32>> {
+        let holders = crate::lock::flock_holders(path).unwrap_or_default();
+        let writers = holders.into_iter().filter(|pid| os::writes(*pid, path));
+        Some(writers.collect())
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod os {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     pub fn exe(pid: u32) -> Option<PathBuf> {
         std::fs::read_link(format!("/proc/{pid}/exe")).ok()
@@ -79,6 +83,25 @@ mod os {
 
     pub fn cwd(pid: u32) -> Option<PathBuf> {
         Some(PathBuf::from(format!("/proc/{pid}/cwd")))
+    }
+
+    /// `pid` has `path` open for writing.
+    pub fn writes(pid: u32, path: &Path) -> bool {
+        let Ok(target) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return false;
+        };
+        fds.flatten().any(|fd| {
+            let fdinfo = format!("/proc/{pid}/fdinfo/{}", fd.file_name().to_string_lossy());
+            let flags = std::fs::read_to_string(fdinfo).ok().and_then(|info| {
+                let octal = info.lines().find_map(|l| l.strip_prefix("flags:"))?;
+                i32::from_str_radix(octal.trim(), 8).ok()
+            });
+            std::fs::read_link(fd.path()).is_ok_and(|link| link == target)
+                && flags.is_some_and(|f| f & libc::O_ACCMODE != libc::O_RDONLY)
+        })
     }
 
     /// Field `index` of `/proc/<pid>/stat` counted from the state (0); the command name
@@ -392,7 +415,7 @@ mod fake {
     use super::*;
 
     /// pid → (exe, parent, start), pid → cmdline, path → resolved path, and
-    /// lock file → the pids holding it.
+    /// lock file → the pids holding it open for writing.
     #[derive(Default)]
     pub struct FakeProcs(
         pub BTreeMap<u32, (PathBuf, u32, u64)>,
@@ -465,7 +488,7 @@ mod fake {
         fn resolve(&self, _pid: u32, path: &str) -> Option<PathBuf> {
             self.2.get(path).cloned()
         }
-        fn flock_holders(&self, path: &Path) -> Option<Vec<u32>> {
+        fn flock_writers(&self, path: &Path) -> Option<Vec<u32>> {
             self.3.get(path).cloned()
         }
     }
@@ -475,6 +498,21 @@ mod fake {
 mod tests {
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_flock_held_for_writing_names_its_holder_and_a_read_only_one_doesnt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch.lock");
+        std::fs::write(&path, "").unwrap();
+        let read_only = std::fs::File::open(&path).unwrap();
+        let probe = crate::lock::Lock::try_take(read_only).unwrap().unwrap();
+        assert_eq!(ProcFs.flock_writers(&path), Some(vec![]));
+        drop(probe);
+        let writable = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let _watch = crate::lock::Lock::try_take(writable).unwrap().unwrap();
+        assert_eq!(ProcFs.flock_writers(&path), Some(vec![std::process::id()]));
+    }
 
     #[test]
     fn terminate_sends_sigterm() {
