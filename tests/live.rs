@@ -1074,8 +1074,8 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     // hides its Claude from run_revive's parent-pid walk, so that older refusal never runs.
     assert!(
         ran.get(3).is_some_and(|line| line.starts_with(&format!(
-            "revive\t1\tloopherd revive: refused: lead {name} runs this loopherd, and reviving \
-             members is the shepherd's"
+            "revive\t1\tloopherd revive: refused: this is lead {name}'s pane, and this loopherd \
+             can't write the ledger (a lead's sandbox, or permissions on "
         ))),
         "{probed}"
     );

@@ -317,6 +317,33 @@ fn broker_restart_from_a_leads_pane_is_refused_and_leaves_its_broker_alone() {
 }
 
 #[test]
+fn broker_restart_that_cannot_write_the_ledger_names_the_ledger_not_a_running_lead() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root writes past file modes, so the ledger can't be made read-only to it.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let world = World::new();
+    let state = world.root.path().join("state/loopherd");
+    let lock = state.join("ledger.lock");
+    fs::write(&lock, "").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let refused = world.run(None, &["broker-restart", "lead-k"]);
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert!(!refused.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        format!(
+            "loopherd broker-restart: refused: this loopherd can't write the ledger (a lead's \
+             sandbox, or permissions on {}), and broker-restart is the shepherd's or the human's\n",
+            state.display()
+        )
+    );
+}
+
+#[test]
 fn broker_restart_run_by_a_brokers_own_request_is_refused() {
     let world = World::new();
     let mut broker = world.broker();
@@ -481,11 +508,13 @@ fn broker_restart_from_inside_a_leads_sandbox_is_refused_with_or_without_its_pan
         let refused = inside(sandbox, &restart).output().unwrap();
 
         assert!(!refused.status.success(), "{pane:?}: {refused:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&refused.stderr),
-            "loopherd broker-restart: refused: broker-restart is the shepherd's or the human's, \
-             and a lead runs this loopherd\n",
-            "{pane:?}"
+        let err = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            err.starts_with(
+                "loopherd broker-restart: refused: this loopherd can't write the ledger (a lead's \
+                 sandbox, or permissions on "
+            ) && err.ends_with("), and broker-restart is the shepherd's or the human's\n"),
+            "{pane:?}: {err}"
         );
     }
     assert!(!world.config().join("broker/lead-k.stop").exists());
