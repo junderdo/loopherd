@@ -200,6 +200,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D191](decisions/D191.md) | Amends D93 and D94. A view running in a pane, typed or split off one, records itself until it quits. After a herdr restart (not a live handoff), `revive --startup` opens a plugin view beside the pane it sat beside, else in its own restored pane, then closes that bare pane. The shepherd's pane is trusted by its recorded ID and tab, since D94's same-shell check fails after any restart (LH-480). |
 | [D192](decisions/D192.md) | Amends D150. The herdr plugin timeout keys on a controlling terminal (`/dev/tty` opens), not stdin; an update that doesn't move names a pinned ref and, for a checkout, a GitHub main behind it, ending on the by-hand reinstall (LH-530). |
 | [D193](decisions/D193.md) | Amends D142. An install replaced during the broker's check is retried at the next look with no mailbox note or `failed` line; the lock record is rewritten in place, padded then trimmed, so no reader sees it empty mid-write (LH-500). |
+| [D194](decisions/D194.md) | Amends D144. A `store --file` path is followed as sh expands it (`~` unquoted at a word's start, `$HOME` unquoted or double-quoted), `!git credential-store` and `npm_config_userconfig` are covered, doctor warns when a sandbox hides `~/.claude.json`, and Claude Code 2.1.336 still skips Linux glob write denies (LH-502). |
 
 ## Emerging model
 

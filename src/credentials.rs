@@ -316,6 +316,7 @@ pub fn human_credentials(
         dir("CLAUDE_CONFIG_DIR").map(|d| (d.join("backups"), true)),
         dir("DOCKER_CONFIG").map(|d| (d.join("config.json"), false)),
         dir("NPM_CONFIG_USERCONFIG").map(|f| (f, false)),
+        dir("npm_config_userconfig").map(|f| (f, false)),
     ];
     let stores = credential_helpers
         .lines()
@@ -335,11 +336,16 @@ pub fn human_credentials(
 
 /// The file a `store --file <path>` credential helper keeps tokens in.
 fn store_file(home: &Path, helper: &str) -> Option<PathBuf> {
-    let words = shell_words(helper);
+    // git runs a helper through sh: a bare name as `git credential-<name>`, a `!` one as is.
+    let shell = helper.strip_prefix('!');
+    let words = shell_words(shell.unwrap_or(helper), home);
     let mut words = words.iter().map(String::as_str);
     let program = words.next()?;
-    let store = program == "store"
-        || Path::new(program).file_name() == Some("git-credential-store".as_ref());
+    let store = match (shell, program) {
+        (None, "store") => true,
+        (Some(_), "git") => words.next()? == "credential-store",
+        _ => Path::new(program).file_name() == Some("git-credential-store".as_ref()),
+    };
     if !store {
         return None;
     }
@@ -352,21 +358,17 @@ fn store_file(home: &Path, helper: &str) -> Option<PathBuf> {
             break words.next()?;
         }
     };
-    // git runs a helper through sh, which expands these.
-    let under_home = ["~/", "$HOME/", "${HOME}/"]
-        .iter()
-        .find_map(|prefix| file.strip_prefix(prefix));
-    match under_home {
-        Some(under) => Some(home.join(under)),
-        None => Path::new(file).is_absolute().then(|| PathBuf::from(file)),
-    }
+    // A relative file is taken from git's working directory, which varies.
+    Path::new(file).is_absolute().then(|| PathBuf::from(file))
 }
 
-/// `line` split into words as sh would, quotes and backslashes undone.
-fn shell_words(line: &str) -> Vec<String> {
+/// `line` split into words as sh would, quotes and backslashes undone, with
+/// `~` and `$HOME` expanded to `home` only where sh expands them.
+fn shell_words(line: &str, home: &Path) -> Vec<String> {
+    let home = home.to_string_lossy();
     let mut words = vec![];
     let mut word: Option<String> = None;
-    let mut chars = line.chars();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             c if c.is_whitespace() => words.extend(word.take()),
@@ -379,16 +381,36 @@ fn shell_words(line: &str) -> Vec<String> {
                     match c {
                         '"' => break,
                         '\\' => word.extend(chars.next()),
+                        '$' if home_variable(&mut chars) => word.push_str(&home),
                         c => word.push(c),
                     }
                 }
             }
             '\\' => word.get_or_insert_default().extend(chars.next()),
+            '~' if word.is_none()
+                && chars.peek().is_none_or(|&c| c == '/' || c.is_whitespace()) =>
+            {
+                word = Some(home.to_string())
+            }
+            '$' if home_variable(&mut chars) => word.get_or_insert_default().push_str(&home),
             c => word.get_or_insert_default().push(c),
         }
     }
     words.extend(word);
     words
+}
+
+/// Whether `chars`, just past a `$`, start `HOME` or `{HOME}`, consumed if so.
+fn home_variable(chars: &mut std::iter::Peekable<std::str::Chars>) -> bool {
+    let rest: String = chars.clone().collect();
+    let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let taken = match rest.strip_prefix("HOME") {
+        Some(after) if !after.starts_with(name_char) => 4,
+        _ if rest.starts_with("{HOME}") => 6,
+        _ => return false,
+    };
+    chars.nth(taken - 1);
+    true
 }
 
 /// The copies Claude Code leaves beside `.claude.json` in `dir` as it
@@ -551,6 +573,7 @@ mod tests {
             "CLAUDE_CONFIG_DIR" => Some("/elsewhere/claude".into()),
             "DOCKER_CONFIG" => Some("/elsewhere/docker".into()),
             "NPM_CONFIG_USERCONFIG" => Some("/elsewhere/npmrc".into()),
+            "npm_config_userconfig" => Some("/elsewhere/lower-npmrc".into()),
             _ => None,
         };
 
@@ -567,6 +590,7 @@ mod tests {
                 (PathBuf::from("/elsewhere/claude/backups"), true),
                 (PathBuf::from("/elsewhere/docker/config.json"), false),
                 (PathBuf::from("/elsewhere/npmrc"), false),
+                (PathBuf::from("/elsewhere/lower-npmrc"), false),
             ]
         );
         assert_eq!(human_credentials(home, &|_| None, "").len(), 11);
@@ -592,6 +616,14 @@ store --file \"${HOME}/.braced-home\"
 store
 store --file=relative
 !f() { echo; }; f
+store --file=~/git-takes-this-as-relative
+store --file \"~/quoted-tilde\"
+store --file '$HOME/single-quoted-home'
+store --file=$HOMEDIR/other-variable
+!git credential-store --file=/srv/bang-git
+!git-credential-store --file /srv/bang-dashed
+!git config --file=/srv/not-a-store
+credential-store --file=/srv/not-git-credential-store
 ";
 
         let found = human_credentials(home, &|_| None, helpers);
@@ -606,8 +638,40 @@ store --file=relative
                 (PathBuf::from("/srv/single quoted"), false),
                 (PathBuf::from("/home/me/.dollar-home"), false),
                 (PathBuf::from("/home/me/.braced-home"), false),
+                (PathBuf::from("/srv/bang-git"), false),
+                (PathBuf::from("/srv/bang-dashed"), false),
             ]
         );
+    }
+
+    #[test]
+    fn every_helper_git_config_sets_is_read_without_its_key() {
+        let home = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(home.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "credential.helper", "store --file=/srv/a"]);
+        git(&[
+            "config",
+            "credential.https://example.com.helper",
+            "store --file \"/srv/with space\"",
+        ]);
+
+        let helpers = git_credential_helpers(home.path());
+
+        let lines: Vec<&str> = helpers.lines().collect();
+        assert!(lines.contains(&"store --file=/srv/a"), "{helpers:?}");
+        assert!(
+            lines.contains(&"store --file \"/srv/with space\""),
+            "{helpers:?}"
+        );
+        assert!(!helpers.contains("credential."), "{helpers:?}");
     }
 
     /// Herd `h` on a GitHub repo, with its deploy key and token, kept under `root`.
