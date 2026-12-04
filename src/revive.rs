@@ -388,6 +388,17 @@ fn pane_shells(herdr: &dyn Herdr) -> Result<Vec<u32>> {
     Ok(shells)
 }
 
+/// Whether the startup hook run by `server` follows a live handoff, its panes'
+/// shells having outlived the old server; a startup it can't tell is a restart.
+pub fn live_handoff(
+    herdr: &dyn Herdr,
+    procs: &dyn Procs,
+    server: u32,
+    warnings: &mut Vec<String>,
+) -> bool {
+    Handoff::read(herdr, procs, server, warnings).is_some_and(|h| h.any_survived)
+}
+
 /// Prompts a lead that is alive or just started, unless its watch is running,
 /// its session survived a live handoff, or its pane shows a subagent's view.
 fn rearm_lead(
@@ -3793,6 +3804,24 @@ mod tests {
             );
             assert!(herdr.prompts().is_empty());
             assert!(notes(state.path(), "lead-h").is_empty());
+        }
+    }
+
+    #[test]
+    fn live_handoff_is_shells_outliving_the_server_and_anything_else_a_restart() {
+        // Orphaned by the old server, older than the new one, its child, a tie.
+        for (parent, start, handed_off) in [
+            (1, 150, true),
+            (SERVER, 50, true),
+            (SERVER, 150, false),
+            (SERVER, 100, false),
+        ] {
+            let herdr = alive_lead_herdr();
+            let procs = shell_under(&herdr, parent, start);
+
+            let live = live_handoff(&herdr, &procs, SERVER, &mut vec![]);
+
+            assert_eq!(live, handed_off, "{parent} {start}");
         }
     }
 

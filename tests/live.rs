@@ -2791,6 +2791,7 @@ struct IsolatedServer {
     home: tempfile::TempDir,
     socket: PathBuf,
     server: std::process::Child,
+    env: Vec<(String, std::ffi::OsString)>,
 }
 
 impl IsolatedServer {
@@ -2810,26 +2811,48 @@ impl IsolatedServer {
             std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
-        let server = herdr_in(home.path(), &socket)
-            .arg("server")
-            .env("PATH", path)
-            .env("LOOPHERD_CONFIG_DIR", home.path().join("loopherd-config"))
-            .env_remove("CLAUDE_PID")
-            .envs(env.iter().copied())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let env: Vec<(String, std::ffi::OsString)> = [
+            ("PATH", path),
+            (
+                "LOOPHERD_CONFIG_DIR",
+                home.path().join("loopherd-config").into(),
+            ),
+        ]
+        .into_iter()
+        .chain(env.iter().map(|(k, v)| (*k, v.to_os_string())))
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let server = Self::spawn(home.path(), &socket, &env);
         let isolated = IsolatedServer {
             home,
             socket,
             server,
+            env,
         };
+        isolated.wait_until_up();
+        isolated
+    }
+
+    fn spawn(
+        home: &Path,
+        socket: &Path,
+        env: &[(String, std::ffi::OsString)],
+    ) -> std::process::Child {
+        herdr_in(home, socket)
+            .arg("server")
+            .env_remove("CLAUDE_PID")
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_until_up(&self) {
         let up = (0..50).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            isolated
-                .herdr()
+            self.herdr()
                 .args(["workspace", "list"])
                 .output()
                 .unwrap()
@@ -2837,7 +2860,20 @@ impl IsolatedServer {
                 .success()
         });
         assert!(up, "isolated herdr server did not start");
-        isolated
+    }
+
+    /// Stops the server, as a reboot would, and starts it again on its saved session.
+    fn restart(&mut self) {
+        self.ok(&["server", "stop"]);
+        self.server.wait().unwrap();
+        // A view whose pty hangs up can spin rather than exit; herdr going down killed it.
+        for (pid, _) in self.loopherds() {
+            // SAFETY: kill takes no pointers.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        self.wait_for_loopherds(0);
+        self.server = Self::spawn(self.home.path(), &self.socket, &self.env);
+        self.wait_until_up();
     }
 
     fn herdr(&self) -> Command {
@@ -3228,26 +3264,7 @@ fn view_opens_beside_the_recorded_shepherd(with_shell: bool, layout: Option<&str
         let text = format!("[view]\nlayout = \"{layout}\"\n");
         std::fs::write(config.join("config.toml"), text).unwrap();
     }
-    let state = server.home.path().join(".local/state/loopherd");
-    std::fs::create_dir_all(&state).unwrap();
-    let bin = server.home.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink("/bin/sleep", bin.join("claude")).unwrap();
-    let claude = format!("{} 300", bin.join("claude").display());
-    let (pid, start) = server.run_in("w1:p2", &claude);
-    server.wait_for_agent_in("w1:p2");
-    let mut record = serde_json::json!({
-        "pane": "w1:p2", "socket": server.socket, "process": {"pid": pid, "start": start},
-        "session": "s-1", "at": "2026-11-19T00:00:00Z", "used": true,
-    });
-    if with_shell {
-        let info = server.json(&["pane", "process-info", "--pane", "w1:p2"]);
-        let shell = info["result"]["process_info"]["shell_pid"]
-            .as_u64()
-            .unwrap();
-        record["shell"] = serde_json::json!({"pid": shell, "start": proc_start(shell)});
-    }
-    std::fs::write(state.join("shepherd.json"), record.to_string()).unwrap();
+    record_shepherd_in_p2(&server, with_shell);
 
     server.ok(&[
         "plugin",
@@ -3319,6 +3336,148 @@ fn view_opens_beside_the_recorded_shepherd(with_shell: bool, layout: Option<&str
         "the view's pane outlived the view: {:?}",
         panes_across(&server)
     );
+}
+
+/// Records `w1:p2` as the shepherd's, its Claude a `sleep` herdr detects as
+/// one by its name, with the pane's shell when `with_shell`.
+fn record_shepherd_in_p2(server: &IsolatedServer, with_shell: bool) {
+    let state = server.home.path().join(".local/state/loopherd");
+    std::fs::create_dir_all(&state).unwrap();
+    let bin = server.home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink("/bin/sleep", bin.join("claude")).unwrap();
+    let claude = format!("{} 300", bin.join("claude").display());
+    let (pid, start) = server.run_in("w1:p2", &claude);
+    server.wait_for_agent_in("w1:p2");
+    let mut record = serde_json::json!({
+        "pane": "w1:p2", "socket": server.socket, "process": {"pid": pid, "start": start},
+        "session": "s-1", "at": "2026-11-19T00:00:00Z", "used": true,
+    });
+    if with_shell {
+        let info = server.json(&["pane", "process-info", "--pane", "w1:p2"]);
+        let shell = info["result"]["process_info"]["shell_pid"]
+            .as_u64()
+            .unwrap();
+        record["shell"] = serde_json::json!({"pid": shell, "start": proc_start(shell)});
+    }
+    std::fs::write(state.join("shepherd.json"), record.to_string()).unwrap();
+}
+
+/// Opens the view beside the shepherd recorded in `w1:p2` and returns its
+/// pid and pane once it has recorded itself.
+fn view_beside_the_shepherd(server: &IsolatedServer) -> (u32, String) {
+    two_panes(server);
+    record_shepherd_in_p2(server, true);
+    server.ok(&[
+        "plugin",
+        "action",
+        "invoke",
+        "loopherd.view-beside-shepherd",
+    ]);
+    let (pid, env) = server.view();
+    assert_eq!(var(&env, "LOOPHERD_VIEW_BESIDE"), Some("w1:p2"));
+    let pane = var(&env, "HERDR_PANE_ID").unwrap().to_string();
+    let record = view_record(server, &pane);
+    assert!(
+        (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            record.exists()
+        }),
+        "the view didn't record itself at {}",
+        record.display()
+    );
+    (pid, pane)
+}
+
+/// Where a view in `pane` records itself, under the server's socket.
+fn view_record(server: &IsolatedServer, pane: &str) -> PathBuf {
+    let socket = server.socket.to_str().unwrap().replace('/', "%2F");
+    server
+        .home
+        .path()
+        .join(format!(".local/state/loopherd/views/{socket}/{pane}.json"))
+}
+
+fn pane_ids(server: &IsolatedServer) -> Vec<String> {
+    let mut ids: Vec<_> = panes_across(server)
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn a_view_open_beside_the_shepherd_is_open_there_again_after_herdr_restarts() {
+    if !live_enabled() {
+        return;
+    }
+    let mut server = IsolatedServer::start();
+    let (_, before) = view_beside_the_shepherd(&server);
+
+    server.restart();
+
+    let (_, env) = server.view();
+    let after = var(&env, "HERDR_PANE_ID").unwrap().to_string();
+    assert_ne!(after, before);
+    assert_eq!(var(&env, "LOOPHERD_VIEW_BESIDE"), Some("w1:p2"));
+    assert_eq!(var(&env, "HERDR_TAB_ID"), Some("w1:t1"));
+    let panes = panes_across(&server);
+    let ids: Vec<&str> = panes.iter().map(|(id, ..)| id.as_str()).collect();
+    assert_eq!(ids, ["w1:p1", "w1:p2", after.as_str()], "{panes:?}");
+    assert_eq!(server.loopherds().len(), 1);
+}
+
+#[test]
+fn a_view_typed_into_a_pane_comes_back_in_its_place_after_herdr_restarts() {
+    if !live_enabled() {
+        return;
+    }
+    let mut server = IsolatedServer::start();
+    two_panes(&server);
+    server.run_in("w1:p1", "loopherd view");
+    let record = view_record(&server, "w1:p1");
+    assert!(
+        (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            record.exists()
+        }),
+        "the typed view didn't record itself at {}",
+        record.display()
+    );
+
+    server.restart();
+
+    let (_, env) = server.view();
+    let after = var(&env, "HERDR_PANE_ID").unwrap().to_string();
+    assert_eq!(var(&env, "HERDR_TAB_ID"), Some("w1:t1"));
+    let mut expected = vec!["w1:p2".to_string(), after];
+    expected.sort();
+    for _ in 0..50 {
+        if pane_ids(&server) == expected {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(pane_ids(&server), expected);
+}
+
+#[test]
+fn a_view_quit_with_q_before_herdr_restarts_stays_closed() {
+    if !live_enabled() {
+        return;
+    }
+    let mut server = IsolatedServer::start();
+    let (_, pane) = view_beside_the_shepherd(&server);
+    server.ok(&["pane", "send-text", &pane, "q"]);
+    server.wait_for_loopherds(0);
+    assert!(!view_record(&server, &pane).exists());
+
+    server.restart();
+
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(server.loopherds(), vec![]);
+    assert_eq!(pane_ids(&server), ["w1:p1", "w1:p2"]);
 }
 
 #[test]
