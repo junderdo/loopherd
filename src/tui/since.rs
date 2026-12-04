@@ -95,6 +95,7 @@ mod tests {
             subagents: vec![],
             stalled: None,
             waiting: None,
+            in_review: false,
         }
     }
 

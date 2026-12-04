@@ -243,6 +243,7 @@ mod tests {
             subagents: vec![],
             stalled: None,
             waiting: None,
+            in_review: false,
         };
 
         let lines = member(&worker, &Mail::default(), "", Theme::from_env(None, true));
