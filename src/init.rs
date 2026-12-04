@@ -1469,6 +1469,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     Ok(Rendered {
         files,
         grill: grill.trim_start().to_string(),
+        groom: groom.trim_start().to_string(),
         wayfinding: wayfinding.trim_start().to_string(),
         grill_batch: grill_batch_table.trim_start().to_string(),
     })
@@ -1494,6 +1495,8 @@ struct Rendered {
     files: Vec<(PathBuf, String)>,
     /// The `[template.grill]` within the herd file.
     grill: String,
+    /// The `[template.groom]` within the herd file, empty without one.
+    groom: String,
     /// The `[template.wayfinding]` within the herd file, empty without one.
     wayfinding: String,
     /// The `[template.grill-batch]` within the herd file, empty without one.
@@ -1505,6 +1508,7 @@ struct Rendered {
 pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTemplate> {
     let with = match template {
         "grill" => vec![],
+        "groom" => vec![Template::Groom],
         "wayfinding" => vec![Template::Wayfinding],
         "grill-batch" => vec![Template::GrillBatch],
         _ => bail!("init writes no template {template}"),
@@ -1514,7 +1518,7 @@ pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTe
     let req = Request {
         dir: &repo,
         herd: Some(herd),
-        // Neither template's prompt names checks, so a herd without readable ones still renders.
+        // No template's prompt names checks, so a herd without readable ones still renders.
         checks: &["true".to_string()],
         gh_account: account.as_deref(),
         github: None,
@@ -1536,6 +1540,13 @@ pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTe
         _ => {}
     }
     let mut rendered = rendered(paths, &herd)?;
+    if template == "groom" {
+        return Ok(herd::NewTemplate {
+            table: rendered.groom,
+            prompt: None,
+            queue: None,
+        });
+    }
     let prompt_file = grill_file(paths, &herd.name);
     let prompt = rendered
         .files

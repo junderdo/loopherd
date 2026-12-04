@@ -87,7 +87,7 @@ enum Change {
     },
 }
 
-static MIGRATIONS: [Migration; 7] = [
+static MIGRATIONS: [Migration; 8] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -122,6 +122,13 @@ static MIGRATIONS: [Migration; 7] = [
                       and its prompt file beside the herd file. Feed never spawns it.",
         lead_reads_at_start: false,
         state: |herd| template(herd, "grill"),
+    },
+    Migration {
+        id: "groom",
+        explanation: "Adds [template.groom], a groomer the lead or shepherd starts on `running low`\n\
+                      to triage unready tasks for you to approve. Feed never spawns it.",
+        lead_reads_at_start: false,
+        state: |herd| template(herd, "groom"),
     },
     Migration {
         id: "wayfinding",
@@ -825,6 +832,11 @@ prompt = "answer {number}"
 params = ["number"]
 prompt = "batch {number}"
 
+[template.groom]
+params = []
+slot = false
+prompt = "groom"
+
 [lead]
 prompt = "lead {herd} to {herd} drained in {review_rounds} rounds"
 # From [lead_defaults] when init ran.
@@ -921,7 +933,7 @@ merge = false # the human merges
                  On, the lead files a reviewer's in-scope follow-ups ready for agents.\n\
                  --- {file}\n\
                  +++ {file}\n\
-                 @@ -28,3 +28,4 @@\n \
+                 @@ -33,3 +33,4 @@\n \
                  prompt = \"lead {{herd}} to {{herd}} drained in {{review_rounds}} rounds\"\n \
                  # From [lead_defaults] when init ran.\n \
                  merge = false # the human merges\n\
@@ -1164,7 +1176,8 @@ merge = false # the human merges
 
     const GRILLLESS: &str = "# Herd h\nrepo = \"/src/repo\"\n\n[template.wayfinding]\nparams = []\n\
                              prompt = \"answer\"\n\n[template.grill-batch]\nparams = []\n\
-                             prompt = \"batch\"\n\n[template.issue]\nparams = [\"number\"]\n\
+                             prompt = \"batch\"\n\n[template.groom]\nparams = []\n\
+                             slot = false\nprompt = \"groom\"\n\n[template.issue]\nparams = [\"number\"]\n\
                              prompt = \"work {number}\"\ndone = \"exit 0\"\n";
 
     #[test]
@@ -1182,7 +1195,7 @@ merge = false # the human merges
                  and its prompt file beside the herd file. Feed never spawns it.\n\
                  --- {file}\n\
                  +++ {file}\n\
-                 @@ -13,3 +13,9 @@\n \
+                 @@ -18,3 +18,9 @@\n \
                  params = [\"number\"]\n \
                  prompt = \"work {{number}}\"\n \
                  done = \"exit 0\"\n\
@@ -1266,7 +1279,8 @@ merge = false # the human merges
                             # Prints tasks.\nsource = \"list\"\nmax = 2\n\n[template.issue]\n\
                             params = [\"number\"]\nprompt = \"work {number}\"\n\n[template.grill]\n\
                             params = [\"number\"]\nattended = true\nprompt = \"grill {number}\"\n\n\
-                            [template.grill-batch]\nparams = [\"number\"]\nprompt = \"batch {number}\"\n";
+                            [template.grill-batch]\nparams = [\"number\"]\nprompt = \"batch {number}\"\n\n\
+                            [template.groom]\nparams = []\nslot = false\nprompt = \"groom\"\n";
 
     #[test]
     fn a_herd_without_wayfinding_is_offered_it_and_a_yes_writes_the_template_and_its_routing() {
@@ -1293,10 +1307,10 @@ merge = false # the human merges
                  +source = \"routed list\"\n \
                  max = 2\n \n \
                  [template.issue]\n\
-                 @@ -19,3 +19,7 @@\n \
-                 [template.grill-batch]\n \
-                 params = [\"number\"]\n \
-                 prompt = \"batch {{number}}\"\n\
+                 @@ -24,3 +24,7 @@\n \
+                 params = []\n \
+                 slot = false\n \
+                 prompt = \"groom\"\n\
                  +\n\
                  +[template.wayfinding]\n\
                  +params = [\"number\"]\n\
@@ -1447,7 +1461,7 @@ merge = false # the human merges
         )
         .unwrap();
 
-        let printed = answered(&paths, None, "\n\n\n\n", &[]);
+        let printed = answered(&paths, None, "\n\n\n\n\n", &[]);
 
         assert!(
             printed.contains("Not applied: can't render it: template is not a table\n"),
