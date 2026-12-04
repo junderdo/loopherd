@@ -7,6 +7,7 @@ mod fakes;
 use fakes::executable;
 use std::fs;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -240,10 +241,19 @@ exec "$@"
         cmd
     }
 
-    /// Runs the installer with stdin not a terminal.
+    /// Runs the installer with no terminal: stdin isn't one, and in a new
+    /// session there's no /dev/tty either.
     fn run(&self, args: &[&str]) -> Output {
         let mut cmd = self.command(&self.root.join("scripts/install"), &self.path());
-        cmd.args(args).stdin(Stdio::null()).output().unwrap()
+        cmd.args(args).stdin(Stdio::null());
+        // SAFETY: setsid is async-signal-safe and touches no memory.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        cmd.output().unwrap()
     }
 
     fn install(&self, args: &[&str]) -> String {
@@ -819,6 +829,24 @@ fn on_a_terminal_the_install_runs_without_a_timeout_so_ctrl_c_reaches_it() {
 }
 
 #[test]
+fn on_a_terminal_with_stdin_redirected_the_install_still_runs_without_a_timeout() {
+    let sandbox = Sandbox::new();
+
+    let Some(_) =
+        sandbox.on_terminal_with_path(&sandbox.path(), &["--with-herdr-plugin", "</dev/null"], "")
+    else {
+        return;
+    };
+
+    assert_eq!(sandbox.changes(), [format!("{INSTALL} --yes")]);
+    let runs = sandbox.timed_out_runs();
+    assert!(
+        !runs.iter().any(|r| r.contains("plugin install")),
+        "{runs:?}"
+    );
+}
+
+#[test]
 fn a_herdr_whose_version_fails_is_told_to_reinstall_and_the_install_goes_on() {
     let sandbox = Sandbox::new();
     sandbox.installed("0.2.9", "github");
@@ -902,7 +930,7 @@ fn an_update_that_leaves_the_version_is_said() {
 
     assert!(
         out.contains(
-            "loopherd's herdr plugin is still 0.2.9 after the update; herdr updates from the ref it installed, so reinstall it by hand: herdr plugin uninstall loopherd && herdr plugin install junderdo/loopherd/herdr-plugin"
+            "loopherd's herdr plugin is still 0.2.9 after the update, not this checkout's 0.3.0: herdr updates from the ref it installed, or GitHub doesn't have 0.3.0 yet (a branch, or an unpushed main), which no reinstall fixes until it's pushed. For a pinned ref, reinstall it by hand: herdr plugin uninstall loopherd && herdr plugin install junderdo/loopherd/herdr-plugin\n"
         ),
         "{out}"
     );
