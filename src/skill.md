@@ -53,8 +53,10 @@ shepherd already runs in the pane it names; stop and tell the human. If
 it answers `agent_launch_pending`, find your entry in `herdr agent list`
 (its `pane_id` is `$HERDR_PANE_ID`): if its name is already `shepherd`,
 carry on without a warning, since `s` started you under that name;
-otherwise retry the rename once its `launch_pending` clears. On any other
-error, carry on and tell the human that `s` can't find you (D88, D146).
+otherwise poll `herdr agent list` until its `launch_pending` clears (about
+a minute) and retry the rename. If it doesn't clear or the retry fails, warn
+as for any other error. On any other error, carry on and tell the human that
+`s` can't find you (D88, D146).
 
 ### Setting up a project
 
