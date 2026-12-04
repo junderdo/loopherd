@@ -901,6 +901,38 @@ mod tests {
         assert!(!dir.path().join("loopherd").exists());
     }
 
+    #[test]
+    fn install_and_remove_delete_a_retired_reference_and_doctor_counts_it() {
+        let retired = crate::references::RETIRED[0];
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path()).unwrap();
+        let refs = references(dir.path());
+        fs::write(refs.join(retired), "shipped once").unwrap();
+
+        assert_eq!(stale_references(&dir.path().join("loopherd")), [retired]);
+        assert!(write(dir.path()).unwrap());
+        assert!(!refs.join(retired).exists());
+
+        fs::write(refs.join(retired), "shipped once").unwrap();
+        assert!(remove(dir.path()).unwrap());
+        assert!(!dir.path().join("loopherd").exists());
+    }
+
+    #[test]
+    fn remove_fails_naming_a_directory_at_a_shipped_reference_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path()).unwrap();
+        let tour = references(dir.path()).join("tour.md");
+        fs::remove_file(&tour).unwrap();
+        fs::create_dir(&tour).unwrap();
+
+        let err = format!("{:#}", remove(dir.path()).unwrap_err());
+
+        assert!(err.contains(&tour.display().to_string()), "{err}");
+        assert!(tour.is_dir());
+        assert!(path(dir.path()).is_file());
+    }
+
     fn linked(dir: &Path) -> Layout {
         Layout::Linked {
             real: dir.join(".agents/skills"),
