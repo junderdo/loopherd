@@ -836,9 +836,38 @@ fn install_hook_names_every_hook_it_installs_and_removes() {
         removed.contains(&format!("removed loopherd's {every} from")),
         "{removed}"
     );
+}
 
-    let help = stdout(&loopherd(home.path(), &["install-hook", "--help"]));
-    assert!(help.contains("SubagentStart and SubagentStop"), "{help}");
+#[test]
+fn every_hand_written_hook_list_matches_the_hooks_install_hook_installs() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("settings.json");
+    let installed = stdout(&loopherd(
+        home.path(),
+        &["install-hook", "--settings", settings.to_str().unwrap()],
+    ));
+    let (_, rest) = installed
+        .split_once("installed loopherd's ")
+        .expect("install message");
+    let (list, _) = rest.split_once(" hooks in").expect("install message");
+
+    let flat = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let help = flat(stdout(&loopherd(home.path(), &["install-hook", "--help"])));
+    let install_help = flat(stdout(
+        &Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install"))
+            .arg("--help")
+            .output()
+            .unwrap(),
+    ));
+    let printed = flat(String::from_utf8(skill(home.path())).unwrap());
+
+    for (source, text) in [
+        ("install-hook --help", &help),
+        ("scripts/install --help", &install_help),
+        ("--skill", &printed),
+    ] {
+        assert!(text.contains(list), "{source} misses {list:?}:\n{text}");
+    }
 }
 
 #[test]
