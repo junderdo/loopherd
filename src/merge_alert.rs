@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::github::{self, Merges};
 use crate::herd::{self, Paths};
-use crate::ledger::Ledger;
+use crate::ledger::{AgentRecord, Ledger};
 use crate::lock::Lock;
 use crate::notify::{self, Kind, Waiting};
 use crate::report::{self, Body};
@@ -82,7 +82,7 @@ impl MergeAlerts {
     /// come as one summary. On a `waking` round a lookup waits, up to
     /// [`WAKES_HOLD_OFF`]. Repeats are left to `notify::send`'s marks. A
     /// merge from the branch of an attended member of the herd in `ledger`,
-    /// retired or not, sends nothing. A failure warns once a streak.
+    /// open or retired since the lookup's window began, sends nothing. A failure warns once a streak.
     pub fn poll(
         &mut self,
         paths: &Paths,
@@ -160,11 +160,20 @@ impl MergeAlerts {
             }
         };
         let total = prs.len();
+        // A retirement with no readable time counts as before the window.
+        let open_in_window = |e: &AgentRecord| {
+            !e.retired
+                || e.retired_at
+                    .as_deref()
+                    .and_then(|at| humantime::parse_rfc3339_weak(at).ok())
+                    .is_some_and(|at| at >= since)
+        };
         let attended = |head: &str| {
             entries.values().any(|e| {
                 e.attended.is_some()
                     && e.herd.as_deref() == Some(self.herd.as_str())
                     && e.branch.as_deref() == Some(head)
+                    && open_in_window(e)
             })
         };
         let prs: Vec<_> = prs.into_iter().filter(|pr| !attended(&pr.head)).collect();

@@ -4249,6 +4249,7 @@ mod tests {
             attended: Some(Default::default()),
             branch: Some("pr-7".into()),
             retired: true,
+            retired_at: Some("2026-11-01T09:04:00Z".into()),
             ..member("grill-7", "w9:p7", Some("cards"))
         };
         world.ledger.0.insert(grill.name.clone(), grill);
@@ -4259,6 +4260,32 @@ mod tests {
         world.lead_at(&notifier, &gh, LATER);
 
         assert_eq!(notifier.sent(), [merge_sent(8)]);
+    }
+
+    #[test]
+    fn a_lead_alerts_a_merge_from_a_branch_an_attended_member_retired_before_its_window_had() {
+        let (mut world, notifier, gh) = guarded("", vec![]);
+        for retired_at in [Some("2026-10-30T00:00:00Z"), None] {
+            let grill = AgentRecord {
+                attended: Some(Default::default()),
+                branch: Some("pr-7".into()),
+                retired: true,
+                retired_at: retired_at.map(Into::into),
+                ..member(&format!("grill-{retired_at:?}"), "w9:p7", Some("cards"))
+            };
+            world.ledger.0.insert(grill.name.clone(), grill);
+        }
+        let worker = AgentRecord {
+            branch: Some("pr-7".into()),
+            ..member("lh-7", "w9:p8", Some("cards"))
+        };
+        world.ledger.0.insert(worker.name.clone(), worker);
+
+        world.lead_at(&notifier, &gh, FIRST);
+        gh.merged.borrow_mut().push(("2026-11-01T09:05:00Z", 7));
+        world.lead_at(&notifier, &gh, LATER);
+
+        assert_eq!(notifier.sent(), [merge_sent(7)]);
     }
 
     #[test]
