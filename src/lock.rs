@@ -104,14 +104,26 @@ fn held_by(file: &File, proc_locks: impl FnMut() -> io::Result<String>) -> Strin
     let Ok(meta) = file.metadata() else {
         return "; holder unknown".to_string();
     };
+    named(agreed_holders(proc_locks, &lock_id(&meta)), meta.ino())
+}
+
+/// The pids holding a flock on `path`, as this process's pid namespace numbers them.
+#[cfg(target_os = "linux")]
+pub fn flock_holders(path: &std::path::Path) -> io::Result<Vec<u32>> {
+    agreed_holders(read_proc_locks, &lock_id(&std::fs::metadata(path)?))
+}
+
+/// The file as `/proc/locks` names it: `<major>:<minor>:<inode>`.
+#[cfg(target_os = "linux")]
+fn lock_id(meta: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
     let dev = meta.dev();
-    let id = format!(
+    format!(
         "{:02x}:{:02x}:{}",
         libc::major(dev),
         libc::minor(dev),
         meta.ino()
-    );
-    named(agreed_holders(proc_locks, &id), meta.ino())
+    )
 }
 
 /// The holders of `id` in the first two listings in a row that match byte for
@@ -198,6 +210,17 @@ impl DerefMut for Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn flock_holders_names_this_process_holding_a_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.lock");
+        let _held = Lock::try_take(File::create(&path).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(flock_holders(&path).unwrap(), [std::process::id()]);
+    }
     use std::path::Path;
 
     fn open(path: &Path) -> File {
