@@ -34,7 +34,14 @@ impl Mail {
                 continue;
             }
             match history(dir, name) {
-                Ok((entries, bad)) => {
+                Ok((entries, skipped)) => {
+                    if let Some(e) = &skipped.unreadable_flat_file {
+                        mail.warnings.push(format!(
+                            "warning: {name}: unreadable {name}.jsonl: {}",
+                            e.root_cause()
+                        ));
+                    }
+                    let bad = skipped.bad_lines;
                     let lines = if bad.len() == 1 { "line" } else { "lines" };
                     if !bad.is_empty() {
                         mail.warnings.push(format!(

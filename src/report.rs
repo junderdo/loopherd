@@ -593,17 +593,44 @@ pub fn since_handoff(dir: &Path, name: &str) -> Result<SinceHandoff> {
     Ok(SinceHandoff::None)
 }
 
-/// Every entry in `name`'s mailbox in file order, and a warning per bad line.
-/// Reads no cursor and takes no lock.
-pub fn history(dir: &Path, name: &str) -> Result<(Vec<Entry>, Vec<String>)> {
-    if !has_mailbox(dir, name) {
-        return Ok((vec![], vec![]));
+/// What `history` read past without failing.
+#[derive(Debug, Default)]
+pub struct Skipped {
+    /// A warning per line that doesn't parse.
+    pub bad_lines: Vec<String>,
+    /// Why the older flat file, `flat_mailbox_path`, can't be read beside
+    /// the new one, which was read regardless.
+    pub unreadable_flat_file: Option<anyhow::Error>,
+}
+
+impl IntoIterator for Skipped {
+    type Item = String;
+    type IntoIter = std::vec::IntoIter<String>;
+
+    /// One warning each, the unreadable flat file first.
+    fn into_iter(self) -> Self::IntoIter {
+        let unreadable = self.unreadable_flat_file.map(|e| format!("{e:#}"));
+        let mut warnings: Vec<String> = unreadable.into_iter().collect();
+        warnings.extend(self.bad_lines);
+        warnings.into_iter()
     }
-    let (bytes, unreadable) = complete_lines(dir, name)?;
+}
+
+/// Every entry in `name`'s mailbox in file order, and what it skipped.
+/// Reads no cursor and takes no lock.
+pub fn history(dir: &Path, name: &str) -> Result<(Vec<Entry>, Skipped)> {
+    if !has_mailbox(dir, name) {
+        return Ok((vec![], Skipped::default()));
+    }
+    let (bytes, unreadable_flat_file) = complete_lines(dir, name)?;
     let mut found = vec![];
-    let mut warnings: Vec<String> = unreadable.into_iter().collect();
-    parse(dir, name, &bytes, &mut found, &mut warnings);
-    Ok((found.into_iter().map(|(_, e)| e).collect(), warnings))
+    let mut bad_lines = vec![];
+    parse(dir, name, &bytes, &mut found, &mut bad_lines);
+    let skipped = Skipped {
+        bad_lines,
+        unreadable_flat_file,
+    };
+    Ok((found.into_iter().map(|(_, e)| e).collect(), skipped))
 }
 
 /// Cursor moves read but not yet saved.
@@ -669,7 +696,7 @@ fn read_all(dir: &Path, names: &[String]) -> Found {
     for name in names {
         match complete_lines(dir, name) {
             Ok((bytes, unreadable)) => {
-                warnings.extend(unreadable);
+                warnings.extend(unreadable.map(|e| format!("{e:#}")));
                 parse(dir, name, &bytes, &mut found, &mut warnings);
             }
             Err(e) => warnings.push(format!("{e:#}")),
@@ -681,7 +708,7 @@ fn read_all(dir: &Path, names: &[String]) -> Found {
 
 /// The mailbox's complete lines, each file's in turn, and any warning about
 /// an unreadable flat file; a line still being appended has no newline yet.
-fn complete_lines(dir: &Path, name: &str) -> Result<(Vec<u8>, Option<String>)> {
+fn complete_lines(dir: &Path, name: &str) -> Result<(Vec<u8>, Option<anyhow::Error>)> {
     let (segments, warning) = segments(dir, name)?;
     let bytes = segments.into_iter().flat_map(|s| s.bytes).collect();
     Ok((bytes, warning))
@@ -691,7 +718,7 @@ fn complete_lines(dir: &Path, name: &str) -> Result<(Vec<u8>, Option<String>)> {
 /// unreadable flat file is an error rather than a gap.
 fn whole_mailbox(dir: &Path, name: &str) -> Result<Vec<u8>> {
     match complete_lines(dir, name)? {
-        (_, Some(unreadable)) => Err(anyhow!(unreadable)),
+        (_, Some(unreadable)) => Err(unreadable),
         (bytes, None) => Ok(bytes),
     }
 }
@@ -706,7 +733,7 @@ struct Segment {
 /// The flat file an older release wrote, if any, then the new one, and a
 /// warning when the flat file can't be read beside a new one; with neither
 /// readable, the read error.
-fn segments(dir: &Path, name: &str) -> Result<(Vec<Segment>, Option<String>)> {
+fn segments(dir: &Path, name: &str) -> Result<(Vec<Segment>, Option<anyhow::Error>)> {
     let read = |path: &Path, key: String| {
         let mut bytes =
             fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
@@ -719,7 +746,7 @@ fn segments(dir: &Path, name: &str) -> Result<(Vec<Segment>, Option<String>)> {
     if flat.exists() {
         match read(&flat, name.to_string()) {
             Ok(segment) => found.push(segment),
-            Err(e) if path.exists() => warning = Some(format!("{e:#}")),
+            Err(e) if path.exists() => warning = Some(e),
             Err(e) => return Err(e),
         }
     }
@@ -931,7 +958,7 @@ impl Cursor {
         for name in names {
             let segments = match segments(dir, name) {
                 Ok((segments, warning)) => {
-                    unreadable.extend(warning);
+                    unreadable.extend(warning.map(|e| format!("{e:#}")));
                     segments
                 }
                 Err(e) => {
@@ -1599,13 +1626,15 @@ mod tests {
                 "lh-1 done 2026-11-01 10:00 UTC new",
             ]
         );
-        let (history, warnings) = history(dir.path(), "lh-1").unwrap();
+        let (history, skipped) = history(dir.path(), "lh-1").unwrap();
+        let warnings: Vec<_> = skipped.into_iter().collect();
         let texts: Vec<_> = history
             .iter()
             .filter_map(|e| e.report())
             .map(|r| r.1)
             .collect();
-        assert_eq!((texts, warnings), (vec!["read", "unread", "new"], vec![]));
+        assert_eq!(texts, ["read", "unread", "new"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
             std::fs::read_to_string(flat_mailbox_path(dir.path(), "lh-1"))
                 .unwrap()
@@ -1720,8 +1749,14 @@ mod tests {
             "{:?}",
             read.warnings
         );
-        let (history, warnings) = history(dir.path(), "lh-1").unwrap();
-        assert_eq!((history.len(), warnings.len()), (2, 1), "{warnings:?}");
+        let (history, skipped) = history(dir.path(), "lh-1").unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(skipped.bad_lines.is_empty(), "{skipped:?}");
+        let unreadable = skipped.unreadable_flat_file.expect("a warning");
+        assert!(
+            format!("{unreadable:#}").contains(&flat.display().to_string()),
+            "{unreadable:#}"
+        );
         assert_eq!(read_stops(dir.path(), &["lh-1".to_string()]).len(), 1);
     }
 

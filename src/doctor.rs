@@ -1173,13 +1173,20 @@ fn mailbox_check(dir: &Path, name: &str) -> Option<Check> {
             message(&e),
             format!("make {} readable", crate::report::shown_mailbox(dir, name)),
         ),
-        Ok((_, warnings)) => {
-            let detail = match warnings.as_slice() {
-                [] => return None,
-                [one] => one.clone(),
-                [first, rest @ ..] => format!("{first} (and {} more bad lines)", rest.len()),
-            };
-            (detail, "fix the mailbox's bad lines by hand".into())
+        Ok((_, skipped)) => {
+            if let Some(e) = skipped.unreadable_flat_file {
+                let flat = crate::report::flat_mailbox_path(dir, name);
+                (message(&e), format!("make {} readable", flat.display()))
+            } else {
+                let detail = match skipped.bad_lines.as_slice() {
+                    [] => return None,
+                    [one] => one.clone(),
+                    [first, rest @ ..] => {
+                        format!("{first} (and {} more bad lines)", rest.len())
+                    }
+                };
+                (detail, "fix the mailbox's bad lines by hand".into())
+            }
         }
     };
     Some(failure(&format!("mailbox {name}"), detail, fix))
@@ -4739,6 +4746,31 @@ mod tests {
         );
         assert!(
             problems[0].ends_with(&format!("; fix: make {} readable", mailbox.display())),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_flat_mailbox_beside_the_new_one_fails_asking_for_that_file() {
+        let m = machine(&ALL);
+        let herdr = herdr().with_live_agent(Some("a"), None, "w1:p1");
+        m.ledger(&[member("a", "h", "w1:p1", None)]);
+        let reports = m.state().join("reports");
+        std::fs::create_dir_all(reports.join("a")).unwrap();
+        std::fs::write(reports.join("a/mailbox.jsonl"), "").unwrap();
+        let flat = reports.join("a.jsonl");
+        std::fs::create_dir(&flat).unwrap();
+        let problems = problems(&m, &herdr);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with(&format!(
+                "failure mailbox a: could not read {}: ",
+                flat.display()
+            )),
+            "{problems:?}"
+        );
+        assert!(
+            problems[0].ends_with(&format!("; fix: make {} readable", flat.display())),
             "{problems:?}"
         );
     }

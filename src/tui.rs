@@ -1875,6 +1875,22 @@ max = 3
     }
 
     #[test]
+    fn an_unreadable_flat_mailbox_warns_naming_that_file() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        std::fs::create_dir(mail.path().join("old.jsonl")).unwrap();
+        let terminal = render_tall(&app_with_mail(&herdr, &ledger, mail.path(), now), now);
+        let shown = text(&terminal);
+        assert!(
+            shown.contains(
+                &"warning: old: unreadable old.jsonl: Is a directory (os error 21)".to_string()
+            ),
+            "{shown:#?}"
+        );
+        assert!(!shown.iter().any(|l| l.contains("bad line")), "{shown:#?}");
+    }
+
+    #[test]
     fn mailbox_warnings_take_a_line_each_and_never_push_herdrs_problem_off_screen() {
         let ledger = ledger();
         let mut herdr = herdr();

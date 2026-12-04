@@ -3423,7 +3423,8 @@ mod tests {
     }
 
     fn notes(dir: &Path, name: &str) -> Vec<String> {
-        let (entries, warnings) = crate::report::history(dir, name).unwrap();
+        let (entries, skipped) = crate::report::history(dir, name).unwrap();
+        let warnings: Vec<_> = skipped.into_iter().collect();
         assert!(warnings.is_empty(), "{warnings:?}");
         entries
             .iter()
