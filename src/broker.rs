@@ -4709,18 +4709,19 @@ mod tests {
         let ledger = Scripted::new(&world, vec![]);
         let serving = world.serve_on(herdr, POLL, ledger.clone());
         let fed = feeding(&world, &entered);
-        let (written, handed_over) = mpsc::channel::<()>();
-        // The next round's read waits for the request, so that round lists it and rereads.
+        let requests = requests_dir(&world.paths, "lead-h");
+        let request = serde_json::to_vec(&Request {
+            op: tell("lh-1", "hi"),
+        })
+        .unwrap();
+        // The read writes the request, so no reread can take it: only a round's start read can.
         ledger.then(vec![
             Box::new(move |file| {
-                handed_over.recv().unwrap();
+                write_atomically(&requests, "0-001", &request).unwrap();
                 lead_retired(file)
             }),
             Box::new(|_| Err(anyhow!("ledger unreadable"))),
         ]);
-
-        hand_over(&world, "0-001", &tell("lh-1", "hi"));
-        written.send(()).unwrap();
 
         let answer = answer_to(&world, "0-001");
         assert!(
