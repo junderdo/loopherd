@@ -1161,3 +1161,93 @@ fn check_adds_nothing_when_every_pending_feature_is_declined() {
 
     assert_eq!(stdout(&out), "loopherd is up to date (v0.2.0)\n");
 }
+
+#[test]
+fn a_source_install_up_to_date_with_a_dirty_tracked_tree_says_so_and_runs_nothing() {
+    let source = Source::new();
+    let head = source.head(&source.checkout());
+    fs::write(source.checkout().join("scripts/install"), "#!/bin/sh\n").unwrap();
+
+    let out = source.run(&[]);
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        stdout(&out),
+        format!("loopherd is up to date ({})\n", source.short(&head))
+    );
+    assert_eq!(source.log(), "");
+}
+
+#[test]
+fn a_source_install_up_to_date_on_another_branch_says_so() {
+    let source = Source::new();
+    source.git(&source.checkout(), &["switch", "-q", "-c", "mine"]);
+
+    let out = source.run(&[]);
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(stdout(&out).contains("up to date"), "{}", stdout(&out));
+}
+
+#[test]
+fn check_behind_when_the_pull_cant_fast_forward_names_why_update_would_refuse() {
+    let source = Source::new();
+    source.upstream_moves(1);
+    source.git(
+        &source.checkout(),
+        &["commit", "-q", "--allow-empty", "-m", "local"],
+    );
+
+    let out = source.run(&["--check"]);
+
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = stdout(&out);
+    assert!(said.contains("loopherd update would refuse"), "{said}");
+    assert!(said.contains("fast-forward"), "{said}");
+    assert!(!said.contains("run loopherd update"), "{said}");
+}
+
+fn running_as_root() -> bool {
+    let id = Command::new("id").arg("-u").output().unwrap();
+    String::from_utf8_lossy(&id.stdout).trim() == "0"
+}
+
+#[test]
+fn a_pull_that_fails_after_rewriting_files_leaves_them_for_git_checkout_to_restore() {
+    if running_as_root() {
+        eprintln!("skipped: root writes into a read-only dir, so the pull can't fail partway");
+        return;
+    }
+    let source = Source::new();
+    let (upstream, checkout) = (source.upstream(), source.checkout());
+    let write_both = |text: &str| {
+        fs::create_dir_all(upstream.join("locked")).unwrap();
+        fs::write(upstream.join("a.txt"), text).unwrap();
+        fs::write(upstream.join("locked/b.txt"), text).unwrap();
+        source.git(&upstream, &["add", "."]);
+        source.git(&upstream, &["commit", "-q", "-m", text]);
+        source.git(&upstream, &["push", "-q", "origin", "main"]);
+    };
+    write_both("old");
+    source.git(&checkout, &["pull", "-q", "--ff-only"]);
+    let before = source.head(&checkout);
+    write_both("new");
+    let mut locked = fs::metadata(checkout.join("locked")).unwrap().permissions();
+    locked.set_readonly(true);
+    fs::set_permissions(checkout.join("locked"), locked.clone()).unwrap();
+
+    let out = source.run(&[]);
+
+    #[allow(clippy::permissions_set_readonly_false)]
+    locked.set_readonly(false);
+    fs::set_permissions(checkout.join("locked"), locked).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = stderr(&out);
+    assert!(stderr.contains("may be partly updated"), "{stderr}");
+    assert_eq!(source.head(&checkout), before);
+    assert_eq!(fs::read_to_string(checkout.join("a.txt")).unwrap(), "new");
+    assert_eq!(source.log(), "");
+    source.git(&checkout, &["checkout", "--", "."]);
+    assert_eq!(fs::read_to_string(checkout.join("a.txt")).unwrap(), "old");
+    assert_eq!(source.git(&checkout, &["status", "--porcelain"]), "");
+}
