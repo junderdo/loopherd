@@ -8118,6 +8118,41 @@ fn herd_upgrade_gives_a_herd_without_a_grill_the_one_init_writes_today() {
 }
 
 #[test]
+fn herd_upgrade_without_a_matching_gh_account_says_where_the_herd_names_one() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "wayfinding"]));
+    fixture.remove_grill();
+    let herd_file = fixture.herds().join("widgets.toml");
+    let herd = fs::read_to_string(&herd_file).unwrap();
+    fs::write(
+        &herd_file,
+        herd.replace("gh auth token --user acme", "gh auth token"),
+    )
+    .unwrap();
+    fixture.gh_json(
+        "auth.json",
+        r#"{"hosts": {"github.com": [{"login": "someone", "state": "success"}]}}"#,
+    );
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n\n\n\n")
+    else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains(
+            "Not applied: can't render it: no logged-in gh account matches the remote owner acme \
+             (found: someone); name the account with `gh auth token --user <login>` in \
+             [template.issue]'s merged check"
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains("--gh-account"), "{shown}");
+}
+
+#[test]
 fn herd_upgrade_without_a_terminal_lists_a_missing_grill_and_writes_nothing() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[
@@ -8770,7 +8805,8 @@ fn herd_upgrade_gives_a_herd_without_grill_batch_the_routing_template_and_prompt
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&["--with", "groom", "--with", "wayfinding"]));
 
-    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n\n\n\n")
+    else {
         return;
     };
 
