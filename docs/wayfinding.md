@@ -204,6 +204,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D195](decisions/D195.md) | Amends D125. `handoff::find` skips a handoff older than `prev.md`, one `set_aside` couldn't move, so it never replaces the handoff a member resumed from (LH-517). |
 | [D196](decisions/D196.md) | Amends D138. The view's detail goes beside the list when the list shows every column before the branch plus 8 of its characters and the detail gets 40 columns, else stacks; beside, the list takes up to its tables' width and the detail the rest (LH-533). |
 | [D197](decisions/D197.md) | Amends D109. `Lock::wait` names the holders in the first two byte-identical `/proc/locks` listings in a row, or every pid any of five listings showed when none match, each once (LH-547). |
+| [D198](decisions/D198.md) | Extends D155 to workers. A sandboxed worker whose worktree is inside Claude Code's temp dir is refused under `require` (and in a `credentials` herd) and warned under `prefer`, at start and on run; `doctor` reports it as `herd <h> worker sandbox repo`; a worker's start warnings are noted in its mailbox (LH-551). |
 
 ## Emerging model
 
