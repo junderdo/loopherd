@@ -387,8 +387,9 @@ const PASS_WHEN_NOTHING_BLOCKS: [&str; 2] = [
     "the file only to forward findings, to gather minors and nits, or to write a merge question",
 ];
 
-const GATHER_MINORS_ONCE: [&str; 4] = [
-    "Gather minors and nits once, when the PR passes or you write its merge question: from every round's review file, not only the passing one, into one follow-up and one nit comment",
+const GATHER_MINORS_ONCE: [&str; 5] = [
+    "Gather minors and nits once, when the PR passes, when you write its merge or round-limit question, or at merge if neither came first: from every round's review file, not only the last one, into one follow-up and one nit comment",
+    "First check for a follow-up citing PR <n> and a nit comment on it: a restart before the handoff leaves no record of a gathering",
     "Later rounds don't repeat earlier rounds' minors and nits, so a failed round's live only in its file",
     "records each PR whose minors and nits are gathered",
     "doesn't refile them",
@@ -435,8 +436,9 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         );
     }
     for rule in [
-        "Gather minors and nits once, when the PR passes or you write its merge question",
-        "from every round's review file, not only the passing one, into one follow-up and one PR comment marked non-blocking for the nits",
+        "Gather minors and nits once, when the PR passes, when you write its merge or round-limit question, or at merge if neither came first",
+        "from every round's review file, not only the last one, into one follow-up and one PR comment marked non-blocking for the nits",
+        "First check for a follow-up citing PR <n> and a nit comment on it",
         "one follow-up task per PR, or the member's next PR in the same card's stack",
         "with `new_cards` off, a question to the human",
         "Later rounds don't repeat earlier rounds' minors and nits",
@@ -450,7 +452,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
     let lead = flat_section(&printed, "\n## Lead\n", "\n## ");
     let rounds = flat_section(&printed, "- **Review rounds.**", "- **Heartbeat.**");
     for rule in SEND_BACK_ONLY_BLOCKING.into_iter().chain(GATHER_MINORS_ONCE).chain([
-        "Post nits in a separate PR comment marked non-blocking; they are not tasks",
+        "one nit comment marked non-blocking; the follow-up is routed as above, and nits are not tasks",
         "After your herd's review-round limit (in your prompt; 3 when unset) start no other round",
         "`loopherd report --kind question`",
     ]) {
@@ -463,6 +465,18 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         ),
         "{lead}"
     );
+    let handoffs = flat_section(&printed, "\n### Handoffs\n", "\n### Your own handoff\n");
+    assert!(
+        handoffs.contains(
+            "naming each PR's current review file and whether its minors and nits are gathered"
+        ),
+        "{handoffs}"
+    );
+    let own_handoff = flat_section(&printed, "\n### Your own handoff\n", "\n### ");
+    assert!(
+        own_handoff.contains("whether each PR's minors and nits are gathered"),
+        "{own_handoff}"
+    );
     assert!(!lead.contains("other in-scope findings go back"), "{lead}");
     assert!(!lead.contains("out-of-scope ones become tasks"), "{lead}");
     assert!(!lead.contains("After round 3"), "{lead}");
@@ -473,6 +487,10 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         "file the minors as the follow-up task",
         "as for any minor",
         "later rounds answer only about blockers",
+        "post the nits as a non-blocking comment",
+        "route the minors",
+        "Post nits in a separate PR comment",
+        "not only the passing one",
     ] {
         assert!(!flat.contains(gone), "skill still says {gone:?}");
     }
