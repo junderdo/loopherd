@@ -282,9 +282,16 @@ pub enum Moved {
 }
 
 /// Moves `pane_id` beside `target` on `side`, taking `share` of the split,
-/// keeping its process, with focus in their tab on `target`. An error names the
-/// step that failed; one after the first leaves the pane in a tab of its own.
-pub fn dock(herdr: &dyn Herdr, pane_id: &str, target: &str, side: Side, share: f64) -> Result<()> {
+/// keeping its process, with focus in their tab on `target`. A failure
+/// says which step it reached, its error naming that step.
+pub fn dock(
+    herdr: &dyn Herdr,
+    pane_id: &str,
+    target: &str,
+    side: Side,
+    share: f64,
+) -> std::result::Result<(), DockFailed> {
+    let failed = |at: DockStep| move |error| DockFailed { at, error };
     let moved = |to: MoveTo, step: String| -> Result<()> {
         match herdr.move_pane(pane_id, to).context(step.clone())? {
             Moved::Changed => Ok(()),
@@ -300,19 +307,39 @@ pub fn dock(herdr: &dyn Herdr, pane_id: &str, target: &str, side: Side, share: f
     moved(
         MoveTo::NewTab,
         format!("move {pane_id} out to a tab of its own"),
-    )?;
+    )
+    .map_err(failed(DockStep::MoveOut))?;
     let beside = MoveTo::Beside {
         target,
         side,
         share,
     };
-    moved(beside, format!("move {pane_id} back beside {target}"))?;
+    moved(beside, format!("move {pane_id} back beside {target}"))
+        .map_err(failed(DockStep::MoveBack))?;
     if side.swaps() {
         herdr
             .swap_into(pane_id, target)
-            .with_context(|| format!("swap {pane_id} to the {side:?} of {target}"))?;
+            .with_context(|| format!("swap {pane_id} to the {side:?} of {target}"))
+            .map_err(failed(DockStep::Swap))?;
     }
     Ok(())
+}
+
+/// The step of [`dock`] that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockStep {
+    /// The pane is where it was.
+    MoveOut,
+    /// The pane may be left in a tab of its own.
+    MoveBack,
+    /// The pane is beside the target, on the side opposite the one asked for.
+    Swap,
+}
+
+#[derive(Debug)]
+pub struct DockFailed {
+    pub at: DockStep,
+    pub error: anyhow::Error,
 }
 
 /// What the human can do about a move herdr refused for `reason`.

@@ -102,6 +102,9 @@ struct State {
     started: Vec<Started>,
     prompts: Vec<(String, String)>,
     focused: Vec<String>,
+    /// The pane herdr has focused: the last one focused, unless a move
+    /// took it out of its tab, when herdr focuses a pane left there.
+    focus: Option<String>,
     splits: Vec<Split>,
     docks: Vec<Dock>,
     moves: u32,
@@ -382,7 +385,7 @@ impl FakeHerdr {
         self.state.lock().unwrap().prompts.clone()
     }
 
-    /// Panes passed to `focus`, in order, the last being `focused_pane`.
+    /// Panes passed to `focus` or `focus_plugin_pane`, in order.
     /// Focusing isn't a mutation.
     pub fn focused(&self) -> Vec<String> {
         self.state.lock().unwrap().focused.clone()
@@ -910,8 +913,11 @@ impl Herdr for FakeHerdr {
         for agent in state.agents.iter_mut().filter(|a| a.pane_id == pane_id) {
             agent.tab_id = tab.clone();
         }
-        if !state.panes.iter().any(|p| p.tab_id == from.tab_id) {
-            state.tabs.retain(|t| t.id != from.tab_id);
+        let left = state.panes.iter().find(|p| p.tab_id == from.tab_id);
+        match left.map(|p| p.id.clone()) {
+            Some(left) if state.focus.as_deref() == Some(pane_id) => state.focus = Some(left),
+            Some(_) => {}
+            None => state.tabs.retain(|t| t.id != from.tab_id),
         }
         Ok(Moved::Changed)
     }
@@ -1074,7 +1080,9 @@ impl Herdr for FakeHerdr {
         {
             bail!("no agent in pane {pane_id}");
         }
-        self.state.lock().unwrap().focused.push(pane_id.to_string());
+        let mut state = self.state.lock().unwrap();
+        state.focused.push(pane_id.to_string());
+        state.focus = Some(pane_id.to_string());
         Ok(())
     }
 
@@ -1083,7 +1091,7 @@ impl Herdr for FakeHerdr {
         if self.is_down() {
             bail!("herdr server not running");
         }
-        Ok(self.state.lock().unwrap().focused.last().cloned())
+        Ok(self.state.lock().unwrap().focus.clone())
     }
 
     fn focus_plugin_pane(&self, pane_id: &str) -> Result<()> {
@@ -1104,6 +1112,7 @@ impl Herdr for FakeHerdr {
             .clone();
         state.visible_tab = Some(tab);
         state.focused.push(pane_id.to_string());
+        state.focus = Some(pane_id.to_string());
         Ok(())
     }
 

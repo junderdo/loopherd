@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 
 use crate::context::SHEPHERD;
-use crate::herdr::{Herdr, dock, wait_for_shell_prompt};
+use crate::herdr::{DockStep, Herdr, Side, dock, wait_for_shell_prompt};
 use crate::process::{self, Procs};
 use crate::shepherd_resume::{self, Place};
 use crate::view_pane::{self, Layout};
@@ -171,9 +171,19 @@ pub fn switch_layout(
     }
     let to = from.other();
     let side = to.shepherd_side();
-    if let Err(e) = dock(herdr, &shepherd, &view.pane, side, 1.0 - view_pane::SHARE) {
-        let e = e.context(format!("move the shepherd's pane {shepherd}"));
-        return Err(match left_where(herdr, &shepherd, &view_tab) {
+    if let Err(failed) = dock(herdr, &shepherd, &view.pane, side, 1.0 - view_pane::SHARE) {
+        let e = (failed.error).context(format!("move the shepherd's pane {shepherd}"));
+        let left = match failed.at {
+            DockStep::Swap => Some(format!(
+                "the shepherd is left {} the view; press v to try again",
+                match side {
+                    Side::Left => "right of",
+                    _ => "below",
+                }
+            )),
+            DockStep::MoveOut | DockStep::MoveBack => left_in(herdr, &shepherd, &view_tab),
+        };
+        return Err(match left {
             Some(left) => anyhow!("{e:#}; {left}"),
             None => e,
         });
@@ -181,8 +191,8 @@ pub fn switch_layout(
     Ok(Switch::Switched(to))
 }
 
-/// Where a failed switch left the shepherd's `pane`, when herdr can say.
-fn left_where(herdr: &dyn Herdr, pane: &str, view_tab: &str) -> Option<String> {
+/// Which tab a failed move left the shepherd's `pane` in, when herdr can say.
+fn left_in(herdr: &dyn Herdr, pane: &str, view_tab: &str) -> Option<String> {
     let pane = herdr.pane(pane).ok()?;
     if pane.tab_id == view_tab {
         return Some("the shepherd is still in the view's tab".into());
@@ -727,13 +737,15 @@ mod tests {
         assert_eq!(herdr.started().len(), 1);
     }
 
-    /// A herdr whose tab `w1:t1` holds the live shepherd, `w1:p1`, and a view pane.
+    /// A herdr whose tab `w1:t1` holds the live, focused shepherd, `w1:p1`,
+    /// and a view pane.
     fn shepherd_beside_view() -> (FakeHerdr, String) {
         let herdr =
             FakeHerdr::new(&[("w1", "main")]).with_live_agent(Some("shepherd"), None, "w1:p1");
         let shepherd = herdr.add_tab("w1", "shepherd", Path::new("/repo"), true);
         assert_eq!(shepherd, "w1:p1");
         let view = herdr.split("w1:t1", Path::new("/repo"));
+        herdr.focus(&shepherd).unwrap();
         (herdr, view)
     }
 
@@ -780,7 +792,7 @@ mod tests {
             (vec!["w1:t1".into()], vec!["w1:t1".into(), "w1:t1".into()])
         );
         assert_eq!(herdr.started().len(), 0);
-        assert_eq!(herdr.focused_pane().unwrap(), None);
+        assert_eq!(herdr.focused_pane().unwrap(), Some(view));
     }
 
     #[test]
@@ -810,6 +822,7 @@ mod tests {
             "{err}"
         );
         assert_eq!(herdr.tabs().len(), 1);
+        assert_eq!(herdr.focused_pane().unwrap().as_deref(), Some("w1:p1"));
     }
 
     #[test]
@@ -832,11 +845,11 @@ mod tests {
             )),
             "{err}"
         );
-        assert_eq!(herdr.focused_pane().unwrap(), None);
+        assert_eq!(herdr.focused_pane().unwrap(), Some(view));
     }
 
     #[test]
-    fn a_failed_swap_names_it_with_the_shepherd_back_in_the_views_tab() {
+    fn a_failed_swap_says_the_shepherd_is_left_on_the_far_side_and_v_retries() {
         let (mut herdr, view) = shepherd_beside_view();
         herdr.fail_swap = true;
 
@@ -845,10 +858,14 @@ mod tests {
         let err = format!("{err:#}");
         assert!(err.contains("swap w1:p1 to the Left"), "{err}");
         assert!(
-            err.ends_with("the shepherd is still in the view's tab"),
+            err.ends_with("the shepherd is left right of the view; press v to try again"),
             "{err}"
         );
-        assert_eq!(herdr.tabs().len(), 1);
+        assert_eq!(
+            tabs_and_panes(&herdr, &["w1:p1", &view]),
+            (vec!["w1:t1".into()], vec!["w1:t1".into(), "w1:t1".into()])
+        );
+        assert_eq!(herdr.focused_pane().unwrap(), Some(view));
     }
 
     #[test]
