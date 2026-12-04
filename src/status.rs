@@ -1691,6 +1691,46 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     #[test]
+    fn a_lead_parked_while_its_own_watch_runs_is_not_stalled() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        post(m, "lead-prs", "2026-11-21T09:00:00Z", stop_with(1));
+        let herdr =
+            herdr().with_raw_agent(agent(Some("lead-prs"), "w1:plead-prs", AgentStatus::Idle));
+        let mut ledger = ledger();
+        let mut lead = entry("lead-prs", Some("prs"), "lead-prs");
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        let lead_row = || {
+            let mailboxes = Subagents {
+                mailboxes: m,
+                now: humantime::parse_rfc3339("2026-11-21T09:40:00Z").unwrap(),
+            };
+            let options = Options::default();
+            let out = status(
+                &herdr,
+                &ledger,
+                &not_paused(),
+                None,
+                options,
+                PLAIN,
+                Some(&mailboxes),
+            );
+            let out = out.unwrap().stdout;
+            let line = out.lines().find(|l| l.contains("lead-prs (lead)"));
+            line.unwrap().to_string()
+        };
+        let lock = std::fs::File::create(crate::watch::lead_lock_path(m, "lead-prs")).unwrap();
+        let watching = crate::lock::Lock::try_take(lock).unwrap().unwrap();
+
+        let row = lead_row();
+        assert!(row.contains("  idle  "), "{row}");
+        drop(watching);
+        let row = lead_row();
+        assert!(row.contains("  stalled 40m  "), "{row}");
+    }
+
+    #[test]
     fn json_has_the_documented_shape() {
         let mut ledger = ledger();
         let old = ledger.0.get_mut("old").unwrap();
