@@ -632,11 +632,20 @@ const NO_SPLASH: (&str, &str) = ("LOOPHERD_NO_SPLASH", "1");
 #[test]
 fn on_a_terminal_the_offers_are_asked_there_and_yes_installs() {
     let release = Release::new("Linux", "x86_64");
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+    release.claude_without_skills();
+    release.herdr_lists_plugin("0.1.1", "github");
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\nn\nn\nn\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
-    assert!(said.contains("Install loopherd's agent types"), "{said}");
+    for offer in [
+        "Install loopherd's agent types",
+        "Install the mattpocock-skills plugin",
+        "Update loopherd's herdr plugin",
+        "Add herdr key bindings",
+    ] {
+        assert!(said.contains(offer), "{offer}\n---\n{said}");
+    }
     for name in AGENTS {
         assert!(
             release.agents_dir().join(format!("{name}.md")).exists(),
@@ -789,6 +798,14 @@ impl Release {
         executable(
             &self.fake_bin.join("claude"),
             "#!/bin/sh\n[ \"$*\" != 'plugin list --json' ] || echo '[{\"id\":\"mattpocock-skills@claude-plugins-official\",\"scope\":\"user\"}]'\n",
+        );
+    }
+
+    /// A `claude` on PATH with no plugins installed, so the skills plugin is offered.
+    fn claude_without_skills(&self) {
+        executable(
+            &self.fake_bin.join("claude"),
+            "#!/bin/sh\ncase \"$*\" in *--json) echo '[]' ;; esac\n",
         );
     }
 
