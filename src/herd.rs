@@ -4344,6 +4344,7 @@ args = ["--model", "opus"]
         assert!(prompt.contains("scripts/trello show LH-345"), "{prompt}");
         assert!(prompt.contains("herdr agent focus w1:p9"), "{prompt}");
         assert!(!prompt.contains("git worktree remove"), "{prompt}");
+        assert!(prompt.contains("then echo ERROR; break; fi"), "{prompt}");
         let (checks, _) = lead_checks(&config.paths(), "loopherd-cards").unwrap();
         assert!(checks.done.contains_key("grill"));
         assert!(checks.merged.contains_key("grill"));

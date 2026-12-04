@@ -60,13 +60,22 @@ background (your shell tool's background mode, not a trailing `&`), so its
 exit wakes you:
 
 ```bash
+fails=0
 while :; do
   state=$(GH_TOKEN=$(gh auth token --user junderdo) gh pr view <pr> --json state --jq .state)
-  case $state in MERGED|CLOSED) echo "$state"; break ;; esac
+  case $state in
+    MERGED|CLOSED) echo "$state"; break ;;
+    OPEN) fails=0 ;;
+    *) fails=$((fails + 1))
+       if [ "$fails" -ge 5 ]; then echo ERROR; break; fi ;;
+  esac
   sleep 60
 done
 ```
 
+On ERROR, `gh` failed five reads in a row (an expired or missing junderdo
+token, revoked auth, `gh` off PATH): tell the human, with `gh`'s errors from
+the loop's output, and close nothing out until they say it's fixed.
 If the human says it merged first, check with the same `gh pr view` instead.
 On CLOSED, tell the human the PR closed unmerged and close nothing out. On
 MERGED:
@@ -74,5 +83,7 @@ MERGED:
 2. Send the shepherd one line:
    `herdr agent prompt shepherd "LH-{card} merged and closed out: <PR URL>, D<n>, filed <cards or none>"`.
    If that fails, tell the human to relay the line.
-Leave the worktree and branch: the shepherd's `loopherd feed` after your line
-reaps them and closes this pane.
+Close out once. If you closed out on the human's word, stop the background
+loop; if it exits anyway, ignore its line. Leave the worktree and branch:
+the herd's feeds after your line remove them and close this pane, the first
+running the herd's after-merge steps and the next reaping you.
