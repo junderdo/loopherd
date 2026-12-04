@@ -6876,4 +6876,35 @@ mod tests {
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
     }
+
+    #[test]
+    fn a_gate_drops_a_file_its_checkout_ignored_and_the_merge_with_its_base_doesn_t() {
+        let (world, _) = gating_world(&["test ! -f generated", "touch generated"]);
+        push_files(&world, "main", "main", &[(".gitignore", "generated\n")]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (_, _, first) = world.client().call(&gate(&pr)).unwrap();
+        push_files(&world, "main", "main", &[(".gitignore", "other\n")]);
+        let (out, _, second) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!((first, second), (0, 0), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_merges_cleanly_when_git_config_asks_to_verify_signatures() {
+        let (world, repo) = gating_world(&["test -f from-pr", "test -f from-main"]);
+        crate::worktree::testing::git_in(&repo, &["config", "merge.verifySignatures", "true"]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        push_file(&world, "main", "from-main");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, err, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!(code, 0, "{out}{err}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
 }
