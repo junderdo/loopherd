@@ -1439,22 +1439,13 @@ fn install_hook(install: &Install) -> String {
 
 /// Whether the skill `install-hook` writes is there with this binary's
 /// references and, in the linked layout, Claude's skills dir links to it.
+/// Only the linked layout refuses a symlinked skill dir; `--skills-dir` writes through it.
 fn skill_check(install: &Install) -> Option<Check> {
     use crate::skill::{Layout, Link};
     let layout = install.skill.as_ref()?;
     let skill = layout.skill();
     let fix = install_hook(install);
     let skill_dir = skill.parent().expect("the skill sits in a directory");
-    if std::fs::symlink_metadata(skill_dir).is_ok_and(|m| m.is_symlink()) {
-        return Some(warning(
-            "skill",
-            format!(
-                "{} is a symlink, which install-hook won't write through",
-                skill_dir.display()
-            ),
-            format!("move {} aside, then {fix}", skill_dir.display()),
-        ));
-    }
     let stale = crate::skill::stale_references(skill_dir);
     let installed = |found: String| match stale.is_empty() {
         true => ok("skill", found),
@@ -1475,6 +1466,16 @@ fn skill_check(install: &Install) -> Option<Check> {
             false => no_skill(),
         });
     };
+    if std::fs::symlink_metadata(skill_dir).is_ok_and(|m| m.is_symlink()) {
+        return Some(warning(
+            "skill",
+            format!(
+                "{} is a symlink, which install-hook won't write through",
+                skill_dir.display()
+            ),
+            format!("move {} aside, then {fix}", skill_dir.display()),
+        ));
+    }
     let at = link.join("loopherd");
     Some(match crate::skill::link_state(real, link) {
         Link::Ours if at.join("SKILL.md").is_file() => {
@@ -2061,6 +2062,20 @@ mod tests {
     fn a_skills_dir_install_is_ok_when_its_skill_and_references_match() {
         let mut m = machine(&ALL);
         direct(&mut m);
+
+        let (out, code) = run(&m, &herdr());
+
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("skill"), "{out}");
+    }
+
+    #[test]
+    fn a_skills_dir_install_through_a_symlinked_skill_dir_is_ok() {
+        let mut m = machine(&ALL);
+        let skills = direct(&mut m);
+        let real = m.dir.path().join("dotfiles-loopherd");
+        std::fs::rename(skills.join("loopherd"), &real).unwrap();
+        std::os::unix::fs::symlink(&real, skills.join("loopherd")).unwrap();
 
         let (out, code) = run(&m, &herdr());
 
