@@ -223,9 +223,8 @@ pub fn send(
                 "" => event.member.clone(),
                 herd => format!("{herd}: {}", event.member),
             };
-            // `--body=`, so a text starting with `-` isn't read as a flag.
-            let body = format!("--body={text}");
-            let toast = ["herdr", "notification", "show", &title, &body];
+            // herdr takes the word after `--body` as the text, even one starting with `-`.
+            let toast = ["herdr", "notification", "show", &title, "--body", &text];
             let args = toast.iter().chain(&["--sound", "request"]);
             launches.push((Sender::Herdr, args.map(|a| a.to_string()).collect()));
         }
@@ -1136,7 +1135,8 @@ mod tests {
                         "notification",
                         "show",
                         "cards: lh-3",
-                        "--body=Merge PR #107?",
+                        "--body",
+                        "Merge PR #107?",
                         "--sound",
                         "request",
                     ]),
@@ -1216,7 +1216,7 @@ mod tests {
         let launched = sent(&config, dir.path(), &[again, next]);
 
         assert_eq!(launched.len(), 1);
-        assert_eq!(launched[0].args[4], "--body=Which way now?");
+        assert_eq!(launched[0].args[4..6], ["--body", "Which way now?"]);
     }
 
     #[test]
@@ -1323,7 +1323,7 @@ mod tests {
             &[question("lh-3", "-- merge it?", "t1")],
         );
 
-        assert_eq!(launched[0].args[4], "--body=-- merge it?");
+        assert_eq!(launched[0].args[4..6], ["--body", "-- merge it?"]);
     }
 
     fn text_sent(question_text: &str) -> String {
@@ -2186,7 +2186,10 @@ mod tests {
             &[question("lh-3", "say {member} and {{x}} {text}", "t1")],
         );
 
-        assert_eq!(launched[0].args[4], "--body=say {member} and {{x}} {text}");
+        assert_eq!(
+            launched[0].args[4..6],
+            ["--body", "say {member} and {{x}} {text}"]
+        );
         assert_eq!(
             launched[1].args,
             args(&["n", "say {member} and {{x}} {text}", "lh-3"])
