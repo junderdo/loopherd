@@ -27,8 +27,10 @@ Start now:
 1. `loopherd status` and `loopherd reports --all`, to see where the herd is.
 2. `loopherd feed {herd} --dry-run`, then `loopherd feed {herd}` if it reads right.
 3. Arm `loopherd watch {herd} --timeout 3600` as a background task, and
-   re-arm after every exit but `{herd} drained`: on that, report done and
-   stop. On `<member> merged`, run the after-merge steps for it. On `<name> claimable`, feed. Each wakes you once:
+   re-arm after every exit but `{herd} drained`: on that, stop every
+   background shell and Monitor you started, write your handoff, report
+   `--kind handoff`, then report done, and stop without `loopherd restart
+   --self`; after `loopherd resume` the shepherd restarts you onto it. On `<member> merged`, run the after-merge steps for it. On `<name> claimable`, feed. Each wakes you once:
    a claimable card you don't feed then shows up again only in the
    heartbeat's dry run. Exit 2 is
    your heartbeat: still check each Review card's PR for a merge and run
