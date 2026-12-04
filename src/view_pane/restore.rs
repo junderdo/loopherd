@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{How, Layout, VIEW_TITLE, beside};
 use crate::herdr::Herdr;
+use crate::herdr::events::PaneNotFound;
 
 /// A view running in a pane split off `beside`, in `tab` of the herdr at `socket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,24 +22,34 @@ pub struct OpenView {
     pub beside: String,
 }
 
-fn dir(state: &Path) -> PathBuf {
-    state.join("views")
+/// One directory per herdr socket: pane IDs repeat across servers.
+fn dir(state: &Path, socket: &Path) -> PathBuf {
+    let socket = socket
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace('/', "%2F");
+    state.join("views").join(socket)
 }
 
-fn path(state: &Path, pane: &str) -> PathBuf {
-    dir(state).join(format!("{pane}.json"))
+fn path(state: &Path, socket: &Path, pane: &str) -> PathBuf {
+    dir(state, socket).join(format!("{pane}.json"))
 }
 
 pub fn record(state: &Path, view: &OpenView) -> Result<()> {
-    let path = path(state, &view.pane);
+    let path = path(state, &view.socket, &view.pane);
     let written = || format!("write {}", path.display());
-    fs::create_dir_all(dir(state)).with_context(written)?;
-    fs::write(&path, serde_json::to_vec_pretty(view)?).with_context(written)
+    fs::create_dir_all(dir(state, &view.socket)).with_context(written)?;
+    // Written beside the views, not among them, so a reopen never reads half a record.
+    let mut temp = tempfile::NamedTempFile::new_in(state).with_context(written)?;
+    serde_json::to_writer_pretty(&mut temp, view).with_context(written)?;
+    temp.persist(&path).with_context(written)?;
+    Ok(())
 }
 
-/// Forgets the view in `pane`, quit by the human, so no restart reopens it.
-pub fn forget(state: &Path, pane: &str) -> Result<()> {
-    let path = path(state, pane);
+/// Forgets the view in `pane` on the herdr at `socket`, quit by the human,
+/// so no restart reopens it.
+pub fn forget(state: &Path, socket: &Path, pane: &str) -> Result<()> {
+    let path = path(state, socket, pane);
     match fs::remove_file(&path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
             Err(e).with_context(|| format!("remove {}", path.display()))
@@ -47,11 +58,11 @@ pub fn forget(state: &Path, pane: &str) -> Result<()> {
     }
 }
 
-/// When herdr at `socket` started after a restart, not after a live handoff,
-/// which `handed_off` says, asked only when a view is recorded on it: reopens
-/// each such view whose pane herdr restored, closing that bare pane and
-/// splitting a new view off the pane it sat beside, on `layout`'s side. One
-/// line per view.
+/// Reopens the views recorded on the herdr at `socket` that its restart
+/// killed. `handed_off` is asked only when one is recorded: after a live
+/// handoff the views kept running. A view comes back when herdr restored its
+/// pane, now a bare shell: split off the pane it sat beside, else off that
+/// bare pane, which is then closed. One line per view.
 pub fn reopen(
     herdr: &dyn Herdr,
     state: &Path,
@@ -59,7 +70,7 @@ pub fn reopen(
     layout: Layout,
     handed_off: &mut dyn FnMut() -> bool,
 ) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(dir(state)) else {
+    let Ok(entries) = fs::read_dir(dir(state, socket)) else {
         return vec![];
     };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -71,8 +82,7 @@ pub fn reopen(
             .ok()
             .and_then(|bytes| serde_json::from_slice::<OpenView>(&bytes).ok())
         {
-            Some(view) if view.socket == socket => views.push((path, view)),
-            Some(_) => {}
+            Some(view) => views.push((path, view)),
             None => lines.push(format!(
                 "warning: {} isn't a view record; left as it is",
                 path.display()
@@ -83,46 +93,72 @@ pub fn reopen(
         return lines;
     }
     for (path, view) in views {
-        // Read once: the reopened view records itself afresh.
-        if let Err(e) = fs::remove_file(&path) {
+        let (line, forget) = match reopen_one(herdr, &view, layout) {
+            Ok(Reopened::Done(line)) => (line, true),
+            Ok(Reopened::Running) => (
+                format!("view in {} still runs; left as it is", view.pane),
+                false,
+            ),
+            Err(e) => (
+                format!(
+                    "view in {} not reopened yet, its record kept: {e:#}",
+                    view.pane
+                ),
+                false,
+            ),
+        };
+        lines.push(line);
+        if forget && let Err(e) = fs::remove_file(&path) {
             lines.push(format!("warning: remove {}: {e}", path.display()));
-            continue;
         }
-        lines.push(match reopen_one(herdr, &view, layout) {
-            Ok(line) => line,
-            Err(e) => format!("view in {} not reopened: {e:#}", view.pane),
-        });
     }
     lines
 }
 
-fn reopen_one(herdr: &dyn Herdr, view: &OpenView, layout: Layout) -> Result<String> {
-    let in_tab = |pane: &str| herdr.pane(pane).ok().filter(|p| p.tab_id == view.tab);
-    let restored = in_tab(&view.pane).is_some_and(|p| p.label.as_deref() == Some(VIEW_TITLE));
-    if !restored {
-        return Ok(format!(
-            "view in {} not reopened: herdr didn't restore its pane, so it was closed before herdr stopped",
-            view.pane
-        ));
-    }
-    if in_tab(&view.beside).is_none() {
-        return Ok(format!(
-            "view in {} not reopened: {}, the pane it sat beside, is no longer in tab {}",
-            view.pane, view.beside, view.tab
-        ));
-    }
-    herdr
-        .close_pane(&view.pane)
-        .with_context(|| format!("close its restored pane {}", view.pane))?;
-    Ok(
-        match beside(herdr, &view.beside, layout.view_side(), &[])? {
-            How::Focused { view: open } => format!(
-                "view in {} not reopened: focused the view already open in {open}",
+enum Reopened {
+    /// Reopened, or not to be: the line says which.
+    Done(String),
+    /// The recorded view is the one running there, so herdr didn't restart under it.
+    Running,
+}
+
+fn reopen_one(herdr: &dyn Herdr, view: &OpenView, layout: Layout) -> Result<Reopened> {
+    let not_found = |e: &anyhow::Error| e.is::<PaneNotFound>();
+    let restored = match herdr.pane(&view.pane) {
+        Err(e) if not_found(&e) => {
+            return Ok(Reopened::Done(format!(
+                "view in {} not reopened: herdr didn't restore its pane, so it was closed before herdr stopped",
                 view.pane
-            ),
-            _ => format!("view in {} reopened beside {}", view.pane, view.beside),
-        },
-    )
+            )));
+        }
+        restored => restored?,
+    };
+    if restored.tab_id != view.tab || restored.label.as_deref() != Some(VIEW_TITLE) {
+        return Ok(Reopened::Done(format!(
+            "view in {} not reopened: its pane left tab {} or was renamed",
+            view.pane, view.tab
+        )));
+    }
+    let target = match herdr.pane(&view.beside) {
+        Ok(p) if p.tab_id == view.tab => &view.beside,
+        Ok(_) => &view.pane,
+        Err(e) if not_found(&e) => &view.pane,
+        Err(e) => return Err(e),
+    };
+    // Opened before the bare pane closes, so a refused open leaves it to retry.
+    let how = beside(herdr, target, layout.view_side(), &[])?;
+    let line = match how {
+        How::Focused { view: open } if open == view.pane => return Ok(Reopened::Running),
+        How::Focused { view: open } => format!(
+            "view in {} not reopened: focused the view already open in {open}",
+            view.pane
+        ),
+        _ => format!("view in {} reopened beside {target}", view.pane),
+    };
+    Ok(Reopened::Done(match herdr.close_pane(&view.pane) {
+        Ok(()) => line,
+        Err(e) => format!("{line}; its bare pane stays: {e:#}"),
+    }))
 }
 
 #[cfg(test)]
@@ -191,6 +227,10 @@ mod tests {
         );
     }
 
+    fn view_path(state: &Path, pane: &str) -> PathBuf {
+        path(state, Path::new(FAKE_SOCKET), pane)
+    }
+
     fn reopen_here(herdr: &FakeHerdr, state: &Path) -> Vec<String> {
         reopen(
             herdr,
@@ -218,7 +258,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let herdr = restarted();
         record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
-        forget(state.path(), "w1:p2").unwrap();
+        forget(state.path(), Path::new(FAKE_SOCKET), "w1:p2").unwrap();
 
         let lines = reopen_here(&herdr, state.path());
 
@@ -254,16 +294,70 @@ mod tests {
     }
 
     #[test]
-    fn a_view_whose_neighbour_left_the_tab_is_not_reopened() {
+    fn a_view_whose_neighbour_left_the_tab_reopens_off_its_own_bare_pane() {
         let state = tempfile::tempdir().unwrap();
         let herdr = restarted();
         record(state.path(), &view_in("w1:p2", "w1:p7")).unwrap();
 
+        reopen_here(&herdr, state.path());
+
+        assert!(!herdr.has_pane("w1:p2"));
+        let [(_, placement, _)] = herdr.plugin_panes().try_into().unwrap();
+        assert_eq!(placement, split_off("w1:p2", Side::Right));
+    }
+
+    #[test]
+    fn a_herdr_error_keeps_the_record_and_the_bare_pane() {
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = restarted();
+        herdr.fail_pane_get = true;
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+
         let lines = reopen_here(&herdr, state.path());
 
+        assert!(lines[0].contains("record kept"), "{lines:?}");
+        assert!(herdr.has_pane("w1:p2"));
+        assert!(view_path(state.path(), "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_refused_open_keeps_the_record_and_the_bare_pane() {
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = restarted();
+        herdr.fail_swap = true;
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+
+        let lines = reopen(
+            &herdr,
+            state.path(),
+            Path::new(FAKE_SOCKET),
+            Layout::Stacked,
+            &mut || false,
+        );
+
+        assert!(lines[0].contains("record kept"), "{lines:?}");
         assert!(herdr.has_pane("w1:p2"));
         assert!(herdr.plugin_panes().is_empty());
-        assert!(lines[0].contains("no longer in tab"), "{lines:?}");
+        assert!(view_path(state.path(), "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_view_still_running_in_its_pane_is_left_and_stays_recorded() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        herdr.close_pane("w1:p2").unwrap();
+        herdr
+            .open_plugin_pane("view", &split_off("w1:p1", Side::Right), &[])
+            .unwrap();
+        let running = herdr.plugin_pane_ids()[0].clone();
+        record(state.path(), &view_in(&running, "w1:p1")).unwrap();
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(lines[0].contains("still runs"), "{lines:?}");
+        assert!(herdr.has_pane(&running));
+        assert_eq!(herdr.plugin_panes().len(), 1);
+        assert!(view_path(state.path(), &running).exists());
     }
 
     #[test]
@@ -295,7 +389,7 @@ mod tests {
         reopen_here(&herdr, state.path());
 
         assert!(herdr.plugin_panes().is_empty());
-        assert!(path(state.path(), "w1:p2").exists());
+        assert!(path(state.path(), Path::new("/elsewhere.sock"), "w1:p2").exists());
     }
 
     #[test]
@@ -315,7 +409,7 @@ mod tests {
         assert_eq!(lines, Vec::<String>::new());
         assert!(herdr.has_pane("w1:p2"));
         assert!(herdr.plugin_panes().is_empty());
-        assert!(path(state.path(), "w1:p2").exists());
+        assert!(view_path(state.path(), "w1:p2").exists());
     }
 
     #[test]

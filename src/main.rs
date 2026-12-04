@@ -1474,25 +1474,28 @@ fn run_view(all: bool, strays: bool) -> Result<i32> {
             .filter(|n| !n.is_empty()),
     )?;
     // A signal, herdr going down among them, leaves the record for a restart to reopen.
-    if let (0, Some(pane)) = (code, recorded)
-        && let Err(e) = view_pane::restore::forget(&state, &pane)
+    if let (0, Some(view)) = (code, recorded)
+        && let Err(e) = view_pane::restore::forget(&state, &view.socket, &view.pane)
     {
         eprintln!("loopherd view: warning: {e:#}");
     }
     Ok(code)
 }
 
-/// Records a view split off a pane, so a herdr restart reopens it; its pane, if recorded.
-fn record_view(state: &Path) -> Option<String> {
+/// Records a view split off a pane, so a herdr restart reopens it.
+fn record_view(state: &Path) -> Option<view_pane::restore::OpenView> {
     let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    let beside = var(view_pane::BESIDE)?;
+    let pane = own_pane()?;
+    let tab = var("HERDR_TAB_ID").or_else(|| CliHerdr.pane(&pane).ok().map(|p| p.tab_id));
     let view = view_pane::restore::OpenView {
-        pane: own_pane()?,
-        tab: var("HERDR_TAB_ID")?,
+        tab: tab?,
         socket: socket_from_env()?,
-        beside: var(view_pane::BESIDE)?,
+        beside,
+        pane,
     };
     match view_pane::restore::record(state, &view) {
-        Ok(()) => Some(view.pane),
+        Ok(()) => Some(view),
         Err(e) => {
             eprintln!("loopherd view: warning: a herdr restart won't reopen this view: {e:#}");
             None

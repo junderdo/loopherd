@@ -3374,10 +3374,7 @@ fn view_beside_the_shepherd(server: &IsolatedServer) -> (u32, String) {
     let (pid, env) = server.view();
     assert_eq!(var(&env, "LOOPHERD_VIEW_BESIDE"), Some("w1:p2"));
     let pane = var(&env, "HERDR_PANE_ID").unwrap().to_string();
-    let record = server
-        .home
-        .path()
-        .join(format!(".local/state/loopherd/views/{pane}.json"));
+    let record = view_record(server, &pane);
     assert!(
         (0..50).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -3387,6 +3384,15 @@ fn view_beside_the_shepherd(server: &IsolatedServer) -> (u32, String) {
         record.display()
     );
     (pid, pane)
+}
+
+/// Where a view in `pane` records itself, under the server's socket.
+fn view_record(server: &IsolatedServer, pane: &str) -> PathBuf {
+    let socket = server.socket.to_str().unwrap().replace('/', "%2F");
+    server
+        .home
+        .path()
+        .join(format!(".local/state/loopherd/views/{socket}/{pane}.json"))
 }
 
 fn pane_ids(server: &IsolatedServer) -> Vec<String> {
@@ -3428,6 +3434,7 @@ fn a_view_quit_with_q_before_herdr_restarts_stays_closed() {
     let (_, pane) = view_beside_the_shepherd(&server);
     server.ok(&["pane", "send-text", &pane, "q"]);
     server.wait_for_loopherds(0);
+    assert!(!view_record(&server, &pane).exists());
 
     server.restart();
 
