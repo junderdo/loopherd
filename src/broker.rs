@@ -1009,7 +1009,7 @@ pub fn serve<L: Ledger + Clone + Send>(
     std::fs::create_dir_all(&replies).with_context(|| format!("create {}", replies.display()))?;
     let broker_stopping = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let (done_tx, done) = mpsc::channel::<String>();
+        let (done_tx, done) = mpsc::channel::<(String, bool)>();
         let mut senders = vec![];
         for _ in [Lane::Quick, Lane::Herd, Lane::Status, Lane::Gate] {
             let (tx, jobs) = mpsc::channel::<Job>();
@@ -1018,8 +1018,8 @@ pub fn serve<L: Ledger + Clone + Send>(
             let stopping = &broker_stopping;
             scope.spawn(move || {
                 for job in jobs {
-                    broker.take_up(&mut ledger, &job, replies, stopping);
-                    let _ = done_tx.send(job.name);
+                    let decided = broker.take_up(&mut ledger, &job, replies, stopping);
+                    let _ = done_tx.send((job.name, decided));
                 }
             });
             senders.push(tx);
@@ -1027,13 +1027,14 @@ pub fn serve<L: Ledger + Clone + Send>(
         let mut in_flight: HashMap<String, Lane> = HashMap::new();
         loop {
             let mut answered = false;
-            for name in done.try_iter() {
+            for (name, decided) in done.try_iter() {
                 in_flight.remove(&name);
-                answered = true;
+                answered |= decided;
             }
             let unleashed = host.leash.is_some_and(|pid| !alive(pid));
             // Read every round: `lead` may relaunch a retired lead under its name.
-            let stopping = unleashed || !unretired(ledger, lead);
+            let read = retirement(ledger, lead);
+            let stopping = unleashed || read.as_ref().is_ok_and(|&retired| retired);
             if stopping && in_flight.is_empty() {
                 // Cleared before the last read, so a relaunch that saw the record finds this broker serving.
                 record.clear();
@@ -1087,6 +1088,10 @@ pub fn serve<L: Ledger + Clone + Send>(
                         write_reply(&replies, &job.id, &Reply::Refused(lane.busy()));
                         requests.remove(&name);
                         continue;
+                    }
+                    // The ledger reads again, so an earlier read's note would blame it for a busy lane.
+                    if read.is_ok() {
+                        let _ = std::fs::remove_file(held_note(&replies, &job.id));
                     }
                     in_flight.insert(name, lane);
                     let _ = senders[lane as usize].send(job);
@@ -1145,11 +1150,10 @@ fn unretired(ledger: &dyn Ledger, lead: &str) -> bool {
     !retirement(ledger, lead).unwrap_or(false)
 }
 
-/// Whether `lead` reads retired, as it does once gone from the ledger, or
-/// `None` when the ledger can't be read.
-fn retirement(ledger: &dyn Ledger, lead: &str) -> Option<bool> {
-    let entries = ledger.entries().ok()?;
-    Some(entries.get(lead).is_none_or(|r| r.retired))
+/// Whether `lead` reads retired, as it does once gone from the ledger.
+fn retirement(ledger: &dyn Ledger, lead: &str) -> Result<bool> {
+    let entries = ledger.entries()?;
+    Ok(entries.get(lead).is_none_or(|r| r.retired))
 }
 
 /// How many requests a lane holds waiting behind the one it runs.
@@ -1340,7 +1344,14 @@ impl Broker<'_> {
 
     /// Carries `job` out and answers it, marking it started first so a lead
     /// that gives up can tell; a request withdrawn before then never runs.
-    fn take_up(&self, ledger: &mut dyn Ledger, job: &Job, replies: &Path, stopping: &AtomicBool) {
+    /// Returns false when it leaves `job` queued instead.
+    fn take_up(
+        &self,
+        ledger: &mut dyn Ledger,
+        job: &Job,
+        replies: &Path,
+        stopping: &AtomicBool,
+    ) -> bool {
         let Job {
             requests,
             name,
@@ -1349,18 +1360,23 @@ impl Broker<'_> {
         } = job;
         // Read now, not the round's: a request written after a retirement is always refused.
         match retirement(ledger, self.lead) {
-            Some(true) => {
+            Ok(true) => {
                 write_reply(replies, id, &Reply::Refused(self.retired()));
                 requests.remove(name);
-                return;
+                return true;
             }
             // Left queued: a later round reads the ledger again and decides it.
-            None => return,
-            Some(false) => {}
+            Err(e) => {
+                let _ = std::fs::write(held_note(replies, id), format!("{e:#}"));
+                return false;
+            }
+            Ok(false) => {
+                let _ = std::fs::remove_file(held_note(replies, id));
+            }
         }
         // Left in the queue for the broker a restart starts next.
         if stopping.load(Ordering::SeqCst) {
-            return;
+            return false;
         }
         let started = replies.join(format!("{id}.started"));
         if let Err(e) = std::fs::write(&started, "") {
@@ -1370,18 +1386,19 @@ impl Broker<'_> {
             );
             write_reply(replies, id, &Reply::Failed(why));
             requests.remove(name);
-            return;
+            return true;
         }
         // The lead withdraws, then looks for the mark, so marking first leaves no gap.
         if !requests.has(name) {
             let _ = std::fs::remove_file(&started);
-            return;
+            return true;
         }
         let reply =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.reply(ledger, op)))
                 .unwrap_or_else(|_| Reply::Failed("the broker panicked on this request".into()));
         write_reply(replies, id, &reply);
         requests.remove(name);
+        true
     }
 
     fn reply(&self, ledger: &mut dyn Ledger, op: &Op) -> Reply {
@@ -1779,8 +1796,10 @@ impl Client {
             .answer_within
             .unwrap_or_else(|| op.answer_within(broker_remote_timeout(&self.lock)));
         let given_up = Instant::now() + answer_within;
+        let note = held_note(&self.replies, id);
         loop {
             if let Ok(text) = std::fs::read(&reply) {
+                let _ = std::fs::remove_file(&note);
                 let reply = serde_json::from_slice(&text).with_context(|| {
                     format!(
                         "{lead}'s broker answered {} in a form this loopherd can't read, so it may \
@@ -1835,9 +1854,14 @@ impl Client {
                         op.command(),
                     );
                 }
+                let why = match std::fs::read_to_string(&note) {
+                    Ok(e) => format!("it couldn't read the ledger: {e}"),
+                    Err(_) => "the broker is busy with an earlier request; ask again later".into(),
+                };
+                let _ = std::fs::remove_file(&note);
                 bail!(
                     "{lead}'s broker didn't start {} within {waited}, so it was not started and is \
-                     withdrawn: the broker is busy with an earlier request; ask again later",
+                     withdrawn: {why}",
                     op.command(),
                 );
             }
@@ -2644,6 +2668,11 @@ fn prune(replies: &Path, in_flight: &HashMap<String, Lane>) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Why a lane last left request `id` queued: the ledger read that failed.
+fn held_note(replies: &Path, id: &str) -> PathBuf {
+    replies.join(format!("{id}.held"))
 }
 
 fn write_reply(replies: &Path, id: &str, reply: &Reply) {
@@ -4859,22 +4888,37 @@ mod tests {
         assert!(herdr.prompts().is_empty());
     }
 
+    /// Leaves the world's ledger unparseable until the returned guard drops.
+    fn corrupt_ledger(world: &World) -> impl Drop + use<> {
+        struct Restored(PathBuf, Vec<u8>);
+        impl Drop for Restored {
+            fn drop(&mut self) {
+                std::fs::write(&self.0, &self.1).unwrap();
+            }
+        }
+        let path = world.dir.path().join("ledger.json");
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{not json").unwrap();
+        Restored(path, good)
+    }
+
     #[test]
-    fn a_request_whose_rereads_fail_runs_once_the_ledger_reads_unretired() {
+    fn a_request_held_by_an_unreadable_ledger_runs_once_the_ledger_reads_unretired() {
         let world = World::new();
         world.add(member("lh-1", Some("h")));
         std::fs::create_dir_all(requests_dir(&world.paths, "lead-h")).unwrap();
         hand_over(&world, "0-001", &tell("lh-1", "hi"));
-        let ledger = Scripted::new(
-            &world,
-            vec![
-                Box::new(|file| file.entries()),
-                Box::new(|_| Err(anyhow!("ledger unreadable"))),
-                Box::new(|_| Err(anyhow!("ledger unreadable"))),
-            ],
-        );
-        let serving = world.serve_on(telling_herdr(), POLL, ledger);
+        let corrupt = corrupt_ledger(&world);
+        let serving = world.serve_on(telling_herdr(), POLL, world.ledger());
+        let held = replies_dir(&world.paths, "lead-h").join("0-001.held");
+        let given_up = Instant::now() + Duration::from_secs(5);
+        while !held.exists() {
+            assert!(Instant::now() < given_up, "no lane ever held the request");
+            std::thread::sleep(POLL);
+        }
+        assert!(reply_to(&world, "0-001").is_none());
 
+        drop(corrupt);
         let answer = answer_to(&world, "0-001");
 
         assert!(matches!(&answer, Reply::Done { code: 0, .. }), "{answer:?}");
@@ -4882,6 +4926,119 @@ mod tests {
         let (served, herdr) = serving.join().unwrap();
         assert_eq!(served.unwrap(), Served::Retired);
         assert_eq!(herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn a_request_withdrawn_while_the_ledger_stays_unreadable_names_the_read_error() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let serving = world.serve_on(telling_herdr(), POLL, world.ledger());
+        let corrupt = corrupt_ledger(&world);
+        let client = Client {
+            answer_within: Some(Duration::from_millis(300)),
+            ..world.client()
+        };
+
+        let err = format!("{:#}", client.call(&tell("lh-1", "hi")).unwrap_err());
+
+        assert!(
+            err.starts_with(
+                "lead-h's broker didn't start tell within 300ms, so it was not started and is \
+                 withdrawn: it couldn't read the ledger: "
+            ),
+            "{err}"
+        );
+        assert!(err.contains("ledger.json"), "{err}");
+        assert!(!err.contains("busy"), "{err}");
+        drop(corrupt);
+        world.retire("lead-h");
+        let (served, herdr) = serving.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_request_held_through_an_outage_then_kept_waiting_by_a_busy_lane_says_busy() {
+        let (world, herdr, entered, release) = slow_feed();
+        let serving = world.serve(herdr);
+        let corrupt = corrupt_ledger(&world);
+        let replies = replies_dir(&world.paths, "lead-h");
+        let notes = || {
+            std::fs::read_dir(&replies)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().path().extension() == Some("held".as_ref()))
+                .count()
+        };
+        // Named to sort before the client's id, so it runs first once the ledger reads.
+        hand_over(&world, "0-001", &feed("h"));
+        let client = Client {
+            answer_within: Some(Duration::from_secs(2)),
+            ..world.client()
+        };
+        let waiting = std::thread::spawn(move || client.call(&feed("h")));
+        let given_up = Instant::now() + Duration::from_secs(5);
+        while notes() < 2 {
+            assert!(Instant::now() < given_up, "the lanes never held both feeds");
+            std::thread::sleep(POLL);
+        }
+
+        drop(corrupt);
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first feed never reached start_claude");
+        let err = format!("{:#}", waiting.join().unwrap().unwrap_err());
+
+        assert!(
+            err.ends_with("the broker is busy with an earlier request; ask again later"),
+            "{err}"
+        );
+        drop(release);
+        assert!(matches!(
+            answer_to(&world, "0-001"),
+            Reply::Done { code: 0, .. }
+        ));
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_request_held_by_an_unreadable_ledger_doesn_t_hurry_the_install_check() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let herdr = telling_herdr();
+        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let installed_now = || {
+            looks.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+        let reexec = |_: &Path, _: &str, _: &Lock| anyhow!("never moves in this test");
+        let mut host = host(&herdr);
+        host.follow = Some(Follow {
+            installed: &installed_now,
+            reexec: &reexec,
+            every: Duration::from_secs(3600),
+            moved_onto: None,
+        });
+        let ledger = world.ledger();
+        std::thread::scope(|scope| {
+            let serving = scope.spawn(|| serve(&host, &ledger, &world.paths, "lead-h", POLL, None));
+            while !running(&world.paths, "lead-h") {
+                std::thread::sleep(POLL);
+            }
+            let corrupt = corrupt_ledger(&world);
+            let client = Client {
+                answer_within: Some(Duration::from_millis(300)),
+                ..world.client()
+            };
+
+            let held = client.call(&tell("lh-1", "hi"));
+
+            drop(corrupt);
+            world.retire("lead-h");
+            assert!(held.is_err());
+            assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
+        });
+        assert_eq!(looks.load(Ordering::SeqCst), 0);
     }
 
     #[test]
