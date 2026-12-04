@@ -4,13 +4,25 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Names the process whose exit stops a broker, so one a killed test started doesn't outlive it.
+pub const LEASH_ENV: &str = "LOOPHERD_BROKER_LEASH_PID";
+
+/// Leashes the brokers `loopherd` starts, itself or through `broker-restart`, to this test process.
+pub fn leashed(loopherd: &mut Command) -> &mut Command {
+    loopherd.env(LEASH_ENV, std::process::id().to_string())
+}
+
 /// A lead's broker, with the launch record `loopherd lead` keeps; killed on drop.
 pub struct Broker(Child);
 
 impl Broker {
     /// Runs `loopherd`, which carries the test's environment, as lead
-    /// `lead`'s broker for herd `herd`, and waits until it serves.
+    /// `lead`'s broker for herd `herd`, and waits until it serves. Leashed
+    /// to this test unless `loopherd` already sets or removes the leash.
     pub fn start(mut loopherd: Command, config: &Path, lead: &str, herd: &str) -> Broker {
+        if !loopherd.get_envs().any(|(name, _)| name == LEASH_ENV) {
+            leashed(&mut loopherd);
+        }
         let sandbox = config.join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         fs::write(

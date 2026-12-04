@@ -3,6 +3,10 @@
 //!
 //! The lead writes requests to its own folder in the state dir; the broker
 //! answers in the config dir, which the lead can read but not write.
+//!
+//! A test hook: with `LOOPHERD_BROKER_LEASH_PID` naming a pid, the broker
+//! stops as on retirement once that process is gone, so a killed test's
+//! brokers don't serve on. Production never sets it.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -789,6 +793,14 @@ pub enum Served {
 /// requests run know they run inside it.
 pub const BROKER_ENV: &str = "LOOPHERD_BROKER_OF";
 
+const LEASH_ENV: &str = "LOOPHERD_BROKER_LEASH_PID";
+
+/// The pid `LOOPHERD_BROKER_LEASH_PID` names; unset, empty or not a pid is no leash.
+pub fn leash() -> Option<u32> {
+    let pid: libc::pid_t = std::env::var(LEASH_ENV).ok()?.parse().ok()?;
+    u32::try_from(pid).ok().filter(|&pid| pid > 0)
+}
+
 /// Requests bigger than this are refused unread.
 const MAX_REQUEST: u64 = 1 << 20;
 /// A reply nobody read by now belongs to a client that gave up.
@@ -902,6 +914,8 @@ pub struct Host<'a> {
     pub prs: &'a (dyn PullRequests + Sync),
     /// Moves the broker onto a reinstalled loopherd; `None` keeps it on its own.
     pub follow: Option<Follow<'a>>,
+    /// A process whose exit stops the broker as its lead's retirement does.
+    pub leash: Option<u32>,
 }
 
 /// How a broker follows a reinstall of the loopherd on its PATH.
@@ -918,7 +932,8 @@ pub struct Follow<'a> {
     pub moved_onto: Option<FileId>,
 }
 
-/// Serves lead `lead`'s requests, polling every `poll`, until it is retired.
+/// Serves lead `lead`'s requests, polling every `poll`, until it is retired
+/// or `host.leash` exits.
 /// Its herd comes from the record `loopherd lead` kept in the config dir,
 /// never from a request or the ledger.
 ///
@@ -1016,19 +1031,20 @@ pub fn serve<L: Ledger + Clone + Send>(
                 in_flight.remove(&name);
                 answered = true;
             }
+            let unleashed = host.leash.is_some_and(|pid| !alive(pid));
             // Read every round: `lead` may relaunch a retired lead under its name.
-            let stopping = !unretired(ledger, lead);
+            let stopping = unleashed || !unretired(ledger, lead);
             if stopping && in_flight.is_empty() {
                 // Cleared before the last read, so a relaunch that saw the record finds this broker serving.
                 record.clear();
-                if unretired(ledger, lead) {
+                if !unleashed && unretired(ledger, lead) {
                     record.write();
                     continue;
                 }
                 if let Ok(requests) = Dir::open(paths.state_dir(), &["broker", lead, "requests"]) {
                     let requests = Arc::new(requests);
                     // A request a relaunch let through is left for the relaunch's broker.
-                    let retired = || retirement(ledger, lead).unwrap_or(true);
+                    let retired = || unleashed || retirement(ledger, lead).unwrap_or(true);
                     for name in requests.names() {
                         broker.job(&requests, &name, &replies, &retired);
                     }
@@ -1058,7 +1074,7 @@ pub fn serve<L: Ledger + Clone + Send>(
                 let requests = Arc::new(requests);
                 // Read per request, after listing: a retire or relaunch just before it was written decides it.
                 // A failed reread keeps the round's read rather than undo a retirement it saw.
-                let retired = || retirement(ledger, lead).unwrap_or(stopping);
+                let retired = || unleashed || retirement(ledger, lead).unwrap_or(stopping);
                 for name in requests.names() {
                     if in_flight.contains_key(&name) {
                         continue;
@@ -2830,6 +2846,7 @@ mod tests {
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             follow: None,
+            leash: None,
         }
     }
 

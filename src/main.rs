@@ -1817,6 +1817,7 @@ fn run_broker(lead: &str, check: bool) -> Result<i32> {
             every: Duration::from_secs(1),
             moved_onto: origin.as_ref().and_then(|o| o.moved_onto),
         }),
+        leash: broker::leash(),
     };
     let served = broker::serve(
         &host,
