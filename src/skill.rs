@@ -592,15 +592,23 @@ mod tests {
     fn the_shepherds_handoff_lists_reports_waiting_on_it_even_unwatched_ones() {
         let own = section("\n### Your own handoff\n", "\n### Notifying the human\n");
         for rule in [
-            "`loopherd reports --all --since <your last watch wake, or your session start>`",
+            "`loopherd reports --all --since <your session start, or your oldest report not acted on>`",
             "every `question` or `done` report you haven't acted on, gate requests included",
             "who is waiting on what",
             "whether or not a watch is armed",
+            "from an attended member",
+            "an earlier wake already printed",
             "`reports --all` marks nothing read",
         ] {
             assert!(
                 own.contains(rule),
                 "Your own handoff misses {rule:?}: {own}"
+            );
+        }
+        for stale in ["may not print it for hours", "<your last watch wake"] {
+            assert!(
+                !own.contains(stale),
+                "Your own handoff still says {stale:?}: {own}"
             );
         }
         let read = own.find("reports --all --since").unwrap();
