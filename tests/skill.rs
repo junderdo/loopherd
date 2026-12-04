@@ -892,3 +892,38 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
         "{lead}"
     );
 }
+
+#[test]
+fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_restarted() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let lead = flat_section(&printed, "\n## Lead\n", "\n## Groom\n");
+    let revive = flat_section(&lead, "**Getting ready for a revive.**", "- **");
+    assert!(
+        revive.contains(
+            "the revive's start makes a plain `loopherd restart` refuse you anyway, so the report \
+             is what the shepherd or human checks in `loopherd reports --all <name>` before \
+             `loopherd restart <name> --force`"
+        ),
+        "{revive}"
+    );
+    assert!(
+        !revive.contains("hasn't handed off since it started"),
+        "{revive}"
+    );
+
+    let handoffs = flat_section(&printed, "\n### Handoffs\n", "\n### Your own handoff\n");
+    for rule in [
+        "A lead's handoff before a revive has no `--self` behind it, so no `start` follows: \
+         don't restart it",
+        "A lead stops every background shell and Monitor it started (TaskStop each), its \
+         `loopherd watch` among them, before ending a handoff turn that runs `restart --self`",
+        "**A lead restarts itself.** In a handoff turn, after reporting `--kind handoff` and \
+         stopping every background shell and Monitor it started, it runs `loopherd restart --self`",
+    ] {
+        assert!(
+            handoffs.contains(rule),
+            "Handoffs misses {rule:?}: {handoffs}"
+        );
+    }
+}
