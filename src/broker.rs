@@ -823,8 +823,8 @@ pub fn refuse_spawn(client: Option<&Client>, ledger: &dyn Ledger) -> Result<()> 
 }
 
 /// Refuses a command that is the shepherd's or the human's, `why` saying so,
-/// where `found` places a lead, or from a sandbox, where the ledger is
-/// read-only, that found no lead. A pane alone places a lead only while its
+/// where `found` places a lead, or where the ledger is read-only, as in a
+/// sandbox. A pane with a writable ledger places a lead only while its
 /// recorded Claude lives, so the human's shell in a dead lead's pane runs it.
 /// `ledger_free` commands run when the ledger's writability can't be told.
 pub fn refuse_from_lead(
@@ -846,7 +846,12 @@ pub fn refuse_from_lead(
             return Ok(());
         }
         Some(Found::Lineage(lead)) => lead,
-        Some(Found::Pane { lead, .. }) if read_only()? => lead,
+        // Inside a sandbox the lead's Claude is out of sight, so liveness can't tell a lead
+        // from a dead lead's pane whose state dir has bad permissions.
+        Some(Found::Pane { lead, .. }) if read_only()? => bail!(
+            "refused: this is lead {lead}'s pane, and this loopherd {}, and {why}",
+            cant_write(ledger)
+        ),
         Some(Found::Pane {
             lead,
             process: None,
