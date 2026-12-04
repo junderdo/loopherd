@@ -194,6 +194,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D185](decisions/D185.md) | Amends D122. A source update with nothing to pull says up to date before any refusal; `--check` names every refusal, the fast-forward one included; `scripts/install` records the kind and checkout right after replacing the binary, keeping only this checkout's commit, and the commit once hook and extras succeed (LH-524). |
 | [D186](decisions/D186.md) | Amends D124, D142. A broker re-execs with the environment it was started with, so no credentials outlive a herd leaving the guard; restart waiters are double-forked so no zombie outlives a move; the probe-to-exec gap after D142's dev/ino check is accepted (LH-490). |
 | [D187](decisions/D187.md) | Amends D140. A watch records a close only on herdr's `pane_not_found`, probing the pane it last saw the member live in; the merge-alert skip goes by the branch's newest record in the herd, so a worker reusing a retired grill's branch is alerted; closing a pane and exiting its shell fire one event each, so they don't race (LH-487). |
+| [D188](decisions/D188.md) | Amends D98. A broker leashed by `LOOPHERD_BROKER_LEASH_PID` stops as on retirement once that pid is gone; tests set it to their own pid, so a killed test's brokers, including ones `broker-restart` started, don't serve on (LH-516). |
 
 ## Emerging model
 
