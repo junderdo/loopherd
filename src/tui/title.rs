@@ -62,6 +62,13 @@ impl Outlines {
         if herd.members.is_empty() && herd.paused.is_none() {
             spans.push(Span::styled(" (retired only)", Modifier::BOLD));
         }
+        // Before the chips, so a narrow box cuts the chips and not the pause.
+        if let Some(pause) = &herd.paused {
+            // The glyph says paused, leaving the width to the reason.
+            let shown = pause.shown_reason().unwrap_or_else(|| "paused".into());
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(format!("⏸ {shown}"), theme.paused()));
+        }
         if let Some(Ok(Outline {
             switches: Some(switches),
             ..
@@ -71,13 +78,6 @@ impl Outlines {
                 spans.push(Span::raw(if i == 0 { "  " } else { " " }));
                 spans.push(Span::styled(chip, theme.toggle(on)));
             }
-        }
-        // Last, since a long reason is cut off at the box's edge.
-        if let Some(pause) = &herd.paused {
-            // The glyph says paused, leaving the width to the reason.
-            let shown = pause.shown_reason().unwrap_or_else(|| "paused".into());
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(format!("⏸ {shown}"), theme.paused()));
         }
         spans.push(Span::raw(" "));
         Line::from(spans)
