@@ -689,16 +689,16 @@ impl Stalls<'_> {
                 continue;
             };
             let name = &member.name;
-            if member.lead && lead_watch_running(self.dir, name).unwrap_or(false) {
-                fired.end_stall(name)?;
-                continue;
-            }
             let busy_at = self.busy_at.get(name).copied();
             let Ok(parked) = stall::parked(self.dir, name, member.status, busy_at, self.now) else {
                 continue;
             };
+            let parked = parked.filter(|p| p.idle >= after(herd));
+            // Probed only now: a watch starting while the probe holds its lock fails.
+            let watching = || lead_watch_running(self.dir, name).unwrap_or(false);
+            let parked = parked.filter(|_| !(member.lead && watching()));
             let prefix = stall_prefix(name);
-            let event = parked.filter(|p| p.idle >= after(herd)).map(|p| Event {
+            let event = parked.map(|p| Event {
                 key: format!("{prefix}{}", p.stop_at),
                 line: format!(
                     "{name} {}  paused {}m: {}",

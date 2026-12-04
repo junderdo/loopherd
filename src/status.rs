@@ -308,19 +308,13 @@ fn mark_stalls(view: &mut View, mailboxes: &Subagents, paths: Option<&Paths>) {
             .filter(|m| !m.gone && !m.attended && m.retired.is_none())
         {
             let dir = mailboxes.mailboxes;
-            // A lead waiting on its own watch is idle by design.
-            if member.lead && crate::watch::lead_watch_running(dir, &member.name).unwrap_or(false) {
-                continue;
-            }
-            let parked = stall::parked(
-                mailboxes.mailboxes,
-                &member.name,
-                member.status,
-                None,
-                mailboxes.now,
-            );
+            let parked = stall::parked(dir, &member.name, member.status, None, mailboxes.now);
+            // A lead waiting on its own watch is idle by design. Probing takes the
+            // watch's lock, so only a lead that would otherwise show stalled.
+            let watching = || crate::watch::lead_watch_running(dir, &member.name).unwrap_or(false);
             if let Ok(Some(parked)) = parked
                 && parked.idle >= after
+                && !(member.lead && watching())
             {
                 member.stalled = Some(parked.minutes());
             }
