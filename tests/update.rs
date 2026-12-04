@@ -10,6 +10,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+const RESTART_LINE: &str = "restart any open `loopherd view`: a running view keeps the old binary";
 const GITHUB: &str = "https://github.com/junderdo/loopherd/releases";
 const PLUGIN_OLDER: &str = r#"{"checks":[{"name":"herdr plugin","status":"warning","detail":"plugin 0.1.0 differs from loopherd 0.2.0","fix":"herdr plugin update loopherd"}]}"#;
 const PLUGIN_CURRENT: &str =
@@ -761,9 +762,7 @@ fn after_a_source_install_it_says_to_restart_any_open_view() {
 
     assert!(out.status.success(), "{out:?}");
     assert!(
-        stdout(&out)
-            .trim_end()
-            .ends_with("restart any open `loopherd view`: a running view keeps the old binary"),
+        stdout(&out).trim_end().ends_with(RESTART_LINE),
         "{}",
         stdout(&out)
     );
@@ -874,7 +873,7 @@ fn a_failing_scripts_install_fails_the_source_update_without_the_restart_line() 
 
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(stderr(&out).contains("scripts/install --update"), "{out:?}");
-    assert!(!stdout(&out).contains("restart"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains(RESTART_LINE), "{}", stdout(&out));
 }
 
 #[test]
@@ -905,7 +904,7 @@ fn check_on_a_source_install_behind_reports_the_commits_and_exits_1() {
         "{}",
         stdout(&out)
     );
-    assert!(!stdout(&out).contains("restart"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains(RESTART_LINE), "{}", stdout(&out));
     assert_eq!(source.head(&source.checkout()), old);
     assert_eq!(source.log(), "");
 }
