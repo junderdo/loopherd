@@ -907,6 +907,39 @@ mod tests {
     }
 
     #[test]
+    fn a_one_line_task_notification_doesnt_cancel_it() {
+        let w = World::new();
+        w.arm();
+        let notification = "<task-notification><summary>watch exited</summary></task-notification>";
+        assert_eq!(w.prompt(notification), None);
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
+    }
+
+    #[test]
+    fn human_text_between_two_finished_subagents_cancels_it() {
+        let w = World::new();
+        w.arm();
+        let done = crate::pane_label::tests::subagent_finished();
+        assert!(
+            w.prompt(&format!("{done}\n\nuse postgres\n\n{done}"))
+                .is_some()
+        );
+        assert_eq!(w.saved()["self_restart"]["state"], "cancelled");
+    }
+
+    #[test]
+    fn a_subagents_hand_back_doesnt_cancel_it() {
+        let w = World::new();
+        w.arm();
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/prompt-hook/subagent-handback.json"
+        ))
+        .unwrap();
+        assert_eq!(w.prompt(fixture["prompt"].as_str().unwrap()), None);
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
+    }
+
+    #[test]
     fn a_cancelled_restart_can_be_re_armed_and_doesnt_count_toward_the_guard() {
         let w = World::new();
         w.arm();

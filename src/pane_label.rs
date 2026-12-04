@@ -5,6 +5,7 @@
 //! each mark change and its herdr call together, so a set and a clear can't
 //! interleave into a label with no mark.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -88,37 +89,116 @@ pub fn prompted(herdr: &dyn Herdr, dir: &Path, pane: &str, input: &[u8]) -> Resu
 /// one the human typed: nothing but `<task-notification>` blocks, each maybe
 /// under Claude's `[SYSTEM NOTIFICATION …]` preamble, and subagent reports.
 pub fn is_background_event(prompt: &str) -> bool {
-    let mut rest = prompt.trim();
-    if rest.is_empty() {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
         return false;
     }
-    while !rest.is_empty() {
-        let Some(after) = strip_notification(rest).or_else(|| strip_subagent_message(rest)) else {
-            return false;
-        };
-        rest = after.trim_start();
+    // Every candidate is a suffix of `prompt`, so its length names it.
+    let mut tried = HashSet::new();
+    let mut todo = vec![prompt];
+    while let Some(rest) = todo.pop() {
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+        if tried.insert(rest.len()) {
+            todo.extend(strip_subagent_message(rest));
+            todo.extend(notification_ends(rest));
+        }
     }
-    true
+    false
 }
 
-/// What follows one `<task-notification>` block at the start of `prompt`.
-fn strip_notification(prompt: &str) -> Option<&str> {
+/// What may follow one `<task-notification>` block at the start of `prompt`:
+/// after its first closing line, or, when that line sat inside a `<result>`
+/// field that could quote a notification, after the next closing line once
+/// the result has closed.
+fn notification_ends(prompt: &str) -> Vec<&str> {
     const PREAMBLE: &str = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n";
     let block = match prompt.strip_prefix(PREAMBLE) {
-        Some(preamble) => &preamble[preamble.find("\n\n<task-notification>")? + 2..],
+        Some(preamble) => match preamble.find("\n\n<task-notification>") {
+            Some(i) => &preamble[i + 2..],
+            None => return Vec::new(),
+        },
         None => prompt,
     };
-    after_closing_line(
-        block.strip_prefix("<task-notification>")?,
-        "</task-notification>",
-    )
+    let Some(body) = block.strip_prefix("<task-notification>") else {
+        return Vec::new();
+    };
+    let mut ends = Vec::new();
+    let mut at = 0;
+    let mut field: Option<&str> = None;
+    for (i, line) in body.split_inclusive('\n').enumerate() {
+        at += line.len();
+        let line = line.trim_end_matches('\n');
+        if line == CLOSE || (i == 0 && is_one_line_block(line)) {
+            let quoted = field == Some("result");
+            if quoted && !ends.is_empty() {
+                break;
+            }
+            ends.push(&body[at..]);
+            if !quoted {
+                break;
+            }
+            continue;
+        }
+        field = match field {
+            Some(name) if line.contains(&format!("</{name}>")) => None,
+            Some(name) => Some(name),
+            None => opened_field(line),
+        };
+    }
+    // The latest end first, so the stack in `is_background_event` tries the earliest first.
+    ends.reverse();
+    ends
+}
+
+const CLOSE: &str = "</task-notification>";
+
+/// The name of the `<name>` tag `text` starts with.
+fn leading_tag(text: &str) -> Option<&str> {
+    let name = text.strip_prefix('<')?.split_once('>')?.0;
+    let simple = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    (simple && !name.is_empty()).then_some(name)
+}
+
+/// The field a line opens and leaves open: `<name>` at its start, with no
+/// `</name>` after it on the line.
+fn opened_field(line: &str) -> Option<&str> {
+    leading_tag(line).filter(|name| !line.contains(&format!("</{name}>")))
+}
+
+/// Whether `line`, the rest of an opening `<task-notification>` line, is the
+/// rest of a one-line block: only `<name>…</name>` fields, then the closing tag.
+fn is_one_line_block(line: &str) -> bool {
+    let mut rest = line.trim_start();
+    while rest != CLOSE {
+        let Some(name) = leading_tag(rest) else {
+            return false;
+        };
+        let close = format!("</{name}>");
+        let Some(end) = rest.find(&close) else {
+            return false;
+        };
+        if rest[name.len() + 2..end].contains('<') {
+            return false;
+        }
+        rest = rest[end + close.len()..].trim_start();
+    }
+    true
 }
 
 /// What follows one subagent's or teammate's message, the report a subagent
 /// hands back included, and the note Claude adds after it.
 fn strip_subagent_message(prompt: &str) -> Option<&str> {
+    const LEADS: [&str; 2] = [
+        "Another Claude session sent a message:\n<agent-message ",
+        "Another Claude session sent a message while you were working:\n<agent-message ",
+    ];
     const NOTE: &str = "That \"other Claude session\" is an agent working inside this same session";
-    let body = prompt.strip_prefix("Another Claude session sent a message:\n<agent-message ")?;
+    let body = LEADS.iter().find_map(|lead| prompt.strip_prefix(lead))?;
     let rest = after_closing_line(body, "</agent-message>")?.trim_start();
     if !rest.starts_with(NOTE) {
         return Some(rest);
@@ -220,7 +300,7 @@ pub fn open_regular(path: &Path) -> Result<File> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{AgentRecord, MemLedger, Role};
@@ -571,6 +651,123 @@ mod tests {
         assert!(!kept(&format!("note:\n{notification}")));
         assert!(!kept("<task-notification>\n<status>completed</status>"));
         assert!(!kept("   "));
+    }
+
+    #[test]
+    fn a_one_line_block_keeps_the_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[]);
+        lead_asked(
+            &herdr,
+            &ledger(),
+            dir.path(),
+            "w9:p0",
+            "lead-cards",
+            "which DB?",
+        )
+        .unwrap();
+        let block = "<task-notification><status>completed</status></task-notification>";
+        let input = serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": block});
+
+        prompted(&herdr, dir.path(), "w9:p0", input.to_string().as_bytes()).unwrap();
+
+        assert!(herdr.label("w9:p0").is_some());
+        assert!(is_background_event(&format!("{block}\n\n{block}")));
+        assert!(!is_background_event(&format!("{block} use postgres")));
+        assert!(!is_background_event(&format!("{block}\nuse postgres")));
+        assert!(!is_background_event(
+            "<task-notification>use postgres</task-notification>"
+        ));
+        assert!(!is_background_event(&format!(
+            "{block} use postgres {block}"
+        )));
+        assert!(!is_background_event(
+            "<task-notification><status>failed</status> use postgres</task-notification>"
+        ));
+    }
+
+    #[test]
+    fn a_closing_line_quoted_in_a_result_does_not_end_the_block() {
+        let quoting = "<task-notification>\n<status>completed</status>\n<result>\nThe log ended:\n\
+            </task-notification>\nand nothing after.\n</result>\n</task-notification>";
+
+        assert!(is_background_event(quoting));
+        assert!(!is_background_event(&format!("{quoting}\nuse postgres")));
+        let block = "<task-notification>\n<status>completed</status>\n</task-notification>";
+        assert!(!is_background_event(&format!(
+            "{block}\n\nuse postgres\n\n{block}"
+        )));
+        assert!(!is_background_event(&format!(
+            "{block}\nuse postgres\n{quoting}"
+        )));
+        assert!(is_background_event(
+            &"<task-notification>\n</task-notification>\n".repeat(20_000)
+        ));
+        for result_closed_mid_line in [
+            "<task-notification>\n<result>l1\nl2</result><usage>1</usage>\n</task-notification>",
+            "<task-notification>\n<result>l1\nok</result> \n</task-notification>",
+        ] {
+            assert!(is_background_event(result_closed_mid_line));
+            assert!(!is_background_event(&format!(
+                "{result_closed_mid_line}\n\nuse postgres\n\n{block}"
+            )));
+        }
+        let result_in_a_field =
+            "<task-notification>\n<summary>x\n<result> quoted\n</summary>\n</task-notification>";
+        assert!(is_background_event(result_in_a_field));
+        assert!(!is_background_event(&format!(
+            "{result_in_a_field}\n\nuse postgres\n\n{block}"
+        )));
+        let unclosed = "<task-notification>\n<result>x\n</task-notification>";
+        assert!(!is_background_event(&format!(
+            "{unclosed}\n\nuse postgres\n\n{block}"
+        )));
+        let many = "<task-notification>\n</task-notification>\n".repeat(60);
+        assert!(!is_background_event(&format!("{many}use postgres")));
+    }
+
+    #[test]
+    fn human_text_between_two_finished_subagents_clears_the_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[]);
+        lead_asked(
+            &herdr,
+            &ledger(),
+            dir.path(),
+            "w9:p0",
+            "lead-cards",
+            "which DB?",
+        )
+        .unwrap();
+        let done = subagent_finished();
+        assert!(is_background_event(&done));
+        let input = serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": format!("{done}\n\nuse postgres\n\n{done}"),
+        });
+
+        prompted(&herdr, dir.path(), "w9:p0", input.to_string().as_bytes()).unwrap();
+
+        assert!(herdr.label("w9:p0").is_none());
+    }
+
+    /// The prompt of a finished subagent's notification, as captured.
+    pub(crate) fn subagent_finished() -> String {
+        let input: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/prompt-hook/subagent-finished.json"
+        ))
+        .unwrap();
+        input["prompt"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_handback_queued_while_claude_worked_is_kept_like_the_plain_one() {
+        let queued = "Another Claude session sent a message while you were working:\n\
+            <agent-message from=\"a1\">\n[Subagent hand-back] The report follows:\n  done\n</agent-message>\n\n\
+            That \"other Claude session\" is an agent working inside this same session, so this was not typed by your user.";
+
+        assert!(is_background_event(queued));
+        assert!(!is_background_event(&format!("{queued}\n\nuse postgres")));
     }
 
     #[test]

@@ -127,10 +127,11 @@ const ON: &str = "[notify]\nenabled = true\nherdr = false\npane_label = true\n";
 // UserPromptSubmit inputs captured from Claude Code 2.1.327, paths made generic.
 const PROMPT: &str = include_str!("fixtures/prompt-hook/typed.json");
 const TASK_DONE: &str = include_str!("fixtures/prompt-hook/task-notification.json");
-// Captured from Claude Code 2.1.330: a finished subagent's notification, the
+// Captured from Claude Code 2.1.330: a finished subagent's notification.
+const SUBAGENT_DONE: &str = include_str!("fixtures/prompt-hook/subagent-finished.json");
+// Reconstructed from 2.1.330 transcripts, not captured at the hook (D181): the
 // SubagentHandback report that comes as a prompt of its own, and a background
 // task's notification under the preamble some sessions add.
-const SUBAGENT_DONE: &str = include_str!("fixtures/prompt-hook/subagent-finished.json");
 const HANDBACK: &str = include_str!("fixtures/prompt-hook/subagent-handback.json");
 const SYSTEM_NOTIFICATION: &str = include_str!("fixtures/prompt-hook/system-notification.json");
 const SESSION: &str = r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"s1"}"#;
