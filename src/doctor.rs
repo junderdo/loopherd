@@ -509,7 +509,8 @@ fn upgrade_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
 }
 
 /// What would refuse or warn a sandboxed worker of `herd` before `feed`
-/// starts one: its herd file's args and `[worker] mcp_servers`.
+/// starts one: its herd file's args, `[worker] mcp_servers`, and where its
+/// repo is.
 fn worker_guard_checks(paths: &Paths, herd: &str) -> Vec<Check> {
     let Ok(worker) = crate::herd::worker(paths, herd) else {
         return vec![];
@@ -541,17 +542,26 @@ fn worker_guard_checks(paths: &Paths, herd: &str) -> Vec<Check> {
         true => format!("loopherd herd set {herd} lead.merge_guard '\"hook\"' and "),
         false => String::new(),
     };
-    checks.extend(disallowed.into_iter().map(|line| match worker.sandbox {
+    let by_mode = |name: &str, line: String, fix: &str| match worker.sandbox {
         WorkerSandbox::Require => failure(
-            &name,
+            name,
             line,
             format!(
                 "{fix}, or {hook}loopherd herd set {herd} worker.sandbox '\"prefer\"' to start \
                  its workers with it as a warning"
             ),
         ),
-        _ => warning(&name, line, fix.clone()),
-    }));
+        _ => warning(name, line, fix.into()),
+    };
+    checks.extend(
+        disallowed
+            .into_iter()
+            .map(|line| by_mode(&name, line, &fix)),
+    );
+    if let Ok(Some(line)) = crate::worker_sandbox::configured_exposure(paths, herd) {
+        let name = format!("herd {herd} worker sandbox repo");
+        checks.push(by_mode(&name, line, "move its repo out of it"));
+    }
     checks
 }
 
@@ -3429,6 +3439,58 @@ mod tests {
                 "warning herd pre workers: sandbox prefer: its workers start unsandboxed \
                  whenever their sandbox can't start; fix: loopherd herd set pre worker.sandbox \
                  '\"require\"'"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_herd_whose_workers_worktrees_are_in_claudes_temp_dir_fails_under_require_and_warns_under_prefer()
+     {
+        let mut m = machine(&ALL);
+        m.setup.as_mut().unwrap().paths.env =
+            |name| (name == "CLAUDE_CODE_TMPDIR").then(|| "/fake-tmp".into());
+        // SAFETY: getuid can't fail and touches no memory.
+        let root = format!("/fake-tmp/claude-{}", unsafe { libc::getuid() });
+        for (herd, worker, repo) in [
+            ("req", "require", format!("{root}/req")),
+            ("pre", "prefer", format!("{root}/pre")),
+            ("off", "off", format!("{root}/off")),
+            ("home", "require", "/home/me/home".to_string()),
+        ] {
+            m.herd_file(
+                herd,
+                &format!(
+                    "repo = {repo:?}\n[template.t]\nparams = []\nprompt = \"go\"\n\
+                     [worker]\nsandbox = \"{worker}\"\n"
+                ),
+            );
+        }
+
+        let exposed: Vec<String> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.contains("worker sandbox repo"))
+            .collect();
+
+        let why = |herd: &str| {
+            format!(
+                "its workers' worktrees in {root}/{herd}-worktrees are inside {root}, which \
+                 Claude Code's sandbox opens to writes, so each can write the others and the \
+                 main checkout"
+            )
+        };
+        assert_eq!(
+            exposed,
+            [
+                format!(
+                    "warning herd pre worker sandbox repo: {}; fix: move its repo out of it",
+                    why("pre")
+                ),
+                format!(
+                    "failure herd req worker sandbox repo: {}; fix: move its repo out of it, or \
+                     loopherd herd set req worker.sandbox '\"prefer\"' to start its workers \
+                     with it as a warning",
+                    why("req")
+                ),
             ]
         );
     }

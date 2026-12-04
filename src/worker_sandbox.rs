@@ -1,6 +1,7 @@
 //! The Claude Code sandbox a herd's workers run in, opt-in by `[worker] sandbox` (D107).
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use crate::handoff;
 use crate::herd::{self, Paths};
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Ledger};
+use crate::report::{self, Body, Entry};
 use crate::sandbox::{
     ALLOWED_ARGS, Sockets, Unavailable, UnixSockets, confine_credentials, disallowed_warning,
     edit_rule, entries_but, file_rule, launch_flag_refusal, launch_flags_in, loosened_warning,
@@ -214,7 +216,7 @@ pub fn prepare(
     let text = serde_json::to_string_pretty(&mcp_config)? + "\n";
     write_private(&mcp, &text).with_context(|| format!("write {}", mcp.display()))?;
     let arg_warnings = disallowed.iter().map(|line| disallowed_warning(name, line));
-    let Some((own, loosened)) = own else {
+    let Some((own, own_warnings)) = own else {
         let (why, fix) = unavailable.expect("no settings only when unavailable");
         let warnings = arg_warnings.collect();
         return Ok(Launch::Unsandboxed {
@@ -231,9 +233,7 @@ pub fn prepare(
     let file = settings_file(paths, name);
     let text = serde_json::to_string_pretty(&own)? + "\n";
     write_private(&file, &text).with_context(|| format!("write {}", file.display()))?;
-    let warnings = (loosened.iter().map(|line| loosened_warning(name, line)))
-        .chain(arg_warnings)
-        .collect();
+    let warnings = own_warnings.into_iter().chain(arg_warnings).collect();
     Ok(Launch::Sandboxed {
         settings: file,
         mcp,
@@ -247,7 +247,7 @@ struct Judged {
     mcp_config: Value,
     /// Why its sandbox can't start, as the ledger flags it, and the fix.
     unavailable: Option<(String, String)>,
-    /// Its settings and what the human's settings loosen in them, when it starts sandboxed.
+    /// Its settings and their warnings, when it starts sandboxed.
     own: Option<(Value, Vec<String>)>,
 }
 
@@ -309,7 +309,17 @@ fn judge(
             {
                 return Err(NotStarted(refused).into());
             }
-            Some((own, loosened))
+            let exposure = exposure(paths, herd, worktree);
+            if let Some(why) = &exposure
+                && let Some(refused) =
+                    loosened_refusal(name, herd, credentials, worker.sandbox, "start", why)
+            {
+                return Err(NotStarted(refused).into());
+            }
+            let warnings = (loosened.iter().map(|line| loosened_warning(name, line)))
+                .chain(exposure.map(|why| exposure_warning(name, herd, &why)))
+                .collect();
+            Some((own, warnings))
         }
         _ => None,
     };
@@ -442,6 +452,34 @@ fn loosened_refusal(
         "{name} can't {verb} {cant}: {why}, or set {switches} in herd {herd} to {verb} it with \
          them as warnings"
     ))
+}
+
+/// Why `worktree` leaves a worker able to write its herd's other worktrees,
+/// ending in the fix, if Claude Code's temp dir holds it.
+fn exposure(paths: &Paths, herd: &str, worktree: &Path) -> Option<String> {
+    let why = crate::sandbox::worktree_exposure(paths, worktree)?;
+    Some(format!("{why}; move herd {herd}'s repo out of it"))
+}
+
+/// Why herd `herd`'s workers' sandbox can't keep each out of the others'
+/// worktrees, if Claude Code's temp dir holds the dir their worktrees go in.
+pub fn configured_exposure(paths: &Paths, herd: &str) -> Result<Option<String>> {
+    let repo = herd::repo(paths, herd)?;
+    let worktree = crate::worktree::worktree_path(&repo, "worker");
+    let dir = worktree.parent().unwrap_or(&worktree);
+    let root = crate::sandbox::claude_temp_root(paths).filter(|root| dir.starts_with(root));
+    Ok(root.map(|root| {
+        format!(
+            "its workers' worktrees in {} are inside {}, which Claude Code's sandbox opens to \
+             writes, so each can write the others and the main checkout",
+            dir.display(),
+            root.display()
+        )
+    }))
+}
+
+fn exposure_warning(name: &str, herd: &str, why: &str) -> String {
+    format!("{name}'s sandbox can't keep it out of herd {herd}'s other worktrees: {why}")
 }
 
 fn settings_loosen(loosened: &[String]) -> String {
@@ -624,6 +662,18 @@ pub fn spawn(
             *warning += &format!("; not flagged in the ledger: {e:#}");
         }
     }
+    let mailboxes = paths.state_dir().join("reports");
+    for warning in &mut warnings {
+        let note = Entry::new(
+            SystemTime::now(),
+            Body::Note {
+                text: warning.clone(),
+            },
+        );
+        if let Err(e) = report::append(&mailboxes, &req.name, &note) {
+            *warning += &format!("; not noted in its mailbox: {e:#}");
+        }
+    }
     Ok((spawned, warnings))
 }
 
@@ -796,7 +846,12 @@ pub fn check_running(paths: &Paths, record: &AgentRecord) -> Result<(Option<Stri
     {
         bail!(refused);
     }
+    let exposure = exposure(paths, herd, worktree);
+    if let Some(refused) = exposure.as_deref().and_then(refusal) {
+        bail!(refused);
+    }
     let warnings = (loosened.iter().map(|line| loosened_warning(name, line)))
+        .chain(exposure.map(|why| exposure_warning(name, herd, &why)))
         .chain(disallowed.iter().map(|line| disallowed_warning(name, line)))
         .chain(mcp_warning)
         .collect();
@@ -2432,5 +2487,166 @@ mod tests {
              template t, without those, or set [lead] merge_guard = \"hook\" in herd h to run \
              it with them as warnings"
         );
+    }
+
+    /// Points Claude Code's temp dir at `/fake-tmp`, whatever this machine's is.
+    fn with_fake_claude_tmp(mut h: Herd) -> Herd {
+        h.paths.env = |name| (name == "CLAUDE_CODE_TMPDIR").then(|| "/fake-tmp".into());
+        h
+    }
+
+    fn fake_claude_tmp() -> PathBuf {
+        // SAFETY: getuid can't fail and touches no memory.
+        PathBuf::from(format!("/fake-tmp/claude-{}", unsafe { libc::getuid() }))
+    }
+
+    fn exposure(worktree: &Path) -> String {
+        format!(
+            "its worktree {} is inside {}, which Claude Code's sandbox opens to writes, so the \
+             herd's other worktrees and main checkout there are writable; move herd h's repo \
+             out of it",
+            worktree.display(),
+            fake_claude_tmp().display()
+        )
+    }
+
+    #[test]
+    fn require_refuses_a_worker_whose_worktree_is_in_claudes_temp_dir_and_writes_nothing() {
+        let h = with_fake_claude_tmp(herd("sandbox = \"require\""));
+        let worktree = fake_claude_tmp().join("repo-worktrees/feat-x");
+
+        let err = prepare(
+            &h.paths,
+            "w1",
+            &member(Some(&worktree)),
+            ArgsFrom::Fresh,
+            &blocked,
+        )
+        .unwrap_err();
+
+        assert!(err.downcast_ref::<NotStarted>().is_some());
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "w1 can't start sandboxed: {}, or set [worker] sandbox = \"prefer\" in herd h \
+                 to start it with them as warnings",
+                exposure(&worktree)
+            )
+        );
+        assert!(!h.paths.config_dir().join("sandbox").exists());
+    }
+
+    #[test]
+    fn prefer_starts_a_worker_whose_worktree_is_in_claudes_temp_dir_sandboxed_with_a_warning() {
+        let h = with_fake_claude_tmp(herd("sandbox = \"prefer\""));
+        let worktree = fake_claude_tmp().join("repo-worktrees/feat-x");
+
+        let launch = prepare(
+            &h.paths,
+            "w1",
+            &member(Some(&worktree)),
+            ArgsFrom::Fresh,
+            &blocked,
+        )
+        .unwrap();
+
+        assert_eq!(launch.args()[0], "--settings");
+        assert_eq!(
+            launch.warnings("w1"),
+            vec![format!(
+                "w1's sandbox can't keep it out of herd h's other worktrees: {}",
+                exposure(&worktree)
+            )]
+        );
+    }
+
+    #[test]
+    fn a_worker_whose_worktree_is_outside_claudes_temp_dir_starts_unwarned() {
+        let h = with_fake_claude_tmp(herd("sandbox = \"require\""));
+        let worktree = h.repo.parent().unwrap().join("worktrees/feat-x");
+
+        let launch = prepare(
+            &h.paths,
+            "w1",
+            &member(Some(&worktree)),
+            ArgsFrom::Fresh,
+            &blocked,
+        )
+        .unwrap();
+
+        assert_eq!(launch.warnings("w1"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_credentials_herds_worker_whose_worktree_is_in_claudes_temp_dir_isnt_started_under_either_mode()
+     {
+        for (mode, switches) in [
+            (
+                "require",
+                "[lead] merge_guard = \"hook\" and [worker] sandbox = \"prefer\"",
+            ),
+            ("prefer", "[lead] merge_guard = \"hook\""),
+        ] {
+            let h = with_fake_claude_tmp(credentials_herd(&format!("sandbox = \"{mode}\"")));
+            let worktree = fake_claude_tmp().join("repo-worktrees/feat-x");
+
+            let err = prepare(
+                &h.paths,
+                "w1",
+                &member(Some(&worktree)),
+                ArgsFrom::Fresh,
+                &blocked,
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "w1 can't start with merge_guard = \"credentials\": {}, or set {switches} \
+                     in herd h to start it with them as warnings",
+                    exposure(&worktree)
+                ),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_running_worker_whose_worktree_is_in_claudes_temp_dir_is_refused_under_require_and_warned_under_prefer()
+     {
+        for (mode, refused) in [("require", true), ("prefer", false)] {
+            let h = with_fake_claude_tmp(herd(&format!("sandbox = \"{mode}\"")));
+            let worktree = fake_claude_tmp().join("repo-worktrees/feat-x");
+            std::fs::create_dir_all(h.paths.config_dir().join("sandbox")).unwrap();
+            std::fs::write(
+                member_file(&h.paths, "w1"),
+                serde_json::to_string(&member(Some(&worktree))).unwrap(),
+            )
+            .unwrap();
+            let record = running_worker(&h, &worktree);
+
+            let checked = check_running(&h.paths, &record);
+
+            match refused {
+                true => assert_eq!(
+                    format!("{:#}", checked.unwrap_err()),
+                    format!(
+                        "w1 can't run sandboxed: {}, or set [worker] sandbox = \"prefer\" in \
+                         herd h to run it with them as warnings",
+                        exposure(&worktree)
+                    )
+                ),
+                false => assert_eq!(
+                    checked.unwrap(),
+                    (
+                        None,
+                        vec![format!(
+                            "w1's sandbox can't keep it out of herd h's other worktrees: {}",
+                            exposure(&worktree)
+                        )]
+                    )
+                ),
+            }
+        }
     }
 }

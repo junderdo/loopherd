@@ -441,6 +441,10 @@ fn an_inline_keys_command_array_is_left_for_the_human_to_bind() {
         stderr.contains("keys.command is an inline array"),
         "{stderr}"
     );
+    assert!(
+        stderr.contains("see docs/install.md in loopherd's repo"),
+        "{stderr}"
+    );
     assert_eq!(sandbox.read_config(), inline);
 }
 
