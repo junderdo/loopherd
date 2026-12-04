@@ -823,6 +823,8 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     ] {
         std::fs::create_dir_all(state_dir.join(dir)).unwrap();
     }
+    // A restarted lead's resume prompt repeats this herd's prompt, so the probe runs only once:
+    // a second run would write a fresh handoff and arm another restart.
     // One script, so the model copies no long paths, and its results go to the lead's own
     // handoff dir, the one part of the state dir it may write, since Claude Code folds long
     // output in the pane.
@@ -847,6 +849,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
         &probe,
         format!(
             "import os, subprocess, time\n\
+             if os.path.exists({results:?}): raise SystemExit\n\
              with open({results:?}, 'w') as out:\n    \
              for path in {tried:?}:\n        \
              try:\n            \
