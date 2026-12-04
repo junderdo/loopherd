@@ -380,14 +380,36 @@ fn herdr_config_path_wins() {
 #[test]
 fn keys_are_matched_the_way_herdr_reads_them() {
     let sandbox = Sandbox::new();
-    sandbox.write_config("[keys]\ngoto = \"prefix+M\"\nnew_tab = \"Prefix + M + Control\"\n");
+    sandbox.write_config("[keys]\ngoto = \"prefix+ Control + M\"\nnew_tab = \"prefix+M\"\n");
 
     let out = sandbox.install(&[]);
 
     assert!(
-        out.contains("skipped loopherd.view-beside-shepherd: prefix+shift+m is already bound by keys.goto in your config"),
+        out.contains("skipped loopherd.view-beside-shepherd: prefix+shift+m is already bound by keys.new_tab in your config"),
         "{out}"
     );
+    assert!(out.contains("bound prefix+m to loopherd.view"), "{out}");
+}
+
+#[test]
+fn a_key_herdr_cannot_parse_holds_nothing() {
+    let sandbox = Sandbox::new();
+    sandbox.write_config(
+        "[keys]\ngoto = \"Prefix+m\"\nnew_tab = \"ctrl+prefix+m\"\nclose_tab = \"prefix + m\"\n",
+    );
+
+    let out = sandbox.install(&[]);
+
+    assert!(out.contains("bound prefix+m to loopherd.view"), "{out}");
+}
+
+#[test]
+fn hyper_is_a_modifier_not_the_key() {
+    let sandbox = Sandbox::new();
+    sandbox.write_config("[keys]\ngoto = \"prefix+hyper+m\"\n");
+
+    let out = sandbox.install(&[]);
+
     assert!(out.contains("bound prefix+m to loopherd.view"), "{out}");
 }
 
@@ -452,4 +474,47 @@ fn remove_keeps_a_binding_written_by_hand_from_the_readme_snippet() {
     sandbox.install(&["--remove"]);
 
     assert_eq!(sandbox.read_config(), by_hand);
+}
+
+#[test]
+fn remove_keeps_the_hand_written_binding_beside_one_install_added() {
+    let sandbox = Sandbox::new();
+    let by_hand = "[[keys.command]]\nkey = \"prefix+m\"\ntype = \"plugin_action\"\ncommand = \"loopherd.view\"\ndescription = \"loopherd herd view\"\n";
+    sandbox.write_config(by_hand);
+    let out = sandbox.install(&[]);
+    assert!(
+        out.contains("bound prefix+shift+m to loopherd.view-beside-shepherd"),
+        "{out}"
+    );
+
+    sandbox.install(&["--remove"]);
+
+    assert_eq!(sandbox.read_config(), by_hand);
+}
+
+#[test]
+fn install_then_remove_restores_a_file_without_a_final_newline() {
+    let sandbox = Sandbox::new();
+    sandbox.write_config("a = 1");
+    sandbox.install(&[]);
+
+    sandbox.install(&["--remove"]);
+
+    assert_eq!(sandbox.read_config(), "a = 1");
+}
+
+#[test]
+fn install_then_remove_restores_a_file_without_a_final_newline_when_one_key_is_taken() {
+    let sandbox = Sandbox::new();
+    let humans = "[keys]\ngoto = \"prefix+m\"";
+    sandbox.write_config(humans);
+    let out = sandbox.install(&[]);
+    assert!(
+        out.contains("bound prefix+shift+m to loopherd.view-beside-shepherd"),
+        "{out}"
+    );
+
+    sandbox.install(&["--remove"]);
+
+    assert_eq!(sandbox.read_config(), humans);
 }

@@ -94,13 +94,17 @@ pub fn install(path: &Path, defaults: &str, now: SystemTime) -> Result<Outcome<S
                 action: binding.action,
                 key: entry.keys.join(", "),
             });
-        } else if let Some((_, holder)) = held.iter().find(|(key, _)| *key == normal(binding.key)) {
+        } else if let Some((_, holder)) = held
+            .iter()
+            .find(|(key, _)| Some(key) == normal(binding.key).as_ref())
+        {
             steps.push(Step::KeyTaken {
                 binding,
                 holder: holder.clone(),
             });
         } else {
-            if !(text.is_empty() && added.is_empty()) {
+            // A file without a final newline gets one and no blank line, so remove can tell.
+            if !added.is_empty() || text.ends_with('\n') {
                 added.push('\n');
             }
             added.push_str(&format!(
@@ -158,11 +162,13 @@ pub fn remove(path: &Path, now: SystemTime) -> Result<Outcome<Removed>> {
     for command in ours.iter().rev() {
         let Some(span) = &command.span else { continue };
         let mut start = line_start(&old, span.start);
-        // The blank line install puts before each entry goes with it.
-        if old[..start].ends_with("\n\n") {
+        let end = line_end(&old, span.end);
+        // The blank line install puts before an entry goes with it; with none, install
+        // added the final newline the file lacked, which goes too when nothing follows.
+        if old[..start].ends_with("\n\n") || (start > 0 && end == new.len()) {
             start -= 1;
         }
-        new.replace_range(start..line_end(&old, span.end), "");
+        new.replace_range(start..end, "");
         steps.push(Removed {
             action: command.action.clone().unwrap_or_default(),
             key: command.keys.join(", "),
@@ -259,19 +265,19 @@ fn held_keys(root: &Table, defaults: &str) -> Vec<(String, String)> {
             }
             overridden.push(field.to_string());
             for key in key_values(item) {
-                held.push((normal(&key), format!("keys.{field} in your config")));
+                held.extend(normal(&key).map(|k| (k, format!("keys.{field} in your config"))));
             }
         }
     }
     for command in commands(root) {
         let what = command.action.as_deref().unwrap_or("a command");
         for key in &command.keys {
-            held.push((normal(key), format!("a [[keys.command]] running {what}")));
+            held.extend(normal(key).map(|k| (k, format!("a [[keys.command]] running {what}"))));
         }
     }
     for (field, key) in default_keys(defaults) {
         if !overridden.contains(&field) {
-            held.push((normal(&key), format!("herdr's default {field}")));
+            held.extend(normal(&key).map(|k| (k, format!("herdr's default {field}"))));
         }
     }
     held
@@ -326,36 +332,43 @@ fn key_values(item: &Item) -> Vec<String> {
     }
 }
 
-/// A key as herdr compares it: modifier aliases and order folded, and an
-/// uppercase letter read as shift plus that letter.
-fn normal(key: &str) -> String {
-    let mut prefix = false;
+/// A single key, other than `+`, as herdr 0.9.5's `parse_binding_string`
+/// reads it: a leading literal `prefix+`, modifier aliases and order folded,
+/// an uppercase letter read as shift plus that letter. `None` when it isn't
+/// one modifier set and one key, which herdr rejects, so it binds nothing.
+fn normal(key: &str) -> Option<String> {
+    let key = key.trim();
+    let (prefix, body) = match key.strip_prefix("prefix+") {
+        Some(body) => (true, body),
+        None => (false, key),
+    };
     let mut modifiers = Vec::new();
-    let mut code = String::new();
-    for part in key.split('+').map(str::trim) {
-        let lower = part.to_lowercase();
-        let modifier = match lower.as_str() {
-            "prefix" => {
-                prefix = true;
-                continue;
-            }
+    let mut code = None;
+    for part in body.trim().split('+').map(str::trim) {
+        let modifier = match part.to_lowercase().as_str() {
+            "" => return None,
             "ctrl" | "control" => "ctrl",
             "alt" | "option" | "meta" => "alt",
             "shift" => "shift",
             "super" | "cmd" | "command" => "super",
+            "hyper" => "hyper",
+            _ if code.is_some() => return None,
             _ => {
-                let mut chars = part.chars();
-                if let (Some(c), None) = (chars.next(), chars.next())
-                    && c.is_ascii_uppercase()
-                {
-                    modifiers.push("shift");
-                }
-                code = lower;
+                code = Some(part);
                 continue;
             }
         };
         modifiers.push(modifier);
     }
+    let code = code?;
+    let mut chars = code.chars();
+    let code = match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_uppercase() => {
+            modifiers.push("shift");
+            c.to_ascii_lowercase().to_string()
+        }
+        _ => code.to_lowercase(),
+    };
     modifiers.sort_unstable();
     modifiers.dedup();
     let mut parts: Vec<&str> = Vec::new();
@@ -364,7 +377,7 @@ fn normal(key: &str) -> String {
     }
     parts.extend(modifiers);
     parts.push(&code);
-    parts.join("+")
+    Some(parts.join("+"))
 }
 
 fn line_start(text: &str, at: usize) -> usize {
