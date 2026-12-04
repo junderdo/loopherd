@@ -23,15 +23,18 @@ pub fn prev(state: &Path, name: &str) -> PathBuf {
 }
 
 /// `name`'s handoff waiting to be read: [`path`] or the flat file an older
-/// release wrote, the newer when both exist (a tie goes to [`path`]).
+/// release wrote, the newer when both exist (a tie goes to [`path`]). A file
+/// older than [`prev`] is one [`set_aside`] couldn't move, never the next handoff.
 pub fn find(state: &Path, name: &str) -> Option<PathBuf> {
-    let written = |p: &Path| {
+    let modified = |p: &Path| {
         fs::metadata(p)
             .ok()
             .filter(|m| m.is_file())?
             .modified()
             .ok()
     };
+    let read = modified(&prev(state, name));
+    let written = |p: &Path| modified(p).filter(|&at| read.is_none_or(|read| at >= read));
     let (new, flat) = (path(state, name), flat(state, name));
     match (written(&new), written(&flat)) {
         (Some(n), Some(f)) if f > n => Some(flat),
@@ -227,5 +230,53 @@ mod tests {
             )),
             "{warning}"
         );
+    }
+
+    #[test]
+    fn an_older_file_left_beside_a_resumed_handoff_never_replaces_its_prev() {
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path();
+        let flat = state.join("handoffs/lh-1.md");
+        written_at(&flat, "stale", "2026-11-20T10:00:00Z");
+        written_at(&path(state, "lh-1"), "fresh", "2026-11-20T11:00:00Z");
+        fs::create_dir_all(state.join("handoffs/lh-1.prev.md/x")).unwrap();
+        let resumed = set_aside(state, "lh-1", &find(state, "lh-1").unwrap()).unwrap();
+        assert!(resumed.warning.is_some());
+
+        assert_eq!(find(state, "lh-1"), None);
+        assert_eq!(fs::read_to_string(&resumed.prev).unwrap(), "fresh");
+        assert_eq!(fs::read_to_string(flat).unwrap(), "stale");
+    }
+
+    #[test]
+    fn an_older_new_layout_file_left_beside_a_resumed_flat_handoff_never_replaces_its_prev() {
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path();
+        written_at(&path(state, "lh-1"), "stale", "2026-11-20T10:00:00Z");
+        written_at(
+            &state.join("handoffs/lh-1.md"),
+            "fresh",
+            "2026-11-20T11:00:00Z",
+        );
+        fs::create_dir_all(state.join("handoffs/lh-1.prev.md/x")).unwrap();
+        let resumed = set_aside(state, "lh-1", &find(state, "lh-1").unwrap()).unwrap();
+        assert!(resumed.warning.is_some());
+
+        assert_eq!(find(state, "lh-1"), None);
+        assert_eq!(fs::read_to_string(&resumed.prev).unwrap(), "fresh");
+    }
+
+    #[test]
+    fn a_handoff_written_after_the_resumed_one_is_found() {
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path();
+        written_at(&prev(state, "lh-1"), "resumed", "2026-11-20T11:00:00Z");
+        written_at(
+            &state.join("handoffs/lh-1.md"),
+            "next",
+            "2026-11-20T12:00:00Z",
+        );
+
+        assert_eq!(find(state, "lh-1"), Some(state.join("handoffs/lh-1.md")));
     }
 }

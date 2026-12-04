@@ -1473,6 +1473,34 @@ mod tests {
     }
 
     #[test]
+    fn an_older_handoff_a_restart_couldnt_move_aside_leaves_the_resumed_prev_alone() {
+        let w = World::new();
+        let who = member("lh-1", None);
+        let handoffs = w.state().join("handoffs");
+        written_at(&handoffs.join("lh-1.md"), "older", "2026-11-17T01:00:00Z");
+        written_at(
+            &handoffs.join("lh-1/prev.md"),
+            "resumed from",
+            "2026-11-17T02:00:00Z",
+        );
+        fs::create_dir_all(handoffs.join("lh-1.prev.md/x")).unwrap();
+        posted(&w.state(), "lh-1", "2026-11-17T03:00:00Z", fresh_start());
+        let t = w.transcript(&[assistant(0, 0, 200, false)]);
+
+        let reason = w.block(&who, &w.stop("s1", &t, ""), 100).unwrap();
+
+        assert!(!reason.contains("moved"), "{reason}");
+        assert_eq!(
+            fs::read_to_string(handoffs.join("lh-1/prev.md")).unwrap(),
+            "resumed from"
+        );
+        assert_eq!(
+            fs::read_to_string(handoffs.join("lh-1.md")).unwrap(),
+            "older"
+        );
+    }
+
+    #[test]
     fn a_rotation_that_moves_everything_notes_nothing() {
         let w = World::new();
         let who = member("lh-1", None);
