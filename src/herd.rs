@@ -1686,7 +1686,7 @@ impl QueueFile {
     }
 
     fn low_at(&self) -> i64 {
-        self.low_at.unwrap_or(2 * self.max)
+        self.low_at.unwrap_or(self.max.saturating_mul(2))
     }
 }
 
@@ -3664,6 +3664,23 @@ args = ["--model", "opus"]
             report.ends_with("\n  loopherd feed h  (template t, max 3, low_at 4)"),
             "{report}"
         );
+    }
+
+    #[test]
+    fn herds_saturates_the_default_low_at_of_a_huge_max() {
+        let (report, code) = herds_line(
+            "prompt = \"go\"\n[queue]\ntemplate = \"t\"\nsource = \"echo 1\"\n\
+             max = 5000000000000000000",
+            &[],
+        );
+        assert!(
+            report.ends_with(
+                "\n  loopherd feed h  (template t, max 5000000000000000000, \
+                 low_at 9223372036854775807)"
+            ),
+            "{report}"
+        );
+        assert_eq!(code, 0);
     }
 
     #[test]
