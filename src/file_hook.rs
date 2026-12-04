@@ -157,13 +157,11 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let link = cwd.path().join("env");
         std::os::unix::fs::symlink("/proc/self/environ", &link).unwrap();
+        let climb = "../".repeat(cwd.path().components().count());
         for path in [
             link.display().to_string(),
             "env".to_string(),
-            format!(
-                "{}/../../../../../../proc/self/environ",
-                cwd.path().display()
-            ),
+            format!("{}/{climb}proc/self/environ", cwd.path().display()),
             "/proc/self/root/proc/self/environ".to_string(),
             "/proc/1/../self/environ".to_string(),
             "~/../../proc/self/environ".to_string(),
@@ -196,6 +194,39 @@ mod tests {
 
         assert!(refusal_in(&read("x", cwd.path())).is_some());
         assert!(refusal_in(&read(hop.to_str().unwrap(), cwd.path())).is_some());
+    }
+
+    #[test]
+    fn a_parent_dir_linked_into_proc_is_refused() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/proc/self/task/999999999", cwd.path().join("dir")).unwrap();
+
+        assert!(refusal_in(&read("dir/environ", cwd.path())).is_some());
+    }
+
+    #[test]
+    fn a_relative_link_climbing_into_proc_is_refused() {
+        let cwd = tempfile::tempdir().unwrap();
+        let sub = cwd.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        // The target climbs from where sub really is, past any linked TMPDIR.
+        let climb = "../".repeat(std::fs::canonicalize(&sub).unwrap().components().count());
+        let target = format!("{climb}proc/self/task/999999999/environ");
+        std::os::unix::fs::symlink(target, sub.join("x")).unwrap();
+
+        assert!(refusal_in(&read("sub/x", cwd.path())).is_some());
+    }
+
+    #[test]
+    fn dot_dot_after_a_link_climbs_from_its_target() {
+        let cwd = tempfile::tempdir().unwrap();
+        // Deep enough that the path as text stays in the temp dir.
+        std::fs::create_dir_all(cwd.path().join("a/b/c")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/a/b", cwd.path().join("a/b/c/l")).unwrap();
+
+        let reason = refusal_in(&read("a/b/c/l/../../../proc/self/environ", cwd.path()));
+
+        assert!(reason.is_some());
     }
 
     #[test]

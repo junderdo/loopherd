@@ -52,3 +52,19 @@ fn a_read_outside_proc_prints_nothing() {
     assert!(out.status.success(), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
 }
+
+#[test]
+fn a_read_through_a_parent_dir_linked_into_proc_is_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    // In the reading Claude, /proc/self is Claude, whose thread this names.
+    std::os::unix::fs::symlink("/proc/self/task/999999999", dir.path().join("t")).unwrap();
+    let out = file_hook(serde_json::json!({
+        "tool_name": "Read",
+        "tool_input": {"file_path": "t/environ"},
+        "cwd": dir.path(),
+    }));
+
+    assert!(out.status.success(), "{out:?}");
+    let decision: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
+}
