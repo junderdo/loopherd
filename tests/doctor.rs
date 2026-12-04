@@ -13,7 +13,8 @@ const LOOPHERD: &str = env!("CARGO_BIN_EXE_loopherd");
 /// Every template init offers, so `herd upgrade` doesn't offer the herd them.
 const GRILL: &str = "[template.grill]\nparams = []\nattended = true\nprompt = \"grill\"\n\
                      [template.wayfinding]\nparams = []\nprompt = \"answer\"\n\
-                     [template.grill-batch]\nparams = []\nprompt = \"batch\"\n";
+                     [template.grill-batch]\nparams = []\nprompt = \"batch\"\n\
+                     [template.groom]\nparams = []\nslot = false\nprompt = \"groom\"\n";
 
 struct Sandbox {
     dir: tempfile::TempDir,
