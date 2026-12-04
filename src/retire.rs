@@ -1176,6 +1176,68 @@ mod tests {
     }
 
     #[test]
+    fn close_of_a_focused_attended_member_whose_shepherd_runs_elsewhere_never_focuses_its_pane_id()
+    {
+        for return_pane_focuses in [true, false] {
+            let state = tempfile::tempdir().unwrap();
+            let place = crate::shepherd_resume::Place {
+                pane: "w7:p7".into(),
+                socket: "/run/other/herdr.sock".into(),
+                process: Process {
+                    pid: 4242,
+                    start: 7,
+                },
+            };
+            crate::shepherd_resume::record(state.path(), &place, None, "s1", halloween_noon())
+                .unwrap();
+            let mut procs = FakeProcs::default();
+            procs.add(4242, CLAUDE, 1, 7);
+            // This herdr has its own w7:p7, so focusing the shepherd's pane id would succeed.
+            let mut herdr = FakeHerdr::new(&[("w1", "loopherd")])
+                .with_live_agent(Some("lead"), None, "w8:p8")
+                .with_live_agent(None, None, "w7:p7");
+            if !return_pane_focuses {
+                herdr.fail_focus_of = Some("w8:p8".into());
+            }
+            let mut ledger = attended_member(&herdr, Some("w8:p8"));
+            let pane = ledger.0["a"].pane_id.clone();
+            herdr.focus(&pane).unwrap();
+
+            let mut out = vec![];
+            retire_and_close(
+                &herdr,
+                &procs,
+                &mut ledger,
+                &Guard::new(crate::herd::Paths::under(state.path()), None),
+                "a",
+                halloween_noon(),
+                Outcome::Retired,
+                Path::new("/nonexistent/reports"),
+                None,
+                None,
+                &mut out,
+            )
+            .unwrap();
+
+            if return_pane_focuses {
+                assert_eq!(herdr.focused(), [pane, "w8:p8".to_string()]);
+                assert!(out.contains(&"focused w8:p8".to_string()), "{out:?}");
+            } else {
+                assert_eq!(herdr.focused(), [pane]);
+                let warning = out
+                    .iter()
+                    .find(|l| l.starts_with("warning: left focus to herdr"))
+                    .unwrap_or_else(|| panic!("{out:?}"));
+                assert!(
+                    warning.contains("the shepherd runs outside this herdr, in pane w7:p7"),
+                    "{warning}"
+                );
+                assert!(warning.contains("focus w8:p8"), "{warning}");
+            }
+        }
+    }
+
+    #[test]
     fn close_of_a_focused_attended_member_with_no_shepherd_focuses_its_return_pane() {
         let herdr =
             FakeHerdr::new(&[("w1", "loopherd")]).with_live_agent(Some("lead"), None, "w8:p8");
