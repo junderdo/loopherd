@@ -134,6 +134,7 @@ case "$*" in
     [ ! -e '{stub_dir}/version-fails' ] || exit 1
     cat '{stub_dir}/version' 2>/dev/null || echo 'herdr 0.9.5' ;;
   "plugin list --plugin loopherd --json")
+    [ ! -t 0 ] || echo "listed reading the terminal" >> '{stub_dir}/list-stdin'
     [ ! -e '{stub_dir}/list-fails' ] || exit 1
     cat '{stub_dir}/list.json' 2>/dev/null || echo '{{"id":"cli:plugin","result":{{"plugins":[],"type":"plugin_list"}}}}' ;;
   "plugin install"* | "plugin update"*)
@@ -813,6 +814,40 @@ fn with_herdr_plugin_runs_herdr_under_a_timeout() {
         runs.iter()
             .any(|r| r.starts_with("timeout ") && r.ends_with(&format!("{INSTALL} --yes"))),
         "{runs:?}"
+    );
+}
+
+#[test]
+fn herdrs_plugin_list_is_killed_if_it_outlives_its_timeout() {
+    let sandbox = Sandbox::new();
+
+    sandbox.install(&["--with-herdr-plugin"]);
+
+    let runs = sandbox.timed_out_runs();
+    assert!(
+        runs.iter()
+            .any(|r| r == "timeout -k 5 10 herdr plugin list --plugin loopherd --json"),
+        "{runs:?}"
+    );
+}
+
+#[test]
+fn on_a_terminal_herdrs_plugin_list_never_reads_the_terminal() {
+    let sandbox = Sandbox::new();
+
+    let Some(_) = sandbox.on_terminal("y") else {
+        return;
+    };
+
+    assert!(
+        sandbox
+            .herdr_calls()
+            .iter()
+            .any(|c| c.starts_with("herdr plugin list"))
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.stub.join("list-stdin")).unwrap_or_default(),
+        ""
     );
 }
 
