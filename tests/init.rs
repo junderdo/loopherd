@@ -1194,6 +1194,25 @@ fn a_plain_auth_status_that_exits_0_without_a_login_is_refused_with_ghs_own_outp
 }
 
 #[test]
+fn a_plain_auth_status_naming_only_an_empty_login_is_refused_with_ghs_own_error() {
+    let fixture = Fixture::new(&[]);
+    fixture.gh_json(
+        "auth-plain.err",
+        "github.com\n  X github.com: api call failed: HTTP 401: Bad credentials\n  \
+         \u{2713} Logged in to github.com as  (keyring)\n",
+    );
+    fixture.gh_json("auth-plain.status", "1");
+
+    assert_refused(
+        &fixture,
+        &fixture.init(&[]),
+        "loopherd init: gh auth status --hostname github.com: github.com\n  \
+         X github.com: api call failed: HTTP 401: Bad credentials\n  \
+         \u{2713} Logged in to github.com as  (keyring)\n",
+    );
+}
+
+#[test]
 fn the_plain_auth_status_fallback_without_a_login_passes_on_ghs_advice() {
     let fixture = Fixture::new(&[]);
     fixture.gh_json(
