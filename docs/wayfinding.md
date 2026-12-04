@@ -195,6 +195,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D186](decisions/D186.md) | Amends D124, D142. A broker re-execs with the environment it was started with, so no credentials outlive a herd leaving the guard; restart waiters are double-forked so no zombie outlives a move; the probe-to-exec gap after D142's dev/ino check is accepted (LH-490). |
 | [D187](decisions/D187.md) | Amends D140. A watch records a close only on herdr's `pane_not_found`, probing the pane it last saw the member live in; the merge-alert skip goes by the branch's newest record in the herd, so a worker reusing a retired grill's branch is alerted; closing a pane and exiting its shell fire one event each, so they don't race (LH-487). |
 | [D188](decisions/D188.md) | Amends D55. On `<herd> drained` a lead writes its handoff and reports `--kind handoff` before its done, without restarting; on `all drained` the shepherd writes its own handoff before telling the human; after `loopherd resume` the shepherd restarts a drained lead onto its handoff (LH-515). |
+| [D189](decisions/D189.md) | Amends D89 and D100. A lead's settings deny its file tools the entries of its worktree's `.claude` that the sandbox already mounts read-only (settings files, agents, skills, commands, hooks, workflows); under `auto`, only a classifier would otherwise gate them. Not all of `.claude`, since an Edit deny also binds Bash and would leave a refreshed checkout stale (LH-518). |
 
 ## Emerging model
 
