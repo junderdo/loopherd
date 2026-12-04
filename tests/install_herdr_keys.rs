@@ -518,3 +518,26 @@ fn install_then_remove_restores_a_file_without_a_final_newline_when_one_key_is_t
 
     assert_eq!(sandbox.read_config(), humans);
 }
+
+#[test]
+fn remove_from_a_config_converted_to_crlf_after_install_restores_it() {
+    let sandbox = Sandbox::new();
+    sandbox.write_config("a = 1\n");
+    sandbox.install(&[]);
+    sandbox.write_config(&sandbox.read_config().replace('\n', "\r\n"));
+
+    sandbox.install(&["--remove"]);
+
+    assert_eq!(sandbox.read_config(), "a = 1\r\n");
+}
+
+#[test]
+fn remove_never_splits_a_crlf_line_break() {
+    let sandbox = Sandbox::new();
+    let entry = "[[keys.command]]\r\nkey = \"prefix+m\"\r\ntype = \"plugin_action\"\r\ncommand = \"loopherd.view\"\r\ndescription = \"loopherd: herd view\"\r\n";
+    sandbox.write_config(&format!("a = 1\r\n{entry}"));
+
+    sandbox.install(&["--remove"]);
+
+    assert_eq!(sandbox.read_config(), "a = 1\r\n");
+}

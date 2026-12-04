@@ -164,8 +164,13 @@ pub fn remove(path: &Path, now: SystemTime) -> Result<Outcome<Removed>> {
         let mut start = line_start(&old, span.start);
         let end = line_end(&old, span.end);
         // The blank line install puts before an entry goes with it; with none, install
-        // added the final newline the file lacked, which goes too when nothing follows.
-        if old[..start].ends_with("\n\n") || (start > 0 && end == new.len()) {
+        // added the final LF the file lacked, which goes too when nothing follows.
+        let before = &old[..start];
+        if before.ends_with("\r\n\r\n") {
+            start -= 2;
+        } else if before.ends_with("\n\n")
+            || (start > 0 && end == new.len() && !before.ends_with("\r\n"))
+        {
             start -= 1;
         }
         new.replace_range(start..end, "");
@@ -180,6 +185,12 @@ pub fn remove(path: &Path, now: SystemTime) -> Result<Outcome<Removed>> {
             steps,
             written: None,
         });
+    }
+    if let Err(e) = Document::parse(new.as_str()) {
+        bail!(
+            "removing the bindings would break {}: {e}; left it unchanged",
+            path.display()
+        );
     }
     Ok(Outcome {
         steps,
