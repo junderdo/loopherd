@@ -429,6 +429,7 @@ pub fn upgrade(
     mut how: Upgrade,
     out: &mut dyn Write,
 ) -> Result<()> {
+    let herd_named = herd.is_some();
     let herds = match herd {
         Some(herd) => vec![herd.to_string()],
         None => names(&paths.herds)?,
@@ -436,6 +437,9 @@ pub fn upgrade(
     let mut backups = Backups::new(how.now);
     for herd in &herds {
         if let Err(invalid) = super::checked(&file_of(&paths.herds, herd)?, paths) {
+            if herd_named {
+                bail!("{herd}: {invalid}");
+            }
             writeln!(out, "{herd}: skipped, {invalid}")?;
             continue;
         }
@@ -549,11 +553,16 @@ fn upgrade_herd(
                 write!(out, "{}", diff.unified_diff().header(&shown, &shown))?;
                 if ask(input, out, "Apply?", true)? {
                     match change {
-                        Change::Herd(change) => {
+                        Change::Herd(_) => {
                             backups.take(&file)?;
-                            edit(paths, herd, |doc| {
-                                change(doc);
-                                Ok(true)
+                            // Worked out again under the lock, so a hand edit
+                            // made while the offer waited is kept.
+                            edit(paths, herd, |doc| match state(migration, doc) {
+                                State::Pending(Change::Herd(change)) => {
+                                    change(doc);
+                                    Ok(true)
+                                }
+                                _ => Ok(false),
                             })?;
                         }
                         Change::Prompt { path, anchored } => {
@@ -791,10 +800,33 @@ impl Backups {
         if self.taken.contains(&file) {
             return Ok(());
         }
+        let backed_up = || format!("back up {}", file.display());
         let stamp = humantime::format_rfc3339_seconds(self.now);
-        let mut name = file.as_os_str().to_owned();
-        name.push(format!(".bak-{stamp}"));
-        fs::copy(&file, &name).with_context(|| format!("back up {}", file.display()))?;
+        // A run in the same second as another adds a suffix, never overwriting its backup.
+        for n in 0.. {
+            let mut name = file.as_os_str().to_owned();
+            name.push(format!(".bak-{stamp}"));
+            if n > 0 {
+                name.push(format!("-{n}"));
+            }
+            let backup = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&name);
+            match backup {
+                Ok(mut backup) => {
+                    let mut original = fs::File::open(&file).with_context(backed_up)?;
+                    std::io::copy(&mut original, &mut backup).with_context(backed_up)?;
+                    let permissions = original.metadata().with_context(backed_up)?.permissions();
+                    backup
+                        .set_permissions(permissions)
+                        .with_context(backed_up)?;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(backed_up),
+            }
+        }
         self.taken.insert(file);
         Ok(())
     }
@@ -1066,6 +1098,113 @@ merge = false # the human merges
         assert_eq!(kept, before);
         assert!(text(&paths).contains("follow_ups_ready = false"));
         assert!(text(&paths).contains("declined = [\"merged-repo\"]"));
+    }
+
+    #[test]
+    fn two_runs_in_one_second_keep_a_backup_of_the_original() {
+        let (_dir, paths) = herds(&LED.replace(
+            "done = \"exit 0\"\n",
+            &format!("done = \"exit 0\"\n{MERGED_BY_HAND}"),
+        ));
+        let original = text(&paths);
+        answered(&paths, Some("h"), "y\nn\n", &[]);
+        answered(&paths, Some("h"), "y\n", &[]);
+        let mut backups: Vec<_> = fs::read_dir(&paths.herds)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(".bak-"))
+            .collect();
+        backups.sort();
+        assert_eq!(
+            backups,
+            [
+                "h.toml.bak-2026-11-24T10:00:00Z",
+                "h.toml.bak-2026-11-24T10:00:00Z-1"
+            ]
+        );
+        let first = fs::read_to_string(paths.herds.join(&backups[0])).unwrap();
+        assert_eq!(first, original);
+    }
+
+    /// Answers `answer` once `meanwhile` has run, as a hand edit made while
+    /// the question waited.
+    struct Meanwhile<F: FnMut()> {
+        meanwhile: Option<F>,
+        answer: &'static [u8],
+    }
+
+    impl<F: FnMut()> std::io::Read for Meanwhile<F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.fill_buf()?.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.answer[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl<F: FnMut()> BufRead for Meanwhile<F> {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if let Some(mut meanwhile) = self.meanwhile.take() {
+                meanwhile();
+            }
+            Ok(self.answer)
+        }
+
+        fn consume(&mut self, n: usize) {
+            self.answer = &self.answer[n..];
+        }
+    }
+
+    #[test]
+    fn a_yes_keeps_a_switch_set_by_hand_while_the_offer_waited() {
+        let (_dir, paths) = herds(LED);
+        let file = paths.herds.join("h.toml");
+        let set_by_hand = LED.replace("merge = false", "follow_ups_ready = true\nmerge = false");
+        let mut input = Meanwhile {
+            meanwhile: Some(|| fs::write(&file, &set_by_hand).unwrap()),
+            answer: b"y\n",
+        };
+        let how = Upgrade {
+            running_leads: &BTreeSet::new(),
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: Some(&mut input),
+            render: &render,
+        };
+        upgrade(&paths, Some("h"), how, &mut vec![]).unwrap();
+        assert_eq!(text(&paths), set_by_hand);
+    }
+
+    fn upgraded(paths: &Paths, herd: Option<&str>) -> Result<String> {
+        let mut input = "\n".as_bytes();
+        let mut out = vec![];
+        let how = Upgrade {
+            running_leads: &BTreeSet::new(),
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: Some(&mut input),
+            render: &render,
+        };
+        upgrade(paths, herd, how, &mut out)?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn a_named_herd_that_is_missing_or_invalid_fails() {
+        let (_dir, paths) = herds(LED);
+        fs::write(
+            paths.herds.join("b.toml"),
+            "repo = \"/r\"\nstalled_after = 0\n",
+        )
+        .unwrap();
+        let missing = upgraded(&paths, Some("nope")).unwrap_err();
+        assert!(
+            format!("{missing:#}").starts_with("nope: invalid nope.toml: "),
+            "{missing:#}"
+        );
+        let invalid = upgraded(&paths, Some("b")).unwrap_err();
+        assert!(
+            format!("{invalid:#}").starts_with("b: invalid b.toml: "),
+            "{invalid:#}"
+        );
     }
 
     #[test]
