@@ -57,6 +57,8 @@ pub struct ReviveRequest {
     pub restart_broker: RestartBroker,
     /// Only start the brokers of alive leads: resume, prompt and note nothing.
     pub brokers_only: bool,
+    /// Sends SIGTERM to a lead's stale watch.
+    pub terminate: fn(u32) -> Result<()>,
 }
 
 /// One line per entry, and whether any entry failed.
@@ -200,6 +202,7 @@ pub fn revive(
         if !req.brokers_only {
             rearm_lead(
                 herdr,
+                procs,
                 req,
                 &record,
                 handoff.as_ref(),
@@ -264,11 +267,8 @@ pub fn revive(
                 .iter()
                 .map(|w| format!("warning {}: {w}", record.name)),
         );
-        revived.failed |= matches!(outcome, Outcome::Failed { .. })
-            || matches!(
-                outcome.rearm(),
-                Some(Rearm::Failed(_) | Rearm::Unchecked(_) | Rearm::SubagentView)
-            );
+        revived.failed |=
+            matches!(outcome, Outcome::Failed { .. }) || outcome.rearm().is_some_and(Rearm::failed);
         revived.lines.push(line);
     }
     Ok(revived)
@@ -403,6 +403,7 @@ pub fn live_handoff(
 /// its session survived a live handoff, or its pane shows a subagent's view.
 fn rearm_lead(
     herdr: &dyn Herdr,
+    procs: &dyn Procs,
     req: &ReviveRequest,
     record: &AgentRecord,
     handoff: Option<&Handoff>,
@@ -437,9 +438,35 @@ fn rearm_lead(
             false
         })
     };
-    *rearm = match crate::watch::lead_watch_running(&req.reports_dir, name) {
+    let running = || crate::watch::lead_watch_running(&req.reports_dir, name);
+    let mut watching = running();
+    let mut stale = None;
+    if let (Ok(true), Some(pane)) = (&watching, pane) {
+        match stale_watch(herdr, procs, req, name, pane) {
+            Ok(Holder::Live) => {}
+            // A probe of the lock, such as the shepherd's watch checking for stalls.
+            Ok(Holder::Unnamed) => watching = running(),
+            Ok(Holder::NotAWatch(pid)) => {
+                *rearm = Rearm::NotAWatch(pid);
+                return;
+            }
+            Ok(Holder::Stale(pid)) if req.dry_run => {
+                stale = Some(pid);
+                watching = Ok(false);
+            }
+            Ok(Holder::Stale(pid)) => match end_watch(procs, req, name, pid) {
+                Ok(signalled) => {
+                    stale = signalled.then_some(pid);
+                    watching = Ok(false);
+                }
+                Err(error) => watching = Err(error),
+            },
+            Err(error) => warnings.push(format!("left its watch alone: {error:#}")),
+        }
+    }
+    let then = match watching {
         Ok(true) => Rearm::WatchRunning,
-        Ok(false) if handed_off(warnings) => Rearm::HandedOff,
+        Ok(false) if stale.is_none() && handed_off(warnings) => Rearm::HandedOff,
         Ok(false) => match pane.map(main_view).transpose() {
             Err(error) if error.is::<ShowsSubagentView>() => Rearm::SubagentView,
             Err(error) if req.dry_run => Rearm::Unchecked(error),
@@ -452,6 +479,94 @@ fn rearm_lead(
         },
         Err(error) => Rearm::Failed(error),
     };
+    *rearm = match stale {
+        Some(pid) => Rearm::StaleWatch {
+            pid,
+            ended: !req.dry_run,
+            then: Box::new(then),
+        },
+        None => then,
+    };
+}
+
+enum Holder {
+    /// Runs in the lead's pane, or revive can't trace it there.
+    Live,
+    /// No one process holds the lock for writing.
+    Unnamed,
+    /// A loopherd watch holding the lead's lock that outlived the Claude that started it.
+    Stale(u32),
+    NotAWatch(u32),
+}
+
+/// Who holds `lead`'s watch lock, judged by whether it runs in `pane` and
+/// runs `loopherd watch`.
+fn stale_watch(
+    herdr: &dyn Herdr,
+    procs: &dyn Procs,
+    req: &ReviveRequest,
+    lead: &str,
+    pane: &str,
+) -> Result<Holder> {
+    let Some(pid) = lock_holder(procs, &req.reports_dir, lead) else {
+        return Ok(Holder::Unnamed);
+    };
+    let Some(shell) = herdr
+        .shell_pid(pane)
+        .with_context(|| format!("can't read pane {pane}'s shell"))?
+    else {
+        return Ok(Holder::Live);
+    };
+    // Whatever runs under the pane's process is its live session's, Claude recognised or not.
+    if pid == shell || crate::process::is_ancestor(procs, shell, pid) {
+        return Ok(Holder::Live);
+    }
+    let is_watch = procs.cmdline(pid).is_some_and(|argv| {
+        let mut args = argv.iter().filter(|a| !a.starts_with('-'));
+        let exe = args.next().map(Path::new).and_then(Path::file_name);
+        exe.is_some_and(|e| e == "loopherd") && args.next().is_some_and(|a| a == "watch")
+    });
+    Ok(match is_watch {
+        true => Holder::Stale(pid),
+        false => Holder::NotAWatch(pid),
+    })
+}
+
+/// The one process holding `lead`'s watch lock for writing, as the system
+/// lists it. Never the PID the watch wrote: a sandboxed watch writes one from
+/// its own namespace, and a stale one can name a reused PID.
+fn lock_holder(procs: &dyn Procs, dir: &Path, lead: &str) -> Option<u32> {
+    let path = crate::watch::lead_lock_path(dir, lead);
+    match procs.flock_writers(&path)?[..] {
+        [pid] => Some(pid),
+        _ => None,
+    }
+}
+
+const STALE_WATCH_EXIT: Duration = Duration::from_secs(5);
+
+/// SIGTERMs `pid` if it still holds `lead`'s lock, and waits for the lock to
+/// free; whether it sent the signal.
+fn end_watch(procs: &dyn Procs, req: &ReviveRequest, lead: &str, pid: u32) -> Result<bool> {
+    let running = || crate::watch::lead_watch_running(&req.reports_dir, lead);
+    if lock_holder(procs, &req.reports_dir, lead) != Some(pid) {
+        if !running()? {
+            return Ok(false);
+        }
+        bail!("its watch lock changed hands while revive checked pid {pid}");
+    }
+    (req.terminate)(pid).with_context(|| format!("can't end stale watch pid {pid}"))?;
+    let deadline = Instant::now() + STALE_WATCH_EXIT;
+    while running()? {
+        if Instant::now() >= deadline {
+            bail!(
+                "stale watch pid {pid} still holds its lock {} after SIGTERM",
+                humantime::format_duration(STALE_WATCH_EXIT)
+            );
+        }
+        std::thread::sleep(req.poll_interval);
+    }
+    Ok(true)
 }
 
 /// Polls until no agent is launch-pending, so revive never races herdr's resume.
@@ -485,6 +600,14 @@ enum Rearm {
     /// Dry run: the pane couldn't be read, so nothing says whether it would be prompted.
     Unchecked(anyhow::Error),
     Failed(anyhow::Error),
+    /// The PID in its watch lock runs something other than `loopherd watch`.
+    NotAWatch(u32),
+    /// Its watch had outlived its Claude; `then` is what followed ending it.
+    StaleWatch {
+        pid: u32,
+        ended: bool,
+        then: Box<Rearm>,
+    },
 }
 
 impl Rearm {
@@ -507,6 +630,29 @@ impl Rearm {
             Rearm::Failed(error) => {
                 format!(" (re-arm failed: {error:#}; run loopherd revive --name {name})")
             }
+            Rearm::NotAWatch(pid) => format!(
+                " (not prompted to re-arm: its watch lock names pid {pid}, \
+                 which isn't a loopherd watch, so revive left it alone)"
+            ),
+            Rearm::StaleWatch { pid, ended, then } => {
+                let did = if *ended { "ended" } else { "would end" };
+                let then = then.suffix(name);
+                let then = then.strip_prefix(" (").and_then(|t| t.strip_suffix(')'));
+                format!(
+                    " ({did} stale watch pid {pid}{})",
+                    then.map_or(String::new(), |t| format!("; {t}"))
+                )
+            }
+        }
+    }
+
+    fn failed(&self) -> bool {
+        match self {
+            Rearm::Failed(_) | Rearm::Unchecked(_) | Rearm::SubagentView | Rearm::NotAWatch(_) => {
+                true
+            }
+            Rearm::StaleWatch { then, .. } => then.failed(),
+            _ => false,
         }
     }
 }
@@ -956,7 +1102,7 @@ mod tests {
     use super::*;
     use crate::herdr::fake::{FakeHerdr, Startup};
     use crate::ledger::{AgentRecord, MemLedger, Process};
-    use crate::process::FakeProcs;
+    use crate::process::{CLAUDE, FakeProcs};
     use crate::sandbox::Unavailable;
     use crate::subagent_view::screens::{SUBAGENT_PICKER, SUBAGENT_PROMPT};
 
@@ -976,6 +1122,7 @@ mod tests {
             broker: |_, _| Ok(false),
             restart_broker: |_, _| Ok(()),
             brokers_only: false,
+            terminate: terminate_watch,
         }
     }
 
@@ -2353,6 +2500,242 @@ mod tests {
             ("alive lead-h w1:p4 (watch running)", 0)
         );
         assert!(herdr.prompts().is_empty());
+    }
+
+    thread_local! {
+        static WATCHES: std::cell::RefCell<Vec<(u32, crate::lock::Lock)>> =
+            const { std::cell::RefCell::new(vec![]) };
+        static TERMINATED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(vec![]) };
+    }
+
+    /// Holds `lead`'s watch lock as watch `pid` would, until [`terminate_watch`] ends it.
+    fn run_watch(dir: &Path, lead: &str, pid: u32) {
+        let path = crate::watch::lead_lock_path(dir, lead);
+        std::fs::write(&path, format!("{pid}\n")).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let lock = crate::lock::Lock::try_take(file).unwrap().unwrap();
+        WATCHES.with_borrow_mut(|w| w.push((pid, lock)));
+    }
+
+    fn terminate_watch(pid: u32) -> Result<()> {
+        TERMINATED.with_borrow_mut(|t| t.push(pid));
+        WATCHES.with_borrow_mut(|w| w.retain(|(held, _)| *held != pid));
+        Ok(())
+    }
+
+    fn terminated() -> Vec<u32> {
+        TERMINATED.with_borrow(Clone::clone)
+    }
+
+    /// herdr server 10 → lead-h's pane shell 20 → its Claude 30, and process
+    /// `pid` under `parent` running `argv` and holding lead-h's lock in `state`.
+    fn lead_pane_with(state: &Path, pid: u32, parent: u32, argv: &[&str]) -> FakeProcs {
+        let mut procs = FakeProcs::pane();
+        procs.add(pid, "/home/u/.local/bin/loopherd", parent, 400);
+        procs.set_cmdline(pid, argv);
+        let lock = crate::watch::lead_lock_path(state, "lead-h");
+        procs.3.insert(lock, vec![pid]);
+        procs
+    }
+
+    /// lead-h alive in pane w1:p1, whose shell is `shell`.
+    fn lead_herdr(shell: Option<u32>) -> FakeHerdr {
+        let herdr = herdr();
+        let pane = herdr.add_tab("w1", "lead-h", Path::new("/tmp"), false);
+        herdr.set_shell_pid(&pane, shell);
+        herdr.with_live_agent(Some("lead-h"), Some("sess-lead-h"), &pane)
+    }
+
+    fn revive_lead(herdr: &FakeHerdr, procs: &FakeProcs, state: &Path) -> (String, i32) {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            reports_dir: state.into(),
+            ..request()
+        };
+        revive(herdr, procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report()
+    }
+
+    #[test]
+    fn a_watch_its_lead_s_claude_outlived_is_ended_and_the_lead_re_armed() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let procs = lead_pane_with(state.path(), 4242, 1, &["loopherd", "watch", "h"]);
+        let (out, code) = revive_lead(&herdr, &procs, state.path());
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; prompted to re-arm its watch)",
+                0
+            )
+        );
+        assert_eq!(terminated(), [4242]);
+        assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_dry_run_says_it_would_end_a_stale_watch_and_signals_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let procs = lead_pane_with(state.path(), 4242, 1, &["loopherd", "watch"]);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            reports_dir: state.path().into(),
+            dry_run: true,
+            ..request()
+        };
+        let (out, _) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+        assert_eq!(
+            out,
+            format!(
+                "alive lead-h w1:p1 (would end stale watch pid 4242; would prompt: {REARM_PROMPT})"
+            )
+        );
+        assert!(terminated().is_empty());
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_watch_under_the_lead_s_live_claude_is_left_alone() {
+        // herdr may give the Claude itself as the pane's process, and a Claude
+        // loopherd doesn't recognise as one still runs in the pane.
+        for (shell, claude) in [(20, CLAUDE), (30, CLAUDE), (20, "/usr/bin/bun")] {
+            let state = tempfile::tempdir().unwrap();
+            run_watch(state.path(), "lead-h", 4242);
+            let herdr = lead_herdr(Some(shell));
+            let mut procs = lead_pane_with(state.path(), 4242, 41, &["loopherd", "watch"]);
+            procs.add(30, claude, 20, 300);
+            procs.add(41, "/bin/bash", 30, 350);
+            let (out, code) = revive_lead(&herdr, &procs, state.path());
+            assert_eq!(
+                (out.as_str(), code),
+                ("alive lead-h w1:p1 (watch running)", 0)
+            );
+            assert!(terminated().is_empty());
+            assert!(herdr.prompts().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_stale_watch_is_named_by_the_lock_s_writer_not_the_pid_it_wrote() {
+        let state = tempfile::tempdir().unwrap();
+        // A sandboxed watch writes its PID from its own namespace.
+        run_watch(state.path(), "lead-h", 4242);
+        let lock = crate::watch::lead_lock_path(state.path(), "lead-h");
+        std::fs::write(lock, "3\n").unwrap();
+        let herdr = lead_herdr(Some(20));
+        let procs = lead_pane_with(state.path(), 4242, 1, &["loopherd", "watch"]);
+        let (out, _) = revive_lead(&herdr, &procs, state.path());
+        assert_eq!(
+            out,
+            "alive lead-h w1:p1 (ended stale watch pid 4242; prompted to re-arm its watch)"
+        );
+        assert_eq!(terminated(), [4242]);
+    }
+
+    #[test]
+    fn a_stale_watch_revive_cant_end_leaves_the_lead_unprompted_and_fails() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let procs = lead_pane_with(state.path(), 4242, 1, &["loopherd", "watch"]);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            reports_dir: state.path().into(),
+            terminate: |_| bail!("Operation not permitted"),
+            ..request()
+        };
+        let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (re-arm failed: can't end stale watch pid 4242: \
+                 Operation not permitted; run loopherd revive --name lead-h)",
+                1
+            )
+        );
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_lock_holder_that_is_not_a_loopherd_watch_is_left_alone() {
+        for argv in [&["sleep", "600"][..], &["loopherd", "status"]] {
+            let state = tempfile::tempdir().unwrap();
+            run_watch(state.path(), "lead-h", 4242);
+            let herdr = lead_herdr(Some(20));
+            let procs = lead_pane_with(state.path(), 4242, 1, argv);
+            let (out, code) = revive_lead(&herdr, &procs, state.path());
+            assert_eq!(
+                (out.as_str(), code),
+                (
+                    "alive lead-h w1:p1 (not prompted to re-arm: its watch lock names pid 4242, \
+                     which isn't a loopherd watch, so revive left it alone)",
+                    1
+                )
+            );
+            assert!(terminated().is_empty());
+            assert!(herdr.prompts().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_lock_held_only_by_a_read_only_probe_is_not_a_watch_to_end() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let mut procs = lead_pane_with(state.path(), 4242, 1, &["loopherd", "watch"]);
+        let lock = crate::watch::lead_lock_path(state.path(), "lead-h");
+        procs.3.insert(lock, vec![]);
+        let (out, code) = revive_lead(&herdr, &procs, state.path());
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p1 (watch running)", 0)
+        );
+        assert!(terminated().is_empty());
+    }
+
+    #[test]
+    fn a_stale_watch_ended_at_a_live_handoff_still_gets_its_lead_prompted() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = alive_lead_herdr();
+        let mut procs = shell_under(&herdr, 1, 150);
+        herdr.set_shell_pid("w1:p1", Some(25));
+        procs.add(25, "/bin/bash", 1, 150);
+        procs.add(4242, "/home/u/.local/bin/loopherd", 1, 400);
+        procs.set_cmdline(4242, &["loopherd", "watch"]);
+        let lock = crate::watch::lead_lock_path(state.path(), "lead-h");
+        procs.3.insert(lock, vec![4242]);
+
+        let out = run_startup(&herdr, &procs, lead("lead-h", cwd.path()), state.path());
+
+        assert_eq!(
+            out,
+            "alive lead-h w1:p1 (ended stale watch pid 4242; prompted to re-arm its watch)"
+        );
+        assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_held_lock_whose_holder_cant_be_traced_is_left_alone() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(None);
+        let procs = lead_pane_with(state.path(), 4242, 1, &["loopherd", "watch"]);
+        let (out, _) = revive_lead(&herdr, &procs, state.path());
+        assert_eq!(out, "alive lead-h w1:p1 (watch running)");
+        assert!(terminated().is_empty());
     }
 
     #[test]
