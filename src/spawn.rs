@@ -50,6 +50,11 @@ pub enum Checkout {
     Branch(String),
     /// A worktree at this slug's path, detached at origin's default branch.
     Detached(String),
+    /// A worktree [`Checkout::ensured`] already checked out, used as is.
+    Ensured {
+        path: PathBuf,
+        branch: Option<String>,
+    },
 }
 
 impl Checkout {
@@ -57,13 +62,24 @@ impl Checkout {
         match self {
             Checkout::Branch(branch) => Some(branch),
             Checkout::Detached(_) => None,
+            Checkout::Ensured { branch, .. } => branch.as_deref(),
         }
     }
 
-    pub fn ensure(&self, repo: &Path) -> Result<PathBuf> {
+    /// Checks the worktree out now, so a spawn of it reads no remote and
+    /// moves nothing between a caller's checks of the worktree and its launch.
+    pub fn ensured(&self, repo: &Path) -> Result<Checkout> {
+        Ok(Checkout::Ensured {
+            path: self.ensure(repo)?,
+            branch: self.branch().map(str::to_string),
+        })
+    }
+
+    fn ensure(&self, repo: &Path) -> Result<PathBuf> {
         match self {
             Checkout::Branch(branch) => ensure_worktree(repo, branch),
             Checkout::Detached(slug) => ensure_detached_worktree(repo, slug),
+            Checkout::Ensured { path, .. } => Ok(path.clone()),
         }
     }
 
@@ -71,6 +87,7 @@ impl Checkout {
         match self {
             Checkout::Branch(branch) => planned_worktree(repo, branch),
             Checkout::Detached(slug) => Ok(worktree_path(repo, slug)),
+            Checkout::Ensured { path, .. } => Ok(path.clone()),
         }
     }
 }

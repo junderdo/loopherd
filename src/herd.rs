@@ -2727,6 +2727,26 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn a_sandboxed_detached_member_asks_origin_for_its_worktree_once() {
+        let one_ensure = {
+            let root = tempfile::tempdir().unwrap();
+            let repo = crate::worktree::testing::repo_with_origin(root.path());
+            let calls = crate::worktree::testing::count_origin_calls(root.path(), &repo);
+            crate::worktree::ensure_detached_worktree(&repo, "x").unwrap();
+            calls()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let calls = crate::worktree::testing::count_origin_calls(root.path(), &repo);
+        let herd = detached_herd(&repo) + "[worker]\nsandbox = \"require\"\n";
+        let config = Config::with(&[("prs", &herd)]);
+
+        add_ok(&config, &request("prs", "pr", &["7"]));
+
+        assert_eq!(calls(), one_ensure);
+    }
+
+    #[test]
     fn a_detached_member_starts_at_origins_current_default_not_a_stale_origin_head() {
         let root = tempfile::tempdir().unwrap();
         let repo = crate::worktree::testing::repo_with_origin(root.path());

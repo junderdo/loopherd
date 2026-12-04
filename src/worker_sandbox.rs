@@ -624,7 +624,8 @@ pub fn spawn(
     // A branch checked out in the main checkout plans the main checkout itself.
     // A retired worker's Claude may still run on the files `prepare` rewrites.
     crate::spawn::ensure_name_free(herdr, &req.name).context("name")?;
-    let fresh = checkout_before_prepare(herdr, paths, req, &member, inherited_workspace)?;
+    let mut req = req.clone();
+    let fresh = checkout_before_prepare(herdr, paths, &mut req, &member, inherited_workspace)?;
     let launch = match prepare(paths, &req.name, &member, ArgsFrom::Fresh, probe) {
         Ok(launch) => launch,
         // A retry would reuse the worktree and branch as they are, not as origin then has them.
@@ -635,7 +636,6 @@ pub fn spawn(
             });
         }
     };
-    let mut req = req.clone();
     req.claude_args.extend(launch.args());
     let spawned = match crate::spawn::spawn(herdr, ledger, &req, inherited_workspace) {
         Ok(spawned) => spawned,
@@ -701,11 +701,12 @@ impl Fresh {
 }
 
 /// Checks out a sandboxed worker's worktree, after spawn's own refusals and
-/// those of its args and MCP servers, so `prepare` reads its project settings.
+/// those of its args and MCP servers, so `prepare` reads its project settings,
+/// and points `req` at it as checked out.
 fn checkout_before_prepare(
     herdr: &dyn Herdr,
     paths: &Paths,
-    req: &SpawnRequest,
+    req: &mut SpawnRequest,
     member: &Member,
     inherited_workspace: Option<&str>,
 ) -> Result<Option<Fresh>> {
@@ -734,7 +735,7 @@ fn checkout_before_prepare(
         _ => None,
     };
     let fresh = !planned.exists();
-    checkout.ensure(&req.repo).context("worktree")?;
+    req.worktree = Some(checkout.ensured(&req.repo).context("worktree")?);
     Ok(fresh.then(|| Fresh {
         dir: planned.clone(),
         branch,
