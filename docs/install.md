@@ -133,8 +133,9 @@ and the plugin is missing or older than the one it ships, and from source
 asking. Updating needs herdr 0.9.4; on an older herdr, or when an update
 leaves the version where it was, the installer prints the reinstall to run
 by hand. A release install pins the plugin to the release's tag, and moves
-an older plugin to the new tag by reinstalling it. Or by hand, from a
-release or from `main`:
+an older plugin to the new tag by installing over it; a failed or
+declined install leaves the old one. Or by hand, from a release or from
+`main`:
 
 ```bash
 herdr plugin install junderdo/loopherd/herdr-plugin --ref vX.Y.Z

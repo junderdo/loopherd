@@ -73,7 +73,8 @@ offer_herdr_plugin() {
   local verb=install question="Install loopherd's herdr plugin ($herdr_plugin_source)?"
   local run=(herdr plugin install "$herdr_plugin_source")
   if [[ -n "$version" && -n "$at_ref" ]]; then
-    # update refetches the ref herdr installed from, never the new tag.
+    # update refetches the ref herdr installed from, never the new tag; an
+    # install over a GitHub plugin replaces it, and a failed one leaves it.
     verb=reinstall question="Reinstall loopherd's herdr plugin at $release (installed $version, $from $ours)?"
     run+=(--ref "$release")
   elif [[ -n "$version" ]]; then
@@ -94,36 +95,41 @@ offer_herdr_plugin() {
     # Asked nothing, so herdr mustn't stop to confirm its own preview either.
     run+=(--yes)
   fi
-  herdr_plugin_timed=
+  local timed=
   # Unless Ctrl-C can reach herdr, a hung clone or wedged server mustn't hang the
   # install; when it can, timeout(1) would swallow it, even with stdin redirected.
   if ! herdr_plugin_in_foreground && command -v timeout >/dev/null; then
-    herdr_plugin_timed=1
+    timed=1
+    run=(timeout "$herdr_plugin_timeout" "${run[@]}")
   fi
   local status=0
-  if [[ "$verb" == reinstall ]]; then
-    run_herdr_plugin_step herdr plugin uninstall loopherd || status=$?
-    ((status != 0)) || herdr_plugin_installed=
-  fi
-  ((status != 0)) || run_herdr_plugin_step "${run[@]}" || status=$?
-  if [[ -n "$herdr_plugin_timed" ]] && ((status == 124)); then
+  "${run[@]}" || status=$?
+  if [[ -n "$timed" ]] && ((status == 124)); then
     echo "install: herdr plugin $verb timed out after ${herdr_plugin_timeout}s; the rest of the install is unaffected" >&2
   elif ((status != 0)); then
     echo "install: herdr plugin $verb failed; the rest of the install is unaffected" >&2
   else
     herdr_plugin_installed=1
-    [[ "$verb" != update ]] || say_updated_herdr_plugin "$version" "$ours" "$from"
+    case $verb in
+      update) say_updated_herdr_plugin "$version" "$ours" "$from" ;;
+      reinstall) say_reinstalled_herdr_plugin "$version" "$release" ;;
+    esac
     return 0
   fi
-  [[ "$verb" != reinstall ]] || echo "install: reinstall it by hand: $herdr_plugin_reinstall" >&2
+  [[ "$verb" != reinstall ]] ||
+    echo "install: loopherd's herdr plugin is left at $version; to move it to $release: herdr plugin install $herdr_plugin_source --ref $release" >&2
 }
 
-# Usage: run_herdr_plugin_step <command...>; under timeout(1) when herdr_plugin_timed is set.
-run_herdr_plugin_step() {
-  if [[ -n "$herdr_plugin_timed" ]]; then
-    timeout "$herdr_plugin_timeout" "$@"
-  else
-    "$@"
+# Usage: say_reinstalled_herdr_plugin <the version before> <the release tag>
+say_reinstalled_herdr_plugin() {
+  local listed now before=$1 release=$2
+  listed=$(list_herdr_plugin) || return 0
+  IFS=$'\x1f' read -r now _ <<<"$listed"
+  # herdr exits 0 when its own install preview is declined.
+  if [[ "$now" == "$before" ]]; then
+    echo "loopherd's herdr plugin is still $before; to move it to $release: herdr plugin install $herdr_plugin_source --ref $release"
+  elif [[ -n "$now" ]]; then
+    echo "loopherd's herdr plugin is now $now"
   fi
 }
 
