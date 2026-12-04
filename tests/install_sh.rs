@@ -995,6 +995,31 @@ fn on_a_terminal_an_update_offers_nothing_and_plays_no_splash() {
 }
 
 #[test]
+fn an_update_says_once_that_it_offers_nothing() {
+    let release = Release::new("Linux", "x86_64");
+
+    let out = release.install(&[UPDATING]);
+
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let line = "install: LOOPHERD_UPDATE=1 is set, so this updates without offering the extras; unset it for a fresh install's offers";
+    assert_eq!(said.matches(line).count(), 1, "{said}");
+}
+
+#[test]
+fn a_fresh_install_says_nothing_about_updating() {
+    let release = Release::new("Linux", "x86_64");
+
+    let out = release.install(&[NO_SPLASH]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("LOOPHERD_UPDATE"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn an_update_refreshes_the_agent_types_loopherd_installed_and_names_the_skills_update() {
     let release = Release::new("Linux", "x86_64");
     release.agents_and_skills_installed();
