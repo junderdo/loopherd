@@ -1756,20 +1756,27 @@ fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: setsid is async-signal-safe. A session of its own outlives the
-    // calling Claude's shells and their hangups.
+    // SAFETY: fork, _exit and setsid are async-signal-safe. The waiter is the
+    // grandchild, so init reaps it: a broker's re-exec would end a reaping thread.
+    // A session of its own outlives the calling Claude's shells and their hangups.
     unsafe {
-        command.pre_exec(|| match libc::setsid() {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
+        command.pre_exec(|| {
+            match libc::fork() {
+                -1 => return Err(std::io::Error::last_os_error()),
+                0 => {}
+                _ => libc::_exit(0),
+            }
+            match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
         });
     }
     let mut child = command
         .spawn()
         .with_context(|| format!("start {} restart-wait", exe.display()))?;
     drop(file);
-    // A broker outlives its waiters; reaping each leaves no zombie behind.
-    std::thread::spawn(move || child.wait());
+    child.wait().context("reap the restart waiter's parent")?;
     Ok(())
 }
 

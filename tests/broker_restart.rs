@@ -1017,3 +1017,64 @@ fn a_move_after_the_herd_left_the_credentials_guard_leaves_no_credentials_in_the
         );
     }
 }
+
+/// Children of `pid` left as zombies.
+fn zombies_of(pid: u32) -> Vec<u32> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|child| {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{child}/stat")) else {
+                return false;
+            };
+            let mut fields = stat[stat.rfind(')').unwrap() + 1..].split_whitespace();
+            let state = fields.next();
+            let parent = fields.next().and_then(|p| p.parse::<u32>().ok());
+            state == Some("Z") && parent == Some(pid)
+        })
+        .collect()
+}
+
+#[test]
+fn a_restart_waiter_spawned_before_a_move_is_reaped_once_it_exits() {
+    let world = World::new();
+    let handoff = world
+        .root
+        .path()
+        .join("state/loopherd/handoffs/lead-k/handoff.md");
+    fs::create_dir_all(handoff.parent().unwrap()).unwrap();
+    fs::write(&handoff, "## State\n").unwrap();
+    let installed = world.install();
+    let broker = world.broker_from(&installed);
+    world.wait_until_runs(file_id(&installed));
+    let claim = world
+        .root
+        .path()
+        .join("state/loopherd/restarts/lead-k.waiter.lock");
+    let reported = world.run(Some("w1:p1"), &["report", "--kind", "handoff", "at step 3"]);
+    assert!(reported.status.success(), "{reported:?}");
+    let restart = world.run(Some("w1:p1"), &["restart", "--self"]);
+    assert!(restart.status.success(), "{restart:?}");
+    assert!(held(&File::open(&claim).unwrap()));
+
+    world.install();
+    let reinstalled = file_id(&installed);
+    assert_eq!(world.read_as_lead(), "served\n");
+    world.wait_until_runs(reinstalled);
+    fs::remove_file(&handoff).unwrap();
+    let given_up = Instant::now() + Duration::from_secs(10);
+    while held(&File::open(&claim).unwrap()) {
+        assert!(Instant::now() < given_up, "the waiter never exited");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let given_up = Instant::now() + Duration::from_secs(2);
+    while !zombies_of(broker.pid()).is_empty() {
+        assert!(
+            Instant::now() < given_up,
+            "the broker left {:?} unreaped",
+            zombies_of(broker.pid())
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
