@@ -6741,101 +6741,136 @@ fn an_unknown_with_is_refused_before_anything_is_written() {
 
 #[test]
 fn on_a_terminal_init_asks_for_a_groom_template_and_enter_adds_it() {
-    let fixture = Fixture::new(&["acme"]);
+    for tracker in TRACKERS {
+        let fixture = Fixture::new(&["acme"]);
 
-    let out = fixture.init_on_terminal(&[], "\n");
+        let out = fixture.init_on_terminal(tracker, "acme/widgets");
 
-    assert_ok(&out);
-    let shown = text(&out.stdout);
-    assert!(
-        shown.contains(
-            "Add a groom template, to triage unready tasks when the herd runs low? [Y/n]: "
-        ),
-        "{shown}"
-    );
-    assert!(shown.contains("  groom   yes\r\n"), "{shown}");
-    assert_eq!(groom(&fixture)["slot"].as_bool(), Some(false));
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(
+            shown.contains(
+                "Add a groom template, to triage unready tasks when the herd runs low? [Y/n]: "
+            ),
+            "{tracker:?}: {shown}"
+        );
+        assert!(shown.contains("  groom   yes\r\n"), "{tracker:?}: {shown}");
+        assert_eq!(
+            groom(&fixture)["slot"].as_bool(),
+            Some(false),
+            "{tracker:?}"
+        );
+    }
 }
 
 #[test]
 fn on_a_terminal_answering_no_to_groom_writes_none() {
-    let fixture = Fixture::new(&["acme"]);
-    let typed = [
-        "", "",  // repo, herd name
-        "",  // tracker
-        "",  // owner/name
-        "",  // max
-        "",  // lead
-        "",  // merge_guard
-        "",  // context_limit
-        "",  // gh account
-        "",  // default branch
-        "n", // groom
-        "",  // wayfinding
-        "",  // grill-batch
-        "",  // confirm
-    ];
+    for tracker in TRACKERS {
+        let fixture = Fixture::new(&["acme"]);
 
-    let out = fixture.on_terminal(&["--check", "cargo test"], &(typed.join("\n") + "\n"));
+        let typed = [
+            "",
+            "",             // repo, herd name
+            "acme/widgets", // GitHub repo
+            "",             // max
+            "",             // lead
+            "",             // merge_guard
+            "",             // context_limit
+            "",             // gh account
+            "",             // default branch
+            "n",            // groom
+            "",             // wayfinding
+            "",             // grill-batch, or confirm
+            "",             // confirm
+        ];
 
-    assert_ok(&out);
-    assert!(
-        text(&out.stdout).contains("  groom   no\r\n"),
-        "{}",
-        text(&out.stdout)
-    );
-    assert!(herd_toml(&fixture)["template"].get("groom").is_none());
+        let out = fixture.on_terminal(
+            &[&["--check", "cargo test"], tracker].concat(),
+            &(typed.join("\n") + "\n"),
+        );
+
+        assert_ok(&out);
+        assert!(
+            text(&out.stdout).contains("  groom   no\r\n"),
+            "{tracker:?}: {}",
+            text(&out.stdout)
+        );
+        assert!(
+            herd_toml(&fixture)["template"].get("groom").is_none(),
+            "{tracker:?}"
+        );
+    }
 }
 
 #[test]
 fn on_a_terminal_with_groom_answers_the_question() {
-    let fixture = Fixture::new(&["acme"]);
+    for tracker in TRACKERS {
+        let fixture = Fixture::new(&["acme"]);
 
-    let out = fixture.init_on_terminal(&["--with", "groom"], "\n");
+        let out =
+            fixture.init_on_terminal(&[tracker, &["--with", "groom"]].concat(), "acme/widgets");
 
-    assert_ok(&out);
-    assert!(
-        !text(&out.stdout).contains("Add a groom template"),
-        "{}",
-        text(&out.stdout)
-    );
-    assert!(herd_toml(&fixture)["template"].get("groom").is_some());
+        assert_ok(&out);
+        assert!(
+            !text(&out.stdout).contains("Add a groom template"),
+            "{tracker:?}: {}",
+            text(&out.stdout)
+        );
+        assert!(
+            herd_toml(&fixture)["template"].get("groom").is_some(),
+            "{tracker:?}"
+        );
+    }
 }
 
 #[test]
 fn diff_reads_a_groom_template_back_and_shows_its_drift() {
-    let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&["--with", "groom"]));
-    assert_ok(&fixture.init(&["--diff"]));
-    let herd_file = fixture.herds().join("widgets.toml");
-    let edited = fs::read_to_string(&herd_file)
-        .unwrap()
-        .replace("worktree = \"groom-{herd}\"\n", "worktree = \"g\"\n");
-    fs::write(&herd_file, &edited).unwrap();
+    for tracker in TRACKERS {
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(&[tracker, &["--with", "groom"]].concat()));
+        assert_ok(&fixture.init(&["--diff"]));
+        let herd_file = fixture.herds().join("widgets.toml");
+        let edited = fs::read_to_string(&herd_file)
+            .unwrap()
+            .replace("worktree = \"groom-{herd}\"\n", "worktree = \"g\"\n");
+        fs::write(&herd_file, &edited).unwrap();
 
-    let out = fixture.init(&["--diff"]);
+        let out = fixture.init(&["--diff"]);
 
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    assert!(
-        text(&out.stdout).contains("\n-worktree = \"g\"\n+worktree = \"groom-{herd}\"\n"),
-        "{}",
-        text(&out.stdout)
-    );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{tracker:?}: {}",
+            text(&out.stderr)
+        );
+        assert!(
+            text(&out.stdout).contains("\n-worktree = \"g\"\n+worktree = \"groom-{herd}\"\n"),
+            "{tracker:?}: {}",
+            text(&out.stdout)
+        );
+    }
 }
 
 #[test]
 fn diff_with_groom_shows_the_groom_template_init_would_add() {
-    let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&[]));
+    for tracker in TRACKERS {
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(tracker));
 
-    let out = fixture.init(&["--diff", "--with", "groom"]);
+        let out = fixture.init(&["--diff", "--with", "groom"]);
 
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    assert!(
-        text(&out.stdout).contains("\n+[template.groom]\n"),
-        "{}",
-        text(&out.stdout)
-    );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{tracker:?}: {}",
+            text(&out.stderr)
+        );
+        assert!(
+            text(&out.stdout).contains("\n+[template.groom]\n"),
+            "{tracker:?}: {}",
+            text(&out.stdout)
+        );
+    }
 }
 
 /// The local groom prompt's mark-ready line for `path`, with the prefix and
