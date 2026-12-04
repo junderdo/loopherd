@@ -3843,6 +3843,22 @@ mod tests {
             !found.iter().any(|p| p.contains("sandbox repo")),
             "{found:?}"
         );
+
+        // A pinned base too long for its commands' temp dir opens the pinned OS one too.
+        let long = "/srv/a-claude-code-temp-dir-too-long-for-commands";
+        let os = m.dir.path().display().to_string();
+        std::fs::write(
+            &settings,
+            format!(r#"{{"env": {{"CLAUDE_CODE_TMPDIR": {long:?}, "TMPDIR": {os:?}}}}}"#),
+        )
+        .unwrap();
+        let found = problems(&m, &herdr());
+        assert!(
+            found.contains(&format!(
+                "warning herd h sandbox repo: {exposed}; fix: move its repo out of it"
+            )),
+            "{found:?}"
+        );
     }
 
     #[test]

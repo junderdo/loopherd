@@ -352,6 +352,28 @@ mod tests {
             (setup, paths)
         }
 
+        /// [`Setup::with_lead`] in the OS temp dir's `claude-<uid>`, with paths whose
+        /// `CLAUDE_CODE_TMPDIR` is too long for sandboxed commands' temp dir.
+        fn in_os_temp_dir_beside_a_long_claude_one(lead: &str) -> (Setup, Paths) {
+            let dir = tempfile::tempdir().unwrap();
+            let long = dir
+                .path()
+                .join("a-claude-code-temp-dir-too-long-for-commands");
+            let os = dir.path().join("os");
+            let env = crate::test_fakes::fake_env(&[
+                ("CLAUDE_CODE_TMPDIR", long.as_path()),
+                ("TMPDIR", os.as_path()),
+            ]);
+            let root = os.join(crate::test_fakes::claude_uid_dir());
+            fs::create_dir_all(&root).unwrap();
+            let setup = Setup::at(dir, root, lead);
+            let paths = Paths {
+                env,
+                ..setup.paths()
+            };
+            (setup, paths)
+        }
+
         fn at(dir: tempfile::TempDir, root: PathBuf, lead: &str) -> Setup {
             let repo = testing::repo_with_origin(&root);
             fs::create_dir_all(root.join("config/herds")).unwrap();
@@ -1878,6 +1900,48 @@ mod tests {
         );
         assert!(herdr.tabs().is_empty());
         assert_left_nothing(&setup);
+    }
+
+    #[test]
+    fn a_long_claude_temp_dir_also_judges_the_os_one_its_commands_get_and_pins_it() {
+        let (setup, paths) = Setup::in_os_temp_dir_beside_a_long_claude_one(PROMPT);
+
+        let err = lead(
+            &herdr(),
+            &mut MemLedger::default(),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap_err();
+
+        assert!(format!("{err:#}").contains(&exposed(&setup)), "{err:#}");
+        assert_left_nothing(&setup);
+
+        let (setup, paths) =
+            Setup::in_os_temp_dir_beside_a_long_claude_one("prompt = \"go\"\nsandbox = \"prefer\"");
+        run(
+            &herdr(),
+            &mut MemLedger::default(),
+            &paths,
+            &request(&[]),
+            false,
+            Some("w1"),
+        )
+        .unwrap();
+        let settings: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(setup.root.join("config/sandbox/lead-h.json")).unwrap(),
+        )
+        .unwrap();
+        let os = setup.root.parent().unwrap();
+        let long = os.with_file_name("a-claude-code-temp-dir-too-long-for-commands");
+        assert_eq!(
+            settings["env"],
+            serde_json::json!({
+                "CLAUDE_CODE_TMPDIR": long.display().to_string(),
+                "TMPDIR": os.display().to_string(),
+            })
+        );
     }
 
     #[test]
