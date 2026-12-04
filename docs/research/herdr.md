@@ -386,7 +386,10 @@ Checked 2026-11-19 against herdr 0.9.5 on the `loopherd-dev` server through
   ratio staying with the slot, and focuses `a`, bringing its workspace and
   tab forward. A swap herdr doesn't make still succeeds, answering
   `.result.swap.changed: false` and a `reason` (`same_pane`, `not_found`,
-  `cross_tab`). `pane move` within one tab changes nothing. `agent focus`
+  `cross_tab`). `pane move` within one tab changes nothing. A move out of a
+  zoomed tab answers `.result.move_result.changed: false` with `reason:
+  zoomed_tab`; `--new-tab` labels the new tab with a number, and a move that
+  empties a tab closes it (checked on the dev session, LH-485). `agent focus`
   refuses a pane with no agent; `pane neighbor --pane p --direction d`
   answers `.result.neighbor.neighbor_pane_id`, and `pane focus --pane p
   --direction d` focuses that neighbor. The socket's `pane.focus` with

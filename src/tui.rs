@@ -127,7 +127,13 @@ pub fn serve(request: Request, herdr: &dyn Herdr, ledger: &dyn Ledger, dirs: &Di
 /// Switches the shepherd and the view to the other layout and saves it.
 fn switch_layout(herdr: &dyn Herdr, dirs: &Dirs) -> Result<Switch> {
     let from = crate::config::view_layout(&dirs.config).0;
-    let switched = shepherd_pane::switch_layout(herdr, dirs.view_pane.as_ref(), from)?;
+    let switched = shepherd_pane::switch_layout(
+        herdr,
+        &crate::process::ProcFs,
+        &dirs.state,
+        dirs.view_pane.as_ref(),
+        from,
+    )?;
     if let Switch::Switched(to) = &switched {
         crate::config::set(&dirs.config, "view.layout", to.name())
             .with_context(|| format!("switched to {}, but saving it failed", to.name()))?;
@@ -4417,13 +4423,15 @@ max = 3
         );
         assert!(herdr.started().is_empty());
         assert!(herdr.focused().is_empty());
+        assert_eq!(herdr.tabs().len(), 1);
         assert!(!app.quit());
     }
 
     #[test]
     fn v_with_no_shepherd_in_the_views_tab_changes_nothing_and_says_why() {
         let (ledger, now) = (ledger(), Instant::now());
-        let herdr = herdr().with_live_agent(Some("shepherd"), None, "w1:p9");
+        let herdr = herdr().with_live_agent(Some("shepherd"), None, "w1:p1");
+        herdr.add_tab("w1", "shepherd", std::path::Path::new("/repo"), true);
         let view = herdr.add_tab("w1", "view", std::path::Path::new("/repo"), true);
         let state = tempfile::tempdir().unwrap();
         let config = state.path().join("config.toml");
@@ -4445,12 +4453,13 @@ max = 3
         let (ledger, now) = (ledger(), Instant::now());
         let state = tempfile::tempdir().unwrap();
         let (mut herdr, dirs) = beside_shepherd(state.path(), "");
-        herdr.fail_dock = true;
+        herdr.unmoved = Some((2, "not_found".into()));
         let mut app = app(&herdr, &ledger, now);
 
         let shown = press_layout(&mut app, &herdr, &ledger, &dirs);
 
-        assert!(shown.contains("dock failed"), "{shown}");
+        assert!(shown.contains("back beside"), "{shown}");
+        assert!(shown.contains("s focuses it"), "{shown}");
         assert_eq!(std::fs::read_to_string(&dirs.config).unwrap(), "");
         assert!(!app.quit());
     }
