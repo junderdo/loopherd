@@ -2618,6 +2618,36 @@ mod tests {
     }
 
     #[test]
+    fn a_herdr_stop_and_restart_writes_nothing_to_the_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, mut herdr) = working_pair();
+        herdr.resume_settles_after = None;
+        let req = Request {
+            timeout: Some(Duration::from_secs(10)),
+            ..EVERY
+        };
+        let mut clock = steps(|poll| match poll {
+            1 => {
+                herdr.set_unreachable(true);
+                herdr.remove_agent("lh-1");
+                herdr.remove_agent("lh-2");
+            }
+            3 => {
+                herdr.set_unreachable(false);
+                herdr.resume_agent("lh-1", "s1", "w9:p1");
+                herdr.resume_agent("lh-2", "s2", "w9:p2");
+            }
+            5 => herdr.settle(),
+            _ => {}
+        });
+        assert_eq!(run(&herdr, &ledger, dir.path(), &req, &mut clock), None);
+        for name in ["lh-1", "lh-2"] {
+            let (entries, _) = crate::report::history(dir.path(), name).unwrap();
+            assert!(entries.is_empty(), "{name}: {entries:?}");
+        }
+    }
+
+    #[test]
     fn a_member_gone_while_herdr_was_down_at_start_does_not_wake_it() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr) = working_pair();
