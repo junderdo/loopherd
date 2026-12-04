@@ -883,6 +883,26 @@ fn on_a_terminal_yes_updates_an_older_herdr_plugin() {
 }
 
 #[test]
+fn an_update_that_leaves_the_version_says_to_reinstall_at_the_release() {
+    let release = Release::new("Linux", "x86_64");
+    release.agents_and_skills_installed();
+    release.herdr_lists_plugin("0.1.1", "github");
+
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+        eprintln!("skipped: needs util-linux script");
+        return;
+    };
+
+    let ours = shipped_plugin_version();
+    assert!(
+        said.contains(&format!(
+            "loopherd's herdr plugin is still 0.1.1 after the update, not this release's {ours}: herdr updates from the ref it installed. For a pinned ref, reinstall it by hand: herdr plugin uninstall loopherd && herdr plugin install junderdo/loopherd/herdr-plugin --ref v0.2.0"
+        )),
+        "{said}"
+    );
+}
+
+#[test]
 fn on_a_terminal_an_older_herdr_plugin_is_left_by_default() {
     let release = Release::new("Linux", "x86_64");
     release.agents_and_skills_installed();
