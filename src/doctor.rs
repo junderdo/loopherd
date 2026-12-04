@@ -1423,23 +1423,25 @@ fn install_hook(install: &Install) -> String {
         Some(_) => crate::shell::quote(&install.running.to_string_lossy()),
         None => "loopherd".to_string(),
     };
-    match install.settings_given {
-        true => format!(
-            "{loopherd} install-hook --settings {}",
-            crate::shell::quote(&install.settings.to_string_lossy())
-        ),
-        false => format!("{loopherd} install-hook"),
+    let mut command = format!("{loopherd} install-hook");
+    if install.settings_given {
+        let settings = install.settings.to_string_lossy();
+        command += &format!(" --settings {}", crate::shell::quote(&settings));
     }
+    if let Some(crate::skill::Layout::Direct(dir)) = &install.skill {
+        command += &format!(
+            " --skills-dir {}",
+            crate::shell::quote(&dir.to_string_lossy())
+        );
+    }
+    command
 }
 
-/// Whether Claude's skills dir links to the skill `install-hook` writes.
+/// Whether the skill `install-hook` writes is there with this binary's
+/// references and, in the linked layout, Claude's skills dir links to it.
 fn skill_check(install: &Install) -> Option<Check> {
     use crate::skill::{Layout, Link};
     let layout = install.skill.as_ref()?;
-    let Layout::Linked { real, link } = layout else {
-        return None;
-    };
-    let at = link.join("loopherd");
     let skill = layout.skill();
     let fix = install_hook(install);
     let skill_dir = skill.parent().expect("the skill sits in a directory");
@@ -1454,21 +1456,31 @@ fn skill_check(install: &Install) -> Option<Check> {
         ));
     }
     let stale = crate::skill::stale_references(skill_dir);
-    Some(match crate::skill::link_state(real, link) {
-        Link::Ours if at.join("SKILL.md").is_file() && !stale.is_empty() => warning(
+    let installed = |found: String| match stale.is_empty() {
+        true => ok("skill", found),
+        false => warning(
             "skill",
             format!(
                 "{} doesn't match this binary's: {}",
                 skill_dir.join("references").display(),
                 stale.join(", ")
             ),
-            fix,
+            fix.clone(),
         ),
-        Link::Ours if at.join("SKILL.md").is_file() => ok(
-            "skill",
-            format!("{} links to {}", at.display(), skill.display()),
-        ),
-        Link::Ours => warning("skill", format!("no {}", skill.display()), fix),
+    };
+    let no_skill = || warning("skill", format!("no {}", skill.display()), fix.clone());
+    let Layout::Linked { real, link } = layout else {
+        return Some(match skill.is_file() {
+            true => installed(format!("{} is installed", skill.display())),
+            false => no_skill(),
+        });
+    };
+    let at = link.join("loopherd");
+    Some(match crate::skill::link_state(real, link) {
+        Link::Ours if at.join("SKILL.md").is_file() => {
+            installed(format!("{} links to {}", at.display(), skill.display()))
+        }
+        Link::Ours => no_skill(),
         Link::Missing => warning("skill", format!("no {}", at.display()), fix),
         Link::OldCopy => warning("skill", format!("{} isn't a symlink", at.display()), fix),
         Link::Foreign(why) => warning(
@@ -2035,6 +2047,74 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("loopherd install-hook"), "{warning}");
+    }
+
+    fn direct(m: &mut Machine) -> PathBuf {
+        let skills = m.dir.path().join("my-skills");
+        let layout = crate::skill::Layout::Direct(skills.clone());
+        crate::skill::install(&layout).unwrap();
+        m.install.skill = Some(layout);
+        skills
+    }
+
+    #[test]
+    fn a_skills_dir_install_is_ok_when_its_skill_and_references_match() {
+        let mut m = machine(&ALL);
+        direct(&mut m);
+
+        let (out, code) = run(&m, &herdr());
+
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("skill"), "{out}");
+    }
+
+    #[test]
+    fn a_skills_dir_install_with_stale_references_warns_naming_its_skills_dir() {
+        let mut m = machine(&ALL);
+        let skills = direct(&mut m);
+        let references = skills.join("loopherd/references");
+        std::fs::write(references.join("tour.md"), "an older tour").unwrap();
+
+        let warning = skill_warning(&m);
+
+        assert!(
+            warning.contains(&format!(
+                "{} doesn't match this binary's: tour.md",
+                references.display()
+            )),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(&format!(
+                "loopherd install-hook --skills-dir {}",
+                crate::shell::quote(&skills.to_string_lossy())
+            )),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_skills_dir_without_the_skill_warns_naming_its_skills_dir() {
+        let mut m = machine(&ALL);
+        let skills = direct(&mut m);
+        std::fs::remove_file(skills.join("loopherd/SKILL.md")).unwrap();
+
+        let warning = skill_warning(&m);
+
+        assert!(
+            warning.contains(&format!(
+                "no {}",
+                skills.join("loopherd/SKILL.md").display()
+            )),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(&format!(
+                "loopherd install-hook --skills-dir {}",
+                crate::shell::quote(&skills.to_string_lossy())
+            )),
+            "{warning}"
+        );
     }
 
     #[test]
