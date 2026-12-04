@@ -488,7 +488,7 @@ impl App {
             Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
                 .areas(body);
         match self.detail(now) {
-            Some(detail) if list.width >= tables => {
+            Some(detail) if tables > 0 && list.width >= tables => {
                 self.draw_panels(frame.buffer_mut(), list, panels, None);
                 self.draw_detail(frame.buffer_mut(), side, detail);
             }
@@ -608,6 +608,7 @@ impl App {
         }
         let mut top = 0u16;
         let mut selected_line = 0;
+        let mut detail_top = 0;
         let mut detail_bottom = 0;
         for item in &stack {
             match item {
@@ -616,10 +617,19 @@ impl App {
                         selected_line = top.saturating_add(1 + i as u16);
                     }
                 }
-                Stacked::Detail(..) => detail_bottom = top.saturating_add(item.height()),
+                Stacked::Detail(..) => {
+                    detail_top = top;
+                    detail_bottom = top.saturating_add(item.height());
+                }
             }
             top = top.saturating_add(item.height());
         }
+        // A detail whose first text line no scroll could show mustn't push the herd's title off.
+        let detail_bottom =
+            match detail_top.saturating_add(1) < selected_line.saturating_add(body.height) {
+                true => detail_bottom,
+                false => 0,
+            };
         let scroll = (selected_line + 1)
             .max(detail_bottom)
             .saturating_sub(body.height)
@@ -3389,6 +3399,72 @@ max = 3
         );
         assert!(body[2].starts_with("╰─"), "{cramped:#?}");
         assert!(body[3].starts_with("╭ c "), "{cramped:#?}");
+    }
+
+    #[test]
+    fn with_only_strays_listed_the_detail_stacks_under_them_at_full_width() {
+        let herdr = FakeHerdr::new(&[("w1", "main")]).with_raw_agent(agent(
+            None,
+            "w1:pa",
+            AgentStatus::Idle,
+        ));
+        let (ledger, now) = (MemLedger::default(), Instant::now());
+        let mut app = app(&herdr, &ledger, now);
+        press(&mut app, &[KeyCode::Char('x')], &herdr, &ledger);
+
+        let terminal = render_at(&app, now, 40, 16);
+        let shown = text(&terminal);
+        assert!(
+            shown
+                .iter()
+                .any(|l| l.contains("w1:pa") && l.contains("/src/elsewhere")),
+            "the stray row is whole: {shown:#?}"
+        );
+        assert_eq!(pos(&terminal, "╭ stray ").0, 1, "{shown:#?}");
+        assert!(
+            shown.contains(&"cwd /src/elsewhere".to_string()),
+            "{shown:#?}"
+        );
+    }
+
+    #[test]
+    fn a_stacked_detail_too_far_below_to_show_scrolls_no_further_than_without_one() {
+        let mut ledger = MemLedger::default();
+        for i in 0..30 {
+            let e = entry(&format!("m{i:02}"), Some("big"));
+            ledger.0.insert(e.name.clone(), e);
+        }
+        let (herdr, now) = (FakeHerdr::new(&[("w1", "main")]), Instant::now());
+        let root = config_dir(&[("big", "repo = \"/r\"\n")], None);
+        let app = app_in(root.path(), &herdr, &ledger, now);
+
+        let shown = text(&render_at(&app, now, 72, 24));
+        assert!(shown[2].starts_with("╭ big "), "{shown:#?}");
+        assert!(shown[3].starts_with("NAME "), "{shown:#?}");
+        assert!(shown[4].contains(" m00 "), "{shown:#?}");
+    }
+
+    #[test]
+    fn the_list_scrolls_for_a_stacked_detail_only_once_a_line_past_its_border_would_show() {
+        let mut ledger = MemLedger::default();
+        for i in 0..10 {
+            let e = entry(&format!("m{i:02}"), Some("big"));
+            ledger.0.insert(e.name.clone(), e);
+        }
+        let (herdr, now) = (FakeHerdr::new(&[("w1", "main")]), Instant::now());
+        let root = config_dir(&[("big", "repo = \"/r\"\n")], None);
+        let app = app_in(root.path(), &herdr, &ledger, now);
+
+        let border_only = text(&render_at(&app, now, 72, 31));
+        assert!(border_only[2].starts_with("╭ big "), "{border_only:#?}");
+
+        let one_line = text(&render_at(&app, now, 72, 32));
+        assert!(one_line[2].contains(" m00 "), "{one_line:#?}");
+        let detail = one_line
+            .iter()
+            .position(|l| l.starts_with("╭ m00 "))
+            .unwrap_or_else(|| panic!("{one_line:#?}"));
+        assert!(!one_line[detail + 1].is_empty(), "{one_line:#?}");
     }
 
     fn post_at(dir: &std::path::Path, name: &str, at: &str, body: Body) {
