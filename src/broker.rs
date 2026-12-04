@@ -2159,12 +2159,14 @@ pub fn reexec(
 ) -> anyhow::Error {
     use std::os::unix::process::CommandExt;
     let probed = FileId::of(exe);
-    if let Err(e) = probe(exe, lead) {
-        return e;
-    }
+    let checked = probe(exe, lead);
+    // Compared first: a check that failed judged a file no longer installed.
     let Some(file) = probed.filter(|&file| FileId::of(exe) == Some(file)) else {
         return ChangedDuringCheck(exe.to_path_buf()).into();
     };
+    if let Err(e) = checked {
+        return e;
+    }
     let fd = lock.as_raw_fd();
     // SAFETY: fcntl only changes close-on-exec on a descriptor `lock` keeps open.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
