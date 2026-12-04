@@ -70,11 +70,9 @@ up `settings.json` first), runs `loopherd setup`, and finishes with
 `loopherd doctor`. It takes no options: it asks about each extra (agent
 types, skills, the herdr plugin, herdr key bindings) as it installs, and
 with no terminal it installs loopherd and its hooks and skips the extras.
-Pin a release with `LOOPHERD_VERSION=v0.2.1` in front of `sh`; a release
-whose installer took flags needs its own, from
-`https://github.com/junderdo/loopherd/releases/download/<tag>/install.sh`, to
-use them. Unattended installs of the extras go through `scripts/install`'s
-flags. Update with
+Unattended installs of the extras go through `scripts/install`'s flags,
+from a checkout. Pin a release with `LOOPHERD_VERSION=v0.2.1` in front of
+`sh`. Update with
 `loopherd update` (0.2.1 or later).
 
 From source (needs `git`, [Rust](https://rustup.rs/) and
