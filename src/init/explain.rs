@@ -2,6 +2,8 @@
 //! above its prompt on a terminal. Kept here so every caller asking a
 //! question shows the same text.
 
+use super::tracker::Kind;
+
 pub const REPO: &str = "\
 The checkout the herd's members branch from and push to.
 Change it to set up a herd for a repo other than the one you're in.";
@@ -14,9 +16,20 @@ pub const TRACKER: &str = "\
 Where the herd finds issues to work: GitHub, markdown files in the repo, or
 another tracker you describe. Pick the one this repo already uses.";
 
-pub const GITHUB: &str = "\
-The GitHub repo the herd makes labels on and checks for merged pull requests.
-Change it when origin is a fork or a host alias rather than that repo.";
+pub fn github(tracker: Kind) -> &'static str {
+    match tracker {
+        Kind::GitHub => {
+            "\
+The GitHub repo the herd reads issues from, makes labels on and checks for
+merged pull requests. Give the repo the issues live in, not a fork."
+        }
+        Kind::Local | Kind::Other => {
+            "\
+The GitHub repo workers open pull requests on, so the herd sees them merge.
+Give it if PRs go to GitHub; with none, after_merge never runs for members."
+        }
+    }
+}
 
 pub const CHECKS: &str = "\
 Commands each worker runs before calling its work done; all must pass.
@@ -59,12 +72,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_github_repo_explanation_for_a_local_tracker_is_about_pull_requests_not_issues() {
+        let text = github(Kind::Local);
+        assert!(text.contains("pull requests"), "{text}");
+        assert!(text.contains("Give it if"), "{text}");
+        assert!(!text.contains("labels"), "{text}");
+        assert!(!text.contains("origin"), "{text}");
+        assert_eq!(text, github(Kind::Other));
+    }
+
+    #[test]
+    fn the_github_repo_explanation_for_a_github_tracker_names_issues_and_labels() {
+        let text = github(Kind::GitHub);
+        assert!(text.contains("reads issues from"), "{text}");
+        assert!(text.contains("labels"), "{text}");
+    }
+
+    #[test]
     fn each_explanation_is_one_or_two_lines_of_at_most_80_columns() {
         for text in [
             REPO,
             HERD_NAME,
             TRACKER,
-            GITHUB,
+            github(Kind::GitHub),
+            github(Kind::Local),
             CHECKS,
             MAX,
             LEAD,

@@ -501,7 +501,7 @@ fn settle(
         _ if req.no_github || (recorded_no_github && req.github.is_none()) => None,
         (Err(_), tracker::Kind::Local | tracker::Kind::Other) => ask.value(
             "GitHub repo (owner/name); Enter for none",
-            explain::GITHUB,
+            explain::github(tracker.kind),
             req.github,
             Some(recorded_github.unwrap_or("")),
             "",
@@ -510,7 +510,7 @@ fn settle(
         (Ok(origin), tracker::Kind::Local) if ask.terminal && req.gh_account.is_none() => ask
             .value(
                 &format!("GitHub repo (owner/name, origin is {origin}); Enter for none"),
-                explain::GITHUB,
+                explain::github(tracker.kind),
                 req.github,
                 Some(""),
                 "",
@@ -520,7 +520,7 @@ fn settle(
         _ => Some(
             ask.value(
                 "GitHub repo (owner/name)",
-                explain::GITHUB,
+                explain::github(tracker.kind),
                 req.github,
                 recorded_github.or(origin.as_ref().ok().map(String::as_str)),
                 &origin
