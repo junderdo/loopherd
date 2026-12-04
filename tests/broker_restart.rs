@@ -918,3 +918,102 @@ fn a_non_executable_loopherd_earlier_on_path_doesnt_stop_the_broker_following() 
     world.wait_until_runs(reinstalled);
     assert!(notes(&world).is_empty(), "{:?}", notes(&world));
 }
+
+/// What credentials a guarded lead's broker sets, as `credentials::lead_env` and `broker::lead_env` do.
+const CREDENTIALS_VARIABLES: [&str; 5] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "SSH_AUTH_SOCK",
+    "GIT_CONFIG_COUNT",
+    "GIT_SSH_COMMAND",
+];
+
+impl World {
+    /// Makes herd k guard merges by credentials, with its key, token and
+    /// ssh Host block in place and a repo whose origin is on github.com.
+    fn guard_by_credentials(&self) {
+        let repo = self.root.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["remote", "add", "origin", "git@github.com:o/r.git"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let config = self.config();
+        fs::create_dir_all(config.join("herds")).unwrap();
+        fs::write(
+            config.join("herds/k.toml"),
+            format!(
+                "repo = \"{}\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        let key = config.join("credentials/k.key");
+        fs::create_dir_all(key.parent().unwrap()).unwrap();
+        fs::write(&key, "key").unwrap();
+        fs::write(config.join("credentials/k.token"), "the-token\n").unwrap();
+        fs::create_dir_all(config.join("ssh")).unwrap();
+        fs::write(
+            config.join("ssh/config"),
+            format!(
+                "Host loopherd-k\n  HostName github.com\n  User git\n  IdentityFile \"{}\"\n  \
+                 IdentitiesOnly yes\n  IdentityAgent none\n",
+                key.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A loopherd that appends the environment of each broker it serves as to `seen`, then runs this build.
+    fn env_recording_install(&self, seen: &Path) -> std::path::PathBuf {
+        let wrapper = self.root.path().join("recording");
+        executable(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = broker ] && [ $# -eq 2 ]; then env >> {seen}; fi\n\
+                 exec {dev_build} \"$@\"\n",
+                seen = seen.display(),
+                dev_build = env!("CARGO_BIN_EXE_loopherd"),
+            ),
+        );
+        wrapper
+    }
+}
+
+#[test]
+fn a_move_after_the_herd_left_the_credentials_guard_leaves_no_credentials_in_the_new_broker() {
+    let world = World::new();
+    world.guard_by_credentials();
+    let installed = world.install();
+    let mut loopherd = world.loopherd_at(&installed, None, &[]);
+    for name in CREDENTIALS_VARIABLES {
+        loopherd.env_remove(name);
+    }
+    let _broker = Broker::start(loopherd, &world.config(), "lead-k", "k");
+    world.wait_until_runs(file_id(&installed));
+
+    fs::write(world.config().join("herds/k.toml"), "repo = \"/\"\n").unwrap();
+    let seen = world.root.path().join("seen");
+    world.install_from(&world.env_recording_install(&seen));
+    assert_eq!(world.read_as_lead(), "served\n");
+    world.wait_until_runs(file_id(Path::new(env!("CARGO_BIN_EXE_loopherd"))));
+
+    let seen = fs::read_to_string(&seen).unwrap();
+    for name in CREDENTIALS_VARIABLES.iter().chain(&["GIT_CONFIG_KEY_0"]) {
+        assert!(
+            !seen.lines().any(|l| l.starts_with(&format!("{name}="))),
+            "{name} survived the move:\n{seen}"
+        );
+    }
+}

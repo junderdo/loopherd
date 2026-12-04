@@ -1786,6 +1786,11 @@ fn run_broker(lead: &str, check: bool) -> Result<i32> {
         return Ok(0);
     }
     env.push((broker::BROKER_ENV.into(), lead.into()));
+    // A move hands on this, not its herd's credentials, which the new image sets afresh.
+    let outer_env: Vec<_> = env
+        .iter()
+        .map(|(name, _)| (name.clone(), std::env::var_os(name)))
+        .collect();
     for (name, value) in env {
         // SAFETY: the broker has started no threads yet.
         unsafe { std::env::set_var(name, value) };
@@ -1801,7 +1806,7 @@ fn run_broker(lead: &str, check: bool) -> Result<i32> {
         prs: &github::GhCli::default(),
         follow: Some(broker::Follow {
             installed: &|| installed_as(&origin.as_ref()?.path),
-            reexec: &broker::reexec,
+            reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
             every: Duration::from_secs(1),
             moved_onto: origin.as_ref().and_then(|o| o.moved_onto),
         }),
