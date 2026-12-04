@@ -624,11 +624,12 @@ impl App {
             }
             top = top.saturating_add(item.height());
         }
-        // A detail no scroll could bring into view mustn't push the herd's title off.
-        let detail_bottom = match detail_top < selected_line.saturating_add(body.height) {
-            true => detail_bottom,
-            false => 0,
-        };
+        // A detail whose first text line no scroll could show mustn't push the herd's title off.
+        let detail_bottom =
+            match detail_top.saturating_add(1) < selected_line.saturating_add(body.height) {
+                true => detail_bottom,
+                false => 0,
+            };
         let scroll = (selected_line + 1)
             .max(detail_bottom)
             .saturating_sub(body.height)
@@ -3441,6 +3442,29 @@ max = 3
         assert!(shown[2].starts_with("╭ big "), "{shown:#?}");
         assert!(shown[3].starts_with("NAME "), "{shown:#?}");
         assert!(shown[4].contains(" m00 "), "{shown:#?}");
+    }
+
+    #[test]
+    fn the_list_scrolls_for_a_stacked_detail_only_once_a_line_past_its_border_would_show() {
+        let mut ledger = MemLedger::default();
+        for i in 0..10 {
+            let e = entry(&format!("m{i:02}"), Some("big"));
+            ledger.0.insert(e.name.clone(), e);
+        }
+        let (herdr, now) = (FakeHerdr::new(&[("w1", "main")]), Instant::now());
+        let root = config_dir(&[("big", "repo = \"/r\"\n")], None);
+        let app = app_in(root.path(), &herdr, &ledger, now);
+
+        let border_only = text(&render_at(&app, now, 72, 31));
+        assert!(border_only[2].starts_with("╭ big "), "{border_only:#?}");
+
+        let one_line = text(&render_at(&app, now, 72, 32));
+        assert!(one_line[2].contains(" m00 "), "{one_line:#?}");
+        let detail = one_line
+            .iter()
+            .position(|l| l.starts_with("╭ m00 "))
+            .unwrap_or_else(|| panic!("{one_line:#?}"));
+        assert!(!one_line[detail + 1].is_empty(), "{one_line:#?}");
     }
 
     fn post_at(dir: &std::path::Path, name: &str, at: &str, body: Body) {
