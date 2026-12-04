@@ -24,7 +24,9 @@ whether herdr's startup hook also resumes members (alive leads' brokers
 start either way). Last, unless --remove, it runs
 `loopherd doctor` (against --settings when given), whose failures don't
 fail the install.
-Other arguments go to `loopherd install-hook`.
+Other arguments go to `loopherd install-hook`. --remove takes out the
+hooks and skill but still installs the binary, so it still records the
+source install for `loopherd update`.
 
   scripts/install                      hooks in ~/.claude/settings.json, skill in ~/.agents/skills linked from ~/.claude/skills
   scripts/install --settings <file>    hooks in <file>, skill in .agents/skills beside it linked from skills/
@@ -176,9 +178,19 @@ if [[ -z "$settings" ]]; then
   record=$(printf 'kind = "source"\ncheckout = "%s"' "${checkout//\"/\\\"}")
 fi
 write_record() {
-  mkdir -p "$config"
-  { printf '%s\n' "$record"; [[ -z "$1" ]] || printf '%s\n' "$1"; } >"$config/install.toml.tmp"
-  mv -f "$config/install.toml.tmp" "$config/install.toml"
+  {
+    mkdir -p "$config" &&
+      { printf '%s\n' "$record"; [[ -z "$1" ]] || printf '%s\n' "$1"; } >"$config/install.toml.tmp" &&
+      mv -f "$config/install.toml.tmp" "$config/install.toml"
+  } && return
+  # An older record left behind would have update act on the wrong install.
+  rm -f "$config/install.toml" 2>/dev/null || :
+  if [[ -e "$config/install.toml" ]]; then
+    echo "install: couldn't record the install in $config/install.toml, which still names an earlier install that loopherd update would act on; fix the permissions on $config and run scripts/install again" >&2
+  else
+    echo "install: couldn't record the install in $config/install.toml; loopherd update will refuse" >&2
+  fi
+  record= # so the commit's write after the hooks doesn't warn again
 }
 # The binary is now this checkout's build, so a failure below mustn't leave update on another path.
 # A commit recorded for this checkout stays, so update retries the install.

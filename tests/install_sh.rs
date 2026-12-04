@@ -293,6 +293,101 @@ fn a_failed_install_from_github_records_nothing() {
 }
 
 #[test]
+fn a_failed_install_hook_from_github_records_nothing() {
+    let release = Release::new("Linux", "x86_64");
+    release.serve_github();
+    release.exits("install-hook", 1);
+    let out = release.install(&[("LOOPHERD_RELEASE_BASE", "")]);
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(!release.record().exists());
+}
+
+#[test]
+fn a_record_it_cant_write_is_warned_about_and_the_install_finishes() {
+    let release = Release::new("Linux", "x86_64");
+    release.serve_github();
+    let config = release.dir.path().join("config");
+    fs::write(&config, "a file where the config dir should be").unwrap();
+    let out = release.install(&[
+        ("LOOPHERD_RELEASE_BASE", ""),
+        ("LOOPHERD_CONFIG_DIR", config.to_str().unwrap()),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!(
+            "couldn't record the install in {}/install.toml; loopherd update will refuse",
+            config.display()
+        )),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(
+        release.log(),
+        "v0.2.0 install-hook\nv0.2.0 setup\nv0.2.0 doctor\n"
+    );
+}
+
+#[test]
+fn a_read_only_config_dir_keeps_its_old_record_and_the_warning_says_update_would_act_on_it() {
+    // Root writes past file modes, so the config dir can't be made read-only to it.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let release = Release::new("Linux", "x86_64");
+    release.serve_github();
+    let config = release.dir.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    let old = "kind = \"source\"\ncheckout = \"/src/loopherd\"\n";
+    fs::write(config.join("install.toml"), old).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = release.install(&[
+        ("LOOPHERD_RELEASE_BASE", ""),
+        ("LOOPHERD_CONFIG_DIR", config.to_str().unwrap()),
+    ]);
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(
+        fs::read_to_string(config.join("install.toml")).unwrap(),
+        old
+    );
+    let said = text(&out);
+    assert!(
+        said.contains(&format!(
+            "couldn't record the install in {}/install.toml, which still names an earlier install \
+             that loopherd update would act on; fix the permissions on {} and run this installer again",
+            config.display(),
+            config.display()
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("loopherd update will refuse"), "{said}");
+}
+
+#[test]
+fn a_record_it_cant_write_over_is_removed_so_update_refuses() {
+    let release = Release::new("Linux", "x86_64");
+    release.serve_github();
+    let config = release.dir.path().join("config");
+    fs::create_dir_all(config.join("install.toml.tmp")).unwrap();
+    fs::write(
+        config.join("install.toml"),
+        "kind = \"release\"\ntag = \"v0.3.0\"\n",
+    )
+    .unwrap();
+    let out = release.install(&[
+        ("LOOPHERD_RELEASE_BASE", ""),
+        ("LOOPHERD_CONFIG_DIR", config.to_str().unwrap()),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(!config.join("install.toml").exists());
+    assert!(
+        text(&out).contains("loopherd update will refuse"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[test]
 fn prints_a_failing_doctor_last_and_still_succeeds() {
     let release = Release::new("Linux", "x86_64");
     let out = release.install(&[]);
