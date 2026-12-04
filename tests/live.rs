@@ -1619,14 +1619,29 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
     }
 }
 
-/// Whether some process holds the flock on `file`, probed without blocking.
-fn flock_held(file: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let Ok(file) = std::fs::File::open(file) else {
-        return false;
+/// The pids `/proc/locks` lists holding a flock on `file`; reading it never takes the lock.
+fn flock_holders(file: &Path) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(file) else {
+        return Vec::new();
     };
-    // SAFETY: flock takes no pointers; the fd outlives the call.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+    let id = format!(
+        "{:02x}:{:02x}:{}",
+        libc::major(meta.dev()),
+        libc::minor(meta.dev()),
+        meta.ino()
+    );
+    let locks = std::fs::read_to_string("/proc/locks").unwrap();
+    locks
+        .lines()
+        .filter(|line| !line.contains("->"))
+        .filter_map(
+            |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+                [_, "FLOCK", _, _, pid, at, ..] if at == id => pid.parse().ok(),
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 #[test]
@@ -1692,11 +1707,15 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
 
-    let watching = || {
-        server.loopherds().into_iter().any(|(pid, _)| {
-            let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            args.split(|b| *b == 0).nth(1) == Some(b"watch".as_slice())
-        })
+    let watch_pid = || {
+        server
+            .loopherds()
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .find(|pid| {
+                let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                args.split(|b| *b == 0).nth(1) == Some(b"watch".as_slice())
+            })
     };
     let wait_until = |what: &str, secs: u64, done: &dyn Fn() -> bool| {
         let given_up = std::time::Instant::now() + std::time::Duration::from_secs(secs);
@@ -1705,11 +1724,17 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
     };
-    wait_until("the lead's watch never started", 180, &watching);
     let lock = state
         .path()
         .join(format!("loopherd/reports/watch-{name}.lock"));
-    assert!(flock_held(&lock), "{}", lock.display());
+    let holding = || watch_pid().is_some_and(|pid| flock_holders(&lock) == [pid]);
+    wait_until("the lead's watch never took its lock", 180, &holding);
+    // Past the watch's 2s poll, so one that picked the wrong Claude has already ended.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(
+        holding(),
+        "the lead's watch ended before its Claude was killed"
+    );
 
     let agent = server
         .herdr()
@@ -1736,9 +1761,9 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
     unsafe { libc::kill(claude as i32, libc::SIGKILL) };
 
     wait_until("the lead's watch outlived its killed Claude", 15, &|| {
-        !watching()
+        watch_pid().is_none()
     });
-    assert!(!flock_held(&lock), "{} is still held", lock.display());
+    assert_eq!(flock_holders(&lock), [] as [u32; 0], "{}", lock.display());
     let out = loopherd()
         .args(["revive", "--name", &name])
         .output()
