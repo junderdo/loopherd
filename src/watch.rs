@@ -15,6 +15,7 @@ use crate::feed::{claimable, claimable_count, run_check, run_in_repo, run_source
 use crate::github::Merges;
 use crate::herd::{self, MemberCheck, MemberChecks, Paths, holds_slot, lead_checks};
 use crate::herd_view::{Member, Options, View};
+use crate::herdr::events::PaneNotFound;
 use crate::herdr::{AgentStatus, Herdr};
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Process};
 use crate::lock::Lock;
@@ -304,15 +305,15 @@ pub fn watch(
         }
         for member in &members {
             if member.gone {
-                // herdr was up for both polls, so a pane it no longer lists was closed.
-                let closed = |pane: &str| herdr.pane(pane).is_err();
-                if let Some(seen_live) = gone.confirm(member, &occupied)
+                // herdr was up for both polls, so a pane it says doesn't exist was closed.
+                let closed = |pane: &str| herdr.pane(pane).is_err_and(|e| e.is::<PaneNotFound>());
+                if let Some((seen_live, pane)) = gone.confirm(member, &occupied)
                     && let Err(e) = record_gone_after(
                         dir,
                         &member.name,
                         SystemTime::now(),
                         seen_live,
-                        closed(&member.pane).then_some(member.pane.as_str()),
+                        closed(&pane).then_some(pane.as_str()),
                     )
                 {
                     let warning = format!("warning: record {} gone: {e:#}", member.name);
@@ -1556,8 +1557,9 @@ fn append(path: &Path, text: &str) -> Result<()> {
 /// no agent at all in its pane.
 #[derive(Default)]
 struct Gone {
-    /// When each member was last seen live.
-    alive: HashMap<String, SystemTime>,
+    /// When and in which pane each member was last seen live. A pane moved
+    /// without the plugin's hook keeps its old id in the ledger.
+    alive: HashMap<String, (SystemTime, String)>,
     missing: HashSet<String>,
 }
 
@@ -1565,20 +1567,26 @@ impl Gone {
     fn seen(&mut self, member: &Member, agents_read: bool) {
         self.missing.remove(&member.name);
         if agents_read {
-            self.alive.insert(member.name.clone(), SystemTime::now());
+            let last = (SystemTime::now(), member.pane.clone());
+            self.alive.insert(member.name.clone(), last);
         }
     }
 
-    /// When `member` was last seen live, on the second poll in a row that
-    /// it is really gone.
-    fn confirm(&mut self, member: &Member, occupied: &HashSet<String>) -> Option<SystemTime> {
-        let seen_live = self.alive.get(&member.name).copied();
-        if seen_live.is_none() || occupied.contains(&member.pane) {
+    /// When and in which pane `member` was last seen live, on the second
+    /// poll in a row that it is really gone.
+    fn confirm(
+        &mut self,
+        member: &Member,
+        occupied: &HashSet<String>,
+    ) -> Option<(SystemTime, String)> {
+        let last = self.alive.get(&member.name).cloned();
+        let held = |pane: &String| occupied.contains(pane) || occupied.contains(&member.pane);
+        if last.as_ref().is_none_or(|(_, pane)| held(pane)) {
             self.missing.remove(&member.name);
             return None;
         }
         (!self.missing.insert(member.name.clone()))
-            .then_some(seen_live)
+            .then_some(last)
             .flatten()
     }
 }
@@ -2607,6 +2615,36 @@ mod tests {
             _ => {}
         });
         assert_eq!(run(&herdr, &ledger, dir.path(), &req, &mut clock), None);
+    }
+
+    #[test]
+    fn a_herdr_stop_and_restart_writes_nothing_to_the_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, mut herdr) = working_pair();
+        herdr.resume_settles_after = None;
+        let req = Request {
+            timeout: Some(Duration::from_secs(10)),
+            ..EVERY
+        };
+        let mut clock = steps(|poll| match poll {
+            1 => {
+                herdr.set_unreachable(true);
+                herdr.remove_agent("lh-1");
+                herdr.remove_agent("lh-2");
+            }
+            3 => {
+                herdr.set_unreachable(false);
+                herdr.resume_agent("lh-1", "s1", "w9:p1");
+                herdr.resume_agent("lh-2", "s2", "w9:p2");
+            }
+            5 => herdr.settle(),
+            _ => {}
+        });
+        assert_eq!(run(&herdr, &ledger, dir.path(), &req, &mut clock), None);
+        for name in ["lh-1", "lh-2"] {
+            let (entries, _) = crate::report::history(dir.path(), name).unwrap();
+            assert!(entries.is_empty(), "{name}: {entries:?}");
+        }
     }
 
     #[test]
@@ -4249,6 +4287,7 @@ mod tests {
             attended: Some(Default::default()),
             branch: Some("pr-7".into()),
             retired: true,
+            retired_at: Some("2026-11-01T09:04:00Z".into()),
             ..member("grill-7", "w9:p7", Some("cards"))
         };
         world.ledger.0.insert(grill.name.clone(), grill);
@@ -4259,6 +4298,54 @@ mod tests {
         world.lead_at(&notifier, &gh, LATER);
 
         assert_eq!(notifier.sent(), [merge_sent(8)]);
+    }
+
+    #[test]
+    fn a_lead_alerts_a_merge_from_a_retired_grills_branch_a_later_worker_took() {
+        let (mut world, notifier, gh) = guarded("", vec![]);
+        let grill = AgentRecord {
+            attended: Some(Default::default()),
+            branch: Some("pr-7".into()),
+            retired: true,
+            retired_at: Some("2026-10-30T00:00:00Z".into()),
+            created: "2026-10-29T00:00:00Z".into(),
+            ..member("grill-7", "w9:p7", Some("cards"))
+        };
+        let worker = AgentRecord {
+            branch: Some("pr-7".into()),
+            created: "2026-10-31T00:00:00Z".into(),
+            ..member("lh-7", "w9:p8", Some("cards"))
+        };
+        for record in [grill, worker] {
+            world.ledger.0.insert(record.name.clone(), record);
+        }
+
+        world.lead_at(&notifier, &gh, FIRST);
+        gh.merged.borrow_mut().push(("2026-11-01T09:05:00Z", 7));
+        world.lead_at(&notifier, &gh, LATER);
+
+        assert_eq!(notifier.sent(), [merge_sent(7)]);
+    }
+
+    #[test]
+    fn a_lead_sends_no_merge_alert_for_a_grill_merged_long_after_it_retired() {
+        let (mut world, notifier, gh) = guarded("", vec![]);
+        let grill = AgentRecord {
+            attended: Some(Default::default()),
+            branch: Some("pr-7".into()),
+            retired: true,
+            retired_at: Some("2026-11-01T09:01:00Z".into()),
+            ..member("grill-7", "w9:p7", Some("cards"))
+        };
+        world.ledger.0.insert(grill.name.clone(), grill);
+
+        for at in [FIRST, LATER, "2026-11-01T09:20:00Z"] {
+            world.lead_at(&notifier, &gh, at);
+        }
+        gh.merged.borrow_mut().push(("2026-11-01T09:30:00Z", 7));
+        world.lead_at(&notifier, &gh, "2026-11-01T09:30:30Z");
+
+        assert_eq!(notifier.sent(), Vec::<Vec<String>>::new());
     }
 
     #[test]
@@ -6536,18 +6623,36 @@ mod tests {
     }
 
     #[test]
-    fn a_watch_records_a_gone_as_a_close_only_when_herdr_lists_its_pane_no_more() {
-        for pane_stays in [false, true] {
+    fn a_watch_records_a_gone_as_a_close_only_when_herdr_says_its_pane_is_not_found() {
+        // Where the grill's pane is when its agent goes, and whether `pane get` answers.
+        enum Pane {
+            Closed,
+            Open,
+            ClosedButUnanswered,
+            MovedUnfollowed,
+        }
+        for case in [
+            Pane::Closed,
+            Pane::Open,
+            Pane::ClosedButUnanswered,
+            Pane::MovedUnfollowed,
+        ] {
             let mut world = Checked::new();
-            let pane = match pane_stays {
-                true => world.herdr.add_tab("w9", "grill", world.repo.path(), true),
-                false => "w9:p4".to_string(),
+            let pane = match case {
+                Pane::Closed | Pane::ClosedButUnanswered => "w9:p4".to_string(),
+                Pane::Open | Pane::MovedUnfollowed => {
+                    world.herdr.add_tab("w9", "grill", world.repo.path(), true)
+                }
             };
+            world.herdr.fail_pane_get = matches!(case, Pane::ClosedButUnanswered);
             let grill = AgentRecord {
                 attended: Some(Default::default()),
                 ..member("grill-cards", &pane, Some("cards"))
             };
             world.add(grill, AgentStatus::Idle);
+            if matches!(case, Pane::MovedUnfollowed) {
+                world.ledger.0.get_mut("grill-cards").unwrap().pane_id = "w8:p1".into();
+            }
             let dir = world.reports();
             let req = Request {
                 timeout: Some(Duration::from_secs(10)),
@@ -6559,15 +6664,16 @@ mod tests {
                 }
             });
             let woke = run(&world.herdr, &world.ledger, &dir, &req, &mut clock);
-            assert_eq!(woke.unwrap(), ["grill-cards gone"], "{pane_stays}");
+            let label = format!("{pane} fails get: {}", world.herdr.fail_pane_get);
+            assert_eq!(woke.unwrap(), ["grill-cards gone"], "{label}");
 
             let (entries, _) = crate::report::history(&dir, "grill-cards").unwrap();
             let closed = match &entries.last().unwrap().body {
                 Body::Gone { pane, .. } => pane.clone(),
                 other => panic!("{other:?}"),
             };
-            let expected = (!pane_stays).then_some(pane);
-            assert_eq!(closed, expected, "{pane_stays}");
+            let expected = matches!(case, Pane::Closed).then_some(pane);
+            assert_eq!(closed, expected, "{label}");
         }
     }
 

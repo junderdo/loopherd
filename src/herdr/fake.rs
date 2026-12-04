@@ -182,6 +182,8 @@ pub struct FakeHerdr {
     pub resume_settles_after: Option<u32>,
     /// Every call fails, as when no herdr server is running.
     pub unreachable: bool,
+    /// `pane get` fails without saying the pane is missing, as a timeout does.
+    pub fail_pane_get: bool,
     /// `agents()` fails as herdr answering in a shape loopherd can't parse.
     pub malformed_agents: bool,
     /// `agents()` blocks until a value arrives or the sender drops, like a hung herdr.
@@ -229,6 +231,7 @@ impl FakeHerdr {
             new_tab_prompt_after: Some(0),
             resume_settles_after: Some(0),
             unreachable: false,
+            fail_pane_get: false,
             malformed_agents: false,
             agents_gate: None,
             on_agents: None,
@@ -698,10 +701,15 @@ impl Herdr for FakeHerdr {
         if self.is_down() {
             bail!("herdr server not running");
         }
+        if self.fail_pane_get {
+            bail!("herdr pane get timed out");
+        }
         let state = self.state.lock().unwrap();
         let pane = state.panes.iter().find(|p| p.id == pane_id);
         Ok(pane
-            .ok_or_else(|| anyhow!("pane {pane_id} not found"))?
+            .ok_or_else(|| {
+                anyhow::Error::new(PaneNotFound).context(format!("pane {pane_id} not found"))
+            })?
             .to_pane())
     }
 

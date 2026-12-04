@@ -286,7 +286,7 @@ may run a command it planted; loopherd's git for a herd's members
 doesn't (D89). Check a hand-spawned entry's `repo` in the ledger before
 `retire --close` or `release` on it.
 
-**A drained lead hands off** (D187). On `loopherd-cards drained` the lead
+**A drained lead hands off** (D188). On `loopherd-cards drained` the lead
 writes its handoff, reports `--kind handoff` and then `done`, and stops
 without restarting itself; leave it stopped while the herd is paused. On
 `all drained`, write your own handoff before telling the human. After

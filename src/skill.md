@@ -201,7 +201,7 @@ Init never launches an agent.
    | `<member> gone` | Its pane exited or closed, its tab or workspace closed with it inside, or it had no agent for two polls in a row after this watch saw it live. A `gone` recorded when a tab or workspace closed, and then retracted because the member's pane had moved out of it, prints nothing; `reports --all` shows it followed by `moved`. |
    | `<lead> no broker` | Your own watch only: an unretired lead on your herdr has had no broker running for two polls in a row (one is a start or `broker-restart` gap), so its `feed`, `status` and `report` fail and it can't even ask. Once per streak: it prints again only after its broker runs again. Run `loopherd broker-restart <lead>`, which starts one when none runs. |
    | `<herd> drained` | Lead's watch only: your herd is paused and has no open (non-retired) worker. A member of an attended or `slot = false` template is no worker here, nor for `no workers open`, `out of work` or `all drained` (D116), but while a `slot = false` one may still work (as `all drained` says) it holds both drained lines off; an attended one only until its `gone` line prints (D140). Stop every background shell and Monitor you started (TaskStop each). Write your handoff and report `--kind handoff`, then report done, and stop without restarting: no `loopherd restart --self`, and don't re-arm. After `loopherd resume`, the shepherd restarts you onto it. |
-   | `all drained` | Every herd your watch reads is paused with no open worker, and no member it reads, a slot-less one included but not an attended one, may still work: none is working, blocked or unknown (now or on the poll before), died since the watch started without its `gone` line yet, or last stopped failed or with work in flight. Write your own handoff (steps 2 and 3 of Your own handoff), then tell the human, with step 4's `/clear` lines but no `restart --self`; don't re-arm. |
+   | `all drained` | Every herd your watch reads is paused with no open worker, and no member it reads, a slot-less one included but not an attended one, may still work: none is working, blocked or unknown (now or on the poll before), died since the watch started without its `gone` line yet, or last stopped failed or with work in flight. Write your own handoff (steps 2 and 3 of Your own handoff), then tell the human, with step 4's `/clear` lines but no `restart --self`; don't re-arm. An unled herd's open attended member's `merged` then goes unprinted until a watch runs again (D140). |
    | `shepherd handoff 171k over 160k` | Your own watch only, once per session: your context is past your limit. Hand off (see Your own handoff). |
 
    A report's text runs on in indented lines. A turn you prompt into a member
@@ -537,10 +537,12 @@ with the human's credentials, so a merge the human didn't make shows up.
 The lead's first lookup only marks where its window starts, so no earlier
 merge is sent; later ones run at most once a minute across its watches,
 only while `kinds` holds `merge_alert`, and a re-armed watch catches up on
-merges it missed. An attended member's merge sends none: its branch is
-skipped, and the watch prints `<name> merged` (D140). A lookup that fails
+merges it missed. An attended member's merge sends none, retired or not, unless a later
+member of the herd took its branch; the watch prints `<name> merged` only
+while it is open (D140, D187). A lookup that fails
 warns on the watch's stderr. Not covered: pushes straight to the branch,
-and merges after the lead's watch stops for good (a drained lead). A `credentials` lead can't merge, so it
+merges after the lead's watch stops for good (a drained lead), and an
+attended member retired before its merge, which nothing announces. A `credentials` lead can't merge, so it
 gets no alert.
 
 To guard a `merge = false` lead with split credentials instead, set
@@ -808,7 +810,7 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   A watch that exited `drained` stays down: after `loopherd resume`, re-arm
   yours by hand, and run `loopherd restart lead-<herd>` for a lead that
   handed off on `<herd> drained`, which starts it fresh on its handoff and
-  re-arms its watch (D187). A lead that stopped on `drained` without a
+  re-arms its watch (D188). A lead that stopped on `drained` without a
   handoff, which restart refuses, you `loopherd tell` to re-arm its own.
 - **After a merge that changes the broker**, nothing: once it is
   installed, each lead's broker moves onto the new `loopherd` on its PATH
