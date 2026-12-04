@@ -9,8 +9,8 @@ skills_id="$skills_plugin@$skills_marketplace"
 # Runs a read-only claude call. stdin is /dev/null: under `curl | sh` it is
 # the terminal, which a claude would read from or stop on. setsid leaves it
 # no terminal to stop on at all: uutils' timeout never KILLs a stopped child
-# (LH-620). setsid goes outside timeout, so claude's children stay in the
-# group timeout kills. No --foreground: BusyBox's timeout lacks it (LH-613).
+# (LH-620). setsid goes outside timeout, making timeout the session and group
+# leader, so claude's children stay in the group it kills. No --foreground: BusyBox's timeout lacks it (LH-613).
 claude_read() {
   local run=(claude "$@")
   ! command -v timeout >/dev/null || run=(timeout -k 5 10 "${run[@]}")
