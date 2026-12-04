@@ -1904,7 +1904,11 @@ fn installed_as(exe: &Path) -> Option<PathBuf> {
 
 fn run_broker_restart(lead: &str) -> Result<i32> {
     // Before anything else: a reinstall after this still leaves a path to start the new broker from.
-    let exe = broker::runnable_exe()?;
+    let exe = broker::runnable_exe().with_context(|| {
+        format!(
+            "{lead}'s broker is left as it was; run loopherd broker-restart {lead} to try again"
+        )
+    })?;
     let paths = Paths::from_env()?;
     let caller = sandbox::calling_lead(&paths, &process::ProcFs, std::process::id());
     let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
