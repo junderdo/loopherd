@@ -598,12 +598,13 @@ fn mcp_server_checks(
     // A credentials member's sandbox mounts /dev/null over the file, hiding the tokens it holds.
     use std::os::unix::fs::FileTypeExt;
     if std::fs::metadata(&file).is_ok_and(|meta| meta.file_type().is_char_device()) {
-        return vec![ok(
+        return vec![warning(
             check,
             format!(
-                "{} is hidden from this sandbox, so run loopherd doctor from your own shell to check",
+                "{} is hidden from this sandbox, so this check didn't run",
                 file.display()
             ),
+            "run loopherd doctor from your own shell".into(),
         )];
     }
     let configured = match crate::sandbox::user_mcp_servers(paths) {
@@ -3908,7 +3909,7 @@ mod tests {
     }
 
     #[test]
-    fn a_user_scope_hidden_by_a_credentials_sandbox_isnt_a_failure() {
+    fn a_user_scope_hidden_by_a_credentials_sandbox_warns_that_the_check_didnt_run() {
         let m = machine(&ALL);
         let repo = m.herd("h");
         m.herd_file(
@@ -3918,9 +3919,17 @@ mod tests {
                 repo.to_str().unwrap()
             ),
         );
-        std::os::unix::fs::symlink("/dev/null", m.paths().home.join(".claude.json")).unwrap();
+        let file = m.paths().home.join(".claude.json");
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
 
-        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+        assert_eq!(
+            problems(&m, &herdr()),
+            [format!(
+                "warning herd h mcp_servers: {} is hidden from this sandbox, so this check \
+                 didn't run; fix: run loopherd doctor from your own shell",
+                file.display()
+            )]
+        );
     }
 
     #[test]
