@@ -227,11 +227,23 @@ fn lead_path_check(paths: &Paths, lead: &str) -> Option<Check> {
 /// Only ever warns: loopherd runs without its record; only update needs it.
 fn install_record_check(paths: &Paths) -> Check {
     let record = crate::update::record_path(paths.config_dir());
-    match record.exists() {
-        true => ok("install record", record.display().to_string()),
-        false => {
-            let (why, fix) = crate::update::no_record(&record);
-            warning("install record", why, fix)
+    if !record.exists() {
+        let (why, fix) = crate::update::no_record(&record);
+        return warning("install record", why, fix);
+    }
+    match crate::update::read_record(paths.config_dir()) {
+        Ok(_) => ok("install record", record.display().to_string()),
+        Err(e) => {
+            let (_, fix) = crate::update::no_record(&record);
+            warning(
+                "install record",
+                format!(
+                    "loopherd update can't read {}: {}",
+                    record.display(),
+                    e.root_cause().to_string().trim_end()
+                ),
+                fix,
+            )
         }
     }
 }

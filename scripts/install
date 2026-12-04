@@ -24,7 +24,9 @@ whether herdr's startup hook also resumes members (alive leads' brokers
 start either way). Last, unless --remove, it runs
 `loopherd doctor` (against --settings when given), whose failures don't
 fail the install.
-Other arguments go to `loopherd install-hook`.
+Other arguments go to `loopherd install-hook`. --remove takes out the
+hooks and skill but still installs the binary, so it still records the
+source install for `loopherd update`.
 
   scripts/install                      hooks in ~/.claude/settings.json, skill in ~/.agents/skills linked from ~/.claude/skills
   scripts/install --settings <file>    hooks in <file>, skill in .agents/skills beside it linked from skills/
@@ -178,12 +180,14 @@ fi
 if [[ -z "$settings" ]]; then
   config=${LOOPHERD_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/loopherd}
   checkout=${root//\\/\\\\}
-  mkdir -p "$config"
   {
-    printf 'kind = "source"\ncheckout = "%s"\n' "${checkout//\"/\\\"}"
-    ! commit=$(git -C "$root" rev-parse HEAD 2>/dev/null) || printf 'commit = "%s"\n' "$commit"
-  } >"$config/install.toml.tmp"
-  mv -f "$config/install.toml.tmp" "$config/install.toml"
+    mkdir -p "$config" &&
+      {
+        printf 'kind = "source"\ncheckout = "%s"\n' "${checkout//\"/\\\"}"
+        ! commit=$(git -C "$root" rev-parse HEAD 2>/dev/null) || printf 'commit = "%s"\n' "$commit"
+      } >"$config/install.toml.tmp" &&
+      mv -f "$config/install.toml.tmp" "$config/install.toml"
+  } || echo "install: couldn't record the install in $config/install.toml; loopherd update will refuse" >&2
 fi
 
 [[ "$setup" != ask ]] || "$bin_dir/loopherd" setup || echo "install: setup failed; run loopherd setup once config.toml is fixed" >&2

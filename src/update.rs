@@ -34,7 +34,7 @@ pub struct Places {
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-enum Record {
+pub enum Record {
     Release {
         tag: String,
     },
@@ -368,7 +368,7 @@ fn after_install(places: &Places, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-fn read_record(config_dir: &Path) -> Result<Record> {
+pub fn read_record(config_dir: &Path) -> Result<Record> {
     let path = record_path(config_dir);
     let text = match std::fs::read_to_string(&path) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -403,7 +403,11 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
         .status()
         .context("run the installer with sh")?;
     if !status.success() {
-        bail!("the installer for {tag} failed ({status})");
+        // The installer may have recorded the tag before failing, so a plain update would call it current.
+        bail!(
+            "the installer for {tag} failed ({status}); fix what it said and reinstall with \
+             loopherd update --version {tag}"
+        );
     }
     Ok(())
 }

@@ -157,6 +157,21 @@ impl Releases {
         .unwrap();
     }
 
+    /// Publishes `tag` with an installer that, like a real one, records
+    /// `tag` right after the binary swap, then exits 1 as a later step fails.
+    fn publish_failing_after_its_record(&self, tag: &str) {
+        self.publish_exiting(tag, 1);
+        let script = self.base().join("download").join(tag).join("install.sh");
+        let text = fs::read_to_string(&script).unwrap().replace(
+            "exit 1\n",
+            &format!(
+                "printf 'kind = \"release\"\\ntag = \"{tag}\"\\n' > '{record}'\nexit 1\n",
+                record = self.config().join("install.toml").display(),
+            ),
+        );
+        fs::write(script, text).unwrap();
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         self.run_as(
             Path::new(env!("CARGO_BIN_EXE_loopherd")),
@@ -398,6 +413,27 @@ fn a_failing_installer_fails_the_update_without_the_restart_line() {
         !stdout(&out).contains("restart any open"),
         "{}",
         stdout(&out)
+    );
+}
+
+#[test]
+fn an_installer_failing_after_its_own_record_names_the_reinstall_command() {
+    let releases = Releases::new();
+    releases.installed_at("v0.1.0");
+    releases.latest("v0.2.0");
+    releases.publish_failing_after_its_record("v0.2.0");
+
+    let out = releases.run(&[]);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(releases.config().join("install.toml")).unwrap(),
+        "kind = \"release\"\ntag = \"v0.2.0\"\n"
+    );
+    assert!(
+        stderr(&out).contains("loopherd update --version v0.2.0"),
+        "{}",
+        stderr(&out)
     );
 }
 

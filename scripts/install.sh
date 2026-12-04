@@ -93,9 +93,9 @@ record_install() {
   tag=$1
   [ -n "$tag" ] || return 0
   config=${LOOPHERD_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/loopherd}
-  mkdir -p "$config"
-  printf 'kind = "release"\ntag = "%s"\n' "$tag" >"$config/install.toml.tmp"
-  mv -f "$config/install.toml.tmp" "$config/install.toml"
+  mkdir -p "$config" &&
+    printf 'kind = "release"\ntag = "%s"\n' "$tag" >"$config/install.toml.tmp" &&
+    mv -f "$config/install.toml.tmp" "$config/install.toml"
 }
 
 warn_missing() {
@@ -177,11 +177,13 @@ main() {
   mv -f "$tmp" "$bin_dir/loopherd"
   say "installed $bin_dir/loopherd"
   tag=$(installed_tag "$version")
-  record_install "$tag"
 
   # </dev/null: under `curl | sh` stdin is this script. Setup reads /dev/tty.
   "$bin_dir/loopherd" install-hook </dev/null
   run_extras offers
+  # Only once the hooks are in, so a failed install leaves the old record and update retries it.
+  record_install "$tag" ||
+    say "couldn't record the install in $config/install.toml; loopherd update will refuse"
   "$bin_dir/loopherd" setup </dev/null || say "setup failed; run loopherd setup once config.toml is fixed"
 
   warn_missing

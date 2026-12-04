@@ -270,6 +270,27 @@ fn install_with_settings_writes_no_install_record() {
 }
 
 #[test]
+fn a_record_it_cant_write_is_warned_about_and_the_install_finishes() {
+    let sandbox = Sandbox::new(false);
+    fs::write(sandbox.config(), "a file where the config dir should be").unwrap();
+
+    let out = sandbox.install(&["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "couldn't record the install in {}/install.toml; loopherd update will refuse",
+            sandbox.config().display()
+        )),
+        "{out:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&sandbox.log).unwrap(),
+        "new install-hook\nnew doctor\n"
+    );
+}
+
+#[test]
 fn a_failed_build_leaves_the_old_binary() {
     let sandbox = Sandbox::new(true);
     fs::create_dir_all(sandbox.installed().parent().unwrap()).unwrap();
