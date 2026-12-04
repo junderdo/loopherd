@@ -110,12 +110,11 @@ pub fn is_background_event(prompt: &str) -> bool {
 }
 
 /// What may follow one `<task-notification>` block at the start of `prompt`:
-/// after its first closing line, or a later one while every earlier closing
-/// line sat inside a `<result>`, which may quote a notification.
+/// after its first closing line, or, when that line sat inside a `<result>`
+/// field that could quote a notification, after the next closing line once
+/// the result has closed.
 fn notification_ends(prompt: &str) -> Vec<&str> {
     const PREAMBLE: &str = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n";
-    const OPEN: &str = "<task-notification>";
-    const CLOSE: &str = "</task-notification>";
     let block = match prompt.strip_prefix(PREAMBLE) {
         Some(preamble) => match preamble.find("\n\n<task-notification>") {
             Some(i) => &preamble[i + 2..],
@@ -123,32 +122,72 @@ fn notification_ends(prompt: &str) -> Vec<&str> {
         },
         None => prompt,
     };
-    let Some(body) = block.strip_prefix(OPEN) else {
+    let Some(body) = block.strip_prefix("<task-notification>") else {
         return Vec::new();
     };
     let mut ends = Vec::new();
     let mut at = 0;
-    let mut in_result = false;
+    let mut field: Option<&str> = None;
     for (i, line) in body.split_inclusive('\n').enumerate() {
         at += line.len();
         let line = line.trim_end_matches('\n');
-        let one_line = i == 0 && line.starts_with('<') && line.ends_with(CLOSE);
-        if line == CLOSE || one_line {
-            ends.push(&body[at..]);
-            if !in_result {
+        if line == CLOSE || (i == 0 && is_one_line_block(line)) {
+            let quoted = field == Some("result");
+            if quoted && !ends.is_empty() {
                 break;
             }
+            ends.push(&body[at..]);
+            if !quoted {
+                break;
+            }
+            continue;
         }
-        if line.starts_with("<result>") {
-            in_result = true;
-        }
-        if line.ends_with("</result>") {
-            in_result = false;
-        }
+        field = match field {
+            Some(name) if line.contains(&format!("</{name}>")) => None,
+            Some(name) => Some(name),
+            None => opened_field(line),
+        };
     }
     // The latest end first, so the stack in `is_background_event` tries the earliest first.
     ends.reverse();
     ends
+}
+
+const CLOSE: &str = "</task-notification>";
+
+/// The name of the `<name>` tag `text` starts with.
+fn leading_tag(text: &str) -> Option<&str> {
+    let name = text.strip_prefix('<')?.split_once('>')?.0;
+    let simple = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    (simple && !name.is_empty()).then_some(name)
+}
+
+/// The field a line opens and leaves open: `<name>` at its start, with no
+/// `</name>` after it on the line.
+fn opened_field(line: &str) -> Option<&str> {
+    leading_tag(line).filter(|name| !line.contains(&format!("</{name}>")))
+}
+
+/// Whether `line`, the rest of an opening `<task-notification>` line, is the
+/// rest of a one-line block: only `<name>…</name>` fields, then the closing tag.
+fn is_one_line_block(line: &str) -> bool {
+    let mut rest = line.trim_start();
+    while rest != CLOSE {
+        let Some(name) = leading_tag(rest) else {
+            return false;
+        };
+        let close = format!("</{name}>");
+        let Some(end) = rest.find(&close) else {
+            return false;
+        };
+        if rest[name.len() + 2..end].contains('<') {
+            return false;
+        }
+        rest = rest[end + close.len()..].trim_start();
+    }
+    true
 }
 
 /// What follows one subagent's or teammate's message, the report a subagent
@@ -261,7 +300,7 @@ pub fn open_regular(path: &Path) -> Result<File> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{AgentRecord, MemLedger, Role};
@@ -639,6 +678,12 @@ mod tests {
         assert!(!is_background_event(
             "<task-notification>use postgres</task-notification>"
         ));
+        assert!(!is_background_event(&format!(
+            "{block} use postgres {block}"
+        )));
+        assert!(!is_background_event(
+            "<task-notification><status>failed</status> use postgres</task-notification>"
+        ));
     }
 
     #[test]
@@ -658,8 +703,61 @@ mod tests {
         assert!(is_background_event(
             &"<task-notification>\n</task-notification>\n".repeat(20_000)
         ));
+        for result_closed_mid_line in [
+            "<task-notification>\n<result>l1\nl2</result><usage>1</usage>\n</task-notification>",
+            "<task-notification>\n<result>l1\nok</result> \n</task-notification>",
+        ] {
+            assert!(is_background_event(result_closed_mid_line));
+            assert!(!is_background_event(&format!(
+                "{result_closed_mid_line}\n\nuse postgres\n\n{block}"
+            )));
+        }
+        let result_in_a_field =
+            "<task-notification>\n<summary>x\n<result> quoted\n</summary>\n</task-notification>";
+        assert!(is_background_event(result_in_a_field));
+        assert!(!is_background_event(&format!(
+            "{result_in_a_field}\n\nuse postgres\n\n{block}"
+        )));
+        let unclosed = "<task-notification>\n<result>x\n</task-notification>";
+        assert!(!is_background_event(&format!(
+            "{unclosed}\n\nuse postgres\n\n{block}"
+        )));
         let many = "<task-notification>\n</task-notification>\n".repeat(60);
         assert!(!is_background_event(&format!("{many}use postgres")));
+    }
+
+    #[test]
+    fn human_text_between_two_finished_subagents_clears_the_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[]);
+        lead_asked(
+            &herdr,
+            &ledger(),
+            dir.path(),
+            "w9:p0",
+            "lead-cards",
+            "which DB?",
+        )
+        .unwrap();
+        let done = subagent_finished();
+        assert!(is_background_event(&done));
+        let input = serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": format!("{done}\n\nuse postgres\n\n{done}"),
+        });
+
+        prompted(&herdr, dir.path(), "w9:p0", input.to_string().as_bytes()).unwrap();
+
+        assert!(herdr.label("w9:p0").is_none());
+    }
+
+    /// The prompt of a finished subagent's notification, as captured.
+    pub(crate) fn subagent_finished() -> String {
+        let input: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/prompt-hook/subagent-finished.json"
+        ))
+        .unwrap();
+        input["prompt"].as_str().unwrap().to_string()
     }
 
     #[test]

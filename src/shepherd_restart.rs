@@ -916,6 +916,18 @@ mod tests {
     }
 
     #[test]
+    fn human_text_between_two_finished_subagents_cancels_it() {
+        let w = World::new();
+        w.arm();
+        let done = crate::pane_label::tests::subagent_finished();
+        assert!(
+            w.prompt(&format!("{done}\n\nuse postgres\n\n{done}"))
+                .is_some()
+        );
+        assert_eq!(w.saved()["self_restart"]["state"], "cancelled");
+    }
+
+    #[test]
     fn a_subagents_hand_back_doesnt_cancel_it() {
         let w = World::new();
         w.arm();
