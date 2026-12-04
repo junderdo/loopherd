@@ -490,11 +490,9 @@ impl Ledger for FileLedger {
     }
 
     fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<()> {
-        report::append(
-            &self.reports_dir()?,
-            name,
-            &Entry::new(at, Body::Start { resumed }),
-        )
+        let reports = self.reports_dir()?;
+        report::append(&reports, name, &Entry::new(at, Body::Start { resumed }))?;
+        crate::awaiting::started(&reports, name)
     }
 }
 
@@ -1106,5 +1104,20 @@ mod tests {
             "{\"at\":\"2026-11-02T09:00:00.000000000Z\",\"kind\":\"start\"}\n\
              {\"at\":\"2026-11-02T09:00:00.000000000Z\",\"kind\":\"start\",\"resumed\":true}\n"
         );
+    }
+
+    #[test]
+    fn started_clears_the_member_s_awaiting_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = FileLedger::new(dir.path().join("loopherd/ledger.json"));
+        let reports = dir.path().join("loopherd/reports");
+        crate::awaiting::mark(&reports, "w1:p1", "lh-1").unwrap();
+        crate::awaiting::mark(&reports, "w1:p2", "lh-2").unwrap();
+        let at = humantime::parse_rfc3339("2026-11-02T09:00:00Z").unwrap();
+
+        ledger.started("lh-1", at, true).unwrap();
+
+        assert!(!reports.join(".awaiting-w1:p1").exists());
+        assert!(reports.join(".awaiting-w1:p2").exists());
     }
 }
