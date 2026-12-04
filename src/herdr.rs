@@ -1089,6 +1089,8 @@ impl Herdr for CliHerdr {
         else {
             return Ok(Landed::AsPlaced);
         };
+        let mut landed = Landed::AsPlaced;
+        let mut toward_new = toward_new;
         if side.swaps() {
             let opened = serde_json::from_slice::<Value>(&out.stdout)
                 .context("herdr plugin pane open: a reply that isn't JSON")
@@ -1099,13 +1101,17 @@ impl Herdr for CliHerdr {
                     )
                 });
             // Unnamed, the pane can't be closed, so a fallback would open a second view.
-            let new = match opened {
-                Ok(new) => new,
-                Err(e) => return Ok(Landed::Unswapped(format!("{e:#}"))),
-            };
-            if let Err(e) = self.swap(pane, &new, *focus) {
-                let _ = self.close_pane(&new);
-                return Err(e);
+            match opened {
+                Ok(new) => {
+                    if let Err(e) = self.swap(pane, &new, *focus) {
+                        let _ = self.close_pane(&new);
+                        return Err(e);
+                    }
+                }
+                Err(e) => {
+                    landed = Landed::Unswapped(format!("{e:#}"));
+                    toward_new = side.direction();
+                }
             }
         }
         // Resizing the target, not the new pane, moves the divider between them.
@@ -1123,7 +1129,7 @@ impl Herdr for CliHerdr {
         if let Err(e) = self.call_ok(&args) {
             eprintln!("loopherd: the plugin pane opened at half the split: {e:#}");
         }
-        Ok(Landed::AsPlaced)
+        Ok(landed)
     }
 
     fn plugin(&self, id: &str, timeout: Duration) -> Result<Option<Plugin>> {
