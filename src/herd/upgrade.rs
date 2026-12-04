@@ -554,16 +554,23 @@ fn upgrade_herd(
                 if ask(input, out, "Apply?", true)? {
                     match change {
                         Change::Herd(_) => {
-                            backups.take(&file)?;
                             // Worked out again under the lock, so a hand edit
                             // made while the offer waited is kept.
-                            edit(paths, herd, |doc| match state(migration, doc) {
+                            let applied = edit(paths, herd, |doc| match state(migration, doc) {
                                 State::Pending(Change::Herd(change)) => {
+                                    backups.take(&file)?;
                                     change(doc);
                                     Ok(true)
                                 }
                                 _ => Ok(false),
                             })?;
+                            if !applied {
+                                writeln!(
+                                    out,
+                                    "Not applied: {} changed and no longer takes it.",
+                                    file.display()
+                                )?;
+                            }
                         }
                         Change::Prompt { path, anchored } => {
                             match placed_in_file(&path, anchored)? {
@@ -1844,5 +1851,47 @@ merge = false # the human merges
         );
         let prompt = super::super::lead_config(&paths, "h").unwrap();
         assert!(prompt.prompt.text.contains("Your review-round limit"));
+    }
+
+    #[test]
+    fn a_yes_to_an_inline_prompt_reworded_while_the_offer_waited_is_not_applied() {
+        let inline = "prompt = \"Lead {herd} to {herd} drained. Grilling is always the human's.\"\n\
+                      follow_ups_ready = false\n";
+        let herd = LED.replace(
+            "prompt = \"lead {herd} to {herd} drained in {review_rounds} rounds\"\n",
+            inline,
+        );
+        let (_dir, paths) = herds(&herd);
+        let file = paths.herds.join("h.toml");
+        let reworded = herd
+            .replace("Grilling is always", "Grilling stays")
+            .replace('\n', "\r\n");
+        let mut input = Meanwhile {
+            meanwhile: Some(|| fs::write(&file, &reworded).unwrap()),
+            answer: b"y\n",
+        };
+        let mut out = vec![];
+        let how = Upgrade {
+            running_leads: &BTreeSet::new(),
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: Some(&mut input),
+            render: &render,
+        };
+        upgrade(&paths, Some("h"), how, &mut out).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.ends_with(&format!(
+                "Apply? [Y/n] Not applied: {} changed and no longer takes it.\n",
+                file.display()
+            )),
+            "{printed}"
+        );
+        assert_eq!(text(&paths), reworded);
+        let names: Vec<_> = fs::read_dir(&paths.herds)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        assert_eq!(names, ["h.toml"]);
     }
 }
