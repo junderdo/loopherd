@@ -2,6 +2,8 @@
 //! handoff record names, rather than in the plugin's popup, on the side
 //! `view.layout` picks.
 
+pub mod restore;
+
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -16,6 +18,9 @@ const VIEW: &str = "view";
 const VIEW_TITLE: &str = "loopherd view";
 /// Set on a view opened anywhere but beside the shepherd, saying why.
 pub const NOTE: &str = "LOOPHERD_VIEW_NOTE";
+/// Set on a view split off a pane, naming that pane, so the view can record
+/// where a restart should reopen it.
+pub const BESIDE: &str = "LOOPHERD_VIEW_BESIDE";
 /// The view's share of the split it makes or is made beside.
 pub const SHARE: f64 = 0.4;
 
@@ -209,8 +214,12 @@ fn beside(herdr: &dyn Herdr, pane: &str, side: Side, env: &[(&str, &str)]) -> Re
         share: SHARE,
         focus: off_screen,
     };
+    let env: Vec<_> = [(BESIDE, pane)]
+        .into_iter()
+        .chain(env.iter().copied())
+        .collect();
     Ok(
-        match (herdr.open_plugin_pane(VIEW, &placement, env)?, off_screen) {
+        match (herdr.open_plugin_pane(VIEW, &placement, &env)?, off_screen) {
             (Landed::Unswapped(why), _) => How::Unswapped { why },
             (Landed::AsPlaced, true) => How::OpenedFocused,
             (Landed::AsPlaced, false) => How::Opened,
@@ -273,7 +282,8 @@ mod tests {
 
     fn note(herdr: &FakeHerdr) -> String {
         let [(_, _, env)] = herdr.plugin_panes().try_into().unwrap();
-        let [(name, why)] = env.try_into().unwrap();
+        let notes: Vec<_> = env.into_iter().filter(|(name, _)| name != BESIDE).collect();
+        let [(name, why)] = notes.try_into().unwrap();
         assert_eq!(name, NOTE);
         why
     }
@@ -323,7 +333,7 @@ mod tests {
             [(
                 VIEW.to_string(),
                 placed(&shepherd, Side::Right, false),
-                vec![]
+                vec![(BESIDE.to_string(), shepherd.clone())]
             )]
         );
     }
@@ -894,7 +904,7 @@ mod tests {
             [(
                 VIEW.to_string(),
                 placed(&shepherd, Side::Above, false),
-                vec![]
+                vec![(BESIDE.to_string(), shepherd.clone())]
             )]
         );
         assert!(herdr.focused().is_empty());
