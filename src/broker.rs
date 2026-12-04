@@ -4130,7 +4130,8 @@ mod tests {
 
     fn swap_for_symlink(path: &Path, target: &Path) {
         // A serving broker recreates a missing folder each round, so move each one aside until the link lands.
-        for aside in 0.. {
+        const ATTEMPTS: u32 = 100;
+        for aside in 0..ATTEMPTS {
             std::fs::rename(path, path.with_extension(format!("aside-{aside}"))).unwrap();
             match std::os::unix::fs::symlink(target, path) {
                 Ok(()) => return,
@@ -4138,6 +4139,10 @@ mod tests {
                 Err(e) => panic!("symlink {}: {e}", path.display()),
             }
         }
+        panic!(
+            "symlink {}: the folder was recreated before each of {ATTEMPTS} attempts",
+            path.display()
+        );
     }
 
     #[test]
