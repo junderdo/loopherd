@@ -274,6 +274,7 @@ mod tests {
         std::fs::write(dir.path().join("my-app.toml"), toml).unwrap();
         let paths = crate::herd::Paths {
             env: |_| None,
+            credential_helpers: |_| String::new(),
             herds: dir.path().to_path_buf(),
             home: dir.path().to_path_buf(),
             feed_lock: dir.path().join("feed.lock"),

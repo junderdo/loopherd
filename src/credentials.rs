@@ -258,12 +258,13 @@ pub struct Machine<'a> {
     pub credential_helpers: &'a dyn Fn(&Path) -> String,
 }
 
-/// The human's `credential.helper` values from their global and system git
-/// config, one per line, empty when git can't say.
+/// The human's `credential.helper` values from the global git config under
+/// `home` and the system one, one per line, empty when git can't say.
 pub fn git_credential_helpers(home: &Path) -> String {
     std::process::Command::new("git")
         .current_dir(home)
         .args(["config", "-z", "--get-regexp", r"^credential\..*helper$"])
+        .env("HOME", home)
         .env_remove("GIT_DIR")
         .output()
         .ok()
@@ -645,23 +646,14 @@ credential-store --file=/srv/not-git-credential-store
     }
 
     #[test]
-    fn every_helper_git_config_sets_is_read_without_its_key() {
+    fn every_helper_the_homes_git_config_sets_is_read_without_its_key() {
         let home = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .current_dir(home.path())
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success());
-        };
-        git(&["init", "-q"]);
-        git(&["config", "credential.helper", "store --file=/srv/a"]);
-        git(&[
-            "config",
-            "credential.https://example.com.helper",
-            "store --file \"/srv/with space\"",
-        ]);
+        std::fs::write(
+            home.path().join(".gitconfig"),
+            "[credential]\n\thelper = store --file=/srv/a\n\
+             [credential \"https://example.com\"]\n\thelper = store --file \\\"/srv/with space\\\"\n",
+        )
+        .unwrap();
 
         let helpers = git_credential_helpers(home.path());
 
@@ -678,6 +670,7 @@ credential-store --file=/srv/not-git-credential-store
     fn credentials_herd(root: &Path) -> Paths {
         let paths = Paths {
             env: |_| None,
+            credential_helpers: |_| String::new(),
             herds: root.join("config/herds"),
             home: PathBuf::from("/home/me"),
             feed_lock: root.join("feed.lock"),
@@ -810,6 +803,7 @@ server:/share /mnt/nfs 9p rw,aname=other 0 0
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             env: |_| None,
+            credential_helpers: |_| String::new(),
             herds: dir.path().join("config/herds"),
             home: dir.path().to_path_buf(),
             feed_lock: dir.path().join("feed.lock"),

@@ -1900,6 +1900,7 @@ mod tests {
         let setup = Setup {
             paths: Paths {
                 env: |_| None,
+                credential_helpers: |_| String::new(),
                 herds: dir.path().join("config/herds"),
                 home: dir.path().to_path_buf(),
                 feed_lock: dir.path().join("state/feed.lock"),
@@ -5118,6 +5119,7 @@ mod tests {
         fn paths(&self) -> crate::herd::Paths {
             crate::herd::Paths {
                 env: |_| None,
+                credential_helpers: |_| String::new(),
                 herds: self.dir.path().join("herds"),
                 home: self.dir.path().to_path_buf(),
                 feed_lock: self.dir.path().join("feed.lock"),
