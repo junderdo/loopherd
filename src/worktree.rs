@@ -2929,10 +2929,24 @@ mod tests {
         origin_runs(&repo, transport.to_str().unwrap());
         let path = path_with_only(&root.path().join("bin"), &["git", "sh", "sleep"]);
 
-        let stderr = fetch_in_child(&repo, &[("PATH", &path), ("LOOPHERD_GIT_TIMEOUT", "1")]);
-
-        assert!(stderr.contains("didn't answer within 1s"), "{stderr}");
-        let helper = std::fs::read_to_string(pidfile).unwrap();
+        // A timeout that beats the transport to its pidfile kills the helper
+        // unrecorded, along with the rest of the group; retry with a longer one.
+        let helper = [1, 2, 4, 8, 16]
+            .into_iter()
+            .find_map(|secs| {
+                let secs = secs.to_string();
+                let stderr =
+                    fetch_in_child(&repo, &[("PATH", &path), ("LOOPHERD_GIT_TIMEOUT", &secs)]);
+                assert!(
+                    stderr.contains(&format!("didn't answer within {secs}s")),
+                    "{stderr}"
+                );
+                // Empty when the kill lands between the shell's open and its write.
+                std::fs::read_to_string(&pidfile)
+                    .ok()
+                    .filter(|pid| !pid.trim().is_empty())
+            })
+            .expect("the transport never recorded its helper");
         assert!(
             exits_soon(helper.trim()),
             "helper {helper} outlived the timeout"
