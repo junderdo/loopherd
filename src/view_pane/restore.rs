@@ -5,21 +5,27 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{How, Layout, VIEW_TITLE, beside};
-use crate::herdr::Herdr;
 use crate::herdr::events::PaneNotFound;
+use crate::herdr::{Herdr, wait_for_shell_prompt};
 
-/// A view running in a pane split off `beside`, in `tab` of the herdr at `socket`.
+/// A view running in `pane`, in `tab` of the herdr at `socket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenView {
     pub pane: String,
     pub tab: String,
     pub socket: PathBuf,
-    pub beside: String,
+    /// The pane the view was split off, if it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<String>,
+    /// Run in the plugin's view pane, not typed into a shell.
+    #[serde(default)]
+    pub plugin: bool,
 }
 
 /// One directory per herdr socket: pane IDs repeat across servers.
@@ -68,6 +74,7 @@ pub fn reopen(
     state: &Path,
     socket: &Path,
     layout: Layout,
+    prompt_timeout: Duration,
     handed_off: &mut dyn FnMut() -> bool,
 ) -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir(state, socket)) else {
@@ -93,7 +100,7 @@ pub fn reopen(
         return lines;
     }
     for (path, view) in views {
-        let (line, forget) = match reopen_one(herdr, &view, layout) {
+        let (line, forget) = match reopen_one(herdr, &view, layout, prompt_timeout) {
             Ok(Reopened::Done(line)) => (line, true),
             Ok(Reopened::Running) => (
                 format!("view in {} still runs; left as it is", view.pane),
@@ -115,6 +122,8 @@ pub fn reopen(
     lines
 }
 
+const PROMPT_POLL: Duration = Duration::from_millis(100);
+
 enum Reopened {
     /// Reopened, or not to be: the line says which.
     Done(String),
@@ -122,7 +131,12 @@ enum Reopened {
     Running,
 }
 
-fn reopen_one(herdr: &dyn Herdr, view: &OpenView, layout: Layout) -> Result<Reopened> {
+fn reopen_one(
+    herdr: &dyn Herdr,
+    view: &OpenView,
+    layout: Layout,
+    prompt_timeout: Duration,
+) -> Result<Reopened> {
     let not_found = |e: &anyhow::Error| e.is::<PaneNotFound>();
     let restored = match herdr.pane(&view.pane) {
         Err(e) if not_found(&e) => {
@@ -133,17 +147,22 @@ fn reopen_one(herdr: &dyn Herdr, view: &OpenView, layout: Layout) -> Result<Reop
         }
         restored => restored?,
     };
-    if restored.tab_id != view.tab || restored.label.as_deref() != Some(VIEW_TITLE) {
+    let still_the_views = restored.tab_id == view.tab
+        && (!view.plugin || restored.label.as_deref() == Some(VIEW_TITLE));
+    if !still_the_views {
         return Ok(Reopened::Done(format!(
             "view in {} not reopened: its pane left tab {} or was renamed",
             view.pane, view.tab
         )));
     }
-    let target = match herdr.pane(&view.beside) {
-        Ok(p) if p.tab_id == view.tab => &view.beside,
-        Ok(_) => &view.pane,
-        Err(e) if not_found(&e) => &view.pane,
-        Err(e) => return Err(e),
+    // A shell pane is closed only once it shows nothing but its prompt.
+    if !view.plugin {
+        wait_for_shell_prompt(herdr, &view.pane, prompt_timeout, PROMPT_POLL)?;
+    }
+    let target = match view.beside.as_deref().map(|b| (b, herdr.pane(b))) {
+        Some((beside, Ok(p))) if p.tab_id == view.tab => beside,
+        Some((_, Err(e))) if !not_found(&e) => return Err(e),
+        _ => &view.pane,
     };
     // Opened before the bare pane closes, so a refused open leaves it to retry.
     let how = beside(herdr, target, layout.view_side(), &[])?;
@@ -188,7 +207,17 @@ mod tests {
             pane: pane.into(),
             tab: "w1:t1".into(),
             socket: PathBuf::from(FAKE_SOCKET),
-            beside: beside.into(),
+            beside: Some(beside.into()),
+            plugin: true,
+        }
+    }
+
+    /// A view typed into the shell of `pane`, which knows no neighbour.
+    fn typed_in(pane: &str) -> OpenView {
+        OpenView {
+            beside: None,
+            plugin: false,
+            ..view_in(pane, "")
         }
     }
 
@@ -212,6 +241,7 @@ mod tests {
             state.path(),
             Path::new(FAKE_SOCKET),
             Layout::Stacked,
+            Duration::ZERO,
             &mut || false,
         );
 
@@ -237,6 +267,7 @@ mod tests {
             state,
             Path::new(FAKE_SOCKET),
             Layout::SideBySide,
+            Duration::ZERO,
             &mut || false,
         )
     }
@@ -332,6 +363,7 @@ mod tests {
             state.path(),
             Path::new(FAKE_SOCKET),
             Layout::Stacked,
+            Duration::ZERO,
             &mut || false,
         );
 
@@ -403,6 +435,7 @@ mod tests {
             state.path(),
             Path::new(FAKE_SOCKET),
             Layout::SideBySide,
+            Duration::ZERO,
             &mut || true,
         );
 
@@ -427,7 +460,69 @@ mod tests {
             state.path(),
             Path::new(FAKE_SOCKET),
             Layout::SideBySide,
+            Duration::ZERO,
             &mut || panic!("asked whether herdr handed off"),
         );
+    }
+
+    /// The tab after the README's flow and a restart: the shepherd's pane
+    /// `w1:p1`, and `w1:p2`, where the human typed `loopherd view`, now a bare shell.
+    fn restarted_typed() -> FakeHerdr {
+        let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
+        herdr
+            .create_tab("w1", Path::new("/src"), "shepherd")
+            .unwrap();
+        assert_eq!(herdr.split("w1:t1", Path::new("/src")), "w1:p2");
+        herdr
+    }
+
+    #[test]
+    fn a_view_typed_into_a_pane_reopens_as_the_views_pane_in_its_place() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted_typed();
+        record(state.path(), &typed_in("w1:p2")).unwrap();
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(!herdr.has_pane("w1:p2"), "{lines:?}");
+        assert!(herdr.has_pane("w1:p1"));
+        let [(entry, placement, env)] = herdr.plugin_panes().try_into().unwrap();
+        assert_eq!(
+            (entry.as_str(), placement),
+            ("view", split_off("w1:p2", Side::Right))
+        );
+        assert_eq!(env, [(BESIDE.to_string(), "w1:p2".to_string())]);
+        assert!(!view_path(state.path(), "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_typed_view_whose_pane_isnt_back_at_its_prompt_is_left_and_stays_recorded() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted_typed();
+        let busy = herdr.add_tab("w1", "busy", Path::new("/src"), false);
+        let view = OpenView {
+            tab: herdr.pane(&busy).unwrap().tab_id,
+            ..typed_in(&busy)
+        };
+        record(state.path(), &view).unwrap();
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(lines[0].contains("record kept"), "{lines:?}");
+        assert!(herdr.has_pane(&busy));
+        assert!(herdr.plugin_panes().is_empty());
+        assert!(view_path(state.path(), &busy).exists());
+    }
+
+    #[test]
+    fn a_typed_view_s_pane_needs_no_view_label() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted_typed();
+        herdr.set_label("w1:p2", "notes");
+        record(state.path(), &typed_in("w1:p2")).unwrap();
+
+        reopen_here(&herdr, state.path());
+
+        assert_eq!(herdr.plugin_panes().len(), 1);
     }
 }

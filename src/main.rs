@@ -1337,7 +1337,8 @@ fn reopen_views(state: &Path, socket: &Path) {
     let mut warnings = vec![];
     let server = std::os::unix::process::parent_id();
     let layout = config_path().map_or(Default::default(), |c| config::view_layout(&c).0);
-    let lines = view_pane::restore::reopen(&CliHerdr, state, socket, layout, &mut || {
+    let prompt = Duration::from_secs(10);
+    let lines = view_pane::restore::reopen(&CliHerdr, state, socket, layout, prompt, &mut || {
         revive::live_handoff(&CliHerdr, &process::ProcFs, server, &mut warnings)
     });
     for line in warnings
@@ -1482,16 +1483,16 @@ fn run_view(all: bool, strays: bool) -> Result<i32> {
     Ok(code)
 }
 
-/// Records a view split off a pane, so a herdr restart reopens it.
+/// Records a view running in a pane, so a herdr restart reopens it.
 fn record_view(state: &Path) -> Option<view_pane::restore::OpenView> {
     let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
-    let beside = var(view_pane::BESIDE)?;
     let pane = own_pane()?;
     let tab = var("HERDR_TAB_ID").or_else(|| CliHerdr.pane(&pane).ok().map(|p| p.tab_id));
     let view = view_pane::restore::OpenView {
         tab: tab?,
         socket: socket_from_env()?,
-        beside,
+        beside: var(view_pane::BESIDE),
+        plugin: var("HERDR_PLUGIN_ENTRYPOINT_ID").as_deref() == Some("view"),
         pane,
     };
     match view_pane::restore::record(state, &view) {

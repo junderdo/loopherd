@@ -3429,6 +3429,40 @@ fn a_view_open_beside_the_shepherd_is_open_there_again_after_herdr_restarts() {
 }
 
 #[test]
+fn a_view_typed_into_a_pane_comes_back_in_its_place_after_herdr_restarts() {
+    if !live_enabled() {
+        return;
+    }
+    let mut server = IsolatedServer::start();
+    two_panes(&server);
+    server.run_in("w1:p1", "loopherd view");
+    let record = view_record(&server, "w1:p1");
+    assert!(
+        (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            record.exists()
+        }),
+        "the typed view didn't record itself at {}",
+        record.display()
+    );
+
+    server.restart();
+
+    let (_, env) = server.view();
+    let after = var(&env, "HERDR_PANE_ID").unwrap().to_string();
+    assert_eq!(var(&env, "HERDR_TAB_ID"), Some("w1:t1"));
+    let mut expected = vec!["w1:p2".to_string(), after];
+    expected.sort();
+    for _ in 0..50 {
+        if pane_ids(&server) == expected {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(pane_ids(&server), expected);
+}
+
+#[test]
 fn a_view_quit_with_q_before_herdr_restarts_stays_closed() {
     if !live_enabled() {
         return;
