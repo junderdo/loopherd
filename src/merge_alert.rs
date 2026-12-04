@@ -360,6 +360,7 @@ mod tests {
             fs::write(herds.join("cards.toml"), herd).unwrap();
             let paths = Paths {
                 env: |_| None,
+                credential_helpers: |_| String::new(),
                 herds,
                 home: PathBuf::from("/home/me"),
                 feed_lock: dir.path().join("feed.lock"),
