@@ -98,8 +98,8 @@ pub enum How {
     /// A view already open in the pane's tab, focused instead of stacking another.
     Focused { view: String },
     /// Split off right of or below the pane, not on the side asked for, for
-    /// the reason given.
-    Unswapped { why: String },
+    /// the reason given, and focused when the pane's tab was out of sight.
+    Unswapped { why: String, focused: bool },
 }
 
 /// Opens the view beside the shepherd's recorded pane in `state`, else
@@ -220,7 +220,7 @@ fn beside(herdr: &dyn Herdr, pane: &str, side: Side, env: &[(&str, &str)]) -> Re
         .collect();
     Ok(
         match (herdr.open_plugin_pane(VIEW, &placement, &env)?, off_screen) {
-            (Landed::Unswapped(why), _) => How::Unswapped { why },
+            (Landed::Unswapped(why), focused) => How::Unswapped { why, focused },
             (Landed::AsPlaced, true) => How::OpenedFocused,
             (Landed::AsPlaced, false) => How::Opened,
         },
@@ -961,7 +961,8 @@ mod tests {
             Opened::BesideShepherd {
                 pane: shepherd,
                 how: How::Unswapped {
-                    why: "herdr named no plugin pane".into()
+                    why: "herdr named no plugin pane".into(),
+                    focused: false,
                 }
             }
         );

@@ -202,17 +202,37 @@ fn a_stacked_view_off_screen_swaps_itself_up_so_herdr_focuses_it() {
 }
 
 #[test]
-fn a_view_herdr_names_no_pane_for_stays_unswapped_and_says_so() {
+fn a_view_herdr_names_no_pane_for_stays_unswapped_takes_its_share_and_says_why() {
     let run = view_beside_shepherd(Answers {
         opened: "{}",
         ..Answers::default()
     });
 
     let calls = layout_calls(&run.calls);
-    assert_eq!(calls.len(), 1, "{calls:#?}");
+    assert_eq!(calls.len(), 2, "{calls:#?}");
+    assert_eq!(
+        calls[1],
+        "pane resize --pane w1:p1 --direction down --amount 0.09999999999999998"
+    );
+    assert_eq!(
+        run.stdout,
+        "opened the view on herdr's side, not the layout's \
+         (parse herdr plugin pane open output: invalid type: null, expected a string), \
+         beside pane w1:p1: no shepherd recorded yet; its first handoff records its pane\n"
+    );
+}
+
+#[test]
+fn an_unswapped_view_off_screen_says_it_was_focused() {
+    let run = view_beside_shepherd(Answers {
+        visible_tab: "w1:t9",
+        opened: "{}",
+        ..Answers::default()
+    });
+
     assert!(
         run.stdout
-            .starts_with("opened the view on herdr's side, not the layout's ("),
+            .starts_with("opened and focused the view on herdr's side, not the layout's ("),
         "{}",
         run.stdout
     );
