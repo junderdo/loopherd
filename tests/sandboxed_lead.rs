@@ -301,6 +301,33 @@ fn a_dead_lead_s_pane_runs_revive_lead_and_pause_for_the_human() {
 }
 
 #[test]
+fn a_dead_lead_s_pane_that_cannot_write_the_ledger_names_the_ledger_not_a_running_lead() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let state = tempfile::tempdir().unwrap();
+    let socket = state.path().join("herdr.sock");
+    lead_s_state(state.path(), &socket, dead());
+    let dir = state.path().join("loopherd");
+    fs::write(dir.join("ledger.lock"), "").unwrap();
+    fs::set_permissions(dir.join("ledger.lock"), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = run_in_lead_pane(state.path(), &socket, &["pause", "h"]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = refused(&out);
+    assert!(
+        err.contains(&format!(
+            "refused: this is lead lead-h's pane, and this loopherd {}, and pausing a herd is \
+             the human's",
+            ledger_dir_shown(state.path())
+        )),
+        "{err}"
+    );
+}
+
+#[test]
 fn a_lead_s_pane_with_no_recorded_process_says_to_run_it_from_another_pane() {
     let state = tempfile::tempdir().unwrap();
     let socket = state.path().join("herdr.sock");
