@@ -22,7 +22,8 @@ are printed but don't fail the install.
 
 The latest release, with no clone and no Rust. Also needs `curl` (or
 `wget`), `tar`, and `sha256sum` or `shasum`; the offers below also need
-`bash` and [`jq`](https://jqlang.github.io/jq/download/).
+`bash`, and all but the agent types need
+[`jq`](https://jqlang.github.io/jq/download/).
 
 ```bash
 curl -fsSL https://junderdo.dev/loopherd/install.sh | sh
@@ -131,9 +132,13 @@ and the plugin is missing or older than the one it ships, and from source
 `scripts/install --with-herdr-plugin` installs or updates it without
 asking. Updating needs herdr 0.9.4; on an older herdr, or when an update
 leaves the version where it was, the installer prints the reinstall to run
-by hand. Or by hand:
+by hand. A release install pins the plugin to the release's tag, and moves
+an older plugin to the new tag by installing over it; a failed or
+declined install leaves the old one. Or by hand, from a release or from
+`main`:
 
 ```bash
+herdr plugin install junderdo/loopherd/herdr-plugin --ref vX.Y.Z
 herdr plugin install junderdo/loopherd/herdr-plugin
 ```
 

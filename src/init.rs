@@ -2328,11 +2328,7 @@ fn is_github_name(name: &str) -> bool {
 /// from the logged-in ones.
 fn account(owner: &str, wanted: Option<&str>, ask: &ask::Asker) -> Result<String> {
     let logins = gh_logins()?;
-    let logins: Vec<&str> = logins
-        .iter()
-        .map(String::as_str)
-        .filter(|l| is_github_name(l) && !l.starts_with('.'))
-        .collect();
+    let logins: Vec<&str> = logins.iter().map(String::as_str).collect();
     if logins.is_empty() {
         bail!("gh has no logged-in account; run `gh auth login`");
     }
@@ -2469,8 +2465,8 @@ fn create_labels(
     Ok(created)
 }
 
-/// The github.com logins gh holds, unfiltered. A gh too old for
-/// `auth status --json` is read from its plain `auth status` lines instead.
+/// The github.com logins gh holds that are usable GitHub names. A gh too old
+/// for `auth status --json` is read from its plain `auth status` lines instead.
 fn gh_logins() -> Result<Vec<String>> {
     let args = [
         "auth",
@@ -2485,6 +2481,7 @@ fn gh_logins() -> Result<Vec<String>> {
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout)
             .lines()
+            .filter(|l| is_login(l))
             .map(String::from)
             .collect());
     }
@@ -2501,12 +2498,19 @@ fn gh_logins() -> Result<Vec<String>> {
     let logins: Vec<String> = text
         .lines()
         .filter_map(plain_login)
+        .filter(|l| is_login(l))
         .map(String::from)
         .collect();
     if logins.is_empty() && !text.trim().is_empty() {
         bail!("gh {}: {}", args.join(" "), text.trim());
     }
     Ok(logins)
+}
+
+/// gh before 2.40 prints `Logged in to github.com as  (keyring)` with an
+/// empty login when its user lookup fails, which would read as `(keyring)`.
+fn is_login(name: &str) -> bool {
+    is_github_name(name) && !name.starts_with('.')
 }
 
 /// The login on a plain `gh auth status` line, in its newer
