@@ -523,6 +523,9 @@ enum Command {
         /// Check this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
         #[arg(long)]
         settings: Option<PathBuf>,
+        /// Check the skill `install-hook --skills-dir <dir>` wrote, in place of the linked one.
+        #[arg(long, value_name = "dir")]
+        skills_dir: Option<PathBuf>,
         /// Also run each herd's `source` and `backlog` from its repo, paused
         /// herds included, 30s each; a nonzero exit or timeout fails. With
         /// `--verbose` or `--json`, shows each exit status and task count, never
@@ -961,11 +964,12 @@ fn main() -> ExitCode {
             verbose,
             json,
             settings,
+            skills_dir,
             trackers,
             herd,
         } => (
             "doctor",
-            run_doctor(verbose, json, settings, trackers, herd),
+            run_doctor(verbose, json, settings, skills_dir, trackers, herd),
         ),
         Command::InstallHook {
             remove,
@@ -2608,6 +2612,7 @@ fn run_doctor(
     verbose: bool,
     json: bool,
     settings: Option<PathBuf>,
+    skills_dir: Option<PathBuf>,
     trackers: bool,
     herd: Option<String>,
 ) -> Result<i32> {
@@ -2617,7 +2622,7 @@ fn run_doctor(
             ledger: FileLedger::new(FileLedger::default_path()?),
         })
     };
-    let checks = doctor_install(settings).and_then(|install| {
+    let checks = doctor_install(settings, skills_dir).and_then(|install| {
         let mut checks = doctor::checks(&install, &setup(), herd.as_deref(), &CliHerdr)?;
         if let Ok(paths) = Paths::from_env() {
             let rules = github::GhCli::default();
@@ -2676,9 +2681,12 @@ fn run_update(check: bool, version: Option<String>) -> Result<i32> {
     update::update(&places, want, &on_path, &mut std::io::stdout())
 }
 
-fn doctor_install(settings: Option<PathBuf>) -> Result<doctor::Install> {
+fn doctor_install(
+    settings: Option<PathBuf>,
+    skills_dir: Option<PathBuf>,
+) -> Result<doctor::Install> {
     let settings_given = settings.is_some();
-    let skill = skill_layout(None, settings.as_deref())?;
+    let skill = skill_layout(skills_dir, settings.as_deref())?;
     let settings = match settings {
         Some(path) => path,
         None => install_hook::default_settings()?,

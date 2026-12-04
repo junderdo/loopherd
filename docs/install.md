@@ -107,7 +107,8 @@ lays out a skill. Beside SKILL.md it writes `references/`: these user docs
 (the tour, setup, install, glossary, an annotated herd file and a runbook
 guide), which the skill points to by topic. `loopherd docs [<topic>]`
 prints the same text, and `loopherd doctor` warns when the installed copy
-doesn't match the binary.
+doesn't match the binary (`doctor --skills-dir <dir>` checks one written
+with `install-hook --skills-dir <dir>`).
 
 ## Uninstall
 

@@ -53,7 +53,11 @@ pub const ALL: [Reference; 6] = [
 
 /// Reference file names loopherd shipped once and no longer does, which
 /// `install-hook` deletes. Any other file in `references/` is the human's.
-pub const RETIRED: [&str; 0] = [];
+#[cfg(not(test))]
+pub const RETIRED: &[&str] = &[];
+/// A stand-in, so removing retired references runs before a real one exists.
+#[cfg(test)]
+pub const RETIRED: &[&str] = &["retired.md"];
 
 /// Repo files whose links point at the annotated herd file instead.
 const HERD_FILE_EXAMPLES: &str = "docs/examples";
@@ -246,17 +250,50 @@ mod tests {
     }
 
     #[test]
+    fn no_reference_names_a_card_or_this_repos_tracker() {
+        for reference in &ALL {
+            let text = reference.text();
+            for word in ["loopherd-cards", "Trello", "trello", "LH-"] {
+                assert!(!text.contains(word), "{} names {word:?}", reference.topic);
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_labelled_with_a_path_points_at_that_file() {
+        for reference in &ALL {
+            for (label, target) in labelled_links(&reference.text()) {
+                let looks_like_a_path = label.ends_with('/') || label.ends_with(".md");
+                let file = target.split('#').next().unwrap();
+                assert!(
+                    !looks_like_a_path || label == file,
+                    "{} links [{label}]({target})",
+                    reference.topic
+                );
+            }
+        }
+    }
+
+    fn labelled_links(text: &str) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        let mut rest = text;
+        while let Some(open) = rest.find('[') {
+            match link_at(&rest[open..]) {
+                Some((label, target, after)) => {
+                    found.push((label.to_string(), target.to_string()));
+                    rest = after;
+                }
+                None => rest = &rest[open + 1..],
+            }
+        }
+        found
+    }
+
+    #[test]
     fn the_general_references_name_nothing_from_this_repo() {
         for topic in ["herd-file", "runbook"] {
             let text = find(topic).unwrap().text();
-            for word in [
-                "loopherd-cards",
-                "Trello",
-                "trello",
-                "junderdo",
-                "LH-",
-                "cargo",
-            ] {
+            for word in ["junderdo", "cargo"] {
                 assert!(!text.contains(word), "{topic} names {word:?}");
             }
         }
