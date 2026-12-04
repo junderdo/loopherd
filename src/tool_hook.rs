@@ -179,7 +179,7 @@ fn decide(
     }
     if needed == Switch::Config {
         return Ok(Some(format!(
-            "loopherd: blocked: {} may not change loopherd's config with `loopherd config set`, `config unset`, `loopherd setup` or `scripts/install --context` or `--revive-on-startup`, which could raise its own handoff or review-round limit or switches, or turn on the startup revive: {}; ask with `loopherd report --kind question`",
+            "loopherd: blocked: {} may not change loopherd's config with `loopherd config set`, `config unset`, `loopherd setup`, `scripts/install --context` or `scripts/install --revive-on-startup`, which could raise its own handoff or review-round limit or switches, or turn on the startup revive: {}; ask with `loopherd report --kind question`",
             lead.name,
             needed.humans_part()
         )));
@@ -1430,6 +1430,8 @@ mod tests {
             "scripts/install --lead-defaults merge",
             "./scripts/install --no-splash --lead-defaults=none",
             "bash scripts/install --lead-defaults",
+            "scripts/install --revive-on-startup true --lead-defaults merge",
+            "scripts/install --lead-defaults=none --revive-on-startup",
         ] {
             assert_eq!(needs(command), [Switch::LeadDefaults], "{command}");
             let message =
@@ -1473,6 +1475,9 @@ mod tests {
             "bash scripts/install --context limit=500000",
             "scripts/install --revive-on-startup true",
             "./scripts/install --no-splash --revive-on-startup=false",
+            "scripts/install --revive-on-startup",
+            "scripts/install --revive-on-startup true --no-splash",
+            "scripts/install --context limit=500000 --revive-on-startup=true",
             "env FOO=1 loopherd setup",
             "command loopherd config unset default_context_limit",
             "/home/u/.local/bin/loopherd setup --again",
@@ -1483,7 +1488,9 @@ mod tests {
                 run(&leads, all_on(), command).unwrap_or_else(|| panic!("{command} was allowed"));
             assert!(
                 message.contains("lead-h may not change loopherd's config")
-                    && message.contains("scripts/install --context` or `--revive-on-startup`")
+                    && message.contains(
+                        "`scripts/install --context` or `scripts/install --revive-on-startup`"
+                    )
                     && message.contains("the human sets loopherd's config"),
                 "{message}"
             );
