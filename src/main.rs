@@ -1756,20 +1756,27 @@ fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: setsid is async-signal-safe. A session of its own outlives the
-    // calling Claude's shells and their hangups.
+    // SAFETY: fork, _exit and setsid are async-signal-safe. The waiter is the
+    // grandchild, so init reaps it: a broker's re-exec would end a reaping thread.
+    // A session of its own outlives the calling Claude's shells and their hangups.
     unsafe {
-        command.pre_exec(|| match libc::setsid() {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
+        command.pre_exec(|| {
+            match libc::fork() {
+                -1 => return Err(std::io::Error::last_os_error()),
+                0 => {}
+                _ => libc::_exit(0),
+            }
+            match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
         });
     }
     let mut child = command
         .spawn()
         .with_context(|| format!("start {} restart-wait", exe.display()))?;
     drop(file);
-    // A broker outlives its waiters; reaping each leaves no zombie behind.
-    std::thread::spawn(move || child.wait());
+    child.wait().context("reap the restart waiter's parent")?;
     Ok(())
 }
 
@@ -1786,6 +1793,11 @@ fn run_broker(lead: &str, check: bool) -> Result<i32> {
         return Ok(0);
     }
     env.push((broker::BROKER_ENV.into(), lead.into()));
+    // A move hands on this, not its herd's credentials, which the new image sets afresh.
+    let outer_env: Vec<_> = env
+        .iter()
+        .map(|(name, _)| (name.clone(), std::env::var_os(name)))
+        .collect();
     for (name, value) in env {
         // SAFETY: the broker has started no threads yet.
         unsafe { std::env::set_var(name, value) };
@@ -1801,7 +1813,7 @@ fn run_broker(lead: &str, check: bool) -> Result<i32> {
         prs: &github::GhCli::default(),
         follow: Some(broker::Follow {
             installed: &|| installed_as(&origin.as_ref()?.path),
-            reexec: &broker::reexec,
+            reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
             every: Duration::from_secs(1),
             moved_onto: origin.as_ref().and_then(|o| o.moved_onto),
         }),

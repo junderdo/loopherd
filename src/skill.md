@@ -539,7 +539,7 @@ merge is sent; later ones run at most once a minute across its watches,
 only while `kinds` holds `merge_alert`, and a re-armed watch catches up on
 merges it missed. An attended member's merge sends none, retired or not, unless a later
 member of the herd took its branch; the watch prints `<name> merged` only
-while it is open (D140, D186). A lookup that fails
+while it is open (D140, D187). A lookup that fails
 warns on the watch's stderr. Not covered: pushes straight to the branch,
 merges after the lead's watch stops for good (a drained lead), and an
 attended member retired before its merge, which nothing announces. A `credentials` lead can't merge, so it
