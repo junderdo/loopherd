@@ -3524,26 +3524,29 @@ mod tests {
             fed.lines
         });
         let file = fs::File::create(&lock).unwrap();
-        // Only bounds a feed that never lets go: 20 `echo`s take milliseconds.
-        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        // Only bounds a feed that never finishes: 20 `echo`s take milliseconds.
+        let limit = Duration::from_secs(300);
+        let deadline = std::time::Instant::now() + limit;
+        let in_time = || std::time::Instant::now() < deadline;
         // Spins rather than waits: a feed retaking the lock between members wins any waiter.
         // Checked first, so a finished feed has already dropped its lock.
         let free_after = loop {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the feed held the lock past 300s"
-            );
+            assert!(in_time(), "the feed didn't finish within {limit:?}");
             let finished = feeding.is_finished();
             if ran() == 0 && !finished {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
+            // No yield: under load it lets a lock freed between members go unseen.
             if let Some(_held) = Lock::try_take(file.try_clone().unwrap()).unwrap() {
                 break ran();
             }
             assert!(!finished, "the lock never came free");
-            std::thread::yield_now();
         };
+        while !feeding.is_finished() {
+            assert!(in_time(), "the feed didn't finish within {limit:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let lines = feeding.join().unwrap();
 
         let failed: Vec<_> = lines.iter().filter(|l| !l.ends_with(": ok")).collect();
