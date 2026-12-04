@@ -866,8 +866,10 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
     );
     assert!(
         shepherd.contains(
-            "Write your own handoff (steps 2 and 3 of Your own handoff), then tell the human, \
-             with step 4's `/clear` lines but no `restart --self`; don't re-arm. |"
+            "Write your own handoff (steps 2 and 3 of Your own handoff), then tell the human to run \
+             `/clear` and paste step 4's `continue as the loopherd shepherd from <path>` line, with \
+             the path spelled out: a `go` alone resumes nothing here, since only a `shepherd \
+             handoff` line records the resume. Arm no `restart --self`; don't re-arm."
         ),
         "{shepherd}"
     );
