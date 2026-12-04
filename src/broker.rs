@@ -2030,8 +2030,8 @@ fn start_with(
             return Err(LockHeld {
                 pid,
                 why: format!(
-                    "{} is held by {holder}, which records nothing in it, as a broker older than \
-                     this loopherd does, and didn't let it go within {}; {fix}",
+                    "{} is held by {holder}, which records nothing in it and didn't let it go \
+                     within {}; {fix}",
                     lock.display(),
                     humantime::format_duration(wait)
                 ),
@@ -2048,18 +2048,18 @@ fn start_with(
 /// so no broker starts until its holder lets go.
 #[derive(Debug)]
 pub struct LockHeld {
-    /// The pid a broker recorded, when one did: an older broker, which
-    /// `broker-restart` can replace. Without one, the holder may not be a broker.
+    /// The pid a broker recorded, which `broker-restart` replaces; it may be a broker
+    /// stuck exiting or a reused pid. Without one, the holder may not be a broker.
     pub pid: Option<u32>,
     pub why: String,
 }
 
 impl LockHeld {
     /// Who holds the lock, as a warning's reason that no broker started.
-    pub fn holder(&self) -> &'static str {
+    pub fn holder(&self) -> String {
         match self.pid {
-            Some(_) => "an older broker still holds its lock",
-            None => "something that recorded no pid still holds its lock",
+            Some(pid) => format!("a broker (pid {pid}) still holds its lock with nothing recorded"),
+            None => "something that recorded no pid still holds its lock".into(),
         }
     }
 }
@@ -4908,7 +4908,7 @@ mod tests {
     #[test]
     fn a_lock_held_with_no_record_past_the_wait_fails_the_start_naming_its_holder() {
         let world = World::new();
-        // A broker that never records, as one older than the lock's record does.
+        // A broker that recorded its pid but holds its lock with nothing recorded.
         let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
         std::fs::write(
             pid_file(&world.paths, "lead-h"),
