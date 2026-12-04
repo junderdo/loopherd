@@ -1115,7 +1115,7 @@ impl Installs<'_> {
     /// Re-execs the loopherd on PATH when it is another file than this
     /// broker runs and not one that already failed to take over. Returns
     /// only when it didn't move, noting the lead's mailbox and returning the
-    /// install if it tried.
+    /// install if it tried, unless the install changed during its check.
     fn move_onto_newer(&mut self, paths: &Paths, lead: &str, lock: &Lock) -> Option<FileId> {
         self.looked = Instant::now();
         let exe = (self.follow.installed)()?;
@@ -1124,6 +1124,9 @@ impl Installs<'_> {
             return None;
         }
         let e = (self.follow.reexec)(&exe, lead, lock);
+        if e.is::<ChangedDuringCheck>() {
+            return None;
+        }
         self.failed = Some(file);
         let text = format!(
             "{lead}'s broker couldn't move onto the loopherd installed at {}, so it serves on \
@@ -1244,8 +1247,25 @@ struct LockRecord {
 }
 
 impl LockRecord {
+    /// Rewrites the record in place, as renaming over it would drop the lock
+    /// on it. Padding a shorter record with blank lines before trimming it
+    /// keeps every read whole: old, padded, or new.
     fn write(&self) {
-        let _ = std::fs::write(&self.path, &self.text);
+        use std::os::unix::fs::FileExt;
+        let Ok(file) = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&self.path)
+        else {
+            return;
+        };
+        let old = file.metadata().map_or(0, |m| m.len());
+        let mut bytes = self.text.clone().into_bytes();
+        bytes.resize(bytes.len().max(old as usize), b'\n');
+        if file.write_all_at(&bytes, 0).is_ok() {
+            let _ = file.set_len(self.text.len() as u64);
+        }
     }
 
     fn clear(&self) {
@@ -2139,12 +2159,14 @@ pub fn reexec(
 ) -> anyhow::Error {
     use std::os::unix::process::CommandExt;
     let probed = FileId::of(exe);
-    if let Err(e) = probe(exe, lead) {
+    let checked = probe(exe, lead);
+    // Compared first: a check that failed judged a file no longer installed.
+    let Some(file) = probed.filter(|&file| FileId::of(exe) == Some(file)) else {
+        return ChangedDuringCheck(exe.to_path_buf()).into();
+    };
+    if let Err(e) = checked {
         return e;
     }
-    let Some(file) = probed.filter(|&file| FileId::of(exe) == Some(file)) else {
-        return anyhow!("{} changed during its startup check", exe.display());
-    };
     let fd = lock.as_raw_fd();
     // SAFETY: fcntl only changes close-on-exec on a descriptor `lock` keeps open.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
@@ -2170,6 +2192,18 @@ pub fn reexec(
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     anyhow!(e).context(format!("exec {}", exe.display()))
 }
+
+/// An install replaced while it was probed, which the next look probes afresh.
+#[derive(Debug)]
+struct ChangedDuringCheck(PathBuf);
+
+impl std::fmt::Display for ChangedDuringCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} changed during its startup check", self.0.display())
+    }
+}
+
+impl std::error::Error for ChangedDuringCheck {}
 
 fn probe(exe: &Path, lead: &str) -> Result<()> {
     let mut child = std::process::Command::new(exe)
@@ -6118,6 +6152,43 @@ mod tests {
             *tried.lock().unwrap(),
             vec![(installed.clone(), "lead-h".to_string(), true)]
         );
+    }
+
+    #[test]
+    fn a_reader_never_sees_a_lock_record_empty_or_missing_a_line_while_it_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lead-h.lock");
+        let mut record = LockRecord {
+            path: path.clone(),
+            text: "30\nmarks\nfile 1 2\n".into(),
+        };
+        record.write();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut torn = vec![];
+                while !done.load(Ordering::SeqCst) {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    if !text.starts_with("30\nmarks\nfile 1 2\n") {
+                        torn.push(text);
+                    }
+                }
+                torn
+            });
+            for ino in 0..20_000u64 {
+                // Alternating widths, so a rewrite both shortens and lengthens it.
+                let ino = if ino % 2 == 0 { ino } else { u64::MAX - ino };
+                record.failed(FileId { dev: 1, ino });
+            }
+            done.store(true, Ordering::SeqCst);
+            let torn = reader.join().unwrap();
+            assert!(
+                torn.is_empty(),
+                "{} torn reads, as {:?}",
+                torn.len(),
+                torn.first()
+            );
+        });
     }
 
     #[test]
