@@ -6,9 +6,9 @@
 # the mattpocock-skills plugin, the herdr plugin and its key bindings, asking
 # on /dev/tty, runs `loopherd setup` and, last, `loopherd doctor`.
 # LOOPHERD_NO_SPLASH=1 skips the splash. LOOPHERD_UPDATE=1, set by `loopherd
-# update`, also asks none of the offers: it refreshes only the agent types
-# loopherd installed and names the skills plugin's update, as `scripts/install
-# --update` does. LOOPHERD_VERSION=vX.Y.Z pins a
+# update`, also asks none of the offers, saying so: it refreshes only the agent
+# types loopherd installed and names the skills plugin's update, as
+# `scripts/install --update` does. LOOPHERD_VERSION=vX.Y.Z pins a
 # release; LOOPHERD_RELEASE_BASE replaces
 # https://github.com/junderdo/loopherd/releases. Unless it does, the installed
 # tag is recorded in <config dir>/install.toml for `loopherd update`.
@@ -153,6 +153,9 @@ run_extras() {
 # Called on the last line, so `curl | sh` runs nothing from a cut-off download.
 main() {
   [ "$#" -eq 0 ] || die "takes no options; it asks about each extra as it installs"
+  # A variable left in a shell would otherwise hide a fresh install's offers silently.
+  [ "${LOOPHERD_UPDATE:-}" != 1 ] ||
+    say "updating without offering the extras (LOOPHERD_UPDATE=1); for a fresh install's offers, run without it"
   need_tools
   target=$(target)
   base=${LOOPHERD_RELEASE_BASE:-https://github.com/junderdo/loopherd/releases}

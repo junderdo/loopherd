@@ -407,7 +407,7 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
     let status = Command::new("sh")
         .arg(&script)
         .env("LOOPHERD_VERSION", tag)
-        // An env var, not a flag: older installers refuse flags but ignore it.
+        // An env var, not a flag: current installers refuse any argument.
         .env("LOOPHERD_UPDATE", "1")
         // For an older installer, which still plays the splash under LOOPHERD_UPDATE.
         .env("LOOPHERD_NO_SPLASH", "1")
