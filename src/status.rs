@@ -473,18 +473,32 @@ fn text(view: &View, color: bool, strays: bool) -> String {
 /// A member's status: a retired entry's names its retirement so a grepped row
 /// can't pass for an open member, whatever herdr says of its pane.
 pub fn label(member: &Member) -> String {
+    label_aged(member, true)
+}
+
+/// [`label`] without the minutes a stall or wait has lasted, which change
+/// while the status itself holds.
+pub fn ageless_label(member: &Member) -> String {
+    label_aged(member, false)
+}
+
+fn label_aged(member: &Member, aged: bool) -> String {
+    let age = |minutes: u64| match aged {
+        true => format!(" {minutes}m"),
+        false => String::new(),
+    };
     match (member.retired.as_deref(), member.gone) {
         (Some("unknown"), _) => "retired".into(),
         (Some(at), _) => format!("retired {at}"),
         (None, true) => "gone".into(),
         (None, false) => {
             let status = match member.stalled {
-                Some(minutes) => format!("stalled {minutes}m"),
+                Some(minutes) => format!("stalled{}", age(minutes)),
                 None => member.status.as_str().into(),
             };
             match member.waiting {
                 Some(Waiting { kind, minutes }) => {
-                    format!("{status}, {} waiting {minutes}m", kind.as_str())
+                    format!("{status}, {} waiting{}", kind.as_str(), age(minutes))
                 }
                 None => status,
             }
@@ -1607,6 +1621,8 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             "2026-11-24T23:30:00Z",
             Body::report(Kind::Question, "which DB?"),
         );
+        assert!(lead_row("2026-11-24T23:40:00Z").contains("  idle  "));
+        crate::awaiting::mark(m, "w1:plead-prs", "lead-prs").unwrap();
 
         let row = lead_row("2026-11-24T23:40:00Z");
         assert!(row.contains("  idle, gate waiting 18m  "), "{row}");
@@ -1621,6 +1637,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             "2026-11-24T23:50:00Z",
             Body::report(Kind::Question, "which DB?"),
         );
+        crate::awaiting::mark(m, "w1:plead-prs", "lead-prs").unwrap();
         assert!(lead_row("2026-11-25T00:02:00Z").contains("  idle, question waiting 12m  "));
         post(m, "lead-prs", "2026-11-25T00:03:00Z", Body::Answered {});
         assert!(lead_row("2026-11-25T00:10:00Z").contains("  idle  "));
