@@ -27,8 +27,9 @@ pub struct Upgrade<'a> {
     pub terminal: Option<&'a mut dyn BufRead>,
     /// Renders a herd's named template as init would write it, only when offered.
     pub render: &'a dyn Fn(&str, &str) -> Result<NewTemplate>,
-    /// Whether a repo's tracker is local, which init gives no grill-batch.
-    pub local_tracker: &'a dyn Fn(&Path) -> bool,
+    /// Whether a repo's tracker is local, which init gives no grill-batch;
+    /// none when it can't be read.
+    pub local_tracker: &'a dyn Fn(&Path) -> Option<bool>,
 }
 
 /// A template as init would write it for one herd.
@@ -67,7 +68,7 @@ struct Herd<'a> {
     doc: &'a DocumentMut,
     defaults: &'a SwitchValues,
     paths: &'a Paths,
-    local_tracker: &'a dyn Fn(&Path) -> bool,
+    local_tracker: &'a dyn Fn(&Path) -> Option<bool>,
 }
 
 enum State {
@@ -152,7 +153,8 @@ static MIGRATIONS: [Migration; 8] = [
     },
 ];
 
-/// Not for a local tracker's herd: init offers it no batch grill.
+/// Not for a local tracker's herd, which init offers no batch grill, nor for
+/// one whose tracker can't be read, which init couldn't render it for.
 fn grill_batch(herd: &Herd) -> State {
     let repo = herd
         .doc
@@ -160,8 +162,8 @@ fn grill_batch(herd: &Herd) -> State {
         .and_then(Item::as_str)
         .unwrap_or_default();
     match (herd.local_tracker)(&expand_home(repo, &herd.paths.home)) {
-        true => State::Current,
-        false => template(herd, "grill-batch"),
+        Some(false) => template(herd, "grill-batch"),
+        Some(true) | None => State::Current,
     }
 }
 
@@ -457,7 +459,7 @@ pub fn upgrade(
 /// the herds that have any.
 pub fn pending(
     paths: &Paths,
-    local_tracker: &dyn Fn(&Path) -> bool,
+    local_tracker: &dyn Fn(&Path) -> Option<bool>,
 ) -> Result<Vec<(String, Vec<&'static str>)>> {
     let defaults = lead_defaults(paths)?;
     let mut pending = vec![];
@@ -485,7 +487,7 @@ fn offered(
     paths: &Paths,
     herd: &str,
     defaults: &SwitchValues,
-    local_tracker: &dyn Fn(&Path) -> bool,
+    local_tracker: &dyn Fn(&Path) -> Option<bool>,
 ) -> Result<Vec<&'static Migration>> {
     let declined = load(&paths.herds, herd)?.declined;
     let doc = read(&file_of(&paths.herds, herd)?)?;
@@ -1019,7 +1021,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &render,
-            local_tracker: &|_| false,
+            local_tracker: &|_| Some(false),
         };
         upgrade(paths, herd, how, &mut out).unwrap();
         String::from_utf8(out).unwrap()
@@ -1254,7 +1256,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &render,
-            local_tracker: &|_| false,
+            local_tracker: &|_| Some(false),
         };
         upgrade(&paths, Some("h"), how, &mut vec![]).unwrap();
         assert_eq!(text(&paths), set_by_hand);
@@ -1268,7 +1270,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &render,
-            local_tracker: &|_| false,
+            local_tracker: &|_| Some(false),
         };
         upgrade(paths, herd, how, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
@@ -1311,7 +1313,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: None,
             render: &render,
-            local_tracker: &|_| false,
+            local_tracker: &|_| Some(false),
         };
         upgrade(&paths, None, how, &mut out).unwrap();
         assert_eq!(
@@ -1338,7 +1340,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: None,
             render: &render,
-            local_tracker: &|_| false,
+            local_tracker: &|_| Some(false),
         };
         upgrade(&paths, Some("h"), how, &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "herd h is up to date\n");
@@ -1519,7 +1521,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &render,
-            local_tracker: &|_| false,
+            local_tracker: &|_| Some(false),
         };
         let mut out = vec![];
         upgrade(paths, Some("h"), how, &mut out)?;
@@ -1713,7 +1715,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &|_, _| bail!("no origin"),
-            local_tracker: &|_| false,
+            local_tracker: &|_| Some(false),
         };
         upgrade(paths, Some("h"), how, &mut out).unwrap();
         String::from_utf8(out).unwrap()
@@ -2027,7 +2029,7 @@ merge = false # the human merges
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
             render: &render,
-            local_tracker: &|_| false,
+            local_tracker: &|_| Some(false),
         };
         upgrade(&paths, Some("h"), how, &mut out).unwrap();
         let printed = String::from_utf8(out).unwrap();

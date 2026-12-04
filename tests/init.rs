@@ -9020,3 +9020,27 @@ fn herd_upgrade_names_what_grill_batch_needs_beyond_the_herd_file() {
         "{shown}"
     );
 }
+
+#[test]
+fn herd_upgrade_offers_no_grill_batch_to_a_herd_whose_checkout_cant_be_read() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[
+        "--tracker",
+        "local",
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+    ]));
+    // Its checkout stops being a git repo, as a moved or unsafe one reads.
+    fs::rename(fixture.repo().join(".git"), fixture.root.path().join("git")).unwrap();
+
+    let out = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+
+    assert_ok(&out);
+    assert!(
+        !text(&out.stdout).contains("grill-batch"),
+        "{}",
+        text(&out.stdout)
+    );
+}

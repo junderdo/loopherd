@@ -1504,15 +1504,14 @@ struct Rendered {
 }
 
 /// Whether the tracker doc of `repo`'s checkout names a local tracker, whose
-/// herd init gives no grill-batch; a repo without a readable one is not.
-pub fn tracker_is_local(repo: &Path) -> bool {
-    let Ok(root) = checkout_root(repo) else {
-        return false;
-    };
-    matches!(
-        tracker::read(&root.join(tracker::TRACKER_DOC)),
-        Ok(Some(doc)) if tracker::kind_named(&doc) == tracker::Kind::Local
-    )
+/// herd init gives no grill-batch; none when the checkout or doc can't be read.
+pub fn tracker_is_local(repo: &Path) -> Option<bool> {
+    let root = checkout_root(repo).ok()?;
+    match tracker::read(&root.join(tracker::TRACKER_DOC)).ok()? {
+        Some(doc) => Some(tracker::kind_named(&doc) == tracker::Kind::Local),
+        // init settles a repo without one as GitHub.
+        None => Some(false),
+    }
 }
 
 /// `template` as init would write it now for the existing `herd`, rendered as
