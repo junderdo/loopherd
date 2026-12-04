@@ -61,6 +61,10 @@ const SHEEP: [&str; 4] = [
 const HEADINGS: [&str; 6] = ["NAME", "STATUS", "", "BRANCH", "WORKTREE", "PANE"];
 /// Where the CONTEXT column goes when any row has a gauge: after the status time.
 const GAUGE: usize = 3;
+/// The branch's leading characters the list must show for the detail to go beside it.
+const BRANCH_SHOWN: usize = 8;
+/// The narrowest detail that goes beside the list.
+const DETAIL_BESIDE_MIN_WIDTH: u16 = 40;
 
 /// Work for the reader thread: anything that touches herdr or the ledger,
 /// which can hang, so the input loop never does.
@@ -254,8 +258,11 @@ struct Row {
 struct Panel {
     title: Line<'static>,
     rows: Vec<Row>,
-    /// Columns a herd table needs to show its rows whole; 0 for the strays.
+    /// Columns a herd table needs to show its title and rows whole; 0 for the strays.
     width: u16,
+    /// Columns that show every column before the branch and the branch's
+    /// first [`BRANCH_SHOWN`] characters; 0 for the strays.
+    least: u16,
 }
 
 impl Panel {
@@ -484,11 +491,13 @@ impl App {
         frame.render_widget(self.banner(banner.width), banner);
         let panels = self.panels(now);
         let tables = panels.iter().map(|p| p.width).max().unwrap_or(0);
-        let [list, side] =
-            Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
-                .areas(body);
+        let least = panels.iter().map(|p| p.least).max().unwrap_or(0);
+        let room = body.width.saturating_sub(DETAIL_BESIDE_MIN_WIDTH);
         match self.detail(now) {
-            Some(detail) if tables > 0 && list.width >= tables => {
+            Some(detail) if tables > 0 && least <= room => {
+                let [list, side] =
+                    Layout::horizontal([Constraint::Length(tables.min(room)), Constraint::Fill(1)])
+                        .areas(body);
                 self.draw_panels(frame.buffer_mut(), list, panels, None);
                 self.draw_detail(frame.buffer_mut(), side, detail);
             }
@@ -930,6 +939,7 @@ impl App {
         let spinner = self.opened.map_or(0, |at| {
             now.saturating_duration_since(at).as_millis() / TICK.as_millis()
         }) as usize;
+        let branch = if gauged { GAUGE + 1 } else { GAUGE };
         let mut panels = vec![];
         let mut target = 0;
         for (i, (((name, members), cells), gauges)) in
@@ -1003,13 +1013,19 @@ impl App {
                 .map(|r| r.line.width())
                 .max()
                 .unwrap_or(0);
+            let title = match view.herds.get(i) {
+                Some(herd) => self.outlines.title(herd, self.theme),
+                None => Line::styled(format!(" {name} "), Modifier::BOLD),
+            };
+            let width = (widest.max(title.width()) + 2).min(u16::MAX as usize) as u16;
+            let glyph_and_borders = 3 + 2;
+            let before_branch: usize = widths[..branch].iter().map(|w| w + 2).sum();
+            let least = glyph_and_borders + before_branch + widths[branch].min(BRANCH_SHOWN);
             panels.push(Panel {
-                title: match view.herds.get(i) {
-                    Some(herd) => self.outlines.title(herd, self.theme),
-                    None => Line::styled(format!(" {name} "), Modifier::BOLD),
-                },
+                title,
                 rows,
-                width: (widest + 2).min(u16::MAX as usize) as u16,
+                width,
+                least: width.min(least.min(u16::MAX as usize) as u16),
             });
         }
         let strays = stray_lines(view);
@@ -1026,6 +1042,7 @@ impl App {
                 title: Line::styled(format!(" {title} "), Modifier::BOLD),
                 rows,
                 width: 0,
+                least: 0,
             });
         }
         panels
@@ -1572,7 +1589,32 @@ max = 3
         let terminal = render_at(&app, now, 120, 30);
         assert!(
             title_row(&terminal, "prs")
-                .starts_with("│╭ prs  merge install rebase cards design dialogs ready  ⏸ xxxxxx╮"),
+                .starts_with("│╭ prs  merge install rebase cards design dialogs ready  ⏸ xxxxxx"),
+            "{:#?}",
+            lines(&terminal)
+        );
+    }
+
+    #[test]
+    fn a_paused_herds_badge_shows_whole_beside_the_detail_on_a_wide_pane() {
+        let herd = "repo = \"/r\"\n[lead]\nprompt = \"lead\"\n";
+        let root = config_dir(&[("loopherd-ui", herd)], None);
+        std::fs::create_dir(root.path().join("paused")).unwrap();
+        let pause = r#"{"since": "2026-11-05T09:00:00Z", "reason": "freeze"}"#;
+        std::fs::write(root.path().join("paused/loopherd-ui"), pause).unwrap();
+        let mut ledger = ledger();
+        for name in ["a", "b"] {
+            ledger.0.get_mut(name).unwrap().herd = Some("loopherd-ui".into());
+        }
+        let now = Instant::now();
+
+        let app = app_in(root.path(), &herdr(), &ledger, now);
+
+        let terminal = render_at(&app, now, 250, 30);
+        assert!(
+            title_row(&terminal, "loopherd-ui").starts_with(
+                "│╭ loopherd-ui  merge install rebase cards design dialogs ready  ⏸ freeze ╮╭ b "
+            ),
             "{:#?}",
             lines(&terminal)
         );
@@ -3283,18 +3325,22 @@ max = 3
     }
 
     #[test]
-    fn the_detail_sits_beside_the_list_while_the_list_share_fits_the_tables_columns() {
+    fn the_detail_sits_beside_the_list_while_the_list_shows_the_columns_through_the_branchs_start()
+    {
         let (herdr, now) = (herdr(), Instant::now());
         let app = app(&herdr, &ledger(), now);
 
+        // The tables are 58 columns whole, 35 through the 6-column branch.
         let wide = render_at(&app, now, 120, 20);
         let (x, y) = pos(&wide, "╭ b ");
-        // Inside the window's border, 118 columns split 65/53.
-        assert_eq!(x, 66, "{:#?}", lines(&wide));
+        assert_eq!(x, 59, "{:#?}", lines(&wide));
         assert_eq!(cell(&wide, (x, y)).fg, PURPLE);
         assert!(lines(&wide)[y as usize].starts_with("│╭ prs "));
 
-        let narrow = render_at(&app, now, 100, 20);
+        let beside = render_at(&app, now, 77, 20);
+        assert_eq!(pos(&beside, "╭ b ").0, 36, "{:#?}", lines(&beside));
+
+        let narrow = render_at(&app, now, 76, 20);
         assert!(
             lines(&narrow)[2].starts_with("│╭ prs ") && lines(&narrow)[2].ends_with("─╮│"),
             "the list fills the width: {:#?}",
@@ -3304,13 +3350,91 @@ max = 3
         let mut ledger = ledger();
         ledger.0.get_mut("b").unwrap().worktree =
             Some("/nonexistent/wt-b-on-a-branch-with-a-long-name".into());
-        let widened = render_at(&self::app(&herdr, &ledger, now), now, 120, 20);
+        let widened = render_at(&self::app(&herdr, &ledger, now), now, 77, 20);
         assert_eq!(
             pos(&widened, "╭ b ").0,
-            1,
-            "wider columns stack it: {:#?}",
+            36,
+            "columns after the branch don't stack it: {:#?}",
             lines(&widened)
         );
+    }
+
+    /// The fixture's herds with `a`'s worktree on a 25-column branch, so its
+    /// list needs 79 columns whole and 37 to show the columns through
+    /// `feat/LH-`, and `b`'s detail selected.
+    fn on_a_long_branch(now: Instant) -> (App, tempfile::TempDir) {
+        let mut ledger = ledger();
+        let worktree = on("feat/LH-533-a-long-branch");
+        let a = ledger.0.get_mut("a").unwrap();
+        a.repo = worktree.path().into();
+        a.worktree = Some(worktree.path().into());
+        (app(&herdr(), &ledger, now), worktree)
+    }
+
+    #[test]
+    fn wide_enough_for_the_whole_tables_the_list_takes_their_width_and_the_detail_the_rest() {
+        let now = Instant::now();
+        let (app, _worktree) = on_a_long_branch(now);
+
+        let terminal = render_at(&app, now, 140, 20);
+
+        let title = &lines(&terminal)[2];
+        assert!(title.starts_with("│╭ prs "), "{:#?}", lines(&terminal));
+        assert_eq!(pos(&terminal, "╭ b ").0, 80, "{:#?}", lines(&terminal));
+        assert!(title.ends_with("─╮│"), "{:#?}", lines(&terminal));
+        assert!(
+            lines(&terminal)[5].contains("feat/LH-533-a-long-branch  .tmp"),
+            "{:#?}",
+            lines(&terminal)
+        );
+        assert!(
+            lines(&terminal)[5].contains("w1:ta/w1:pa││"),
+            "{:#?}",
+            lines(&terminal)
+        );
+    }
+
+    #[test]
+    fn the_detail_stays_beside_a_list_cut_to_the_branchs_first_eight_characters() {
+        let now = Instant::now();
+        let (app, _worktree) = on_a_long_branch(now);
+
+        let terminal = render_at(&app, now, 79, 20);
+
+        // 77 body columns: 37 for the list, 40 for the detail.
+        assert_eq!(pos(&terminal, "╭ b ").0, 38, "{:#?}", lines(&terminal));
+        assert!(
+            lines(&terminal)[5]
+                .ends_with("working           feat/LH-││ worktree /nonexistent/wt-b           ││"),
+            "the branch keeps its head: {:#?}",
+            lines(&terminal)
+        );
+    }
+
+    #[test]
+    fn a_column_short_of_the_branchs_first_eight_characters_the_detail_stacks() {
+        let now = Instant::now();
+        let (app, _worktree) = on_a_long_branch(now);
+
+        let terminal = render_at(&app, now, 78, 20);
+
+        assert_eq!(pos(&terminal, "╭ b ").0, 1, "{:#?}", lines(&terminal));
+    }
+
+    #[test]
+    fn beside_the_list_the_detail_fills_the_body_with_no_gap() {
+        let now = Instant::now();
+        let (app, _worktree) = on_a_long_branch(now);
+
+        for width in [79, 100, 121, 160] {
+            let terminal = render_at(&app, now, width, 20);
+            let title = &lines(&terminal)[2];
+            assert!(
+                title.starts_with("│╭ prs ") && title.contains("╮╭ b ") && title.ends_with("─╮│"),
+                "at {width}: {:#?}",
+                lines(&terminal)
+            );
+        }
     }
 
     #[test]
@@ -3333,7 +3457,7 @@ max = 3
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
 
         let terminal = render_at(&app, now, 120, 20);
-        assert_eq!(pos(&terminal, "╭ b ").0, 66, "{:#?}", lines(&terminal));
+        assert_eq!(pos(&terminal, "╭ b ").0, 59, "{:#?}", lines(&terminal));
     }
 
     #[test]
@@ -3474,9 +3598,13 @@ max = 3
 
     /// A worktree on branch `feat/x`.
     fn on_branch() -> tempfile::TempDir {
+        on("feat/x")
+    }
+
+    fn on(branch: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let ok = std::process::Command::new("git")
-            .args(["init", "--quiet", "-b", "feat/x"])
+            .args(["init", "--quiet", "-b", branch])
             .arg(dir.path())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -3862,7 +3990,7 @@ max = 3
         ledger.0.get_mut("done-1").unwrap().retired_at = Some("2026-11-17T08:00:00Z".into());
         let mut app = app(&herdr, &ledger, now);
         press(&mut app, &[KeyCode::Char('a')], &herdr, &ledger);
-        let terminal = render_at(&app, now, 120, 30);
+        let terminal = render_at(&app, now, 160, 30);
         let shown = lines(&terminal);
         let row = |name: &str| {
             shown
@@ -3875,8 +4003,8 @@ max = 3
         assert_eq!(
             shown[retired - 1..=retired],
             [
-                "││   NAME    STATUS                                 BRANCH  WORKTREE   PANE                                           ││",
-                "││ · done-1  retired 2026-11-17T08:00:00Z           -       wt-done-1  w1:pdone-1                                     ││",
+                "││   NAME    STATUS                                 BRANCH  WORKTREE   PANE      ││                                                                           ││",
+                "││ · done-1  retired 2026-11-17T08:00:00Z           -       wt-done-1  w1:pdone-1││                                                                           ││",
             ]
         );
         assert!(
