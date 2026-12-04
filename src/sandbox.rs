@@ -1048,7 +1048,7 @@ fn start(
     if let Some(refusal) = loosened_refusal(paths, name, &lead.herd, &loosened)? {
         return Err(refusal);
     }
-    let exposure = temp_dir_exposure(&worktree, claude_temp_root(paths).as_deref());
+    let exposure = worktree_exposure(paths, &worktree);
     if let Some(why) = &exposure {
         let why = format!("{why}; move herd {}'s repo out of it", lead.herd);
         if let Some(refusal) = refusal_by_mode(paths, name, &lead.herd, &why)? {
@@ -1197,6 +1197,12 @@ pub fn exposed(paths: &Paths, name: &str, herd: &str) -> Result<Option<String>> 
     Ok(temp_dir_exposure(&worktree, root.as_deref()))
 }
 
+/// Why a member's sandbox can't keep it out of the other worktrees beside
+/// `worktree`, if Claude Code's temp dir holds it.
+pub fn worktree_exposure(paths: &Paths, worktree: &Path) -> Option<String> {
+    temp_dir_exposure(worktree, claude_temp_root(paths).as_deref())
+}
+
 /// The base Claude Code puts its per-uid temp dir in, as this process's env has it.
 /// `None` under unit tests that don't set it, as their own temp dirs may sit inside it.
 fn claude_temp_base(paths: &Paths) -> Option<PathBuf> {
@@ -1220,7 +1226,7 @@ fn temp_base_in(env: impl Fn(&str) -> Option<OsString>, macos: bool) -> PathBuf 
 }
 
 /// The per-uid temp dir Claude Code's sandbox opens to every command's writes.
-fn claude_temp_root(paths: &Paths) -> Option<PathBuf> {
+pub fn claude_temp_root(paths: &Paths) -> Option<PathBuf> {
     claude_temp_base(paths).map(|base| temp_root_in(base, current_uid()))
 }
 
