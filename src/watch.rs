@@ -1114,8 +1114,8 @@ impl Unled<'_> {
 
 /// Each unretired lead in `herds` (empty is every herd) on the herdr at `here`
 /// whose broker isn't running on this poll and the last, as `down` holds
-/// them, with its `no broker` event, once per streak. A streak is keyed by
-/// the lead's spawn, so a re-created lead starts afresh.
+/// them, with its `no broker` event, once per streak. `down` and the streak
+/// are keyed by the lead's spawn, so a re-created lead starts afresh.
 fn no_broker(
     fired: &mut Fired,
     down: &mut HashSet<String>,
@@ -1135,10 +1135,10 @@ fn no_broker(
         let key = format!("{} {} since {}", lead.name, line::NO_BROKER, lead.created);
         let line = format!("{} {}", lead.name, line::NO_BROKER);
         if crate::broker::running(paths, &lead.name) {
-            down.remove(&lead.name);
+            down.remove(&key);
             notify::broker_running(mailboxes, &lead.name)?;
             fired.end(&key)?;
-        } else if !down.insert(lead.name.clone()) && !fired.keys.contains(&key) {
+        } else if !down.insert(key.clone()) && !fired.keys.contains(&key) {
             let covers = None;
             events.push((lead.name, Event { key, line, covers }));
         }
@@ -6046,6 +6046,32 @@ mod tests {
         world.retire("lh-1");
         world.touch("tasks", "2\n");
         assert_eq!(world.shepherd_polls(&notifier, &DOWN), None);
+    }
+
+    #[test]
+    fn a_lead_re_created_under_its_name_needs_two_polls_down_of_its_own() {
+        let (mut world, _, _) = guarded("", vec![]);
+        world.broker = None;
+        let reports = world.reports();
+        let mut fired = Fired::shepherds(&reports).unwrap();
+        let mut down = HashSet::new();
+        let mut poll = |world: &Checked| {
+            let events = no_broker(
+                &mut fired,
+                &mut down,
+                &world.paths,
+                &reports,
+                &world.ledger,
+                &[],
+                None,
+            )
+            .unwrap();
+            events.into_iter().map(|(_, e)| e.line).collect::<Vec<_>>()
+        };
+        assert!(poll(&world).is_empty());
+        world.ledger.0.get_mut("lead-cards").unwrap().created = "2026-11-02T00:00:00Z".into();
+        assert!(poll(&world).is_empty(), "the old spawn's poll confirmed it");
+        assert_eq!(poll(&world), ["lead-cards no broker"]);
     }
 
     #[test]
