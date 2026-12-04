@@ -1,5 +1,6 @@
 //! The Claude Code sandbox a lead runs in, written from its switches (D83, D89).
 
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -1047,7 +1048,7 @@ fn start(
     if let Some(refusal) = loosened_refusal(paths, name, &lead.herd, &loosened)? {
         return Err(refusal);
     }
-    let exposure = temp_dir_exposure(&worktree, claude_temp_root().as_deref());
+    let exposure = temp_dir_exposure(&worktree, claude_temp_root(paths).as_deref());
     if let Some(why) = &exposure {
         let why = format!("{why}; move herd {}'s repo out of it", lead.herd);
         if let Some(refusal) = refusal_by_mode(paths, name, &lead.herd, &why)? {
@@ -1177,22 +1178,62 @@ pub fn loosened(paths: &Paths, name: &str, herd: &str) -> Result<Vec<String>> {
 
 /// Why lead `name`'s sandbox can't keep it out of its herd's other worktrees
 /// on this machine, if it can't.
+/// Judged by the temp dir its settings pin, when they were written, rather than by
+/// whichever shell asks.
 pub fn exposed(paths: &Paths, name: &str, herd: &str) -> Result<Option<String>> {
     let worktree = worktree_path(&herd::repo(paths, herd)?, name);
-    Ok(temp_dir_exposure(&worktree, claude_temp_root().as_deref()))
+    let pinned = std::fs::read_to_string(settings_file(paths, name))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|settings| {
+            settings["env"]["CLAUDE_CODE_TMPDIR"]
+                .as_str()
+                .map(PathBuf::from)
+        });
+    let root = match pinned {
+        Some(base) => Some(temp_root_in(base, current_uid())),
+        None => claude_temp_root(paths),
+    };
+    Ok(temp_dir_exposure(&worktree, root.as_deref()))
 }
 
-/// The per-uid temp dir Claude Code's sandbox opens to every command's writes;
-/// `None` under unit tests, whose own temp dirs may sit inside it.
-fn claude_temp_root() -> Option<PathBuf> {
-    if cfg!(test) {
+/// The base Claude Code puts its per-uid temp dir in, as this process's env has it.
+/// `None` under unit tests that don't set it, as their own temp dirs may sit inside it.
+fn claude_temp_base(paths: &Paths) -> Option<PathBuf> {
+    if cfg!(test) && (paths.env)("CLAUDE_CODE_TMPDIR").is_none() {
         return None;
     }
-    let base = std::env::var_os("CLAUDE_CODE_TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    Some(temp_base_in(paths.env, cfg!(target_os = "macos")))
+}
+
+/// `$CLAUDE_CODE_TMPDIR`, else Claude Code's own default: `/tmp` on macOS,
+/// the OS temp dir elsewhere. An empty variable counts as unset, as Claude Code has it.
+fn temp_base_in(env: impl Fn(&str) -> Option<OsString>, macos: bool) -> PathBuf {
+    let set = |name: &str| env(name).filter(|value| !value.is_empty());
+    let os_temp = || match macos {
+        true => None,
+        false => set("TMPDIR"),
+    };
+    set("CLAUDE_CODE_TMPDIR")
+        .or_else(os_temp)
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
+}
+
+/// The per-uid temp dir Claude Code's sandbox opens to every command's writes.
+fn claude_temp_root(paths: &Paths) -> Option<PathBuf> {
+    claude_temp_base(paths).map(|base| temp_root_in(base, current_uid()))
+}
+
+/// The base loopherd pins in a lead's settings, so its pane, whose env is herdr's,
+/// can't move the temp dir it was checked against: [`claude_temp_root`]'s parent,
+/// the same from a shell and from a sandboxed command whose base is the dir itself.
+fn pinned_temp_base(paths: &Paths) -> Option<PathBuf> {
+    claude_temp_root(paths).and_then(|root| root.parent().map(Path::to_path_buf))
+}
+
+fn current_uid() -> u32 {
     // SAFETY: getuid can't fail and touches no memory.
-    Some(temp_root_in(base, unsafe { libc::getuid() }))
+    unsafe { libc::getuid() }
 }
 
 /// A sandboxed Claude Code command gets the resolved root itself as its base.
@@ -1204,8 +1245,18 @@ fn temp_root_in(base: PathBuf, uid: u32) -> PathBuf {
     }
 }
 
+/// `path` with its symlinks resolved, through its nearest existing ancestor.
+fn real_path(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            let real = ancestor.canonicalize().ok()?;
+            Some(real.join(path.strip_prefix(ancestor).ok()?))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 fn temp_dir_exposure(worktree: &Path, root: Option<&Path>) -> Option<String> {
-    let root = root.filter(|root| worktree.starts_with(root))?;
+    let root = root.filter(|root| real_path(worktree).starts_with(real_path(root)))?;
     Some(format!(
         "its worktree {} is inside {}, which Claude Code's sandbox opens to writes, so the \
          herd's other worktrees and main checkout there are writable",
@@ -2144,6 +2195,9 @@ fn settings_on(
             machine,
         )?;
     }
+    if let Some(base) = pinned_temp_base(paths) {
+        settings["env"]["CLAUDE_CODE_TMPDIR"] = json!(base.display().to_string());
+    }
     Ok(settings)
 }
 
@@ -2273,6 +2327,15 @@ fn switch_settings(settings: &Value, paths: &Paths) -> Value {
     let mut settings = settings.clone();
     if let Some(deny) = settings["permissions"]["deny"].as_array_mut() {
         deny.retain(|rule| !rule.as_str().is_some_and(|rule| named(rule) || copy(rule)));
+    }
+    // Which shell's temp dir was pinned isn't a switch.
+    if let Some(settings) = settings.as_object_mut()
+        && let Some(Value::Object(env)) = settings.get_mut("env")
+    {
+        env.remove("CLAUDE_CODE_TMPDIR");
+        if env.is_empty() {
+            settings.remove("env");
+        }
     }
     if let Some(deny_read) = settings["sandbox"]["filesystem"]["denyRead"].as_array_mut() {
         deny_read.retain(|path| !path.as_str().is_some_and(copy));
@@ -3035,6 +3098,103 @@ mod tests {
             temp_root_in(PathBuf::from("/srv/claude-1001"), 1000),
             Path::new("/srv/claude-1001/claude-1000")
         );
+    }
+
+    #[test]
+    fn claudes_temp_base_is_its_own_variable_else_tmp_on_macos_and_tmpdir_elsewhere() {
+        fn both(name: &str) -> Option<OsString> {
+            match name {
+                "CLAUDE_CODE_TMPDIR" => Some("/srv/cc".into()),
+                "TMPDIR" => Some("/var/folders/x/T".into()),
+                _ => None,
+            }
+        }
+        fn tmpdir(name: &str) -> Option<OsString> {
+            (name == "TMPDIR").then(|| "/var/folders/x/T".into())
+        }
+        fn empty(_: &str) -> Option<OsString> {
+            Some("".into())
+        }
+
+        assert_eq!(temp_base_in(both, true), Path::new("/srv/cc"));
+        assert_eq!(temp_base_in(both, false), Path::new("/srv/cc"));
+        assert_eq!(temp_base_in(tmpdir, true), Path::new("/tmp"));
+        assert_eq!(temp_base_in(tmpdir, false), Path::new("/var/folders/x/T"));
+        assert_eq!(temp_base_in(|_| None, false), Path::new("/tmp"));
+        assert_eq!(temp_base_in(empty, false), Path::new("/tmp"));
+    }
+
+    #[test]
+    fn the_pinned_temp_base_is_the_dirs_parent_even_when_the_env_names_the_dir_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(crate::test_fakes::claude_uid_dir());
+        let paths = |base: &Path| Paths {
+            env: crate::test_fakes::claude_tmpdir_env(base),
+            herds: dir.path().join("config/herds"),
+            home: dir.path().join("home"),
+            feed_lock: dir.path().join("state/feed.lock"),
+            paused: dir.path().join("state/paused"),
+        };
+
+        assert_eq!(
+            pinned_temp_base(&paths(dir.path())).as_deref(),
+            Some(dir.path())
+        );
+        assert_eq!(pinned_temp_base(&paths(&root)).as_deref(), Some(dir.path()));
+    }
+
+    #[test]
+    fn a_pinned_temp_dir_is_no_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            env: |_| None,
+            herds: dir.path().join("config/herds"),
+            home: dir.path().join("home"),
+            feed_lock: dir.path().join("state/feed.lock"),
+            paused: dir.path().join("state/paused"),
+        };
+        let pinned = serde_json::json!({"env": {"CLAUDE_CODE_TMPDIR": "/tmp", "GH_TOKEN": "t"}});
+        let elsewhere = serde_json::json!({"env": {"CLAUDE_CODE_TMPDIR": "/srv", "GH_TOKEN": "t"}});
+        let unpinned = serde_json::json!({"env": {"GH_TOKEN": "t"}});
+
+        assert_eq!(
+            switch_settings(&pinned, &paths),
+            switch_settings(&unpinned, &paths)
+        );
+        assert_eq!(
+            switch_settings(&elsewhere, &paths),
+            switch_settings(&unpinned, &paths)
+        );
+        assert_eq!(
+            switch_settings(
+                &serde_json::json!({"env": {"CLAUDE_CODE_TMPDIR": "/tmp"}}),
+                &paths
+            ),
+            switch_settings(&serde_json::json!({}), &paths)
+        );
+        assert_ne!(
+            switch_settings(&pinned, &paths),
+            switch_settings(&serde_json::json!({}), &paths)
+        );
+    }
+
+    #[test]
+    fn a_worktree_reached_through_a_symlink_into_claudes_temp_dir_is_exposed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tmp/claude-1000");
+        std::fs::create_dir_all(root.join("s/proj")).unwrap();
+        std::os::unix::fs::symlink(root.join("s"), dir.path().join("linked")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("tmp"), dir.path().join("private")).unwrap();
+        let elsewhere = dir.path().join("home/proj");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let made = dir.path().join("linked/proj");
+        let unmade = dir.path().join("linked/proj-worktrees/lead-h");
+        let via_linked_root = dir.path().join("private/claude-1000");
+        assert!(temp_dir_exposure(&made, Some(&root)).is_some());
+        assert!(temp_dir_exposure(&unmade, Some(&root)).is_some());
+        assert!(temp_dir_exposure(&root.join("s/proj"), Some(&via_linked_root)).is_some());
+        assert_eq!(temp_dir_exposure(&elsewhere, Some(&root)), None);
     }
 
     #[test]

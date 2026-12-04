@@ -22,6 +22,27 @@ pub(crate) fn executable(path: &Path, contents: impl AsRef<[u8]>) {
     );
 }
 
+thread_local! {
+    static CLAUDE_CODE_TMPDIR: std::cell::RefCell<Option<std::ffi::OsString>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// An env lookup, for `Paths::env`, holding only `CLAUDE_CODE_TMPDIR` as `dir`
+/// on this test's thread, so the lead's sandbox finds its temp dir there.
+pub(crate) fn claude_tmpdir_env(dir: &Path) -> fn(&str) -> Option<std::ffi::OsString> {
+    CLAUDE_CODE_TMPDIR.set(Some(dir.into()));
+    |name| match name {
+        "CLAUDE_CODE_TMPDIR" => CLAUDE_CODE_TMPDIR.with_borrow(Clone::clone),
+        _ => None,
+    }
+}
+
+/// `claude-<uid>`, the dir Claude Code makes for this user in its temp base.
+pub(crate) fn claude_uid_dir() -> String {
+    // SAFETY: getuid can't fail and touches no memory.
+    format!("claude-{}", unsafe { libc::getuid() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
