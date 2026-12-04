@@ -2014,6 +2014,46 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn add_refuses_a_lead_named_worker_before_its_worktree_or_branch_is_made_in_every_mode() {
+        for mode in ["off", "prefer", "require"] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = crate::worktree::testing::repo_with_origin(root.path());
+            let herd = format!(
+                "repo = {repo:?}\n[template.pr]\nparams = [\"number\"]\nname = \"lead-{{number}}\"\n\
+                 branch = \"feature/lead-{{number}}\"\nprompt = \"go\"\n\
+                 [worker]\nsandbox = \"{mode}\"\n"
+            );
+            let config = Config::with(&[("prs", &herd)]);
+            let paths = config.paths();
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+
+            let err = add(
+                &herdr,
+                &mut ledger,
+                &paths,
+                &request("prs", "pr", &["x"]),
+                Some("w1"),
+            )
+            .unwrap_err();
+
+            assert!(
+                format!("{err:#}").contains("lead-x can't start as a worker"),
+                "{mode}: {err:#}"
+            );
+            let worktree = crate::worktree::planned_worktree(&repo, "feature/lead-x").unwrap();
+            assert!(!worktree.exists(), "{mode}");
+            assert!(
+                !crate::worktree::has_local_branch(&repo, "feature/lead-x"),
+                "{mode}"
+            );
+            assert!(herdr.tabs().is_empty(), "{mode}");
+            assert!(ledger.0.is_empty(), "{mode}");
+            assert!(!paths.config_dir().join("sandbox").exists(), "{mode}");
+        }
+    }
+
+    #[test]
     fn add_starts_a_sandboxed_herds_worker_with_its_settings() {
         let (config, _repo) = worker_config("sandbox = \"require\"");
         let paths = config.paths();
