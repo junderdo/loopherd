@@ -3165,7 +3165,7 @@ mod tests {
     }
 
     #[test]
-    fn a_broker_an_older_one_holds_the_lock_of_is_a_warning_naming_the_holder() {
+    fn a_broker_whose_lock_a_recorded_pid_keeps_is_a_warning_naming_the_pid() {
         let setup = Setup::with_lead("prompt = \"go\"");
         let req = LeadRequest {
             broker: |_, _| {
@@ -3191,8 +3191,8 @@ mod tests {
         assert_eq!(code, 0);
         assert!(
             out.starts_with(
-                "warning: lead-h's broker didn't start, as an older broker still holds its lock \
-                 (held by pid 7)\n"
+                "warning: lead-h's broker didn't start, as a broker (pid 7) still holds its lock \
+                 with nothing recorded (held by pid 7)\n"
             ),
             "{out}"
         );
