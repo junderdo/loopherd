@@ -1063,7 +1063,7 @@ fn recorded_after_moving(
 ) -> Option<crate::broker::Binary> {
     loop {
         let recorded = crate::broker::recorded_binary(paths, lead);
-        // A broker rewrites its record in place, so a read can land between truncate and write.
+        // A broker just started may not have written its record yet.
         let waits = match &recorded {
             Some(r) => !own.runs(r) && own.followed_by(r),
             None => own.on_path,

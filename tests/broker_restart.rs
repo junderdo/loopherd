@@ -801,6 +801,8 @@ fn an_install_landing_while_the_new_image_starts_still_ends_with_the_newest_serv
     let installed = world.install();
     let _broker = world.broker_from(&installed);
     world.wait_until_runs(file_id(&installed));
+    // Held so the newest install can't reuse its inode and pass for it in the old record.
+    fs::hard_link(&installed, world.root.path().join("original")).unwrap();
     let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
     let first = world.root.path().join("first");
     // Copied by a child, as `install_from` does, so no fork holds it open for writing.
@@ -838,6 +840,72 @@ fn an_install_landing_while_the_new_image_starts_still_ends_with_the_newest_serv
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_ne!(file_id(&installed), file_id(&starting));
+    assert_eq!(world.read_as_lead(), "served\n");
+}
+
+#[test]
+fn an_install_replaced_during_its_check_is_followed_without_a_note() {
+    let world = World::new();
+    let installed = world.install();
+    let _broker = world.broker_from(&installed);
+    world.wait_until_runs(file_id(&installed));
+    let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
+    let replacing = world.root.path().join("replacing");
+    let part = installed.with_extension("part");
+    executable(
+        &replacing,
+        format!(
+            "#!/bin/sh\n\
+             cp {dev_build} {part} && mv {part} {installed}\n\
+             exec {dev_build} \"$@\"\n",
+            dev_build = dev_build.display(),
+            part = part.display(),
+            installed = installed.display(),
+        ),
+    );
+
+    let script = file_id(&world.install_from(&replacing));
+    let given_up = Instant::now() + Duration::from_secs(10);
+    while file_id(&installed) == script {
+        assert!(Instant::now() < given_up, "the install was never checked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    world.wait_until_runs(file_id(&installed));
+
+    assert_eq!(notes(&world), Vec::<String>::new());
+    assert_eq!(world.read_as_lead(), "served\n");
+}
+
+#[test]
+fn an_install_replaced_while_its_check_fails_is_followed_without_a_note() {
+    let world = World::new();
+    let installed = world.install();
+    let _broker = world.broker_from(&installed);
+    world.wait_until_runs(file_id(&installed));
+    let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
+    let failing = world.root.path().join("failing");
+    let part = installed.with_extension("part");
+    executable(
+        &failing,
+        format!(
+            "#!/bin/sh\n\
+             cp {dev_build} {part} && mv {part} {installed}\n\
+             exit 1\n",
+            dev_build = dev_build.display(),
+            part = part.display(),
+            installed = installed.display(),
+        ),
+    );
+
+    let script = file_id(&world.install_from(&failing));
+    let given_up = Instant::now() + Duration::from_secs(10);
+    while file_id(&installed) == script {
+        assert!(Instant::now() < given_up, "the install was never checked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    world.wait_until_runs(file_id(&installed));
+
+    assert_eq!(notes(&world), Vec::<String>::new());
     assert_eq!(world.read_as_lead(), "served\n");
 }
 

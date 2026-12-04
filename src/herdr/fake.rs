@@ -11,8 +11,8 @@ use anyhow::{Result, anyhow, bail};
 
 use super::events::{Connection, OnPush, PaneNotFound, Pushed, Subscriber, Subscription};
 use super::{
-    Agent, AgentStatus, Herdr, Landed, MalformedReply, NewTab, Pane, Placement, Plugin, Server,
-    Side, StartOutcome, Tab, WaitOutcome, Workspace,
+    Agent, AgentStatus, Herdr, Landed, MalformedReply, MoveTo, Moved, NewTab, Pane, Placement,
+    Plugin, Server, Side, StartOutcome, Tab, WaitOutcome, Workspace,
 };
 
 /// How a Claude agent started by the fake behaves.
@@ -71,7 +71,7 @@ pub struct Split {
     pub env: Vec<(String, String)>,
 }
 
-/// A pane moved beside another by [`Herdr::dock`].
+/// A pane moved beside another by [`Herdr::move_pane`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dock {
     pub pane: String,
@@ -102,8 +102,12 @@ struct State {
     started: Vec<Started>,
     prompts: Vec<(String, String)>,
     focused: Vec<String>,
+    /// The pane herdr has focused: the last one focused, unless a move
+    /// took it out of its tab, when herdr focuses a pane left there.
+    focus: Option<String>,
     splits: Vec<Split>,
     docks: Vec<Dock>,
+    moves: u32,
     plugin_panes: Vec<PluginPane>,
     /// Panes the split plugin panes opened into.
     plugin_pane_ids: Vec<String>,
@@ -157,7 +161,8 @@ pub struct FakeHerdr {
     pub fail_focus: bool,
     /// `focus` fails for this one pane.
     pub fail_focus_of: Option<String>,
-    pub fail_dock: bool,
+    /// herdr leaves the `n`th pane move (from 1) where it was, for `reason`.
+    pub unmoved: Option<(u32, String)>,
     /// herdr leaves every swap unmade, so a pane bound left of or above its
     /// target fails: a new one opens nowhere, a docked one only reaches the tab.
     pub fail_swap: bool,
@@ -219,7 +224,7 @@ impl FakeHerdr {
             fail_prompt: false,
             fail_focus: false,
             fail_focus_of: None,
-            fail_dock: false,
+            unmoved: None,
             fail_swap: false,
             unnamed_plugin_panes: false,
             fail_wait: false,
@@ -380,7 +385,7 @@ impl FakeHerdr {
         self.state.lock().unwrap().prompts.clone()
     }
 
-    /// Panes passed to `focus`, in order, the last being `focused_pane`.
+    /// Panes passed to `focus` or `focus_plugin_pane`, in order.
     /// Focusing isn't a mutation.
     pub fn focused(&self) -> Vec<String> {
         self.state.lock().unwrap().focused.clone()
@@ -857,23 +862,50 @@ impl Herdr for FakeHerdr {
         Ok(())
     }
 
-    fn dock(&self, pane_id: &str, target: &str, side: Side, share: f64) -> Result<()> {
+    fn move_pane(&self, pane_id: &str, to: MoveTo) -> Result<Moved> {
         self.called();
-        self.mutating();
         if self.is_down() {
             bail!("herdr server not running");
         }
-        if self.fail_dock {
-            bail!("herdr pane move {pane_id}: dock failed");
-        }
         let mut state = self.state.lock().unwrap();
-        let Some(tab) = state
-            .panes
-            .iter()
-            .find(|p| p.id == target)
-            .map(|p| p.tab_id.clone())
-        else {
-            bail!("pane {target} not found");
+        state.moves += 1;
+        if let Some((_, reason)) = self.unmoved.as_ref().filter(|(n, _)| *n == state.moves) {
+            return Ok(Moved::Unchanged(reason.clone()));
+        }
+        state.mutations += 1;
+        let Some(from) = state.panes.iter().find(|p| p.id == pane_id).cloned() else {
+            bail!("pane {pane_id} not found");
+        };
+        let tab = match to {
+            MoveTo::NewTab => {
+                state.next_id += 1;
+                let n = state.next_id;
+                let tab = FakeTab {
+                    id: format!("{}:t{n}", from.workspace_id),
+                    workspace_id: from.workspace_id.clone(),
+                    cwd: from.cwd.clone(),
+                    label: n.to_string(),
+                };
+                state.tabs.push(tab.clone());
+                tab.id
+            }
+            MoveTo::Beside {
+                target,
+                side,
+                share,
+            } => {
+                let Some(target_pane) = state.panes.iter().find(|p| p.id == target) else {
+                    bail!("pane {target} not found");
+                };
+                let tab = target_pane.tab_id.clone();
+                state.docks.push(Dock {
+                    pane: pane_id.into(),
+                    target: target.into(),
+                    side,
+                    share: (share * 1000.0).round() as u32,
+                });
+                tab
+            }
         };
         for pane in state.panes.iter_mut().filter(|p| p.id == pane_id) {
             pane.tab_id = tab.clone();
@@ -881,14 +913,21 @@ impl Herdr for FakeHerdr {
         for agent in state.agents.iter_mut().filter(|a| a.pane_id == pane_id) {
             agent.tab_id = tab.clone();
         }
-        // A dock's swap comes after its move, so the pane stays in the tab.
-        self.refuse_swap(side)?;
-        state.docks.push(Dock {
-            pane: pane_id.into(),
-            target: target.into(),
-            side,
-            share: (share * 1000.0).round() as u32,
-        });
+        let left = state.panes.iter().find(|p| p.tab_id == from.tab_id);
+        match left.map(|p| p.id.clone()) {
+            Some(left) if state.focus.as_deref() == Some(pane_id) => state.focus = Some(left),
+            Some(_) => {}
+            None => state.tabs.retain(|t| t.id != from.tab_id),
+        }
+        Ok(Moved::Changed)
+    }
+
+    fn swap_into(&self, _pane_id: &str, _target: &str) -> Result<()> {
+        self.called();
+        if self.fail_swap {
+            bail!("herdr pane swap left them in place (not_found)");
+        }
+        self.mutating();
         Ok(())
     }
 
@@ -1041,7 +1080,9 @@ impl Herdr for FakeHerdr {
         {
             bail!("no agent in pane {pane_id}");
         }
-        self.state.lock().unwrap().focused.push(pane_id.to_string());
+        let mut state = self.state.lock().unwrap();
+        state.focused.push(pane_id.to_string());
+        state.focus = Some(pane_id.to_string());
         Ok(())
     }
 
@@ -1050,7 +1091,7 @@ impl Herdr for FakeHerdr {
         if self.is_down() {
             bail!("herdr server not running");
         }
-        Ok(self.state.lock().unwrap().focused.last().cloned())
+        Ok(self.state.lock().unwrap().focus.clone())
     }
 
     fn focus_plugin_pane(&self, pane_id: &str) -> Result<()> {
@@ -1071,6 +1112,7 @@ impl Herdr for FakeHerdr {
             .clone();
         state.visible_tab = Some(tab);
         state.focused.push(pane_id.to_string());
+        state.focus = Some(pane_id.to_string());
         Ok(())
     }
 

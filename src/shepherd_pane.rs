@@ -4,10 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Result, anyhow};
 
 use crate::context::SHEPHERD;
-use crate::herdr::{Herdr, wait_for_shell_prompt};
+use crate::herdr::{DockStep, Herdr, Side, dock, wait_for_shell_prompt};
 use crate::process::{self, Procs};
 use crate::shepherd_resume::{self, Place};
 use crate::view_pane::{self, Layout};
@@ -134,36 +134,75 @@ pub enum Switch {
     Unswitched(String),
 }
 
-/// Moves the live shepherd's pane, when it shares the view's tab, from `from`
-/// to the other layout, without restarting either pane.
-pub fn switch_layout(herdr: &dyn Herdr, view: Option<&ViewPane>, from: Layout) -> Result<Switch> {
+/// Moves the live shepherd's pane, as `summon` finds it, when it shares the
+/// view's tab, from `from` to the other layout, without restarting either
+/// pane. A failed move says where it left the shepherd.
+pub fn switch_layout(
+    herdr: &dyn Herdr,
+    procs: &dyn Procs,
+    state: &Path,
+    view: Option<&ViewPane>,
+    from: Layout,
+) -> Result<Switch> {
     let Some(view) = view else {
         return Ok(Switch::Unswitched(
             "the view is in a popup, with no split to switch".into(),
         ));
     };
-    let agents = herdr.agents()?;
-    let Some(shepherd) = agents.iter().find(|a| a.name.as_deref() == Some(SHEPHERD)) else {
-        return Ok(Switch::Unswitched(
-            "no live shepherd to switch the layout with".into(),
-        ));
+    let shepherd = match live_shepherd(herdr, procs, state)? {
+        Live::Here(pane) => pane,
+        Live::Elsewhere(place) => {
+            return Ok(Switch::Unswitched(format!(
+                "the shepherd runs in pane {} of another herdr",
+                place.pane
+            )));
+        }
+        Live::Gone => {
+            return Ok(Switch::Unswitched(
+                "no live shepherd to switch the layout with".into(),
+            ));
+        }
     };
-    if shepherd.tab_id != herdr.pane(&view.pane)?.tab_id {
+    let view_tab = herdr.pane(&view.pane)?.tab_id;
+    if herdr.pane(&shepherd)?.tab_id != view_tab {
         return Ok(Switch::Unswitched(format!(
-            "the shepherd's pane {} isn't in the view's tab",
-            shepherd.pane_id
+            "the shepherd's pane {shepherd} isn't in the view's tab"
         )));
     }
     let to = from.other();
-    herdr
-        .dock(
-            &shepherd.pane_id,
-            &view.pane,
-            to.shepherd_side(),
-            1.0 - view_pane::SHARE,
-        )
-        .with_context(|| format!("move the shepherd's pane {}", shepherd.pane_id))?;
+    let side = to.shepherd_side();
+    if let Err(failed) = dock(herdr, &shepherd, &view.pane, side, 1.0 - view_pane::SHARE) {
+        let e = (failed.error).context(format!("move the shepherd's pane {shepherd}"));
+        let left = match failed.at {
+            DockStep::Swap => Some(format!(
+                "the shepherd is left {} the view; press v to try again",
+                match side {
+                    Side::Left => "right of",
+                    _ => "below",
+                }
+            )),
+            DockStep::MoveOut | DockStep::MoveBack => left_in(herdr, &shepherd, &view_tab),
+        };
+        return Err(match left {
+            Some(left) => anyhow!("{e:#}; {left}"),
+            None => e,
+        });
+    }
     Ok(Switch::Switched(to))
+}
+
+/// Which tab a failed move left the shepherd's `pane` in, when herdr can say.
+fn left_in(herdr: &dyn Herdr, pane: &str, view_tab: &str) -> Option<String> {
+    let pane = herdr.pane(pane).ok()?;
+    if pane.tab_id == view_tab {
+        return Some("the shepherd is still in the view's tab".into());
+    }
+    let tabs = herdr.tabs_in(&pane.workspace_id).ok()?;
+    let tab = tabs.iter().find(|t| t.id == pane.tab_id)?;
+    Some(format!(
+        "the shepherd is left alone in tab {}; s focuses it",
+        tab.label
+    ))
 }
 
 /// Starts the shepherd in `pane`, giving the handoff back when the start fails.
@@ -698,21 +737,44 @@ mod tests {
         assert_eq!(herdr.started().len(), 1);
     }
 
-    /// A herdr whose tab `w1:t1` holds the live shepherd, `w1:p1`, and a view pane.
+    /// A herdr whose tab `w1:t1` holds the live, focused shepherd, `w1:p1`,
+    /// and a view pane.
     fn shepherd_beside_view() -> (FakeHerdr, String) {
         let herdr =
             FakeHerdr::new(&[("w1", "main")]).with_live_agent(Some("shepherd"), None, "w1:p1");
         let shepherd = herdr.add_tab("w1", "shepherd", Path::new("/repo"), true);
         assert_eq!(shepherd, "w1:p1");
         let view = herdr.split("w1:t1", Path::new("/repo"));
+        herdr.focus(&shepherd).unwrap();
         (herdr, view)
+    }
+
+    fn switch(herdr: &FakeHerdr, view: &str, from: Layout) -> Result<Switch> {
+        let state = tempfile::tempdir().unwrap();
+        switch_layout(
+            herdr,
+            &FakeProcs::default(),
+            state.path(),
+            Some(&view_pane(view)),
+            from,
+        )
+    }
+
+    /// The tabs herdr holds and the tab each pane is in.
+    fn tabs_and_panes(herdr: &FakeHerdr, panes: &[&str]) -> (Vec<String>, Vec<String>) {
+        let tabs = herdr.tabs().into_iter().map(|t| t.id).collect();
+        let panes = panes
+            .iter()
+            .map(|p| herdr.pane(p).unwrap().tab_id)
+            .collect();
+        (tabs, panes)
     }
 
     #[test]
     fn switching_from_side_by_side_docks_the_shepherd_below_the_view_keeping_two_fifths() {
         let (herdr, view) = shepherd_beside_view();
 
-        let switched = switch_layout(&herdr, Some(&view_pane(&view)), Layout::SideBySide).unwrap();
+        let switched = switch(&herdr, &view, Layout::SideBySide).unwrap();
 
         assert_eq!(switched, Switch::Switched(Layout::Stacked));
         let [dock] = herdr.docks().try_into().unwrap();
@@ -720,42 +782,152 @@ mod tests {
             dock,
             Dock {
                 pane: "w1:p1".into(),
-                target: view,
+                target: view.clone(),
                 side: Side::Below,
                 share: 600,
             }
         );
+        assert_eq!(
+            tabs_and_panes(&herdr, &["w1:p1", &view]),
+            (vec!["w1:t1".into()], vec!["w1:t1".into(), "w1:t1".into()])
+        );
         assert_eq!(herdr.started().len(), 0);
-        assert_eq!(herdr.focused(), Vec::<String>::new());
+        assert_eq!(herdr.focused_pane().unwrap(), Some(view));
     }
 
     #[test]
     fn switching_from_stacked_docks_the_shepherd_left_of_the_view() {
         let (herdr, view) = shepherd_beside_view();
 
-        let switched = switch_layout(&herdr, Some(&view_pane(&view)), Layout::Stacked).unwrap();
+        let switched = switch(&herdr, &view, Layout::Stacked).unwrap();
 
         assert_eq!(switched, Switch::Switched(Layout::SideBySide));
         let [dock] = herdr.docks().try_into().unwrap();
         assert_eq!((dock.side, dock.share), (Side::Left, 600));
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn a_move_herdr_leaves_unchanged_names_its_reason_and_where_the_shepherd_is() {
+        let (mut herdr, view) = shepherd_beside_view();
+        herdr.unmoved = Some((1, "zoomed_tab".into()));
+
+        let err = switch(&herdr, &view, Layout::SideBySide).unwrap_err();
+
+        let err = format!("{err:#}");
+        assert!(err.contains("w1:p1 out to a tab of its own"), "{err}");
+        assert!(err.contains("(zoomed_tab; unzoom the tab"), "{err}");
+        assert!(
+            err.ends_with("the shepherd is still in the view's tab"),
+            "{err}"
+        );
+        assert_eq!(herdr.tabs().len(), 1);
+        assert_eq!(herdr.focused_pane().unwrap().as_deref(), Some("w1:p1"));
+    }
+
+    #[test]
+    fn a_move_back_that_fails_says_which_tab_the_shepherd_is_left_alone_in() {
+        let (mut herdr, view) = shepherd_beside_view();
+        herdr.unmoved = Some((2, "not_found".into()));
+
+        let err = switch(&herdr, &view, Layout::SideBySide).unwrap_err();
+
+        let err = format!("{err:#}");
+        let (tabs, panes) = tabs_and_panes(&herdr, &["w1:p1", &view]);
+        let [_, stranded] = tabs.try_into().unwrap();
+        assert_eq!(panes, vec![stranded.clone(), "w1:t1".into()]);
+        let label = herdr.tabs()[1].label.clone();
+        assert!(err.contains("back beside"), "{err}");
+        assert!(err.contains("(not_found)"), "{err}");
+        assert!(
+            err.ends_with(&format!(
+                "the shepherd is left alone in tab {label}; s focuses it"
+            )),
+            "{err}"
+        );
+        assert_eq!(herdr.focused_pane().unwrap(), Some(view));
+    }
+
+    #[test]
+    fn a_failed_swap_says_the_shepherd_is_left_on_the_far_side_and_v_retries() {
+        let (mut herdr, view) = shepherd_beside_view();
+        herdr.fail_swap = true;
+
+        let err = switch(&herdr, &view, Layout::Stacked).unwrap_err();
+
+        let err = format!("{err:#}");
+        assert!(err.contains("swap w1:p1 to the Left"), "{err}");
+        assert!(
+            err.ends_with("the shepherd is left right of the view; press v to try again"),
+            "{err}"
+        );
+        assert_eq!(
+            tabs_and_panes(&herdr, &["w1:p1", &view]),
+            (vec!["w1:t1".into()], vec!["w1:t1".into(), "w1:t1".into()])
+        );
+        assert_eq!(herdr.focused_pane().unwrap(), Some(view));
+    }
+
+    #[test]
+    fn the_recorded_shepherd_switches_without_a_herdr_name_as_s_finds_it() {
+        let state = tempfile::tempdir().unwrap();
+        recorded(state.path(), "w1:p1", FAKE_SOCKET);
+        let herdr = FakeHerdr::new(&[("w1", "main")]).with_live_agent(None, None, "w1:p1");
+        herdr.add_tab("w1", "shepherd", Path::new("/repo"), true);
+        let view = herdr.split("w1:t1", Path::new("/repo"));
+
+        let switched = switch_layout(
+            &herdr,
+            &shepherd_alive(),
+            state.path(),
+            Some(&view_pane(&view)),
+            Layout::SideBySide,
+        )
+        .unwrap();
+
+        assert_eq!(switched, Switch::Switched(Layout::Stacked));
+        assert_eq!(herdr.docks()[0].pane, "w1:p1");
+    }
+
+    #[test]
+    fn a_recorded_shepherd_in_another_herdr_switches_nothing_and_says_so() {
+        let state = tempfile::tempdir().unwrap();
+        recorded(state.path(), "w9:p1", "/run/other/herdr.sock");
+        let herdr = FakeHerdr::new(&[("w1", "main")]);
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let switched = switch_layout(
+            &herdr,
+            &shepherd_alive(),
+            state.path(),
+            Some(&view_pane(&view)),
+            Layout::SideBySide,
+        )
+        .unwrap();
+
+        assert_eq!(
+            switched,
+            Switch::Unswitched("the shepherd runs in pane w9:p1 of another herdr".into())
+        );
+        assert_eq!(herdr.mutations(), 0);
     }
 
     #[test]
     fn with_no_shepherd_pane_in_the_views_tab_nothing_moves_and_it_says_why() {
         let elsewhere =
-            FakeHerdr::new(&[("w1", "main")]).with_live_agent(Some("shepherd"), None, "w1:p9");
+            FakeHerdr::new(&[("w1", "main")]).with_live_agent(Some("shepherd"), None, "w1:p1");
+        elsewhere.add_tab("w1", "shepherd", Path::new("/repo"), true);
         let none = FakeHerdr::new(&[("w1", "main")]);
         for (herdr, says) in [
             (
                 &elsewhere,
-                "the shepherd's pane w1:p9 isn't in the view's tab",
+                "the shepherd's pane w1:p1 isn't in the view's tab",
             ),
             (&none, "no live shepherd"),
         ] {
             let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
 
-            let switched =
-                switch_layout(herdr, Some(&view_pane(&view)), Layout::SideBySide).unwrap();
+            let switched = switch(herdr, &view, Layout::SideBySide).unwrap();
 
             let Switch::Unswitched(why) = switched else {
                 panic!("{switched:?}");
@@ -769,25 +941,21 @@ mod tests {
     fn a_view_with_no_pane_of_its_own_switches_nothing() {
         let herdr =
             FakeHerdr::new(&[("w1", "main")]).with_live_agent(Some("shepherd"), None, "w1:p1");
+        let state = tempfile::tempdir().unwrap();
 
-        let switched = switch_layout(&herdr, None, Layout::SideBySide).unwrap();
+        let switched = switch_layout(
+            &herdr,
+            &FakeProcs::default(),
+            state.path(),
+            None,
+            Layout::SideBySide,
+        )
+        .unwrap();
 
         let Switch::Unswitched(why) = switched else {
             panic!("{switched:?}");
         };
         assert!(why.contains("popup"), "{why}");
         assert_eq!(herdr.mutations(), 0);
-    }
-
-    #[test]
-    fn a_failing_move_is_an_error_naming_it() {
-        let (mut herdr, view) = shepherd_beside_view();
-        herdr.fail_dock = true;
-
-        let err = switch_layout(&herdr, Some(&view_pane(&view)), Layout::SideBySide).unwrap_err();
-
-        let err = format!("{err:#}");
-        assert!(err.contains("w1:p1"), "{err}");
-        assert!(err.contains("dock failed"), "{err}");
     }
 }
