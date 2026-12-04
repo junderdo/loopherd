@@ -924,11 +924,15 @@ pub fn template_attended(paths: &Paths, herd: &str, template: &str) -> Result<Op
 /// value in it is invalid (an unfilled queue source); a file that doesn't
 /// parse is still an error.
 pub fn repo(paths: &Paths, herd: &str) -> Result<PathBuf> {
+    Ok(expand_home(&load_unchecked(paths, herd)?.repo, &paths.home))
+}
+
+/// A herd's file parsed without checking its values.
+fn load_unchecked(paths: &Paths, herd: &str) -> Result<HerdFile> {
     let file = file_of(&paths.herds, herd)?;
     let text =
         std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
-    let parsed: HerdFile = toml::from_str(&text).with_context(|| file.display().to_string())?;
-    Ok(expand_home(&parsed.repo, &paths.home))
+    toml::from_str(&text).with_context(|| file.display().to_string())
 }
 
 /// A herd's lead's switches and sandbox mode, without reading its prompt.
@@ -1632,11 +1636,7 @@ fn parse(text: &str) -> Result<HerdFile> {
     if let Some(queue) = &parsed.queue {
         validate_queue(queue, &parsed.template).context("queue")?;
     }
-    if let Some(minutes) = parsed.stalled_after
-        && minutes < 1
-    {
-        bail!("stalled_after must be at least 1 minute, got {minutes}");
-    }
+    parsed.check_stalled_after()?;
     if let Some(lead) = &parsed.lead {
         one_prompt(&lead.prompt, &lead.prompt_file).context("lead")?;
         crate::context::check_limit("context_limit", lead.context_limit).context("lead")?;
@@ -1645,6 +1645,15 @@ fn parse(text: &str) -> Result<HerdFile> {
 }
 
 impl HerdFile {
+    fn check_stalled_after(&self) -> Result<()> {
+        if let Some(minutes) = self.stalled_after
+            && minutes < 1
+        {
+            bail!("stalled_after must be at least 1 minute, got {minutes}");
+        }
+        Ok(())
+    }
+
     fn stalled_after(&self) -> Duration {
         self.stalled_after
             .map_or(crate::stall::DEFAULT_AFTER, |minutes| {
@@ -1653,9 +1662,13 @@ impl HerdFile {
     }
 }
 
-/// How long `herd`'s members may sit parked before a watch says they stalled.
+/// How long `herd`'s members may sit parked before a watch says they stalled,
+/// read even while an unrelated value in its file is invalid.
 pub fn stalled_after(paths: &Paths, herd: &str) -> Result<Duration> {
-    Ok(load(&paths.herds, herd)?.stalled_after())
+    let file = load_unchecked(paths, herd)?;
+    file.check_stalled_after()
+        .with_context(|| format!("herd {herd}"))?;
+    Ok(file.stalled_after())
 }
 
 impl QueueFile {
@@ -3156,6 +3169,29 @@ args = ["--model", "opus"]
             ]
         );
         assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn stalled_after_reads_past_an_unrelated_invalid_value() {
+        let both_prompts = "[lead]\nprompt = \"go\"\nprompt_file = \"go.md\"\n";
+        let config = Config::with(&[
+            (
+                "a",
+                &format!("repo = \"/r\"\nstalled_after = 5\n{both_prompts}"),
+            ),
+            ("b", "repo = \"/r\"\nstalled_after = 0\n"),
+        ]);
+
+        assert!(load(&config.paths().herds, "a").is_err());
+        assert_eq!(
+            stalled_after(&config.paths(), "a").unwrap(),
+            Duration::from_secs(5 * 60)
+        );
+        let below = stalled_after(&config.paths(), "b").unwrap_err();
+        assert!(
+            format!("{below:#}").contains("at least 1 minute"),
+            "{below:#}"
+        );
     }
 
     #[test]
