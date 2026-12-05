@@ -5100,8 +5100,18 @@ mod tests {
         world.add(member("lh-1", Some("h")));
         let serving = world.serve_on(telling_herdr(), POLL, world.ledger());
         let corrupt = corrupt_ledger(&world);
+        // A slow broker start would otherwise outlast the client's wait and read as busy.
+        std::fs::create_dir_all(requests_dir(&world.paths, "lead-h")).unwrap();
+        hand_over(&world, "0-001", &tell("lh-1", "warm-up"));
+        let held = replies_dir(&world.paths, "lead-h").join("0-001.held");
+        let given_up = Instant::now() + Duration::from_secs(5);
+        while !held.exists() {
+            assert!(Instant::now() < given_up, "no lane ever held the warm-up");
+            std::thread::sleep(POLL);
+        }
+        std::fs::remove_file(requests_dir(&world.paths, "lead-h").join("0-001.json")).unwrap();
         let client = Client {
-            answer_within: Some(Duration::from_millis(300)),
+            answer_within: Some(Duration::from_secs(1)),
             ..world.client()
         };
 
@@ -5109,7 +5119,7 @@ mod tests {
 
         assert!(
             err.starts_with(
-                "lead-h's broker didn't start tell within 300ms, so it was not started and is \
+                "lead-h's broker didn't start tell within 1s, so it was not started and is \
                  withdrawn: it couldn't read the ledger: "
             ),
             "{err}"
