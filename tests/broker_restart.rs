@@ -23,14 +23,20 @@ const SOCKET: &str = "/run/herdr-test.sock";
 /// stops any broker a restart left running, and waits until it has.
 struct World {
     root: tempfile::TempDir,
+    /// lead-k's Claude as the ledger records it, as JSON.
+    process: String,
 }
 
 impl World {
     fn new() -> World {
+        World::with_lead_process(alive())
+    }
+
+    fn with_lead_process(process: String) -> World {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state/loopherd");
         fs::create_dir_all(&state).unwrap();
-        fs::write(state.join("ledger.json"), ledger(false)).unwrap();
+        fs::write(state.join("ledger.json"), ledger(false, &process)).unwrap();
         let bin = root.path().join("bin");
         fs::create_dir(&bin).unwrap();
         let agent = |name: &str, pane: &str| {
@@ -49,7 +55,7 @@ impl World {
                 root.path().join("hold").display()
             ),
         );
-        World { root }
+        World { root, process }
     }
 
     fn broker(&self) -> Broker {
@@ -101,7 +107,7 @@ impl World {
 impl Drop for World {
     fn drop(&mut self) {
         let ledger = self.root.path().join("state/loopherd/ledger.json");
-        let _ = fs::write(ledger, self::ledger(true));
+        let _ = fs::write(ledger, self::ledger(true, &self.process));
         let given_up = Instant::now() + Duration::from_secs(5);
         while self.serving() && Instant::now() < given_up {
             std::thread::sleep(Duration::from_millis(20));
@@ -109,17 +115,31 @@ impl Drop for World {
     }
 }
 
-fn ledger(retired: bool) -> String {
+fn ledger(retired: bool, process: &str) -> String {
     format!(
         r#"{{"lead-k": {{"name": "lead-k", "pane_id": "w1:p1", "session_id": null,
         "repo": "/", "worktree": null, "workspace": "w1", "prompt": null,
         "prompt_sent": true, "created": "2026-11-01T00:00:00Z",
-        "socket": "{SOCKET}", "herd": "k", "role": "lead", "retired": {retired}}},
+        "socket": "{SOCKET}", "herd": "k", "role": "lead", "retired": {retired},
+        "process": {process}}},
         "lh-1": {{"name": "lh-1", "pane_id": "w1:p2", "session_id": null,
         "repo": "/", "worktree": null, "workspace": "w1", "prompt": null,
         "prompt_sent": true, "created": "2026-11-01T00:00:00Z",
         "socket": "{SOCKET}", "herd": "k", "role": null}}}}"#
     )
+}
+
+/// This test process, as the ledger records a live lead's Claude.
+fn alive() -> String {
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    let (_, fields) = stat.rsplit_once(')').unwrap();
+    let start: u64 = fields.split_whitespace().nth(19).unwrap().parse().unwrap();
+    format!(r#"{{"pid": {}, "start": {start}}}"#, std::process::id())
+}
+
+/// This test's pid with a start it never had: a lead's Claude that exited.
+fn dead() -> String {
+    format!(r#"{{"pid": {}, "start": 1}}"#, std::process::id())
 }
 
 fn stdout(out: &Output) -> String {
@@ -312,10 +332,22 @@ fn broker_restart_from_a_leads_pane_is_refused_and_leaves_its_broker_alone() {
     assert!(!refused.status.success());
     assert_eq!(
         String::from_utf8_lossy(&refused.stderr),
-        "loopherd broker-restart: refused: broker-restart is the shepherd's or the human's, \
-         and a lead runs this loopherd\n"
+        "loopherd broker-restart: refused: lead lead-k runs this loopherd, and broker-restart \
+         is the shepherd's or the human's\n"
     );
     assert!(!broker.wait_exited(Duration::from_millis(300)));
+    assert!(world.serving());
+}
+
+#[test]
+fn broker_restart_from_a_dead_leads_pane_runs_for_the_human() {
+    let world = World::with_lead_process(dead());
+    drop(world.broker());
+
+    let started = stdout(&world.run(Some("w1:p1"), &["broker-restart", "lead-k"]));
+
+    let pid = pid_in(&started, "\n");
+    assert_eq!(started, format!("started lead-k's broker: pid {pid}\n"));
     assert!(world.serving());
 }
 
@@ -504,7 +536,10 @@ fn broker_restart_from_inside_a_leads_sandbox_is_refused_with_or_without_its_pan
         .join("state/loopherd/broker/lead-k/requests");
     let requests = requests.to_str().unwrap();
 
-    for pane in [Some("w1:p1"), None] {
+    for (pane, placed) in [
+        (Some("w1:p1"), "this is lead lead-k's pane, and "),
+        (None, ""),
+    ] {
         let mut sandbox = sandboxed().unwrap();
         sandbox.args(["--bind", requests, requests]);
         let restart = world.loopherd(pane, &["broker-restart", "lead-k"]);
@@ -513,10 +548,10 @@ fn broker_restart_from_inside_a_leads_sandbox_is_refused_with_or_without_its_pan
         assert!(!refused.status.success(), "{pane:?}: {refused:?}");
         let err = String::from_utf8_lossy(&refused.stderr);
         assert!(
-            err.starts_with(
-                "loopherd broker-restart: refused: this loopherd can't write the ledger (a lead's \
-                 sandbox, or permissions on "
-            ) && err.ends_with("), and broker-restart is the shepherd's or the human's\n"),
+            err.starts_with(&format!(
+                "loopherd broker-restart: refused: {placed}this loopherd can't write the ledger \
+                 (a lead's sandbox, or permissions on "
+            )) && err.ends_with("), and broker-restart is the shepherd's or the human's\n"),
             "{pane:?}: {err}"
         );
     }
