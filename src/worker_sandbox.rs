@@ -310,7 +310,7 @@ fn judge(
             {
                 return Err(NotStarted(refused).into());
             }
-            let exposure = exposure(paths, herd, worktree);
+            let exposure = exposure(paths, herd, worktree, &own);
             if let Some(why) = &exposure
                 && let Some(refused) =
                     loosened_refusal(name, herd, credentials, worker.sandbox, "start", why)
@@ -456,9 +456,9 @@ fn loosened_refusal(
 }
 
 /// Why `worktree` leaves a worker able to write its herd's other worktrees,
-/// ending in the fix, if Claude Code's temp dir holds it.
-fn exposure(paths: &Paths, herd: &str, worktree: &Path) -> Option<String> {
-    let why = crate::sandbox::worktree_exposure(paths, worktree)?;
+/// ending in the fix, if a temp dir its `settings` pin holds it.
+fn exposure(paths: &Paths, herd: &str, worktree: &Path, settings: &Value) -> Option<String> {
+    let why = crate::sandbox::pinned_exposure(paths, Some(settings), worktree)?;
     Some(format!("{why}; move herd {herd}'s repo out of it"))
 }
 
@@ -468,7 +468,7 @@ pub fn configured_exposure(paths: &Paths, herd: &str) -> Result<Option<String>> 
     let repo = herd::repo(paths, herd)?;
     let worktree = crate::worktree::worktree_path(&repo, "worker");
     let dir = worktree.parent().unwrap_or(&worktree);
-    let root = crate::sandbox::claude_temp_root(paths).filter(|root| dir.starts_with(root));
+    let root = crate::sandbox::temp_root_holding(paths, dir);
     Ok(root.map(|root| {
         format!(
             "its workers' worktrees in {} are inside {}, which Claude Code's sandbox opens to \
@@ -848,7 +848,7 @@ pub fn check_running(paths: &Paths, record: &AgentRecord) -> Result<(Option<Stri
     {
         bail!(refused);
     }
-    let exposure = exposure(paths, herd, worktree);
+    let exposure = exposure(paths, herd, worktree, &own);
     if let Some(refused) = exposure.as_deref().and_then(refusal) {
         bail!(refused);
     }
@@ -998,6 +998,7 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
         )
         .map_err(|e| NotStarted(format!("{e:#}")))?;
     }
+    crate::sandbox::pin_temp_dirs(paths, &mut settings);
     Ok(settings)
 }
 
@@ -2681,6 +2682,132 @@ mod tests {
                     )
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn a_sandboxed_worker_pins_the_claude_temp_dir_it_was_checked_against() {
+        for h in [
+            herd("sandbox = \"require\""),
+            credentials_herd("sandbox = \"require\""),
+        ] {
+            let h = with_fake_claude_tmp(h);
+
+            prepare(
+                &h.paths,
+                "w1",
+                &member(Some(&worktree_of(&h))),
+                ArgsFrom::Fresh,
+                &blocked,
+            )
+            .unwrap();
+
+            let env = &read_json(&settings_file(&h.paths, "w1"))["env"];
+            assert_eq!(env["CLAUDE_CODE_TMPDIR"], "/fake-tmp");
+            assert_eq!(env.get("TMPDIR"), None);
+        }
+    }
+
+    #[test]
+    fn a_long_claude_temp_dir_pins_the_os_one_its_workers_commands_get_too() {
+        let mut h = herd("sandbox = \"require\"");
+        let long = PathBuf::from("/".to_string() + &"x".repeat(40));
+        h.paths.env = crate::test_fakes::fake_env(&[
+            ("CLAUDE_CODE_TMPDIR", &long),
+            ("TMPDIR", Path::new("/fake-os")),
+        ]);
+
+        prepare(
+            &h.paths,
+            "w1",
+            &member(Some(&worktree_of(&h))),
+            ArgsFrom::Fresh,
+            &blocked,
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_json(&settings_file(&h.paths, "w1"))["env"],
+            json!({"CLAUDE_CODE_TMPDIR": long.display().to_string(), "TMPDIR": "/fake-os"})
+        );
+    }
+
+    #[test]
+    fn a_running_worker_is_judged_by_the_temp_dir_its_settings_pin_not_the_callers() {
+        let worktree = fake_claude_tmp().join("repo-worktrees/feat-x");
+        for (pinned, caller, warned) in [
+            ("/fake-tmp", "/caller-tmp", true),
+            ("/elsewhere", "/fake-tmp", false),
+        ] {
+            let mut h = herd("sandbox = \"prefer\"");
+            h.paths.env = crate::test_fakes::fake_env(&[("CLAUDE_CODE_TMPDIR", Path::new(caller))]);
+            std::fs::create_dir_all(h.paths.config_dir().join("sandbox")).unwrap();
+            std::fs::write(
+                member_file(&h.paths, "w1"),
+                serde_json::to_string(&member(Some(&worktree))).unwrap(),
+            )
+            .unwrap();
+            let record = running_worker(&h, &worktree);
+            std::fs::write(
+                settings_file(&h.paths, "w1"),
+                json!({"env": {"CLAUDE_CODE_TMPDIR": pinned}}).to_string(),
+            )
+            .unwrap();
+
+            let (_, warnings) = check_running(&h.paths, &record).unwrap();
+
+            let expected = match warned {
+                true => vec![format!(
+                    "w1's sandbox can't keep it out of herd h's other worktrees: {}",
+                    exposure(&worktree)
+                )],
+                false => vec![],
+            };
+            assert_eq!(warnings, expected, "{pinned}");
+        }
+    }
+
+    #[test]
+    fn the_configured_check_finds_the_workers_dir_through_a_symlink_and_in_the_os_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = crate::test_fakes::claude_uid_dir();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join(&uid)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let long = PathBuf::from("/".to_string() + &"x".repeat(40));
+        let cases = [
+            (
+                vec![("CLAUDE_CODE_TMPDIR", real.as_path())],
+                link.join(&uid),
+            ),
+            (
+                vec![
+                    ("CLAUDE_CODE_TMPDIR", long.as_path()),
+                    ("TMPDIR", real.as_path()),
+                ],
+                real.join(&uid),
+            ),
+        ];
+        for (env, under) in cases {
+            let mut h = herd("sandbox = \"require\"");
+            let repo = under.join("repo");
+            std::fs::write(
+                h.paths.herds.join("h.toml"),
+                format!("repo = {repo:?}\n[template.t]\nparams = []\nprompt = \"go\"\n[worker]\n"),
+            )
+            .unwrap();
+            h.paths.env = crate::test_fakes::fake_env(&env);
+
+            assert_eq!(
+                configured_exposure(&h.paths, "h").unwrap(),
+                Some(format!(
+                    "its workers' worktrees in {} are inside {}, which Claude Code's sandbox \
+                     opens to writes, so each can write the others and the main checkout",
+                    under.join("repo-worktrees").display(),
+                    real.join(&uid).display()
+                ))
+            );
         }
     }
 }

@@ -1058,7 +1058,7 @@ fn start(
     if let Some(refusal) = loosened_refusal(paths, name, &lead.herd, &loosened)? {
         return Err(refusal);
     }
-    let exposure = worktree_exposure(paths, &worktree);
+    let exposure = pinned_exposure(paths, Some(&own), &worktree);
     if let Some(why) = &exposure {
         let why = format!("{why}; move herd {}'s repo out of it", lead.herd);
         if let Some(refusal) = refusal_by_mode(paths, name, &lead.herd, &why)? {
@@ -1195,33 +1195,43 @@ pub fn exposed(paths: &Paths, name: &str, herd: &str) -> Result<Option<String>> 
     let settings = std::fs::read_to_string(settings_file(paths, name))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    Ok(pinned_exposure(paths, settings.as_ref(), &worktree))
+}
+
+/// Why a member's sandbox can't keep it out of the other worktrees beside
+/// `worktree`, if the temp dirs its `settings` pin hold it; those this
+/// process's env gives when they pin none.
+pub fn pinned_exposure(paths: &Paths, settings: Option<&Value>, worktree: &Path) -> Option<String> {
     let pinned = |name: &str| {
-        settings.as_ref()?["env"][name]
+        settings?["env"][name]
             .as_str()
             .filter(|base| !base.is_empty())
             .map(PathBuf::from)
     };
     let bases = match pinned("CLAUDE_CODE_TMPDIR") {
-        Some(claude) => Some(TempBases {
+        Some(claude) => TempBases {
             claude,
             os: pinned("TMPDIR").unwrap_or_else(|| os_temp_base(paths.env)),
-        }),
-        None => claude_temp_bases(paths),
+        },
+        None => claude_temp_bases(paths)?,
     };
-    Ok(bases.and_then(|bases| roots_exposure(&worktree, &bases)))
+    (bases.open_roots().iter()).find_map(|root| temp_dir_exposure(worktree, Some(root)))
 }
 
-/// Why a member's sandbox can't keep it out of the other worktrees beside
-/// `worktree`, if Claude Code's temp dirs hold it.
-pub fn worktree_exposure(paths: &Paths, worktree: &Path) -> Option<String> {
-    roots_exposure(worktree, &claude_temp_bases(paths)?)
+/// The per-uid temp dir Claude Code's sandbox opens to writes that holds
+/// `dir`, symlinks resolved, if one does.
+pub fn temp_root_holding(paths: &Paths, dir: &Path) -> Option<PathBuf> {
+    (claude_temp_bases(paths)?.open_roots().into_iter()).find(|root| holds(root, dir))
 }
 
-fn roots_exposure(worktree: &Path, bases: &TempBases) -> Option<String> {
-    bases
-        .open_roots()
-        .iter()
-        .find_map(|root| temp_dir_exposure(worktree, Some(root)))
+/// Pins in `settings` the temp dirs a member is checked against, so its pane,
+/// whose env is herdr's, can't move them.
+pub fn pin_temp_dirs(paths: &Paths, settings: &mut Value) {
+    if let Some(bases) = claude_temp_bases(paths) {
+        for (name, base) in bases.pins() {
+            settings["env"][name] = json!(base.display().to_string());
+        }
+    }
 }
 
 /// Where Claude Code makes the per-uid temp dirs its sandbox opens to writes.
@@ -1246,8 +1256,7 @@ impl TempBases {
         }
     }
 
-    /// What a lead's settings `env` pins, so its pane, whose env is herdr's,
-    /// can't move the dirs it was checked against: `TMPDIR` only when a long
+    /// What a member's settings `env` pins: `TMPDIR` only when a long
     /// `CLAUDE_CODE_TMPDIR` opens the OS temp dir too.
     fn pins(&self) -> Vec<(&'static str, &Path)> {
         let mut pins = vec![("CLAUDE_CODE_TMPDIR", self.claude.as_path())];
@@ -1294,11 +1303,6 @@ fn os_temp_base(env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
         .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
-/// The per-uid temp dir Claude Code's sandbox opens to every command's writes.
-pub fn claude_temp_root(paths: &Paths) -> Option<PathBuf> {
-    claude_temp_bases(paths).map(|bases| temp_root_in(bases.claude, current_uid()))
-}
-
 fn current_uid() -> u32 {
     // SAFETY: getuid can't fail and touches no memory.
     unsafe { libc::getuid() }
@@ -1323,8 +1327,12 @@ fn real_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+fn holds(root: &Path, dir: &Path) -> bool {
+    real_path(dir).starts_with(real_path(root))
+}
+
 fn temp_dir_exposure(worktree: &Path, root: Option<&Path>) -> Option<String> {
-    let root = root.filter(|root| real_path(worktree).starts_with(real_path(root)))?;
+    let root = root.filter(|root| holds(root, worktree))?;
     Some(format!(
         "its worktree {} is inside {}, which Claude Code's sandbox opens to writes, so the \
          herd's other worktrees and main checkout there are writable",
@@ -2283,11 +2291,7 @@ fn settings_on(
             machine,
         )?;
     }
-    if let Some(bases) = claude_temp_bases(paths) {
-        for (name, base) in bases.pins() {
-            settings["env"][name] = json!(base.display().to_string());
-        }
-    }
+    pin_temp_dirs(paths, &mut settings);
     Ok(settings)
 }
 
