@@ -7,7 +7,8 @@ docs. Source was read, not run; nothing below was built or probed.
 
 ## Bottom line
 
-**The library has no device flow, and upstream has declined to add one.**
+**The library has no device flow, and upstream closed its proposal as stale
+and not currently planned.**
 Recommend **(c) a pairing code minted from a signed-in session** as the
 headless host's sign-in, matching D211's self-hosted `authority pair`. Build it
 in the app's `defaultHandler` on the library's own helpers, so the library's
@@ -32,8 +33,9 @@ All library paths are in `cloudflare/workers-oauth-provider` at v1.4.0.
   `token_endpoint`, `registration_endpoint`, `grant_types_supported`,
   `revocation_endpoint: tokenEndpoint`, `code_challenge_methods_supported`. No
   `device_authorization_endpoint`. A case-insensitive grep for "device" over
-  `src/`, `README.md` and `docs/` finds only the DCR note below and a
-  comment about loopback ports.
+  `src/`, `README.md` and `docs/` finds only the DCR note below and three
+  copies of a CIMD/loopback comment (`src/oauth-provider.ts` L1280 and L6800,
+  `docs/authorization-server.md` L25).
 - `src/oauth-capabilities.ts` L255 (DCR negotiation): a client "(VS Code
   declares `urn:ietf:params:oauth:grant-type:device_code` ...) is more useful
   registered for the supported subset". `CHANGELOG.md` 1.3.0 (#423): clients
@@ -126,15 +128,28 @@ the maintainer closed it as "not needed atm" (a fresh proposal is invited).
 | Fit with library | Not supported; fork or PR | Supported as is (loopback any-port match, S256 PKCE, public client `none`) | No library change; app mints and stores the code, then drives `completeAuthorization` + library `/token` |
 | Fit with D211 | New mechanism | New mechanism | Same mental model as `authority pair` |
 
-Notes on (c) (read from source, untested): the signed-in Worker route calls
-`completeAuthorization({request, userId, metadata, scope, props,
-revokeExistingGrants:false})` with a caller-built `AuthRequest` (the code
-re-validates client, redirect URI, response type and PKCE; it accepts a
-"reconstructed AuthRequest"). It returns `{redirectTo}` with a `code` query
-parameter (L6866). The host supplies a PKCE challenge when it redeems the
-pairing code and later exchanges `code` + verifier at `/token` (10-minute code).
-The redirect URI must be registered on a client, and the code must be read out
-of `redirectTo` by the app, so no request to that URI is ever made.
+Notes on (c) (read from source, untested). Two steps, because
+`completeAuthorization` (~L6751-6881) checks PKCE with
+`validateAuthorizationPkce` and stores `codeChallenge` in the grant before it
+returns, and its 600 s code TTL starts then. Public clients must use S256
+(`docs/authorization-server.md`), and the host's challenge exists only once
+the host redeems the code.
+
+1. **Mint (phone, signed in).** The app's signed-in route mints a short,
+   single-use pairing code and stores `{userId, props, scope, expiry}` under
+   its hash. It does not call `completeAuthorization`.
+2. **Redeem (host, not signed in).** The host sends the pairing code, its
+   device name and a fresh S256 challenge. The app's redemption endpoint looks
+   up and deletes the stored record, then calls `completeAuthorization({request,
+   userId, metadata, scope, props, revokeExistingGrants:false})` with the
+   stored `userId`/`props` and a caller-built `AuthRequest` carrying the host's
+   challenge (the code re-validates client, redirect URI, response type and
+   PKCE; it accepts a "reconstructed AuthRequest"). It returns `{redirectTo}`
+   with a `code` query parameter (L6866), which the endpoint hands to the host.
+3. The host exchanges `code` + verifier at the library's `/token`.
+
+The redirect URI must be registered on a client, and the code is read out of
+`redirectTo` by the app, so no request to that URI is ever made.
 
 Notes on (b): the host needs a reachable browser, which SSH-only servers lack;
 over SSH the user must forward the callback port, and RFC 8252 does not cover
@@ -191,7 +206,9 @@ that case. `localhost` is NOT RECOMMENDED; use `127.0.0.1`.
 
 ## Unconfirmed
 
-- Whether route (c) works as described end to end. `completeAuthorization`,
+- Whether route (c) works as described end to end, including calling
+  `completeAuthorization` from a route that is not signed in, with a `userId`
+  and `props` stored at mint time. `completeAuthorization`,
   `isValidRedirectUri` and the code-exchange path were read, not run; that a
   synthetic redirect URI plus a caller-built `AuthRequest` passes
   `validateRedirectUri` for every client type is unchecked.
