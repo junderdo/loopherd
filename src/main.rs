@@ -444,7 +444,8 @@ enum Command {
         #[arg(long)]
         all: bool,
         /// Only entries at or after this: a date (2026-11-01), an RFC 3339 time
-        /// (2026-11-01T12:00:00Z), or a span back from now (30m, 2h, 1d). Needs --all.
+        /// (2026-11-01T12:00:00Z), a time as printed (2026-11-01 12:00 UTC), or a
+        /// span back from now (30m, 2h, 1d). Needs --all.
         #[arg(long, requires = "all", value_parser = since_now)]
         since: Option<SystemTime>,
         /// Only the last N entries, after the other filters. Needs --all.

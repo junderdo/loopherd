@@ -443,11 +443,17 @@ pub fn peek_reports(ledger: &dyn Ledger, dir: &Path, filter: &Filter) -> Result<
     reports_with(ledger, dir, filter, Locked::Take)
 }
 
-/// `reports --since`: anything `stats --since` takes, or a span such as `30m`,
-/// `2h` or `1d` back from `now`.
+/// `reports --since`: anything `stats --since` takes, a time as `reports`
+/// prints it (`2026-11-01 12:00 UTC`), or a span such as `30m`, `2h` or `1d`
+/// back from `now`.
 pub fn parse_since(value: &str, now: SystemTime) -> Result<SystemTime> {
-    const ACCEPTED: &str = "a date (2026-11-01), RFC 3339 time (2026-11-01T12:00:00Z) \
+    const ACCEPTED: &str = "a date (2026-11-01), RFC 3339 time (2026-11-01T12:00:00Z), \
+                            printed time (2026-11-01 12:00 UTC) \
                             or span back from now (30m, 2h, 1d)";
+    if let Some((date, time)) = value.strip_suffix(" UTC").and_then(|v| v.split_once(' ')) {
+        return crate::stats::parse_moment(&format!("{date}T{time}:00Z"), ACCEPTED)
+            .map_err(|_| anyhow!("{value:?} is not {ACCEPTED}"));
+    }
     let Some((count, unit)) = value
         .strip_suffix(['m', 'h', 'd'])
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -1373,6 +1379,7 @@ mod tests {
             ("30m", "2026-11-16T14:30:00Z"),
             ("2h", "2026-11-16T13:00:00Z"),
             ("1d", "2026-11-15T15:00:00Z"),
+            ("2026-11-01 12:00 UTC", "2026-11-01T12:00:00Z"),
         ] {
             assert_eq!(parse_since(value, now).unwrap(), at(expected), "{value}");
         }
@@ -1389,13 +1396,16 @@ mod tests {
             "-1h",
             "213503982334602d",
             "200000000000000000m",
+            "2026-11-01 12:00",
+            "2026-11-01 25:00 UTC",
         ] {
             let error = parse_since(value, now).unwrap_err().to_string();
             assert_eq!(
                 error,
                 format!(
                     "{value:?} is not a date (2026-11-01), RFC 3339 time \
-                     (2026-11-01T12:00:00Z) or span back from now (30m, 2h, 1d)"
+                     (2026-11-01T12:00:00Z), printed time (2026-11-01 12:00 UTC) \
+                     or span back from now (30m, 2h, 1d)"
                 ),
             );
         }
