@@ -15,7 +15,7 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -959,6 +959,8 @@ pub fn serve<L: Ledger + Clone + Send>(
     validate_name(lead)?;
     // Before the lock: a client writes as soon as it sees the lock held.
     let _ = Dir::open(paths.state_dir(), &["broker", lead, "requests"]);
+    let replies = replies_dir(paths, lead);
+    std::fs::create_dir_all(&replies).with_context(|| format!("create {}", replies.display()))?;
     let lock = match inherited.and_then(|file| adopt_lock(paths, lead, file)) {
         Some(lock) => lock,
         None => match take_lock(paths, lead)? {
@@ -1005,8 +1007,6 @@ pub fn serve<L: Ledger + Clone + Send>(
         host,
         paths,
     };
-    let replies = replies_dir(paths, lead);
-    std::fs::create_dir_all(&replies).with_context(|| format!("create {}", replies.display()))?;
     let broker_stopping = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let (done_tx, done) = mpsc::channel::<(String, bool)>();
@@ -1089,12 +1089,18 @@ pub fn serve<L: Ledger + Clone + Send>(
                         requests.remove(&name);
                         continue;
                     }
-                    // The ledger reads again, so an earlier read's note would blame it for a busy lane.
-                    if read.is_ok() {
-                        let _ = std::fs::remove_file(held_note(&replies, &job.id));
-                    }
                     in_flight.insert(name, lane);
                     let _ = senders[lane as usize].send(job);
+                }
+            }
+            // The ledger reads again, so an earlier read's note would blame a busy lane on it,
+            // queued requests' notes included.
+            if read.is_ok() {
+                for id in in_flight
+                    .keys()
+                    .filter_map(|name| name.strip_suffix(".json"))
+                {
+                    let _ = std::fs::remove_file(held_note(&replies, id));
                 }
             }
             prune(&replies, &in_flight);
@@ -2790,7 +2796,10 @@ fn new_id() -> String {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    format!("{nanos}-{}", std::process::id())
+    // The clock can repeat a nanosecond across threads, so a count keeps one process's ids apart.
+    static HANDED: AtomicU64 = AtomicU64::new(0);
+    let n = HANDED.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos}-{}-{n}", std::process::id())
 }
 
 fn is_id(id: &str) -> bool {
@@ -5004,12 +5013,29 @@ mod tests {
         assert!(herdr.prompts().is_empty());
     }
 
+    #[test]
+    fn requests_this_process_hands_over_at_once_get_their_own_ids() {
+        let ids: Vec<String> = (0..4)
+            .map(|_| std::thread::spawn(|| (0..2000).map(|_| new_id()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len());
+        assert!(ids.iter().all(|id| is_id(id)));
+    }
+
     /// Leaves the world's ledger unparseable until the returned guard drops.
     fn corrupt_ledger(world: &World) -> impl Drop + use<> {
         struct Restored(PathBuf, Vec<u8>);
         impl Drop for Restored {
             fn drop(&mut self) {
-                std::fs::write(&self.0, &self.1).unwrap();
+                // Atomic, so no lane reads the ledger half restored.
+                let partial = self.0.with_extension("part");
+                std::fs::write(&partial, &self.1).unwrap();
+                std::fs::rename(&partial, &self.0).unwrap();
             }
         }
         let path = world.dir.path().join("ledger.json");
@@ -5085,13 +5111,15 @@ mod tests {
                 .filter(|e| e.as_ref().unwrap().path().extension() == Some("held".as_ref()))
                 .count()
         };
-        // Named to sort before the client's id, so it runs first once the ledger reads.
-        hand_over(&world, "0-001", &feed("h"));
-        let client = Client {
-            answer_within: Some(Duration::from_secs(2)),
-            ..world.client()
+        // Two feeds, as a held request may requeue behind the other: either can run first.
+        let feeding = || {
+            let client = Client {
+                answer_within: Some(Duration::from_secs(5)),
+                ..world.client()
+            };
+            std::thread::spawn(move || format!("{:#}", client.call(&feed("h")).unwrap_err()))
         };
-        let waiting = std::thread::spawn(move || client.call(&feed("h")));
+        let waiting = [feeding(), feeding()];
         let given_up = Instant::now() + Duration::from_secs(5);
         while notes() < 2 {
             assert!(Instant::now() < given_up, "the lanes never held both feeds");
@@ -5101,18 +5129,16 @@ mod tests {
         drop(corrupt);
         entered
             .recv_timeout(Duration::from_secs(5))
-            .expect("the first feed never reached start_claude");
-        let err = format!("{:#}", waiting.join().unwrap().unwrap_err());
+            .expect("neither feed reached start_claude");
+        let errs = waiting.map(|w| w.join().unwrap());
 
+        let busy = "the broker is busy with an earlier request; ask again later";
+        let running = "didn't answer feed within 5s; it may still be carrying it out";
         assert!(
-            err.ends_with("the broker is busy with an earlier request; ask again later"),
-            "{err}"
+            errs.iter().any(|e| e.ends_with(busy)) && errs.iter().any(|e| e.contains(running)),
+            "{errs:#?}"
         );
         drop(release);
-        assert!(matches!(
-            answer_to(&world, "0-001"),
-            Reply::Done { code: 0, .. }
-        ));
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
     }
