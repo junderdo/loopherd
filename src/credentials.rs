@@ -353,17 +353,22 @@ fn store_file(home: &Path, helper: &str) -> Option<PathBuf> {
     if !store {
         return None;
     }
-    let file = loop {
-        let word = words.next()?;
-        if let Some(file) = word.strip_prefix("--file=") {
-            break file;
+    let mut file = None;
+    while let Some(word) = words.next() {
+        match word.split_once('=') {
+            Some((option, value)) if is_file_option(option) => file = Some(value),
+            None if is_file_option(word) => file = Some(words.next()?),
+            _ => {}
         }
-        if word == "--file" {
-            break words.next()?;
-        }
-    };
+    }
     // A relative file is taken from git's working directory, which varies.
-    Path::new(file).is_absolute().then(|| PathBuf::from(file))
+    file.filter(|f| Path::new(f).is_absolute())
+        .map(PathBuf::from)
+}
+
+/// Whether `word` names `--file`, which git also takes abbreviated (`--fil`).
+fn is_file_option(word: &str) -> bool {
+    word.len() >= 3 && "--file".starts_with(word)
 }
 
 /// `line` split into words as sh would, quotes and backslashes undone, with
@@ -670,6 +675,10 @@ store --file=$HOMEDIR/other-variable
 /usr/bin/git config --file=/srv/git-by-path-not-a-store
 git credential-store --file=/srv/git-gets-credential-prefixed
 credential-store --file=/srv/not-git-credential-store
+store --fil=/srv/abbreviated
+store --f /srv/shortest
+store --file=/srv/overridden --file /srv/last-wins
+store --filed=/srv/not-an-option
 ";
 
         let found = human_credentials(home, &|_| None, helpers);
@@ -688,6 +697,9 @@ credential-store --file=/srv/not-git-credential-store
                 (PathBuf::from("/srv/bang-dashed"), false),
                 (PathBuf::from("/srv/bang-git-by-path"), false),
                 (PathBuf::from("/srv/git-by-path"), false),
+                (PathBuf::from("/srv/abbreviated"), false),
+                (PathBuf::from("/srv/shortest"), false),
+                (PathBuf::from("/srv/last-wins"), false),
             ]
         );
     }
