@@ -1116,7 +1116,8 @@ impl Unled<'_> {
 /// Each unretired lead in `herds` (empty is every herd) on the herdr at `here`
 /// whose broker isn't running on this poll and the last, as `down` holds
 /// them, with its `no broker` event, once per streak. `down` and the streak
-/// are keyed by the lead's spawn, so a re-created lead starts afresh.
+/// are keyed by the lead's spawn, so a re-created lead starts afresh, and
+/// `down` keeps only leads polled this round, so a revived one does too.
 fn no_broker(
     fired: &mut Fired,
     down: &mut HashSet<String>,
@@ -1127,6 +1128,7 @@ fn no_broker(
     here: Option<&Path>,
 ) -> Result<Vec<(String, Event)>> {
     let mut events = vec![];
+    let mut seen = HashSet::new();
     for lead in ledger.entries()?.into_values().filter(|e| {
         !e.retired
             && e.is_lead()
@@ -1135,6 +1137,7 @@ fn no_broker(
     }) {
         let key = format!("{} {} since {}", lead.name, line::NO_BROKER, lead.created);
         let line = format!("{} {}", lead.name, line::NO_BROKER);
+        seen.insert(key.clone());
         if crate::broker::running(paths, &lead.name) {
             down.remove(&key);
             notify::broker_running(mailboxes, &lead.name)?;
@@ -1144,6 +1147,7 @@ fn no_broker(
             events.push((lead.name, Event { key, line, covers }));
         }
     }
+    down.retain(|k| seen.contains(k));
     Ok(events)
 }
 
@@ -6159,6 +6163,37 @@ mod tests {
         assert!(poll(&world).is_empty());
         world.ledger.0.get_mut("lead-cards").unwrap().created = "2026-11-02T00:00:00Z".into();
         assert!(poll(&world).is_empty(), "the old spawn's poll confirmed it");
+        assert_eq!(poll(&world), ["lead-cards no broker"]);
+    }
+
+    #[test]
+    fn a_lead_revived_under_its_spawn_needs_two_polls_down_of_its_own() {
+        let (mut world, _, _) = guarded("", vec![]);
+        world.broker = None;
+        let reports = world.reports();
+        let mut fired = Fired::shepherds(&reports).unwrap();
+        let mut down = HashSet::new();
+        let mut poll = |world: &Checked| {
+            let events = no_broker(
+                &mut fired,
+                &mut down,
+                &world.paths,
+                &reports,
+                &world.ledger,
+                &[],
+                None,
+            )
+            .unwrap();
+            events.into_iter().map(|(_, e)| e.line).collect::<Vec<_>>()
+        };
+        assert!(poll(&world).is_empty());
+        world.ledger.0.get_mut("lead-cards").unwrap().retired = true;
+        assert!(poll(&world).is_empty());
+        world.ledger.0.get_mut("lead-cards").unwrap().retired = false;
+        assert!(
+            poll(&world).is_empty(),
+            "the poll before it retired confirmed it"
+        );
         assert_eq!(poll(&world), ["lead-cards no broker"]);
     }
 
