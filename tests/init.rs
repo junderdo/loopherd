@@ -7831,6 +7831,48 @@ fn routing_leaves_a_local_backlog_as_it_was() {
 }
 
 #[test]
+fn with_groom_a_herd_name_too_long_for_its_groom_member_name_is_refused() {
+    let fitting = Fixture::new(&["acme"]);
+    let fixture = Fixture::new(&["acme"]);
+
+    let out = fitting.init(&["--with", "groom", "--herd", "widgets-platform-012345678"]);
+    let too_long = fixture.init(&["--with", "groom", "--herd", "widgets-platform-0123456789"]);
+
+    assert_ok(&out);
+    assert!(!too_long.status.success());
+    assert!(
+        text(&too_long.stderr).contains(
+            "the herd name widgets-platform-0123456789 leaves no room for its groom member's \
+             name, groom-widgets-platform-0123456789, in 32 characters"
+        ),
+        "{}",
+        text(&too_long.stderr)
+    );
+    assert!(
+        !fixture
+            .herds()
+            .join("widgets-platform-0123456789.toml")
+            .exists()
+    );
+}
+
+#[test]
+fn on_a_terminal_a_herd_name_too_long_for_its_groom_member_name_isnt_offered_groom() {
+    let fixture = Fixture::new(&["acme"]);
+
+    let out = fixture.init_on_terminal(&["--herd", "widgets-platform-0123456789"], "\n");
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(!shown.contains("Add a groom template"), "{shown}");
+    assert!(
+        shown.contains("No groom template: the herd name"),
+        "{shown}"
+    );
+    assert!(shown.contains("  groom   no\r\n"), "{shown}");
+}
+
+#[test]
 fn with_wayfinding_a_github_herd_name_too_long_for_a_research_name_is_refused() {
     let fitting = Fixture::new(&["acme"]);
     let fixture = Fixture::new(&["acme"]);

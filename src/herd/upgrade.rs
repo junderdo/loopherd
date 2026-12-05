@@ -65,6 +65,7 @@ struct Migration {
 
 /// What a migration reads to decide whether a herd has it.
 struct Herd<'a> {
+    name: &'a str,
     doc: &'a DocumentMut,
     defaults: &'a SwitchValues,
     paths: &'a Paths,
@@ -135,7 +136,7 @@ static MIGRATIONS: [Migration; 8] = [
         explanation: "Adds [template.groom], a groomer the lead or shepherd starts on `running low`\n\
                       to triage unready tasks for you to approve. Feed never spawns it.",
         lead_reads_at_start: false,
-        state: |herd| template(herd, "groom"),
+        state: groom,
     },
     Migration {
         id: "wayfinding",
@@ -164,6 +165,14 @@ fn grill_batch(herd: &Herd) -> State {
     match (herd.local_tracker)(&expand_home(repo, &herd.paths.home)) {
         Some(false) => template(herd, "grill-batch"),
         Some(true) | None => State::Current,
+    }
+}
+
+/// Not for a herd whose groomer, groom-<herd>, can't take a member name.
+fn groom(herd: &Herd) -> State {
+    match crate::spawn::validate_name(&format!("groom-{}", herd.name)) {
+        Ok(()) => template(herd, "groom"),
+        Err(_) => State::Current,
     }
 }
 
@@ -496,6 +505,7 @@ fn offered(
         .filter(|m| !declined.iter().any(|id| id == m.id))
         .filter(|m| {
             let herd = Herd {
+                name: herd,
                 doc: &doc,
                 defaults,
                 paths,
@@ -517,6 +527,7 @@ fn upgrade_herd(
     let defaults = lead_defaults(paths)?;
     let state = |migration: &Migration, doc: &DocumentMut| {
         (migration.state)(&Herd {
+            name: herd,
             doc,
             defaults: &defaults,
             paths,
@@ -1692,6 +1703,28 @@ merge = false # the human merges
             answered(&paths, Some("h"), "y\n", &[]);
             assert!(text(&paths).contains("declined = [\"wayfinding\"]"));
         }
+    }
+
+    #[test]
+    fn groom_is_offered_only_to_a_herd_whose_groom_member_name_fits_32_characters() {
+        let groomless = GRILLLESS.replace(
+            "[template.groom]\nparams = []\nslot = false\nprompt = \"groom\"\n\n",
+            "",
+        );
+        let (_dir, paths) = herds(&groomless);
+        fs::remove_file(paths.herds.join("h.toml")).unwrap();
+        let fits = "a".repeat(32 - "groom-".len());
+        let too_long = format!("{fits}b");
+        for herd in [&fits, &too_long] {
+            fs::write(paths.herds.join(format!("{herd}.toml")), &groomless).unwrap();
+        }
+
+        let pending = pending(&paths, &|_| Some(false)).unwrap();
+
+        assert_eq!(
+            pending,
+            [(fits, vec!["grill", "groom"]), (too_long, vec!["grill"])]
+        );
     }
 
     #[test]

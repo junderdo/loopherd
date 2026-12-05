@@ -686,12 +686,25 @@ fn settle(
         },
         parse_branch,
     )?;
-    let groom = ask.yes(
-        "Add a groom template, to triage unready tasks when the herd runs low?",
-        explain::GROOM,
-        req.with.contains(&Template::Groom).then_some(true),
-        ask.terminal || recorded.as_ref().is_some_and(|r| r.groom),
-    )?;
+    let groom_name_fits = crate::spawn::validate_name(&format!("groom-{name}")).is_ok();
+    let no_groom_room = format!(
+        "the herd name {name} leaves no room for its groom member's name, groom-{name}, \
+         in 32 characters; a herd with groom takes a name of at most 26"
+    );
+    let with_groom = req.with.contains(&Template::Groom);
+    if with_groom && !groom_name_fits {
+        bail!("{no_groom_room}");
+    }
+    if ask.terminal && !groom_name_fits {
+        eprintln!("No groom template: {no_groom_room}.");
+    }
+    let groom = groom_name_fits
+        && ask.yes(
+            "Add a groom template, to triage unready tasks when the herd runs low?",
+            explain::GROOM,
+            with_groom.then_some(true),
+            ask.terminal || recorded.as_ref().is_some_and(|r| r.groom),
+        )?;
     // A local source cuts each id to fit; elsewhere the name must hold a 6-digit number.
     let research_name_fits =
         tracker.kind == tracker::Kind::Local || name.len() + "-research-".len() + 6 <= 32;
