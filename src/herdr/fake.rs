@@ -76,6 +76,8 @@ pub struct Split {
 pub struct Dock {
     pub pane: String,
     pub target: String,
+    /// The tab named for the move, as `target`'s.
+    pub tab: String,
     pub side: Side,
     /// The moved pane's share of the split, in thousandths.
     pub share: u32,
@@ -902,20 +904,25 @@ impl Herdr for FakeHerdr {
             }
             MoveTo::Beside {
                 target,
+                tab,
                 side,
                 share,
             } => {
-                let Some(target_pane) = state.panes.iter().find(|p| p.id == target) else {
-                    bail!("pane {target} not found");
-                };
-                let tab = target_pane.tab_id.clone();
+                if !state
+                    .panes
+                    .iter()
+                    .any(|p| p.id == target && p.tab_id == tab)
+                {
+                    bail!("pane {target} not found in tab {tab}");
+                }
                 state.docks.push(Dock {
                     pane: pane_id.into(),
                     target: target.into(),
+                    tab: tab.into(),
                     side,
                     share: (share * 1000.0).round() as u32,
                 });
-                tab
+                tab.to_string()
             }
         };
         for pane in state.panes.iter_mut().filter(|p| p.id == pane_id) {

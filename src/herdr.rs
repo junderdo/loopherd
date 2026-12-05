@@ -265,10 +265,11 @@ fn target_ratio(side: Side, share: f64) -> Result<String> {
 pub enum MoveTo<'a> {
     /// A new tab of its own, in the background.
     NewTab,
-    /// Into `target`'s tab, split right of or below it as `side` runs, with
-    /// the ratio that leaves it `share` once a pane bound left or above swaps.
+    /// Into `target`'s tab, `tab`, split right of or below it as `side` runs,
+    /// with the ratio that leaves it `share` once a pane bound left or above swaps.
     Beside {
         target: &'a str,
+        tab: &'a str,
         side: Side,
         share: f64,
     },
@@ -303,11 +304,12 @@ pub fn dock(
             }
         }
     };
-    // Checked up front: failing once the pane has left would strand it in a tab of its own.
-    target_ratio(side, share)
+    // Looked up before the pane leaves: failing after would strand it in a tab of its own.
+    let tab = target_ratio(side, share)
         .and_then(|_| herdr.pane(target))
         .with_context(|| format!("dock {pane_id} beside {target}"))
-        .map_err(failed(DockStep::MoveOut))?;
+        .map_err(failed(DockStep::MoveOut))?
+        .tab_id;
     // herdr won't re-dock a pane within its own tab, so it leaves through a tab of its own.
     moved(
         MoveTo::NewTab,
@@ -316,6 +318,7 @@ pub fn dock(
     .map_err(failed(DockStep::MoveOut))?;
     let beside = MoveTo::Beside {
         target,
+        tab: &tab,
         side,
         share,
     };
@@ -890,17 +893,17 @@ impl Herdr for CliHerdr {
             }
             MoveTo::Beside {
                 target,
+                tab,
                 side,
                 share,
             } => {
                 let ratio = target_ratio(side, share)?;
-                let tab = self.pane(target)?.tab_id;
                 self.call_ok(&[
                     "pane",
                     "move",
                     pane_id,
                     "--tab",
-                    &tab,
+                    tab,
                     "--target-pane",
                     target,
                     "--split",
@@ -1280,6 +1283,17 @@ mod tests {
         let failed = dock(&herdr, &pane, "w1:gone", Side::Below, 0.4).unwrap_err();
 
         assert_eq!(failed.at, DockStep::MoveOut);
+        assert_eq!(herdr.pane(&pane).unwrap().tab_id, tab);
+    }
+
+    #[test]
+    fn a_dock_moves_the_pane_back_into_the_tab_its_first_lookup_found() {
+        let (herdr, pane, target) = two_tabs();
+        let tab = herdr.pane(&target).unwrap().tab_id;
+
+        dock(&herdr, &pane, &target, Side::Below, 0.4).unwrap();
+
+        assert_eq!(herdr.docks()[0].tab, tab);
         assert_eq!(herdr.pane(&pane).unwrap().tab_id, tab);
     }
 
