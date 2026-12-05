@@ -84,7 +84,7 @@ impl Mail {
             Body::Done { text } => Some(text),
             _ => None,
         })?;
-        text.split_whitespace().rev().find_map(pr_link)
+        crate::github::last_pr_link(text)
     }
 
     /// The context use and limit its newest stop recorded, unless a
@@ -147,22 +147,7 @@ impl Mail {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Pr {
-    pub number: u64,
-    pub url: String,
-}
-
-/// `word`'s `http(s)://…/pull/<n>` link, less anything after the number.
-fn pr_link(word: &str) -> Option<Pr> {
-    let start = word.find("https://").or_else(|| word.find("http://"))?;
-    let link = &word[start..];
-    let (before, after) = link.split_once("/pull/")?;
-    let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let number = after[..digits].parse().ok()?;
-    let url = format!("{before}/pull/{number}");
-    Some(Pr { number, url })
-}
+pub use crate::github::Pr;
 
 fn unreadable(name: &str, path: &Path, e: &anyhow::Error) -> String {
     let path = path.display();
