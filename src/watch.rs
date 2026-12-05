@@ -1132,6 +1132,8 @@ impl Unled<'_> {
 /// them, with its `no broker` event, once per streak. `down` and the streak
 /// are keyed by the lead's spawn, so a re-created lead starts afresh, and
 /// `down` keeps only leads polled this round, so a revived one does too.
+/// A running broker ends its lead's streak whatever the filter, since every
+/// shepherd's watch shares `fired` and the next may cover that lead.
 fn no_broker(
     fired: &mut Fired,
     down: &mut HashSet<String>,
@@ -1143,19 +1145,22 @@ fn no_broker(
 ) -> Result<Vec<(String, Event)>> {
     let mut events = vec![];
     let mut seen = HashSet::new();
-    for lead in ledger.entries()?.into_values().filter(|e| {
-        !e.retired
-            && e.is_lead()
-            && (herds.is_empty() || e.herd.as_ref().is_some_and(|h| herds.contains(h)))
-            && !crate::revive::elsewhere(here, e)
-    }) {
+    for lead in (ledger.entries()?.into_values()).filter(|e| !e.retired && e.is_lead()) {
         let key = format!("{} {} since {}", lead.name, line::NO_BROKER, lead.created);
+        let running = crate::broker::running(paths, &lead.name);
+        if running {
+            fired.end(&key)?;
+        }
+        let polled = (herds.is_empty() || lead.herd.as_ref().is_some_and(|h| herds.contains(h)))
+            && !crate::revive::elsewhere(here, &lead);
+        if !polled {
+            continue;
+        }
         let line = format!("{} {}", lead.name, line::NO_BROKER);
         seen.insert(key.clone());
-        if crate::broker::running(paths, &lead.name) {
+        if running {
             down.remove(&key);
             notify::broker_running(mailboxes, &lead.name)?;
-            fired.end(&key)?;
         } else if !down.insert(key.clone()) && !fired.keys.contains(&key) {
             let covers = None;
             events.push((lead.name, Event { key, line, covers }));
@@ -6144,6 +6149,26 @@ mod tests {
         assert_eq!(world.shepherd_polls(&notifier, &DOWN), None);
 
         world.herdr.socket = Some("/run/other.sock".into());
+        assert_eq!(
+            world.shepherd_polls(&notifier, &DOWN).unwrap(),
+            ["lead-cards no broker"]
+        );
+    }
+
+    #[test]
+    fn a_broker_back_seen_only_by_a_watch_on_another_herdr_still_ends_the_outage() {
+        let (mut world, notifier, _) = guarded("", vec![]);
+        world.ledger.0.get_mut("lead-cards").unwrap().socket = Some("/run/home.sock".into());
+        world.herdr.socket = Some("/run/home.sock".into());
+        assert_eq!(
+            world.shepherd_polls(&notifier, &DOWN).unwrap(),
+            ["lead-cards no broker"]
+        );
+
+        world.herdr.socket = Some("/run/other.sock".into());
+        assert_eq!(world.shepherd_polls(&notifier, &[true]), None);
+
+        world.herdr.socket = Some("/run/home.sock".into());
         assert_eq!(
             world.shepherd_polls(&notifier, &DOWN).unwrap(),
             ["lead-cards no broker"]
