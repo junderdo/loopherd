@@ -318,7 +318,7 @@ If it refuses the lead as not handed off since its start, ask the human for
 its watch isn't running; and, checked right before forcing, `loopherd
 reports --all lead-loopherd-cards` shows at least one stop after its `start`,
 each a bare `finished` (not `error …; finished`), with no report of its own;
-`loopherd reports --all --herd loopherd-cards --since <that start>` shows no
+`loopherd reports --all --herd loopherd-cards --since '<that start's time, as printed>'` shows no
 worker `start`; `loopherd read lead-loopherd-cards --lines 1000` shows no
 merge or `tell` since; `loopherd status` shows it idle or done; and the drain
 handoff and its file are there. Otherwise the lead is working; leave it,
