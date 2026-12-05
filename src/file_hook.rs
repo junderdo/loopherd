@@ -50,7 +50,7 @@ pub fn refusal(input: &[u8], home: Option<&Path>) -> Option<String> {
 }
 
 /// `path` with `.` and `..` taken out as text, without reading the filesystem.
-fn lexical(path: &Path) -> PathBuf {
+pub fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
