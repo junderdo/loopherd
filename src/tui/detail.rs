@@ -5,7 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::gates::Gates;
-use super::mail::Mail;
+use super::mail::{Mail, Why};
 use super::theme::Theme;
 use crate::herd_view::{Member, Stray};
 use crate::report::{Body, Stop};
@@ -29,13 +29,18 @@ pub fn member(
         (false, None) if member.attended => "attended".into(),
         (false, None) => "worker".into(),
     };
-    let mut lines = vec![
-        Line::raw(format!("{status} {time}").trim_end().to_string()),
-        Line::raw(match &member.template {
-            Some(template) => format!("{template} · {role}"),
-            None => role,
-        }),
-    ];
+    let mut lines = vec![Line::raw(format!("{status} {time}").trim_end().to_string())];
+    match mail.why_blocked(&member.name) {
+        Some(Why::Reason(reason)) => lines.push(Line::raw(reason.clone())),
+        Some(Why::Tail(tail)) => {
+            lines.extend(tail.iter().map(|l| Line::styled(l.clone(), theme.label())));
+        }
+        None => {}
+    }
+    lines.push(Line::raw(match &member.template {
+        Some(template) => format!("{template} · {role}"),
+        None => role,
+    }));
     lines.extend(
         member
             .branch
