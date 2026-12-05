@@ -1253,7 +1253,9 @@ struct LockRecord {
 impl LockRecord {
     /// Rewrites the record in place, as renaming over it would drop the lock
     /// on it. Padding a shorter record with blank lines before trimming it
-    /// keeps every read whole: old, padded, or new.
+    /// keeps the file from reading empty; a read racing the rewrite can still
+    /// mix the old and new changed line or end on a fragment, so readers use
+    /// `read_record`.
     fn write(&self) {
         use std::os::unix::fs::FileExt;
         let Ok(file) = OpenOptions::new()
@@ -2519,8 +2521,7 @@ pub fn running(paths: &Paths, lead: &str) -> bool {
 /// The git timeout the broker holding `lock` recorded; an older broker's
 /// record is empty, so this loopherd's own stands in.
 fn broker_remote_timeout(lock: &Path) -> Duration {
-    std::fs::read_to_string(lock)
-        .ok()
+    read_record(lock)
         .and_then(|text| text.lines().next()?.trim().parse().ok())
         .map(Duration::from_secs)
         .unwrap_or_else(|| {
@@ -2580,7 +2581,7 @@ impl FileId {
 
 /// The binary `lead`'s broker recorded; `None` from one that predates recording it.
 pub fn recorded_binary(paths: &Paths, lead: &str) -> Option<Binary> {
-    let text = std::fs::read_to_string(lock_file(paths, lead)).ok()?;
+    let text = read_record(&lock_file(paths, lead))?;
     let field = |prefix: &str| text.lines().find_map(|line| line.strip_prefix(prefix));
     let (dev, ino) = field(FILE)?.split_once(' ')?;
     Some(Binary {
@@ -2595,7 +2596,7 @@ pub fn recorded_binary(paths: &Paths, lead: &str) -> Option<Binary> {
 
 /// The install `lead`'s broker last couldn't move onto, which it won't try again.
 pub fn failed_install(paths: &Paths, lead: &str) -> Option<FileId> {
-    let text = std::fs::read_to_string(lock_file(paths, lead)).ok()?;
+    let text = read_record(&lock_file(paths, lead))?;
     let (dev, ino) = text
         .lines()
         .find_map(|line| line.strip_prefix(FAILED))?
@@ -2607,8 +2608,29 @@ pub fn failed_install(paths: &Paths, lead: &str) -> Option<FileId> {
 }
 
 fn marks_starts(lock: &Path) -> bool {
-    std::fs::read_to_string(lock).is_ok_and(|text| text.lines().any(|line| line == MARKS))
+    read_record(lock).is_some_and(|text| text.lines().any(|line| line == MARKS))
 }
+
+/// A lock record read until two reads agree on whole lines, as a read racing
+/// a rewrite can mix the old and new bytes of a line or stop partway through
+/// the new record, alike for as long as the writer stalls.
+fn read_record(lock: &Path) -> Option<String> {
+    let given_up = Instant::now() + RECORD_SETTLES_WITHIN;
+    let mut text = std::fs::read_to_string(lock).ok()?;
+    loop {
+        let again = std::fs::read_to_string(lock).ok()?;
+        // An older broker's record is one unterminated line, as `300`.
+        let whole = again.ends_with('\n') || !again.contains('\n');
+        if (again == text && whole) || Instant::now() >= given_up {
+            return Some(again);
+        }
+        text = again;
+    }
+}
+
+/// Rewrites are rare, so a record still unsettled after this long is taken
+/// as last read.
+const RECORD_SETTLES_WITHIN: Duration = Duration::from_millis(100);
 
 /// Whether a restart holds `restart` exclusively. Probed shared, so probes
 /// running at once never mistake each other for a restart.
@@ -6372,30 +6394,44 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_never_sees_a_lock_record_empty_or_missing_a_line_while_it_is_rewritten() {
+    fn a_reader_sees_a_whole_lock_record_while_it_is_rewritten_up_to_a_fragment() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lead-h.lock");
         let mut record = LockRecord {
             path: path.clone(),
             text: "30\nmarks\nfile 1 2\n".into(),
         };
-        record.write();
+        // Alternating widths, so a rewrite both shortens and lengthens it.
+        let ino = |n: u64| if n.is_multiple_of(2) { n } else { u64::MAX - n };
+        record.failed(FileId { dev: 1, ino: 0 });
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let reader = scope.spawn(|| {
+                let failed: std::collections::HashSet<String> = (0..20_000u64)
+                    .map(|n| format!("{FAILED}1 {}", ino(n)))
+                    .collect();
                 let mut torn = vec![];
                 while !done.load(Ordering::SeqCst) {
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    if !text.starts_with("30\nmarks\nfile 1 2\n") {
+                    let text = read_record(&path).unwrap();
+                    let mut lines = text.lines();
+                    let prefix = lines.by_ref().take(3).collect::<Vec<_>>();
+                    // Blank padding, or a fragment no line prefix matches, may follow a whole record.
+                    let whole_up_to_a_fragment = lines.all(|line| {
+                        failed.contains(line) || line.is_empty() || !line.starts_with(FAILED)
+                    });
+                    if prefix != ["30", "marks", "file 1 2"] || !whole_up_to_a_fragment {
                         torn.push(text);
                     }
                 }
                 torn
             });
-            for ino in 0..20_000u64 {
-                // Alternating widths, so a rewrite both shortens and lengthens it.
-                let ino = if ino % 2 == 0 { ino } else { u64::MAX - ino };
-                record.failed(FileId { dev: 1, ino });
+            for n in 1..20_000u64 {
+                record.failed(FileId {
+                    dev: 1,
+                    ino: ino(n),
+                });
+                // Lets the record settle between rewrites, as a broker's rare ones do.
+                std::thread::sleep(Duration::from_micros(10));
             }
             done.store(true, Ordering::SeqCst);
             let torn = reader.join().unwrap();
