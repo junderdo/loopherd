@@ -87,7 +87,7 @@ pub fn checks(
     checks.extend(skill_check(install));
     checks.push(running_binary(install));
     checks.push(sandbox_check(install, setup));
-    let (herdr_checks, reached) = herdr_checks(herdr);
+    let (herdr_checks, answered, here) = herdr_checks(herdr);
     checks.extend(herdr_checks);
     match setup {
         Ok(setup) => {
@@ -98,7 +98,8 @@ pub fn checks(
             checks.extend(state_checks(
                 setup,
                 herd,
-                reached.map(|socket| (herdr, socket)),
+                answered.then_some(herdr),
+                here.as_deref(),
                 &BrokersOwn::of(install),
             ));
         }
@@ -988,11 +989,12 @@ fn disagreements(repo: &Path, leads: &[RepoLead], found: &[Value]) -> Vec<(Strin
 }
 
 /// The ledger, pause files and mailboxes, each lead's broker against
-/// `binary`, and, when herdr was reached, each unretired member's pane on its socket.
+/// `binary`, and, when `herdr` answered, each unretired member's pane on `here`.
 fn state_checks(
     setup: &Setup,
     only: Option<&str>,
-    reached: Option<(&dyn Herdr, Option<PathBuf>)>,
+    herdr: Option<&dyn Herdr>,
+    here: Option<&Path>,
     binary: &BrokersOwn,
 ) -> Vec<Check> {
     let mut checks = pause_checks(&setup.paths, only);
@@ -1045,7 +1047,6 @@ fn state_checks(
             .filter(|r| !r.retired && r.is_lead())
             .filter_map(|lead| lead_path_check(&setup.paths, &lead.name)),
     );
-    let here = reached.as_ref().and_then(|(_, socket)| socket.as_deref());
     let leads: Vec<_> = members
         .iter()
         .filter(|r| !r.retired && r.is_lead())
@@ -1066,9 +1067,9 @@ fn state_checks(
             .filter(|lead| here.is_none_or(|here| !elsewhere(Some(here), lead)))
             .filter_map(|lead| broker_check(&setup.paths, &lead.name, binary)),
     );
-    if let Some((herdr, socket)) = reached {
+    if let Some(herdr) = herdr {
         let unretired: Vec<_> = members.iter().filter(|r| !r.retired).collect();
-        checks.extend(pane_checks(herdr, socket.as_deref(), &unretired));
+        checks.extend(pane_checks(herdr, here, &unretired));
     }
     checks
 }
@@ -1557,17 +1558,23 @@ fn running_binary(install: &Install) -> Check {
 /// How long herdr's status probe may take; a wedged server never answers.
 const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The herdr checks, and the socket of the herdr they reached, if any.
-fn herdr_checks(herdr: &dyn Herdr) -> (Vec<Check>, Option<Option<PathBuf>>) {
-    let (checks, reached) = match herdr.server(HERDR_TIMEOUT) {
+/// The herdr checks, whether its server answered, and the socket of a herdr
+/// that is running, answering or not.
+fn herdr_checks(herdr: &dyn Herdr) -> (Vec<Check>, bool, Option<PathBuf>) {
+    match herdr.server(HERDR_TIMEOUT) {
         Ok(Server::Running { socket, version }) => {
             let mut checks = running_checks(socket.clone(), version);
             checks.push(plugin_check(herdr));
-            (checks, Some(socket))
+            (checks, true, socket)
         }
-        not_running => (vec![unreached(not_running)], None),
-    };
-    (checks, reached)
+        Ok(Server::NoAnswer { socket }) => {
+            let check = unreached(Ok(Server::NoAnswer {
+                socket: socket.clone(),
+            }));
+            (vec![check], false, socket)
+        }
+        not_running => (vec![unreached(not_running)], false, None),
+    }
 }
 
 fn on(socket: Option<PathBuf>) -> String {
@@ -5172,6 +5179,49 @@ mod tests {
 
         std::fs::write(&config, format!("{CONFIG}[notify]\nenabled = true\n")).unwrap();
         assert_eq!(notify_warnings(&m, &here), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_lead_on_this_herdrs_socket_warns_only_when_that_socket_is_known() {
+        let mut lead = member("lead-live", "h", "w1:p1", Some("/run/live.sock"));
+        lead.role = Some(crate::ledger::Role::Lead);
+        let m = machine(&ALL);
+        m.ledger(&[lead]);
+        let notify_warnings = |herdr: &FakeHerdr| -> Vec<String> {
+            problems(&m, herdr)
+                .into_iter()
+                .filter(|p| p.starts_with("warning notify"))
+                .map(|p| p.split(';').next().unwrap().to_string())
+                .collect()
+        };
+        let warned = [
+            "warning notify: lead lead-live is running, but [notify] is off, so its \
+                       questions reach no one outside the shepherd's pane"
+                .to_string(),
+        ];
+
+        let mut here = herdr();
+        here.socket = Some("/run/live.sock".into());
+        assert_eq!(notify_warnings(&here), warned);
+
+        let mut wedged = herdr();
+        wedged.server = Some(Server::NoAnswer {
+            socket: Some("/run/live.sock".into()),
+        });
+        assert_eq!(notify_warnings(&wedged), warned);
+
+        let mut socketless = herdr();
+        socketless.socket = None;
+        assert_eq!(notify_warnings(&socketless), Vec::<String>::new());
+
+        let mut wedged_unknown = herdr();
+        wedged_unknown.server = Some(Server::NoAnswer { socket: None });
+        assert_eq!(notify_warnings(&wedged_unknown), Vec::<String>::new());
+
+        let mut stopped = herdr();
+        stopped.socket = Some("/run/live.sock".into());
+        stopped.set_unreachable(true);
+        assert_eq!(notify_warnings(&stopped), Vec::<String>::new());
     }
 
     #[test]
