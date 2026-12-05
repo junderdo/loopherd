@@ -382,9 +382,11 @@ herd. A lead restarts itself (below): after its `handoff` and `finished`
 lines, a `start` from it should follow within a few watch polls. If none
 does (it forgot `--self`, or `--self` refused), or a `self-restart` note
 arrives, restart the lead yourself; the locks make that safe beside a
-waiter. A lead's handoff before a revive has no `--self` behind it, so no
-`start` follows: don't restart it; after the revive, the human forces its
-restart only as below. For anyone else, wait for its `finished` line, then `loopherd
+waiter. A note naming a revive's start is the exception: after a revive,
+forcing it is the human's, only as below. A lead getting ready for a revive
+keeps its watch armed, so its handoff gets no `finished` and no `start`: its
+stops read `paused` while the watch runs. Don't restart it; after the
+revive, the human forces its restart only as below. For anyone else, wait for its `finished` line, then `loopherd
 restart <name>`. It
 sends `/clear`, waits for the ledger to follow the new session, and prompts
 the member to read its handoff, which it moves to `prev.md` beside it so no
