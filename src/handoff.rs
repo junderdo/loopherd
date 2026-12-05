@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
@@ -26,15 +27,30 @@ pub fn prev(state: &Path, name: &str) -> PathBuf {
 /// release wrote, the newer when both exist (a tie goes to [`path`]). A file
 /// older than [`prev`] is one [`set_aside`] couldn't move, never the next handoff.
 pub fn find(state: &Path, name: &str) -> Option<PathBuf> {
-    let modified = |p: &Path| {
-        fs::metadata(p)
-            .ok()
-            .filter(|m| m.is_file())?
-            .modified()
-            .ok()
-    };
     let read = modified(&prev(state, name));
-    let written = |p: &Path| modified(p).filter(|&at| read.is_none_or(|read| at >= read));
+    newer(state, name, |at| read.is_none_or(|read| at >= read))
+}
+
+/// Why [`find`] gave nothing for `name`, naming a file it skipped as older
+/// than [`prev`] and what to do about it.
+pub fn missing(state: &Path, name: &str) -> String {
+    let prev = prev(state, name);
+    let skipped = modified(&prev).and_then(|read| newer(state, name, |at| at < read));
+    match skipped {
+        Some(file) => format!(
+            "{name}'s handoff {} is older than {}, which it resumed from; rewrite the handoff, \
+             or remove {} if a rewrite is still older (the clock stepped back)",
+            file.display(),
+            prev.display(),
+            prev.display()
+        ),
+        None => format!("{name} has no handoff at {}", path(state, name).display()),
+    }
+}
+
+/// The newer of [`path`] and [`flat`] whose mtime passes `keep`.
+fn newer(state: &Path, name: &str, keep: impl Fn(SystemTime) -> bool) -> Option<PathBuf> {
+    let written = |p: &Path| modified(p).filter(|&at| keep(at));
     let (new, flat) = (path(state, name), flat(state, name));
     match (written(&new), written(&flat)) {
         (Some(n), Some(f)) if f > n => Some(flat),
@@ -42,6 +58,14 @@ pub fn find(state: &Path, name: &str) -> Option<PathBuf> {
         (None, Some(_)) => Some(flat),
         (None, None) => None,
     }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())?
+        .modified()
+        .ok()
 }
 
 /// A handoff moved to [`prev`] by [`set_aside`].
@@ -278,5 +302,36 @@ mod tests {
         );
 
         assert_eq!(find(state, "lh-1"), Some(state.join("handoffs/lh-1.md")));
+    }
+
+    #[test]
+    fn a_handoff_skipped_as_older_than_prev_is_named_with_what_to_do() {
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path();
+        assert_eq!(
+            missing(state, "lh-1"),
+            format!("lh-1 has no handoff at {}", path(state, "lh-1").display())
+        );
+        written_at(&path(state, "lh-1"), "stale", "2026-11-20T10:00:00Z");
+        written_at(
+            &state.join("handoffs/lh-1.md"),
+            "fresh",
+            "2026-11-20T11:00:00Z",
+        );
+        fs::create_dir_all(state.join("handoffs/lh-1.prev.md/x")).unwrap();
+        set_aside(state, "lh-1", &find(state, "lh-1").unwrap()).unwrap();
+
+        assert_eq!(find(state, "lh-1"), None);
+        let why = missing(state, "lh-1");
+        let prev = prev(state, "lh-1");
+        assert!(
+            why.starts_with(&format!(
+                "lh-1's handoff {} is older than {}, which it resumed from; rewrite the handoff",
+                path(state, "lh-1").display(),
+                prev.display()
+            )),
+            "{why}"
+        );
+        assert!(why.contains(&format!("remove {}", prev.display())), "{why}");
     }
 }
