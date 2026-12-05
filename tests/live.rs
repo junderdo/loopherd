@@ -13,6 +13,10 @@ use serde_json::Value;
 #[path = "../src/herdr/events.rs"]
 mod events;
 
+#[allow(dead_code)]
+#[path = "../src/lock.rs"]
+mod lock;
+
 mod brokers;
 mod fakes;
 
@@ -1857,29 +1861,13 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
     }
 }
 
-/// The pids `/proc/locks` lists holding a flock on `file`; reading it never takes the lock.
+/// The pids `/proc/locks` lists holding a flock on `file`, read as loopherd reads
+/// it; none when the file is gone. Reading it never takes the lock.
 fn flock_holders(file: &Path) -> Vec<u32> {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::metadata(file) else {
-        return Vec::new();
-    };
-    let id = format!(
-        "{:02x}:{:02x}:{}",
-        libc::major(meta.dev()),
-        libc::minor(meta.dev()),
-        meta.ino()
-    );
-    let locks = std::fs::read_to_string("/proc/locks").unwrap();
-    locks
-        .lines()
-        .filter(|line| !line.contains("->"))
-        .filter_map(
-            |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
-                [_, "FLOCK", _, _, pid, at, ..] if at == id => pid.parse().ok(),
-                _ => None,
-            },
-        )
-        .collect()
+    match lock::flock_holders(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        holders => holders.unwrap(),
+    }
 }
 
 #[test]
