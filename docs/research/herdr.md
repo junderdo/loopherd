@@ -64,7 +64,10 @@ Claude integration hook installed:
   `agent list` meanwhile shows the start's name and `launch_pending: true`.
   The flag clears once herdr sees the agent idle after the settle delay, or
   at the start's `--timeout` deadline, which also clears the name (herdr
-  0.9.5, src/app/agents.rs, src/terminal/state.rs; D146, LH-412).
+  0.9.5, src/app/agents.rs, src/terminal/state.rs; D146, LH-412). A
+  pending agent that turns Blocked (on a permission prompt, say) loses
+  that deadline and keeps `launch_pending` until herdr sees it idle
+  (src/terminal/state.rs ~2226-2253; LH-648).
 - `agent prompt <pane-id> <text>` takes a pane ID as its target too, so
   an agent is prompted with or without a name (checked 2026-11-19, herdr
   0.9.5, by the shepherd self-restart live test).
