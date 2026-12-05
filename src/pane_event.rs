@@ -474,7 +474,7 @@ mod tests {
         ) -> Result<RemovedHerd> {
             unreachable!()
         }
-        fn started(&mut self, _: &str, _: SystemTime, _: bool) -> Result<()> {
+        fn started(&mut self, _: &str, _: SystemTime, _: bool) -> Result<Option<String>> {
             unreachable!()
         }
     }

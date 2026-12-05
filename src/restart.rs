@@ -232,7 +232,7 @@ pub fn restart(
         current.unsandboxed = unsandboxed.clone();
         Ok(())
     })?;
-    ledger.started(name, now, false)?;
+    let uncleared = ledger.started(name, now, false)?;
     herdr.prompt(name, &resume_prompt(lead, &read))?;
     let unread = match shell {
         Some(Err(e)) => {
@@ -246,6 +246,7 @@ pub fn restart(
     let warning: String = warnings
         .iter()
         .chain(&aside.warning)
+        .chain(&uncleared)
         .map(|w| format!("\nwarning: {w}"))
         .collect();
     Ok(format!(
@@ -680,6 +681,8 @@ mod tests {
         continued: Option<&'static str>,
         recorded: Option<String>,
         fails_start: bool,
+        /// What `started` warns of, as an awaiting mark it couldn't clear.
+        start_warning: Option<&'static str>,
         /// Runs at restart's first ledger read, after a waiter's own checks.
         before_restart: std::cell::Cell<Option<&'a dyn Fn()>>,
     }
@@ -732,11 +735,12 @@ mod tests {
         ) -> anyhow::Result<crate::ledger::RemovedHerd> {
             unreachable!()
         }
-        fn started(&mut self, n: &str, at: SystemTime, resumed: bool) -> Result<()> {
+        fn started(&mut self, n: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
             if self.fails_start {
                 bail!("the ledger is read-only");
             }
-            self.ledger.started(n, at, resumed)
+            self.ledger.started(n, at, resumed)?;
+            Ok(self.start_warning.map(str::to_string))
         }
     }
 
@@ -745,6 +749,7 @@ mod tests {
         herdr: FakeHerdr,
         /// The lead whose sandboxed Claude runs the restart, if one does.
         caller: Option<&'static str>,
+        start_warning: Option<&'static str>,
     }
 
     impl World {
@@ -762,6 +767,7 @@ mod tests {
                 state,
                 herdr: FakeHerdr::new(&[("w1", "loopherd")]).with_agent("lh-1"),
                 caller: None,
+                start_warning: None,
             }
         }
 
@@ -862,6 +868,7 @@ mod tests {
                 follows,
                 continued,
                 fails_start: false,
+                start_warning: self.start_warning,
                 before_restart: Default::default(),
                 clears_before: self
                     .herdr
@@ -923,6 +930,7 @@ mod tests {
                 continued: None,
                 clears_before: 0,
                 fails_start,
+                start_warning: None,
                 before_restart: before_restart.into(),
             };
             let req = RestartRequest {
@@ -1065,6 +1073,24 @@ mod tests {
             ledger.0["lh-1"].env_pane_shell,
             Some(crate::process::PANE_SHELL)
         );
+        assert_eq!(ledger.1, ["lh-1"]);
+    }
+
+    #[test]
+    fn a_mark_its_start_couldn_t_clear_is_warned_of_after_the_handoff_prompt() {
+        let mut w = World::new();
+        w.start_warning = Some("its awaiting marks weren't all cleared: lock busy");
+        w.handed_off();
+        let (result, ledger) = w.restart(false, true);
+        assert_eq!(
+            result.unwrap(),
+            format!(
+                "restarted lh-1 in session new; prompted it to read {}\n\
+                 warning: its awaiting marks weren't all cleared: lock busy",
+                w.handoff()
+            )
+        );
+        assert_eq!(w.herdr.prompts().len(), 2);
         assert_eq!(ledger.1, ["lh-1"]);
     }
 

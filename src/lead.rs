@@ -639,7 +639,12 @@ mod tests {
             self.ledger.remove_herd(herd, before)
         }
 
-        fn started(&mut self, name: &str, at: std::time::SystemTime, resumed: bool) -> Result<()> {
+        fn started(
+            &mut self,
+            name: &str,
+            at: std::time::SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
             self.ledger.started(name, at, resumed)
         }
     }
