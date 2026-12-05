@@ -208,16 +208,22 @@ fn worker_sandbox_check(paths: &Paths, worker: &AgentRecord) -> Option<Check> {
     ))
 }
 
-/// A worker spawned under a `lead-*` name before workers were refused one.
-fn lead_named_worker_check(name: &str) -> Check {
-    warning(
-        &format!("worker {name}"),
-        format!(
-            "{name} is a worker under a lead's name, which revive would resume as lead {name} \
-             from a kept {name}.lead.json"
-        ),
-        format!("quit its Claude, run loopherd retire {name}, and add it again under another name"),
-    )
+/// A worker under a `lead-*` name whose kept `.lead.json` revive would resume
+/// it as. `add` refuses such names now; a bare `spawn` still takes one.
+fn lead_named_worker_check(paths: &Paths, name: &str) -> Option<Check> {
+    crate::sandbox::lead_file(paths, name).exists().then(|| {
+        warning(
+            &format!("worker {name}"),
+            format!(
+                "{name} is a worker under a lead's name, which revive would resume as lead \
+                 {name} from the kept {name}.lead.json"
+            ),
+            format!(
+                "quit its Claude, run loopherd retire {name}, and start it again under another \
+                 name"
+            ),
+        )
+    })
 }
 
 /// Kept worker records under a `lead-*` name, which make `calling_lead` skip
@@ -241,6 +247,17 @@ fn lead_named_member_files(paths: &Paths, only: Option<&str>) -> Vec<Check> {
         .into_iter()
         .map(|name| {
             let file = crate::worker_sandbox::member_file(paths, &name);
+            if !crate::sandbox::lead_file(paths, &name).exists() {
+                return warning(
+                    &format!("sandbox {name}"),
+                    format!(
+                        "{} keeps a worker under the lead name {name}, and no lead {name} is \
+                         kept, so it is stale",
+                        file.display()
+                    ),
+                    format!("delete it once no worker named {name} runs"),
+                );
+            }
             warning(
                 &format!("sandbox {name}"),
                 format!(
@@ -999,7 +1016,7 @@ fn state_checks(
         members
             .iter()
             .filter(|r| !r.retired && !r.may_be_lead() && r.name.starts_with("lead-"))
-            .map(|worker| lead_named_worker_check(&worker.name)),
+            .filter_map(|worker| lead_named_worker_check(&setup.paths, &worker.name)),
     );
     checks.extend(lead_named_member_files(&setup.paths, only));
     checks.extend(
@@ -3783,11 +3800,45 @@ mod tests {
     }
 
     #[test]
-    fn a_ledgered_worker_with_a_lead_name_is_named() {
+    fn a_worker_record_kept_under_a_lead_name_no_lead_has_is_called_stale() {
         let m = machine(&ALL);
+        let dir = m.paths().config_dir().join("sandbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join("lead-foo.member.json");
+        std::fs::write(&kept, r#"{"herd": "h", "template": "t", "args": []}"#).unwrap();
+
+        let found: Vec<_> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.contains("lead-foo"))
+            .collect();
+
+        assert_eq!(
+            found,
+            [format!(
+                "warning sandbox lead-foo: {} keeps a worker under the lead name lead-foo, and \
+                 no lead lead-foo is kept, so it is stale; fix: delete it once no worker named \
+                 lead-foo runs",
+                kept.display()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_ledgered_worker_with_a_lead_name_and_a_kept_lead_is_named() {
+        let m = machine(&ALL);
+        let dir = m.paths().config_dir().join("sandbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["lead-x", "lead-y"] {
+            std::fs::write(
+                dir.join(format!("{name}.lead.json")),
+                r#"{"herd":"x","args":[]}"#,
+            )
+            .unwrap();
+        }
         let mut lead = member("lead-h", "h", "w1:p1", None);
         lead.role = Some(crate::ledger::Role::Lead);
-        let worker = member("lead-x", "h", "w1:p2", None);
+        let mut worker = member("lead-x", "h", "w1:p2", None);
+        worker.template = Some("t".into());
         let mut retired = member("lead-y", "h", "w1:p3", None);
         retired.retired = true;
         m.ledger(&[lead, worker, retired]);
@@ -3801,10 +3852,26 @@ mod tests {
             found,
             [
                 "warning worker lead-x: lead-x is a worker under a lead's name, which revive \
-                 would resume as lead lead-x from a kept lead-x.lead.json; fix: quit its Claude, \
-                 run loopherd retire lead-x, and add it again under another name"
+                 would resume as lead lead-x from the kept lead-x.lead.json; fix: quit its \
+                 Claude, run loopherd retire lead-x, and start it again under another name"
             ]
         );
+    }
+
+    #[test]
+    fn a_ledgered_worker_with_a_lead_name_and_no_kept_lead_is_not_named() {
+        let m = machine(&ALL);
+        let spawned = member("lead-x", "h", "w1:p2", None);
+        let mut added = member("lead-z", "h", "w1:p3", None);
+        added.template = Some("t".into());
+        m.ledger(&[spawned, added]);
+
+        let found: Vec<_> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.starts_with("warning worker lead-"))
+            .collect();
+
+        assert_eq!(found, Vec::<String>::new());
     }
 
     #[test]
