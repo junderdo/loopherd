@@ -970,7 +970,7 @@ fn a_leads_watch_with_no_shepherds_watch_sends_the_leads_own_question_once() {
 
     assert_eq!(watched.status.code(), Some(2), "{}", stderr(&watched));
     let sent = "cards|lead-cards|question|Merge #107?|\n";
-    assert_eq!(eventually(&out, |t| !t.is_empty()), sent);
+    assert_eq!(eventually(&out, |t| t.ends_with('\n')), sent);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(fs::read_to_string(&out).unwrap(), sent);
 }

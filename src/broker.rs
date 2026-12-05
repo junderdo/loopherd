@@ -1383,8 +1383,11 @@ impl Broker<'_> {
                 return true;
             }
             // Left queued: a later round reads the ledger again and decides it.
+            // A withdrawn request's client has already looked for the note.
             Err(e) => {
-                let _ = std::fs::write(held_note(replies, id), format!("{e:#}"));
+                if requests.has(name) {
+                    let _ = write_replacing(&held_note(replies, id), &format!("{e:#}"));
+                }
                 return false;
             }
             Ok(false) => {
@@ -5177,13 +5180,70 @@ mod tests {
     }
 
     #[test]
+    fn a_held_note_never_reads_empty_while_the_lane_rewrites_it() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        std::fs::create_dir_all(requests_dir(&world.paths, "lead-h")).unwrap();
+        hand_over(&world, "0-001", &tell("lh-1", "hi"));
+        let corrupt = corrupt_ledger(&world);
+        let serving = world.serve_on(telling_herdr(), POLL, world.ledger());
+        let held = replies_dir(&world.paths, "lead-h").join("0-001.held");
+        let until = Instant::now() + Duration::from_secs(1);
+        let mut reads = 0;
+
+        while Instant::now() < until {
+            if let Ok(note) = std::fs::read_to_string(&held) {
+                reads += 1;
+                assert!(!note.is_empty(), "read an empty note after {reads} reads");
+            }
+        }
+
+        assert!(reads > 0, "no lane ever held the request");
+        drop(corrupt);
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_request_withdrawn_while_queued_leaves_no_held_note() {
+        let (world, herdr, entered, release) = slow_feed();
+        let serving = world.serve(herdr);
+        let fed = feeding(&world, &entered);
+        hand_over(&world, "0-001", &feed("h"));
+        // Long enough for a round to queue it behind the running feed.
+        std::thread::sleep(POLL * 20);
+        let corrupt = corrupt_ledger(&world);
+        std::fs::remove_file(requests_dir(&world.paths, "lead-h").join("0-001.json")).unwrap();
+
+        drop(release);
+        let _ = fed.join().unwrap();
+        std::thread::sleep(POLL * 20);
+
+        let held = replies_dir(&world.paths, "lead-h").join("0-001.held");
+        assert!(!held.exists());
+        drop(corrupt);
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
     fn a_request_withdrawn_while_the_ledger_stays_unreadable_names_the_read_error() {
         let world = World::new();
         world.add(member("lh-1", Some("h")));
         let serving = world.serve_on(telling_herdr(), POLL, world.ledger());
         let corrupt = corrupt_ledger(&world);
+        // A slow broker start would otherwise outlast the client's wait and read as busy.
+        std::fs::create_dir_all(requests_dir(&world.paths, "lead-h")).unwrap();
+        hand_over(&world, "0-001", &tell("lh-1", "warm-up"));
+        let held = replies_dir(&world.paths, "lead-h").join("0-001.held");
+        let given_up = Instant::now() + Duration::from_secs(5);
+        while !held.exists() {
+            assert!(Instant::now() < given_up, "no lane ever held the warm-up");
+            std::thread::sleep(POLL);
+        }
+        std::fs::remove_file(requests_dir(&world.paths, "lead-h").join("0-001.json")).unwrap();
         let client = Client {
-            answer_within: Some(Duration::from_millis(300)),
+            answer_within: Some(Duration::from_secs(1)),
             ..world.client()
         };
 
@@ -5191,7 +5251,7 @@ mod tests {
 
         assert!(
             err.starts_with(
-                "lead-h's broker didn't start tell within 300ms, so it was not started and is \
+                "lead-h's broker didn't start tell within 1s, so it was not started and is \
                  withdrawn: it couldn't read the ledger: "
             ),
             "{err}"
@@ -5281,12 +5341,14 @@ mod tests {
 
             let held = client.call(&tell("lh-1", "hi"));
 
+            // Sampled before the ledger reads again, which lets a lane answer the withdrawn request.
+            let looked = looks.load(Ordering::SeqCst);
             drop(corrupt);
             world.retire("lead-h");
             assert!(held.is_err());
+            assert_eq!(looked, 0);
             assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
         });
-        assert_eq!(looks.load(Ordering::SeqCst), 0);
     }
 
     #[test]
