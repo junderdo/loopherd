@@ -8,6 +8,7 @@ mod credentials;
 mod doctor;
 mod feed;
 mod file_hook;
+mod gate_runs;
 mod github;
 mod handoff;
 mod herd;
@@ -293,7 +294,9 @@ enum Command {
     /// each outcome and gives medians and maxima over `merged` runs only,
     /// repeated per template within the herd; open members are listed apart,
     /// and a lead overhead line gives the lead's tokens within `--since` and
-    /// `--until`; the lead gets no row. To judge a template or prompt change,
+    /// `--until`; the lead gets no row. `gates`, `re-gates`, `gate time` and
+    /// `lead wait` (each `done` to the lead's next gate, PR review or merge)
+    /// come from the gate runs the lead's broker records. To judge a template or prompt change,
     /// run it over the window before and the window after. Read-only, and
     /// marks no report read.
     Stats {
@@ -1438,6 +1441,7 @@ fn run_stats(herd: Option<String>, window: usage::Window, json: bool) -> Result<
         window,
         now: SystemTime::now(),
         claude_dir: claude_dir.as_deref(),
+        state_dir: Some(&ledger.dir()?),
     };
     require_known(&ledger, herd.as_deref())?;
     let (herds, warnings) = stats::stats(&ledger, &ledger.reports_dir()?, &query)?;
@@ -1701,6 +1705,7 @@ fn run_op(client: Option<&broker::Client>, op: &broker::Op) -> Result<i32> {
         procs: &process::ProcFs,
         claude_dir: install_hook::claude_dir().ok(),
         caller: broker::Caller {
+            requested: None,
             pane: own_pane(),
             socket: socket_from_env(),
             lineage: own_lineage(),

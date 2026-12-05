@@ -1200,26 +1200,10 @@ fn reviews<'a>(members: &'a [Member], mail: &Mail) -> Reviews<'a> {
         .filter(|m| m.lead)
         .flat_map(|lead| &lead.subagents)
         .filter_map(|subagent| {
-            let number = named_pr(subagent.description.as_deref()?)?;
+            let number = crate::github::named_pr(subagent.description.as_deref()?)?;
             Some((subagent.id.as_str(), (*prs.get(&number)?)?))
         })
         .collect()
-}
-
-/// The number after the first `PR` that stands as its own word, then
-/// optional spaces and `#`, any case.
-fn named_pr(description: &str) -> Option<u64> {
-    let lower = description.to_ascii_lowercase();
-    lower.match_indices("pr").find_map(|(at, _)| {
-        let word_start = !lower[..at].ends_with(|c: char| c.is_alphanumeric());
-        let rest = lower[at + 2..].trim_start_matches(' ');
-        let rest = rest.strip_prefix('#').unwrap_or(rest);
-        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        match word_start {
-            true => rest[..digits].parse().ok(),
-            false => None,
-        }
-    })
 }
 
 /// `   ↳ reviewer  Review PR 325  4m`, under its member's name.
