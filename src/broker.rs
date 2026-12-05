@@ -2483,10 +2483,18 @@ fn warn_of_another_binary(
     ));
 }
 
-/// The first executable file named `name` in `path`'s dirs, the one a spawn of `name` runs.
-/// With PATH unset, glibc's execvp searches `/bin:/usr/bin`, and so does this.
+/// The dirs the target libc's execvp searches when PATH is unset.
+#[cfg(target_env = "musl")]
+const DEFAULT_PATH: &str = "/usr/local/bin:/bin:/usr/bin";
+#[cfg(target_os = "macos")]
+const DEFAULT_PATH: &str = "/usr/bin:/bin";
+#[cfg(not(any(target_env = "musl", target_os = "macos")))]
+const DEFAULT_PATH: &str = "/bin:/usr/bin";
+
+/// The first executable file named `name` in `path`'s dirs, or in [`DEFAULT_PATH`]'s with
+/// PATH unset: the one a spawn of `name` runs.
 fn on_path(name: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
-    std::env::split_paths(path.unwrap_or(OsStr::new("/bin:/usr/bin")))
+    std::env::split_paths(path.unwrap_or(OsStr::new(DEFAULT_PATH)))
         .map(|dir| dir.join(name))
         .find(|file| {
             file.metadata()
@@ -2830,10 +2838,7 @@ mod tests {
         let sh = on_path(Path::new("sh"), None);
 
         assert!(sh.is_some());
-        assert_eq!(
-            sh,
-            on_path(Path::new("sh"), Some(OsStr::new("/bin:/usr/bin")))
-        );
+        assert_eq!(sh, on_path(Path::new("sh"), Some(OsStr::new(DEFAULT_PATH))));
     }
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{AgentRecord, FileLedger, Role};
