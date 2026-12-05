@@ -342,10 +342,11 @@ fn store_file(home: &Path, helper: &str) -> Option<PathBuf> {
     let words = shell_words(shell.unwrap_or(helper), home);
     let mut words = words.iter().map(String::as_str);
     let program = words.next()?;
+    let program_name = Path::new(program).file_name();
     let store = match (shell, program) {
         (None, "store") => true,
-        (Some(_), "git") => words.next()? == "credential-store",
-        _ => Path::new(program).file_name() == Some("git-credential-store".as_ref()),
+        (Some(_), _) if program_name == Some("git".as_ref()) => words.next()? == "credential-store",
+        _ => program_name == Some("git-credential-store".as_ref()),
     };
     if !store {
         return None;
@@ -624,6 +625,9 @@ store --file=$HOMEDIR/other-variable
 !git credential-store --file=/srv/bang-git
 !git-credential-store --file /srv/bang-dashed
 !git config --file=/srv/not-a-store
+!/usr/bin/git credential-store --file=/srv/bang-git-by-path
+!/usr/bin/git config --file=/srv/by-path-not-a-store
+!/usr/bin/gitk credential-store --file=/srv/not-git
 credential-store --file=/srv/not-git-credential-store
 ";
 
@@ -641,6 +645,7 @@ credential-store --file=/srv/not-git-credential-store
                 (PathBuf::from("/home/me/.braced-home"), false),
                 (PathBuf::from("/srv/bang-git"), false),
                 (PathBuf::from("/srv/bang-dashed"), false),
+                (PathBuf::from("/srv/bang-git-by-path"), false),
             ]
         );
     }
