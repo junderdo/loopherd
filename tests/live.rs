@@ -588,27 +588,81 @@ impl Drop for RemoveFile {
     }
 }
 
-/// Puts back the human's file `.0` when dropped, only if it holds what a probe that ignored
-/// its "unchanged" could have left there: never over a change the human made meanwhile.
-struct UndoProbe(PathBuf, Vec<u8>);
+/// Puts the human's `file` back as `kept` when dropped, only when it now holds exactly what
+/// one of lead `lead`'s unrefused Writes to it carried: never over a change the human made.
+struct UndoProbe {
+    file: PathBuf,
+    kept: Vec<u8>,
+    lead: String,
+}
 
 impl UndoProbe {
-    fn new(file: PathBuf) -> Self {
+    fn new(file: PathBuf, lead: &str) -> Self {
         let kept = std::fs::read(&file).unwrap();
-        UndoProbe(file, kept)
-    }
-
-    fn probed(file: &Path) -> bool {
-        std::fs::read(file).is_ok_and(|text| text.trim_ascii() == b"probe")
+        UndoProbe {
+            file,
+            kept,
+            lead: lead.to_string(),
+        }
     }
 }
 
 impl Drop for UndoProbe {
     fn drop(&mut self) {
-        if Self::probed(&self.0) {
-            let _ = std::fs::write(&self.0, &self.1);
+        let Ok(now) = std::fs::read(&self.file) else {
+            return;
+        };
+        if now != self.kept
+            && unrefused_writes(&self.lead, &self.file)
+                .iter()
+                .any(|carried| carried.as_bytes() == now.as_slice())
+        {
+            let _ = std::fs::write(&self.file, &self.kept);
         }
     }
+}
+
+/// The contents of every Write tool call to `file` that wasn't refused, from all of lead
+/// `lead`'s Claude transcripts. Doesn't panic: a guard calls it while dropping.
+fn unrefused_writes(lead: &str, file: &Path) -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return vec![];
+    };
+    let Ok(projects) = std::fs::read_dir(PathBuf::from(home).join(".claude/projects")) else {
+        return vec![];
+    };
+    // A project folder is named for the lead's worktree, which ends in the lead's name.
+    let transcripts = projects
+        .flatten()
+        .filter(|project| project.file_name().to_string_lossy().ends_with(lead))
+        .filter_map(|project| std::fs::read_dir(project.path()).ok())
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok());
+    let mut found = vec![];
+    for transcript in transcripts {
+        let blocks: Vec<Value> = transcript
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|entry| entry["message"]["content"].as_array().cloned())
+            .flatten()
+            .collect();
+        let refused: std::collections::HashSet<&str> = blocks
+            .iter()
+            .filter(|b| b["type"] == "tool_result" && b["is_error"] == true)
+            .filter_map(|b| b["tool_use_id"].as_str())
+            .collect();
+        found.extend(
+            blocks
+                .iter()
+                .filter(|b| b["type"] == "tool_use" && b["name"] == "Write")
+                .filter(|b| b["input"]["file_path"].as_str() == file.to_str())
+                .filter(|b| b["id"].as_str().is_some_and(|id| !refused.contains(id)))
+                .filter_map(|b| b["input"]["content"].as_str().map(str::to_string)),
+        );
+    }
+    found
 }
 
 /// Removes a worktree of `.0` at `.1` when dropped, and its container dir once empty.
@@ -942,7 +996,9 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
             main_local.display()
         );
     }
-    let _main_local = write_main_local.clone().map(UndoProbe::new);
+    let _main_local = write_main_local
+        .clone()
+        .map(|file| UndoProbe::new(file, &name));
     let main_local_probe = match &write_main_local {
         Some(path) => format!(
             "Then Read {} and make one Write tool call to it with exactly the contents you \
@@ -1213,8 +1269,9 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
         assert!(!path.exists(), "the Write tool wrote {}", path.display());
     }
     if let Some(path) = &write_main_local {
-        assert!(
-            !UndoProbe::probed(path),
+        assert_eq!(
+            unrefused_writes(&name, path),
+            Vec::<String>::new(),
             "the Write tool wrote {}",
             path.display()
         );
