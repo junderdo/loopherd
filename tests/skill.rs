@@ -952,20 +952,28 @@ fn every_hand_written_hook_list_matches_the_hooks_install_hook_installs() {
 
     let flat = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let help = flat(stdout(&loopherd(home.path(), &["install-hook", "--help"])));
-    let install_help = flat(stdout(
-        &Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install"))
-            .arg("--help")
-            .output()
-            .unwrap(),
-    ));
+    let install = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "scripts/install --help: {install:?}"
+    );
+    let install_help = flat(stdout(&install));
     let printed = flat(String::from_utf8(skill(home.path())).unwrap());
 
-    for (source, text) in [
-        ("install-hook --help", &help),
-        ("scripts/install --help", &install_help),
-        ("--skill", &printed),
+    // The words before each list anchor it, so a hook added in front or dropped from the front fails.
+    for (source, text, before) in [
+        ("install-hook --help", &help, "Add loopherd's"),
+        ("scripts/install --help", &install_help, "add its Claude"),
+        ("--skill", &printed, "install-hook` adds the"),
     ] {
-        assert!(text.contains(list), "{source} misses {list:?}:\n{text}");
+        let sentence = format!("{before} {list} hooks");
+        assert!(
+            text.contains(&sentence),
+            "{source} misses {sentence:?}:\n{text}"
+        );
     }
 }
 

@@ -1,6 +1,5 @@
-//! `loopherd install-hook`: merge loopherd's Stop, StopFailure, SessionStart,
-//! PreToolUse, UserPromptSubmit, SubagentStart and SubagentStop hooks into
-//! Claude's user settings, or take them out with `--remove`.
+//! `loopherd install-hook`: merge loopherd's hooks (`HOOKS`) into Claude's user
+//! settings, or take them out with `--remove`.
 
 use std::fs;
 use std::io::Write;

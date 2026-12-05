@@ -425,21 +425,27 @@ impl Drop for StopBackground {
     fn drop(&mut self) {
         let _ = Command::new("claude").args(["stop", &self.0]).output();
         // The stop returns before `claude agents` stops listing the session.
-        for _ in 0..50 {
-            let out = Command::new("claude")
-                .args(["agents", "--json"])
-                .output()
-                .unwrap();
-            let listed = serde_json::from_slice::<Vec<Value>>(&out.stdout)
-                .unwrap_or_default()
-                .iter()
-                .any(|a| a["id"] == self.0.as_str());
-            if !listed {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
+        unlisted_by_claude_agents(|a| a["id"] == self.0.as_str());
     }
+}
+
+/// Whether `claude agents` stops listing every session `matches` within 10 seconds.
+fn unlisted_by_claude_agents(matches: impl Fn(&Value) -> bool) -> bool {
+    for _ in 0..50 {
+        let out = Command::new("claude")
+            .args(["agents", "--json"])
+            .output()
+            .unwrap();
+        let listed = serde_json::from_slice::<Vec<Value>>(&out.stdout)
+            .unwrap_or_default()
+            .iter()
+            .any(&matches);
+        if !listed {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    false
 }
 
 #[test]
@@ -487,6 +493,11 @@ fn revive_fails_at_once_on_a_session_running_in_the_background_and_resumes_it_on
         .unwrap()
         .to_string();
     herdr_ok(&["tab", "close", &tab]);
+    // While the pane's Claude still runs, `--bg` starts a copy under a new ID.
+    assert!(
+        unlisted_by_claude_agents(|a| a["sessionId"] == session.as_str()),
+        "{session} still running after its tab closed"
+    );
     // What "Move to background and exit" leaves: the conversation running under Claude's supervisor.
     let bg = Command::new("claude")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -528,8 +539,12 @@ fn revive_fails_at_once_on_a_session_running_in_the_background_and_resumes_it_on
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.starts_with(&format!("resumed {name} ")), "{stdout}");
-    let agent = &herdr_ok(&["agent", "get", &name])["result"]["agent"];
-    assert_eq!(agent["agent_session"]["value"], session.as_str());
+    // herdr reports the session a moment after the start returns.
+    let resumed = poll(30, || {
+        let agent = herdr_ok(&["agent", "get", &name])["result"]["agent"].clone();
+        (agent["agent_session"]["value"] == session.as_str()).then_some(())
+    });
+    assert!(resumed.is_some(), "{name} never reported {session}");
 }
 
 #[test]
