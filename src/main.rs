@@ -1434,7 +1434,7 @@ fn run_stats(herd: Option<String>, window: usage::Window, json: bool) -> Result<
         window,
         now: SystemTime::now(),
         claude_dir: claude_dir.as_deref(),
-        gate_runs: Some(&ledger.dir()?),
+        state_dir: Some(&ledger.dir()?),
     };
     require_known(&ledger, herd.as_deref())?;
     let (herds, warnings) = stats::stats(&ledger, &ledger.reports_dir()?, &query)?;

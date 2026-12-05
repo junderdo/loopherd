@@ -453,6 +453,7 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
         );
     };
     let started = SystemTime::now();
+    let member = gated_member(&*ctx.ledger, &repo, &lead.herd, &sha);
     let slug = format!("loopherd-gate-{}", lead.name);
     let merged = crate::worktree::merge_with_base(&repo, &slug, &sha, base)?;
     let checked = format!("gate {sha} merged with {} {}", merged.base, merged.base_sha);
@@ -469,7 +470,7 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
     };
     let rfc3339 = |at: SystemTime| humantime::format_rfc3339_nanos(at).to_string();
     let run = crate::gate_runs::GateRun {
-        member: gated_member(&*ctx.ledger, &repo, &lead.herd, &sha),
+        member,
         head: sha,
         base: merged.base,
         base_sha: merged.base_sha,
@@ -495,17 +496,30 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
     }
 }
 
-/// The unretired member of `herd` whose branch on origin points at `sha`.
+/// The unretired member of `herd` whose branch on origin points at `sha`,
+/// else the one whose branch has moved past it; two such name neither.
 fn gated_member(ledger: &dyn Ledger, repo: &Path, herd: &str, sha: &str) -> Option<String> {
-    let branches = crate::worktree::origin_branches_at(repo, sha).ok()?;
-    let mut members = ledger.entries().ok()?.into_values().filter(|r| {
-        !r.retired
-            && r.herd.as_deref() == Some(herd)
-            && r.branch.as_ref().is_some_and(|b| branches.contains(b))
-    });
-    let member = members.next()?;
-    // Two members on one branch name neither.
-    members.next().is_none().then_some(member.name)
+    let branches = crate::worktree::origin_branches_containing(repo, sha).ok()?;
+    let entries = ledger.entries().ok()?;
+    let members: Vec<(&str, bool)> = entries
+        .values()
+        .filter(|r| !r.retired && r.herd.as_deref() == Some(herd))
+        .filter_map(|r| {
+            let branch = r.branch.as_deref()?;
+            let (tip, _) = branches.iter().find(|(_, name)| name == branch)?;
+            Some((r.name.as_str(), tip == sha))
+        })
+        .collect();
+    let only = |members: Vec<&str>| match members[..] {
+        [one] => Some(one.to_string()),
+        _ => None,
+    };
+    let at_tip = members
+        .iter()
+        .filter(|(_, at)| *at)
+        .map(|(n, _)| *n)
+        .collect();
+    only(at_tip).or_else(|| only(members.iter().map(|(n, _)| *n).collect()))
 }
 
 fn is_sha(rev: &str) -> bool {
@@ -7776,6 +7790,48 @@ mod tests {
                 "{run:?}"
             );
         }
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_is_recorded_for_the_member_that_pushed_past_its_head_and_a_conflict_as_a_fail() {
+        use crate::gate_runs::Outcome;
+        let (world, _) = gating_world(&["true"]);
+        let mut worker = member("lh-1", Some("h"));
+        worker.branch = Some("feat/x".into());
+        world.add(worker);
+        let mut stacked = member("lh-2", Some("h"));
+        stacked.branch = Some("feat/y".into());
+        world.add(stacked);
+        let gated = push_file(&world, "feat/x", "same");
+        push_file_on(&world, "feat/x", "feat/x", "fixup");
+        push_file_on(&world, "feat/y", "feat/x", "child");
+        let seed = world.repos.path().join("seed");
+        std::fs::write(seed.join("same"), "other\n").unwrap();
+        crate::worktree::testing::git_in(&seed, &["add", "same"]);
+        crate::worktree::testing::commit(&seed, "same, differently");
+        let origin = world.repos.path().join("origin.git");
+        crate::worktree::testing::git_in(
+            &seed,
+            &["push", "--quiet", origin.to_str().unwrap(), "main"],
+        );
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        world.client().call(&gate(&gated)).unwrap();
+
+        let (runs, _) = crate::gate_runs::read(world.paths.state_dir(), "h");
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.member.clone(), r.outcome.clone()))
+                .collect::<Vec<_>>(),
+            [(None, Outcome::Fail)],
+            "two members' branches moved past it, so it names neither"
+        );
+        world.retire("lh-2");
+        world.client().call(&gate(&gated)).unwrap();
+        let (runs, _) = crate::gate_runs::read(world.paths.state_dir(), "h");
+        assert_eq!(runs[1].member.as_deref(), Some("lh-1"));
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
     }

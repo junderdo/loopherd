@@ -21,7 +21,7 @@ pub struct Query<'a> {
     /// Where Claude keeps transcripts; `None` reads none.
     pub claude_dir: Option<&'a Path>,
     /// The state dir whose `gates/` records each herd's gate runs; `None` reads none.
-    pub gate_runs: Option<&'a Path>,
+    pub state_dir: Option<&'a Path>,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,7 +57,7 @@ pub struct Retired {
     /// `None` for a run retired before retire recorded it.
     pub outcome: Option<Outcome>,
     /// The lead's gate runs of its head. This and the three after it are
-    /// `None` for a run that retired before its herd's first recorded gate run.
+    /// `None` for a run that started before its herd's first recorded gate run.
     pub gate_runs: Option<usize>,
     /// Gate runs after its first with a new head or base.
     pub regates: Option<usize>,
@@ -151,7 +151,7 @@ pub fn stats(
     let mut herds = vec![];
     for (herd, mut records) in by_herd {
         let records_were_empty = records.is_empty();
-        let gates = query.gate_runs.map(|dir| {
+        let gates = query.state_dir.map(|dir| {
             let (runs, bad) = crate::gate_runs::read(dir, &herd);
             warnings.extend(bad);
             runs
@@ -231,13 +231,18 @@ pub fn stats(
                     .collect()
             });
             let dones = dones.as_deref();
-            let covered =
-                recorded_since.is_some_and(|since| retired_at.is_some_and(|r| r >= since));
+            // A run started before the record began may have gated unrecorded.
+            let covered = recorded_since.is_some_and(|since| started.is_some_and(|s| s >= since));
+            let in_life = |at: &SystemTime| {
+                started.is_none_or(|s| *at >= s)
+                    && retired_at.is_none_or(|r| *at < r + Duration::from_secs(1))
+            };
             let own_gates: Vec<&GateRun> = match covered {
                 true => gates
                     .iter()
                     .flatten()
                     .filter(|run| run.member.as_deref() == Some(record.name.as_str()))
+                    .filter(|run| parse_time(&run.started).is_some_and(|at| in_life(&at)))
                     .collect(),
                 false => vec![],
             };
@@ -260,6 +265,7 @@ pub fn stats(
                         .filter(|(_, number)| pr.as_ref().is_some_and(|pr| pr.number == *number))
                         .map(|(at, _)| *at),
                 )
+                .filter(in_life)
                 .collect();
             actions.sort_unstable();
             retired.push(Retired {

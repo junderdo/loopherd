@@ -839,22 +839,24 @@ pub fn pushed_commit(repo: &Path, rev: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// The branches whose tip is `sha` as of the last fetch from origin.
-pub fn origin_branches_at(repo: &Path, sha: &str) -> Result<Vec<String>> {
+/// Origin's branches that contain `sha` as of the last fetch, as each tip's
+/// sha and its name.
+pub fn origin_branches_containing(repo: &Path, sha: &str) -> Result<Vec<(String, String)>> {
     let refs = git(
         repo,
         &[
             "for-each-ref",
-            "--format=%(refname:strip=3)",
-            "--points-at",
+            "--format=%(objectname) %(refname:strip=3)",
+            "--contains",
             sha,
             "refs/remotes/origin",
         ],
     )?;
     Ok(refs
         .lines()
-        .filter(|name| *name != "HEAD")
-        .map(str::to_string)
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, name)| *name != "HEAD")
+        .map(|(tip, name)| (tip.to_string(), name.to_string()))
         .collect())
 }
 

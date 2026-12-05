@@ -1786,10 +1786,26 @@ fn gate_run(
     })
 }
 
+/// `runs` after one at 2026-11-01 00:00 of no member's, so the record
+/// covers every run started from then on.
 fn write_gate_runs(state: &Path, herd: &str, runs: &[serde_json::Value]) {
     let dir = state.join("loopherd/gates");
     fs::create_dir_all(&dir).unwrap();
-    let lines: String = runs.iter().map(|r| format!("{r}\n")).collect();
+    let first = gate_run(
+        None,
+        "000",
+        "b0",
+        [
+            "2026-11-01T00:00:00Z",
+            "2026-11-01T00:00:00Z",
+            "2026-11-01T00:01:00Z",
+        ],
+    );
+    let lines: String = [first]
+        .iter()
+        .chain(runs)
+        .map(|r| format!("{r}\n"))
+        .collect();
     fs::write(dir.join(format!("{herd}.jsonl")), lines).unwrap();
 }
 
@@ -1992,25 +2008,27 @@ fn the_lead_starting_a_review_of_the_member_s_pr_ends_its_wait_and_merge_ends_th
 }
 
 #[test]
-fn a_herd_with_no_gate_record_or_a_member_from_before_it_shows_dashes() {
+fn a_herd_with_no_gate_record_or_a_run_started_before_its_first_shows_dashes() {
     let state = tempfile::tempdir().unwrap();
     one_retired_member(state.path());
 
     let unrecorded = json(state.path(), &[]);
-    write_gate_runs(
-        state.path(),
-        "h",
-        &[gate_run(
-            Some("lh-2"),
-            "aaa",
-            "b1",
-            [
-                "2026-11-01T06:00:00Z",
-                "2026-11-01T06:00:00Z",
-                "2026-11-01T06:05:00Z",
-            ],
-        )],
+    let first_recorded = gate_run(
+        Some("lh-1"),
+        "aaa",
+        "b1",
+        [
+            "2026-11-01T03:00:00Z",
+            "2026-11-01T03:00:00Z",
+            "2026-11-01T03:05:00Z",
+        ],
     );
+    fs::create_dir_all(state.path().join("loopherd/gates")).unwrap();
+    fs::write(
+        state.path().join("loopherd/gates/h.jsonl"),
+        format!("{first_recorded}\n"),
+    )
+    .unwrap();
     let older = json(state.path(), &[]);
 
     for json in [unrecorded, older] {
@@ -2023,4 +2041,80 @@ fn a_herd_with_no_gate_record_or_a_member_from_before_it_shows_dashes() {
             serde_json::json!({"median_secs": null, "max_secs": null})
         );
     }
+}
+
+#[test]
+fn a_reused_name_counts_only_the_gates_and_lead_actions_of_its_own_life() {
+    let state = tempfile::tempdir().unwrap();
+    let earlier = Member::new("lh-1", "2026-11-01T09:00:00Z")
+        .ended("2026-11-01T10:30:00Z", Some("released"))
+        .json();
+    let mut ledger = Member::new("lh-1", "2026-11-02T09:00:00Z")
+        .retired("2026-11-02T12:00:00Z")
+        .json();
+    ledger["earlier"] = serde_json::json!([earlier]);
+    fs::create_dir_all(state.path().join("loopherd")).unwrap();
+    fs::write(
+        state.path().join("loopherd/ledger.json"),
+        serde_json::json!({ "lh-1": ledger }).to_string(),
+    )
+    .unwrap();
+    write_mailbox(
+        state.path(),
+        "lh-1",
+        &[
+            ("2026-11-01T10:00:00Z", "done"),
+            ("2026-11-02T10:00:00Z", "done"),
+        ],
+    );
+    write_gate_runs(
+        state.path(),
+        "h",
+        &[
+            gate_run(
+                Some("lh-1"),
+                "aaa",
+                "b1",
+                [
+                    "2026-11-02T10:30:00Z",
+                    "2026-11-02T10:30:00Z",
+                    "2026-11-02T10:40:00Z",
+                ],
+            ),
+            gate_run(
+                Some("lh-1"),
+                "bbb",
+                "b1",
+                [
+                    "2026-11-02T11:00:00Z",
+                    "2026-11-02T11:00:00Z",
+                    "2026-11-02T11:10:00Z",
+                ],
+            ),
+        ],
+    );
+
+    let json = json(state.path(), &[]);
+
+    let rows: Vec<_> = json["herds"][0]["retired"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            serde_json::json!([
+                r["gate_runs"],
+                r["regates"],
+                r["gate_secs"],
+                r["lead_wait_secs"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            serde_json::json!([0, 0, 0, null]),
+            serde_json::json!([2, 1, 1200, 1800]),
+        ],
+        "the released life's done was never acted on before it retired"
+    );
 }

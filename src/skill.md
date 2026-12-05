@@ -698,7 +698,7 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   with a new head or base), `gate time` and `lead wait` (from each `done` to
   the lead's next gate start, start of a subagent whose description names
   the PR, or merge) separate lead time from worker time, from each herd's
-  recorded gate runs; `-` for a run retired before its herd's first (D218). `--herd`,
+  recorded gate runs; `-` for a run started before its herd's first (D218). `--herd`,
   `--since <date or time>` (started on or after), `--until <date or time>`
   (started before; an `--until` at or before `--since` is refused; a date
   means midnight UTC, so `--until` excludes that day),
