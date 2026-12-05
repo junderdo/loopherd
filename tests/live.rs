@@ -4578,7 +4578,7 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
     // The turn's end, not a guess at its length: a dialog never ends it, so a blocked agent fails now.
     // `no stop (status idle)` with the prompt still in the input box means it was never submitted.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    let record = loop {
+    let record = 'stop: loop {
         let record = shepherd_json(&state);
         if record["stop"]["at"].is_string() {
             break record;
@@ -4587,8 +4587,9 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
         // Without herdr's hook, post-turn UI can read as blocked just before the Stop hook writes.
         let grace = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while status == "blocked" {
-            if shepherd_json(&state)["stop"]["at"].is_string() {
-                break;
+            let record = shepherd_json(&state);
+            if record["stop"]["at"].is_string() {
+                break 'stop record;
             }
             assert!(
                 std::time::Instant::now() < grace,
