@@ -52,12 +52,15 @@ traceback with `Exit code 1`); and the server's `.hits` files, which gained a
 line for each socket only at the control run's time.
 
 The unsandboxed baseline row isn't recorded: its output wasn't saved, and the
-`.hits` files hold no line from it, only the control run's. It rests on the
-prober's unrecorded observation.
+`.hits` files hold no line from it, only the control run's, though the server
+logged every accepted connection. Nothing records why (the files recreated or
+the server restarted before the sandboxed runs would explain it), so its
+`listed` and `unlisted` cells are marked unverified: they rest on the prober's
+unrecorded observation.
 
 | Run | listed | unlisted | ssh agent |
 |---|---|---|---|
-| Unsandboxed baseline | connected | connected | connected |
+| Unsandboxed baseline | connected (unverified) | connected (unverified) | connected |
 | Native 2.1.330, path list | `socket()` → `EPERM` | not reached | not reached |
 | npm 2.1.330, path list | `socket()` → `EPERM` | not reached | not reached |
 | Native 2.1.330, `allowAllUnixSockets: true` (control) | connected | connected | connected |
@@ -80,8 +83,8 @@ probe didn't try them separately.
   Claude Code looks for `vendor/seccomp/<arch>/apply-seccomp` and runs without
   blocking when it's missing. The npm package has run the native binary, which
   blocks sockets without it, since 2.1.113: up to 2.1.112 the registry shows
-  `bin: cli.js`, no postinstall, and `vendor/seccomp/` in the tarball; from
-  2.1.113 on, `bin: bin/claude.exe`, `postinstall: node install.cjs`, and the
+  `bin: cli.js` and no postinstall, and the tarball carries `vendor/seccomp/`
+  from 2.1.92 through 2.1.112 (none in 2.1.91 or earlier); from 2.1.113 on, `bin: bin/claude.exe`, `postinstall: node install.cjs`, and the
   platform `optionalDependencies`. So the sentence was already wrong for the
   2.1.329 D105 was written against.
 - Why a list can't work here: the filter denies `socket(AF_UNIX, ...)`, and a
