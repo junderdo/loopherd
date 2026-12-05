@@ -1935,11 +1935,7 @@ fn run_broker_restart(lead: &str) -> Result<i32> {
     if in_a_broker || !matches!(caller, Ok(None)) {
         bail!("refused: {why}, and a lead runs this loopherd");
     }
-    // Before the pane: a pane plus an unwritable ledger is as likely bad permissions as a lead.
-    broker::refuse_from_lead(None, &ledger, &process::ProcFs, why, false)?;
-    if own_broker().is_some() {
-        bail!("refused: {why}, and a lead runs this loopherd");
-    }
+    broker::refuse_from_lead(own_lead().as_ref(), &ledger, &process::ProcFs, why, false)?;
     broker::restart_broker(&paths, lead, &exe, &mut Printed)?;
     Ok(0)
 }
