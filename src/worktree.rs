@@ -839,6 +839,25 @@ pub fn pushed_commit(repo: &Path, rev: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// The branches whose tip is `sha` as of the last fetch from origin.
+pub fn origin_branches_at(repo: &Path, sha: &str) -> Result<Vec<String>> {
+    let refs = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname:strip=3)",
+            "--points-at",
+            sha,
+            "refs/remotes/origin",
+        ],
+    )?;
+    Ok(refs
+        .lines()
+        .filter(|name| *name != "HEAD")
+        .map(str::to_string)
+        .collect())
+}
+
 /// Each branch origin lists, as its tip's sha and its name.
 fn origin_heads(repo: &Path) -> Result<Vec<(String, String)>> {
     let heads = remote_git(repo, &["ls-remote", "--heads", "origin"])?;
