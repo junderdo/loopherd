@@ -1010,10 +1010,11 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
     );
     assert!(
         shepherd.contains(
-            "Force only a lead that has done nothing since the revive: `resume` said its watch \
-             isn't running, nothing follows the revive's `start` in its reports but stops reading \
-             `finished`, no worker of its herd started since, and its drain handoff and handoff \
-             file are there."
+            "Force only a lead that has done nothing since the revive, checked right before \
+             forcing: `resume` said its watch isn't running; at least one stop follows the \
+             revive's `start` in its reports, each a bare `finished` (not `error …; finished`); \
+             no worker of its herd started since; `loopherd status` shows it idle or done; and \
+             its drain handoff and handoff file are there."
         ),
         "{shepherd}"
     );
@@ -1063,6 +1064,11 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
          `loopherd watch` among them, before ending a handoff turn that runs `restart --self`",
         "**A lead restarts itself.** In a handoff turn, after reporting `--kind handoff` and \
          stopping every background shell and Monitor it started, it runs `loopherd restart --self`",
+        "The human runs `loopherd restart <name> --force` only for one that has done nothing \
+         since the revive, checked right before forcing: `loopherd reports --all <name>` shows \
+         its `handoff` before the revive's `start`, and every stop after that `start` reads a \
+         bare `finished` (not `error …; finished`); its handoff file is still there; and \
+         `loopherd status` shows it idle or done.",
     ] {
         assert!(
             handoffs.contains(rule),

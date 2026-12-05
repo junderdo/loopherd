@@ -381,7 +381,7 @@ does (it forgot `--self`, or `--self` refused), or a `self-restart` note
 arrives, restart the lead yourself; the locks make that safe beside a
 waiter. A lead's handoff before a revive has no `--self` behind it, so no
 `start` follows: don't restart it; after the revive, the human forces its
-restart (below). For anyone else, wait for its `finished` line, then `loopherd
+restart only as below. For anyone else, wait for its `finished` line, then `loopherd
 restart <name>`. It
 sends `/clear`, waits for the ledger to follow the new session, and prompts
 the member to read its handoff, which it moves to `prev.md` beside it so no
@@ -431,7 +431,7 @@ start, or on any failure, the waiter leaves a `self-restart …` note in the mem
 naming why: act on it as on the `handoff` line. Unless the note says the
 restart failed after its `/clear`, the handoff is still in place, so a plain
 `loopherd restart <name>` works once the member is finished (after a
-revive, the human forces it). Only a lead runs `--self`; for any other
+revive, forcing it is the human's, only as below). Only a lead runs `--self`; for any other
 member it refuses, and whoever reads its `handoff` line restarts it.
 
 A lead stops every background shell and Monitor it started (TaskStop
@@ -439,9 +439,15 @@ each), its `loopherd watch` among them, before ending a handoff turn that
 runs `restart --self`:
 any one left running, a wait loop as much as the watch, makes its stop read
 `paused`, and restart refuses it. After a herdr restart, `revive`'s start makes
-restart refuse a member that handed off before it: check `loopherd reports
---all <name>` for its `handoff`, and with the handoff file still there, the
-human runs `loopherd restart <name> --force`. With the plugin's startup
+restart refuse a member that handed off before it. The human runs
+`loopherd restart <name> --force` only for one that has done nothing since
+the revive, checked right before forcing: `loopherd reports --all <name>`
+shows its `handoff` before the revive's `start`, and every stop after that
+`start` reads a bare `finished` (not `error …; finished`); its handoff file
+is still there; and `loopherd status` shows it idle or done. A lead, which
+the revive prompts, also needs at least one such stop, its watch down and
+no worker of its herd started since. Any other member is working on its
+old context: leave it. With the plugin's startup
 revive on, this follows every herdr restart without anyone running
 `revive`, so check for a `handoff` before any restart that refuses. A member that was asked but
 crashed before writing its handoff isn't asked again in that session;
@@ -839,14 +845,16 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   again, so it re-drains, reports a new handoff, and a plain restart works.
   If restart still refuses it as not handed off since its start, read
   `loopherd reports --all lead-<herd>` before reading that as "no
-  handoff". Force only a lead that has done nothing since the revive:
-  `resume` said its watch isn't running, nothing follows the revive's
-  `start` in its reports but stops reading `finished`, no worker of its
-  herd started since, and its drain handoff and handoff file are there.
-  Then the human runs `loopherd restart lead-<herd> --force` (see
-  Handoffs). Any other revived lead is working on its old context: leave
-  it, or `loopherd tell` it to re-arm if its watch is down. So is a lead
-  that stopped on `drained` with no handoff.
+  handoff". Force only a lead that has done nothing since the revive,
+  checked right before forcing: `resume` said its watch isn't running;
+  at least one stop follows the revive's `start` in its reports, each a
+  bare `finished` (not `error …; finished`); no worker of its herd started
+  since; `loopherd status` shows it idle or done; and its drain handoff
+  and handoff file are there. Then the human runs `loopherd restart
+  lead-<herd> --force` (Handoffs holds the same conditions). Any other
+  revived lead is working on its old context: leave it, or `loopherd
+  tell` it to re-arm if its watch is down. So is a lead that stopped on
+  `drained` with no handoff.
 - **After a merge that changes the broker**, nothing: once it is
   installed, each lead's broker moves onto the new `loopherd` on its PATH
   by itself, between requests (D124).
@@ -1323,7 +1331,8 @@ What differs from the shepherd:
   for any reason, is followed by `loopherd report --kind handoff`, never a
   plain `note`: the revive's start makes a plain `loopherd restart` refuse
   you anyway, so the report is what the shepherd or human checks in
-  `loopherd reports --all <name>` before `loopherd restart <name> --force`.
+  `loopherd reports --all <name>` before `loopherd restart <name> --force`,
+  which it runs only as Handoffs allows.
 - **Your checkout** is detached; refresh it with `git fetch origin && git
   checkout --detach origin/<default branch>` rather than `git pull`, and
   never commit in it.
