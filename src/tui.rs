@@ -1941,7 +1941,8 @@ max = 3
         std::fs::remove_file(mail.path().join("a/mailbox.jsonl")).unwrap();
         let locked = std::fs::Permissions::from_mode(0o000);
         std::fs::set_permissions(mail.path().join("old/mailbox.jsonl"), locked).unwrap();
-        let terminal = render_tall(&app_with_mail(&herdr, &ledger, mail.path(), now), now);
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let terminal = render_at(&app, now, 400, 30);
         assert_eq!(
             banner(&terminal),
             "⚑ 1 question · 1 blocked — c question, b blocked"
@@ -1951,12 +1952,13 @@ max = 3
             shown.contains(&"warning: a: no mailbox".to_string()),
             "{shown:#?}"
         );
-        assert!(
-            shown.contains(
-                &"warning: old: unreadable mailbox: Permission denied (os error 13)".to_string()
-            ),
-            "{shown:#?}"
+        let path = mail.path().join("old/mailbox.jsonl");
+        let path = path.display();
+        let warning = format!(
+            "warning: old: unreadable {path}: Permission denied (os error 13); \
+             fix: make {path} readable"
         );
+        assert!(shown.contains(&warning), "{shown:#?}");
     }
 
     #[test]
@@ -1974,6 +1976,23 @@ max = 3
         );
         assert!(shown.contains(&warning), "{shown:#?}");
         assert!(!shown.iter().any(|l| l.contains("bad line")), "{shown:#?}");
+    }
+
+    #[test]
+    fn an_unreadable_lone_flat_mailbox_warns_naming_that_file() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        std::fs::remove_dir_all(mail.path().join("old")).unwrap();
+        let flat = mail.path().join("old.jsonl");
+        std::fs::create_dir(&flat).unwrap();
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let shown = text(&render_at(&app, now, 400, 30));
+        let flat = flat.display();
+        let warning = format!(
+            "warning: old: unreadable {flat}: Is a directory (os error 21); \
+             fix: make {flat} readable"
+        );
+        assert!(shown.contains(&warning), "{shown:#?}");
     }
 
     #[test]
