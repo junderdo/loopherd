@@ -748,14 +748,18 @@ fn untracked_in_the_way(repo: &Path, path: &Path, rev: &str) -> Result<Option<(S
         if let Some(tracked) = itself_or_a_parent {
             return Ok(Some((file.to_string(), tracked.to_string())));
         }
-        // git doesn't write a path outside the sparse cone, but a file at it,
-        // or a directory where it is, would still show as a tracked change.
+        // git doesn't write a path outside the sparse cone, but anything at
+        // it, even through a nested repo or a symlinked directory, would still
+        // show as a tracked change; only a regular file holds nothing there.
+        let regular_file =
+            !is_dir && std::fs::symlink_metadata(path.join(file)).is_ok_and(|meta| meta.is_file());
+        let cone = cone.as_ref().filter(|_| regular_file);
         let dir = format!("{file}/");
         let inside = tracked
             .range(dir.as_str()..)
             .map(|(path, _)| *path)
             .take_while(|path| path.starts_with(&dir))
-            .find(|path| cone.as_ref().is_none_or(|cone| cone.contains(*path)));
+            .find(|path| cone.is_none_or(|cone| cone.contains(*path)));
         if let Some(inside) = inside {
             return Ok(Some((file.to_string(), inside.to_string())));
         }
@@ -2191,6 +2195,41 @@ mod tests {
             .unwrap(),
             ""
         );
+    }
+
+    #[test]
+    fn a_reused_sparse_detached_worktree_with_a_nested_repo_or_dir_symlink_where_origin_now_tracks_files_beneath_it_outside_its_cone_is_refused()
+     {
+        let nested_repo = |wt: &Path| {
+            git_in(wt, &["init", "--quiet", "out"]);
+            std::fs::write(wt.join("out/x"), "mine").unwrap();
+        };
+        let dir_symlink = |wt: &Path| {
+            std::fs::create_dir_all(wt.join("elsewhere")).unwrap();
+            std::fs::write(wt.join("elsewhere/x"), "mine").unwrap();
+            std::os::unix::fs::symlink("elsewhere", wt.join("out")).unwrap();
+        };
+        for make_out in [&nested_repo as &dyn Fn(&Path), &dir_symlink] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+            let start = head(&wt);
+            git_in(&wt, &["sparse-checkout", "set", "keep"]);
+            make_out(&wt);
+            land_tracked_file(root.path(), &repo, "out/x");
+
+            let err = ensure_detached_worktree(&repo, "groom-h").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{} has untracked file out where origin/main tracks out/x; \
+                     save or remove it, or remove the worktree, so it can start at origin/main",
+                    wt.display()
+                )
+            );
+            assert_eq!(head(&wt), start);
+        }
     }
 
     #[test]
