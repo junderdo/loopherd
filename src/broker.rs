@@ -983,6 +983,7 @@ pub fn serve<L: Ledger + Clone + Send>(
             .or_else(|| running.as_ref().map(|b| b.file)),
         failed: None,
         looked: Instant::now(),
+        noted_vanished: None,
     });
     let binary = running.map_or(String::new(), |b| {
         format!(
@@ -1126,6 +1127,8 @@ struct Installs<'a> {
     /// An install that couldn't take over, not tried again.
     failed: Option<FileId>,
     looked: Instant,
+    /// When a vanished install was last noted: each answered request looks again.
+    noted_vanished: Option<Instant>,
 }
 
 impl Installs<'_> {
@@ -1137,8 +1140,8 @@ impl Installs<'_> {
     /// broker runs and not one that already failed to take over. Returns
     /// only when it didn't move, noting the lead's mailbox and returning the
     /// install if it tried, unless the install changed during its check. An
-    /// install gone after its check is noted but not returned, so that file
-    /// is followed again should it come back.
+    /// install gone after its check is noted, at most once an `every`, but
+    /// not returned, so that file is followed again should it come back.
     fn move_onto_newer(&mut self, paths: &Paths, lead: &str, lock: &Lock) -> Option<FileId> {
         self.looked = Instant::now();
         let exe = (self.follow.installed)()?;
@@ -1151,6 +1154,13 @@ impl Installs<'_> {
             return None;
         }
         let vanished = e.is::<Vanished>();
+        if vanished
+            && self
+                .noted_vanished
+                .is_some_and(|at| at.elapsed() < self.follow.every)
+        {
+            return None;
+        }
         let text = if vanished {
             format!(
                 "{lead}'s broker couldn't move onto {e}, so it moves once one is installed there"
@@ -1166,6 +1176,7 @@ impl Installs<'_> {
         let note = crate::report::Entry::new(SystemTime::now(), Body::Note { text });
         let _ = crate::report::append(&paths.state_dir().join("reports"), lead, &note);
         if vanished {
+            self.noted_vanished = Some(Instant::now());
             return None;
         }
         self.failed = Some(file);
@@ -2702,22 +2713,33 @@ fn marks_starts(lock: &Path) -> bool {
 /// a rewrite can mix the old and new bytes of a line or stop partway through
 /// the new record, alike for as long as the writer stalls.
 fn read_record(lock: &Path) -> Option<String> {
-    let given_up = Instant::now() + RECORD_SETTLES_WITHIN;
-    let mut text = std::fs::read_to_string(lock).ok()?;
+    read_until_settled(|| std::fs::read_to_string(lock).ok())
+}
+
+/// Past [`RECORD_SETTLES_WITHIN`] two agreeing reads suffice, whole or not;
+/// past [`RECORD_GIVEN_UP`] the last read does.
+fn read_until_settled(mut read: impl FnMut() -> Option<String>) -> Option<String> {
+    let started = Instant::now();
+    let mut text = read()?;
     loop {
-        let again = std::fs::read_to_string(lock).ok()?;
+        let again = read()?;
         // An older broker's record is one unterminated line, as `300`.
         let whole = again.ends_with('\n') || !again.contains('\n');
-        if (again == text && whole) || Instant::now() >= given_up {
+        let waited = started.elapsed();
+        let agree = again == text;
+        if (agree && (whole || waited >= RECORD_SETTLES_WITHIN)) || waited >= RECORD_GIVEN_UP {
             return Some(again);
         }
         text = again;
     }
 }
 
-/// Rewrites are rare, so a record still unsettled after this long is taken
-/// as last read.
+/// Rewrites are rare, so a record whose reads agree but stay unsettled
+/// this long is taken as read.
 const RECORD_SETTLES_WITHIN: Duration = Duration::from_millis(100);
+
+/// A record whose reads still disagree this long is taken as last read.
+const RECORD_GIVEN_UP: Duration = Duration::from_secs(1);
 
 /// Whether a restart holds `restart` exclusively. Probed shared, so probes
 /// running at once never mistake each other for a restart.
@@ -5369,6 +5391,49 @@ mod tests {
     }
 
     #[test]
+    fn an_install_that_keeps_vanishing_is_noted_once_an_every_however_many_requests_are_answered() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let herdr = telling_herdr();
+        let installed = world.paths.state_dir().join("bin/loopherd");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, "").unwrap();
+        let installed_now = || Some(installed.clone());
+        let reexec = |exe: &Path, _: &str, _: &Lock| Vanished(exe.to_path_buf()).into();
+        let mut host = host(&herdr);
+        host.follow = Some(Follow {
+            installed: &installed_now,
+            reexec: &reexec,
+            every: Duration::from_secs(3600),
+            moved_onto: None,
+        });
+        let ledger = world.ledger();
+        std::thread::scope(|scope| {
+            let serving = scope.spawn(|| serve(&host, &ledger, &world.paths, "lead-h", POLL, None));
+            while !running(&world.paths, "lead-h") {
+                std::thread::sleep(POLL);
+            }
+            let client = world.client();
+
+            for n in 0..3 {
+                assert_eq!(client.call(&tell("lh-1", &format!("hi {n}"))).unwrap().2, 0);
+                // Lets the broker look between requests.
+                std::thread::sleep(POLL * 5);
+            }
+
+            world.retire("lead-h");
+            assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
+        });
+        let (entries, _) =
+            crate::report::history(&world.paths.state_dir().join("reports"), "lead-h").unwrap();
+        let vanished = entries
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Note { text } if text.contains("vanished")))
+            .count();
+        assert_eq!(vanished, 1);
+    }
+
+    #[test]
     fn starting_a_broker_while_the_last_one_exits_waits_for_it_and_starts_one() {
         let world = World::new();
         // An exiting broker: it still holds its lock, with its record cleared.
@@ -6746,6 +6811,27 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_held_up_past_the_settle_bound_still_compares_before_taking_a_read() {
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(match reads.get() {
+                1 => "30\nfailed 1 2\n".to_string(),
+                2 => {
+                    std::thread::sleep(RECORD_SETTLES_WITHIN + Duration::from_millis(10));
+                    "30\nfailed 1 3".to_string()
+                }
+                _ => "30\nfailed 1 345\n".to_string(),
+            })
+        };
+
+        assert_eq!(
+            read_until_settled(read).as_deref(),
+            Some("30\nfailed 1 345\n")
+        );
+    }
+
+    #[test]
     fn a_reader_sees_a_whole_lock_record_while_it_is_rewritten_up_to_a_fragment() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lead-h.lock");
@@ -6765,13 +6851,14 @@ mod tests {
                 let mut torn = vec![];
                 while !done.load(Ordering::SeqCst) {
                     let text = read_record(&path).unwrap();
-                    let mut lines = text.lines();
-                    let prefix = lines.by_ref().take(3).collect::<Vec<_>>();
-                    // Blank padding, or a fragment no line prefix matches, may follow a whole record.
-                    let whole_up_to_a_fragment = lines.all(|line| {
-                        failed.contains(line) || line.is_empty() || !line.starts_with(FAILED)
-                    });
-                    if prefix != ["30", "marks", "file 1 2"] || !whole_up_to_a_fragment {
+                    // One whole `failed` line, then blank padding, then at most one fragment.
+                    let whole_up_to_a_fragment = text
+                        .strip_prefix("30\nmarks\nfile 1 2\n")
+                        .and_then(|rest| rest.split_once('\n'))
+                        .is_some_and(|(line, rest)| {
+                            failed.contains(line) && !rest.trim_start_matches('\n').contains('\n')
+                        });
+                    if !whole_up_to_a_fragment {
                         torn.push(text);
                     }
                 }
