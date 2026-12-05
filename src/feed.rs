@@ -548,7 +548,8 @@ fn reap(
             }
         }
     }
-    late_merges(ledger, queue, req, late, lines)?;
+    // Runs after live members may be Pending, so it must not fail the feed.
+    late_merges(ledger, queue, req, late, lines);
     Ok(reaped)
 }
 
@@ -586,7 +587,7 @@ fn late_merges(
     req: &FeedRequest,
     candidates: Vec<AgentRecord>,
     lines: &mut Vec<String>,
-) -> Result<()> {
+) {
     for member in candidates {
         let name = &member.name;
         let check = member.template.as_deref().and_then(|t| queue.merged.get(t));
@@ -605,14 +606,16 @@ fn late_merges(
             Ok(true) => {
                 let never = "it merged after its done check retired it, so after_merge never ran for it; run its commands by hand";
                 lines.push(format!("warning: {name}: {never}"));
-                if !req.dry_run {
-                    set_after_merge(ledger, name, AfterMerge::Noted).context("ledger")?;
-                    note(req, name, &format!("after_merge never ran: {never}"), lines);
+                if req.dry_run {
+                    continue;
+                }
+                match set_after_merge(ledger, name, AfterMerge::Noted) {
+                    Ok(()) => note(req, name, &format!("after_merge never ran: {never}"), lines),
+                    Err(e) => lines.push(format!("warning: ledger: {name}: {e:#}; not noted")),
                 }
             }
         }
     }
-    Ok(())
 }
 
 /// A command of after_merge that the lead running feed may not run.
@@ -3923,6 +3926,79 @@ mod tests {
         assert_eq!(again.lines[0], warning);
         assert_eq!(setup.notes("zpr-1"), Vec::<String>::new());
         assert_eq!(ledger.0["zpr-1"].after_merge, None);
+    }
+
+    /// A [`MemLedger`] that refuses updates to one member.
+    struct RefusesUpdateOf(MemLedger, &'static str);
+
+    impl Ledger for RefusesUpdateOf {
+        fn entries(&self) -> Result<std::collections::BTreeMap<String, AgentRecord>> {
+            self.0.entries()
+        }
+
+        fn record(&mut self, record: AgentRecord) -> Result<()> {
+            self.0.record(record)
+        }
+
+        fn update(
+            &mut self,
+            name: &str,
+            change: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
+        ) -> Result<AgentRecord> {
+            if name == self.1 {
+                anyhow::bail!("disk full")
+            }
+            self.0.update(name, change)
+        }
+
+        fn remove_herd(
+            &mut self,
+            _: &str,
+            _: &mut dyn FnMut(&[String]) -> anyhow::Result<()>,
+        ) -> anyhow::Result<crate::ledger::RemovedHerd> {
+            unreachable!()
+        }
+
+        fn started(
+            &mut self,
+            name: &str,
+            at: std::time::SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.0.started(name, at, resumed)
+        }
+    }
+
+    #[test]
+    fn a_late_merge_the_ledger_cant_note_is_warned_and_live_after_merges_still_run() {
+        let setup = Setup::after_merge_checks(r#"["echo ran >> log"]"#, BOTH_CHECKS, "");
+        let herdr = herdr();
+        let mut mem = retired_unmerged(&setup, &herdr);
+        setup.tasks("2\n");
+        setup.feed(&herdr, &mut mem, false).unwrap();
+        setup.tasks("");
+        setup.touch("merged-1");
+        setup.touch("merged-2");
+        let mut ledger = RefusesUpdateOf(mem, "zpr-1");
+        let req = setup.request(false, None);
+
+        let mut fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
+        run_after_merge(&mut ledger, &setup.paths(), &req, &mut fed).unwrap();
+
+        assert!(
+            fed.lines.contains(&format!("warning: zpr-1: {LATE}")),
+            "{:?}",
+            fed.lines
+        );
+        assert!(
+            fed.lines
+                .contains(&"warning: ledger: zpr-1: disk full; not noted".to_string()),
+            "{:?}",
+            fed.lines
+        );
+        assert_eq!(setup.notes("zpr-1"), Vec::<String>::new());
+        assert_eq!(setup.read("log").as_deref(), Some("ran\n"));
+        assert_eq!(ledger.0.0["zpr-2"].after_merge, Some(AfterMerge::Noted));
     }
 
     #[test]
