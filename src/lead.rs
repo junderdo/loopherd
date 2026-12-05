@@ -922,7 +922,7 @@ mod tests {
             settings["permissions"]["deny"]
                 .as_array_mut()
                 .unwrap()
-                .split_off(15),
+                .split_off(21),
         );
         if cfg!(target_os = "linux") {
             assert_eq!(
@@ -972,6 +972,12 @@ mod tests {
                         format!("Edit(/{root}/proj/worktrees/lead-h/.claude/commands/**)"),
                         format!("Edit(/{root}/proj/worktrees/lead-h/.claude/hooks/**)"),
                         format!("Edit(/{root}/proj/worktrees/lead-h/.claude/workflows/**)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/scheduled_tasks.json)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/launch.json)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/loop.md)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/output-styles/**)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.claude/routines/**)"),
+                        format!("Edit(/{root}/proj/proj/.claude/settings.local.json)"),
                         format!("Edit(/{root}/state/reports/**)"),
                         format!("Edit(/{root}/state/paused/**)"),
                         format!("Edit(/{root}/state/shepherd.json)"),

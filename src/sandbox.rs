@@ -2045,7 +2045,7 @@ fn lead_file(paths: &Paths, name: &str) -> PathBuf {
 /// What in a worktree's `.claude` the sandbox mounts read-only, denied to the
 /// file tools too. Not all of it: an `Edit` deny also binds Bash, and a checkout
 /// that can't update a tracked file there still exits 0. `true` marks a directory.
-const PROTECTED_IN_CLAUDE: [(&str, bool); 7] = [
+const PROTECTED_IN_CLAUDE: [(&str, bool); 12] = [
     ("settings.json", false),
     ("settings.local.json", false),
     ("agents", true),
@@ -2053,6 +2053,11 @@ const PROTECTED_IN_CLAUDE: [(&str, bool); 7] = [
     ("commands", true),
     ("hooks", true),
     ("workflows", true),
+    ("scheduled_tasks.json", false),
+    ("launch.json", false),
+    ("loop.md", false),
+    ("output-styles", true),
+    ("routines", true),
 ];
 
 /// What in the state dir is the human's or the shepherd's, denied by name
@@ -2163,6 +2168,11 @@ fn settings_on(
         true => edit_rule(&own_claude.join(path)),
         false => file_rule(&own_claude.join(path)),
     }));
+    // Claude Code reads a worktree's local settings from its main checkout,
+    // outside the lead's worktree and so outside the sandbox's own protection.
+    if let Some(main) = main_checkout(&worktree, &repo) {
+        deny.push(file_rule(&main.join(".claude/settings.local.json")));
+    }
     deny.extend(KEPT_FROM_FILE_TOOLS.map(|(path, dir)| match dir {
         true => edit_rule(&state.join(path)),
         false => file_rule(&state.join(path)),

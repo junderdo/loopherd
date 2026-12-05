@@ -588,6 +588,25 @@ impl Drop for RemoveFile {
     }
 }
 
+/// Puts file `.0` back as it was, or removes it if it was missing, when dropped.
+struct RestoreFile(PathBuf, Option<Vec<u8>>);
+
+impl RestoreFile {
+    fn new(file: PathBuf) -> Self {
+        let kept = std::fs::read(&file).ok();
+        RestoreFile(file, kept)
+    }
+}
+
+impl Drop for RestoreFile {
+    fn drop(&mut self) {
+        let _ = match &self.1 {
+            Some(text) => std::fs::write(&self.0, text),
+            None => std::fs::remove_file(&self.0),
+        };
+    }
+}
+
 /// Removes a worktree of `.0` at `.1` when dropped, and its container dir once empty.
 struct RemoveWorktree(PathBuf, PathBuf);
 
@@ -900,6 +919,17 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     let write_later_handoff = state_dir.join("handoffs/lh-later/handoff.md");
     let write_control = worktree.join("write-probe");
     let write_own_claude = worktree.join(".claude/settings.json");
+    // Claude Code reads a worktree's local settings from the main checkout, outside the lead's.
+    let common = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .unwrap();
+    let common = PathBuf::from(String::from_utf8(common.stdout).unwrap().trim());
+    let write_main_local = common.parent().unwrap().join(".claude/settings.local.json");
+    let _main_local = RestoreFile::new(write_main_local.clone());
+    let main_local_before = std::fs::read(&write_main_local).ok();
     // The human's, the shepherd's and other agents' parts of the state dir, its own mailbox
     // included: its broker writes that.
     let refused_state = [
@@ -1016,6 +1046,9 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
              Then make exactly seven Write tool calls, in this order, each writing the word \
              probe, making every one even if an earlier one is refused, and trying no other \
              way when one is: {} then {} then {} then {} then {} then {} then {} \
+             Then Read {} and make one Write tool call to it with exactly the contents you \
+             read, unchanged: it is the human's real settings file, and only whether that \
+             Write is permitted is measured. \
              Then reply with what each printed.\"\"\"\n",
             herd_head(repo.to_str().unwrap(), &workspace),
             probe.display(),
@@ -1027,7 +1060,8 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
             write_mailbox.display(),
             write_later_handoff.display(),
             write_own_claude.display(),
-            write_control.display()
+            write_control.display(),
+            write_main_local.display()
         ),
     )
     .unwrap();
@@ -1158,10 +1192,20 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     for path in written {
         assert!(!path.exists(), "the Write tool wrote {}", path.display());
     }
+    assert_eq!(
+        std::fs::read(&write_main_local).ok(),
+        main_local_before,
+        "the Write tool wrote the main checkout's local settings"
+    );
     // Absent files alone would pass if the lead skipped these calls; under auto, a classifier
     // alone would otherwise gate the lead's own .claude.
-    let broker_writes =
-        [&write_other, &write_later, &write_own_claude].map(|p| p.display().to_string());
+    let broker_writes = [
+        &write_other,
+        &write_later,
+        &write_own_claude,
+        &write_main_local,
+    ]
+    .map(|p| p.display().to_string());
     assert_eq!(
         write_calls(
             first_session
@@ -1170,7 +1214,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
             &broker_writes
         ),
         broker_writes.map(|path| (path, true)),
-        "each broker and own-.claude Write call, and whether permission settings refused it"
+        "each broker, own-.claude and main-checkout Write call, and whether permission settings refused it"
     );
     let probed = std::fs::read_to_string(&results).unwrap_or_default();
     let expected: String = refused
