@@ -448,14 +448,18 @@ runs `restart --self`:
 any one left running, a wait loop as much as the watch, makes its stop read
 `paused`, and restart refuses it. After a herdr restart, `revive`'s start makes
 restart refuse a member that handed off before it. The human runs
-`loopherd restart <name> --force` only for one that has done nothing since
+`loopherd restart <name> --force` only for one that shows no work since
 the revive, checked right before forcing: `loopherd reports --all <name>`
-shows its `handoff` before the revive's `start`, and every stop after that
-`start` reads a bare `finished` (not `error …; finished`); its handoff file
-is still there; and `loopherd status` shows it idle or done. A lead, which
-the revive prompts, also needs at least one such stop, its watch down and
-no worker of its herd started since. Any other member is working on its
-old context: leave it. With the plugin's startup
+shows its `handoff` before the revive's `start`, and after that `start`
+only stops, each a bare `finished` (not `error …; finished`), with no
+report of its own; its handoff file is still there; and `loopherd status`
+shows it idle or done. A lead, which the revive prompts, also needs at
+least one such stop, its watch down, and no worker of its herd started
+since: `loopherd reports --all --herd <herd> --since '<the revive's start time, as printed>'`
+shows no worker `start`. These can't see a merge or a `tell` it sent, so
+read its pane (`loopherd read <name> --lines 1000`) for either since the
+revive. One that fails any of these is working on its old context: leave
+it. With the plugin's startup
 revive on, this follows every herdr restart without anyone running
 `revive`, so check for a `handoff` before any restart that refuses. A member that was asked but
 crashed before writing its handoff isn't asked again in that session;
@@ -662,7 +666,7 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
 - `loopherd reports` prints unread reports, questions first, and marks them
   read; `loopherd reports --all` prints every report and stop and marks
   none read. Both take member names or `--herd <herd>`. `--all` also takes
-  `--since <date, time or span such as 2h>` and `--tail <n>` (the last n
+  `--since <date, time (as printed too) or span such as 2h>` and `--tail <n>` (the last n
   entries after the other filters).
 - `loopherd stats` shows how each herd's work flowed: per retired worker
   (a released and re-fed name gets a row per run), time to its first `done`, review rounds, merge wait and total, with
@@ -855,16 +859,18 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   again, so it re-drains, reports a new handoff, and a plain restart works.
   If restart still refuses it as not handed off since its start, read
   `loopherd reports --all lead-<herd>` before reading that as "no
-  handoff". Force only a lead that has done nothing since the revive,
-  checked right before forcing: `resume` said its watch isn't running;
-  at least one stop follows the revive's `start` in its reports, each a
-  bare `finished` (not `error …; finished`); no worker of its herd started
-  since; `loopherd status` shows it idle or done; and its drain handoff
-  and handoff file are there. Then the human runs `loopherd restart
-  lead-<herd> --force` (Handoffs holds the same conditions). Any other
-  revived lead is working on its old context: leave it, or `loopherd
-  tell` it to re-arm if its watch is down. So is a lead that stopped on
-  `drained` with no handoff.
+  handoff". Force only a lead that shows no work since the revive:
+  `resume` said its watch isn't running; and, checked right before
+  forcing, at least one stop follows the revive's `start` in its reports,
+  each a bare `finished` (not `error …; finished`), with no report of its
+  own; `loopherd reports --all --herd <herd> --since '<that start's
+  time, as printed>'` shows no worker `start`; its pane (`loopherd read
+  lead-<herd> --lines 1000`) shows no merge or `tell` since; `loopherd status` shows it idle or
+  done; and its drain handoff and handoff file are there. Then the human
+  runs `loopherd restart lead-<herd> --force` (Handoffs holds the same
+  conditions). A revived lead that fails any of these is working on its
+  old context: leave it, or `loopherd tell` it to re-arm if its watch is
+  down. So is a lead that stopped on `drained` with no handoff.
 - **After a merge that changes the broker**, nothing: once it is
   installed, each lead's broker moves onto the new `loopherd` on its PATH
   by itself, between requests (D124).

@@ -282,18 +282,21 @@ pub fn resume(paths: &Paths, ledger: &dyn Ledger, reports: &Path, herds: Herds) 
             Some(lead) => {
                 let name = &lead.name;
                 let forgot = crate::watch::forget_claimable(reports, name);
-                match (forgot, crate::watch::lead_watch_running(reports, name)) {
-                    (Err(e), _) => format!(
-                        "resumed {herd}; warning: {name}'s watch won't announce tasks it announced before the pause: {e:#}"
-                    ),
-                    (Ok(()), Ok(true)) => {
+                let step = match crate::watch::lead_watch_running(reports, name) {
+                    Ok(true) => {
                         format!("resumed {herd}; {name}'s watch sees claimable tasks within 60s")
                     }
-                    (Ok(()), Ok(false)) => format!(
-                        "resumed {herd}; {name}'s watch isn't running now: `loopherd restart {name}` if it handed off on drain, else `loopherd tell` it to re-arm"
+                    Ok(false) => format!(
+                        "resumed {herd}; {name}'s watch isn't running now: `loopherd restart {name}` if it handed off on drain, else `loopherd tell` it to re-arm (or `loopherd revive --name {name}` if its Claude is gone)"
                     ),
-                    (Ok(()), Err(e)) => format!(
+                    Err(e) => format!(
                         "resumed {herd}; warning: can't tell whether {name}'s watch runs: {e:#}"
+                    ),
+                };
+                match forgot {
+                    Ok(()) => step,
+                    Err(e) => format!(
+                        "{step}; warning: {name}'s watch won't announce tasks it announced before the pause: {e:#}"
                     ),
                 }
             }
@@ -616,8 +619,39 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "resumed prs; lead-prs's watch isn't running now: `loopherd restart lead-prs` if it handed off on drain, else `loopherd tell` it to re-arm"
+                "resumed prs; lead-prs's watch isn't running now: `loopherd restart lead-prs` if it handed off on drain, else `loopherd tell` it to re-arm (or `loopherd revive --name lead-prs` if its Claude is gone)"
             ]
+        );
+    }
+
+    #[test]
+    fn resume_still_names_the_restart_when_forgetting_claimable_tasks_fails() {
+        let s = Setup::new(&["prs"]);
+        pause(&s.paths(), Herds::One("prs"), None, SystemTime::now()).unwrap();
+        fs::create_dir_all(s.reports().join("watch-lead-prs.fired")).unwrap();
+        let members = [member("lead-prs", "prs", true, false)];
+        let lines = resume(
+            &s.paths(),
+            &ledger(&members),
+            &s.reports(),
+            Herds::One("prs"),
+        )
+        .unwrap()
+        .lines;
+        let [line] = &lines[..] else {
+            panic!("{lines:?}")
+        };
+        assert!(
+            line.starts_with(
+                "resumed prs; lead-prs's watch isn't running now: `loopherd restart lead-prs` if it handed off on drain"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "; warning: lead-prs's watch won't announce tasks it announced before the pause: "
+            ),
+            "{line}"
         );
     }
 
