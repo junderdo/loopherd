@@ -6,20 +6,8 @@ skills_marketplace=claude-plugins-official
 skills_marketplace_repo=anthropics/claude-plugins-official
 skills_id="$skills_plugin@$skills_marketplace"
 
-# Runs a read-only claude call. stdin is /dev/null: under `curl | sh` it is
-# the terminal, which a claude would read from or stop on. setsid leaves it
-# no terminal to stop on at all: uutils' timeout never KILLs a stopped child
-# (LH-620). setsid goes outside timeout, making timeout the session and group
-# leader, so claude's children stay in the group it kills. No --foreground: BusyBox's timeout lacks it (LH-613).
-claude_read() {
-  local run=(claude "$@")
-  ! command -v timeout >/dev/null || run=(timeout -k 5 10 "${run[@]}")
-  ! command -v setsid >/dev/null || run=(setsid "${run[@]}")
-  "${run[@]}" </dev/null 2>/dev/null
-}
-
 skills_marketplace_dir() {
-  claude_read plugin marketplace list --json |
+  run_read_only claude plugin marketplace list --json |
     jq -r --arg m "$skills_marketplace" '.[] | select(.name == $m) | .installLocation' 2>/dev/null
 }
 
@@ -64,7 +52,7 @@ skills_list_overlaps() {
 }
 
 skills_installed() {
-  command -v claude >/dev/null && claude_read plugin list --json | jq -e --arg id "$skills_id" \
+  command -v claude >/dev/null && run_read_only claude plugin list --json | jq -e --arg id "$skills_id" \
     'any(.[]; .id == $id and (.scope == "user" or .scope == "managed"))' >/dev/null 2>&1
 }
 

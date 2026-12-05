@@ -440,8 +440,7 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
             lead.herd
         );
     }
-    let is_sha = (7..=40).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit());
-    if !is_sha {
+    if !is_sha(rev) {
         bail!("refused: {rev:?} is not a commit sha");
     }
     let repo = crate::herd::repo(ctx.paths, &lead.herd)?;
@@ -473,6 +472,10 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
             Ok(1)
         }
     }
+}
+
+fn is_sha(rev: &str) -> bool {
+    (7..=40).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// How long a lead waits on an operation that asks origin a few things in
@@ -2856,6 +2859,135 @@ fn is_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
+
+/// A gate request in lead `lead`'s broker: waiting in its lane, running, or
+/// answered within the last [`REPLY_KEPT`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gate {
+    /// The commit as the lead spelled it; the full sha once answered.
+    pub rev: String,
+    pub state: GateState,
+    pub queued: Option<SystemTime>,
+    pub started: Option<SystemTime>,
+    pub finished: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateState {
+    Queued,
+    Running,
+    Passed,
+    Failed,
+}
+
+/// Lead `lead`'s gates in lane order, oldest request first. Reads only its
+/// broker's files, so a missing or unreadable folder reads as none.
+pub fn gates(paths: &Paths, lead: &str) -> Vec<Gate> {
+    let requests = requests_dir(paths, lead);
+    let replies = replies_dir(paths, lead);
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let started = |id: &str| modified(&replies.join(format!("{id}.started")));
+    let mut gates = std::collections::BTreeMap::new();
+    for (id, path) in json_files(&requests) {
+        let Some(Op::Gate { rev, .. }) = read_small::<Request>(&path).map(|r| r.op) else {
+            continue;
+        };
+        // The broker refuses anything else; the lead could write any text here.
+        if !is_sha(&rev) {
+            continue;
+        }
+        let started = started(&id);
+        let gate = Gate {
+            rev,
+            state: match started {
+                Some(_) => GateState::Running,
+                None => GateState::Queued,
+            },
+            queued: requested_at(&id).or_else(|| modified(&path)),
+            started,
+            finished: None,
+        };
+        gates.insert(id, gate);
+    }
+    // After the requests: one answered between the two listings reads answered.
+    for (id, path) in json_files(&replies) {
+        let Some((rev, passed)) = gate_answer(&path) else {
+            continue;
+        };
+        let gate = Gate {
+            rev,
+            state: match passed {
+                true => GateState::Passed,
+                false => GateState::Failed,
+            },
+            queued: requested_at(&id),
+            started: started(&id),
+            finished: modified(&path),
+        };
+        gates.insert(id, gate);
+    }
+    gates.into_values().collect()
+}
+
+/// `dir`'s `<id>.json` files by id; none when it can't be read.
+fn json_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".json").filter(|id| is_id(id))?;
+            Some((id.to_string(), e.path()))
+        })
+        .collect()
+}
+
+/// A plain file of at most [`MAX_REQUEST`] bytes, parsed. Checked once open,
+/// as the lead can swap in a link, a fifo or a growing file between steps.
+fn read_small<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() > 1 || meta.len() > MAX_REQUEST {
+        return None;
+    }
+    let mut text = vec![];
+    file.take(MAX_REQUEST + 1).read_to_end(&mut text).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+/// When a [`new_id`] was made.
+fn requested_at(id: &str) -> Option<SystemTime> {
+    let nanos: u64 = id.split_once('-')?.0.parse().ok()?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos))
+}
+
+/// The sha a gate's reply names and whether it passed; `None` for any other reply.
+fn gate_answer(path: &Path) -> Option<(String, bool)> {
+    // Most replies answer other requests, so only a gate's is parsed whole.
+    let mut start = [0; GATE_REPLY.len()];
+    std::fs::File::open(path)
+        .ok()?
+        .read_exact(&mut start)
+        .ok()?;
+    if start != GATE_REPLY.as_bytes() {
+        return None;
+    }
+    let Reply::Done { out, code, .. } = read_small(path)? else {
+        return None;
+    };
+    let (sha, _) = out.strip_prefix("gate ")?.split_once(" merged with ")?;
+    is_sha(sha).then(|| (sha.to_string(), code == 0))
+}
+
+/// How a gate's reply, as [`write_reply`] writes it, begins.
+const GATE_REPLY: &str = r#"{"done":{"out":"gate "#;
 
 /// Where lead `lead` hands its broker requests, the one folder of the
 /// broker's that the lead's sandbox lets it write.
@@ -7695,5 +7827,80 @@ mod tests {
         assert_eq!(code, 0, "{out}{err}");
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_the_broker_answered_reads_as_passed_or_failed_with_its_full_sha() {
+        let (world, _) = gating_world(&["test -f from-pr"]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let other = push_file(&world, "feat/y", "elsewhere");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        world.client().call(&gate(&pr[..12])).unwrap();
+        world.client().call(&gate(&other)).unwrap();
+
+        let read: Vec<_> = gates(&world.paths, "lead-h")
+            .into_iter()
+            .map(|g| (g.rev, g.state, g.started.is_some(), g.finished.is_some()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (pr, GateState::Passed, true, true),
+                (other, GateState::Failed, true, true)
+            ]
+        );
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn gates_waiting_and_running_read_in_lane_order_and_other_requests_and_replies_are_skipped() {
+        let world = World::new();
+        let requests = requests_dir(&world.paths, "lead-h");
+        let replies = replies_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        let request = |id: &str, op: Op| {
+            write_atomically(&requests, id, &serde_json::to_vec(&Request { op }).unwrap()).unwrap()
+        };
+        request("1700000000300000000-9", gate("ccc0000"));
+        request("1700000000100000000-9", gate("aaa0000"));
+        request("1700000000200000000-9", gate("bbb0000"));
+        request("1700000000400000000-9", Op::RestartSelf);
+        request("1700000000500000000-9", gate("not a sha"));
+        std::fs::write(replies.join("1700000000100000000-9.started"), "").unwrap();
+        let other = Reply::Done {
+            out: "told b".into(),
+            err: String::new(),
+            code: 0,
+        };
+        write_reply(&replies, "1600000000000000000-9", &other);
+
+        let read: Vec<_> = gates(&world.paths, "lead-h")
+            .into_iter()
+            .map(|g| (g.rev, g.state, g.queued))
+            .collect();
+
+        let at = |nanos: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos));
+        assert_eq!(
+            read,
+            [
+                (
+                    "aaa0000".into(),
+                    GateState::Running,
+                    at(1700000000100000000)
+                ),
+                ("bbb0000".into(), GateState::Queued, at(1700000000200000000)),
+                ("ccc0000".into(), GateState::Queued, at(1700000000300000000)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lead_without_broker_folders_has_no_gates() {
+        let world = World::new();
+
+        assert_eq!(gates(&world.paths, "nobody"), []);
     }
 }
