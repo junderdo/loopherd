@@ -983,6 +983,7 @@ pub fn serve<L: Ledger + Clone + Send>(
             .or_else(|| running.as_ref().map(|b| b.file)),
         failed: None,
         looked: Instant::now(),
+        noted_vanished: None,
     });
     let binary = running.map_or(String::new(), |b| {
         format!(
@@ -1126,6 +1127,8 @@ struct Installs<'a> {
     /// An install that couldn't take over, not tried again.
     failed: Option<FileId>,
     looked: Instant,
+    /// When a vanished install was last noted: each answered request looks again.
+    noted_vanished: Option<Instant>,
 }
 
 impl Installs<'_> {
@@ -1137,8 +1140,8 @@ impl Installs<'_> {
     /// broker runs and not one that already failed to take over. Returns
     /// only when it didn't move, noting the lead's mailbox and returning the
     /// install if it tried, unless the install changed during its check. An
-    /// install gone after its check is noted but not returned, so that file
-    /// is followed again should it come back.
+    /// install gone after its check is noted, at most once an `every`, but
+    /// not returned, so that file is followed again should it come back.
     fn move_onto_newer(&mut self, paths: &Paths, lead: &str, lock: &Lock) -> Option<FileId> {
         self.looked = Instant::now();
         let exe = (self.follow.installed)()?;
@@ -1151,6 +1154,13 @@ impl Installs<'_> {
             return None;
         }
         let vanished = e.is::<Vanished>();
+        if vanished
+            && self
+                .noted_vanished
+                .is_some_and(|at| at.elapsed() < self.follow.every)
+        {
+            return None;
+        }
         let text = if vanished {
             format!(
                 "{lead}'s broker couldn't move onto {e}, so it moves once one is installed there"
@@ -1166,6 +1176,7 @@ impl Installs<'_> {
         let note = crate::report::Entry::new(SystemTime::now(), Body::Note { text });
         let _ = crate::report::append(&paths.state_dir().join("reports"), lead, &note);
         if vanished {
+            self.noted_vanished = Some(Instant::now());
             return None;
         }
         self.failed = Some(file);
@@ -5377,6 +5388,49 @@ mod tests {
             assert_eq!(looked, 0);
             assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
         });
+    }
+
+    #[test]
+    fn an_install_that_keeps_vanishing_is_noted_once_an_every_however_many_requests_are_answered() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let herdr = telling_herdr();
+        let installed = world.paths.state_dir().join("bin/loopherd");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, "").unwrap();
+        let installed_now = || Some(installed.clone());
+        let reexec = |exe: &Path, _: &str, _: &Lock| Vanished(exe.to_path_buf()).into();
+        let mut host = host(&herdr);
+        host.follow = Some(Follow {
+            installed: &installed_now,
+            reexec: &reexec,
+            every: Duration::from_secs(3600),
+            moved_onto: None,
+        });
+        let ledger = world.ledger();
+        std::thread::scope(|scope| {
+            let serving = scope.spawn(|| serve(&host, &ledger, &world.paths, "lead-h", POLL, None));
+            while !running(&world.paths, "lead-h") {
+                std::thread::sleep(POLL);
+            }
+            let client = world.client();
+
+            for n in 0..3 {
+                assert_eq!(client.call(&tell("lh-1", &format!("hi {n}"))).unwrap().2, 0);
+                // Lets the broker look between requests.
+                std::thread::sleep(POLL * 5);
+            }
+
+            world.retire("lead-h");
+            assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
+        });
+        let (entries, _) =
+            crate::report::history(&world.paths.state_dir().join("reports"), "lead-h").unwrap();
+        let vanished = entries
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Note { text } if text.contains("vanished")))
+            .count();
+        assert_eq!(vanished, 1);
     }
 
     #[test]
