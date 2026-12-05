@@ -218,7 +218,8 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D209](decisions/D209.md) | Amends D147 and D196. With herd tables present, the view's split measures the listed stray rows too: the list widens to hold them whole, or the detail stacks when they don't fit beside it; the strays title may be cut, and a strays-only list still stacks (LH-647). |
 | [D210](decisions/D210.md) | Revive waits for a stale watch's pid to let go of the lock, not for the lock to free, so a fresh watch is success; a dry run judges the watch from where the lead would resume; it refuses to signal across pid namespaces (LH-661). |
 | [D211](decisions/D211.md) | Supersedes D6's scope. Opt-in authority for a herd spanning machines: embedded (default), self-hosted on the LAN (v1), or a cloud Durable Object (future, paid). It holds state and herd definitions, never secrets; members are pinned to the herd's host, which also runs its loops; per-device paired tokens; a per-herd event log over WebSocket with cursors and idempotent writes; phone control page. |
-| [D212](decisions/D212.md) | Amends D181. Claude's hand-back note is one line and a `[SYSTEM NOTIFICATION …]` preamble's body must be Claude's preamble sentences, so human text after the note or inside the preamble still answers a wait (LH-687). |
+| [D212](decisions/D212.md) | Amends D174. The installer's by-hand herdr plugin reinstall installs over with no uninstall; a GitHub plugin from a source other than `junderdo/loopherd/herdr-plugin` is left as is; herdr before 0.9.4 re-enables a disabled plugin on install-over (LH-680). |
+| [D213](decisions/D213.md) | Amends D181. Claude's hand-back note is one line and a `[SYSTEM NOTIFICATION …]` preamble's body must be Claude's preamble sentences, so human text after the note or inside the preamble still answers a wait (LH-687). |
 
 ## Emerging model
 

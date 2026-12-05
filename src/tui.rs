@@ -4816,6 +4816,24 @@ max = 3
     }
 
     #[test]
+    fn v_when_the_swap_fails_names_the_error_saves_nothing_and_keeps_running() {
+        let (ledger, now) = (ledger(), Instant::now());
+        let state = tempfile::tempdir().unwrap();
+        let config = "context_window = 1000000\n\n[view]\nlayout = \"stacked\"\n";
+        let (mut herdr, dirs) = beside_shepherd(state.path(), config);
+        herdr.fail_swap = true;
+        let mut app = app(&herdr, &ledger, now);
+
+        let shown = press_layout(&mut app, &herdr, &ledger, &dirs);
+
+        assert!(shown.contains("press v to try again"), "{shown}");
+        let [dock] = herdr.docks().try_into().unwrap();
+        assert_eq!(dock.side, Side::Left);
+        assert_eq!(std::fs::read_to_string(&dirs.config).unwrap(), config);
+        assert!(!app.quit());
+    }
+
+    #[test]
     fn the_footer_lists_v_for_the_layout() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let terminal = render_at(&app(&herdr, &ledger, now), now, 100, 14);

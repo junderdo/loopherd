@@ -9,11 +9,12 @@ herdr_plugin_timeout=300
 # Never fails: the plugin is optional, so a failed install is only reported.
 # LOOPHERD_EXTRAS_RELEASE names the release tag being installed, whose plugin it installs.
 offer_herdr_plugin() {
-  local want=$1 manifest=$2 settings=$3 ours listed version kind root answer
+  local want=$1 manifest=$2 settings=$3 ours listed version kind root github answer
   local release=${LOOPHERD_EXTRAS_RELEASE:-} from="this checkout"
   [[ "$want" != no ]] || return 0
   [[ -z "$release" ]] || from="this release"
-  herdr_plugin_reinstall="herdr plugin uninstall loopherd && herdr plugin install $herdr_plugin_source${release:+ --ref $release}"
+  # herdr installs over a GitHub plugin in place, so no uninstall first.
+  herdr_plugin_reinstall="herdr plugin install $herdr_plugin_source${release:+ --ref $release}"
   if [[ -n "$settings" ]]; then
     # herdr plugins are global to the user, so a test or manual run must not install one.
     echo "skipped loopherd's herdr plugin: a --settings run never installs it"
@@ -36,7 +37,7 @@ offer_herdr_plugin() {
     return 0
   fi
   # Not tab: read collapses runs of whitespace separators, shifting an empty field.
-  IFS=$'\x1f' read -r version kind root <<<"$listed"
+  IFS=$'\x1f' read -r version kind root github <<<"$listed"
   [[ -z "$listed" ]] || herdr_plugin_installed=1
   if [[ "$version" == "$ours" ]]; then
     echo "loopherd's herdr plugin $version is already installed; left as is"
@@ -44,6 +45,10 @@ offer_herdr_plugin() {
   fi
   if [[ "$kind" == local ]]; then
     echo "loopherd's herdr plugin is linked from $root; left as is"
+    return 0
+  fi
+  if [[ "$kind" == github && "$github" != "$herdr_plugin_source" ]]; then
+    echo "loopherd's herdr plugin is installed from $github; left as is"
     return 0
   fi
   if [[ -n "$version" && "$(printf '%s\n' "$version" "$ours" | sort -V | tail -n 1)" == "$version" ]]; then
@@ -176,8 +181,9 @@ herdr_plugin_skip() {
   fi
 }
 
-# Prints loopherd's version, source kind and root, joined by \x1f, or nothing
-# when herdr lists no loopherd plugin; fails when herdr can't list.
+# Prints loopherd's version, source kind, root and GitHub owner/repo[/subdir],
+# joined by \x1f, or nothing when herdr lists no loopherd plugin; fails when
+# herdr can't list.
 list_herdr_plugin() {
   local wait=()
   # A wedged herdr server mustn't hang the install; macOS has no timeout(1).
@@ -185,5 +191,7 @@ list_herdr_plugin() {
   ! command -v timeout >/dev/null || wait=(timeout -k 5 10)
   ${wait[@]+"${wait[@]}"} herdr plugin list --plugin loopherd --json </dev/null 2>/dev/null |
     jq -er 'first(.result.plugins[] | select(.plugin_id == "loopherd") |
-      [.version // "", .source.kind // "", .plugin_root // ""] | join("\u001f")) // ""' 2>/dev/null
+      [.version // "", .source.kind // "", .plugin_root // "",
+        ([.source.owner, .source.repo, .source.subdir] | map(select(. != null and . != "")) | join("/"))]
+      | join("\u001f")) // ""' 2>/dev/null
 }

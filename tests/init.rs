@@ -9074,16 +9074,63 @@ fn herd_upgrade_skips_grill_batch_over_a_source_the_human_edited_and_shows_its_p
         shown.contains("prompt_file = \"widgets-grill-batch.md\""),
         "{shown}"
     );
+    let shown = shown.replace("\r\n", "\n");
+    let with_grill_batch = Fixture::new(&["acme"]);
+    assert_ok(&with_grill_batch.init(&[
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
+    let written =
+        fs::read_to_string(with_grill_batch.herds().join("widgets-grill-batch.md")).unwrap();
+    let pasted: String = written
+        .lines()
+        .map(|line| match line {
+            "" => "\n".to_string(),
+            line => format!("  {line}\n"),
+        })
+        .collect();
     assert!(
-        shown.contains(&format!("+++ {}", prompt.display())),
+        shown.contains(&format!(
+            "And the prompt it names belongs in {}:\n{pasted}",
+            prompt.display()
+        )),
         "{shown}"
     );
-    assert!(shown.contains("+You're {name}, batch-grilling"), "{shown}");
+    assert!(!shown.contains("+++"), "{shown}");
     assert_eq!(
         fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap(),
         before
     );
     assert!(!prompt.exists());
+}
+
+#[test]
+fn herd_upgrade_skips_grill_batch_over_a_source_the_human_edited_and_keeps_its_existing_prompt() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom", "--with", "wayfinding"]));
+    assert_ok(&fixture.loopherd(&["herd", "set", "widgets", "queue.source", "'echo'"]));
+    let prompt = fixture.herds().join("widgets-grill-batch.md");
+    fs::write(&prompt, "mine\n").unwrap();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains(&format!(
+            "The prompt it names, {}, exists and is kept.",
+            prompt.display()
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains("And the prompt it names"), "{shown}");
+    assert_eq!(fs::read_to_string(&prompt).unwrap(), "mine\n");
 }
 
 #[test]
@@ -9134,9 +9181,5 @@ fn herd_upgrade_offers_no_grill_batch_to_a_herd_whose_checkout_cant_be_read() {
     let out = fixture.loopherd(&["herd", "upgrade", "widgets"]);
 
     assert_ok(&out);
-    assert!(
-        !text(&out.stdout).contains("grill-batch"),
-        "{}",
-        text(&out.stdout)
-    );
+    assert_eq!(text(&out.stdout), "herd widgets is up to date\n");
 }

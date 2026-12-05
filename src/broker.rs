@@ -1969,7 +1969,7 @@ pub fn start(paths: &Paths, lead: &str) -> Result<bool> {
     let exe = runnable_exe().with_context(|| {
         format!("{lead}'s broker can't start; run loopherd revive --name {lead} to try again")
     })?;
-    start_with(paths, lead, START_TIMEOUT, &mut || {
+    start_with(paths, lead, &process::ProcFs, START_TIMEOUT, &mut || {
         spawn(paths, lead, &exe).map(|_| ())
     })
 }
@@ -2038,6 +2038,7 @@ fn moved_from(passed: &std::ffi::OsStr) -> Option<Origin> {
 fn start_with(
     paths: &Paths,
     lead: &str,
+    procs: &dyn Procs,
     wait: Duration,
     spawn: &mut dyn FnMut() -> Result<()>,
 ) -> Result<bool> {
@@ -2050,14 +2051,18 @@ fn start_with(
             return Ok(false);
         }
         if Instant::now() >= given_up {
-            let pid = serving_pid(paths, lead);
+            let recorded = serving_pid(paths, lead);
+            let pid = recorded.filter(|&pid| is_broker(procs, pid, lead));
             let (holder, fix) = match pid {
                 Some(pid) => (
                     format!("pid {pid}"),
                     format!("run loopherd broker-restart {lead} to replace it"),
                 ),
                 None => (
-                    "a process that recorded no pid".into(),
+                    format!(
+                        "a process that recorded no pid{}",
+                        not_a_broker(recorded, lead)
+                    ),
                     format!(
                         "stop it yourself (pgrep -f 'loopherd broker {lead}' finds it), then run \
                          loopherd broker-restart {lead}; with none to find, the lock is held by \
@@ -2086,8 +2091,8 @@ fn start_with(
 /// so no broker starts until its holder lets go.
 #[derive(Debug)]
 pub struct LockHeld {
-    /// The pid a broker recorded, which `broker-restart` replaces; it may be a broker
-    /// stuck exiting or a reused pid. Without one, the holder may not be a broker.
+    /// The pid `lead`'s broker recorded, while that pid still runs as its broker: one stuck
+    /// exiting, which `broker-restart` replaces. Without one, the holder may not be a broker.
     pub pid: Option<u32>,
     pub why: String,
 }
@@ -2349,6 +2354,7 @@ pub fn restart_broker(paths: &Paths, lead: &str, exe: &Path, sink: &mut dyn Sink
     restart_broker_with(
         paths,
         lead,
+        &process::ProcFs,
         FEED_WITHIN,
         exe,
         path.as_deref(),
@@ -2358,9 +2364,11 @@ pub fn restart_broker(paths: &Paths, lead: &str, exe: &Path, sink: &mut dyn Sink
 }
 
 /// `path` is the PATH a bare `exe` is found on, as the start spawning it finds it.
+#[allow(clippy::too_many_arguments)]
 fn restart_broker_with(
     paths: &Paths,
     lead: &str,
+    procs: &dyn Procs,
     within: Duration,
     exe: &Path,
     path: Option<&OsStr>,
@@ -2389,16 +2397,18 @@ fn restart_broker_with(
             warn_of_another_binary(paths, lead, started, exe, path, sink);
             return Ok(());
         }
-        if let Some(pid) = serving_pid(paths, lead) {
+        let recorded = serving_pid(paths, lead);
+        if let Some(pid) = recorded.filter(|&pid| is_broker(procs, pid, lead)) {
             break pid;
         }
         if Instant::now() >= given_up {
             bail!(
-                "{lead}'s broker lock is held by a process that recorded no pid: a broker that \
+                "{lead}'s broker lock is held by a process that recorded no pid{}: a broker that \
                  predates loopherd broker-restart, which can't be asked to stop, or a lead's \
                  loopherd that holds it locked. Stop such a broker yourself (pgrep -f 'loopherd \
                  broker {lead}' finds it); with none to find, the lock is the lead's, so run \
-                 loopherd broker-restart {lead} again once its loopherd command ends"
+                 loopherd broker-restart {lead} again once its loopherd command ends",
+                not_a_broker(recorded, lead)
             );
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -2524,6 +2534,22 @@ fn serving_pid(paths: &Paths, lead: &str) -> Option<u32> {
     let text = std::fs::read_to_string(pid_file(paths, lead)).ok()?;
     let pid = text.trim().parse().ok()?;
     alive(pid).then_some(pid)
+}
+
+/// Whether `pid` runs as `lead`'s broker: a killed broker's pid file outlives it, and the
+/// kernel may hand its pid to any process.
+fn is_broker(procs: &dyn Procs, pid: u32, lead: &str) -> bool {
+    procs
+        .cmdline(pid)
+        .is_some_and(|args| args.windows(2).any(|w| w[0] == "broker" && w[1] == lead))
+}
+
+/// Notes a `recorded` pid that isn't `lead`'s broker, so a holder said to record none doesn't
+/// contradict the pid file.
+fn not_a_broker(recorded: Option<u32>, lead: &str) -> String {
+    recorded
+        .map(|pid| format!(" (pid {pid}, which its pid file names, isn't loopherd broker {lead})"))
+        .unwrap_or_default()
 }
 
 fn alive(pid: u32) -> bool {
@@ -5142,10 +5168,16 @@ mod tests {
         });
         let mut spawned = 0;
 
-        let started = start_with(&world.paths, "lead-h", START_TIMEOUT, &mut || {
-            spawned += 1;
-            Ok(())
-        });
+        let started = start_with(
+            &world.paths,
+            "lead-h",
+            &lead_h_broker(),
+            START_TIMEOUT,
+            &mut || {
+                spawned += 1;
+                Ok(())
+            },
+        );
 
         assert!(started.unwrap());
         assert_eq!(spawned, 1);
@@ -5167,6 +5199,7 @@ mod tests {
         let started = start_with(
             &world.paths,
             "lead-h",
+            &lead_h_broker(),
             Duration::from_millis(50),
             &mut || {
                 spawned += 1;
@@ -5185,6 +5218,52 @@ mod tests {
         assert_eq!(spawned, 0);
     }
 
+    /// This test process, running as `loopherd broker lead-h`, as the brokers a `World` serves record it.
+    fn lead_h_broker() -> crate::process::FakeProcs {
+        running_as(&["loopherd", "broker", "lead-h"])
+    }
+
+    fn running_as(args: &[&str]) -> crate::process::FakeProcs {
+        let mut procs = crate::process::FakeProcs::default();
+        procs.set_cmdline(std::process::id(), args);
+        procs
+    }
+
+    #[test]
+    fn a_lock_held_past_the_wait_with_a_reused_pid_recorded_names_no_broker_and_no_restart() {
+        let world = World::new();
+        // A killed broker's pid file, whose pid now runs an editor, while something pidless holds the lock.
+        let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        std::fs::write(
+            pid_file(&world.paths, "lead-h"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+
+        let started = start_with(
+            &world.paths,
+            "lead-h",
+            &running_as(&["vim", "notes.md"]),
+            Duration::from_millis(50),
+            &mut || Ok(()),
+        );
+
+        let error = started.unwrap_err();
+        let held = error.downcast_ref::<LockHeld>().expect("a LockHeld");
+        assert_eq!(held.pid, None);
+        assert!(!held.holder().contains("a broker"), "{}", held.holder());
+        let why = format!("{error:#}");
+        assert!(
+            why.contains(&format!(
+                "pid {}, which its pid file names, isn't loopherd broker lead-h",
+                std::process::id()
+            )),
+            "{why}"
+        );
+        assert!(!why.contains("to replace it"), "{why}");
+        assert!(why.contains("pgrep -f 'loopherd broker lead-h'"), "{why}");
+    }
+
     #[test]
     fn a_lock_held_with_no_record_or_pid_past_the_wait_says_how_to_find_its_holder() {
         let world = World::new();
@@ -5193,6 +5272,7 @@ mod tests {
         let started = start_with(
             &world.paths,
             "lead-h",
+            &lead_h_broker(),
             Duration::from_millis(50),
             &mut || Ok(()),
         );
@@ -5210,10 +5290,16 @@ mod tests {
         let serving = world.serve(FakeHerdr::new(&[]));
         let mut spawned = 0;
 
-        let started = start_with(&world.paths, "lead-h", START_TIMEOUT, &mut || {
-            spawned += 1;
-            Ok(())
-        });
+        let started = start_with(
+            &world.paths,
+            "lead-h",
+            &lead_h_broker(),
+            START_TIMEOUT,
+            &mut || {
+                spawned += 1;
+                Ok(())
+            },
+        );
 
         assert!(!started.unwrap());
         assert_eq!(spawned, 0);
@@ -6358,6 +6444,7 @@ mod tests {
                 restart_broker_with(
                     &world.paths,
                     "lead-h",
+                    &lead_h_broker(),
                     Duration::from_secs(10),
                     &std::env::current_exe().unwrap(),
                     None,
@@ -6536,6 +6623,7 @@ mod tests {
         restart_broker_with(
             &world.paths,
             "lead-h",
+            &lead_h_broker(),
             Duration::from_secs(10),
             &std::env::current_exe().unwrap(),
             None,
@@ -6563,6 +6651,7 @@ mod tests {
         restart_broker_with(
             &world.paths,
             "lead-h",
+            &lead_h_broker(),
             Duration::from_secs(10),
             &std::env::current_exe().unwrap(),
             None,
@@ -6579,6 +6668,42 @@ mod tests {
     }
 
     #[test]
+    fn a_broker_restart_whose_pid_file_names_a_reused_pid_asks_it_nothing_and_says_so() {
+        let world = World::new();
+        // Something pidless holds the lock; the pid file is a killed broker's, its pid reused.
+        let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        std::fs::write(
+            pid_file(&world.paths, "lead-h"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+
+        let err = restart_broker_with(
+            &world.paths,
+            "lead-h",
+            &running_as(&["vim", "notes.md"]),
+            Duration::from_secs(10),
+            &std::env::current_exe().unwrap(),
+            None,
+            &mut Kept::default(),
+            &mut || panic!("no new broker starts while the lock is held"),
+        )
+        .unwrap_err();
+
+        let why = format!("{err:#}");
+        assert!(!why.contains("lead-h's broker (pid"), "{why}");
+        assert!(
+            why.contains(&format!(
+                "pid {}, which its pid file names, isn't loopherd broker lead-h",
+                std::process::id()
+            )),
+            "{why}"
+        );
+        assert!(why.contains("pgrep -f 'loopherd broker lead-h'"), "{why}");
+        assert!(!stop_file(&world.paths, "lead-h").exists());
+    }
+
+    #[test]
     fn a_broker_restart_that_finds_a_broker_it_cant_stop_clears_a_stop_left_by_a_killed_restart() {
         let world = World::new();
         // A broker older than pid files: it holds its lock and records no pid.
@@ -6589,6 +6714,7 @@ mod tests {
         let err = restart_broker_with(
             &world.paths,
             "lead-h",
+            &lead_h_broker(),
             Duration::from_secs(10),
             &std::env::current_exe().unwrap(),
             None,
@@ -6622,6 +6748,7 @@ mod tests {
         restart_broker_with(
             &world.paths,
             "lead-h",
+            &lead_h_broker(),
             Duration::from_secs(10),
             &std::env::current_exe().unwrap(),
             None,
@@ -6658,6 +6785,7 @@ mod tests {
             let result = restart_broker_with(
                 &paths,
                 "lead-h",
+                &lead_h_broker(),
                 Duration::from_secs(60),
                 &std::env::current_exe().unwrap(),
                 None,
@@ -6727,6 +6855,7 @@ mod tests {
         restart_broker_with(
             &world.paths,
             "lead-h",
+            &lead_h_broker(),
             Duration::from_secs(10),
             exe,
             path,
@@ -6911,6 +7040,7 @@ mod tests {
         let err = restart_broker_with(
             &world.paths,
             "lead-h",
+            &lead_h_broker(),
             Duration::from_millis(200),
             &std::env::current_exe().unwrap(),
             None,
@@ -7024,6 +7154,7 @@ mod tests {
         restart_broker_with(
             &world.paths,
             "lead-h",
+            &lead_h_broker(),
             Duration::from_millis(200),
             &std::env::current_exe().unwrap(),
             None,
