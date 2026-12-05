@@ -151,8 +151,11 @@ in tests are noted only where tests are the main use.
 - **Hook command:** `src/install_hook.rs:115-121` writes
   `'<exe>' <sub> || true`, which is POSIX single-quote quoting. It is valid
   under a Git Bash hook shell but not under PowerShell, where `||` needs PS 7
-  and `'C:\...'` quoting differs. The hooks it registers are stop, session,
-  tool (Bash matcher), prompt and subagent (`:25-70`).
+  and `'C:\...'` quoting differs. The `|| true` absorbs exit 2, which Claude
+  Code reads as a blocking verdict, not a failure, so a missing or old binary
+  (clap exits 2 on an unknown subcommand) never blocks a stop, tool call or
+  prompt (`:110-113`). The hooks it registers are stop, session, tool (Bash
+  matcher), prompt and subagent (`:25-70`).
 - **init output:** `src/init.rs:185` (`LOCAL_STATUS_AWK`) and `:1194` emit sh
   and awk text that goes into generated herd files.
 - **Browser opener:** `src/main.rs:1644-1649` picks `open` or `xdg-open`.
@@ -175,8 +178,8 @@ in tests are noted only where tests are the main use.
   follow symlinked settings.
 - **Directories:** `src/ledger.rs:342-347` (`XDG_STATE_HOME` or
   `~/.local/state`), `src/herd.rs:270-309` (`LOOPHERD_CONFIG_DIR`,
-  `XDG_CONFIG_HOME` or `HOME`), `src/install_hook.rs:104-105` (`HOME` for
-  `~/.claude`, with no `CLAUDE_CONFIG_DIR`), `src/credentials.rs:291-292` and
+  `XDG_CONFIG_HOME` or `HOME`), `src/install_hook.rs:99-108` (`CLAUDE_CONFIG_DIR`,
+  else `HOME` for `~/.claude`; only the `HOME` fallback needs `%USERPROFILE%`), `src/credentials.rs:291-292` and
   `:375-418`, and `src/main.rs:585-586`. No `dirs` crate is used.
 - **Unix paths:** `/tmp` is the Claude temp dir in
   `src/sandbox.rs:1288-1308`. `/dev/null` appears in
@@ -235,8 +238,8 @@ design question.
 | `0o600`/`0o700` secret modes, uid checks | Files under `%USERPROFILE%` inherit a user-only DACL (secondary sources only). For anything outside the profile, set a protected DACL with `SetNamedSecurityInfoW` (SDDL `D:P(A;;GA;;;SY)(A;;GA;;;OW)`, as herdr's pipe does). The uid check becomes an owner-SID check. | M |
 | `openat`/`fstatat`/`O_NOFOLLOW` (broker request dir) | There is no dirfd API in std. Use `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` and check the attribute for reparse points, or drop the TOCTOU guard where the directory is user-only. | M |
 | `symlink` (skill install) | `symlink_dir` needs Developer Mode or privilege. A **junction** (`junction` crate) needs none and is directory-only. A copy also works. | S |
-| XDG and `HOME` dirs | Keep `XDG_*` as overrides, as herdr does, then fall back to `%APPDATA%\loopherd` for config and `%LOCALAPPDATA%\loopherd` for state. `dirs::state_dir()` is `None` on Windows, so a hand-rolled resolver is needed. Honour `CLAUDE_CONFIG_DIR` for `~/.claude`. | S |
-| Hook command string (`install_hook.rs:115`) | Exec form, `{"command": "C:\\...\\loopherd.exe", "args": ["stop-hook"]}`, which needs no shell. The `\|\| true` becomes `"onFailure": "continue"` or an always-exit-0 subcommand. | S |
+| XDG and `HOME` dirs | Keep `XDG_*` as overrides, as herdr does, then fall back to `%APPDATA%\loopherd` for config and `%LOCALAPPDATA%\loopherd` for state. `dirs::state_dir()` is `None` on Windows, so a hand-rolled resolver is needed. `claude_dir` already honours `CLAUDE_CONFIG_DIR`; its `HOME` fallback becomes `%USERPROFILE%`. | S |
+| Hook command string (`install_hook.rs:115`) | Exec form (`{"command": "C:\\...\\loopherd.exe", "args": ["stop-hook"]}`) needs no shell but **loses the `\|\| true` guarantee**: exit 2 is a blocking verdict, not a failure, so `onFailure` doesn't apply, and it has no effect on `Stop`/`SubagentStop` anyway (hooks.md, `onFailure`). An old `loopherd.exe` without the subcommand exits 2 from clap and blocks every stop, prompt or Bash call; an always-exit-0 subcommand doesn't help, since the old binary lacks it. Options, open for the grill: keep shell form under Git Bash (`'<exe>' <sub> \|\| true` as today); `"shell": "powershell"` with an explicit exit-0 wrapper (`& '<exe>' <sub>; exit 0`); or exec form, accepting the risk. | open |
 | Claude Code sandbox and its probes (bwrap, seccomp, socat, `/proc/mounts`) | No supported equivalent. Claude Code is unsandboxed on native Windows, and sandbox-runtime's Windows support is alpha and not wired into Claude Code. The probes are skipped and replaced by a doctor fact. The containment model needs a decision. | L (decision) |
 | PATH `:` split, world-writable check (D123) | Use `std::env::split_paths`. "World-writable" becomes a DACL check for write by `Users` or `Authenticated Users`. | S |
 | `/tmp` and `/dev/null` | `std::env::temp_dir()`, and `NUL` (`core.hooksPath=NUL`, unconfirmed with git) or an empty dir. | S |
@@ -287,9 +290,10 @@ It is viable, with these caveats:
 - **Signing:** unsigned binaries trigger SmartScreen. herdr lists signing as
   unsupported (windows-beta.mdx), while Claude Code is signed.
 - **`install-hook` on Windows:**
-  - Write into `%USERPROFILE%\.claude\settings.json`, or
-    `CLAUDE_CONFIG_DIR`.
-  - Use the exec form with the absolute `loopherd.exe` path.
+  - Write into `$CLAUDE_CONFIG_DIR\settings.json`, which `claude_dir`
+    already reads, else `%USERPROFILE%\.claude\settings.json`.
+  - Call the absolute `loopherd.exe` path, in a form that still absorbs
+    exit 2 (see the hook row in §4 and question 9).
   - Keep CRLF if the file has it (`line_ending.rs`).
   - Tests keep `--settings <temp file>`.
 
@@ -374,6 +378,10 @@ It is viable, with these caveats:
 8. **Elevation.** Unreal tooling sometimes runs elevated. Decide whether
    loopherd refuses to run elevated, or requires herdr's server and loopherd
    to match.
+9. **Hook form.** Exec form drops `|| true`, so an old binary's exit 2
+   blocks. Choose between shell form under Git Bash (Git Bash becomes required
+   for Claude Code too), a PowerShell wrapper that exits 0, or exec form with
+   that risk accepted.
 
 ## Unconfirmed
 
