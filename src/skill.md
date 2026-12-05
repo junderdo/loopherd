@@ -347,7 +347,10 @@ session. Set `context_windows.<model>` to fix one model's window;
 window (`context_limit = "65%"`). `loopherd setup --context` sets
 `context_window`, `default_context_limit` and `shepherd.context_limit` in
 `config.toml`, and `loopherd config get|set|unset <key>` reads or writes
-one of those or `context_windows.<model>`; change them only when the human says so. A
+one key: `context_window`, `default_context_limit`, `shepherd.context_limit`,
+`shepherd.self_restart`, `herdr_plugin.revive_on_startup`,
+`lead_defaults.review_rounds`, `view.theme`, `view.layout` or
+`context_windows.<model>`; change them only when the human says so. A
 broken `config.toml` or herd
 file falls back to 160000, and the hook leaves a `note` from the member once
 per session naming the file; fix it (`loopherd herds` validates both).
