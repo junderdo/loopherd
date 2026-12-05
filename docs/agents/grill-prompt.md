@@ -86,6 +86,12 @@ MERGED:
 2. Send the shepherd one line:
    `herdr agent prompt shepherd "LH-{card} merged and closed out: <PR URL>, D<n>, filed <cards or none>"`.
    If that fails, tell the human to relay the line.
+3. If the close-out followed the human's word in this pane (they said it
+   merged, or asked you to merge), tell them it's closed out, then run
+   `herdr agent focus {shepherd_pane}` to send them back. If that names no
+   pane, tell them to switch back themselves. A close-out the background loop
+   triggered on its own runs no focus: the human may be in another pane, and
+   focusing would pull them out of it.
 Close out once. If you closed out on the human's word, stop the background
 loop; if it exits anyway, ignore its line. Leave the worktree and branch:
 the herd's feeds remove them and close this pane, the first running the

@@ -143,7 +143,7 @@ static MIGRATIONS: [Migration; 8] = [
         explanation: "Adds [template.wayfinding] and routes the queue's wayfinding:research, :domain\n\
                       and :prototype tasks to it, resolved with that skill on a docs/ branch.",
         lead_reads_at_start: false,
-        state: |herd| template(herd, "wayfinding"),
+        state: wayfinding,
     },
     Migration {
         id: "grill-batch",
@@ -157,15 +157,33 @@ static MIGRATIONS: [Migration; 8] = [
 /// Not for a local tracker's herd, which init offers no batch grill, nor for
 /// one whose tracker can't be read, which init couldn't render it for.
 fn grill_batch(herd: &Herd) -> State {
+    match local_tracker(herd) {
+        Some(false) if member_name_fits(herd, "grill-batch") => template(herd, "grill-batch"),
+        _ => State::Current,
+    }
+}
+
+/// A local source cuts each id to fit; elsewhere `<herd>-research-<number>` must.
+fn wayfinding(herd: &Herd) -> State {
+    match local_tracker(herd) {
+        Some(true) => template(herd, "wayfinding"),
+        _ if member_name_fits(herd, "research") => template(herd, "wayfinding"),
+        _ => State::Current,
+    }
+}
+
+fn local_tracker(herd: &Herd) -> Option<bool> {
     let repo = herd
         .doc
         .get("repo")
         .and_then(Item::as_str)
         .unwrap_or_default();
-    match (herd.local_tracker)(&expand_home(repo, &herd.paths.home)) {
-        Some(false) => template(herd, "grill-batch"),
-        Some(true) | None => State::Current,
-    }
+    (herd.local_tracker)(&expand_home(repo, &herd.paths.home))
+}
+
+/// Whether `<herd>-<role>-<number>` takes a member name for a 6-digit task number.
+fn member_name_fits(herd: &Herd, role: &str) -> bool {
+    crate::spawn::validate_name(&format!("{}-{role}-000000", herd.name)).is_ok()
 }
 
 /// Not for a herd whose groomer, groom-<herd>, can't take a member name.
@@ -1815,6 +1833,64 @@ merge = false # the human merges
         assert_eq!(
             pending,
             [(fits, vec!["grill", "groom"]), (too_long, vec!["grill"])]
+        );
+    }
+
+    /// Writes `text` as herds `fits` and `fits` + "b", whose name is one character too long.
+    fn herds_at_the_limit(text: &str, fits: usize) -> (tempfile::TempDir, Paths, String, String) {
+        let (dir, paths) = herds(text);
+        fs::remove_file(paths.herds.join("h.toml")).unwrap();
+        let fits = "a".repeat(fits);
+        let too_long = format!("{fits}b");
+        for herd in [&fits, &too_long] {
+            fs::write(paths.herds.join(format!("{herd}.toml")), text).unwrap();
+        }
+        (dir, paths, fits, too_long)
+    }
+
+    #[test]
+    fn wayfinding_is_offered_to_a_non_local_herd_only_when_its_research_member_name_fits() {
+        let without = GRILLLESS.replace(
+            "[template.wayfinding]\nparams = []\nprompt = \"answer\"\n\n",
+            "",
+        );
+        let (_dir, paths, fits, too_long) = herds_at_the_limit(&without, 16);
+
+        let elsewhere = pending(&paths, &|_| Some(false)).unwrap();
+        let local = pending(&paths, &|_| Some(true)).unwrap();
+
+        assert_eq!(
+            elsewhere,
+            [
+                (fits.clone(), vec!["grill", "wayfinding"]),
+                (too_long.clone(), vec!["grill"])
+            ]
+        );
+        assert_eq!(
+            local,
+            [
+                (fits, vec!["grill", "wayfinding"]),
+                (too_long, vec!["grill", "wayfinding"])
+            ]
+        );
+    }
+
+    #[test]
+    fn grill_batch_is_offered_only_to_a_herd_whose_grill_batch_member_name_fits() {
+        let without = GRILLLESS.replace(
+            "[template.grill-batch]\nparams = []\nprompt = \"batch\"\n\n",
+            "",
+        );
+        let (_dir, paths, fits, too_long) = herds_at_the_limit(&without, 13);
+
+        let pending = pending(&paths, &|_| Some(false)).unwrap();
+
+        assert_eq!(
+            pending,
+            [
+                (fits, vec!["grill", "grill-batch"]),
+                (too_long, vec!["grill"])
+            ]
         );
     }
 
