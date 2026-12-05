@@ -1010,9 +1010,10 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
     );
     assert!(
         shepherd.contains(
-            "Before reading a refusal as \"no handoff\", check `loopherd reports --all \
-             lead-<herd>` for its drain handoff: with that and its handoff file there, the human \
-             runs `loopherd restart lead-<herd> --force`, as after any revive (see Handoffs)."
+            "Force only a lead that has done nothing since the revive: `resume` said its watch \
+             isn't running, nothing follows the revive's `start` in its reports but stops reading \
+             `finished`, no worker of its herd started since, and its drain handoff and handoff \
+             file are there."
         ),
         "{shepherd}"
     );

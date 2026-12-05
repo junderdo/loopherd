@@ -834,12 +834,19 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   yours by hand, and run `loopherd restart lead-<herd>` for a lead that
   handed off on `<herd> drained`, which starts it fresh on its handoff and
   re-arms its watch (D188). A revive between the drain and the resume
-  starts the lead again, so restart refuses it as not handed off since its
-  start. Before reading a refusal as "no handoff", check `loopherd reports
-  --all lead-<herd>` for its drain handoff: with that and its handoff file
-  there, the human runs `loopherd restart lead-<herd> --force`, as after
-  any revive (see Handoffs). Only a lead that stopped on `drained` with no
-  handoff you `loopherd tell` to re-arm its own.
+  starts the lead again, and with the startup revive on prompts it to
+  re-arm; its watch on the still-paused herd then usually prints `drained`
+  again, so it re-drains, reports a new handoff, and a plain restart works.
+  If restart still refuses it as not handed off since its start, read
+  `loopherd reports --all lead-<herd>` before reading that as "no
+  handoff". Force only a lead that has done nothing since the revive:
+  `resume` said its watch isn't running, nothing follows the revive's
+  `start` in its reports but stops reading `finished`, no worker of its
+  herd started since, and its drain handoff and handoff file are there.
+  Then the human runs `loopherd restart lead-<herd> --force` (see
+  Handoffs). Any other revived lead is working on its old context: leave
+  it, or `loopherd tell` it to re-arm if its watch is down. So is a lead
+  that stopped on `drained` with no handoff.
 - **After a merge that changes the broker**, nothing: once it is
   installed, each lead's broker moves onto the new `loopherd` on its PATH
   by itself, between requests (D124).
