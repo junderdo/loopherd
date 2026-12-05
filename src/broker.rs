@@ -6797,13 +6797,14 @@ mod tests {
                 let mut torn = vec![];
                 while !done.load(Ordering::SeqCst) {
                     let text = read_record(&path).unwrap();
-                    let mut lines = text.lines();
-                    let prefix = lines.by_ref().take(3).collect::<Vec<_>>();
-                    // Blank padding, or a fragment no line prefix matches, may follow a whole record.
-                    let whole_up_to_a_fragment = lines.all(|line| {
-                        failed.contains(line) || line.is_empty() || !line.starts_with(FAILED)
-                    });
-                    if prefix != ["30", "marks", "file 1 2"] || !whole_up_to_a_fragment {
+                    // One whole `failed` line, then blank padding, then at most one fragment.
+                    let whole_up_to_a_fragment = text
+                        .strip_prefix("30\nmarks\nfile 1 2\n")
+                        .and_then(|rest| rest.split_once('\n'))
+                        .is_some_and(|(line, rest)| {
+                            failed.contains(line) && !rest.trim_start_matches('\n').contains('\n')
+                        });
+                    if !whole_up_to_a_fragment {
                         torn.push(text);
                     }
                 }
