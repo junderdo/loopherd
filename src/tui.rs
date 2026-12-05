@@ -258,11 +258,13 @@ struct Row {
 struct Panel {
     title: Line<'static>,
     rows: Vec<Row>,
-    /// Columns a herd table needs to show its title and rows whole; 0 for the strays.
+    /// Columns the panel needs to show its title and rows whole.
     width: u16,
     /// Columns that show every column before the branch and the branch's
-    /// first [`BRANCH_SHOWN`] characters; 0 for the strays.
+    /// first [`BRANCH_SHOWN`] characters; the strays' rows whole.
     least: u16,
+    /// A herd table, not the strays.
+    table: bool,
 }
 
 impl Panel {
@@ -494,7 +496,7 @@ impl App {
         let least = panels.iter().map(|p| p.least).max().unwrap_or(0);
         let room = body.width.saturating_sub(DETAIL_BESIDE_MIN_WIDTH);
         match self.detail(now) {
-            Some(detail) if tables > 0 && least <= room => {
+            Some(detail) if panels.iter().any(|p| p.table) && least <= room => {
                 let [list, side] =
                     Layout::horizontal([Constraint::Length(tables.min(room)), Constraint::Fill(1)])
                         .areas(body);
@@ -1026,23 +1028,28 @@ impl App {
                 rows,
                 width,
                 least: width.min(least.min(u16::MAX as usize) as u16),
+                table: true,
             });
         }
         let strays = stray_lines(view);
         let mut strays = strays.lines();
         if let Some(title) = strays.next() {
-            let rows = strays
+            let title = Line::styled(format!(" {title} "), Modifier::BOLD);
+            let rows: Vec<Row> = strays
                 .zip(target..)
                 .map(|(line, target)| Row {
                     line: Line::raw(format!(" {}", line.trim_start())),
                     target: Some(target),
                 })
                 .collect();
+            let widest = rows.iter().map(|r| r.line.width() + 2).max().unwrap_or(0);
+            let width = widest.max(title.width() + 2).min(u16::MAX as usize) as u16;
             panels.push(Panel {
-                title: Line::styled(format!(" {title} "), Modifier::BOLD),
+                title,
                 rows,
-                width: 0,
-                least: 0,
+                width,
+                least: widest.min(u16::MAX as usize) as u16,
+                table: false,
             });
         }
         panels
@@ -3499,6 +3506,47 @@ max = 3
                 lines(&terminal)
             );
         }
+    }
+
+    #[test]
+    fn a_stray_row_wider_than_the_herd_tables_widens_the_list_or_stacks_the_detail() {
+        let (ledger, now) = (ledger(), Instant::now());
+        let with_stray_in = |cwd: &str| {
+            let mut stray = agent(None, "w2:p9", AgentStatus::Idle);
+            stray.cwd = Some(cwd.into());
+            herdr().with_raw_agent(stray)
+        };
+
+        // 47 columns of cwd make a 70-column stray row and a 72-column panel,
+        // within the 78 a 120-column pane leaves beside a 40-column detail.
+        let cwd = format!("/src/{}", "w".repeat(42));
+        let herdr = with_stray_in(&cwd);
+        let mut app = app(&herdr, &ledger, now);
+        press(&mut app, &[KeyCode::Char('x')], &herdr, &ledger);
+        let beside = render_at(&app, now, 120, 30);
+        let shown = lines(&beside);
+        assert!(
+            shown
+                .iter()
+                .any(|l| l.contains(&format!("w2:p9  {cwd}  poking around"))),
+            "the stray row is whole: {shown:#?}"
+        );
+        assert_eq!(pos(&beside, "╭ b ").0, 73, "{shown:#?}");
+
+        // 60 columns of cwd need an 85-column list, past those 78.
+        let cwd = format!("/src/{}", "w".repeat(55));
+        let herdr = with_stray_in(&cwd);
+        let mut app = self::app(&herdr, &ledger, now);
+        press(&mut app, &[KeyCode::Char('x')], &herdr, &ledger);
+        let stacked = render_at(&app, now, 120, 30);
+        let shown = lines(&stacked);
+        assert!(
+            shown
+                .iter()
+                .any(|l| l.contains(&format!("w2:p9  {cwd}  poking around"))),
+            "the stray row is whole: {shown:#?}"
+        );
+        assert_eq!(pos(&stacked, "╭ b ").0, 1, "{shown:#?}");
     }
 
     #[test]
