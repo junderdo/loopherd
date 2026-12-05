@@ -1124,19 +1124,37 @@ fn a_move_after_the_herd_left_the_credentials_guard_leaves_no_credentials_in_the
     }
 }
 
+/// The state letter and parent of process `pid`, while it is in /proc.
+fn state_and_parent(pid: u32) -> Option<(String, u32)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    let state = fields.next()?.to_string();
+    let parent = fields.next()?.parse().ok()?;
+    Some((state, parent))
+}
+
 /// Children of `pid` left as zombies.
 fn zombies_of(pid: u32) -> Vec<u32> {
     fs::read_dir("/proc")
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
         .filter(|child| {
-            let Ok(stat) = fs::read_to_string(format!("/proc/{child}/stat")) else {
-                return false;
-            };
-            let mut fields = stat[stat.rfind(')').unwrap() + 1..].split_whitespace();
-            let state = fields.next();
-            let parent = fields.next().and_then(|p| p.parse::<u32>().ok());
-            state == Some("Z") && parent == Some(pid)
+            state_and_parent(*child).is_some_and(|(state, parent)| state == "Z" && parent == pid)
+        })
+        .collect()
+}
+
+/// Processes other than this test with `path` open.
+fn holders_of(path: &Path) -> Vec<u32> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| *pid != std::process::id())
+        .filter(|pid| {
+            fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                fds.filter_map(Result::ok)
+                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path))
+            })
         })
         .collect()
 }
@@ -1162,14 +1180,21 @@ fn a_restart_waiter_spawned_before_a_move_is_reaped_once_it_exits() {
     let restart = world.run(Some("w1:p1"), &["restart", "--self"]);
     assert!(restart.status.success(), "{restart:?}");
     assert!(held(&File::open(&claim).unwrap()));
+    let [waiter] = holders_of(&claim)[..] else {
+        panic!(
+            "expected one waiter holding the claim, found {:?}",
+            holders_of(&claim)
+        );
+    };
 
     world.install();
     let reinstalled = file_id(&installed);
     assert_eq!(world.read_as_lead(), "served\n");
     world.wait_until_runs(reinstalled);
     fs::remove_file(&handoff).unwrap();
+    // The claim is released before the waiter finishes exiting, so wait on the process itself.
     let given_up = Instant::now() + Duration::from_secs(10);
-    while held(&File::open(&claim).unwrap()) {
+    while state_and_parent(waiter).is_some_and(|(state, _)| state != "Z") {
         assert!(Instant::now() < given_up, "the waiter never exited");
         std::thread::sleep(Duration::from_millis(50));
     }
