@@ -303,6 +303,11 @@ pub fn dock(
             }
         }
     };
+    // Checked up front: failing once the pane has left would strand it in a tab of its own.
+    target_ratio(side, share)
+        .and_then(|_| herdr.pane(target))
+        .with_context(|| format!("dock {pane_id} beside {target}"))
+        .map_err(failed(DockStep::MoveOut))?;
     // herdr won't re-dock a pane within its own tab, so it leaves through a tab of its own.
     moved(
         MoveTo::NewTab,
@@ -1246,5 +1251,70 @@ mod tests {
 
         assert!(format!("{err:#}").contains("at most half"), "{err:#}");
         assert!(herdr.plugin_panes().is_empty());
+    }
+
+    fn two_tabs() -> (FakeHerdr, String, String) {
+        let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
+        let pane = herdr.add_tab("w1", "a", Path::new("/src"), true);
+        let target = herdr.add_tab("w1", "b", Path::new("/src"), true);
+        (herdr, pane, target)
+    }
+
+    #[test]
+    fn a_dock_with_a_bad_share_fails_before_the_pane_leaves_its_tab() {
+        let (herdr, pane, target) = two_tabs();
+        let tab = herdr.pane(&pane).unwrap().tab_id;
+
+        let failed = dock(&herdr, &pane, &target, Side::Below, 1.5).unwrap_err();
+
+        assert_eq!(failed.at, DockStep::MoveOut);
+        assert!(format!("{:#}", failed.error).contains("between 0 and 1"));
+        assert_eq!(herdr.pane(&pane).unwrap().tab_id, tab);
+    }
+
+    #[test]
+    fn a_dock_beside_a_missing_target_fails_before_the_pane_leaves_its_tab() {
+        let (herdr, pane, _) = two_tabs();
+        let tab = herdr.pane(&pane).unwrap().tab_id;
+
+        let failed = dock(&herdr, &pane, "w1:gone", Side::Below, 0.4).unwrap_err();
+
+        assert_eq!(failed.at, DockStep::MoveOut);
+        assert_eq!(herdr.pane(&pane).unwrap().tab_id, tab);
+    }
+
+    #[test]
+    fn closing_the_focused_pane_focuses_one_left_in_its_tab() {
+        let (herdr, pane, _) = two_tabs();
+        let tab = herdr.pane(&pane).unwrap().tab_id;
+        let left = herdr.split(&tab, Path::new("/src"));
+        let herdr = herdr.with_live_agent(None, None, &pane);
+        herdr.focus(&pane).unwrap();
+
+        herdr.close_pane(&pane).unwrap();
+
+        assert_eq!(herdr.focused_pane().unwrap(), Some(left));
+    }
+
+    #[test]
+    fn closing_the_last_focused_pane_of_a_tab_focuses_another_tab() {
+        let (herdr, pane, target) = two_tabs();
+        let herdr = herdr.with_live_agent(None, None, &pane);
+        herdr.focus(&pane).unwrap();
+
+        herdr.close_pane(&pane).unwrap();
+
+        assert_eq!(herdr.focused_pane().unwrap(), Some(target));
+    }
+
+    #[test]
+    fn a_swap_fails_while_the_server_is_down() {
+        let (herdr, pane, target) = two_tabs();
+        herdr.set_unreachable(true);
+
+        let err = herdr.swap_into(&pane, &target).unwrap_err();
+
+        assert!(format!("{err:#}").contains("not running"), "{err:#}");
+        assert_eq!(herdr.mutations(), 0);
     }
 }
