@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 
+use crate::gate_runs::GateRun;
 use crate::ledger::{AgentRecord, Ledger, Outcome};
 use crate::report::{self, Body, Entry};
 use crate::usage::{self, Usage, Window};
@@ -19,6 +20,8 @@ pub struct Query<'a> {
     pub now: SystemTime,
     /// Where Claude keeps transcripts; `None` reads none.
     pub claude_dir: Option<&'a Path>,
+    /// The state dir whose `gates/` records each herd's gate runs; `None` reads none.
+    pub state_dir: Option<&'a Path>,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,6 +56,15 @@ pub struct Retired {
     pub tokens: Option<Usage>,
     /// `None` for a run retired before retire recorded it.
     pub outcome: Option<Outcome>,
+    /// The lead's gate runs of its head. This and the three after it are
+    /// `None` for a run that started before its herd's first recorded gate run.
+    pub gate_runs: Option<usize>,
+    /// Gate runs after its first with a new head or base.
+    pub regates: Option<usize>,
+    pub gate_secs: Option<u64>,
+    /// From each `done` to the lead's next gate start, start of a subagent
+    /// whose description names the run's PR, or merge, before any later `done`.
+    pub lead_wait_secs: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -77,6 +89,10 @@ pub struct Summary {
     /// Of the merged members whose tokens are known.
     pub in_median: Option<u64>,
     pub out_median: Option<u64>,
+    pub gate_runs_median: Option<f64>,
+    pub gate_runs_max: Option<usize>,
+    pub gate_time: Spread,
+    pub lead_wait: Spread,
 }
 
 /// Retired members by how their run ended.
@@ -135,6 +151,29 @@ pub fn stats(
     let mut herds = vec![];
     for (herd, mut records) in by_herd {
         let records_were_empty = records.is_empty();
+        let gates = query.state_dir.map(|dir| {
+            let (runs, bad) = crate::gate_runs::read(dir, &herd);
+            warnings.extend(bad);
+            runs
+        });
+        let recorded_since = gates
+            .iter()
+            .flatten()
+            .filter_map(|run| parse_time(&run.started))
+            .min();
+        let lead_runs = leads.get(&herd).map_or(&[][..], Vec::as_slice);
+        let lead_names: BTreeSet<&str> = lead_runs.iter().map(|r| r.name.as_str()).collect();
+        let mut lead_entries = vec![];
+        for name in lead_names {
+            match report::history(reports_dir, name) {
+                Ok((entries, bad)) => {
+                    warnings.extend(bad);
+                    lead_entries.extend(entries);
+                }
+                Err(e) => warnings.push(format!("{e:#}")),
+            }
+        }
+        let reviews = reviews(&lead_entries);
         records.sort_by(|a, b| (&a.created, &a.name).cmp(&(&b.created, &b.name)));
         let mut retired = vec![];
         let mut open = vec![];
@@ -192,7 +231,67 @@ pub fn stats(
                     .collect()
             });
             let dones = dones.as_deref();
+            // A run started before the record began may have gated unrecorded.
+            let covered = recorded_since.is_some_and(|since| started.is_some_and(|s| s >= since));
+            let in_life = |at: &SystemTime| {
+                started.is_none_or(|s| *at >= s)
+                    && retired_at.is_none_or(|r| *at < r + Duration::from_secs(1))
+            };
+            let own_gates: Vec<&GateRun> = match covered {
+                true => gates
+                    .iter()
+                    .flatten()
+                    .filter(|run| run.member.as_deref() == Some(record.name.as_str()))
+                    .filter(|run| parse_time(&run.started).is_some_and(|at| in_life(&at)))
+                    .collect(),
+                false => vec![],
+            };
+            let pr = life
+                .iter()
+                .flatten()
+                .rev()
+                .find_map(|(_, e)| match &e.body {
+                    Body::Done { text } => crate::github::last_pr_link(text),
+                    _ => None,
+                });
+            let merged_at = retired_at.filter(|_| record.outcome == Some(Outcome::Merged));
+            let mut actions: Vec<SystemTime> = own_gates
+                .iter()
+                .filter_map(|run| parse_time(&run.started))
+                .chain(merged_at)
+                .chain(
+                    reviews
+                        .iter()
+                        .filter(|(_, number)| pr.as_ref().is_some_and(|pr| pr.number == *number))
+                        .map(|(at, _)| *at),
+                )
+                .filter(in_life)
+                .collect();
+            actions.sort_unstable();
             retired.push(Retired {
+                gate_runs: covered.then_some(own_gates.len()),
+                regates: covered.then(|| {
+                    own_gates
+                        .windows(2)
+                        .filter(|pair| {
+                            (&pair[0].head, &pair[0].base_sha) != (&pair[1].head, &pair[1].base_sha)
+                        })
+                        .count()
+                }),
+                gate_secs: covered.then(|| {
+                    own_gates
+                        .iter()
+                        .filter_map(|run| {
+                            Some(secs_between(
+                                parse_time(&run.started)?,
+                                parse_time(&run.ended)?,
+                            ))
+                        })
+                        .sum()
+                }),
+                lead_wait_secs: dones
+                    .filter(|_| covered)
+                    .and_then(|dones| lead_wait(dones, &actions)),
                 first_done_secs: started
                     .zip(dones.and_then(<[_]>::first))
                     .map(|(s, d)| secs_between(s, *d)),
@@ -210,19 +309,11 @@ pub fn stats(
             });
         }
         let lead_overhead = query.claude_dir.and_then(|dir| {
-            let runs = leads.get(&herd).map_or(&[][..], Vec::as_slice);
-            let mut sessions: Vec<String> =
-                runs.iter().filter_map(|r| r.session_id.clone()).collect();
-            let names: BTreeSet<&str> = runs.iter().map(|r| r.name.as_str()).collect();
-            for name in names {
-                match report::history(reports_dir, name) {
-                    Ok((entries, bad)) => {
-                        warnings.extend(bad);
-                        sessions.extend(usage::sessions(&entries, None));
-                    }
-                    Err(e) => warnings.push(format!("{e:#}")),
-                }
-            }
+            let mut sessions: Vec<String> = lead_runs
+                .iter()
+                .filter_map(|r| r.session_id.clone())
+                .chain(usage::sessions(&lead_entries, None))
+                .collect();
             sessions.sort_unstable();
             sessions.dedup();
             usage::of_sessions(dir, &sessions, &query.window)
@@ -254,6 +345,40 @@ pub fn stats(
     Ok((herds, warnings))
 }
 
+/// When the lead started each subagent whose description names a PR, and its number.
+fn reviews(lead_entries: &[Entry]) -> Vec<(SystemTime, u64)> {
+    lead_entries
+        .iter()
+        .filter_map(|e| {
+            let Body::SubagentStart(subagent) = &e.body else {
+                return None;
+            };
+            let description = subagent
+                .description
+                .clone()
+                .or_else(|| crate::subagent_hook::description(subagent.meta.as_deref()?))?;
+            Some((parse_time(&e.at)?, crate::github::named_pr(&description)?))
+        })
+        .collect()
+}
+
+/// The time from each of `dones` to the first of sorted `actions` before the
+/// next; `None` when the lead acted on none of them.
+fn lead_wait(dones: &[SystemTime], actions: &[SystemTime]) -> Option<u64> {
+    let ends = dones.iter().skip(1).map(Some).chain([None]);
+    let waits: Vec<u64> = dones
+        .iter()
+        .zip(ends)
+        .filter_map(|(done, next)| {
+            let acted = actions
+                .iter()
+                .find(|at| *at >= done && next.is_none_or(|next| *at < next))?;
+            Some(secs_between(*done, *acted))
+        })
+        .collect();
+    (!waits.is_empty()).then(|| waits.iter().sum())
+}
+
 fn summarize(retired: &[&Retired]) -> Summary {
     let mut outcomes = Outcomes::default();
     for run in retired {
@@ -278,6 +403,11 @@ fn summarize(retired: &[&Retired]) -> Summary {
             max_secs: values.last().copied(),
         }
     };
+    let mut gate_runs: Vec<u64> = merged()
+        .filter_map(|r| r.gate_runs)
+        .map(|n| n as u64)
+        .collect();
+    gate_runs.sort_unstable();
     let mut rounds: Vec<u64> = merged()
         .filter_map(|r| r.rounds.filter(|&n| n > 0))
         .map(|n| n as u64)
@@ -300,6 +430,10 @@ fn summarize(retired: &[&Retired]) -> Summary {
         rounds_median: median(&rounds),
         merge_wait: spread(|r| r.merge_wait_secs),
         total: spread(|r| r.total_secs),
+        gate_runs_median: median(&gate_runs),
+        gate_runs_max: gate_runs.last().map(|&n| n as usize),
+        gate_time: spread(|r| r.gate_secs),
+        lead_wait: spread(|r| r.lead_wait_secs),
     }
 }
 
@@ -417,6 +551,10 @@ pub fn render(herds: &[Herd]) -> String {
                 "rounds",
                 "merge wait",
                 "total",
+                "gates",
+                "re-gates",
+                "gate time",
+                "lead wait",
                 "in",
                 "out",
                 "outcome",
@@ -427,9 +565,13 @@ pub fn render(herds: &[Herd]) -> String {
                     template(&r.template),
                     minute(&r.started),
                     duration(r.first_done_secs),
-                    r.rounds.map_or("-".to_string(), |n| n.to_string()),
+                    number(r.rounds),
                     duration(r.merge_wait_secs),
                     duration(r.total_secs),
+                    number(r.gate_runs),
+                    number(r.regates),
+                    duration(r.gate_secs),
+                    duration(r.lead_wait_secs),
                     count(r.tokens.as_ref().map(|t| usage::total(t).read())),
                     count(r.tokens.as_ref().map(|t| usage::total(t).output)),
                     r.outcome.as_ref().map_or("-", Outcome::as_str).to_string(),
@@ -485,6 +627,9 @@ fn summary_line(s: &Summary) -> String {
         )
     };
     let rounds = s.rounds_median.map_or("-".to_string(), |m| format!("{m}"));
+    let gates = s
+        .gate_runs_median
+        .map_or("-".to_string(), |m| format!("{m}"));
     let others = [
         ("closed", s.outcomes.closed),
         ("released", s.outcomes.released),
@@ -497,7 +642,8 @@ fn summary_line(s: &Summary) -> String {
         .map(|(label, count)| format!(", {count} {label}"))
         .collect();
     format!(
-        "{} members: {} merged{outcomes}; {}; rounds median {rounds}; {}; {}; in median {}; out median {}",
+        "{} members: {} merged{outcomes}; {}; rounds median {rounds}; {}; {}; in median {}; out median {}; \
+         gates median {gates}, max {}; {}; {}",
         s.members,
         s.outcomes.merged,
         spread("first done", &s.first_done),
@@ -505,6 +651,9 @@ fn summary_line(s: &Summary) -> String {
         spread("total", &s.total),
         count(s.in_median),
         count(s.out_median),
+        number(s.gate_runs_max),
+        spread("gate time", &s.gate_time),
+        spread("lead wait", &s.lead_wait),
     )
 }
 
@@ -553,6 +702,10 @@ fn duration(secs: Option<u64>) -> String {
         (0, _) => format!("{hours}h{minutes:02}m"),
         _ => format!("{days}d{hours:02}h"),
     }
+}
+
+fn number(n: Option<usize>) -> String {
+    n.map_or("-".to_string(), |n| n.to_string())
 }
 
 /// `950`, `12.3k` or `4.5M` tokens; `-` when unknown.

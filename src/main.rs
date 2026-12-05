@@ -9,6 +9,7 @@ mod credentials;
 mod doctor;
 mod feed;
 mod file_hook;
+mod gate_runs;
 mod github;
 mod handoff;
 mod herd;
@@ -28,6 +29,7 @@ mod notify;
 mod pane_event;
 mod pane_label;
 mod pause;
+mod permission_hook;
 mod pr_link;
 mod process;
 mod prompt;
@@ -294,7 +296,9 @@ enum Command {
     /// each outcome and gives medians and maxima over `merged` runs only,
     /// repeated per template within the herd; open members are listed apart,
     /// and a lead overhead line gives the lead's tokens within `--since` and
-    /// `--until`; the lead gets no row. To judge a template or prompt change,
+    /// `--until`; the lead gets no row. `gates`, `re-gates`, `gate time` and
+    /// `lead wait` (each `done` to the lead's next gate, PR review or merge)
+    /// come from the gate runs the lead's broker records. To judge a template or prompt change,
     /// run it over the window before and the window after. Read-only, and
     /// marks no report read.
     Stats {
@@ -481,6 +485,11 @@ enum Command {
     /// in its mailbox, for `view` and `status`. Neither wakes a watch. Outside a
     /// member's pane it records nothing. Set up by install-hook.
     SubagentHook,
+    /// Claude's PermissionRequest hook: records the member in this pane as
+    /// blocked on the tool's permission dialog, naming the tool and what it
+    /// would run, for `view`, `watch` and notifications. Outside a member's
+    /// pane it records nothing. Set up by install-hook.
+    PermissionHook,
     /// Claude's PreToolUse hook on Bash: in a lead's pane, denies a merge, install,
     /// rebase or force-push its switches leave to the human, and any
     /// `loopherd restart --force`, `pause`, `resume`, `herd set`, `herd unset`,
@@ -566,8 +575,8 @@ enum Command {
         #[arg(long, value_name = "vX.Y.Z")]
         version: Option<String>,
     },
-    /// Add loopherd's Stop, StopFailure, SessionStart, PreToolUse, UserPromptSubmit, SubagentStart
-    /// and SubagentStop hooks to Claude's user settings, calling this binary, and write the `--skill` guide as the loopherd
+    /// Add loopherd's Stop, StopFailure, SessionStart, PreToolUse, UserPromptSubmit, SubagentStart,
+    /// SubagentStop and PermissionRequest hooks to Claude's user settings, calling this binary, and write the `--skill` guide as the loopherd
     /// skill; safe to re-run. Backs the settings file up before changing it.
     InstallHook {
         /// Take loopherd's hooks and skill out instead.
@@ -1021,6 +1030,10 @@ fn main() -> ExitCode {
         Command::SubagentHook => (
             "subagent-hook",
             state().and_then(|mut a| run_subagent_hook(&mut a)),
+        ),
+        Command::PermissionHook => (
+            "permission-hook",
+            state().and_then(|a| run_permission_hook(&a)),
         ),
         Command::ToolHook => ("tool-hook", state().and_then(|a| run_tool_hook(&a))),
         Command::FileHook => ("file-hook", run_file_hook()),
@@ -1524,6 +1537,7 @@ fn run_stats(
         window,
         now: SystemTime::now(),
         claude_dir: claude_dir.as_deref(),
+        state_dir: Some(authority.state_dir()),
     };
     require_known(ledger, herd.as_deref())?;
     let (herds, warnings) = stats::stats(ledger, &authority.reports_dir(), &query)?;
@@ -1798,6 +1812,7 @@ fn run_op(
         procs: &process::ProcFs,
         claude_dir: install_hook::claude_dir().ok(),
         caller: broker::Caller {
+            requested: None,
             pane: own_pane(),
             socket: socket_from_env(),
             lineage: own_lineage(),
@@ -2656,6 +2671,31 @@ fn run_subagent_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
         &input,
         SystemTime::now(),
         &live_session,
+    )?;
+    Ok(0)
+}
+
+fn run_permission_hook(authority: &EmbeddedAuthority) -> Result<i32> {
+    let Some(pane) = own_pane() else {
+        return Ok(0);
+    };
+    let mut input = vec![];
+    std::io::stdin()
+        .read_to_end(&mut input)
+        .context("read hook input")?;
+    let socket = socket_from_env();
+    let reports = authority.reports_dir();
+    let pane = subagent_hook::Pane {
+        id: &pane,
+        lineage: &own_lineage(),
+        socket: socket.as_deref(),
+    };
+    permission_hook::permission_hook(
+        authority.ledger(),
+        &reports,
+        &pane,
+        &input,
+        SystemTime::now(),
     )?;
     Ok(0)
 }

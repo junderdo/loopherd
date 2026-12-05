@@ -3701,6 +3701,7 @@ mod tests {
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
+                requested: None,
                 pane: None,
                 socket: None,
                 lineage: vec![],

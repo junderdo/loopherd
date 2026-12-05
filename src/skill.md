@@ -101,10 +101,12 @@ Init never launches an agent.
 1. **Feed.** Keep the `loopherd` on PATH current, since members call it for
    `loopherd report` and Claude calls it from its hooks. `loopherd
    install-hook` adds the Stop, StopFailure, SessionStart, PreToolUse,
-   UserPromptSubmit, SubagentStart and SubagentStop hooks to Claude's user settings (backed up first;
-   re-running changes nothing) and installs this skill in
+   UserPromptSubmit, SubagentStart, SubagentStop and PermissionRequest hooks to Claude's user
+   settings (backed up first; re-running changes nothing) and installs this skill in
    `~/.agents/skills/loopherd`, linked from `~/.claude/skills/loopherd`. `watch` needs the
-   first three, not the last four. Running Claude sessions pick up a newly added hook without
+   first three, not the last five. The PermissionRequest hook records why a member is
+   blocked (`permission: <tool> <command or path>`), which `view`, the `blocked` watch line
+   and notification show. Running Claude sessions pick up a newly added hook without
    a restart. Then `loopherd feed <herd> --dry-run` and, if it reads right,
    `loopherd feed <herd>`. The herd file (`<herd>.toml` in
    `$LOOPHERD_CONFIG_DIR/herds`, else `${XDG_CONFIG_HOME:-~/.config}/loopherd/herds`) turns each task its
@@ -202,7 +204,7 @@ Init never launches an agent.
    | `<herd> out of work` | The herd isn't paused, claimable is 0, its `backlog` lists nothing unready (or it has none), and no worker is open. A lead's watch prints it for its herd; the shepherd's, every 60s, for each unled herd with a herd file it reads. Once per streak: it prints again only after claimable or unready rises above 0 or a worker opens, even one that opened and retired while no watch ran. The shepherd's doesn't repeat what a retired lead's watch already said. A paused herd prints none and keeps its streak. A lead reports it (see Lead); the shepherd tells the human, who pauses the herd or files and approves work. |
    | `<member> interrupted` | Lead's watch only: the feed running the worker's `after_merge` died before noting it. Feed, which notes it, then read the note. |
    | `<member> stalled  paused 47m: 1 shell` | In its 60s round, a lead's watch for its workers, and the shepherd's for leads and members of unled herds: the member's last stop was paused (a lead's own running watch doesn't count) (with what it left in flight), nothing came from it since, and herdr has shown it idle for its herd's `stalled_after` (default 30m). Once per streak: a new stop, report, or herdr showing it busy ends the streak, and a later stall prints again. `status` shows it as `stalled <n>m`. Read its pane (`loopherd read <member>`); if the shell or task it waits on is hung, `loopherd tell` it to drop that and carry on (D152). |
-   | `<member> blocked` | A dialog only the human answers: tell them. loopherd never answers it. |
+   | `<member> blocked  permission: Bash rm …` | A dialog only the human answers: tell them, with the reason when the line has one (the tool and what it would run, redacted). loopherd never answers it. `view`'s detail shows the reason, or the pane's last lines when there is none. |
    | `<member> gone` | Its pane exited or closed, its tab or workspace closed with it inside, or it had no agent for two polls in a row after this watch saw it live. A `gone` recorded when a tab or workspace closed, and then retracted because the member's pane had moved out of it, prints nothing; `reports --all` shows it followed by `moved`. |
    | `<lead> no broker` | Your own watch only: an unretired lead on your herdr has had no broker running for two polls in a row (one is a start or `broker-restart` gap), so its `feed`, `status` and `report` fail and it can't even ask. Once per streak: it prints again only after its broker runs again. Run `loopherd broker-restart <lead>`, which starts one when none runs. |
    | `<herd> drained` | Lead's watch only: your herd is paused and has no open (non-retired) worker. A member of an attended or `slot = false` template is no worker here, nor for `no workers open`, `out of work` or `all drained` (D116), but while a `slot = false` one may still work (as `all drained` says) it holds both drained lines off; an attended one only until its `gone` line prints (D140). Stop every background shell and Monitor you started (TaskStop each). Write your handoff and report `--kind handoff`, then report done, and stop without restarting: no `loopherd restart --self`, and don't re-arm. If your Stop hook then asks for a handoff, it has moved that one to `prev.md` (it predates your report): write it again and report `--kind handoff`, then end your turn, still without `restart --self`. After `loopherd resume`, the shepherd restarts you onto it. |
@@ -566,7 +568,7 @@ of arguments for spaces), each placeholder (`{herd}`, `{member}`, `{kind}`,
 `{text}`) filled within its own argument, never through a shell. `{text}`
 is the question's first non-blank line, cut to 200 characters with token-like words
 and URL passwords `[redacted]` (best-effort: a secret in an unknown shape
-gets through), `blocked`, `no broker`, or a merge alert's PR. Each send runs detached
+gets through), `blocked` (`blocked: <reason>` when the permission hook recorded one), `no broker`, or a merge alert's PR. Each send runs detached
 within 30s; a failing one leaves a `note` in the member's mailbox, once until it next succeeds.
 `loopherd herds` reports a broken table, which sends nothing, and warns of
 an enabled one with `herdr = false`, no `command` and no `pane_label`.
@@ -626,7 +628,7 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   changing nothing: each loopherd hook in Claude's settings (a missing
   Stop, StopFailure, SessionStart or PreToolUse hook fails; a missing
   UserPromptSubmit hook fails while `[notify] pane_label` is on, else
-  warns; a missing SubagentStart or SubagentStop hook warns), hooks calling a binary other than the `loopherd` on PATH
+  warns; a missing SubagentStart, SubagentStop or PermissionRequest hook warns), hooks calling a binary other than the `loopherd` on PATH
   (fails), running a binary other than PATH's (warns), herdr unreachable
   on its socket, silent for 5s, or older than 0.9.5 (fails). The loopherd
   herdr plugin missing, disabled, or at another version than loopherd
@@ -694,7 +696,11 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   `retired` for `loopherd retire`, with or without `--close`, and `-` for a
   run retired before outcomes were recorded. The medians and maxima cover
   only `merged` runs; the summary counts the other outcomes apart, and each
-  template's line does the same for its runs. `--herd`,
+  template's line does the same for its runs. `gates`, `re-gates` (a run
+  with a new head or base), `gate time` and `lead wait` (from each `done` to
+  the lead's next gate start, start of a subagent whose description names
+  the PR, or merge) separate lead time from worker time, from each herd's
+  recorded gate runs; `-` for a run started before its herd's first (D219). `--herd`,
   `--since <date or time>` (started on or after), `--until <date or time>`
   (started before; an `--until` at or before `--since` is refused; a date
   means midnight UTC, so `--until` excludes that day),

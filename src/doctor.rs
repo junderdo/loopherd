@@ -1465,8 +1465,9 @@ fn hook_checks(install: &Install) -> Vec<Check> {
                 (true, "UserPromptSubmit") if !install.pane_label => {
                     warning(&name, format!("not in {settings}"), install_hook.clone())
                 }
-                // Without them view and status list no running subagents; watch is unaffected.
-                (true, "SubagentStart" | "SubagentStop") => {
+                // Without them view and status list no running subagents, and no
+                // block's reason; watch is unaffected.
+                (true, "SubagentStart" | "SubagentStop" | "PermissionRequest") => {
                     warning(&name, format!("not in {settings}"), install_hook.clone())
                 }
                 (true, _) => failure(&name, format!("not in {settings}"), install_hook.clone()),
@@ -1936,7 +1937,7 @@ mod tests {
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
 
-    const EVENTS: [(&str, &str); 7] = [
+    const EVENTS: [(&str, &str); 8] = [
         ("Stop", "stop-hook"),
         ("StopFailure", "stop-hook"),
         ("SessionStart", "session-hook"),
@@ -1944,6 +1945,7 @@ mod tests {
         ("UserPromptSubmit", "prompt-hook"),
         ("SubagentStart", "subagent-hook"),
         ("SubagentStop", "subagent-hook"),
+        ("PermissionRequest", "permission-hook"),
     ];
 
     struct Machine {
@@ -2067,7 +2069,7 @@ mod tests {
         }
     }
 
-    const ALL: [&str; 7] = [
+    const ALL: [&str; 8] = [
         "Stop",
         "StopFailure",
         "SessionStart",
@@ -2075,6 +2077,7 @@ mod tests {
         "UserPromptSubmit",
         "SubagentStart",
         "SubagentStop",
+        "PermissionRequest",
     ];
 
     fn herdr() -> FakeHerdr {
@@ -2095,7 +2098,7 @@ mod tests {
         let m = machine(&ALL);
         assert_eq!(
             run(&m, &herdr()),
-            ("doctor: 19 ok, 0 warnings, 0 failures\n".into(), 0)
+            ("doctor: 20 ok, 0 warnings, 0 failures\n".into(), 0)
         );
     }
 
@@ -2316,7 +2319,7 @@ mod tests {
                 out,
                 format!(
                     "failure {missing} hook: not in {}; fix: loopherd install-hook\n\
-                     doctor: 18 ok, 0 warnings, 1 failures\n",
+                     doctor: 19 ok, 0 warnings, 1 failures\n",
                     m.install.settings.display()
                 ),
             );
@@ -2330,14 +2333,14 @@ mod tests {
 
     #[test]
     fn a_missing_subagent_hook_warns_naming_install_hook() {
-        for missing in ["SubagentStart", "SubagentStop"] {
+        for missing in ["SubagentStart", "SubagentStop", "PermissionRequest"] {
             let m = machine(&without(missing));
             let (out, code) = run(&m, &herdr());
             assert_eq!(
                 out,
                 format!(
                     "warning {missing} hook: not in {}; fix: loopherd install-hook\n\
-                     doctor: 18 ok, 1 warnings, 0 failures\n",
+                     doctor: 19 ok, 1 warnings, 0 failures\n",
                     m.install.settings.display()
                 ),
             );
@@ -2358,7 +2361,7 @@ mod tests {
         assert_eq!(
             run(&m, &herdr()),
             (
-                format!("warning {line}{self_restart}doctor: 18 ok, 2 warnings, 0 failures\n"),
+                format!("warning {line}{self_restart}doctor: 19 ok, 2 warnings, 0 failures\n"),
                 0
             )
         );
@@ -2366,7 +2369,7 @@ mod tests {
         assert_eq!(
             run(&m, &herdr()),
             (
-                format!("failure {line}{self_restart}doctor: 18 ok, 1 warnings, 1 failures\n"),
+                format!("failure {line}{self_restart}doctor: 19 ok, 1 warnings, 1 failures\n"),
                 1
             )
         );
@@ -2392,7 +2395,7 @@ mod tests {
         m.install.settings = m.dir.path().join("absent.json");
         let (out, code) = run(&m, &herdr());
         assert!(
-            out.ends_with("doctor: 12 ok, 4 warnings, 4 failures\n"),
+            out.ends_with("doctor: 12 ok, 5 warnings, 4 failures\n"),
             "{out}"
         );
         assert_eq!(code, 1);
@@ -2437,7 +2440,7 @@ mod tests {
             format!(
                 "failure hook binary: hooks call {}, not the loopherd on PATH ({}); \
                  fix: loopherd install-hook\n\
-                 doctor: 18 ok, 0 warnings, 1 failures\n",
+                 doctor: 19 ok, 0 warnings, 1 failures\n",
                 old.display(),
                 path_exe.display()
             )
@@ -2459,7 +2462,7 @@ mod tests {
                  fix: put {running_dir} before {stale_dir} on PATH, then '{running}' install-hook\n\
                  warning running binary: this is {running}, not the loopherd on PATH ({stale}); \
                  fix: run the loopherd on PATH\n\
-                 doctor: 17 ok, 1 warnings, 1 failures\n",
+                 doctor: 18 ok, 1 warnings, 1 failures\n",
                 running = running.display(),
                 stale = stale.display(),
                 running_dir = running.parent().unwrap().display(),
@@ -2495,7 +2498,7 @@ mod tests {
             format!(
                 "warning running binary: this is {}, not the loopherd on PATH ({}); \
                  fix: run the loopherd on PATH\n\
-                 doctor: 18 ok, 1 warnings, 0 failures\n",
+                 doctor: 19 ok, 1 warnings, 0 failures\n",
                 dev.display(),
                 m.install.on_path.as_ref().unwrap().display()
             )
@@ -2513,7 +2516,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         m.install.on_path = Some(link);
         assert_eq!(run(&m, &herdr()).1, 0);
-        assert!(run(&m, &herdr()).0.starts_with("doctor: 19 ok"));
+        assert!(run(&m, &herdr()).0.starts_with("doctor: 20 ok"));
     }
 
     #[test]
@@ -2525,7 +2528,7 @@ mod tests {
         assert_eq!(
             out,
             "failure herdr: no herdr server answers on /run/fake/herdr.sock; fix: herdr\n\
-             doctor: 16 ok, 0 warnings, 1 failures\n"
+             doctor: 17 ok, 0 warnings, 1 failures\n"
         );
         assert_eq!(code, 1);
     }
@@ -2550,7 +2553,7 @@ mod tests {
                     format!(
                         "failure herdr version: {version} is older than {MIN_HERDR}; \
                          fix: upgrade herdr to {MIN_HERDR} or later and restart its server\n\
-                         doctor: 18 ok, 0 warnings, 1 failures\n"
+                         doctor: 19 ok, 0 warnings, 1 failures\n"
                     )
                 ),
             }
@@ -2575,6 +2578,7 @@ mod tests {
                  ok UserPromptSubmit hook: in {settings}\n\
                  ok SubagentStart hook: in {settings}\n\
                  ok SubagentStop hook: in {settings}\n\
+                 ok PermissionRequest hook: in {settings}\n\
                  ok hook binary: hooks call {exe}\n\
                  ok skill: {dir}/skills/loopherd links to {dir}/.agents/skills/loopherd/SKILL.md\n\
                  ok running binary: {exe}\n\
@@ -2587,7 +2591,7 @@ mod tests {
                  ok lead defaults: set in {config}\n\
                  ok context limits: set in {config}\n\
                  ok ledger: 0 entries\n\
-                 doctor: 19 ok, 0 warnings, 0 failures\n"
+                 doctor: 20 ok, 0 warnings, 0 failures\n"
             )
         );
     }
@@ -2599,9 +2603,9 @@ mod tests {
         let data: Value = serde_json::from_str(&json(&checks)).unwrap();
         assert_eq!(
             (&data["ok"], &data["warnings"], &data["failures"]),
-            (&json!(18), &json!(2), &json!(0))
+            (&json!(19), &json!(2), &json!(0))
         );
-        assert_eq!(data["checks"].as_array().unwrap().len(), 20);
+        assert_eq!(data["checks"].as_array().unwrap().len(), 21);
         assert_eq!(
             data["checks"][4],
             json!({
@@ -2656,7 +2660,7 @@ mod tests {
             out,
             format!(
                 "failure Stop hook: not in {}; fix: loopherd install-hook\n\
-                 doctor: 18 ok, 0 warnings, 1 failures\n",
+                 doctor: 19 ok, 0 warnings, 1 failures\n",
                 m.install.settings.display()
             )
         );
@@ -2704,7 +2708,7 @@ mod tests {
                 "warning herdr plugin: loopherd's herdr plugin isn't installed, so its \
                  actions, popups and event hooks are unavailable; \
                  fix: herdr plugin install junderdo/loopherd/herdr-plugin\n\
-                 doctor: 18 ok, 1 warnings, 0 failures\n"
+                 doctor: 19 ok, 1 warnings, 0 failures\n"
                     .into(),
                 0
             )
@@ -2719,7 +2723,7 @@ mod tests {
                 "warning herdr plugin: loopherd's herdr plugin is disabled, so its \
                  actions, popups and event hooks are unavailable; \
                  fix: herdr plugin enable loopherd\n\
-                 doctor: 18 ok, 1 warnings, 0 failures\n"
+                 doctor: 19 ok, 1 warnings, 0 failures\n"
                     .into(),
                 0
             )
@@ -2734,7 +2738,7 @@ mod tests {
             format!(
                 "warning herdr plugin: plugin 0.0.1 differs from loopherd {VERSION}; \
                  fix: herdr plugin update loopherd\n\
-                 doctor: 18 ok, 1 warnings, 0 failures\n"
+                 doctor: 19 ok, 1 warnings, 0 failures\n"
             )
         );
         assert_eq!(code, 0);
@@ -2757,7 +2761,7 @@ mod tests {
                 format!(
                     "warning herdr plugin: plugin 999.0.0 differs from loopherd {VERSION}; \
                      fix: update loopherd to 999.0.0\n\
-                     doctor: 18 ok, 1 warnings, 0 failures\n"
+                     doctor: 19 ok, 1 warnings, 0 failures\n"
                 )
             );
             assert_eq!(code, 0);
@@ -2898,7 +2902,7 @@ mod tests {
                 format!(
                     "warning lead defaults: unset in {config}; fix: loopherd setup\n\
                      warning context limits: unset in {config}; fix: loopherd setup\n\
-                     doctor: 17 ok, 2 warnings, 0 failures\n"
+                     doctor: 18 ok, 2 warnings, 0 failures\n"
                 ),
                 0
             )
@@ -5131,7 +5135,7 @@ mod tests {
             (
                 "warning member gone: no live agent matches it (pane w1:p2) on /run/fake/herdr.sock; \
                  fix: loopherd revive --name gone, or loopherd retire gone\n\
-                 doctor: 20 ok, 1 warnings, 0 failures\n"
+                 doctor: 21 ok, 1 warnings, 0 failures\n"
                     .into(),
                 0
             )
@@ -5179,7 +5183,7 @@ mod tests {
     fn strays_are_not_reported() {
         let m = machine(&ALL);
         let herdr = herdr().with_live_agent(Some("stray"), None, "w1:p9");
-        assert_eq!(run(&m, &herdr).0, "doctor: 19 ok, 0 warnings, 0 failures\n");
+        assert_eq!(run(&m, &herdr).0, "doctor: 20 ok, 0 warnings, 0 failures\n");
     }
 
     #[test]
@@ -5243,7 +5247,7 @@ mod tests {
             (
                 "warning config and state: not checked: HOME is not set; \
                  fix: set HOME\n\
-                 doctor: 14 ok, 1 warnings, 0 failures\n"
+                 doctor: 15 ok, 1 warnings, 0 failures\n"
                     .into(),
                 0
             )

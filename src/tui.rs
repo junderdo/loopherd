@@ -113,7 +113,8 @@ pub fn serve(
                 now: SystemTime::now(),
             };
             let read = read(herdr, ledger, &dirs.pauses, options, Some(&subagents)).map(|read| {
-                let mail = Mail::read(&dirs.mailboxes, &read.view);
+                let mut mail = Mail::read(&dirs.mailboxes, &read.view);
+                mail.read_tails(herdr, &read.view);
                 let outlines = Outlines::read(&dirs.herds, &read.view);
                 let heads = branch_heads(ledger);
                 let gates = Gates::read(&dirs.herds, &read.view, &heads, SystemTime::now());
@@ -1209,26 +1210,10 @@ fn reviews<'a>(members: &'a [Member], mail: &Mail) -> Reviews<'a> {
         .filter(|m| m.lead)
         .flat_map(|lead| &lead.subagents)
         .filter_map(|subagent| {
-            let number = named_pr(subagent.description.as_deref()?)?;
+            let number = crate::github::named_pr(subagent.description.as_deref()?)?;
             Some((subagent.id.as_str(), (*prs.get(&number)?)?))
         })
         .collect()
-}
-
-/// The number after the first `PR` that stands as its own word, then
-/// optional spaces and `#`, any case.
-fn named_pr(description: &str) -> Option<u64> {
-    let lower = description.to_ascii_lowercase();
-    lower.match_indices("pr").find_map(|(at, _)| {
-        let word_start = !lower[..at].ends_with(|c: char| c.is_alphanumeric());
-        let rest = lower[at + 2..].trim_start_matches(' ');
-        let rest = rest.strip_prefix('#').unwrap_or(rest);
-        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        match word_start {
-            true => rest[..digits].parse().ok(),
-            false => None,
-        }
-    })
 }
 
 /// `   ↳ reviewer  Review PR 325  4m`, under its member's name.
@@ -2470,6 +2455,48 @@ max = 3
         };
         assert!(!underlined(x));
         assert!((x + 3..x + 3 + 31).all(underlined));
+    }
+
+    #[test]
+    fn a_blocked_members_detail_shows_its_recorded_reason_under_its_status() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        herdr.set_screen("w1:pb", "Do you want to proceed?\n");
+        let reason = "permission: Bash rm wt/.claude/settings.local.json";
+        crate::pane_event::record_block_reason(mail.path(), "b", reason, SystemTime::now())
+            .unwrap();
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let shown = pane_text(&render_at(&app, now, 120, 24), "b");
+
+        assert_eq!(shown[1], reason, "{shown:#?}");
+        assert!(!shown.iter().any(|l| l.contains("proceed")), "{shown:#?}");
+    }
+
+    #[test]
+    fn a_blocked_members_detail_without_a_reason_shows_its_panes_last_lines() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        let screen: String = (1..=9).map(|n| format!("line {n}\n")).collect();
+        herdr.set_screen(
+            "w1:pb",
+            &format!("{screen}Do you trust this folder?\n\n\n\n"),
+        );
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let shown = pane_text(&render_at(&app, now, 120, 24), "b");
+
+        assert_eq!(
+            shown[1..6],
+            [
+                "line 6",
+                "line 7",
+                "line 8",
+                "line 9",
+                "Do you trust this folder?"
+            ],
+            "{shown:#?}"
+        );
     }
 
     #[test]
@@ -4679,7 +4706,12 @@ max = 3
             session: None,
             meta: None,
         };
-        post_at(mail.path(), "a", "2026-11-16T10:05:00Z", Body::Blocked {});
+        post_at(
+            mail.path(),
+            "a",
+            "2026-11-16T10:05:00Z",
+            Body::Blocked { reason: None },
+        );
         post_at(
             mail.path(),
             "a",
@@ -4700,7 +4732,12 @@ max = 3
     fn the_ticker_names_herdrs_blocked_and_gone() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let mail = quiet_mail(&ledger);
-        post_at(mail.path(), "a", "2026-11-16T10:05:00Z", Body::Blocked {});
+        post_at(
+            mail.path(),
+            "a",
+            "2026-11-16T10:05:00Z",
+            Body::Blocked { reason: None },
+        );
         post_at(
             mail.path(),
             "c",

@@ -23,6 +23,35 @@ pub struct Pr {
     pub url: String,
 }
 
+/// The last `http(s)://…/pull/<n>` link in `text`: in a `done` report an
+/// earlier link is more often a PR it built on than one it opened.
+pub fn last_pr_link(text: &str) -> Option<Pr> {
+    text.split_whitespace().rev().find_map(|word| {
+        let start = word.find("https://").or_else(|| word.find("http://"))?;
+        let (before, after) = word[start..].split_once("/pull/")?;
+        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let number = after[..digits].parse().ok()?;
+        let url = format!("{before}/pull/{number}");
+        Some(Pr { number, url })
+    })
+}
+
+/// The number after the first `PR` that stands as its own word, then
+/// optional spaces and `#`, any case.
+pub fn named_pr(description: &str) -> Option<u64> {
+    let lower = description.to_ascii_lowercase();
+    lower.match_indices("pr").find_map(|(at, _)| {
+        let word_start = !lower[..at].ends_with(|c: char| c.is_alphanumeric());
+        let rest = lower[at + 2..].trim_start_matches(' ');
+        let rest = rest.strip_prefix('#').unwrap_or(rest);
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        match word_start {
+            true => rest[..digits].parse().ok(),
+            false => None,
+        }
+    })
+}
+
 /// A pull request merged into the default branch, with its head branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Merged {

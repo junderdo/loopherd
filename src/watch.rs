@@ -487,11 +487,13 @@ pub fn watch(
             let was = last.get(&own.name).copied();
             if own.status == AgentStatus::Blocked && was.is_some_and(|w| w != AgentStatus::Blocked)
             {
+                let (entries, _) = crate::report::history(dir, &own.name).unwrap_or_default();
+                let reason = crate::pane_event::block_reason(dir, &own.name, &entries);
                 events.push(Waiting {
                     herd: None,
                     member: own.name.clone(),
                     kind: notify::Kind::Blocked,
-                    text: String::new(),
+                    text: reason.unwrap_or_default().to_string(),
                     at: None,
                 });
             }
@@ -520,7 +522,9 @@ pub fn watch(
             }
         }
         for member in members.iter().chain(&own) {
-            if !matches!(member.status, AgentStatus::Blocked | AgentStatus::Unknown) {
+            if !matches!(member.status, AgentStatus::Blocked | AgentStatus::Unknown)
+                && !crate::pane_event::dialog_pending(dir, &member.name, SystemTime::now())
+            {
                 marks.unblocked(dir, &member.name)?;
             }
         }
@@ -1792,7 +1796,7 @@ fn stop_wakes(mailbox: &Mailbox) -> Vec<String> {
             Body::Note { .. }
             | Body::Gate { .. }
             | Body::Answered {}
-            | Body::Blocked {}
+            | Body::Blocked { .. }
             | Body::Gone { .. }
             | Body::Moved {}
             | Body::Usage { .. }
@@ -1822,23 +1826,36 @@ fn stop_wakes(mailbox: &Mailbox) -> Vec<String> {
 }
 
 /// A wake line for each unread `gone` no `moved` retracts, and unless
-/// `quiet`, one for any unread `blocked`, which also waits on the human.
+/// `quiet`, one for any unread `blocked`, which also waits on the human,
+/// carrying the newest one's reason.
 fn herdr_wakes(
     mailbox: &Mailbox,
     quiet: bool,
     lines: &mut Vec<String>,
     waiting: &mut Vec<Waiting>,
 ) {
+    let unread = &mailbox.entries[mailbox.unread.min(mailbox.entries.len())..];
+    let reason = unread
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            Body::Blocked { reason } => Some(reason.as_deref()),
+            _ => None,
+        })
+        .flatten();
     let mut blocked = quiet;
     for (i, entry) in mailbox.entries.iter().enumerate().skip(mailbox.unread) {
         match entry.body {
-            Body::Blocked {} if !std::mem::replace(&mut blocked, true) => {
-                lines.push(format!("{} {}", mailbox.name, line::BLOCKED));
+            Body::Blocked { .. } if !std::mem::replace(&mut blocked, true) => {
+                lines.push(match reason {
+                    Some(reason) => format!("{} {}  {reason}", mailbox.name, line::BLOCKED),
+                    None => format!("{} {}", mailbox.name, line::BLOCKED),
+                });
                 waiting.push(Waiting {
                     herd: None,
                     member: mailbox.name.clone(),
                     kind: notify::Kind::Blocked,
-                    text: String::new(),
+                    text: reason.unwrap_or_default().to_string(),
                     at: None,
                 });
             }
@@ -3081,6 +3098,35 @@ mod tests {
     }
 
     #[test]
+    fn a_leads_own_block_is_sent_with_the_reason_its_permission_hook_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr) = quiet_led_world();
+        let notifier = Notifier::with_command(dir.path(), "['n', '{member}', '{text}']");
+        let reason = "permission: Bash git push";
+        let blocks = |poll| {
+            if poll == 1 {
+                crate::pane_event::record_block_reason(
+                    dir.path(),
+                    "lead-cards",
+                    reason,
+                    SystemTime::now(),
+                )
+                .unwrap();
+                herdr.set_status("lead-cards", AgentStatus::Blocked);
+            }
+        };
+
+        notifier.lead(&herdr, &ledger, &mut steps(blocks));
+
+        assert_eq!(
+            notifier.sent(),
+            [["n", "lead-cards", "blocked: permission: Bash git push"]
+                .map(String::from)
+                .to_vec()]
+        );
+    }
+
+    #[test]
     fn a_lead_going_blocked_is_sent_once_by_both_watches_and_again_once_unblocked() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr) = quiet_led_world();
@@ -3235,6 +3281,82 @@ mod tests {
             run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})),
             None
         );
+    }
+
+    #[test]
+    fn a_block_the_permission_hook_recorded_wakes_the_watch_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        let reason = "permission: Bash rm x";
+
+        crate::pane_event::record_block_reason(dir.path(), "lh-1", reason, SystemTime::now())
+            .unwrap();
+        blocked_hook(&ledger, dir.path(), "w9:p1");
+
+        let wake = watch(
+            &herdr,
+            &ledger,
+            dir.path(),
+            &ONCE,
+            &mut steps(|_| {}),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            waiting(&wake),
+            [(None, "lh-1", notify::Kind::Blocked, reason, false)]
+        );
+        assert_eq!(printed(wake), ["lh-1 blocked  permission: Bash rm x"]);
+    }
+
+    #[test]
+    fn a_reason_recorded_before_herdr_sees_the_block_survives_a_poll_that_reads_it_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Working);
+        let reason = "permission: Bash rm x";
+        crate::pane_event::record_block_reason(dir.path(), "lh-1", reason, SystemTime::now())
+            .unwrap();
+
+        let first = run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        blocked_hook(&ledger, dir.path(), "w9:p1");
+
+        assert_eq!(first.unwrap(), ["lh-1 blocked  permission: Bash rm x"]);
+        let (entries, _) = crate::report::history(dir.path(), "lh-1").unwrap();
+        assert_eq!(
+            crate::pane_event::block_reason(dir.path(), "lh-1", &entries),
+            Some(reason)
+        );
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})),
+            None
+        );
+    }
+
+    #[test]
+    fn the_watch_line_takes_the_newest_blocks_reason_not_an_older_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        crate::pane_event::record_block_reason(
+            dir.path(),
+            "lh-1",
+            "permission: A",
+            SystemTime::now(),
+        )
+        .unwrap();
+        crate::notify::forget_block(dir.path(), "lh-1").unwrap();
+        blocked_hook(&ledger, dir.path(), "w9:p1");
+
+        let wake = run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
+
+        assert_eq!(wake.unwrap(), ["lh-1 blocked"]);
     }
 
     #[test]

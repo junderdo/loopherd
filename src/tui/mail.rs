@@ -6,13 +6,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::herd_view::{Member, View};
-use crate::herdr::AgentStatus;
-use crate::pane_event::retracted;
+use crate::herdr::{AgentStatus, Herdr};
+use crate::pane_event::{block_reason, retracted};
 use crate::report::{Body, Entry, history};
 
 #[derive(Debug, Default)]
 pub struct Mail {
     boxes: BTreeMap<String, Vec<Entry>>,
+    /// Why each blocked member is blocked, as far as the read could tell.
+    blocks: BTreeMap<String, Why>,
     /// A line per mailbox that is missing, unreadable or has bad lines; an
     /// unreadable one names the file and its fix.
     pub warnings: Vec<String>,
@@ -48,6 +50,12 @@ impl Mail {
                             bad.len()
                         ));
                     }
+                    if member.status == AgentStatus::Blocked
+                        && let Some(reason) = block_reason(dir, name, &entries)
+                    {
+                        mail.blocks
+                            .insert(name.clone(), Why::Reason(reason.to_string()));
+                    }
                     mail.boxes.insert(name.clone(), entries);
                 }
                 Err(e) => {
@@ -64,6 +72,32 @@ impl Mail {
             }
         }
         mail
+    }
+
+    /// Reads the last lines of each blocked member's pane that has no
+    /// recorded reason, once per read rather than every frame.
+    pub fn read_tails(&mut self, herdr: &dyn Herdr, view: &View) {
+        for member in active(view).filter(|m| m.status == AgentStatus::Blocked) {
+            if self.blocks.contains_key(&member.name) {
+                continue;
+            }
+            // Read more than shown: a dialog pads the pane's bottom with blank lines.
+            let Ok(text) = herdr.recent_text(&member.pane, TAIL_LINES * 8) else {
+                continue;
+            };
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            let tail = lines.split_off(lines.len().saturating_sub(TAIL_LINES));
+            if !tail.is_empty() {
+                self.blocks.insert(member.name.clone(), Why::Tail(tail));
+            }
+        }
+    }
+
+    pub fn why_blocked(&self, name: &str) -> Option<&Why> {
+        self.blocks.get(name)
     }
 
     /// Its newest report and its newest stop.
@@ -84,7 +118,7 @@ impl Mail {
             Body::Done { text } => Some(text),
             _ => None,
         })?;
-        text.split_whitespace().rev().find_map(pr_link)
+        crate::github::last_pr_link(text)
     }
 
     /// The context use and limit its newest stop recorded, unless a
@@ -147,22 +181,19 @@ impl Mail {
     }
 }
 
+/// How many of a blocked pane's last lines the detail shows when no reason
+/// was recorded.
+const TAIL_LINES: usize = 5;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Pr {
-    pub number: u64,
-    pub url: String,
+pub enum Why {
+    /// What the permission hook recorded.
+    Reason(String),
+    /// The pane's last lines, for a block no hook saw.
+    Tail(Vec<String>),
 }
 
-/// `word`'s `http(s)://…/pull/<n>` link, less anything after the number.
-fn pr_link(word: &str) -> Option<Pr> {
-    let start = word.find("https://").or_else(|| word.find("http://"))?;
-    let link = &word[start..];
-    let (before, after) = link.split_once("/pull/")?;
-    let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let number = after[..digits].parse().ok()?;
-    let url = format!("{before}/pull/{number}");
-    Some(Pr { number, url })
-}
+pub use crate::github::Pr;
 
 fn unreadable(name: &str, path: &Path, e: &anyhow::Error) -> String {
     let path = path.display();

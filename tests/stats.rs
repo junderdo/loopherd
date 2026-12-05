@@ -200,6 +200,10 @@ fn a_retired_member_gets_a_row_of_its_flow() {
             "5h00m",
             "-",
             "-",
+            "-",
+            "-",
+            "-",
+            "-",
             "merged"
         ],
         "{out}"
@@ -391,6 +395,7 @@ fn json_gives_the_same_data() {
             "name": "lh-1", "template": "card", "started": "2026-11-01T00:00:00Z",
             "first_done_secs": 7200, "rounds": 2, "merge_wait_secs": 3600,
             "total_secs": 18000, "tokens": null, "outcome": "merged",
+            "gate_runs": null, "regates": null, "gate_secs": null, "lead_wait_secs": null,
         })
     );
     assert_eq!(herd["summary"]["members"], 1);
@@ -570,6 +575,7 @@ fn a_member_without_a_done_keeps_its_row_but_not_the_rounds_median() {
             "name": "lh-2", "template": "card", "started": "2026-11-02T00:00:00Z",
             "first_done_secs": null, "rounds": 0, "merge_wait_secs": null,
             "total_secs": 3600, "tokens": null, "outcome": "merged",
+            "gate_runs": null, "regates": null, "gate_secs": null, "lead_wait_secs": null,
         })
     );
     assert_eq!(herd["summary"]["rounds_median"], 1.0);
@@ -729,6 +735,10 @@ fn an_unreadable_mailbox_warns_and_its_row_keeps_the_ledger_columns() {
             "5h00m",
             "-",
             "-",
+            "-",
+            "-",
+            "-",
+            "-",
             "merged"
         ]
     );
@@ -743,6 +753,10 @@ fn an_unreadable_mailbox_warns_and_its_row_keeps_the_ledger_columns() {
             "-",
             "-",
             "3h00m",
+            "-",
+            "-",
+            "-",
+            "-",
             "-",
             "-",
             "merged"
@@ -1029,16 +1043,16 @@ fn the_table_shows_in_and_out_and_the_summary_their_medians() {
         ["in", "out", "outcome"],
         "{out}"
     );
-    assert_eq!(row("lh-1")[8..10], ["1.0k", "50"], "{out}");
-    assert_eq!(row("lh-2")[8..10], ["2.5M", "3.0k"], "{out}");
-    assert_eq!(row("lh-3")[8..10], ["-", "-"], "{out}");
+    assert_eq!(row("lh-1")[12..14], ["1.0k", "50"], "{out}");
+    assert_eq!(row("lh-2")[12..14], ["2.5M", "3.0k"], "{out}");
+    assert_eq!(row("lh-3")[12..14], ["-", "-"], "{out}");
     assert_eq!(
         row("lh-4")[5..],
         ["3", "7"],
         "open members show theirs: {out}"
     );
     assert!(
-        out.contains("; in median 1.3M; out median 1.5k\n"),
+        out.contains("; in median 1.3M; out median 1.5k; "),
         "lh-3's unknown tokens are left out: {out}"
     );
 }
@@ -1522,6 +1536,9 @@ fn medians_and_maxima_cover_only_merged_runs_and_the_summary_counts_the_rest_apa
             "merge_wait": {"median_secs": 7200, "max_secs": 10800},
             "total": {"median_secs": 10800, "max_secs": 14400},
             "in_median": 20, "out_median": 200,
+            "gate_runs_median": null, "gate_runs_max": null,
+            "gate_time": {"median_secs": null, "max_secs": null},
+            "lead_wait": {"median_secs": null, "max_secs": null},
         })
     );
 }
@@ -1667,14 +1684,17 @@ fn each_herd_also_gets_a_summary_per_template_over_its_merged_runs() {
             "  summary: 3 members: 2 merged, 1 closed; \
              first done median 1h15m, max 2h00m; rounds median 1.5; \
              merge wait median 45m, max 1h00m; total median 3h00m, max 5h00m; \
-             in median -; out median -\n\
+             in median -; out median -; gates median -, max -; \
+             gate time median -, max -; lead wait median -, max -\n\
              \x20 template card: 2 members: 1 merged, 1 closed; \
              first done median 2h00m, max 2h00m; \
              rounds median 2; merge wait median 1h00m, max 1h00m; \
-             total median 5h00m, max 5h00m; in median -; out median -\n\
+             total median 5h00m, max 5h00m; in median -; out median -; gates median -, max -; \
+             gate time median -, max -; lead wait median -, max -\n\
              \x20 template quick: 1 members: 1 merged; first done median 30m, max 30m; \
              rounds median 1; merge wait median 30m, max 30m; \
-             total median 1h00m, max 1h00m; in median -; out median -\n\
+             total median 1h00m, max 1h00m; in median -; out median -; gates median -, max -; \
+             gate time median -, max -; lead wait median -, max -\n\
              \x20 lead overhead:"
         ),
         "{out}"
@@ -1705,6 +1725,9 @@ fn each_herd_also_gets_a_summary_per_template_over_its_merged_runs() {
             "total": {"median_secs": 3_600, "max_secs": 3_600},
             "in_median": null,
             "out_median": null,
+            "gate_runs_median": null, "gate_runs_max": null,
+            "gate_time": {"median_secs": null, "max_secs": null},
+            "lead_wait": {"median_secs": null, "max_secs": null},
         })
     );
 }
@@ -1747,5 +1770,351 @@ fn runs_without_a_template_are_summarized_as_a_dash() {
     assert_eq!(
         json["herds"][0]["templates"][0]["template"],
         serde_json::Value::Null
+    );
+}
+
+fn gate_run(
+    member: Option<&str>,
+    head: &str,
+    base_sha: &str,
+    times: [&str; 3],
+) -> serde_json::Value {
+    let [queued, started, ended] = times;
+    serde_json::json!({
+        "member": member, "head": head, "base": "origin/main", "base_sha": base_sha,
+        "queued": queued, "started": started, "ended": ended, "outcome": "pass",
+    })
+}
+
+/// `runs` after one at 2026-11-01 00:00 of no member's, so the record
+/// covers every run started from then on.
+fn write_gate_runs(state: &Path, herd: &str, runs: &[serde_json::Value]) {
+    let dir = state.join("loopherd/gates");
+    fs::create_dir_all(&dir).unwrap();
+    let first = gate_run(
+        None,
+        "000",
+        "b0",
+        [
+            "2026-11-01T00:00:00Z",
+            "2026-11-01T00:00:00Z",
+            "2026-11-01T00:01:00Z",
+        ],
+    );
+    let lines: String = [first]
+        .iter()
+        .chain(runs)
+        .map(|r| format!("{r}\n"))
+        .collect();
+    fs::write(dir.join(format!("{herd}.jsonl")), lines).unwrap();
+}
+
+/// lh-1 reported done twice; the lead gated it 20m after the first and
+/// 15m after the second, against a moved base, then merged it.
+fn one_gated_member(state: &Path) {
+    write_ledger(
+        state,
+        &[Member::new("lh-1", "2026-11-01T09:00:00Z").retired("2026-11-01T12:00:00Z")],
+    );
+    write_mailbox(
+        state,
+        "lh-1",
+        &[
+            ("2026-11-01T10:00:00Z", "done"),
+            ("2026-11-01T11:00:00Z", "done"),
+        ],
+    );
+    write_gate_runs(
+        state,
+        "h",
+        &[
+            gate_run(
+                Some("lh-1"),
+                "aaa",
+                "b1",
+                [
+                    "2026-11-01T10:10:00Z",
+                    "2026-11-01T10:20:00Z",
+                    "2026-11-01T10:30:00Z",
+                ],
+            ),
+            gate_run(
+                None,
+                "ccc",
+                "b1",
+                [
+                    "2026-11-01T10:40:00Z",
+                    "2026-11-01T10:40:00Z",
+                    "2026-11-01T10:55:00Z",
+                ],
+            ),
+            gate_run(
+                Some("lh-1"),
+                "aaa",
+                "b2",
+                [
+                    "2026-11-01T11:15:00Z",
+                    "2026-11-01T11:15:00Z",
+                    "2026-11-01T11:25:00Z",
+                ],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_gated_member_counts_its_gate_runs_re_gates_gate_time_and_lead_wait() {
+    let state = tempfile::tempdir().unwrap();
+    one_gated_member(state.path());
+
+    let json = json(state.path(), &[]);
+
+    let row = &json["herds"][0]["retired"][0];
+    assert_eq!(
+        [
+            &row["gate_runs"],
+            &row["regates"],
+            &row["gate_secs"],
+            &row["lead_wait_secs"]
+        ],
+        [
+            &serde_json::json!(2),
+            &serde_json::json!(1),
+            &serde_json::json!(1200),
+            &serde_json::json!(2100)
+        ],
+        "{row}"
+    );
+}
+
+#[test]
+fn the_table_shows_the_gate_columns_and_the_summary_their_medians_and_maxima() {
+    let state = tempfile::tempdir().unwrap();
+    one_gated_member(state.path());
+
+    let out = stdout(&run(state.path(), &[]));
+
+    let header = out.lines().find(|l| l.contains("member")).unwrap();
+    assert!(
+        header.contains("merge wait  total  gates  re-gates  gate time  lead wait  in"),
+        "{out}"
+    );
+    let row = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("lh-1"))
+        .unwrap();
+    let cells: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!(cells[8..12], ["2", "1", "20m", "35m"], "{out}");
+    assert!(
+        out.contains("; gates median 2, max 2; gate time median 20m, max 20m; lead wait median 35m, max 35m\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_re_run_of_the_same_head_and_base_is_not_a_re_gate() {
+    let state = tempfile::tempdir().unwrap();
+    one_gated_member(state.path());
+    write_gate_runs(
+        state.path(),
+        "h",
+        &[
+            gate_run(
+                Some("lh-1"),
+                "aaa",
+                "b1",
+                [
+                    "2026-11-01T10:10:00Z",
+                    "2026-11-01T10:20:00Z",
+                    "2026-11-01T10:30:00Z",
+                ],
+            ),
+            gate_run(
+                Some("lh-1"),
+                "aaa",
+                "b1",
+                [
+                    "2026-11-01T10:40:00Z",
+                    "2026-11-01T10:40:00Z",
+                    "2026-11-01T10:50:00Z",
+                ],
+            ),
+        ],
+    );
+
+    let json = json(state.path(), &[]);
+
+    let row = &json["herds"][0]["retired"][0];
+    assert_eq!(
+        [&row["gate_runs"], &row["regates"]],
+        [&serde_json::json!(2), &serde_json::json!(0)],
+        "{row}"
+    );
+}
+
+#[test]
+fn the_lead_starting_a_review_of_the_member_s_pr_ends_its_wait_and_merge_ends_the_last() {
+    let state = tempfile::tempdir().unwrap();
+    write_ledger(
+        state.path(),
+        &[
+            Member::new("lead-h", "2026-11-01T08:00:00Z").lead(),
+            Member::new("lh-1", "2026-11-01T09:00:00Z").retired("2026-11-01T12:00:00Z"),
+        ],
+    );
+    let done = |at: &str| serde_json::json!({"at": at, "kind": "done", "text": "https://github.com/o/r/pull/7"});
+    append_entries(
+        state.path(),
+        "lh-1",
+        &[done("2026-11-01T10:00:00Z"), done("2026-11-01T11:00:00Z")],
+    );
+    let review = |at: &str, id: &str, description: &str| {
+        serde_json::json!({
+            "at": at, "kind": "subagent-start", "id": id, "type": "reviewer",
+            "description": description,
+        })
+    };
+    append_entries(
+        state.path(),
+        "lead-h",
+        &[
+            review("2026-11-01T10:05:00Z", "a1", "Review PR 6"),
+            review("2026-11-01T10:12:00Z", "a2", "Review PR #7"),
+        ],
+    );
+    write_gate_runs(
+        state.path(),
+        "h",
+        &[gate_run(
+            Some("lh-0"),
+            "ccc",
+            "b1",
+            [
+                "2026-11-01T08:00:00Z",
+                "2026-11-01T08:00:00Z",
+                "2026-11-01T08:05:00Z",
+            ],
+        )],
+    );
+
+    let json = json(state.path(), &[]);
+
+    let row = &json["herds"][0]["retired"][0];
+    assert_eq!(row["lead_wait_secs"], 12 * 60 + 60 * 60, "{row}");
+    assert_eq!(
+        [&row["gate_runs"], &row["gate_secs"]],
+        [&serde_json::json!(0), &serde_json::json!(0)]
+    );
+}
+
+#[test]
+fn a_herd_with_no_gate_record_or_a_run_started_before_its_first_shows_dashes() {
+    let state = tempfile::tempdir().unwrap();
+    one_retired_member(state.path());
+
+    let unrecorded = json(state.path(), &[]);
+    let first_recorded = gate_run(
+        Some("lh-1"),
+        "aaa",
+        "b1",
+        [
+            "2026-11-01T03:00:00Z",
+            "2026-11-01T03:00:00Z",
+            "2026-11-01T03:05:00Z",
+        ],
+    );
+    fs::create_dir_all(state.path().join("loopherd/gates")).unwrap();
+    fs::write(
+        state.path().join("loopherd/gates/h.jsonl"),
+        format!("{first_recorded}\n"),
+    )
+    .unwrap();
+    let older = json(state.path(), &[]);
+
+    for json in [unrecorded, older] {
+        let row = &json["herds"][0]["retired"][0];
+        for column in ["gate_runs", "regates", "gate_secs", "lead_wait_secs"] {
+            assert_eq!(row[column], serde_json::Value::Null, "{column} in {row}");
+        }
+        assert_eq!(
+            json["herds"][0]["summary"]["lead_wait"],
+            serde_json::json!({"median_secs": null, "max_secs": null})
+        );
+    }
+}
+
+#[test]
+fn a_reused_name_counts_only_the_gates_and_lead_actions_of_its_own_life() {
+    let state = tempfile::tempdir().unwrap();
+    let earlier = Member::new("lh-1", "2026-11-01T09:00:00Z")
+        .ended("2026-11-01T10:30:00Z", Some("released"))
+        .json();
+    let mut ledger = Member::new("lh-1", "2026-11-02T09:00:00Z")
+        .retired("2026-11-02T12:00:00Z")
+        .json();
+    ledger["earlier"] = serde_json::json!([earlier]);
+    fs::create_dir_all(state.path().join("loopherd")).unwrap();
+    fs::write(
+        state.path().join("loopherd/ledger.json"),
+        serde_json::json!({ "lh-1": ledger }).to_string(),
+    )
+    .unwrap();
+    write_mailbox(
+        state.path(),
+        "lh-1",
+        &[
+            ("2026-11-01T10:00:00Z", "done"),
+            ("2026-11-02T10:00:00Z", "done"),
+        ],
+    );
+    write_gate_runs(
+        state.path(),
+        "h",
+        &[
+            gate_run(
+                Some("lh-1"),
+                "aaa",
+                "b1",
+                [
+                    "2026-11-02T10:30:00Z",
+                    "2026-11-02T10:30:00Z",
+                    "2026-11-02T10:40:00Z",
+                ],
+            ),
+            gate_run(
+                Some("lh-1"),
+                "bbb",
+                "b1",
+                [
+                    "2026-11-02T11:00:00Z",
+                    "2026-11-02T11:00:00Z",
+                    "2026-11-02T11:10:00Z",
+                ],
+            ),
+        ],
+    );
+
+    let json = json(state.path(), &[]);
+
+    let rows: Vec<_> = json["herds"][0]["retired"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            serde_json::json!([
+                r["gate_runs"],
+                r["regates"],
+                r["gate_secs"],
+                r["lead_wait_secs"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            serde_json::json!([0, 0, 0, null]),
+            serde_json::json!([2, 1, 1200, 1800]),
+        ],
+        "the released life's done was never acted on before it retired"
     );
 }
