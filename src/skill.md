@@ -379,6 +379,10 @@ The plan, in order.
 What would bite whoever picks this up.
 ```
 
+A next step names the work and the runbook's procedure for it ("grill
+<task> per the runbook's Grilling section"), not a skill or method of its
+own. Where a handoff and the runbook disagree, the runbook wins.
+
 **Restart** whoever's `handoff` line you read: a lead restarts its own
 workers, and the shepherd restarts workers of unled herds and members in no
 herd. A lead restarts itself (below): after its `handoff` and `finished`
@@ -531,8 +535,10 @@ In a fresh session, given that resume (naming the `prev.md` path) or the
 pasted line, run `loopherd --skill`, read the handoff at the path it names
 (or `prev.md` beside it, if a resume already moved it there),
 `loopherd status` and `loopherd reports --all --tail 40` (for a fuller
-history, `--since <time>` or plain `--all`), then re-arm your watch and
-carry on from its next steps.
+history, `--since <time>` or plain `--all`), then re-arm your watch,
+read this project's shepherd runbook (`docs/agents/shepherd.md` unless
+its AGENTS.md says otherwise), and carry on from its next steps, each by
+the runbook's procedure: where they disagree, the runbook wins.
 
 ### Notifying the human
 

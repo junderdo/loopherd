@@ -640,6 +640,34 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_shepherd_reads_the_runbook_before_the_handoffs_next_steps() {
+        let own = section("\n### Your own handoff\n", "\n### Notifying the human\n");
+        let resume = &own[own.find("In a fresh session").expect(&own)..];
+        let runbook = resume
+            .find("read this project's shepherd runbook")
+            .expect(resume);
+        let next_steps = resume.find("carry on from its next steps").expect(resume);
+        assert!(runbook < next_steps, "{resume}");
+        assert!(resume.contains("the runbook wins"), "{resume}");
+    }
+
+    #[test]
+    fn a_handoffs_next_step_names_the_work_and_the_runbooks_procedure_not_a_method() {
+        let handoffs = section("\n### Handoffs\n", "**Restart**");
+        for rule in [
+            "names the work and the runbook's procedure for it",
+            "grill <task> per the runbook's Grilling section",
+            "not a skill or method of its own",
+            "Where a handoff and the runbook disagree, the runbook wins",
+        ] {
+            assert!(
+                handoffs.contains(rule),
+                "Handoffs misses {rule:?}: {handoffs}"
+            );
+        }
+    }
+
+    #[test]
     fn a_leads_handoff_stops_every_background_shell_not_only_its_watch() {
         let handoffs = section("\n### Handoffs\n", "\n### Your own handoff\n");
         let own = section("- **Your own handoff.**", "- **Your checkout**");

@@ -222,6 +222,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D213](decisions/D213.md) | Amends D181. Claude's hand-back note is one line and a `[SYSTEM NOTIFICATION …]` preamble's body must be Claude's preamble sentences, so human text after the note or inside the preamble still answers a wait (LH-687). |
 | [D214](decisions/D214.md) | Amends D126 and D174. The installer's read-only `claude` and `herdr plugin list` calls share one wrapper: `timeout -k 5 10` (plain `timeout 10` where `timeout` rejects `-k`, as BusyBox before 1.35 does), stdin from `/dev/null`, under `setsid` where it exists (LH-688). |
 | [D215](decisions/D215.md) | The view shows each member's PR (`#<n>` column from the last `…/pull/<n>` link in its latest `done` report; full URL and worktree in the detail, WORKTREE off the list), names the member a lead subagent describing `PR <n>` reviews, and marks that member `· reviewer running` (LH-760). |
+| [D216](decisions/D216.md) | A resumed shepherd reads the project's shepherd runbook before its handoff's next steps; a next step names the work and the runbook's procedure for it, not a skill, and the runbook wins over the handoff (LH-719). |
 
 ## Emerging model
 

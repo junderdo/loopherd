@@ -470,6 +470,12 @@ mod tests {
         let moved = state.path().join("handoffs/shepherd/prev.md");
         assert!(prompt.contains("resuming after your handoff"), "{prompt}");
         assert!(prompt.contains(&moved.display().to_string()), "{prompt}");
+        let runbook = prompt
+            .find("read this project's shepherd runbook")
+            .expect(&prompt);
+        let next_steps = prompt.find("the handoff's next steps").expect(&prompt);
+        assert!(runbook < next_steps, "{prompt}");
+        assert!(prompt.contains("the runbook wins"), "{prompt}");
         assert!(!handoff.exists() && moved.exists());
         assert!(started_prompt(state.path()).contains("Shepherd section"));
     }

@@ -334,7 +334,10 @@ fn resume_from_moved_handoff(state: &Path, written: SystemTime) -> Result<String
         "You are the loopherd shepherd, resuming after your handoff. Run `loopherd --skill`, \
          read your handoff at {} (written {}), run `loopherd status` and \
          `loopherd reports --all --tail 40` (for a fuller history, `--since <time>` or plain \
-         `--all`), re-arm your watch, and continue from the handoff's next steps.{warning}",
+         `--all`), re-arm your watch, read this project's shepherd runbook \
+         (`docs/agents/shepherd.md` unless its AGENTS.md says otherwise), and continue from \
+         the handoff's next steps, following the runbook's procedure for each; where they \
+         disagree, the runbook wins.{warning}",
         read.display(),
         humantime::format_rfc3339_seconds(written),
     ))
