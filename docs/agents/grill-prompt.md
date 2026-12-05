@@ -76,7 +76,9 @@ done
 
 On ERROR, `gh` failed five reads in a row (an expired or missing junderdo
 token, revoked auth, `gh` off PATH): tell the human, with `gh`'s errors from
-the loop's output, and close nothing out until they say it's fixed.
+the loop's output, and close nothing out until they say it's fixed. When they do, start the
+same loop again in the background, so a later merge still wakes you and you
+close out on your own.
 If the human says it merged first, check with the same `gh pr view` instead.
 On CLOSED, tell the human the PR closed unmerged and close nothing out. On
 MERGED:
