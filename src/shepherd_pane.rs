@@ -783,6 +783,7 @@ mod tests {
             Dock {
                 pane: "w1:p1".into(),
                 target: view.clone(),
+                tab: "w1:t1".into(),
                 side: Side::Below,
                 share: 600,
             }
