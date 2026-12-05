@@ -2184,8 +2184,12 @@ pub fn reexec(
     use std::os::unix::process::CommandExt;
     let probed = FileId::of(exe);
     let checked = probe(exe, lead);
+    // A missing file isn't a change to follow, as there is nothing to probe next.
+    let Some(now) = FileId::of(exe) else {
+        return anyhow!("{} vanished during its startup check", exe.display());
+    };
     // Compared first: a check that failed judged a file no longer installed.
-    let Some(file) = probed.filter(|&file| FileId::of(exe) == Some(file)) else {
+    let Some(file) = probed.filter(|&file| now == file) else {
         return ChangedDuringCheck(exe.to_path_buf()).into();
     };
     if let Err(e) = checked {

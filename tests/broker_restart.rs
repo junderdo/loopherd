@@ -937,6 +937,41 @@ fn an_install_replaced_while_its_check_fails_is_followed_without_a_note() {
 }
 
 #[test]
+fn an_install_that_vanishes_during_its_check_is_noted() {
+    let world = World::new();
+    let installed = world.install();
+    let _broker = world.broker_from(&installed);
+    world.wait_until_runs(file_id(&installed));
+    let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
+    let vanishing = world.root.path().join("vanishing");
+    executable(
+        &vanishing,
+        format!(
+            "#!/bin/sh\n\
+             rm {installed}\n\
+             exec {dev_build} \"$@\"\n",
+            dev_build = dev_build.display(),
+            installed = installed.display(),
+        ),
+    );
+
+    world.install_from(&vanishing);
+    wait_for_a_note(&world);
+
+    let notes = notes(&world);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains(&format!(
+            "{} vanished during its startup check",
+            installed.display()
+        )),
+        "{}",
+        notes[0]
+    );
+    assert_eq!(world.read_as_lead(), "served\n");
+}
+
+#[test]
 fn an_install_that_cant_serve_the_leads_config_is_noted_and_the_old_broker_serves_on() {
     let world = World::new();
     let installed = world.install();
