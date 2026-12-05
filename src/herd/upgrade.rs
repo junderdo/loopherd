@@ -381,6 +381,17 @@ fn place_inline(doc: &mut DocumentMut, anchored: &Anchored) {
     }
 }
 
+/// Says why a yes wrote nothing to `file`, found changed under the lock.
+fn not_applied(out: &mut dyn Write, file: &Path, has: bool) -> Result<()> {
+    let why = if has {
+        "already has this change"
+    } else {
+        "changed and no longer takes it"
+    };
+    writeln!(out, "Not applied: {} {why}.", file.display())?;
+    Ok(())
+}
+
 /// `path` as it reads now and with `anchored` placed; none when it can't be.
 fn placed_in_file(path: &Path, anchored: &Anchored) -> Result<Option<(String, String)>> {
     let was = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -583,33 +594,32 @@ fn upgrade_herd(
                         Change::Herd(_) => {
                             // Worked out again under the lock, so a hand edit
                             // made while the offer waited is kept.
+                            let mut has = false;
                             let applied = edit(paths, herd, |doc| match state(migration, doc) {
                                 State::Pending(Change::Herd(change)) => {
                                     backups.take(&file)?;
                                     change(doc);
                                     Ok(true)
                                 }
+                                State::Current => {
+                                    has = true;
+                                    Ok(false)
+                                }
                                 _ => Ok(false),
                             })?;
                             if !applied {
-                                writeln!(
-                                    out,
-                                    "Not applied: {} changed and no longer takes it.",
-                                    file.display()
-                                )?;
+                                not_applied(out, &file, has)?;
                             }
                         }
                         Change::Prompt { path, anchored } => {
-                            match placed_in_file(&path, anchored)? {
-                                Some((_, now)) => {
+                            let was = fs::read_to_string(&path)
+                                .with_context(|| format!("read {}", path.display()))?;
+                            match anchored.place(&was) {
+                                Placed::Edited(now) => {
                                     backups.take(&path)?;
                                     replace(&path, &now)?;
                                 }
-                                None => writeln!(
-                                    out,
-                                    "Not applied: {} changed and no longer takes it.",
-                                    path.display()
-                                )?,
+                                placed => not_applied(out, &path, placed == Placed::Has)?,
                             }
                         }
                     }
@@ -1269,8 +1279,23 @@ merge = false # the human merges
             render: &render,
             local_tracker: &|_| Some(false),
         };
-        upgrade(&paths, Some("h"), how, &mut vec![]).unwrap();
+        let mut out = vec![];
+        upgrade(&paths, Some("h"), how, &mut out).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.ends_with(&format!(
+                "Apply? [Y/n] Not applied: {} already has this change.\n",
+                file.display()
+            )),
+            "{printed}"
+        );
         assert_eq!(text(&paths), set_by_hand);
+        let names: Vec<_> = fs::read_dir(&paths.herds)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        assert_eq!(names, ["h.toml"]);
     }
 
     fn upgraded(paths: &Paths, herd: Option<&str>) -> Result<String> {
@@ -1881,6 +1906,41 @@ merge = false # the human merges
             answered(&paths, Some("h"), "", &[]),
             "herd h is up to date\n"
         );
+    }
+
+    #[test]
+    fn a_yes_to_a_prompt_file_changed_by_hand_while_the_offer_waited_writes_nothing() {
+        let (_dir, paths) = led_by_file(&old_lead_prompt());
+        let file = paths.herds.join("h-lead.md");
+        let mut input = Meanwhile {
+            meanwhile: Some(|| fs::write(&file, init_lead_prompt()).unwrap()),
+            answer: b"y\n",
+        };
+        let how = Upgrade {
+            running_leads: &BTreeSet::new(),
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: Some(&mut input),
+            render: &render,
+            local_tracker: &|_| Some(false),
+        };
+        let mut out = vec![];
+        upgrade(&paths, Some("h"), how, &mut out).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.ends_with(&format!(
+                "Apply? [Y/n] Not applied: {} already has this change.\n",
+                file.display()
+            )),
+            "{printed}"
+        );
+        assert_eq!(lead_prompt_text(&paths), init_lead_prompt());
+        let mut names: Vec<_> = fs::read_dir(&paths.herds)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["h-lead.md", "h.toml"]);
     }
 
     #[test]
