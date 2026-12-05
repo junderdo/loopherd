@@ -212,7 +212,12 @@ fn worker_sandbox_check(paths: &Paths, worker: &AgentRecord) -> Option<Check> {
 
 /// A worker under a `lead-*` name whose kept `.lead.json` revive would resume
 /// it as. `add` refuses such names now; a bare `spawn` still takes one.
-fn lead_named_worker_check(paths: &Paths, name: &str) -> Option<Check> {
+fn lead_named_worker_check(
+    paths: &Paths,
+    worker: &AgentRecord,
+    here: Option<&Path>,
+) -> Option<Check> {
+    let name = &worker.name;
     let why = match crate::sandbox::Lead::kept(paths, name) {
         Ok(None) => return None,
         Ok(Some(_)) => format!(
@@ -225,16 +230,29 @@ fn lead_named_worker_check(paths: &Paths, name: &str) -> Option<Check> {
         ),
     };
     // A bare `spawn` keeps no member file, so retire has none to remove.
-    let files_go = match crate::worker_sandbox::member_file(paths, name).is_file() {
-        true => ", whose sandbox files go once its tab is closed,",
-        false => "",
+    let has_files = crate::worker_sandbox::member_file(paths, name).is_file();
+    let retire = match &worker.socket {
+        Some(there) if elsewhere(here, worker) => {
+            let files_go = match has_files {
+                true => {
+                    ", since only that herdr sees its tab close and lets retire remove its \
+                     sandbox files,"
+                }
+                false => "",
+            };
+            format!("{name} in herdr session {}{files_go}", there.display())
+        }
+        _ => match has_files {
+            true => format!("{name}, whose sandbox files go once its tab is closed,"),
+            false => name.to_string(),
+        },
     };
     Some(warning(
         &format!("worker {name}"),
         why,
         format!(
-            "quit its Claude, run loopherd retire --close {name}{files_go} and start it again \
-             under another name"
+            "quit its Claude, run loopherd retire --close {retire} and start it again under \
+             another name"
         ),
     ))
 }
@@ -1075,7 +1093,7 @@ fn state_checks(
         members
             .iter()
             .filter(|r| !r.retired && !r.may_be_lead() && r.name.starts_with("lead-"))
-            .filter_map(|worker| lead_named_worker_check(&setup.paths, &worker.name)),
+            .filter_map(|worker| lead_named_worker_check(&setup.paths, worker, here)),
     );
     checks.extend(named_files);
     checks.extend(
@@ -1913,7 +1931,7 @@ pub fn exit_code(checks: &[Check]) -> i32 {
 mod tests {
     use super::*;
     use crate::herdr::Plugin;
-    use crate::herdr::fake::FakeHerdr;
+    use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
     use crate::ledger::AgentRecord;
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
@@ -4032,6 +4050,68 @@ mod tests {
                  would resume as lead lead-x from the kept lead-x.lead.json; fix: quit its \
                  Claude, run loopherd retire --close lead-x, whose sandbox files go once its \
                  tab is closed, and start it again under another name",
+            ]
+        );
+    }
+
+    /// The `worker lead-*` lead-name warnings for a template worker `lead-x`
+    /// with a member file and a bare spawn `lead-w`, each recorded on `socket`.
+    fn lead_named_worker_warnings(socket: Option<&str>) -> Vec<String> {
+        let m = machine(&ALL);
+        let dir = m.paths().config_dir().join("sandbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["lead-w", "lead-x"] {
+            std::fs::write(
+                dir.join(format!("{name}.lead.json")),
+                r#"{"herd":"x","args":[]}"#,
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("lead-x.member.json"),
+            r#"{"herd":"h","template":"t","args":[]}"#,
+        )
+        .unwrap();
+        let spawned = member("lead-w", "h", "w1:p4", socket);
+        let mut worker = member("lead-x", "h", "w1:p2", socket);
+        worker.template = Some("t".into());
+        m.ledger(&[spawned, worker]);
+        problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.starts_with("warning worker lead-") && p.contains("under a lead's name"))
+            .collect()
+    }
+
+    #[test]
+    fn a_lead_named_worker_on_this_herdr_names_a_plain_retire() {
+        assert_eq!(
+            lead_named_worker_warnings(Some(FAKE_SOCKET)),
+            [
+                "warning worker lead-w: lead-w is a worker under a lead's name, which revive \
+                 would resume as lead lead-w from the kept lead-w.lead.json; fix: quit its \
+                 Claude, run loopherd retire --close lead-w and start it again under another name",
+                "warning worker lead-x: lead-x is a worker under a lead's name, which revive \
+                 would resume as lead lead-x from the kept lead-x.lead.json; fix: quit its \
+                 Claude, run loopherd retire --close lead-x, whose sandbox files go once its \
+                 tab is closed, and start it again under another name",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lead_named_worker_on_another_herdr_names_retiring_it_there() {
+        assert_eq!(
+            lead_named_worker_warnings(Some("/run/other.sock")),
+            [
+                "warning worker lead-w: lead-w is a worker under a lead's name, which revive \
+                 would resume as lead lead-w from the kept lead-w.lead.json; fix: quit its \
+                 Claude, run loopherd retire --close lead-w in herdr session /run/other.sock and \
+                 start it again under another name",
+                "warning worker lead-x: lead-x is a worker under a lead's name, which revive \
+                 would resume as lead lead-x from the kept lead-x.lead.json; fix: quit its \
+                 Claude, run loopherd retire --close lead-x in herdr session /run/other.sock, \
+                 since only that herdr sees its tab close and lets retire remove its sandbox \
+                 files, and start it again under another name",
             ]
         );
     }
