@@ -583,6 +583,10 @@ pub(crate) mod testing {
             .env(HELPERS_HOME, home)
             .env_remove("GIT_CONFIG_GLOBAL")
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            // Without a count git ignores every GIT_CONFIG_KEY_n/VALUE_n pair.
+            .env_remove("GIT_CONFIG_COUNT")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
