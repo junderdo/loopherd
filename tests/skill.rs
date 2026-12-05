@@ -916,7 +916,7 @@ fn install_hook_names_every_hook_it_installs_and_removes() {
     let home = tempfile::tempdir().unwrap();
     let settings = home.path().join("settings.json");
     let settings = settings.to_str().unwrap();
-    let every = "Stop, StopFailure, SessionStart, PreToolUse, UserPromptSubmit, SubagentStart and SubagentStop hooks";
+    let every = "Stop, StopFailure, SessionStart, PreToolUse, UserPromptSubmit, SubagentStart, SubagentStop and PermissionRequest hooks";
 
     let installed = stdout(&loopherd(
         home.path(),

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
@@ -200,12 +200,62 @@ pub fn record_blocked(dir: &Path, name: &str, now: SystemTime) -> Result<bool> {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("create {}", mark.display())),
     }
-    if let Err(e) = report::append(dir, name, &Entry::new(now, Body::Blocked {})) {
+    if let Err(e) = report::append(dir, name, &Entry::new(now, Body::Blocked { reason: None })) {
         // Unmarked, the next blocked event or poll records it again.
         let _ = fs::remove_file(&mark);
         return Err(e);
     }
     Ok(true)
+}
+
+/// Appends a `blocked` entry with `reason` to `name`'s mailbox, even when its
+/// current block already has one, and marks the block recorded so herdr's
+/// sighting of it adds no bare entry after the reason.
+pub fn record_block_reason(dir: &Path, name: &str, reason: &str, now: SystemTime) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let mark = dir.join(format!("{name}.{BLOCK_RECORDED}"));
+    let marked = match OpenOptions::new().write(true).create_new(true).open(&mark) {
+        Ok(_) => true,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e).with_context(|| format!("create {}", mark.display())),
+    };
+    let reason = Some(reason.to_string());
+    if let Err(e) = report::append(dir, name, &Entry::new(now, Body::Blocked { reason })) {
+        if marked {
+            let _ = fs::remove_file(&mark);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The reason `name` is blocked, as `entries` (its mailbox) last recorded it
+/// for the block still marked in `dir`.
+pub fn block_reason<'a>(dir: &Path, name: &str, entries: &'a [Entry]) -> Option<&'a str> {
+    if !dir.join(format!("{name}.{BLOCK_RECORDED}")).exists() {
+        return None;
+    }
+    entries.iter().rev().find_map(|e| match &e.body {
+        Body::Blocked { reason } => Some(reason.as_deref()),
+        _ => None,
+    })?
+}
+
+/// How long after the permission hook records a reason a watch that reads
+/// the member not blocked keeps its block marks: the hook runs before the
+/// dialog shows, so herdr can still read it working.
+const DIALOG_GRACE: Duration = Duration::from_secs(15);
+
+/// Whether `name`'s block was just recorded with a reason, so herdr may not
+/// show it blocked yet.
+pub fn dialog_pending(dir: &Path, name: &str, now: SystemTime) -> bool {
+    let mark = dir.join(format!("{name}.{BLOCK_RECORDED}"));
+    let fresh = fs::metadata(&mark)
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| now.duration_since(at).unwrap_or_default() < DIALOG_GRACE);
+    fresh
+        && report::history(dir, name)
+            .is_ok_and(|(entries, _)| block_reason(dir, name, &entries).is_some())
 }
 
 /// Appends a `gone` entry to `name`'s mailbox, holding `closed` when its
@@ -280,7 +330,7 @@ fn gone_or_alive(body: &Body) -> bool {
     match body {
         Body::Start { .. }
         | Body::Stop(_)
-        | Body::Blocked {}
+        | Body::Blocked { .. }
         | Body::Done { .. }
         | Body::Question { .. }
         | Body::Handoff { .. }
@@ -549,5 +599,53 @@ mod tests {
 
         assert!(recorded);
         assert_eq!(kinds(dir.path()), [r#""gone""#, r#""moved""#, r#""gone""#]);
+    }
+
+    fn status_changed(ledger: &mut MemLedger, dir: &Path, status: &str) {
+        let json = format!(
+            r#"{{"event":"pane_agent_status_changed","data":{{"pane_id":"w1:p1","agent_status":"{status}"}}}}"#
+        );
+        let event = "pane.agent_status_changed";
+        let socket = Some(Path::new(SOCKET));
+        event_hook(
+            ledger,
+            dir,
+            event,
+            &json,
+            socket,
+            SystemTime::now(),
+            &no_shell,
+        )
+        .unwrap();
+    }
+
+    fn reason_now(dir: &Path) -> Option<String> {
+        let (entries, _) = report::history(dir, "lh-1").unwrap();
+        block_reason(dir, "lh-1", &entries).map(str::to_string)
+    }
+
+    #[test]
+    fn a_recorded_reason_holds_while_blocked_and_clears_on_the_next_status_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = lh_1_in("w1:t1");
+
+        record_block_reason(
+            dir.path(),
+            "lh-1",
+            "permission: Bash rm x",
+            SystemTime::now(),
+        )
+        .unwrap();
+        status_changed(&mut ledger, dir.path(), "blocked");
+        assert_eq!(
+            reason_now(dir.path()).as_deref(),
+            Some("permission: Bash rm x")
+        );
+
+        status_changed(&mut ledger, dir.path(), "working");
+        assert_eq!(reason_now(dir.path()), None);
+
+        status_changed(&mut ledger, dir.path(), "blocked");
+        assert_eq!(reason_now(dir.path()), None);
     }
 }

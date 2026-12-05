@@ -108,7 +108,8 @@ pub fn serve(request: Request, herdr: &dyn Herdr, ledger: &dyn Ledger, dirs: &Di
                 now: SystemTime::now(),
             };
             let read = read(herdr, ledger, &dirs.pauses, options, Some(&subagents)).map(|read| {
-                let mail = Mail::read(&dirs.mailboxes, &read.view);
+                let mut mail = Mail::read(&dirs.mailboxes, &read.view);
+                mail.read_tails(herdr, &read.view);
                 let outlines = Outlines::read(&dirs.herds, &read.view);
                 let heads = branch_heads(ledger);
                 let gates = Gates::read(&dirs.herds, &read.view, &heads, SystemTime::now());
@@ -2418,6 +2419,48 @@ max = 3
     }
 
     #[test]
+    fn a_blocked_members_detail_shows_its_recorded_reason_under_its_status() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        herdr.set_screen("w1:pb", "Do you want to proceed?\n");
+        let reason = "permission: Bash rm wt/.claude/settings.local.json";
+        crate::pane_event::record_block_reason(mail.path(), "b", reason, SystemTime::now())
+            .unwrap();
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let shown = pane_text(&render_at(&app, now, 120, 24), "b");
+
+        assert_eq!(shown[1], reason, "{shown:#?}");
+        assert!(!shown.iter().any(|l| l.contains("proceed")), "{shown:#?}");
+    }
+
+    #[test]
+    fn a_blocked_members_detail_without_a_reason_shows_its_panes_last_lines() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        let screen: String = (1..=9).map(|n| format!("line {n}\n")).collect();
+        herdr.set_screen(
+            "w1:pb",
+            &format!("{screen}Do you trust this folder?\n\n\n\n"),
+        );
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let shown = pane_text(&render_at(&app, now, 120, 24), "b");
+
+        assert_eq!(
+            shown[1..6],
+            [
+                "line 6",
+                "line 7",
+                "line 8",
+                "line 9",
+                "Do you trust this folder?"
+            ],
+            "{shown:#?}"
+        );
+    }
+
+    #[test]
     fn a_leads_reviewer_names_the_member_whose_pr_it_reviews_and_marks_its_reviewer_running() {
         let mut ledger = ledger();
         let mut lead = entry("lead", Some("prs"));
@@ -4616,7 +4659,12 @@ max = 3
             session: None,
             meta: None,
         };
-        post_at(mail.path(), "a", "2026-11-16T10:05:00Z", Body::Blocked {});
+        post_at(
+            mail.path(),
+            "a",
+            "2026-11-16T10:05:00Z",
+            Body::Blocked { reason: None },
+        );
         post_at(
             mail.path(),
             "a",
@@ -4637,7 +4685,12 @@ max = 3
     fn the_ticker_names_herdrs_blocked_and_gone() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let mail = quiet_mail(&ledger);
-        post_at(mail.path(), "a", "2026-11-16T10:05:00Z", Body::Blocked {});
+        post_at(
+            mail.path(),
+            "a",
+            "2026-11-16T10:05:00Z",
+            Body::Blocked { reason: None },
+        );
         post_at(
             mail.path(),
             "c",

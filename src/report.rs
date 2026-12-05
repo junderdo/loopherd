@@ -88,7 +88,7 @@ impl Entry {
             Body::Stop(_)
             | Body::Answered {}
             | Body::Start { .. }
-            | Body::Blocked {}
+            | Body::Blocked { .. }
             | Body::Gone { .. }
             | Body::Moved {}
             | Body::Usage { .. }
@@ -126,8 +126,12 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resumed: bool,
     },
-    /// herdr showed the member waiting on a dialog.
-    Blocked {},
+    /// herdr showed the member waiting on a dialog; `reason` when the
+    /// permission hook saw which.
+    Blocked {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// herdr lost the member's pane; `pane`, `tab` or `workspace` when it was
     /// found by that closing, none when the pane exited or a watch saw it go.
     Gone {
@@ -545,8 +549,12 @@ pub fn unread_wakes(dir: &Path, names: &[String]) -> Result<(Vec<Mailbox>, Pendi
     let (pending, _) = Cursor::Watch.peek(dir, &names, Locked::Take, |name, read, unread| {
         let mut entries = vec![];
         parse(dir, name, unread, &mut entries, &mut vec![]);
-        let wakes =
-            |e: &Entry| matches!(e.body, Body::Stop(_) | Body::Blocked {} | Body::Gone { .. });
+        let wakes = |e: &Entry| {
+            matches!(
+                e.body,
+                Body::Stop(_) | Body::Blocked { .. } | Body::Gone { .. }
+            )
+        };
         if !entries.iter().any(|(_, e)| wakes(e)) {
             return;
         }
@@ -816,7 +824,7 @@ fn render(name: &str, entry: &Entry) -> Vec<String> {
             _ => ("stop", describe(stop)),
         },
         Body::Start { .. } => return vec![format!("{name} start {when}")],
-        Body::Blocked {} => return vec![format!("{name} blocked {when}")],
+        Body::Blocked { .. } => return vec![format!("{name} blocked {when}")],
         Body::Gone { .. } => return vec![format!("{name} gone {when}")],
         Body::Moved {} => return vec![format!("{name} moved {when}")],
         Body::Answered {} => return vec![format!("{name} answered {when}")],

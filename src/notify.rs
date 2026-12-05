@@ -160,7 +160,8 @@ pub struct Waiting {
     pub herd: Option<String>,
     pub member: String,
     pub kind: Kind,
-    /// The question, or the merged PR's number and URL; empty for `blocked`.
+    /// The question, the merged PR's number and URL, or the reason a member
+    /// is `blocked`, empty when none was recorded.
     pub text: String,
     /// The question's mailbox time or the merged PR's URL, telling it from
     /// the member's others.
@@ -197,7 +198,8 @@ pub fn send(
         // Before the mark, so a text that can't be built never leaves a question marked.
         let text = match event.kind {
             Kind::Question => summary(&event.text),
-            Kind::Blocked => Kind::Blocked.as_str().to_string(),
+            Kind::Blocked if event.text.is_empty() => Kind::Blocked.as_str().to_string(),
+            Kind::Blocked => format!("blocked: {}", summary(&event.text)),
             Kind::NoBroker => "no broker".to_string(),
             Kind::MergeAlert | Kind::SelfRestart => event.text.clone(),
         };
@@ -1159,6 +1161,23 @@ mod tests {
 
         assert_eq!(launched.len(), 1);
         assert_eq!(launched[0].args, args(&["say", "lh-4 is blocked"]));
+    }
+
+    #[test]
+    fn a_blocked_member_with_a_recorded_reason_is_sent_with_it_after_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = enabled("herdr = false\ncommand = ['say', '{member} is {text}']\n");
+        let event = Waiting {
+            text: "permission: Bash rm -rf build".into(),
+            ..blocked("lh-4")
+        };
+
+        let launched = sent(&config, dir.path(), &[event]);
+
+        assert_eq!(
+            launched[0].args,
+            args(&["say", "lh-4 is blocked: permission: Bash rm -rf build"])
+        );
     }
 
     #[test]
