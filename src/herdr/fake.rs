@@ -171,9 +171,9 @@ impl State {
 
     /// Where herdr 0.9.5 moves focus when the focused `closed` pane closes:
     /// within its tab, to the pane focused before it (a tab opens focused on
-    /// its root), else the next in layout
-    /// order, else the one before; from a tab's last pane, to the previous
-    /// tab's focus, or the next tab's from the first. herdr closes a
+    /// its root), else the next in layout order, else the one before; from a
+    /// tab's last pane, to the previous tab's focus, or the next tab's from
+    /// the first. herdr closes a
     /// workspace its last pane leaves; the fake keeps it, focusing nothing.
     /// herdr remembers one earlier focus per tab where the fake searches all.
     fn focus_after_closing(&self, closed: &FakePane) -> Option<String> {
