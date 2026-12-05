@@ -1,15 +1,16 @@
 //! Bringing up the shepherd from the herd view: its pane when it's alive,
 //! else a new one split off the view's on the side `view.layout` picks.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 
+use crate::authority::ShepherdRecord;
 use crate::context::SHEPHERD;
 use crate::herdr::{DockStep, Herdr, Side, dock, wait_for_shell_prompt};
 use crate::process::{self, Procs};
-use crate::shepherd_resume::{self, Place};
+use crate::shepherd_resume::Place;
 use crate::view_pane::{self, Layout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,14 +48,14 @@ const START_PROMPT: &str = "You're the loopherd shepherd. Run `loopherd --skill`
 pub fn summon(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
-    state: &Path,
+    shepherd: &dyn ShepherdRecord,
     view: Option<&ViewPane>,
     layout: Layout,
 ) -> Result<Summoned> {
-    let pane = match live_shepherd(herdr, procs, state)? {
+    let pane = match live_shepherd(herdr, procs, shepherd)? {
         Live::Here(pane) => pane,
         Live::Elsewhere(place) => return Ok(Summoned::Elsewhere(place)),
-        Live::Gone => return start_beside(herdr, state, view, layout),
+        Live::Gone => return start_beside(herdr, shepherd, view, layout),
     };
     herdr.focus(&pane)?;
     Ok(Summoned::Focused(pane))
@@ -70,14 +71,18 @@ pub enum Live {
     Gone,
 }
 
-/// The agent named `shepherd`, else the place `shepherd.json` in `state`
-/// records, while its Claude, or the shell it ran in, is alive (D82, D88).
-pub fn live_shepherd(herdr: &dyn Herdr, procs: &dyn Procs, state: &Path) -> Result<Live> {
+/// The agent named `shepherd`, else the place the shepherd record holds,
+/// while its Claude, or the shell it ran in, is alive (D82, D88).
+pub fn live_shepherd(
+    herdr: &dyn Herdr,
+    procs: &dyn Procs,
+    shepherd: &dyn ShepherdRecord,
+) -> Result<Live> {
     let agents = herdr.agents()?;
     if let Some(agent) = agents.iter().find(|a| a.name.as_deref() == Some(SHEPHERD)) {
         return Ok(Live::Here(agent.pane_id.clone()));
     }
-    let Some((place, shell)) = shepherd_resume::recorded_place_and_shell(state) else {
+    let Some((place, shell)) = shepherd.place() else {
         return Ok(Live::Gone);
     };
     let here = herdr.socket().as_deref() == Some(place.socket.as_path())
@@ -98,7 +103,7 @@ pub fn live_shepherd(herdr: &dyn Herdr, procs: &dyn Procs, state: &Path) -> Resu
 /// Starts a shepherd split off `view`'s pane; `NoPane` without one.
 fn start_beside(
     herdr: &dyn Herdr,
-    state: &Path,
+    shepherd: &dyn ShepherdRecord,
     view: Option<&ViewPane>,
     layout: Layout,
 ) -> Result<Summoned> {
@@ -117,7 +122,7 @@ fn start_beside(
         &view.cwd,
         &env,
     )?;
-    if let Err(e) = start_in(herdr, state, &pane) {
+    if let Err(e) = start_in(herdr, shepherd, &pane) {
         let _ = herdr.close_pane(&pane);
         return Err(e);
     }
@@ -140,7 +145,7 @@ pub enum Switch {
 pub fn switch_layout(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
-    state: &Path,
+    shepherd: &dyn ShepherdRecord,
     view: Option<&ViewPane>,
     from: Layout,
 ) -> Result<Switch> {
@@ -149,7 +154,7 @@ pub fn switch_layout(
             "the view is in a popup, with no split to switch".into(),
         ));
     };
-    let shepherd = match live_shepherd(herdr, procs, state)? {
+    let live = match live_shepherd(herdr, procs, shepherd)? {
         Live::Here(pane) => pane,
         Live::Elsewhere(place) => {
             return Ok(Switch::Unswitched(format!(
@@ -164,15 +169,15 @@ pub fn switch_layout(
         }
     };
     let view_tab = herdr.pane(&view.pane)?.tab_id;
-    if herdr.pane(&shepherd)?.tab_id != view_tab {
+    if herdr.pane(&live)?.tab_id != view_tab {
         return Ok(Switch::Unswitched(format!(
-            "the shepherd's pane {shepherd} isn't in the view's tab"
+            "the shepherd's pane {live} isn't in the view's tab"
         )));
     }
     let to = from.other();
     let side = to.shepherd_side();
-    if let Err(failed) = dock(herdr, &shepherd, &view.pane, side, 1.0 - view_pane::SHARE) {
-        let e = (failed.error).context(format!("move the shepherd's pane {shepherd}"));
+    if let Err(failed) = dock(herdr, &live, &view.pane, side, 1.0 - view_pane::SHARE) {
+        let e = (failed.error).context(format!("move the shepherd's pane {live}"));
         let left = match failed.at {
             DockStep::Swap => Some(format!(
                 "the shepherd is left {} the view; press v to try again",
@@ -181,7 +186,7 @@ pub fn switch_layout(
                     _ => "below",
                 }
             )),
-            DockStep::MoveOut | DockStep::MoveBack => left_in(herdr, &shepherd, &view_tab),
+            DockStep::MoveOut | DockStep::MoveBack => left_in(herdr, &live, &view_tab),
         };
         return Err(match left {
             Some(left) => anyhow!("{e:#}; {left}"),
@@ -206,9 +211,9 @@ fn left_in(herdr: &dyn Herdr, pane: &str, view_tab: &str) -> Option<String> {
 }
 
 /// Starts the shepherd in `pane`, giving the handoff back when the start fails.
-fn start_in(herdr: &dyn Herdr, state: &Path, pane: &str) -> Result<()> {
+fn start_in(herdr: &dyn Herdr, shepherd: &dyn ShepherdRecord, pane: &str) -> Result<()> {
     wait_for_shell_prompt(herdr, pane, SHELL_TIMEOUT, SHELL_POLL)?;
-    let resume = shepherd_resume::new_shepherd_resume(state, herdr.socket().as_deref())?;
+    let resume = shepherd.new_resume(herdr.socket().as_deref())?;
     let prompt = resume
         .as_ref()
         .map_or(START_PROMPT, |r| &r.prompt)
@@ -217,7 +222,7 @@ fn start_in(herdr: &dyn Herdr, state: &Path, pane: &str) -> Result<()> {
     let Err(e) = herdr.start_claude(SHEPHERD, pane, START_TIMEOUT, &[prompt]) else {
         return Ok(());
     };
-    match resume.map(|r| r.undo(state)).transpose() {
+    match resume.map(|r| shepherd.undo_resume(r)).transpose() {
         Ok(_) => Err(e),
         Err(undo) => Err(e.context(format!("and the handoff wasn't given back: {undo:#}"))),
     }
@@ -226,6 +231,9 @@ fn start_in(herdr: &dyn Herdr, state: &Path, pane: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herdr::Side;
     use crate::herdr::fake::Startup;
     use crate::herdr::fake::{Dock, FAKE_SOCKET, FakeHerdr, Split};
@@ -261,7 +269,10 @@ mod tests {
             },
         };
         let at = humantime::parse_rfc3339(at).unwrap();
-        shepherd_resume::record(state, &place, None, "s1", at).unwrap();
+        EmbeddedAuthority::at(state)
+            .shepherd()
+            .record(&place, None, "s1", at)
+            .unwrap();
     }
 
     fn handed_off(state: &Path, written: &str) -> std::path::PathBuf {
@@ -282,7 +293,7 @@ mod tests {
         summon(
             &herdr,
             &FakeProcs::default(),
-            state,
+            EmbeddedAuthority::at(state).shepherd(),
             Some(&view_pane(&view)),
             Layout::Stacked,
         )
@@ -301,7 +312,7 @@ mod tests {
         let summoned = summon(
             &herdr,
             &shepherd_alive(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane("w1:p1")),
             Layout::Stacked,
         )
@@ -321,7 +332,7 @@ mod tests {
         let summoned = summon(
             &herdr,
             &shepherd_alive(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane("w1:p1")),
             Layout::Stacked,
         )
@@ -340,7 +351,7 @@ mod tests {
         let summoned = summon(
             &herdr,
             &shepherd_alive(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::SideBySide,
         )
@@ -364,7 +375,7 @@ mod tests {
         let summoned = summon(
             &herdr,
             &shepherd_alive(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::Stacked,
         )
@@ -397,7 +408,7 @@ mod tests {
         let again = summon(
             &herdr,
             &shepherd_alive(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::Stacked,
         )
@@ -415,7 +426,7 @@ mod tests {
         let summoned = summon(
             &herdr,
             &shepherd_alive(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
         )
@@ -439,7 +450,7 @@ mod tests {
             let summoned = summon(
                 &herdr,
                 &shepherd_alive(),
-                state.path(),
+                EmbeddedAuthority::at(state.path()).shepherd(),
                 Some(&view_pane(&view)),
                 Layout::Stacked,
             )
@@ -526,7 +537,10 @@ mod tests {
             },
         };
         let cleared = br#"{"source":"clear","session_id":"s2"}"#;
-        shepherd_resume::session_started(state.path(), &place, cleared, &|s| s.into()).unwrap();
+        EmbeddedAuthority::at(state.path())
+            .shepherd()
+            .session_started(&place, cleared, &|s| s.into())
+            .unwrap();
 
         assert!(started_prompt(state.path()).contains("Shepherd section"));
     }
@@ -543,7 +557,7 @@ mod tests {
         let summoned = summon(
             &herdr,
             &restarted,
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::Stacked,
         )
@@ -570,7 +584,10 @@ mod tests {
             },
         };
         let at = humantime::parse_rfc3339("2026-11-19T09:00:00Z").unwrap();
-        shepherd_resume::record(state, &place, Some(PANE_SHELL), "s1", at).unwrap();
+        EmbeddedAuthority::at(state)
+            .shepherd()
+            .record(&place, Some(PANE_SHELL), "s1", at)
+            .unwrap();
         (herdr, pane)
     }
 
@@ -593,7 +610,7 @@ mod tests {
         let summoned = summon(
             &herdr,
             &only_the_pane_shell(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::Stacked,
         )
@@ -614,7 +631,7 @@ mod tests {
         let summoned = summon(
             &herdr,
             &only_the_pane_shell(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::Stacked,
         )
@@ -641,7 +658,7 @@ mod tests {
             let summoned = summon(
                 &herdr,
                 &procs,
-                state.path(),
+                EmbeddedAuthority::at(state.path()).shepherd(),
                 Some(&view_pane(&view)),
                 Layout::Stacked,
             )
@@ -666,7 +683,7 @@ mod tests {
         let failed = summon(
             &herdr,
             &only_the_pane_shell(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::Stacked,
         );
@@ -688,7 +705,7 @@ mod tests {
         let failed = summon(
             &herdr,
             &FakeProcs::default(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::Stacked,
         );
@@ -710,7 +727,7 @@ mod tests {
         let err = summon(
             &herdr,
             &FakeProcs::default(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::SideBySide,
         )
@@ -731,7 +748,7 @@ mod tests {
         let summoned = summon(
             &herdr,
             &FakeProcs::default(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::Stacked,
         )
@@ -763,7 +780,7 @@ mod tests {
         switch_layout(
             herdr,
             &FakeProcs::default(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(view)),
             from,
         )
@@ -889,7 +906,7 @@ mod tests {
         let switched = switch_layout(
             &herdr,
             &shepherd_alive(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::SideBySide,
         )
@@ -909,7 +926,7 @@ mod tests {
         let switched = switch_layout(
             &herdr,
             &shepherd_alive(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view_pane(&view)),
             Layout::SideBySide,
         )
@@ -956,7 +973,7 @@ mod tests {
         let switched = switch_layout(
             &herdr,
             &FakeProcs::default(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
         )

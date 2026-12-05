@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::authority::{Authority, ShepherdRecord};
 use crate::context::SHEPHERD;
 use crate::feed::{FeedRequest, ForLead, run_after_merge};
 use crate::github::PullRequests;
@@ -124,6 +125,7 @@ enum Reach<'a> {
 pub struct Ctx<'a> {
     pub herdr: &'a dyn Herdr,
     pub ledger: &'a mut dyn Ledger,
+    pub shepherd: &'a dyn ShepherdRecord,
     pub paths: &'a Paths,
     pub procs: &'a dyn Procs,
     pub claude_dir: Option<PathBuf>,
@@ -533,6 +535,7 @@ fn feed_request<'a>(
         after_merge_wait: FEED_WITHIN,
         owner: caller.process,
         procs: ctx.procs,
+        shepherd: ctx.shepherd,
         lead: caller.lead.clone(),
         sandbox: crate::sandbox::probe,
     })
@@ -691,6 +694,7 @@ fn retire(ctx: &mut Ctx, name: &str, close: bool, force: bool, sink: &mut dyn Si
         ctx.herdr,
         ctx.procs,
         ctx.ledger,
+        ctx.shepherd,
         &guard,
         name,
         now,
@@ -915,6 +919,7 @@ pub struct Host<'a> {
     pub live: LiveSession,
     pub spawn_waiter: SpawnWaiter,
     pub prs: &'a (dyn PullRequests + Sync),
+    pub shepherd: &'a dyn ShepherdRecord,
     /// Moves the broker onto a reinstalled loopherd; `None` keeps it on its own.
     pub follow: Option<Follow<'a>>,
     /// A process whose exit stops the broker as its lead's retirement does.
@@ -952,9 +957,9 @@ pub struct Follow<'a> {
 /// When `host.follow` finds a new loopherd installed while no request is in
 /// flight, the broker re-execs it; one that can't take over is noted in the
 /// lead's mailbox once, and the broker serves on.
-pub fn serve<L: Ledger + Clone + Send>(
+pub fn serve<A: Authority + Clone + Send>(
     host: &Host,
-    ledger: &L,
+    authority: &A,
     paths: &Paths,
     lead: &str,
     poll: Duration,
@@ -1019,12 +1024,13 @@ pub fn serve<L: Ledger + Clone + Send>(
         let mut senders = vec![];
         for _ in [Lane::Quick, Lane::Herd, Lane::Status, Lane::Gate] {
             let (tx, jobs) = mpsc::channel::<Job>();
-            let (mut ledger, done_tx) = (ledger.clone(), done_tx.clone());
+            let (mut authority, done_tx) = (authority.clone(), done_tx.clone());
             let (broker, replies, notes) = (&broker, &replies, &notes);
             let stopping = &broker_stopping;
             scope.spawn(move || {
                 for job in jobs {
-                    let decided = broker.take_up(&mut ledger, &job, replies, notes, stopping);
+                    let decided =
+                        broker.take_up(authority.ledger_mut(), &job, replies, notes, stopping);
                     let _ = done_tx.send((job.name, decided));
                 }
             });
@@ -1045,6 +1051,7 @@ pub fn serve<L: Ledger + Clone + Send>(
             let abandoning = unleashed_at.is_some_and(|at| at.elapsed() >= LEASH_GRACE);
             let round = notes.start_round();
             // Read every round: `lead` may relaunch a retired lead under its name.
+            let ledger = authority.ledger();
             let read = retirement(ledger, lead);
             let stopping = unleashed || read.as_ref().is_ok_and(|&retired| retired);
             if stopping && (in_flight.is_empty() || abandoning) {
@@ -1466,6 +1473,7 @@ impl Broker<'_> {
         let mut ctx = Ctx {
             herdr: self.host.herdr,
             ledger,
+            shepherd: self.host.shepherd,
             paths: self.paths,
             procs: self.host.procs,
             claude_dir: self.host.claude_dir.clone(),
@@ -3077,6 +3085,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::authority::MemAuthority;
 
     #[test]
     fn a_binary_a_reinstall_replaced_runs_as_loopherd_on_path() {
@@ -3181,7 +3190,14 @@ mod tests {
         ) -> JoinHandle<(Result<Served>, FakeHerdr)> {
             let paths = self.paths.clone();
             let serving = std::thread::spawn(move || {
-                let served = serve(&host(&herdr), &ledger, &paths, "lead-h", poll, None);
+                let served = serve(
+                    &host(&herdr),
+                    &MemAuthority::new(ledger),
+                    &paths,
+                    "lead-h",
+                    poll,
+                    None,
+                );
                 (served, herdr)
             });
             let given_up = Instant::now() + Duration::from_secs(5);
@@ -3260,6 +3276,7 @@ mod tests {
 
     fn host(herdr: &FakeHerdr) -> Host<'_> {
         Host {
+            shepherd: Box::leak(Box::new(crate::authority::MemShepherd::default())),
             herdr,
             procs: &crate::process::ProcFs,
             claude_dir: None,
@@ -3298,6 +3315,7 @@ mod tests {
     ) -> Result<(i32, Kept)> {
         let mut ledger = world.ledger();
         let mut ctx = Ctx {
+            shepherd: &crate::authority::MemShepherd::default(),
             herdr,
             ledger: &mut ledger,
             paths: &world.paths,
@@ -3704,6 +3722,7 @@ mod tests {
         let herdr = FakeHerdr::new(&[]);
         let mut ledger = world.ledger();
         let ctx = Ctx {
+            shepherd: &crate::authority::MemShepherd::default(),
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
@@ -3739,6 +3758,7 @@ mod tests {
         let herdr = FakeHerdr::new(&[]);
         let mut ledger = world.ledger();
         let mut ctx = Ctx {
+            shepherd: &crate::authority::MemShepherd::default(),
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
@@ -3784,6 +3804,7 @@ mod tests {
         let herdr = FakeHerdr::new(&[]);
         let mut ledger = world.ledger();
         let mut ctx = Ctx {
+            shepherd: &crate::authority::MemShepherd::default(),
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
@@ -3836,6 +3857,7 @@ mod tests {
         let herdr = FakeHerdr::new(&[]);
         let mut ledger = world.ledger();
         let mut ctx = Ctx {
+            shepherd: &crate::authority::MemShepherd::default(),
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
@@ -3887,6 +3909,7 @@ mod tests {
         let herdr = FakeHerdr::new(&[]);
         let mut ledger = world.ledger();
         let mut ctx = Ctx {
+            shepherd: &crate::authority::MemShepherd::default(),
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
@@ -4021,7 +4044,7 @@ mod tests {
 
         let second = serve(
             &host(&FakeHerdr::new(&[])),
-            &world.ledger(),
+            &MemAuthority::new(world.ledger()),
             &world.paths,
             "lead-h",
             POLL,
@@ -4626,7 +4649,7 @@ mod tests {
         for lead in ["../x", "/tmp/x", "Lead"] {
             let served = serve(
                 &host(&FakeHerdr::new(&[])),
-                &world.ledger(),
+                &MemAuthority::new(world.ledger()),
                 &world.paths,
                 lead,
                 POLL,
@@ -4813,7 +4836,16 @@ mod tests {
         });
         let ledger = world.ledger();
         std::thread::scope(|scope| {
-            let serving = scope.spawn(|| serve(&host, &ledger, &world.paths, "lead-h", POLL, None));
+            let serving = scope.spawn(|| {
+                serve(
+                    &host,
+                    &MemAuthority::new(ledger.clone()),
+                    &world.paths,
+                    "lead-h",
+                    POLL,
+                    None,
+                )
+            });
             // A failed assertion would otherwise leave the scope waiting on a broker that serves on.
             struct RetireOnDrop<'a>(&'a World);
             impl Drop for RetireOnDrop<'_> {
@@ -5468,7 +5500,16 @@ mod tests {
         });
         let ledger = world.ledger();
         std::thread::scope(|scope| {
-            let serving = scope.spawn(|| serve(&host, &ledger, &world.paths, "lead-h", POLL, None));
+            let serving = scope.spawn(|| {
+                serve(
+                    &host,
+                    &MemAuthority::new(ledger.clone()),
+                    &world.paths,
+                    "lead-h",
+                    POLL,
+                    None,
+                )
+            });
             while !running(&world.paths, "lead-h") {
                 std::thread::sleep(POLL);
             }
@@ -5509,7 +5550,16 @@ mod tests {
         });
         let ledger = world.ledger();
         std::thread::scope(|scope| {
-            let serving = scope.spawn(|| serve(&host, &ledger, &world.paths, "lead-h", POLL, None));
+            let serving = scope.spawn(|| {
+                serve(
+                    &host,
+                    &MemAuthority::new(ledger.clone()),
+                    &world.paths,
+                    "lead-h",
+                    POLL,
+                    None,
+                )
+            });
             while !running(&world.paths, "lead-h") {
                 std::thread::sleep(POLL);
             }
@@ -6580,6 +6630,7 @@ mod tests {
         ledger.0.0.insert("lh-1".into(), pending);
         let herdr = FakeHerdr::new(&[("w1", "main")]);
         let mut ctx = Ctx {
+            shepherd: &crate::authority::MemShepherd::default(),
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
@@ -6901,7 +6952,14 @@ mod tests {
             moved_onto: None,
         });
 
-        let served = serve(&host, &world.ledger(), &world.paths, "lead-h", POLL, None);
+        let served = serve(
+            &host,
+            &MemAuthority::new(world.ledger()),
+            &world.paths,
+            "lead-h",
+            POLL,
+            None,
+        );
 
         assert_eq!(served.unwrap(), Served::Retired);
         assert_eq!(
@@ -7002,7 +7060,7 @@ mod tests {
 
         let served = serve(
             &host(&FakeHerdr::new(&[])),
-            &world.ledger(),
+            &MemAuthority::new(world.ledger()),
             &world.paths,
             "lead-h",
             POLL,

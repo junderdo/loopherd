@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 
+use crate::authority::ShepherdRecord;
 use crate::herd::{AddRequest, Paths, Queue, holds_slot, lead_switches, members, queue, resolve};
 use crate::herdr::Herdr;
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Outcome, Process};
@@ -48,6 +49,8 @@ pub struct FeedRequest<'a> {
     pub owner: Process,
     /// Tells whether another feed's recorded process still runs.
     pub procs: &'a dyn Procs,
+    /// Where an attended member's reap looks for the shepherd to focus.
+    pub shepherd: &'a dyn ShepherdRecord,
     /// The lead a broker runs this feed for, which no pane names.
     pub lead: Option<ForLead>,
     /// Asked only when the herd's `[worker] sandbox` is on.
@@ -140,7 +143,14 @@ pub fn feed(
                 continue;
             }
         };
-        let spawn_req = match task_request(paths, req, template, params) {
+        let spawn_req = match task_request(
+            paths,
+            &req.herd,
+            req.ready_timeout,
+            req.sandbox,
+            template,
+            params,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 lines.push(format!("error: {task}: {e:#}"));
@@ -323,23 +333,6 @@ fn unclaimed(
     limit: usize,
 ) -> Result<Vec<String>> {
     let mut taken = taken(ledger.entries().context("ledger")?);
-    let req = FeedRequest {
-        herd: herd.into(),
-        dry_run: true,
-        ready_timeout: Duration::ZERO,
-        command_timeout: Duration::ZERO,
-        own_pane: None,
-        own_lineage: vec![],
-        own_socket: None,
-        mailboxes: PathBuf::new(),
-        claude_dir: None,
-        after_merge_timeout: Duration::ZERO,
-        after_merge_wait: Duration::ZERO,
-        owner: Process { pid: 0, start: 0 },
-        procs: &crate::process::ProcFs,
-        lead: None,
-        sandbox: || Ok(crate::sandbox::Sockets::Blocked),
-    };
     let mut names = vec![];
     for task in tasks.lines().map(str::trim) {
         if names.len() == limit {
@@ -348,9 +341,10 @@ fn unclaimed(
         if task.is_empty() || task.starts_with('#') {
             continue;
         }
-        let Ok(spawn_req) = task_params(queue, task)
-            .and_then(|(template, params)| task_request(paths, &req, template, params))
-        else {
+        let Ok(spawn_req) = task_params(queue, task).and_then(|(template, params)| {
+            let blocked = || Ok(crate::sandbox::Sockets::Blocked);
+            task_request(paths, herd, Duration::ZERO, blocked, template, params)
+        }) else {
             continue;
         };
         if taken.insert(spawn_req.name.clone()) {
@@ -523,6 +517,7 @@ fn reap(
                     herdr,
                     req.procs,
                     ledger,
+                    req.shepherd,
                     &guard,
                     name,
                     now,
@@ -1029,21 +1024,23 @@ fn task_params<'q>(queue: &'q Queue, task: &str) -> Result<(&'q str, Vec<String>
 
 fn task_request(
     paths: &Paths,
-    req: &FeedRequest,
+    herd: &str,
+    ready_timeout: Duration,
+    sandbox: crate::sandbox::Probe,
     template: &str,
     params: Vec<String>,
 ) -> Result<crate::spawn::SpawnRequest> {
     resolve(
         paths,
         &AddRequest {
-            herd: req.herd.clone(),
+            herd: herd.into(),
             template: template.into(),
             params,
             claude_args: vec![],
-            ready_timeout: req.ready_timeout,
+            ready_timeout,
             return_pane: None,
             focus: false,
-            sandbox: req.sandbox,
+            sandbox,
         },
     )
 }
@@ -1197,6 +1194,7 @@ mod tests {
                 .map(|task| {
                     let (template, params) = task_params(&queue, task).unwrap();
                     let req = FeedRequest {
+                        shepherd: &crate::authority::MemShepherd::default(),
                         herd: "prs".into(),
                         dry_run: true,
                         ready_timeout: Duration::ZERO,
@@ -1213,9 +1211,16 @@ mod tests {
                         lead: None,
                         sandbox: || Ok(crate::sandbox::Sockets::Blocked),
                     };
-                    task_request(&self.paths(), &req, template, params)
-                        .unwrap()
-                        .worktree
+                    task_request(
+                        &self.paths(),
+                        &req.herd,
+                        req.ready_timeout,
+                        req.sandbox,
+                        template,
+                        params,
+                    )
+                    .unwrap()
+                    .worktree
                 })
                 .collect()
         }
@@ -2364,6 +2369,7 @@ mod tests {
             paused: config.path().join("paused"),
         };
         let req = FeedRequest {
+            shepherd: &crate::authority::MemShepherd::default(),
             herd: "prs".into(),
             dry_run: false,
             ready_timeout: Duration::from_secs(60),
@@ -2493,6 +2499,7 @@ mod tests {
         let mut ledger = fed_one(&setup, &herdr);
         let tab = herdr.tabs()[0].id.clone();
         let req = FeedRequest {
+            shepherd: &crate::authority::MemShepherd::default(),
             herd: "prs".into(),
             dry_run: false,
             ready_timeout: Duration::from_secs(60),
@@ -2562,6 +2569,7 @@ mod tests {
         let herdr = herdr();
         let mut ledger = ReadOnly(fed_one(&setup, &herdr));
         let req = FeedRequest {
+            shepherd: &crate::authority::MemShepherd::default(),
             herd: "prs".into(),
             dry_run: false,
             ready_timeout: Duration::from_secs(60),
@@ -2700,6 +2708,7 @@ mod tests {
         let mut ledger = ReadOnly(fed_one(&setup, &herdr));
         pause_herd(&setup);
         let req = FeedRequest {
+            shepherd: &crate::authority::MemShepherd::default(),
             herd: "prs".into(),
             dry_run: false,
             ready_timeout: Duration::from_secs(60),
@@ -3507,6 +3516,7 @@ mod tests {
     /// The request [`Setup::request`] makes, with notes going to `mailboxes`.
     fn request_to(mailboxes: PathBuf, dry_run: bool, pane: Option<&str>) -> FeedRequest<'static> {
         FeedRequest {
+            shepherd: Box::leak(Box::new(crate::authority::MemShepherd::default())),
             herd: "prs".into(),
             dry_run,
             ready_timeout: Duration::from_secs(60),

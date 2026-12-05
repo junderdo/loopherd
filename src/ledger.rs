@@ -339,16 +339,6 @@ impl FileLedger {
         FileLedger { path }
     }
 
-    /// `$XDG_STATE_HOME/loopherd/ledger.json`, defaulting to `~/.local/state`.
-    pub fn default_path() -> Result<PathBuf> {
-        let state = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-            Some(dir) => PathBuf::from(dir),
-            None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
-                .join(".local/state"),
-        };
-        Ok(state.join("loopherd/ledger.json"))
-    }
-
     #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path

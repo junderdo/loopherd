@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::authority::ShepherdRecord;
 use crate::context;
 use crate::handoff;
 use crate::ledger::Process;
@@ -105,7 +106,7 @@ fn handoff_path(state: &Path) -> PathBuf {
 /// keeps its time, so a repeated handoff line can't postdate a handoff
 /// already written. The last self-restart's time carries over from the
 /// record replaced.
-pub fn record(
+fn record(
     state: &Path,
     place: &Place,
     shell: Option<Process>,
@@ -147,7 +148,7 @@ fn lock(state: &Path) -> Result<Lock> {
 
 /// Runs `change` on the record at `place`, used or not, under its lock, and
 /// saves what it changed; `None` when there's no record for `place`.
-pub fn update<T>(
+fn update<T>(
     state: &Path,
     place: &Place,
     change: impl FnOnce(&mut Recorded) -> T,
@@ -180,14 +181,8 @@ fn write(state: &Path, record: &Record) -> Result<()> {
     Ok(())
 }
 
-/// Where the last record says the shepherd ran, used or not; `None` when
-/// there's no record or it won't parse.
-pub fn recorded_place(state: &Path) -> Option<Place> {
-    last_record(state).map(|r| r.place)
-}
-
 /// The last record's place and the shell its pane ran, used or not.
-pub fn recorded_place_and_shell(state: &Path) -> Option<(Place, Option<Process>)> {
+fn recorded_place_and_shell(state: &Path) -> Option<(Place, Option<Process>)> {
     last_record(state).map(|r| (r.place, r.shell))
 }
 
@@ -224,13 +219,68 @@ fn read_any(state: &Path, place: &Place) -> Result<Option<Record>> {
     Ok((record.place == *place).then_some(record))
 }
 
+/// `shepherd.json` in a state dir, which also holds the shepherd's handoff.
+#[derive(Clone)]
+pub struct FileShepherd {
+    state: PathBuf,
+}
+
+impl FileShepherd {
+    pub fn new(state: &Path) -> Self {
+        FileShepherd {
+            state: state.to_path_buf(),
+        }
+    }
+
+    pub fn state(&self) -> &Path {
+        &self.state
+    }
+}
+
+impl ShepherdRecord for FileShepherd {
+    fn record(
+        &self,
+        place: &Place,
+        shell: Option<Process>,
+        session: &str,
+        at: SystemTime,
+    ) -> Result<()> {
+        record(&self.state, place, shell, session, at)
+    }
+
+    fn update_with(&self, place: &Place, change: &mut dyn FnMut(&mut Recorded)) -> Result<bool> {
+        Ok(update(&self.state, place, change)?.is_some())
+    }
+
+    fn place(&self) -> Option<(Place, Option<Process>)> {
+        recorded_place_and_shell(&self.state)
+    }
+
+    fn session_started(
+        &self,
+        place: &Place,
+        input: &[u8],
+        live_session: &dyn Fn(&str) -> String,
+    ) -> Result<Option<String>> {
+        session_started(&self.state, place, input, live_session)
+    }
+
+    fn new_resume(&self, socket: Option<&Path>) -> Result<Option<NewResume>> {
+        new_shepherd_resume(&self.state, socket)
+    }
+
+    fn undo_resume(&self, resume: NewResume) -> Result<()> {
+        resume.undo(&self.state)
+    }
+}
+
 /// Called on every session start at `place`. Returns the context resuming the
 /// shepherd for a `clear` of the recorded session (or one `live_session`
 /// resolves to the same live session) once a handoff was written after the
 /// record; marks the record used, then moves the handoff to
 /// `shepherd.prev.md`, so a failed move leaves it where the fallback names it.
 /// Any other start only follows the process to the session it started.
-pub fn session_started(
+fn session_started(
     state: &Path,
     place: &Place,
     input: &[u8],
@@ -278,7 +328,7 @@ pub struct NewResume {
 
 impl NewResume {
     /// Moves the handoff back from `shepherd.prev.md` and unmarks the record.
-    pub fn undo(self, state: &Path) -> Result<()> {
+    fn undo(self, state: &Path) -> Result<()> {
         let _lock = lock(state)?;
         let handoff = handoff_path(state);
         let read = handoff::prev(state, context::SHEPHERD);
@@ -299,7 +349,7 @@ impl NewResume {
 /// another session, and `handoffs/shepherd.md` was written after it: marks the
 /// record used and moves the handoff as a resume does. A moved session means
 /// the handoff was already acted on.
-pub fn new_shepherd_resume(state: &Path, socket: Option<&Path>) -> Result<Option<NewResume>> {
+fn new_shepherd_resume(state: &Path, socket: Option<&Path>) -> Result<Option<NewResume>> {
     let _lock = lock(state)?;
     let Some(mut record) = last_record(state) else {
         return Ok(None);

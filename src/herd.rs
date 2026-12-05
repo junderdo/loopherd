@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::herdr::Herdr;
-use crate::ledger::{AgentRecord, Attended, FileLedger, Ledger};
+use crate::ledger::{AgentRecord, Attended, Ledger};
 use crate::lock::Lock;
 use crate::sandbox::{Probe, SandboxMode, UnixSockets};
 use crate::spawn::{Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, preview};
@@ -325,7 +325,7 @@ impl Paths {
             credential_helpers: crate::credentials::git_credential_helpers,
             herds: herds_dir().context("HOME is not set")?,
             home,
-            feed_lock: FileLedger::default_path()?.with_file_name("feed.lock"),
+            feed_lock: crate::authority::state_dir_from_env()?.join("feed.lock"),
             paused: crate::pause::dir()?,
         })
     }

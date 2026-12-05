@@ -1,3 +1,4 @@
+mod authority;
 mod awaiting;
 mod background;
 mod broker;
@@ -82,12 +83,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
+use crate::authority::{Authority, EmbeddedAuthority, ShepherdRecord};
 use crate::herd::{Paths, SwitchValues, herds};
 use crate::herd_view::Options;
 use crate::herdr::events::SocketSubscriber;
 use crate::herdr::{CliHerdr, Herdr, socket_from_env};
 use crate::lead::LeadRequest;
-use crate::ledger::{FileLedger, Ledger, Process, Role};
+use crate::ledger::{Ledger, Process, Role};
 use crate::process::Procs;
 use crate::report::{Filter, Kind, Reporter, report, reports};
 use crate::revive::{ReviveRequest, revive};
@@ -855,72 +857,113 @@ fn main() -> ExitCode {
             )
             .exit();
     };
+    let authority = EmbeddedAuthority::from_env().context("ledger");
     if let Some((name, why)) = refused_to_leads(&command)
-        && !(matches!(command, Command::Update { .. }) && own_lead_installs())
-        && let Err(e) = refuse_from_lead(why, by_pane(&command), ledger_free(&command))
+        && let Ok(authority) = &authority
+        && !(matches!(command, Command::Update { .. }) && own_lead_installs(authority))
+        && let Err(e) = refuse_from_lead(authority, why, by_pane(&command), ledger_free(&command))
     {
         eprintln!("loopherd {name}: {e:#}");
         return ExitCode::FAILURE;
     }
+    // A command that needs no state still runs without one.
+    let state = || -> Result<EmbeddedAuthority> {
+        authority.as_ref().cloned().map_err(|e| anyhow!("{e:#}"))
+    };
     let (command, result) = match command {
-        Command::Spawn(args) => ("spawn", run_spawn(args)),
-        Command::Add(args) => ("add", run_add(args)),
-        Command::Init(args) => ("init", run_init(args)),
+        Command::Spawn(args) => ("spawn", state().and_then(|mut a| run_spawn(&mut a, args))),
+        Command::Add(args) => ("add", state().and_then(|mut a| run_add(&mut a, args))),
+        Command::Init(args) => ("init", run_init(args, state())),
         Command::MergeGuard { herd } => ("merge-guard", run_merge_guard(&herd)),
         Command::Herds { settings } => ("herds", run_herds(settings)),
-        Command::Herd { action } => ("herd", run_herd(action)),
+        Command::Herd { action } => ("herd", run_herd(action, state())),
         Command::LeadDefaults { set } => ("lead-defaults", run_lead_defaults(set)),
         Command::Config { action } => ("config", run_config(action)),
         Command::Setup(args) => ("setup", run_setup(args)),
-        Command::Lead(args) => ("lead", run_lead(args)),
+        Command::Lead(args) => ("lead", state().and_then(|mut a| run_lead(&mut a, args))),
         Command::Feed {
             herd,
             dry_run,
             ready_timeout,
-        } => ("feed", run_feed(herd, dry_run, ready_timeout)),
+        } => (
+            "feed",
+            state().and_then(|mut a| run_feed(&mut a, herd, dry_run, ready_timeout)),
+        ),
         Command::Pause { herds, reason } => ("pause", run_pause(&herds, reason.as_deref())),
-        Command::Resume { herds } => ("resume", run_resume(&herds)),
-        Command::Retire { name, close, force } => ("retire", run_retire(&name, close, force)),
+        Command::Resume { herds } => ("resume", state().and_then(|a| run_resume(&a, &herds))),
+        Command::Retire { name, close, force } => (
+            "retire",
+            state().and_then(|mut a| run_retire(&mut a, &name, close, force)),
+        ),
         Command::Release {
             name,
             keep_branch,
             drop_branch,
-        } => ("release", run_release(&name, keep_branch, drop_branch)),
+        } => (
+            "release",
+            state().and_then(|mut a| run_release(&mut a, &name, keep_branch, drop_branch)),
+        ),
         Command::Revive {
             dry_run,
             name,
             startup,
-        } => ("revive", run_revive(dry_run, name, startup)),
-        Command::Prompt { name, force } => ("prompt", run_prompt(&name, force)),
+        } => (
+            "revive",
+            state().and_then(|mut a| run_revive(&mut a, dry_run, name, startup)),
+        ),
+        Command::Prompt { name, force } => (
+            "prompt",
+            state().and_then(|mut a| run_prompt(&mut a, &name, force)),
+        ),
         Command::Tell {
             name,
             text,
             text_file,
-        } => ("tell", run_tell(&name, text, text_file)),
+        } => (
+            "tell",
+            state().and_then(|mut a| run_tell(&mut a, &name, text, text_file)),
+        ),
         Command::Read { name, lines } => (
             "read",
-            run_op(
-                own_broker().as_ref(),
-                &broker::Op::Read {
+            state().and_then(|mut a| {
+                let op = broker::Op::Read {
                     name,
                     lines: lines as usize,
-                },
-            ),
+                };
+                run_routed(&mut a, &op)
+            }),
         ),
         Command::Gate { sha, base } => (
             "gate",
-            run_op(own_broker().as_ref(), &broker::Op::Gate { rev: sha, base }),
+            state().and_then(|mut a| run_routed(&mut a, &broker::Op::Gate { rev: sha, base })),
         ),
         Command::Restart {
             name: Some(name),
             force,
             own: false,
-        } => ("restart", run_restart(&name, force)),
-        Command::Restart { .. } => ("restart", run_restart_self()),
-        Command::RestartWait { name } => ("restart-wait", run_restart_wait(&name)),
-        Command::Broker { lead, check } => ("broker", run_broker(&lead, check)),
-        Command::BrokerRestart { lead } => ("broker-restart", run_broker_restart(&lead)),
-        Command::Status { all, strays, json } => ("status", run_status(all, strays, json)),
+        } => (
+            "restart",
+            state().and_then(|mut a| run_restart(&mut a, &name, force)),
+        ),
+        Command::Restart { .. } => (
+            "restart",
+            state().and_then(|mut a| run_restart_self(&mut a)),
+        ),
+        Command::RestartWait { name } => (
+            "restart-wait",
+            state().and_then(|mut a| run_restart_wait(&mut a, &name)),
+        ),
+        Command::Broker { lead, check } => {
+            ("broker", state().and_then(|a| run_broker(&a, &lead, check)))
+        }
+        Command::BrokerRestart { lead } => (
+            "broker-restart",
+            state().and_then(|a| run_broker_restart(&a, &lead)),
+        ),
+        Command::Status { all, strays, json } => (
+            "status",
+            state().and_then(|mut a| run_status(&mut a, all, strays, json)),
+        ),
         Command::Stats {
             herd,
             since,
@@ -928,44 +971,67 @@ fn main() -> ExitCode {
             json,
         } => (
             "stats",
-            run_stats(herd, usage::Window { since, until }, json),
+            state().and_then(|a| run_stats(&a, herd, usage::Window { since, until }, json)),
         ),
         Command::View {
             beside_shepherd: true,
             ..
-        } => ("view", run_view_beside_shepherd()),
-        Command::View { all, strays, .. } => ("view", run_view(all, strays)),
-        Command::Pr { url, popup } => ("pr", run_pr(url, popup)),
+        } => ("view", state().and_then(|a| run_view_beside_shepherd(&a))),
+        Command::View { all, strays, .. } => {
+            ("view", state().and_then(|a| run_view(a, all, strays)))
+        }
+        Command::Pr { url, popup } => ("pr", state().and_then(|a| run_pr(&a, url, popup))),
         Command::Report {
             kind,
             as_name,
             text,
-        } => ("report", run_report(kind, as_name, &text)),
-        Command::Handoff => ("handoff", run_handoff()),
+        } => (
+            "report",
+            state().and_then(|mut a| run_report(&mut a, kind, as_name, &text)),
+        ),
+        Command::Handoff => ("handoff", state().and_then(|a| run_handoff(&a))),
         Command::Reports {
             names,
             herd,
             all,
             since,
             tail,
-        } => ("reports", run_reports(names, herd, all, since, tail)),
+        } => (
+            "reports",
+            state().and_then(|a| run_reports(&a, names, herd, all, since, tail)),
+        ),
         Command::Watch {
             herds,
             timeout,
             settings,
-        } => ("watch", run_watch(&herds, timeout, settings)),
-        Command::StopHook => ("stop-hook", run_stop_hook()),
-        Command::HerdrEventHook => ("herdr-event-hook", run_herdr_event_hook()),
-        Command::SessionHook => ("session-hook", run_session_hook()),
-        Command::PromptHook => ("prompt-hook", run_prompt_hook()),
-        Command::SubagentHook => ("subagent-hook", run_subagent_hook()),
-        Command::ToolHook => ("tool-hook", run_tool_hook()),
+        } => (
+            "watch",
+            state().and_then(|a| run_watch(&a, &herds, timeout, settings)),
+        ),
+        Command::StopHook => ("stop-hook", state().and_then(|mut a| run_stop_hook(&mut a))),
+        Command::HerdrEventHook => (
+            "herdr-event-hook",
+            state().and_then(|mut a| run_herdr_event_hook(&mut a)),
+        ),
+        Command::SessionHook => (
+            "session-hook",
+            state().and_then(|mut a| run_session_hook(&mut a)),
+        ),
+        Command::PromptHook => ("prompt-hook", state().and_then(|a| run_prompt_hook(&a))),
+        Command::SubagentHook => (
+            "subagent-hook",
+            state().and_then(|mut a| run_subagent_hook(&mut a)),
+        ),
+        Command::ToolHook => ("tool-hook", state().and_then(|a| run_tool_hook(&a))),
         Command::FileHook => ("file-hook", run_file_hook()),
         Command::NotifyRun {
             member,
             sender,
             args,
-        } => ("notify-run", run_notify(member, sender, args)),
+        } => (
+            "notify-run",
+            state().and_then(|a| run_notify(&a, member, sender, args)),
+        ),
         Command::Doctor {
             verbose,
             json,
@@ -975,7 +1041,7 @@ fn main() -> ExitCode {
             herd,
         } => (
             "doctor",
-            run_doctor(verbose, json, settings, skills_dir, trackers, herd),
+            run_doctor(state(), verbose, json, settings, skills_dir, trackers, herd),
         ),
         Command::InstallHook {
             remove,
@@ -1051,17 +1117,19 @@ fn refused_to_leads(command: &Command) -> Option<(&'static str, &'static str)> {
 
 /// Refuses the running command, `why` saying whose it is, in a lead's pane
 /// or sandbox, as [`own_lead`] places it.
-fn refuse_from_lead(why: &str, by_pane: bool, ledger_free: bool) -> Result<()> {
-    let Ok(path) = FileLedger::default_path() else {
-        return Ok(());
-    };
-    let ledger = FileLedger::new(path);
+fn refuse_from_lead(
+    authority: &EmbeddedAuthority,
+    why: &str,
+    by_pane: bool,
+    ledger_free: bool,
+) -> Result<()> {
+    let ledger = authority.ledger();
     let lead = match by_pane {
-        true => own_lead(),
+        true => own_lead(authority),
         false => Paths::from_env().ok().and_then(|paths| {
             broker::find_lead(
                 &paths,
-                &ledger,
+                ledger,
                 &process::ProcFs,
                 std::process::id(),
                 None,
@@ -1069,17 +1137,17 @@ fn refuse_from_lead(why: &str, by_pane: bool, ledger_free: bool) -> Result<()> {
             )
         }),
     };
-    broker::refuse_from_lead(lead.as_ref(), &ledger, &process::ProcFs, why, ledger_free)
+    broker::refuse_from_lead(lead.as_ref(), ledger, &process::ProcFs, why, ledger_free)
 }
 
 /// Whether the lead in this pane may install, by its herd's `[lead] install`.
-fn own_lead_installs() -> bool {
-    let Some(lead) = own_lead() else {
+fn own_lead_installs(authority: &EmbeddedAuthority) -> bool {
+    let Some(lead) = own_lead(authority) else {
         return false;
     };
     let installs = || -> Result<bool> {
-        let ledger = FileLedger::new(FileLedger::default_path()?);
-        let herd = ledger
+        let herd = authority
+            .ledger()
             .entries()?
             .remove(lead.lead())
             .and_then(|record| record.herd)
@@ -1110,7 +1178,7 @@ fn by_pane(command: &Command) -> bool {
     !matches!(command, Command::Revive { startup: true, .. })
 }
 
-fn run_herd(action: HerdAction) -> Result<i32> {
+fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let paths = Paths::from_env()?;
     match action {
         HerdAction::Get { herd, key } => println!("{}", herd::get(&paths, &herd, &key)?),
@@ -1123,7 +1191,7 @@ fn run_herd(action: HerdAction) -> Result<i32> {
             false => println!("{key} was not set in {herd}"),
         },
         HerdAction::Upgrade { herd } => {
-            let running_leads = running_leads()?;
+            let running_leads = running_leads(&authority?)?;
             let stdin = std::io::stdin();
             let mut input = stdin.lock();
             let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -1141,14 +1209,15 @@ fn run_herd(action: HerdAction) -> Result<i32> {
             dry_run,
             keep_history,
         } => {
-            let mut ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-            let state = ledger.dir()?;
+            let mut authority = authority?;
+            let state = authority.state_dir().to_path_buf();
+            let ledger = authority.ledger_mut();
             let how = herd::Removal {
                 dry_run,
                 keep_history,
             };
             let mut out = vec![];
-            let result = herd::remove(&paths, &CliHerdr, &mut ledger, &state, &herd, how, &mut out);
+            let result = herd::remove(&paths, &CliHerdr, ledger, &state, &herd, how, &mut out);
             for line in out {
                 println!("{line}");
             }
@@ -1243,18 +1312,23 @@ fn run_pause(herds: &HerdsArg, reason: Option<&str>) -> Result<i32> {
     Ok(done.code)
 }
 
-fn run_resume(herds: &HerdsArg) -> Result<i32> {
+fn run_resume(authority: &EmbeddedAuthority, herds: &HerdsArg) -> Result<i32> {
     let paths = Paths::from_env().context("herd")?;
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    let reports = ledger.reports_dir()?;
-    let done = pause::resume(&paths, &ledger, &reports, herds.herds())?;
+    let ledger = authority.ledger();
+    let reports = authority.reports_dir();
+    let done = pause::resume(&paths, ledger, &reports, herds.herds())?;
     done.lines.iter().for_each(|line| println!("{line}"));
     Ok(done.code)
 }
 
-fn run_retire(name: &str, close: bool, force: bool) -> Result<i32> {
-    run_op(
-        own_broker().as_ref(),
+fn run_retire(
+    authority: &mut EmbeddedAuthority,
+    name: &str,
+    close: bool,
+    force: bool,
+) -> Result<i32> {
+    run_routed(
+        authority,
         &broker::Op::Retire {
             name: name.into(),
             close,
@@ -1263,9 +1337,14 @@ fn run_retire(name: &str, close: bool, force: bool) -> Result<i32> {
     )
 }
 
-fn run_release(name: &str, keep_branch: bool, drop_branch: bool) -> Result<i32> {
-    run_op(
-        own_broker().as_ref(),
+fn run_release(
+    authority: &mut EmbeddedAuthority,
+    name: &str,
+    keep_branch: bool,
+    drop_branch: bool,
+) -> Result<i32> {
+    run_routed(
+        authority,
         &broker::Op::Release {
             name: name.into(),
             keep_branch,
@@ -1274,7 +1353,12 @@ fn run_release(name: &str, keep_branch: bool, drop_branch: bool) -> Result<i32> 
     )
 }
 
-fn run_revive(dry_run: bool, name: Option<String>, startup: bool) -> Result<i32> {
+fn run_revive(
+    authority: &mut EmbeddedAuthority,
+    dry_run: bool,
+    name: Option<String>,
+    startup: bool,
+) -> Result<i32> {
     let refusal = "refused: revive is the shepherd's or the human's, and a lead runs this loopherd";
     let paths = Paths::from_env()?;
     let caller = sandbox::calling_lead(&paths, &process::ProcFs, std::process::id());
@@ -1302,9 +1386,8 @@ fn run_revive(dry_run: bool, name: Option<String>, startup: bool) -> Result<i32>
             Some(socket)
         }
     };
-    let mut ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
     if let Some(socket) = startup.as_deref().filter(|_| !dry_run) {
-        reopen_views(&ledger.dir()?, socket);
+        reopen_views(authority.state_dir(), socket);
     }
     let req = ReviveRequest {
         name,
@@ -1312,7 +1395,7 @@ fn run_revive(dry_run: bool, name: Option<String>, startup: bool) -> Result<i32>
         settle_timeout: Duration::from_secs(30),
         poll_interval: Duration::from_millis(250),
         start_timeout: Duration::from_secs(60),
-        reports_dir: ledger.reports_dir()?,
+        reports_dir: authority.reports_dir(),
         lock_timeout: Duration::from_secs(600),
         server: startup.is_some().then(std::os::unix::process::parent_id),
         startup,
@@ -1334,7 +1417,7 @@ fn run_revive(dry_run: bool, name: Option<String>, startup: bool) -> Result<i32>
     let (message, code) = revive(
         &CliHerdr,
         &process::ProcFs,
-        &mut ledger,
+        authority.ledger_mut(),
         &req,
         &live_session,
     )?
@@ -1364,19 +1447,24 @@ fn reopen_views(state: &Path, socket: &Path) {
     }
 }
 
-fn run_status(all: bool, strays: bool, json: bool) -> Result<i32> {
+fn run_status(
+    authority: &mut EmbeddedAuthority,
+    all: bool,
+    strays: bool,
+    json: bool,
+) -> Result<i32> {
     use std::io::IsTerminal;
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    if let Some(client) = own_broker() {
+    if let Some(client) = own_broker(authority) {
         let op = broker::Op::Status {
             all,
             strays,
             json,
             color: std::io::stdout().is_terminal(),
         };
-        return run_op(Some(&client), &op);
+        return run_op(authority, Some(&client), &op);
     }
-    broker::refuse_unrouted(&ledger, "status")?;
+    let ledger = authority.ledger();
+    broker::refuse_unrouted(ledger, "status")?;
     let format = match json {
         true => Format::Json,
         false => Format::Text {
@@ -1393,12 +1481,12 @@ fn run_status(all: bool, strays: bool, json: bool) -> Result<i32> {
     });
     let queues = paths.as_ref().map(|paths| Queues { paths, timeout });
     let subagents = status::Subagents {
-        mailboxes: &ledger.reports_dir()?,
+        mailboxes: &authority.reports_dir(),
         now: SystemTime::now(),
     };
     let out = status::status(
         &CliHerdr,
-        &ledger,
+        ledger,
         &pauses,
         queues.as_ref(),
         Options { all, strays },
@@ -1412,7 +1500,12 @@ fn run_status(all: bool, strays: bool, json: bool) -> Result<i32> {
     Ok(out.code)
 }
 
-fn run_stats(herd: Option<String>, window: usage::Window, json: bool) -> Result<i32> {
+fn run_stats(
+    authority: &EmbeddedAuthority,
+    herd: Option<String>,
+    window: usage::Window,
+    json: bool,
+) -> Result<i32> {
     if let (Some(since), Some(until)) = (window.since, window.until)
         && until <= since
     {
@@ -1424,7 +1517,7 @@ fn run_stats(herd: Option<String>, window: usage::Window, json: bool) -> Result<
             .error(ErrorKind::ValueValidation, "--until must be after --since")
             .exit();
     }
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
+    let ledger = authority.ledger();
     let claude_dir = install_hook::claude_dir().ok();
     let query = stats::Query {
         herd: herd.as_deref(),
@@ -1432,8 +1525,8 @@ fn run_stats(herd: Option<String>, window: usage::Window, json: bool) -> Result<
         now: SystemTime::now(),
         claude_dir: claude_dir.as_deref(),
     };
-    require_known(&ledger, herd.as_deref())?;
-    let (herds, warnings) = stats::stats(&ledger, &ledger.reports_dir()?, &query)?;
+    require_known(ledger, herd.as_deref())?;
+    let (herds, warnings) = stats::stats(ledger, &authority.reports_dir(), &query)?;
     match json {
         true => println!(
             "{}",
@@ -1447,10 +1540,13 @@ fn run_stats(herd: Option<String>, window: usage::Window, json: bool) -> Result<
     Ok(0)
 }
 
-fn run_view(all: bool, strays: bool) -> Result<i32> {
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
+fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32> {
     let subscriber = SocketSubscriber::new(CliHerdr.socket());
-    let (herds, state, config) = (Paths::from_env()?, ledger.dir()?, config_path()?);
+    let (herds, state, config) = (
+        Paths::from_env()?,
+        authority.state_dir().to_path_buf(),
+        config_path()?,
+    );
     let view_pane = match own_pane() {
         // The split pane gets the herdr server's environment, so pin the
         // roots this view resolved, set in its own environment or not.
@@ -1468,16 +1564,14 @@ fn run_view(all: bool, strays: bool) -> Result<i32> {
     let dirs = tui::Dirs {
         pauses: pause::Pauses::from_env()?,
         herds,
-        mailboxes: ledger.reports_dir()?,
+        mailboxes: authority.reports_dir(),
         config,
-        state,
         view_pane,
     };
-    let state = dirs.state.clone();
     let code = tui::run(
         CliHerdr,
         subscriber,
-        ledger,
+        authority,
         dirs,
         Options { all, strays },
         tui::theme::Theme::from_env(
@@ -1538,8 +1632,7 @@ fn workspace_cwd() -> Result<PathBuf> {
     }
 }
 
-fn run_view_beside_shepherd() -> Result<i32> {
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
+fn run_view_beside_shepherd(authority: &EmbeddedAuthority) -> Result<i32> {
     let current = std::env::var("HERDR_PANE_ID")
         .ok()
         .filter(|p| !p.is_empty());
@@ -1548,7 +1641,7 @@ fn run_view_beside_shepherd() -> Result<i32> {
     match view_pane::open(
         &CliHerdr,
         &process::ProcFs,
-        &ledger.dir()?,
+        authority.shepherd(),
         current.as_deref(),
         layout,
     )? {
@@ -1578,9 +1671,9 @@ fn view_outcome(how: &view_pane::How) -> String {
     }
 }
 
-fn run_pr(url: Option<String>, popup: bool) -> Result<i32> {
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    let reports = ledger.reports_dir()?;
+fn run_pr(authority: &EmbeddedAuthority, url: Option<String>, popup: bool) -> Result<i32> {
+    let ledger = authority.ledger();
+    let reports = authority.reports_dir();
     if popup {
         use std::io::IsTerminal;
         let width = match std::io::stdout().is_terminal() {
@@ -1656,9 +1749,9 @@ fn open_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn run_prompt(name: &str, force: bool) -> Result<i32> {
-    run_op(
-        own_broker().as_ref(),
+fn run_prompt(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Result<i32> {
+    run_routed(
+        authority,
         &broker::Op::Prompt {
             name: name.into(),
             force,
@@ -1666,7 +1759,12 @@ fn run_prompt(name: &str, force: bool) -> Result<i32> {
     )
 }
 
-fn run_tell(name: &str, text: Option<String>, text_file: Option<PathBuf>) -> Result<i32> {
+fn run_tell(
+    authority: &mut EmbeddedAuthority,
+    name: &str,
+    text: Option<String>,
+    text_file: Option<PathBuf>,
+) -> Result<i32> {
     let text = match (text, text_file) {
         (Some(text), _) => text,
         (None, Some(path)) => {
@@ -1674,8 +1772,8 @@ fn run_tell(name: &str, text: Option<String>, text_file: Option<PathBuf>) -> Res
         }
         (None, None) => unreachable!("clap requires text or --text-file"),
     };
-    run_op(
-        own_broker().as_ref(),
+    run_routed(
+        authority,
         &broker::Op::Tell {
             name: name.into(),
             text,
@@ -1684,12 +1782,18 @@ fn run_tell(name: &str, text: Option<String>, text_file: Option<PathBuf>) -> Res
 }
 
 /// Runs `op` through `client`, the lead's broker, or in this process when there is none.
-fn run_op(client: Option<&broker::Client>, op: &broker::Op) -> Result<i32> {
+fn run_op(
+    authority: &mut EmbeddedAuthority,
+    client: Option<&broker::Client>,
+    op: &broker::Op,
+) -> Result<i32> {
     let paths = Paths::from_env().context("herd")?;
-    let mut ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
+    // A second handle, since the ledger is borrowed mutably throughout.
+    let shepherd = authority.clone();
     let mut ctx = broker::Ctx {
         herdr: &CliHerdr,
-        ledger: &mut ledger,
+        ledger: authority.ledger_mut(),
+        shepherd: shepherd.shepherd(),
         paths: &paths,
         procs: &process::ProcFs,
         claude_dir: install_hook::claude_dir().ok(),
@@ -1710,6 +1814,12 @@ fn run_op(client: Option<&broker::Client>, op: &broker::Op) -> Result<i32> {
     broker::run(&mut ctx, client, op, &mut Printed)
 }
 
+/// Runs `op` through this process's lead's broker, if a lead runs it.
+fn run_routed(authority: &mut EmbeddedAuthority, op: &broker::Op) -> Result<i32> {
+    let broker = own_broker(authority);
+    run_op(authority, broker.as_ref(), op)
+}
+
 /// Prints an operation's output as it comes.
 struct Printed;
 
@@ -1724,23 +1834,22 @@ impl broker::Sink for Printed {
 }
 
 /// The broker of the lead running this loopherd, if a lead runs it.
-fn own_broker() -> Option<broker::Client> {
+fn own_broker(authority: &EmbeddedAuthority) -> Option<broker::Client> {
     let paths = Paths::from_env().ok()?;
-    Some(broker::Client::for_lead(&paths, own_lead()?.lead()))
+    Some(broker::Client::for_lead(
+        &paths,
+        own_lead(authority)?.lead(),
+    ))
 }
 
 /// The lead running this loopherd, if one does. The shepherd's pane may
 /// carry a dead lead's old id after a herdr restart, so only a lead ancestor
 /// makes it a lead's.
-fn own_lead() -> Option<broker::Found> {
+fn own_lead(authority: &EmbeddedAuthority) -> Option<broker::Found> {
     let paths = Paths::from_env().ok()?;
-    let ledger = FileLedger::new(FileLedger::default_path().ok()?);
+    let ledger = authority.ledger();
     let id = own_pane();
-    let shepherd = || {
-        ledger
-            .dir()
-            .is_ok_and(|state| shepherd_here(&state, id.as_deref()).is_some())
-    };
+    let shepherd = || shepherd_here(authority.shepherd(), id.as_deref()).is_some();
     let lineage = own_lineage();
     let socket = socket_from_env();
     let pane = id.as_deref().map(|id| tool_hook::Pane {
@@ -1750,7 +1859,7 @@ fn own_lead() -> Option<broker::Found> {
     });
     broker::find_lead(
         &paths,
-        &ledger,
+        ledger,
         &process::ProcFs,
         std::process::id(),
         pane.as_ref(),
@@ -1758,9 +1867,9 @@ fn own_lead() -> Option<broker::Found> {
     )
 }
 
-fn run_restart(name: &str, force: bool) -> Result<i32> {
-    run_op(
-        own_broker().as_ref(),
+fn run_restart(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Result<i32> {
+    run_routed(
+        authority,
         &broker::Op::Restart {
             name: name.into(),
             force,
@@ -1770,24 +1879,21 @@ fn run_restart(name: &str, force: bool) -> Result<i32> {
 
 const WAITER_FD: &str = "LOOPHERD_RESTART_WAITER_FD";
 
-fn run_restart_self() -> Result<i32> {
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    let state = ledger.dir()?;
+fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
     let caller = sandbox::calling_lead(&Paths::from_env()?, &process::ProcFs, std::process::id());
     if matches!(caller, Ok(None))
-        && let Some(place) = shepherd_here(&state, own_pane().as_deref())
+        && let Some(place) = shepherd_here(authority.shepherd(), own_pane().as_deref())
     {
-        let armed = arm_shepherd(&ledger, &state, &place)?;
+        let armed = arm_shepherd(authority, &place)?;
         spawn_waiter(context::SHEPHERD, armed.waiter)?;
         println!("{}", armed.message);
         return Ok(0);
     }
-    run_op(own_broker().as_ref(), &broker::Op::RestartSelf)
+    run_routed(authority, &broker::Op::RestartSelf)
 }
 
 fn arm_shepherd(
-    ledger: &FileLedger,
-    state: &Path,
+    authority: &EmbeddedAuthority,
     place: &shepherd_resume::Place,
 ) -> Result<shepherd_restart::Armed> {
     let config = Paths::from_env()?.herds.with_file_name("config.toml");
@@ -1795,10 +1901,11 @@ fn arm_shepherd(
         enabled: config::self_restart(&config)?,
         prompt_hook: install_hook::prompt_hook_installed(&install_hook::default_settings()?)?,
     };
-    let mailboxes = ledger.reports_dir()?;
+    let mailboxes = authority.reports_dir();
     let mut notify = |text: &str| notify_self_restart(text, &config, &mailboxes);
     shepherd_restart::arm(
-        state,
+        authority.state_dir(),
+        authority.shepherd(),
         place,
         &switches,
         &mut watch::RealClock::start(),
@@ -1849,7 +1956,7 @@ fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
     Ok(())
 }
 
-fn run_broker(lead: &str, check: bool) -> Result<i32> {
+fn run_broker(authority: &EmbeddedAuthority, lead: &str, check: bool) -> Result<i32> {
     // Before anything slow: an install landing during startup renames over this image's path.
     let origin = broker::origin();
     let inherited = broker::inherited_lock();
@@ -1871,7 +1978,6 @@ fn run_broker(lead: &str, check: bool) -> Result<i32> {
         // SAFETY: the broker has started no threads yet.
         unsafe { std::env::set_var(name, value) };
     }
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
     let host = broker::Host {
         herdr: &CliHerdr,
         procs: &process::ProcFs,
@@ -1880,6 +1986,7 @@ fn run_broker(lead: &str, check: bool) -> Result<i32> {
         live: live_session,
         spawn_waiter,
         prs: &github::GhCli::default(),
+        shepherd: authority.shepherd(),
         follow: Some(broker::Follow {
             installed: &|| installed_as(&origin.as_ref()?.path),
             reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
@@ -1890,7 +1997,7 @@ fn run_broker(lead: &str, check: bool) -> Result<i32> {
     };
     let served = broker::serve(
         &host,
-        &ledger,
+        authority,
         &paths,
         lead,
         Duration::from_millis(100),
@@ -1919,7 +2026,7 @@ fn installed_as(exe: &Path) -> Option<PathBuf> {
     (installed == exe).then_some(installed)
 }
 
-fn run_broker_restart(lead: &str) -> Result<i32> {
+fn run_broker_restart(authority: &EmbeddedAuthority, lead: &str) -> Result<i32> {
     // Before anything else: a reinstall after this still leaves a path to start the new broker from.
     let exe = broker::runnable_exe().with_context(|| {
         format!(
@@ -1928,28 +2035,33 @@ fn run_broker_restart(lead: &str) -> Result<i32> {
     })?;
     let paths = Paths::from_env()?;
     let caller = sandbox::calling_lead(&paths, &process::ProcFs, std::process::id());
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
+    let ledger = authority.ledger();
     // A broker, or a command its request runs, would wait on itself.
     let in_a_broker = std::env::var_os(broker::BROKER_ENV).is_some();
     let why = "broker-restart is the shepherd's or the human's";
     if in_a_broker || !matches!(caller, Ok(None)) {
         bail!("refused: {why}, and a lead runs this loopherd");
     }
-    broker::refuse_from_lead(own_lead().as_ref(), &ledger, &process::ProcFs, why, false)?;
+    broker::refuse_from_lead(
+        own_lead(authority).as_ref(),
+        ledger,
+        &process::ProcFs,
+        why,
+        false,
+    )?;
     broker::restart_broker(&paths, lead, &exe, &mut Printed)?;
     Ok(0)
 }
 
-fn run_restart_wait(name: &str) -> Result<i32> {
+fn run_restart_wait(authority: &mut EmbeddedAuthority, name: &str) -> Result<i32> {
     let fd = std::env::var(WAITER_FD)
         .ok()
         .and_then(|v| v.parse::<i32>().ok())
         .context("restart-wait runs only from `loopherd restart --self`, which holds its claim")?;
-    let mut ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    let state = ledger.dir()?;
+    let state = authority.state_dir().to_path_buf();
     // No member may be named `shepherd`.
     if name == context::SHEPHERD {
-        return run_shepherd_wait(&state, fd);
+        return run_shepherd_wait(authority, fd);
     }
     let _claim = restart::adopt_claim(&state, name, fd)?;
     let paths = Paths::from_env().inspect_err(|e| {
@@ -1972,7 +2084,7 @@ fn run_restart_wait(name: &str) -> Result<i32> {
     };
     restart::wait_then_restart(
         &CliHerdr,
-        &mut ledger,
+        authority.ledger_mut(),
         &req,
         restart::SELF_RESTART_TIMEOUT,
         Duration::from_secs(2),
@@ -1980,14 +2092,15 @@ fn run_restart_wait(name: &str) -> Result<i32> {
     Ok(0)
 }
 
-fn run_shepherd_wait(state: &Path, fd: std::os::fd::RawFd) -> Result<i32> {
-    let mailboxes = state.join("reports");
+fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> Result<i32> {
+    let state = authority.state_dir();
+    let mailboxes = authority.reports_dir();
     let config_file = Paths::from_env().map(|p| p.herds.with_file_name("config.toml"));
     let mut notify = |text: &str| match &config_file {
         Ok(config_file) => notify_self_restart(text, config_file, &mailboxes),
         Err(e) => eprintln!("loopherd restart-wait: warning: sent no notification: {e:#}"),
     };
-    let Some(place) = shepherd_resume::recorded_place(state) else {
+    let Some((place, _)) = authority.shepherd().place() else {
         let why = "the shepherd's handoff record is gone";
         notify(&format!("self-restart gave up: {why}"));
         bail!(why);
@@ -2000,6 +2113,7 @@ fn run_shepherd_wait(state: &Path, fd: std::os::fd::RawFd) -> Result<i32> {
     let waiter = shepherd_restart::Waiter {
         herdr: &CliHerdr,
         state,
+        shepherd: authority.shepherd(),
         mailboxes: &mailboxes,
         place: &place,
         alive: &alive,
@@ -2031,8 +2145,13 @@ fn notify_self_restart(text: &str, config: &Path, mailboxes: &Path) {
     notify_waiting(&[waiting], config, mailboxes);
 }
 
-fn run_report(kind: Kind, as_name: Option<String>, text: &str) -> Result<i32> {
-    if let Some(broker) = own_broker() {
+fn run_report(
+    authority: &mut EmbeddedAuthority,
+    kind: Kind,
+    as_name: Option<String>,
+    text: &str,
+) -> Result<i32> {
+    if let Some(broker) = own_broker(authority) {
         if let Some(other) = as_name.filter(|other| other != broker.lead()) {
             let lead = broker.lead();
             bail!("{lead} reports only as itself; {other}'s reports are {other}'s own");
@@ -2041,7 +2160,7 @@ fn run_report(kind: Kind, as_name: Option<String>, text: &str) -> Result<i32> {
             kind,
             text: text.into(),
         };
-        match run_op(Some(&broker), &op) {
+        match run_op(authority, Some(&broker), &op) {
             // A lead still on settings from before its broker wrote reports may write its own.
             Err(e) if e.downcast_ref::<broker::TooOld>().is_some() => {
                 let unlabelled = match kind {
@@ -2051,15 +2170,14 @@ fn run_report(kind: Kind, as_name: Option<String>, text: &str) -> Result<i32> {
                 eprintln!(
                     "loopherd report: warning: {e:#}; writing the report directly{unlabelled}"
                 );
-                let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
                 let entry = report::Entry::new(SystemTime::now(), report::Body::report(kind, text));
-                report::append(&ledger.reports_dir()?, broker.lead(), &entry)?;
+                report::append(&authority.reports_dir(), broker.lead(), &entry)?;
                 return Ok(0);
             }
             done => return done,
         }
     }
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
+    let ledger = authority.ledger();
     let own_pane = own_pane();
     let own_socket = socket_from_env();
     let who = Reporter {
@@ -2068,28 +2186,28 @@ fn run_report(kind: Kind, as_name: Option<String>, text: &str) -> Result<i32> {
         own_socket: own_socket.as_deref(),
         as_name: as_name.as_deref(),
     };
-    let mailboxes = ledger.reports_dir()?;
-    let name = report(&ledger, &mailboxes, &who, kind, text, SystemTime::now())?;
+    let mailboxes = authority.reports_dir();
+    let name = report(ledger, &mailboxes, &who, kind, text, SystemTime::now())?;
     let config = Paths::from_env().map(|p| p.herds.with_file_name("config.toml"));
     let labels = config.is_ok_and(|config| notify::labels_panes(&config));
     if kind != Kind::Question || !labels {
         return Ok(0);
     }
     if let Some(pane) = &own_pane
-        && let Err(e) = pane_label::lead_asked(&CliHerdr, &ledger, &mailboxes, pane, &name, text)
+        && let Err(e) = pane_label::lead_asked(&CliHerdr, ledger, &mailboxes, pane, &name, text)
     {
         eprintln!("loopherd report: warning: label pane {pane}: {e:#}");
     }
     Ok(0)
 }
 
-fn run_handoff() -> Result<i32> {
+fn run_handoff(authority: &EmbeddedAuthority) -> Result<i32> {
     let mut text = String::new();
     std::io::stdin()
         .read_to_string(&mut text)
         .context("read the handoff from stdin")?;
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    let name = match own_broker() {
+    let ledger = authority.ledger();
+    let name = match own_broker(authority) {
         Some(broker) => broker.lead().to_string(),
         None => {
             let own_pane = own_pane();
@@ -2100,12 +2218,11 @@ fn run_handoff() -> Result<i32> {
                 own_socket: own_socket.as_deref(),
                 as_name: None,
             };
-            report::reporter(&ledger, &who)?
+            report::reporter(ledger, &who)?
         }
     };
-    let reports = ledger.reports_dir()?;
-    let state = reports.parent().context("the state dir")?;
-    println!("wrote {}", handoff::write(state, &name, &text)?.display());
+    let written = handoff::write(authority.local_paths(), &name, &text)?;
+    println!("wrote {}", written.display());
     Ok(0)
 }
 
@@ -2122,14 +2239,15 @@ fn at_least_one(value: &str) -> Result<NonZeroUsize> {
 }
 
 fn run_reports(
+    authority: &EmbeddedAuthority,
     names: Vec<String>,
     herd: Option<String>,
     all: bool,
     since: Option<SystemTime>,
     tail: Option<NonZeroUsize>,
 ) -> Result<i32> {
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    require_known(&ledger, herd.as_deref())?;
+    let ledger = authority.ledger();
+    require_known(ledger, herd.as_deref())?;
     let filter = Filter {
         names: &names,
         herd: herd.as_deref(),
@@ -2137,7 +2255,7 @@ fn run_reports(
         since,
         tail,
     };
-    let read = reports(&ledger, &ledger.reports_dir()?, &filter)?;
+    let read = reports(ledger, &authority.reports_dir(), &filter)?;
     for line in read.lines {
         println!("{line}");
     }
@@ -2148,7 +2266,7 @@ fn run_reports(
 }
 
 /// Refuses a `--herd` naming no herd, so a typo isn't read as a quiet herd.
-fn require_known(ledger: &FileLedger, herd: Option<&str>) -> Result<()> {
+fn require_known(ledger: &dyn Ledger, herd: Option<&str>) -> Result<()> {
     match herd {
         Some(herd) if !herd::known(&Paths::from_env()?.herds, ledger, herd)? => {
             bail!("no herd {herd}")
@@ -2157,7 +2275,12 @@ fn require_known(ledger: &FileLedger, herd: Option<&str>) -> Result<()> {
     }
 }
 
-fn run_watch(herds: &[String], timeout: Option<u64>, settings: Option<PathBuf>) -> Result<i32> {
+fn run_watch(
+    authority: &EmbeddedAuthority,
+    herds: &[String],
+    timeout: Option<u64>,
+    settings: Option<PathBuf>,
+) -> Result<i32> {
     let herd_paths = Paths::from_env().context("herd")?;
     let caller = sandbox::calling_lead(&herd_paths, &process::ProcFs, std::process::id())?;
     let settings = match (settings, &caller) {
@@ -2183,7 +2306,7 @@ fn run_watch(herds: &[String], timeout: Option<u64>, settings: Option<PathBuf>) 
             eprintln!("loopherd watch: warning: no herd file for {herd}");
         }
     }
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
+    let ledger = authority.ledger();
     let own_pane = own_pane();
     let own_socket = socket_from_env();
     // Its checks and merge lookups run outside the sandbox, so as the lead, not the human.
@@ -2213,10 +2336,10 @@ fn run_watch(herds: &[String], timeout: Option<u64>, settings: Option<PathBuf>) 
         merges: None,
         pane_label: false,
     };
-    let state = ledger.dir()?;
+    let state = authority.state_dir().to_path_buf();
     let handoff = || shepherd_handoff(&herd_paths, &state);
     let config = herd_paths.herds.with_file_name("config.toml");
-    let mailboxes = ledger.reports_dir()?;
+    let mailboxes = authority.reports_dir();
     let notify_own = |events: &[notify::Waiting]| notify_waiting(events, &config, &mailboxes);
     let gh = github::GhCli::default();
     let req = watch::Request {
@@ -2228,8 +2351,8 @@ fn run_watch(herds: &[String], timeout: Option<u64>, settings: Option<PathBuf>) 
     };
     let woke = watch::watch(
         &CliHerdr,
-        &ledger,
-        &ledger.reports_dir()?,
+        ledger,
+        &authority.reports_dir(),
         &req,
         &mut watch::RealClock::start(),
         &mut |warning| eprintln!("loopherd watch: {warning}"),
@@ -2244,7 +2367,9 @@ fn run_watch(herds: &[String], timeout: Option<u64>, settings: Option<PathBuf>) 
         .and_then(|()| out.flush())
         .context("print the wake; left it unread")?;
     notify_waiting(&wake.waiting, &config, &mailboxes);
-    wake.mark_read(&mut |warning| eprintln!("loopherd watch: warning: {warning}"))?;
+    wake.mark_read(authority.shepherd(), &mut |warning| {
+        eprintln!("loopherd watch: warning: {warning}")
+    })?;
     Ok(0)
 }
 
@@ -2300,8 +2425,12 @@ fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &Path) 
     }
 }
 
-fn run_notify(member: String, sender: notify::Sender, args: Vec<String>) -> Result<i32> {
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
+fn run_notify(
+    authority: &EmbeddedAuthority,
+    member: String,
+    sender: notify::Sender,
+    args: Vec<String>,
+) -> Result<i32> {
     let launch = notify::Launch {
         sender,
         member,
@@ -2309,7 +2438,7 @@ fn run_notify(member: String, sender: notify::Sender, args: Vec<String>) -> Resu
     };
     notify::run(
         &launch,
-        &ledger.reports_dir()?,
+        &authority.reports_dir(),
         notify::TIMEOUT,
         SystemTime::now(),
     )?;
@@ -2347,7 +2476,7 @@ fn live_session(session: &str) -> String {
     CliHerdr.live_session(session)
 }
 
-fn run_stop_hook() -> Result<i32> {
+fn run_stop_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
     // Outside herdr there is no member to find; skip even the ledger read.
     let Some(pane) = own_pane() else {
         return Ok(0);
@@ -2357,17 +2486,17 @@ fn run_stop_hook() -> Result<i32> {
         .read_to_end(&mut input)
         .context("read hook input")?;
     let socket = socket_from_env();
-    let mut ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
     let pane = stop_hook::Pane {
         id: &pane,
         lineage: &own_lineage(),
         socket: socket.as_deref(),
         claude_pid: process::claude_pid_from_env(&process::ProcFs),
     };
-    let reports = ledger.reports_dir()?;
-    let state = ledger.dir()?;
-    if let Some(place) = shepherd_here(&state, Some(pane.id))
-        && let Err(e) = stop_hook::shepherd_stopped(&state, &place, &input, SystemTime::now())
+    let reports = authority.reports_dir();
+    let state = authority.state_dir().to_path_buf();
+    if let Some(place) = shepherd_here(authority.shepherd(), Some(pane.id))
+        && let Err(e) =
+            stop_hook::shepherd_stopped(authority.shepherd(), &place, &input, SystemTime::now())
     {
         eprintln!("loopherd stop-hook: warning: record the shepherd's stop: {e:#}");
     }
@@ -2382,7 +2511,7 @@ fn run_stop_hook() -> Result<i32> {
         context::handoff_block(member, &input, &limit, &state, &note)
     };
     let stopped = stop_hook::stop_hook(
-        &mut ledger,
+        authority.ledger_mut(),
         &process::ProcFs,
         &reports,
         &pane,
@@ -2403,15 +2532,14 @@ fn run_stop_hook() -> Result<i32> {
 
 /// Exits 0 on every error, after printing it: a running watch's poll
 /// still covers a missed `blocked` or `gone`, though not a missed move.
-fn run_herdr_event_hook() -> Result<i32> {
-    let record = || -> Result<()> {
+fn run_herdr_event_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
+    let mut record = || -> Result<()> {
         let event = std::env::var("HERDR_PLUGIN_EVENT").context("no HERDR_PLUGIN_EVENT")?;
         let json =
             std::env::var("HERDR_PLUGIN_EVENT_JSON").context("no HERDR_PLUGIN_EVENT_JSON")?;
-        let mut ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-        let reports = ledger.reports_dir()?;
+        let reports = authority.reports_dir();
         pane_event::event_hook(
-            &mut ledger,
+            authority.ledger_mut(),
             &reports,
             &event,
             &json,
@@ -2426,7 +2554,7 @@ fn run_herdr_event_hook() -> Result<i32> {
     Ok(0)
 }
 
-fn run_session_hook() -> Result<i32> {
+fn run_session_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -2435,14 +2563,13 @@ fn run_session_hook() -> Result<i32> {
         .read_to_end(&mut input)
         .context("read hook input")?;
     let socket = socket_from_env();
-    let mut ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
     let pane = session_hook::Pane {
         id: &pane,
         lineage: &own_lineage(),
         socket: socket.as_deref(),
         claude_pid: process::claude_pid_from_env(&process::ProcFs),
     };
-    match shepherd_resume(&ledger, &pane, &input) {
+    match shepherd_resume(authority.shepherd(), &pane, &input) {
         Ok(None) => {}
         Ok(Some(context)) => println!(
             "{}",
@@ -2453,7 +2580,8 @@ fn run_session_hook() -> Result<i32> {
         ),
         Err(e) => eprintln!("loopherd session-hook: warning: shepherd resume: {e:#}"),
     }
-    if let Err(e) = pane_label::session_started(&CliHerdr, &ledger.reports_dir()?, pane.id, &input)
+    if let Err(e) =
+        pane_label::session_started(&CliHerdr, &authority.reports_dir(), pane.id, &input)
     {
         eprintln!(
             "loopherd session-hook: warning: clear pane {}'s label: {e:#}",
@@ -2461,7 +2589,7 @@ fn run_session_hook() -> Result<i32> {
         );
     }
     session_hook::session_hook(
-        &mut ledger,
+        authority.ledger_mut(),
         &process::ProcFs,
         &pane,
         &input,
@@ -2474,19 +2602,22 @@ fn run_session_hook() -> Result<i32> {
 /// Follows the Claude where the shepherd's last handoff was recorded across
 /// its session starts, and returns its resume context on the `/clear` that resumes it.
 fn shepherd_resume(
-    ledger: &FileLedger,
+    shepherd: &dyn ShepherdRecord,
     pane: &session_hook::Pane,
     input: &[u8],
 ) -> Result<Option<String>> {
     let Some(place) = own_place(Some(pane.id)) else {
         return Ok(None);
     };
-    shepherd_resume::session_started(&ledger.dir()?, &place, input, &live_session)
+    shepherd.session_started(&place, input, &live_session)
 }
 
 /// [`own_place`] when the shepherd's handoff record names it.
-fn shepherd_here(state: &Path, pane: Option<&str>) -> Option<shepherd_resume::Place> {
-    let recorded = shepherd_resume::recorded_place(state)?;
+fn shepherd_here(
+    shepherd: &dyn ShepherdRecord,
+    pane: Option<&str>,
+) -> Option<shepherd_resume::Place> {
+    let (recorded, _) = shepherd.place()?;
     own_place(pane).filter(|place| *place == recorded)
 }
 
@@ -2503,7 +2634,7 @@ fn own_place(pane: Option<&str>) -> Option<shepherd_resume::Place> {
     })
 }
 
-fn run_subagent_hook() -> Result<i32> {
+fn run_subagent_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -2512,15 +2643,14 @@ fn run_subagent_hook() -> Result<i32> {
         .read_to_end(&mut input)
         .context("read hook input")?;
     let socket = socket_from_env();
-    let mut ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    let reports = ledger.reports_dir()?;
+    let reports = authority.reports_dir();
     let pane = subagent_hook::Pane {
         id: &pane,
         lineage: &own_lineage(),
         socket: socket.as_deref(),
     };
     subagent_hook::subagent_hook(
-        &mut ledger,
+        authority.ledger_mut(),
         &reports,
         &pane,
         &input,
@@ -2530,7 +2660,7 @@ fn run_subagent_hook() -> Result<i32> {
     Ok(0)
 }
 
-fn run_prompt_hook() -> Result<i32> {
+fn run_prompt_hook(authority: &EmbeddedAuthority) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -2538,17 +2668,18 @@ fn run_prompt_hook() -> Result<i32> {
     std::io::stdin()
         .read_to_end(&mut input)
         .context("read hook input")?;
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    let state = ledger.dir()?;
-    if let Some(place) = shepherd_here(&state, Some(&pane)) {
-        let mailboxes = ledger.reports_dir()?;
+    let ledger = authority.ledger();
+    let state = authority.state_dir().to_path_buf();
+    if let Some(place) = shepherd_here(authority.shepherd(), Some(&pane)) {
+        let mailboxes = authority.reports_dir();
         let mut notify = |text: &str| match Paths::from_env() {
             Ok(paths) => {
                 notify_self_restart(text, &paths.herds.with_file_name("config.toml"), &mailboxes)
             }
             Err(e) => eprintln!("loopherd prompt-hook: warning: sent no notification: {e:#}"),
         };
-        match shepherd_restart::prompted(&state, &place, &input, &mut notify) {
+        match shepherd_restart::prompted(&state, authority.shepherd(), &place, &input, &mut notify)
+        {
             Ok(None) => {}
             Ok(Some(context)) => println!(
                 "{}",
@@ -2560,9 +2691,9 @@ fn run_prompt_hook() -> Result<i32> {
             Err(e) => eprintln!("loopherd prompt-hook: warning: shepherd self-restart: {e:#}"),
         }
     }
-    let mailboxes = ledger.reports_dir()?;
+    let mailboxes = authority.reports_dir();
     if let Err(e) = awaiting::prompted(
-        &ledger,
+        ledger,
         &mailboxes,
         &pane,
         &own_lineage(),
@@ -2575,7 +2706,7 @@ fn run_prompt_hook() -> Result<i32> {
     Ok(0)
 }
 
-fn run_tool_hook() -> Result<i32> {
+fn run_tool_hook(authority: &EmbeddedAuthority) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -2586,14 +2717,14 @@ fn run_tool_hook() -> Result<i32> {
     std::io::stdin()
         .read_to_end(&mut input)
         .context("read hook input")?;
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
+    let ledger = authority.ledger();
     let pane = tool_hook::Pane {
         id: &pane,
         lineage: &own_lineage(),
         socket: Some(&socket),
     };
     let switches = |herd: &str| herd::lead_switches(&Paths::from_env()?, herd);
-    if let Some(reason) = tool_hook::tool_hook(&ledger, &pane, &input, &switches)? {
+    if let Some(reason) = tool_hook::tool_hook(ledger, &pane, &input, &switches)? {
         println!("{}", tool_hook::deny(&reason));
     }
     Ok(0)
@@ -2612,6 +2743,7 @@ fn run_file_hook() -> Result<i32> {
 }
 
 fn run_doctor(
+    authority: Result<EmbeddedAuthority>,
     verbose: bool,
     json: bool,
     settings: Option<PathBuf>,
@@ -2619,14 +2751,14 @@ fn run_doctor(
     trackers: bool,
     herd: Option<String>,
 ) -> Result<i32> {
-    let setup = || -> Result<doctor::Setup> {
+    let setup = herd::Paths::from_env().and_then(|paths| {
         Ok(doctor::Setup {
-            paths: herd::Paths::from_env()?,
-            ledger: FileLedger::new(FileLedger::default_path()?),
+            paths,
+            authority: authority?,
         })
-    };
+    });
     let checks = doctor_install(settings, skills_dir).and_then(|install| {
-        let mut checks = doctor::checks(&install, &setup(), herd.as_deref(), &CliHerdr)?;
+        let mut checks = doctor::checks(&install, &setup, herd.as_deref(), &CliHerdr)?;
         if let Ok(paths) = Paths::from_env() {
             let rules = github::GhCli::default();
             checks.extend(doctor::ruleset_checks(&paths, herd.as_deref(), &rules));
@@ -2950,9 +3082,9 @@ fn own_pane() -> Option<String> {
         .filter(|p| !p.is_empty())
 }
 
-fn run_spawn(args: SpawnArgs) -> Result<i32> {
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    broker::refuse_spawn(own_broker().as_ref(), &ledger)?;
+fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> {
+    let ledger = authority.ledger();
+    broker::refuse_spawn(own_broker(authority).as_ref(), ledger)?;
     let prompt = match &args.prompt_file {
         Some(path) => Some(Prompt {
             source: format!("--prompt-file {}", path.display()),
@@ -2982,15 +3114,15 @@ fn run_spawn(args: SpawnArgs) -> Result<i32> {
         claude_args: args.claude_args,
         member_of: None,
     };
-    let mut ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    let inherited = inherited_workspace(&ledger)?;
-    let spawned = spawn(&CliHerdr, &mut ledger, &req, inherited.as_deref())?;
+    let ledger = authority.ledger_mut();
+    let inherited = inherited_workspace(ledger)?;
+    let spawned = spawn(&CliHerdr, ledger, &req, inherited.as_deref())?;
     let (message, code) = spawned.report(&req.name);
     println!("{message}");
     Ok(code)
 }
 
-fn run_add(args: AddArgs) -> Result<i32> {
+fn run_add(authority: &mut EmbeddedAuthority, args: AddArgs) -> Result<i32> {
     let op = broker::Op::Add {
         herd: args.herd,
         template: args.template,
@@ -3000,10 +3132,10 @@ fn run_add(args: AddArgs) -> Result<i32> {
         ready_timeout_secs: args.ready_timeout,
         no_focus: args.no_focus,
     };
-    run_op(own_broker().as_ref(), &op)
+    run_routed(authority, &op)
 }
 
-fn run_lead(args: LeadArgs) -> Result<i32> {
+fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
     let paths = Paths::from_env().context("herd")?;
     let req = LeadRequest {
         herd: args.herd,
@@ -3012,11 +3144,11 @@ fn run_lead(args: LeadArgs) -> Result<i32> {
         sandbox: sandbox::probe,
         broker: broker::start,
     };
-    let mut ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
-    let inherited = inherited_workspace(&ledger)?;
+    let ledger = authority.ledger_mut();
+    let inherited = inherited_workspace(ledger)?;
     let (message, code) = lead::run(
         &CliHerdr,
-        &mut ledger,
+        ledger,
         &paths,
         &req,
         args.dry_run,
@@ -3026,13 +3158,18 @@ fn run_lead(args: LeadArgs) -> Result<i32> {
     Ok(code)
 }
 
-fn run_feed(herd: String, dry_run: bool, ready_timeout: u64) -> Result<i32> {
+fn run_feed(
+    authority: &mut EmbeddedAuthority,
+    herd: String,
+    dry_run: bool,
+    ready_timeout: u64,
+) -> Result<i32> {
     let op = broker::Op::Feed {
         herd,
         dry_run,
         ready_timeout_secs: ready_timeout,
     };
-    run_op(own_broker().as_ref(), &op)
+    run_routed(authority, &op)
 }
 
 fn own_process() -> Result<Process> {
@@ -3043,9 +3180,9 @@ fn own_process() -> Result<Process> {
     Ok(Process { pid, start })
 }
 
-fn run_init(args: InitArgs) -> Result<i32> {
+fn run_init(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let diff = args.diff;
-    match init_or_diff(args) {
+    match init_or_diff(args, authority) {
         // diff(1)'s codes, so trouble can't read as drift.
         Err(e) if diff => {
             eprintln!("loopherd init: {e:#}");
@@ -3055,7 +3192,7 @@ fn run_init(args: InitArgs) -> Result<i32> {
     }
 }
 
-fn init_or_diff(args: InitArgs) -> Result<i32> {
+fn init_or_diff(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let paths = Paths::from_env().context("herd")?;
     let dir = std::env::current_dir().context("current directory")?;
     let req = init::Request {
@@ -3078,7 +3215,9 @@ fn init_or_diff(args: InitArgs) -> Result<i32> {
         context_limit: args.context_limit,
         with: &args.with,
         // Only a re-run's migration offers read it, to note a running lead.
-        running_leads: &running_leads().unwrap_or_default(),
+        running_leads: &authority
+            .and_then(|a| running_leads(&a))
+            .unwrap_or_default(),
     };
     if args.diff {
         return Ok(match init::diff(&paths, req)? {
@@ -3096,8 +3235,8 @@ fn init_or_diff(args: InitArgs) -> Result<i32> {
 }
 
 /// The herds whose lead is in the ledger and not retired.
-fn running_leads() -> Result<std::collections::BTreeSet<String>> {
-    let ledger = FileLedger::new(FileLedger::default_path().context("ledger")?);
+fn running_leads(authority: &EmbeddedAuthority) -> Result<std::collections::BTreeSet<String>> {
+    let ledger = authority.ledger();
     Ok(ledger
         .entries()?
         .into_values()

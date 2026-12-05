@@ -3564,6 +3564,7 @@ mod tests {
             &herdr,
             &crate::process::FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &crate::sandbox::Guard::new(setup.paths(), None),
             "lead-h",
             now,
@@ -3608,6 +3609,7 @@ mod tests {
             &elsewhere,
             &crate::process::FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &crate::sandbox::Guard::new(setup.paths(), None),
             "lead-h",
             std::time::SystemTime::now(),
@@ -3650,6 +3652,7 @@ mod tests {
             &herdr,
             &crate::process::FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &crate::sandbox::Guard::new(setup.paths(), None),
             "lead-h",
             std::time::SystemTime::now(),
@@ -3691,6 +3694,7 @@ mod tests {
         let pid = std::process::id();
         let paths = setup.paths();
         let mut ctx = Ctx {
+            shepherd: &crate::authority::MemShepherd::default(),
             herdr,
             ledger,
             paths: &paths,

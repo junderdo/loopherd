@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::authority::ShepherdRecord;
 use crate::context::ShepherdHandoff;
 use crate::feed::{claimable, claimable_count, run_check, run_in_repo, run_source};
 use crate::github::Merges;
@@ -164,10 +165,14 @@ pub struct Wake {
 }
 
 impl Wake {
-    pub fn mark_read(self, warn: &mut dyn FnMut(String)) -> Result<()> {
+    pub fn mark_read(
+        self,
+        shepherd: &dyn ShepherdRecord,
+        warn: &mut dyn FnMut(String),
+    ) -> Result<()> {
         self.pending.into_iter().try_for_each(Pending::save)?;
         self.fired.map_or(Ok(()), Fired::save)?;
-        self.handoff.map_or(Ok(()), |h| h.mark(warn))
+        self.handoff.map_or(Ok(()), |h| h.mark(shepherd, warn))
     }
 }
 
@@ -1920,6 +1925,7 @@ fn own_questions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authority::MemShepherd;
     use crate::github::fake::FakeMerges;
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{FileLedger, MemLedger};
@@ -2050,7 +2056,8 @@ mod tests {
 
     fn printed(wake: Wake) -> Vec<String> {
         let lines = wake.lines.clone();
-        wake.mark_read(&mut |_| {}).unwrap();
+        wake.mark_read(&MemShepherd::default(), &mut |_| {})
+            .unwrap();
         lines
     }
 
@@ -2173,7 +2180,11 @@ mod tests {
             &mut steps(|_| {}),
             &mut |_| {},
         );
-        first.unwrap().unwrap().mark_read(&mut |_| {}).unwrap();
+        first
+            .unwrap()
+            .unwrap()
+            .mark_read(&MemShepherd::default(), &mut |_| {})
+            .unwrap();
 
         let wake = watch(&herdr, &ledger, dir.path(), &EVERY, &mut clock, &mut |_| {});
 

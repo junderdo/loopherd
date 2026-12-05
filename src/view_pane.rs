@@ -4,14 +4,13 @@
 
 pub mod restore;
 
-use std::path::Path;
-
 use anyhow::{Result, bail};
 
+use crate::authority::ShepherdRecord;
 use crate::herdr::{Herdr, Landed, Pane, Placement, Side};
 use crate::ledger::Process;
 use crate::process::{self, Procs};
-use crate::shepherd_resume::{self, Place};
+use crate::shepherd_resume::Place;
 
 const VIEW: &str = "view";
 /// The view pane's title in the plugin manifest, which herdr shows as its label.
@@ -102,18 +101,18 @@ pub enum How {
     Unswapped { why: String, focused: bool },
 }
 
-/// Opens the view beside the shepherd's recorded pane in `state`, else
+/// Opens the view beside the shepherd's recorded pane, else
 /// beside `current`, the pane the action ran from, else in the popup;
 /// `layout` says which side.
 pub fn open(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
-    state: &Path,
+    shepherd: &dyn ShepherdRecord,
     current: Option<&str>,
     layout: Layout,
 ) -> Result<Opened> {
     let side = layout.view_side();
-    let why = match shepherd_resume::recorded_place_and_shell(state) {
+    let why = match shepherd.place() {
         None => "no shepherd recorded yet; its first handoff records its pane".to_string(),
         Some((place, _)) if herdr.socket().as_ref() != Some(&place.socket) => format!(
             "the recorded shepherd ({}) is in another herdr session",
@@ -239,6 +238,9 @@ fn views_in_tab_of(herdr: &dyn Herdr, target: &Pane) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
     use crate::process::{CLAUDE, FakeProcs, PANE_SHELL};
     use std::path::PathBuf;
@@ -269,7 +271,7 @@ mod tests {
 
     /// A record from before the pane's shell was recorded has `shell` `None`.
     fn record_shepherd_with(state: &Path, pane: &str, socket: &str, shell: Option<Process>) {
-        let place = shepherd_resume::Place {
+        let place = Place {
             pane: pane.into(),
             socket: PathBuf::from(socket),
             process: Process {
@@ -277,7 +279,10 @@ mod tests {
                 start: 300,
             },
         };
-        shepherd_resume::record(state, &place, shell, "s-1", SystemTime::now()).unwrap();
+        EmbeddedAuthority::at(state)
+            .shepherd()
+            .record(&place, shell, "s-1", SystemTime::now())
+            .unwrap();
     }
 
     fn note(herdr: &FakeHerdr) -> String {
@@ -315,7 +320,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
         )
@@ -346,7 +351,7 @@ mod tests {
         open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
         )
@@ -356,7 +361,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
         )
@@ -380,7 +385,7 @@ mod tests {
         open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
         )
@@ -390,7 +395,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view),
             Layout::SideBySide,
         )
@@ -411,7 +416,7 @@ mod tests {
         open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&other),
             Layout::SideBySide,
         )
@@ -421,7 +426,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
         )
@@ -448,7 +453,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
         )
@@ -493,7 +498,7 @@ mod tests {
         open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
         )
@@ -503,7 +508,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
         )
@@ -530,7 +535,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
         )
@@ -564,7 +569,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
         )
@@ -587,7 +592,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
         )
@@ -611,7 +616,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
         )
@@ -635,7 +640,7 @@ mod tests {
         let opened = open(
             &herdr,
             &procs,
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
         )
@@ -664,7 +669,7 @@ mod tests {
             let opened = open(
                 &herdr,
                 &restarted,
-                state.path(),
+                EmbeddedAuthority::at(state.path()).shepherd(),
                 Some(&current),
                 Layout::SideBySide,
             )
@@ -684,7 +689,14 @@ mod tests {
         resumed.add(10, "/usr/bin/herdr", 1, 100);
         resumed.add(20, "/bin/bash", 10, 200);
 
-        let opened = open(&herdr, &resumed, state.path(), None, Layout::SideBySide).unwrap();
+        let opened = open(
+            &herdr,
+            &resumed,
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            None,
+            Layout::SideBySide,
+        )
+        .unwrap();
 
         assert_eq!(
             opened,
@@ -706,7 +718,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
         )
@@ -734,7 +746,7 @@ mod tests {
         let opened = open(
             &herdr,
             &quit,
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
         )
@@ -755,7 +767,14 @@ mod tests {
         execed.add(10, "/usr/bin/herdr", 1, 100);
         execed.add(30, CLAUDE, 10, 300);
 
-        let opened = open(&herdr, &execed, state.path(), None, Layout::SideBySide).unwrap();
+        let opened = open(
+            &herdr,
+            &execed,
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            None,
+            Layout::SideBySide,
+        )
+        .unwrap();
 
         assert_eq!(
             opened,
@@ -777,7 +796,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
         )
@@ -798,7 +817,7 @@ mod tests {
             let opened = open(
                 &herdr,
                 &FakeProcs::default(),
-                state.path(),
+                EmbeddedAuthority::at(state.path()).shepherd(),
                 Some(&current),
                 Layout::SideBySide,
             );
@@ -817,7 +836,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
         )
@@ -835,7 +854,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
         )
@@ -859,7 +878,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some("w1:p77"),
             Layout::SideBySide,
         )
@@ -886,7 +905,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
         )
@@ -920,7 +939,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
         )
@@ -950,7 +969,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
         )
@@ -980,7 +999,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
         )
@@ -1007,7 +1026,7 @@ mod tests {
         open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
         )
@@ -1017,7 +1036,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
         )
@@ -1042,7 +1061,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::Stacked,
         )
@@ -1066,7 +1085,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::Stacked,
         )
@@ -1088,7 +1107,7 @@ mod tests {
         let opened = open(
             &herdr,
             &FakeProcs::pane(),
-            state.path(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
         )
