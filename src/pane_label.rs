@@ -94,16 +94,19 @@ pub fn is_background_event(prompt: &str) -> bool {
         return false;
     }
     // Every candidate is a suffix of `prompt`, so its length names it.
-    let mut tried = HashSet::new();
+    let mut tried = HashSet::from([prompt.len()]);
     let mut todo = vec![prompt];
     while let Some(rest) = todo.pop() {
-        let rest = rest.trim_start();
         if rest.is_empty() {
             return true;
         }
-        if tried.insert(rest.len()) {
-            todo.extend(strip_subagent_message(rest));
-            todo.extend(notification_ends(rest));
+        let next = strip_subagent_message(rest)
+            .into_iter()
+            .chain(notification_ends(rest));
+        for candidate in next.map(str::trim_start) {
+            if tried.insert(candidate.len()) {
+                todo.push(candidate);
+            }
         }
     }
     false
@@ -156,6 +159,8 @@ fn notification_ends(prompt: &str) -> Vec<&str> {
             }
             continue;
         }
+        // No nesting, even of the same name: a stray opening line in a result
+        // mustn't keep it open past its own `</result>` and the human's text after.
         field = match field {
             Some(name) if line.contains(&format!("</{name}>")) => None,
             Some(name) => Some(name),
@@ -185,7 +190,8 @@ fn opened_field(line: &str) -> Option<&str> {
 }
 
 /// Whether `line`, the rest of an opening `<task-notification>` line, is the
-/// rest of a one-line block: only `<name>…</name>` fields, then the closing tag.
+/// rest of a one-line block: only `<name>…</name>` fields, then the closing
+/// tag. A field may hold anything but that closing tag.
 fn is_one_line_block(line: &str) -> bool {
     let mut rest = line.trim_start();
     while rest != CLOSE {
@@ -196,7 +202,7 @@ fn is_one_line_block(line: &str) -> bool {
         let Some(end) = rest.find(&close) else {
             return false;
         };
-        if rest[name.len() + 2..end].contains('<') {
+        if rest[name.len() + 2..end].contains(CLOSE) {
             return false;
         }
         rest = rest[end + close.len()..].trim_start();
@@ -699,6 +705,20 @@ pub(crate) mod tests {
         assert!(!is_background_event(
             "<task-notification><status>failed</status> use postgres</task-notification>"
         ));
+        assert!(!is_background_event(
+            "<task-notification><a>x </task-notification> use postgres </a></task-notification>"
+        ));
+    }
+
+    #[test]
+    fn a_one_line_block_may_nest_fields_and_quote_a_bare_angle_bracket() {
+        for block in [
+            "<task-notification><task-id>x</task-id><usage><n>1</n></usage></task-notification>",
+            "<task-notification><summary>ran grep '<a' f</summary></task-notification>",
+        ] {
+            assert!(is_background_event(block));
+            assert!(!is_background_event(&format!("{block} use postgres")));
+        }
     }
 
     #[test]
@@ -737,8 +757,40 @@ pub(crate) mod tests {
         assert!(!is_background_event(&format!(
             "{unclosed}\n\nuse postgres\n\n{block}"
         )));
+        let quoting_a_whole_notification = "<task-notification>\n<result>\nThe log:\n\
+            <task-notification>\n<result>\nx\n</result>\n</task-notification>\nend\n\
+            </result>\n</task-notification>";
+        assert!(!is_background_event(quoting_a_whole_notification));
         let many = "<task-notification>\n</task-notification>\n".repeat(60);
         assert!(!is_background_event(&format!("{many}use postgres")));
+    }
+
+    #[test]
+    fn a_stray_result_line_in_a_result_does_not_carry_it_past_the_human_s_text() {
+        let stray = "<task-notification>\n<task-id>a</task-id>\n<status>completed</status>\n\
+            <result>\nI found this in the log:\n<result>\n(truncated)\n</result>\n</task-notification>";
+        let summary_quotes = "<task-notification>\n<task-id>b</task-id>\n\
+            <summary>Agent \"fix </result> parsing\" completed</summary>\n\
+            <status>completed</status>\n</task-notification>";
+        let result_quotes = "<task-notification>\n<task-id>b</task-id>\n<status>completed</status>\n\
+            <result>\nfixed </result> parsing\n</result>\n</task-notification>";
+        let plain = "<task-notification>\n<task-id>b</task-id>\n<status>completed</status>\n</task-notification>";
+        let preamble = "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event.\n\n";
+        let handback = "Another Claude session sent a message:\n<agent-message from=\"a1\">\n\
+            [Subagent hand-back] The report follows:\n  fixed </result> parsing\n</agent-message>\n\n\
+            That \"other Claude session\" is an agent working inside this same session, so this was not typed by your user.";
+
+        for prompt in [
+            format!("{stray}\nuse postgres"),
+            format!("{stray}\nuse postgres\n\n{summary_quotes}"),
+            format!("{stray}\nuse postgres\n\n{result_quotes}"),
+            format!("{stray}\nwhy the stray </result>?\n\n{plain}"),
+            format!("{stray}\nuse postgres\n\n{preamble}{summary_quotes}"),
+            format!("{stray}\nuse postgres\n\n{handback}\n{plain}"),
+        ] {
+            assert!(!is_background_event(&prompt), "{prompt}");
+        }
+        assert!(is_background_event(stray));
     }
 
     #[test]

@@ -1812,11 +1812,6 @@ fn arm_shepherd(
 fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
     let file = waiter.into_file();
     let fd = file.as_raw_fd();
-    // The waiter inherits the lock's open file, so the claim lasts as long as it runs.
-    // SAFETY: fcntl only clears close-on-exec on a descriptor `file` keeps open.
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("pass the waiter its lock");
-    }
     let exe = broker::runnable_exe()?;
     let mut command = std::process::Command::new(&exe);
     command
@@ -1826,15 +1821,19 @@ fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: fork, _exit and setsid are async-signal-safe. The waiter is the
-    // grandchild, so init reaps it: a broker's re-exec would end a reaping thread.
+    // SAFETY: fork, _exit, fcntl and setsid are async-signal-safe. The waiter is
+    // the grandchild, so init reaps it: a broker's re-exec would end a reaping thread.
     // A session of its own outlives the calling Claude's shells and their hangups.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             match libc::fork() {
                 -1 => return Err(std::io::Error::last_os_error()),
                 0 => {}
                 _ => libc::_exit(0),
+            }
+            // Only here, not in the broker, where another thread's child would inherit the claim.
+            if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
             }
             match libc::setsid() {
                 -1 => Err(std::io::Error::last_os_error()),
@@ -3196,5 +3195,53 @@ mod tests {
         let owner = own_process().unwrap();
         assert_eq!(owner.pid, std::process::id());
         assert_eq!(process::live(&process::ProcFs, Some(owner)), Some(owner));
+    }
+
+    #[test]
+    fn a_child_another_thread_starts_while_a_waiter_spawns_never_holds_its_claim() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let claims: Vec<_> = (0..30)
+            .map(|n| dir.path().join(format!("w{n}.waiter.lock")))
+            .collect();
+        let spawning = AtomicBool::new(true);
+        let bystanders = std::thread::scope(|scope| {
+            let forker = scope.spawn(|| {
+                let mut children = vec![];
+                while spawning.load(Ordering::SeqCst) && children.len() < 400 {
+                    children.push(
+                        std::process::Command::new("sleep")
+                            .arg("5")
+                            .spawn()
+                            .unwrap(),
+                    );
+                }
+                children
+            });
+            for claim in &claims {
+                let file = std::fs::File::create(claim).unwrap();
+                let waiter = lock::Lock::try_take(file).unwrap().unwrap();
+                // The waiter is this test binary, which runs no test named "restart-wait".
+                spawn_waiter("no-such-test", waiter).unwrap();
+            }
+            spawning.store(false, Ordering::SeqCst);
+            forker.join().unwrap()
+        });
+        let holding: Vec<u32> = bystanders
+            .iter()
+            .map(std::process::Child::id)
+            .filter(|pid| {
+                std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                    fds.filter_map(Result::ok).any(|fd| {
+                        std::fs::read_link(fd.path()).is_ok_and(|target| claims.contains(&target))
+                    })
+                })
+            })
+            .collect();
+        for mut child in bystanders {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(holding, Vec::<u32>::new(), "bystanders inherited a claim");
     }
 }
