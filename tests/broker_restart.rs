@@ -1378,6 +1378,22 @@ fn a_request_in_flight_when_the_leash_dies_is_answered_before_the_broker_exits()
 }
 
 #[test]
+fn a_request_that_hangs_after_the_leash_dies_holds_the_broker_only_for_the_leash_grace() {
+    let world = World::new();
+    let (started, _never_released) = world.gate_reads();
+    let mut leash = Leash::new();
+    let mut broker = world.broker_leashed_to(&leash);
+    let in_flight = world.read_in_flight(&started);
+
+    leash.kill();
+
+    assert!(broker.wait_exited(Duration::from_secs(10)));
+    assert!(!world.serving());
+    let read = wait_with_timeout(in_flight, Duration::from_secs(10));
+    assert!(!read.status.success());
+}
+
+#[test]
 fn a_broker_broker_restart_starts_carries_the_leash_it_was_run_with() {
     let world = World::new();
     drop(world.broker());

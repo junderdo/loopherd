@@ -337,31 +337,38 @@ pub fn human_credentials(
 
 /// The file a `store --file <path>` credential helper keeps tokens in.
 fn store_file(home: &Path, helper: &str) -> Option<PathBuf> {
-    // git runs a helper through sh: a bare name as `git credential-<name>`, a `!` one as is.
+    // git runs a helper through sh: a `!` one or an absolute path as is, a bare
+    // name as `git credential-<name>`.
     let shell = helper.strip_prefix('!');
     let words = shell_words(shell.unwrap_or(helper), home);
     let mut words = words.iter().map(String::as_str);
     let program = words.next()?;
     let program_name = Path::new(program).file_name();
-    let store = match (shell, program) {
-        (None, "store") => true,
-        (Some(_), _) if program_name == Some("git".as_ref()) => words.next()? == "credential-store",
+    let as_written = shell.is_some() || Path::new(program).is_absolute();
+    let store = match (as_written, program) {
+        (false, "store") => true,
+        (true, _) if program_name == Some("git".as_ref()) => words.next()? == "credential-store",
         _ => program_name == Some("git-credential-store".as_ref()),
     };
     if !store {
         return None;
     }
-    let file = loop {
-        let word = words.next()?;
-        if let Some(file) = word.strip_prefix("--file=") {
-            break file;
+    let mut file = None;
+    while let Some(word) = words.next() {
+        match word.split_once('=') {
+            Some((option, value)) if is_file_option(option) => file = Some(value),
+            None if is_file_option(word) => file = Some(words.next()?),
+            _ => {}
         }
-        if word == "--file" {
-            break words.next()?;
-        }
-    };
+    }
     // A relative file is taken from git's working directory, which varies.
-    Path::new(file).is_absolute().then(|| PathBuf::from(file))
+    file.filter(|f| Path::new(f).is_absolute())
+        .map(PathBuf::from)
+}
+
+/// Whether `word` names `--file`, which git also takes abbreviated (`--fil`).
+fn is_file_option(word: &str) -> bool {
+    word.len() >= 3 && "--file".starts_with(word)
 }
 
 /// `line` split into words as sh would, quotes and backslashes undone, with
@@ -664,7 +671,14 @@ store --file=$HOMEDIR/other-variable
 !/usr/bin/git credential-store --file=/srv/bang-git-by-path
 !/usr/bin/git config --file=/srv/by-path-not-a-store
 !/usr/bin/gitk credential-store --file=/srv/not-git
+/usr/bin/git credential-store --file=/srv/git-by-path
+/usr/bin/git config --file=/srv/git-by-path-not-a-store
+git credential-store --file=/srv/git-gets-credential-prefixed
 credential-store --file=/srv/not-git-credential-store
+store --fil=/srv/abbreviated
+store --f /srv/shortest
+store --file=/srv/overridden --file /srv/last-wins
+store --filed=/srv/not-an-option
 ";
 
         let found = human_credentials(home, &|_| None, helpers);
@@ -682,6 +696,10 @@ credential-store --file=/srv/not-git-credential-store
                 (PathBuf::from("/srv/bang-git"), false),
                 (PathBuf::from("/srv/bang-dashed"), false),
                 (PathBuf::from("/srv/bang-git-by-path"), false),
+                (PathBuf::from("/srv/git-by-path"), false),
+                (PathBuf::from("/srv/abbreviated"), false),
+                (PathBuf::from("/srv/shortest"), false),
+                (PathBuf::from("/srv/last-wins"), false),
             ]
         );
     }
