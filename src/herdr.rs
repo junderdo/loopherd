@@ -303,6 +303,11 @@ pub fn dock(
             }
         }
     };
+    // Checked up front: failing once the pane has left would strand it in a tab of its own.
+    target_ratio(side, share)
+        .and_then(|_| herdr.pane(target))
+        .with_context(|| format!("dock {pane_id} beside {target}"))
+        .map_err(failed(DockStep::MoveOut))?;
     // herdr won't re-dock a pane within its own tab, so it leaves through a tab of its own.
     moved(
         MoveTo::NewTab,
@@ -1246,5 +1251,35 @@ mod tests {
 
         assert!(format!("{err:#}").contains("at most half"), "{err:#}");
         assert!(herdr.plugin_panes().is_empty());
+    }
+
+    fn two_tabs() -> (FakeHerdr, String, String) {
+        let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
+        let pane = herdr.add_tab("w1", "a", Path::new("/src"), true);
+        let target = herdr.add_tab("w1", "b", Path::new("/src"), true);
+        (herdr, pane, target)
+    }
+
+    #[test]
+    fn a_dock_with_a_bad_share_fails_before_the_pane_leaves_its_tab() {
+        let (herdr, pane, target) = two_tabs();
+        let tab = herdr.pane(&pane).unwrap().tab_id;
+
+        let failed = dock(&herdr, &pane, &target, Side::Below, 1.5).unwrap_err();
+
+        assert_eq!(failed.at, DockStep::MoveOut);
+        assert!(format!("{:#}", failed.error).contains("between 0 and 1"));
+        assert_eq!(herdr.pane(&pane).unwrap().tab_id, tab);
+    }
+
+    #[test]
+    fn a_dock_beside_a_missing_target_fails_before_the_pane_leaves_its_tab() {
+        let (herdr, pane, _) = two_tabs();
+        let tab = herdr.pane(&pane).unwrap().tab_id;
+
+        let failed = dock(&herdr, &pane, "w1:gone", Side::Below, 0.4).unwrap_err();
+
+        assert_eq!(failed.at, DockStep::MoveOut);
+        assert_eq!(herdr.pane(&pane).unwrap().tab_id, tab);
     }
 }
