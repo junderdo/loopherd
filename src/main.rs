@@ -2344,10 +2344,7 @@ fn shepherd_handoff(paths: &Paths, state: &Path) -> Option<context::ShepherdHand
 
 /// The session `session` lives on in, unchanged when Claude's dir is unknown.
 fn live_session(session: &str) -> String {
-    match install_hook::claude_dir() {
-        Ok(dir) => continuation::live_session(&dir, session),
-        Err(_) => session.to_string(),
-    }
+    CliHerdr.live_session(session)
 }
 
 fn run_stop_hook() -> Result<i32> {
