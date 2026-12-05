@@ -257,7 +257,7 @@ pub fn pause(paths: &Paths, herds: Herds, reason: Option<&str>, now: SystemTime)
 /// nobody. A named herd's pause file goes even when its herd file is gone.
 /// A herd that fails doesn't stop the rest.
 /// Each led herd resumed has its lead's watch announce its claimable tasks
-/// again, `reports` holding the watch's fired keys.
+/// again, `reports` holding the watch's fired keys and locks.
 pub fn resume(paths: &Paths, ledger: &dyn Ledger, reports: &Path, herds: Herds) -> Result<Done> {
     let entries = ledger.entries().context("ledger")?;
     let mut lines = vec![];
@@ -279,16 +279,24 @@ pub fn resume(paths: &Paths, ledger: &dyn Ledger, reports: &Path, herds: Herds) 
             .values()
             .find(|e| e.is_lead() && !e.retired && e.herd.as_deref() == Some(herd));
         Ok(match lead {
-            Some(lead) => match crate::watch::forget_claimable(reports, &lead.name) {
-                Ok(()) => format!(
-                    "resumed {herd}; {}'s watch sees claimable tasks within 60s",
-                    lead.name
-                ),
-                Err(e) => format!(
-                    "resumed {herd}; warning: {}'s watch won't announce tasks it announced before the pause: {e:#}",
-                    lead.name
-                ),
-            },
+            Some(lead) => {
+                let name = &lead.name;
+                let forgot = crate::watch::forget_claimable(reports, name);
+                match (forgot, crate::watch::lead_watch_running(reports, name)) {
+                    (Err(e), _) => format!(
+                        "resumed {herd}; warning: {name}'s watch won't announce tasks it announced before the pause: {e:#}"
+                    ),
+                    (Ok(()), Ok(true)) => {
+                        format!("resumed {herd}; {name}'s watch sees claimable tasks within 60s")
+                    }
+                    (Ok(()), Ok(false)) => format!(
+                        "resumed {herd}; {name}'s watch isn't running now: `loopherd restart {name}` if it handed off on drain, else `loopherd tell` it to re-arm"
+                    ),
+                    (Ok(()), Err(e)) => format!(
+                        "resumed {herd}; warning: can't tell whether {name}'s watch runs: {e:#}"
+                    ),
+                }
+            }
             None if herd::require(paths, herd).is_err() => {
                 format!("resumed {herd}; it has no herd file, so nothing feeds it")
             }
@@ -572,6 +580,7 @@ mod tests {
     fn resume_tells_a_led_herd_its_leads_watch_sees_claimable_tasks_within_60s() {
         let s = Setup::new(&["prs"]);
         pause(&s.paths(), Herds::One("prs"), None, SystemTime::now()).unwrap();
+        let _watch = hold_watch(&s.reports(), "lead-prs");
         let members = [
             member("lead-docs", "docs", true, false),
             member("lead-prs", "prs", true, false),
@@ -589,6 +598,33 @@ mod tests {
             lines,
             ["resumed prs; lead-prs's watch sees claimable tasks within 60s"]
         );
+    }
+
+    #[test]
+    fn resume_names_the_restart_for_a_lead_whose_watch_is_down() {
+        let s = Setup::new(&["prs"]);
+        pause(&s.paths(), Herds::One("prs"), None, SystemTime::now()).unwrap();
+        let members = [member("lead-prs", "prs", true, false)];
+        let lines = resume(
+            &s.paths(),
+            &ledger(&members),
+            &s.reports(),
+            Herds::One("prs"),
+        )
+        .unwrap()
+        .lines;
+        assert_eq!(
+            lines,
+            [
+                "resumed prs; lead-prs's watch isn't running now: `loopherd restart lead-prs` if it handed off on drain, else `loopherd tell` it to re-arm"
+            ]
+        );
+    }
+
+    fn hold_watch(dir: &Path, lead: &str) -> crate::lock::Lock {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = std::fs::File::create(crate::watch::lead_lock_path(dir, lead)).unwrap();
+        crate::lock::Lock::try_take(file).unwrap().unwrap()
     }
 
     #[test]

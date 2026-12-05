@@ -979,8 +979,10 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
     assert!(
         shepherd.contains(
             "Write your handoff and report `--kind handoff`, then report done, and stop without \
-             restarting: no `loopherd restart --self`, and don't re-arm. After `loopherd resume`, \
-             the shepherd restarts you onto it. |"
+             restarting: no `loopherd restart --self`, and don't re-arm. If your Stop hook then \
+             asks for a handoff, it has moved that one to `prev.md` (it predates your report): \
+             write it again and report `--kind handoff`, then end your turn, still without \
+             `restart --self`. After `loopherd resume`, the shepherd restarts you onto it. |"
         ),
         "{shepherd}"
     );
@@ -1006,12 +1008,30 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
         ),
         "{shepherd}"
     );
+    assert!(
+        shepherd.contains(
+            "Force only a lead that has done nothing since the revive, checked right before \
+             forcing: `resume` said its watch isn't running; at least one stop follows the \
+             revive's `start` in its reports, each a bare `finished` (not `error …; finished`); \
+             no worker of its herd started since; `loopherd status` shows it idle or done; and \
+             its drain handoff and handoff file are there."
+        ),
+        "{shepherd}"
+    );
     let lead = flat_section(&printed, "\n## Lead\n", "\n## Groom\n");
     assert!(
         lead.contains(
             "On `<herd> drained` (your herd is paused and no worker is open), stop every \
              background shell and Monitor you started, write your handoff, report `--kind \
              handoff`, then report done, and stop without restarting"
+        ),
+        "{lead}"
+    );
+    assert!(
+        lead.contains(
+            "If your Stop hook then asks for a handoff, it has moved that one to `prev.md`: write \
+             it again and report `--kind handoff`, then end your turn, still without `restart \
+             --self`."
         ),
         "{lead}"
     );
@@ -1044,6 +1064,11 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
          `loopherd watch` among them, before ending a handoff turn that runs `restart --self`",
         "**A lead restarts itself.** In a handoff turn, after reporting `--kind handoff` and \
          stopping every background shell and Monitor it started, it runs `loopherd restart --self`",
+        "The human runs `loopherd restart <name> --force` only for one that has done nothing \
+         since the revive, checked right before forcing: `loopherd reports --all <name>` shows \
+         its `handoff` before the revive's `start`, and every stop after that `start` reads a \
+         bare `finished` (not `error …; finished`); its handoff file is still there; and \
+         `loopherd status` shows it idle or done.",
     ] {
         assert!(
             handoffs.contains(rule),
