@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 
 use crate::herdr::{Agent, AgentStatus, Herdr, Pane, Server};
 use crate::ledger::{AgentRecord, Ledger, Outcome};
-use crate::matching::{by_name, live_agent, same_session, session_conflict};
+use crate::matching::{by_name, follow_continued, live_agent, same_session, session_conflict};
 use crate::notify::forget_marks;
 use crate::process::{Procs, is_ancestor, live};
 use crate::report::{Body, history, member_in};
@@ -114,7 +114,7 @@ pub fn refuse_unfinished(
     if !running {
         return Ok(());
     }
-    let agents = match herdr.agents_within(HERDR_TIMEOUT) {
+    let mut agents = match herdr.agents_within(HERDR_TIMEOUT) {
         Ok(Some(agents)) => agents,
         Ok(None) => {
             return Err(unknown(format!(
@@ -126,6 +126,7 @@ pub fn refuse_unfinished(
             return Err(e.context(format!("can't tell whether {name} is still at work{force}")));
         }
     };
+    follow_continued(herdr, &mut agents, [&record]);
     let Some(agent) = live_agent(&record, &agents) else {
         return Ok(());
     };
@@ -518,7 +519,12 @@ fn agent_tab(
     others: &BTreeMap<String, AgentRecord>,
     own_pane: Option<&OwnPane>,
 ) -> Result<TabFate> {
-    let agents = herdr.agents()?;
+    let mut agents = herdr.agents()?;
+    follow_continued(
+        herdr,
+        &mut agents,
+        std::iter::once(record).chain(others.values()),
+    );
     let live = by_name(record, &agents);
     let kept = |tab_id: &str, reason: String| {
         Ok(TabFate::Kept {
@@ -2527,6 +2533,28 @@ mod tests {
         );
         assert!(wt.is_dir());
         assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_closes_the_tab_and_removes_the_worktree_of_a_member_whose_session_continued() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let listed = herdr.agents().unwrap()[0].session_id.clone().unwrap();
+        let herdr = herdr.with_continuation(&listed, "continued");
+        ledger.0.get_mut("a").unwrap().session_id = Some("continued".into());
+
+        let out = close(&herdr, &mut ledger);
+
+        assert_eq!(
+            out,
+            [
+                "retired a".to_string(),
+                "closed tab w1:t1".into(),
+                format!("removed {}", wt.display()),
+            ]
+        );
+        assert!(!wt.exists());
     }
 
     #[test]
