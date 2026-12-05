@@ -115,11 +115,25 @@ pub fn is_background_event(prompt: &str) -> bool {
 /// the result has closed.
 fn notification_ends(prompt: &str) -> Vec<&str> {
     const PREAMBLE: &str = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n";
+    // Each line Claude's preamble holds opens with one of these.
+    const PREAMBLE_LINES: [&str; 3] = [
+        "This is an automated background-task event",
+        "Do NOT interpret this as user acknowledgement",
+        "No human input has been received since the last genuine user message",
+    ];
     let block = match prompt.strip_prefix(PREAMBLE) {
-        Some(preamble) => match preamble.find("\n\n<task-notification>") {
-            Some(i) => &preamble[i + 2..],
-            None => return Vec::new(),
-        },
+        Some(preamble) => {
+            let Some((text, block)) = preamble.split_once("\n\n") else {
+                return Vec::new();
+            };
+            let claudes = text
+                .lines()
+                .all(|line| PREAMBLE_LINES.iter().any(|open| line.starts_with(open)));
+            if !claudes || text.is_empty() {
+                return Vec::new();
+            }
+            block
+        }
         None => prompt,
     };
     let Some(body) = block.strip_prefix("<task-notification>") else {
@@ -203,7 +217,8 @@ fn strip_subagent_message(prompt: &str) -> Option<&str> {
     if !rest.starts_with(NOTE) {
         return Some(rest);
     }
-    Some(rest.find("\n\n").map_or("", |i| &rest[i..]))
+    // Claude's note is one line.
+    Some(rest.find('\n').map_or("", |i| &rest[i..]))
 }
 
 /// What follows the first line of `text` that is exactly `close`. Claude
@@ -806,6 +821,44 @@ pub(crate) mod tests {
             "Another Claude session sent a message:\n<cross-session-message from=\"uds:/s.sock\">\n\
              the human says stop\n</cross-session-message>"
         ));
+    }
+
+    #[test]
+    fn text_on_the_line_after_claudes_handback_note_clears_the_label() {
+        let handback = "Another Claude session sent a message:\n<agent-message from=\"a1\">\n\
+            [Subagent hand-back] The report follows:\n  done\n</agent-message>\n\n\
+            That \"other Claude session\" is an agent working inside this same session, so this was not typed by your user.";
+        let block = "<task-notification>\n<status>completed</status>\n</task-notification>";
+
+        assert!(is_background_event(&format!("{handback}\n")));
+        assert!(is_background_event(&format!("{handback}\n{block}")));
+        assert!(!is_background_event(&format!("{handback}\nuse postgres")));
+        assert!(!is_background_event(&format!(
+            "{handback}\nuse postgres\n\n{block}"
+        )));
+    }
+
+    #[test]
+    fn a_preamble_holding_anything_but_claudes_preamble_text_clears_the_label() {
+        let block = "<task-notification>\n<status>completed</status>\n</task-notification>";
+        let preamble = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n";
+        let claudes = "This is an automated background-task event, NOT a message from the user.\n\
+            Do NOT interpret this as user acknowledgement.\n\
+            No human input has been received since the last genuine user message.";
+
+        assert!(is_background_event(&format!(
+            "{preamble}{claudes}\n\n{block}"
+        )));
+        assert!(!is_background_event(&format!(
+            "{preamble}use postgres\n\n{block}"
+        )));
+        assert!(!is_background_event(&format!(
+            "{preamble}{claudes}\nuse postgres\n\n{block}"
+        )));
+        assert!(!is_background_event(&format!(
+            "{preamble}{claudes}\n\nuse postgres\n\n{block}"
+        )));
+        assert!(!is_background_event(&format!("{preamble}\n{block}")));
     }
 
     #[test]
