@@ -1007,7 +1007,9 @@ Shepherd section has the detail):
 4. **Verify** a `done` member's output with a read-only reviewer subagent
    (a groomer's `done` is relayed instead, see Running low)
    against the task's acceptance criteria, with a temp `XDG_STATE_HOME` and
-   `LOOPHERD_CONFIG_DIR`, building under `<scratch>/pr<n>/`. Tell it every
+   `LOOPHERD_CONFIG_DIR`, building under `<scratch>/pr<n>/`. Put `PR <n>` in
+   the subagent's description (`Review PR 630 round 1`): the view ties a
+   reviewer to its member by that number. Tell it every
    wait it runs has a timeout, and it stops every background shell it
    started before it returns. It writes its
    findings to `<scratch>/pr<n>/review-<round>.md` and returns one line:

@@ -48,6 +48,12 @@ pub fn member(
             .iter()
             .map(|w| Line::raw(format!("worktree {}", w.display()))),
     );
+    if let Some(pr) = mail.pr(&member.name) {
+        lines.push(Line::from(vec![
+            Span::raw("pr "),
+            Span::styled(pr.url, Modifier::UNDERLINED),
+        ]));
+    }
     lines.push(Line::raw(match &member.tab {
         Some(tab) => format!("pane {tab}/{}", member.pane),
         None => format!("pane {}", member.pane),
