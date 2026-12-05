@@ -2036,7 +2036,8 @@ pub fn settings_file(paths: &Paths, name: &str) -> PathBuf {
         .join(format!("{name}.json"))
 }
 
-fn lead_file(paths: &Paths, name: &str) -> PathBuf {
+/// A lead's kept launch record.
+pub fn lead_file(paths: &Paths, name: &str) -> PathBuf {
     paths
         .config_dir()
         .join("sandbox")

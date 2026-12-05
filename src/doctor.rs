@@ -2,6 +2,7 @@
 //! herd files and state are sound. It only reads, and names the command that
 //! fixes each problem.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -208,21 +209,32 @@ fn worker_sandbox_check(paths: &Paths, worker: &AgentRecord) -> Option<Check> {
     ))
 }
 
-/// A worker spawned under a `lead-*` name before workers were refused one.
-fn lead_named_worker_check(name: &str) -> Check {
-    warning(
-        &format!("worker {name}"),
-        format!(
-            "{name} is a worker under a lead's name, which revive would resume as lead {name} \
-             from a kept {name}.lead.json"
-        ),
-        format!("quit its Claude, run loopherd retire {name}, and add it again under another name"),
-    )
+/// A worker under a `lead-*` name whose kept `.lead.json` revive would resume
+/// it as. `add` refuses such names now; a bare `spawn` still takes one.
+fn lead_named_worker_check(paths: &Paths, name: &str) -> Option<Check> {
+    crate::sandbox::lead_file(paths, name).exists().then(|| {
+        warning(
+            &format!("worker {name}"),
+            format!(
+                "{name} is a worker under a lead's name, which revive would resume as lead \
+                 {name} from the kept {name}.lead.json"
+            ),
+            format!(
+                "quit its Claude, run loopherd retire --close {name}, whose sandbox files go once \
+                 its tab is closed, and start it again under another name"
+            ),
+        )
+    })
 }
 
 /// Kept worker records under a `lead-*` name, which make `calling_lead` skip
-/// that lead's settings. Only herd `only`'s lead's, when given.
-fn lead_named_member_files(paths: &Paths, only: Option<&str>) -> Vec<Check> {
+/// that lead's settings. Only herd `only`'s lead's, when given. Each fix
+/// follows what `ledger` holds under the name.
+fn lead_named_member_files(
+    paths: &Paths,
+    ledger: &BTreeMap<String, AgentRecord>,
+    only: Option<&str>,
+) -> Vec<Check> {
     let Ok(entries) = std::fs::read_dir(paths.config_dir().join("sandbox")) else {
         return vec![];
     };
@@ -239,20 +251,41 @@ fn lead_named_member_files(paths: &Paths, only: Option<&str>) -> Vec<Check> {
     names.sort();
     names
         .into_iter()
-        .map(|name| {
+        .filter_map(|name| {
             let file = crate::worker_sandbox::member_file(paths, &name);
-            warning(
-                &format!("sandbox {name}"),
-                format!(
-                    "{} keeps a worker under lead {name}'s name, so loopherd doesn't know lead \
-                     {name} by its settings",
-                    file.display()
-                ),
-                format!(
-                    "delete it once no worker named {name} runs, then quit lead {name}'s Claude \
-                     and run loopherd revive --name {name}"
-                ),
-            )
+            let check = |why: String, fix: String| warning(&format!("sandbox {name}"), why, fix);
+            match ledger.get(&name) {
+                Some(record) if record.is_lead() => Some(check(
+                    format!(
+                        "{} keeps a worker under lead {name}'s name, so loopherd doesn't know \
+                         lead {name} by its settings",
+                        file.display()
+                    ),
+                    format!("delete it, then quit lead {name}'s Claude and run loopherd revive --name {name}"),
+                )),
+                Some(record) if !record.retired && record.may_be_lead() => None,
+                Some(_) => Some(check(
+                    format!(
+                        "{} is worker {name}'s kept record, under a lead's name",
+                        file.display()
+                    ),
+                    format!(
+                        "quit its Claude if it still runs, then run loopherd retire --close \
+                         {name}; its member, settings and MCP files go once its tab is closed"
+                    ),
+                )),
+                None => Some(check(
+                    format!(
+                        "{} keeps a worker under the lead name {name}, and the ledger holds no \
+                         member {name}, so it is stale",
+                        file.display()
+                    ),
+                    format!(
+                        "once no worker named {name} runs, delete it and the {name}.json and \
+                         {name}.mcp.json beside it"
+                    ),
+                )),
+            }
         })
         .collect()
 }
@@ -971,6 +1004,7 @@ fn state_checks(
         }
     };
     checks.insert(0, ok("ledger", format!("{} entries", entries.len())));
+    let named_files = lead_named_member_files(&setup.paths, &entries, only);
     let members: Vec<_> = entries
         .into_values()
         .filter(|r| only.is_none_or(|herd| r.herd.as_deref() == Some(herd)))
@@ -999,9 +1033,9 @@ fn state_checks(
         members
             .iter()
             .filter(|r| !r.retired && !r.may_be_lead() && r.name.starts_with("lead-"))
-            .map(|worker| lead_named_worker_check(&worker.name)),
+            .filter_map(|worker| lead_named_worker_check(&setup.paths, &worker.name)),
     );
-    checks.extend(lead_named_member_files(&setup.paths, only));
+    checks.extend(named_files);
     checks.extend(
         members
             .iter()
@@ -3756,38 +3790,116 @@ mod tests {
         );
     }
 
+    /// The `sandbox lead-*` warnings doctor gives with `member.json` kept
+    /// under `name`, `lead.json` too when `lead`, and `record` in the ledger.
+    fn member_file_warnings(name: &str, lead: bool, record: Option<AgentRecord>) -> Vec<String> {
+        let m = machine(&ALL);
+        let dir = m.paths().config_dir().join("sandbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        if lead {
+            std::fs::write(
+                dir.join(format!("{name}.lead.json")),
+                r#"{"herd":"x","args":[]}"#,
+            )
+            .unwrap();
+        }
+        let kept = dir.join(format!("{name}.member.json"));
+        std::fs::write(&kept, r#"{"herd": "h", "template": "t", "args": []}"#).unwrap();
+        m.ledger(&record.into_iter().collect::<Vec<_>>());
+        problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.starts_with(&format!("warning sandbox {name}")))
+            .map(|p| p.replace(&kept.display().to_string(), "<kept>"))
+            .collect()
+    }
+
     #[test]
-    fn a_worker_record_kept_under_a_lead_name_is_named() {
+    fn a_worker_record_kept_under_a_ledgered_lead_s_name_names_revive() {
+        let mut lead = member("lead-x", "x", "w1:p1", None);
+        lead.role = Some(crate::ledger::Role::Lead);
+
+        assert_eq!(
+            member_file_warnings("lead-x", true, Some(lead)),
+            [
+                "warning sandbox lead-x: <kept> keeps a worker under lead lead-x's name, so \
+                 loopherd doesn't know lead lead-x by its settings; fix: delete it, then quit \
+                 lead lead-x's Claude and run loopherd revive --name lead-x"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_worker_record_kept_under_a_lead_name_the_ledger_lacks_is_called_stale() {
+        let stale = "warning sandbox lead-foo: <kept> keeps a worker under the lead name \
+                     lead-foo, and the ledger holds no member lead-foo, so it is stale; fix: \
+                     once no worker named lead-foo runs, delete it and the lead-foo.json and \
+                     lead-foo.mcp.json beside it";
+
+        for lead in [false, true] {
+            assert_eq!(member_file_warnings("lead-foo", lead, None), [stale]);
+        }
+    }
+
+    #[test]
+    fn a_worker_s_kept_record_under_a_lead_name_names_retire_retired_or_not() {
+        let retire = "warning sandbox lead-q: <kept> is worker lead-q's kept record, under a \
+                      lead's name; fix: quit its Claude if it still runs, then run loopherd \
+                      retire --close lead-q; its member, settings and MCP files go once its tab \
+                      is closed";
+
+        for (lead, retired) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut worker = member("lead-q", "h", "w1:p1", None);
+            worker.retired = retired;
+            assert_eq!(member_file_warnings("lead-q", lead, Some(worker)), [retire]);
+        }
+    }
+
+    #[test]
+    fn an_unretired_worker_with_a_kept_lead_gets_no_revive_fix() {
         let m = machine(&ALL);
         let dir = m.paths().config_dir().join("sandbox");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("lead-x.lead.json"), r#"{"herd":"x","args":[]}"#).unwrap();
         let kept = dir.join("lead-x.member.json");
-        std::fs::write(&kept, r#"{"herd": "h", "template": "t", "args": []}"#).unwrap();
+        std::fs::write(&kept, r#"{"herd":"h","template":"t","args":[]}"#).unwrap();
+        m.ledger(&[member("lead-x", "h", "w1:p1", None)]);
 
         let found: Vec<_> = problems(&m, &herdr())
             .into_iter()
-            .filter(|p| p.contains("lead-x"))
+            .filter(|p| p.contains("a lead's name"))
+            .map(|p| p.replace(&kept.display().to_string(), "<kept>"))
             .collect();
 
         assert_eq!(
             found,
-            [format!(
-                "warning sandbox lead-x: {} keeps a worker under lead lead-x's name, so loopherd \
-                 doesn't know lead lead-x by its settings; fix: delete it once no worker named \
-                 lead-x runs, then quit lead lead-x's Claude and run loopherd revive --name \
-                 lead-x",
-                kept.display()
-            )]
+            [
+                "warning worker lead-x: lead-x is a worker under a lead's name, which revive \
+                 would resume as lead lead-x from the kept lead-x.lead.json; fix: quit its \
+                 Claude, run loopherd retire --close lead-x, whose sandbox files go once its \
+                 tab is closed, and start it again under another name",
+                "warning sandbox lead-x: <kept> is worker lead-x's kept record, under a lead's \
+                 name; fix: quit its Claude if it still runs, then run loopherd retire --close \
+                 lead-x; its member, settings and MCP files go once its tab is closed",
+            ]
         );
     }
 
     #[test]
-    fn a_ledgered_worker_with_a_lead_name_is_named() {
+    fn a_ledgered_worker_with_a_lead_name_and_a_kept_lead_is_named() {
         let m = machine(&ALL);
+        let dir = m.paths().config_dir().join("sandbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["lead-x", "lead-y"] {
+            std::fs::write(
+                dir.join(format!("{name}.lead.json")),
+                r#"{"herd":"x","args":[]}"#,
+            )
+            .unwrap();
+        }
         let mut lead = member("lead-h", "h", "w1:p1", None);
         lead.role = Some(crate::ledger::Role::Lead);
-        let worker = member("lead-x", "h", "w1:p2", None);
+        let mut worker = member("lead-x", "h", "w1:p2", None);
+        worker.template = Some("t".into());
         let mut retired = member("lead-y", "h", "w1:p3", None);
         retired.retired = true;
         m.ledger(&[lead, worker, retired]);
@@ -3801,10 +3913,27 @@ mod tests {
             found,
             [
                 "warning worker lead-x: lead-x is a worker under a lead's name, which revive \
-                 would resume as lead lead-x from a kept lead-x.lead.json; fix: quit its Claude, \
-                 run loopherd retire lead-x, and add it again under another name"
+                 would resume as lead lead-x from the kept lead-x.lead.json; fix: quit its \
+                 Claude, run loopherd retire --close lead-x, whose sandbox files go once its \
+                 tab is closed, and start it again under another name"
             ]
         );
+    }
+
+    #[test]
+    fn a_ledgered_worker_with_a_lead_name_and_no_kept_lead_is_not_named() {
+        let m = machine(&ALL);
+        let spawned = member("lead-x", "h", "w1:p2", None);
+        let mut added = member("lead-z", "h", "w1:p3", None);
+        added.template = Some("t".into());
+        m.ledger(&[spawned, added]);
+
+        let found: Vec<_> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.starts_with("warning worker lead-"))
+            .collect();
+
+        assert_eq!(found, Vec::<String>::new());
     }
 
     #[test]
