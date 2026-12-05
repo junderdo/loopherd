@@ -979,8 +979,10 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
     assert!(
         shepherd.contains(
             "Write your handoff and report `--kind handoff`, then report done, and stop without \
-             restarting: no `loopherd restart --self`, and don't re-arm. After `loopherd resume`, \
-             the shepherd restarts you onto it. |"
+             restarting: no `loopherd restart --self`, and don't re-arm. If your Stop hook then \
+             asks for a handoff, it has moved that one to `prev.md` (it predates your report): \
+             write it again and report `--kind handoff`, then end your turn, still without \
+             `restart --self`. After `loopherd resume`, the shepherd restarts you onto it. |"
         ),
         "{shepherd}"
     );
@@ -1006,12 +1008,28 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
         ),
         "{shepherd}"
     );
+    assert!(
+        shepherd.contains(
+            "Before reading a refusal as \"no handoff\", check `loopherd reports --all \
+             lead-<herd>` for its drain handoff: with that and its handoff file there, the human \
+             runs `loopherd restart lead-<herd> --force`, as after any revive (see Handoffs)."
+        ),
+        "{shepherd}"
+    );
     let lead = flat_section(&printed, "\n## Lead\n", "\n## Groom\n");
     assert!(
         lead.contains(
             "On `<herd> drained` (your herd is paused and no worker is open), stop every \
              background shell and Monitor you started, write your handoff, report `--kind \
              handoff`, then report done, and stop without restarting"
+        ),
+        "{lead}"
+    );
+    assert!(
+        lead.contains(
+            "If your Stop hook then asks for a handoff, it has moved that one to `prev.md`: write \
+             it again and report `--kind handoff`, then end your turn, still without `restart \
+             --self`."
         ),
         "{lead}"
     );

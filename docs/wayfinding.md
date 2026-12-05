@@ -213,6 +213,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D204](decisions/D204.md) | `revive` fails at once on an entry whose session a background Claude Code session holds ("Move to background and exit"), naming it and how to stop it, rather than waiting out herdr's start timeout; it never stops the session itself (LH-584). |
 | [D205](decisions/D205.md) | A paused herd's `⏸ <reason>` badge sits ahead of the lead's switch chips in its title, so a narrow box cuts the chips before the pause (LH-607). |
 | [D206](decisions/D206.md) | D179's `grill-batch` migration skips a herd by its repo's tracker doc naming a local tracker, not by its `[queue] source`; init's re-run drops a recorded grill-batch over a now-local tracker instead of panicking. A shown-only template also shows its prompt file, and the migration prints what it leaves unwritten: the lead's batch-grill line, the `## Batch grills` section and the `gh label create` commands. |
+| [D207](decisions/D207.md) | Amends D23 and D188. `resume` prints the restart-or-tell step for a lead whose watch isn't running; a lead revived after its drain handoff is force-restarted by the human once its reports show the handoff; a drained lead answers a late Stop-hook ask by writing and reporting its handoff again, without `restart --self` (LH-632). |
 
 ## Emerging model
 

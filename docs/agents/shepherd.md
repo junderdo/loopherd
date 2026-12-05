@@ -309,9 +309,13 @@ without restarting itself; leave it stopped while the herd is paused. On
 them the `/clear`-then-paste line to resume from it (a bare `go` resumes
 nothing here). After
 `loopherd resume loopherd-cards`, re-arm your watch and run `loopherd
-restart lead-loopherd-cards`, which starts it fresh on that handoff. A lead
-whose prompt predates this stops on `drained` without a handoff; restart
-refuses it, so `loopherd tell` it to re-arm instead.
+restart lead-loopherd-cards`, which starts it fresh on that handoff. If a
+revive came between (herdr restarted overnight), restart refuses the lead as
+not handed off since its start: find its drain handoff in `loopherd reports
+--all lead-loopherd-cards` and, with its handoff file there, ask the human to
+run `loopherd restart lead-loopherd-cards --force`. A lead whose prompt predates D188
+stops on `drained` with no handoff in its reports; `loopherd tell` that one
+to re-arm instead.
 
 ## Notify
 
