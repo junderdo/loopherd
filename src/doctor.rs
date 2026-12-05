@@ -220,8 +220,8 @@ fn lead_named_worker_check(paths: &Paths, name: &str) -> Option<Check> {
                  {name} from the kept {name}.lead.json"
             ),
             format!(
-                "quit its Claude, run loopherd retire {name}, and start it again under another \
-                 name"
+                "quit its Claude, run loopherd retire --close {name}, whose sandbox files go once \
+                 its tab is closed, and start it again under another name"
             ),
         )
     })
@@ -269,7 +269,10 @@ fn lead_named_member_files(
                         "{} is worker {name}'s kept record, under a lead's name",
                         file.display()
                     ),
-                    format!("quit its Claude if it still runs, then run loopherd retire {name}"),
+                    format!(
+                        "quit its Claude if it still runs, then run loopherd retire --close \
+                         {name}; its member, settings and MCP files go once its tab is closed"
+                    ),
                 )),
                 None => Some(check(
                     format!(
@@ -3841,7 +3844,8 @@ mod tests {
     fn a_worker_s_kept_record_under_a_lead_name_names_retire_retired_or_not() {
         let retire = "warning sandbox lead-q: <kept> is worker lead-q's kept record, under a \
                       lead's name; fix: quit its Claude if it still runs, then run loopherd \
-                      retire lead-q";
+                      retire --close lead-q; its member, settings and MCP files go once its tab \
+                      is closed";
 
         for (lead, retired) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut worker = member("lead-q", "h", "w1:p1", None);
@@ -3871,9 +3875,11 @@ mod tests {
             [
                 "warning worker lead-x: lead-x is a worker under a lead's name, which revive \
                  would resume as lead lead-x from the kept lead-x.lead.json; fix: quit its \
-                 Claude, run loopherd retire lead-x, and start it again under another name",
+                 Claude, run loopherd retire --close lead-x, whose sandbox files go once its \
+                 tab is closed, and start it again under another name",
                 "warning sandbox lead-x: <kept> is worker lead-x's kept record, under a lead's \
-                 name; fix: quit its Claude if it still runs, then run loopherd retire lead-x",
+                 name; fix: quit its Claude if it still runs, then run loopherd retire --close \
+                 lead-x; its member, settings and MCP files go once its tab is closed",
             ]
         );
     }
@@ -3908,7 +3914,8 @@ mod tests {
             [
                 "warning worker lead-x: lead-x is a worker under a lead's name, which revive \
                  would resume as lead lead-x from the kept lead-x.lead.json; fix: quit its \
-                 Claude, run loopherd retire lead-x, and start it again under another name"
+                 Claude, run loopherd retire --close lead-x, whose sandbox files go once its \
+                 tab is closed, and start it again under another name"
             ]
         );
     }
