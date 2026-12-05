@@ -1104,3 +1104,20 @@ fn the_skill_gives_d178s_context_window_order() {
     }
     assert!(!flat.contains("1M for 4.7 and later"), "{flat}");
 }
+
+#[test]
+fn the_shepherds_handoff_reads_reports_from_the_earlier_bound() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let own_handoff = flat_section(&printed, "\n### Your own handoff\n", "\n### ");
+    assert!(
+        own_handoff.contains(
+            "`loopherd reports --all --since <whichever is earlier: your session start or your oldest report not acted on>`"
+        ),
+        "{own_handoff}"
+    );
+    assert!(
+        !own_handoff.contains("<your session start, or your oldest report not acted on>"),
+        "{own_handoff}"
+    );
+}

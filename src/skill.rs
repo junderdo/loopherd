@@ -592,7 +592,7 @@ mod tests {
     fn the_shepherds_handoff_lists_reports_waiting_on_it_even_unwatched_ones() {
         let own = section("\n### Your own handoff\n", "\n### Notifying the human\n");
         for rule in [
-            "`loopherd reports --all --since <your session start, or your oldest report not acted on>`",
+            "`loopherd reports --all --since <whichever is earlier: your session start or your oldest report not acted on>`",
             "every `question` or `done` report you haven't acted on, gate requests included",
             "who is waiting on what",
             "whether or not a watch is armed",
