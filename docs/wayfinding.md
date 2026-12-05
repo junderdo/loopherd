@@ -213,6 +213,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D204](decisions/D204.md) | `revive` fails at once on an entry whose session a background Claude Code session holds ("Move to background and exit"), naming it and how to stop it, rather than waiting out herdr's start timeout; it never stops the session itself (LH-584). |
 | [D205](decisions/D205.md) | A paused herd's `⏸ <reason>` badge sits ahead of the lead's switch chips in its title, so a narrow box cuts the chips before the pause (LH-607). |
 | [D206](decisions/D206.md) | D179's `grill-batch` migration skips a herd by its repo's tracker doc naming a local tracker, not by its `[queue] source`; init's re-run drops a recorded grill-batch over a now-local tracker instead of panicking. A shown-only template also shows its prompt file, and the migration prints what it leaves unwritten: the lead's batch-grill line, the `## Batch grills` section and the `gh label create` commands. |
+| [D208](decisions/D208.md) | Amends D189, D89 and D100. A lead's file-tool deny also covers the main checkout's `.claude/settings.local.json`, which Claude Code reads for worktree sessions and which a lead under `auto` could write, and the other entries the sandbox mounts read-only in its `.claude` (`scheduled_tasks.json`, `launch.json`, `loop.md`, `output-styles`, `routines`) (LH-631). |
 
 ## Emerging model
 

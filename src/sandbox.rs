@@ -1647,7 +1647,8 @@ fn main_checkout(worktree: &Path, repo: &Path) -> Option<PathBuf> {
     if common.file_name() != Some(".git".as_ref()) {
         return None;
     }
-    let main = common.parent()?.to_path_buf();
+    // A relative `gitdir:` leaves `..` in the path, which no permission rule matches.
+    let main = crate::file_hook::lexical(common.parent()?);
     (!same_dir(&main, worktree)).then_some(main)
 }
 
@@ -2045,7 +2046,7 @@ fn lead_file(paths: &Paths, name: &str) -> PathBuf {
 /// What in a worktree's `.claude` the sandbox mounts read-only, denied to the
 /// file tools too. Not all of it: an `Edit` deny also binds Bash, and a checkout
 /// that can't update a tracked file there still exits 0. `true` marks a directory.
-const PROTECTED_IN_CLAUDE: [(&str, bool); 7] = [
+const PROTECTED_IN_CLAUDE: [(&str, bool); 12] = [
     ("settings.json", false),
     ("settings.local.json", false),
     ("agents", true),
@@ -2053,6 +2054,11 @@ const PROTECTED_IN_CLAUDE: [(&str, bool); 7] = [
     ("commands", true),
     ("hooks", true),
     ("workflows", true),
+    ("scheduled_tasks.json", false),
+    ("launch.json", false),
+    ("loop.md", false),
+    ("output-styles", true),
+    ("routines", true),
 ];
 
 /// What in the state dir is the human's or the shepherd's, denied by name
@@ -2163,6 +2169,10 @@ fn settings_on(
         true => edit_rule(&own_claude.join(path)),
         false => file_rule(&own_claude.join(path)),
     }));
+    // Claude Code reads a worktree's local settings from its main checkout, outside
+    // the sandbox's protection; the herd repo stands in when that can't be found.
+    let main = main_checkout(&worktree, &repo).unwrap_or_else(|| repo.clone());
+    deny.push(file_rule(&main.join(".claude/settings.local.json")));
     deny.extend(KEPT_FROM_FILE_TOOLS.map(|(path, dir)| match dir {
         true => edit_rule(&state.join(path)),
         false => file_rule(&state.join(path)),
@@ -2878,6 +2888,60 @@ mod tests {
         std::fs::write(credentials.join("h.key"), "a private key\n").unwrap();
         std::fs::write(credentials.join("h.token"), "github_pat_1\n").unwrap();
         paths
+    }
+
+    /// Paths for herd `h`, whose repo is `repo`, a checkout whose `.git` file says `gitdir`.
+    fn lead_in_checkout(root: &Path, repo: &Path, gitdir: &str) -> Paths {
+        let mut paths = Paths::under(root);
+        paths.home = root.join("home");
+        std::fs::create_dir_all(&paths.home).unwrap();
+        std::fs::create_dir_all(repo).unwrap();
+        std::fs::write(repo.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+        std::fs::create_dir_all(&paths.herds).unwrap();
+        std::fs::write(
+            paths.herds.join("h.toml"),
+            format!("repo = {repo:?}\nworkspace = \"w1\"\n[lead]\nprompt = \"go\"\n"),
+        )
+        .unwrap();
+        paths
+    }
+
+    #[test]
+    fn a_lead_whose_main_checkout_cant_be_found_is_denied_its_repos_local_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("sub");
+        let modules = root.path().join("super/.git/modules/sub");
+        std::fs::create_dir_all(&modules).unwrap();
+        let paths = lead_in_checkout(root.path(), &repo, modules.to_str().unwrap());
+
+        let settings = settings(&paths, "lead-h", "h").unwrap();
+
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        let local = format!("Edit(/{}/.claude/settings.local.json)", repo.display());
+        assert!(deny.contains(&json!(local)), "{deny:?}");
+    }
+
+    #[test]
+    fn a_main_checkout_found_through_a_relative_gitdir_is_denied_by_its_plain_path() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("linked");
+        std::fs::create_dir_all(root.path().join("main/.git/worktrees/linked")).unwrap();
+        let paths = lead_in_checkout(root.path(), &repo, "../main/.git/worktrees/linked");
+
+        let settings = settings(&paths, "lead-h", "h").unwrap();
+
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        let main = root.path().join("main/.claude/settings.local.json");
+        assert!(
+            deny.contains(&json!(format!("Edit(/{})", main.display()))),
+            "{deny:?}"
+        );
+        assert!(
+            !deny
+                .iter()
+                .any(|rule| rule.as_str().unwrap().contains("..")),
+            "{deny:?}"
+        );
     }
 
     #[test]
