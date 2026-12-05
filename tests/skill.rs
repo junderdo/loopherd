@@ -1096,7 +1096,7 @@ fn the_skill_gives_d178s_context_window_order() {
          known models; a model not in the table gets 200000 and a `note` once per session",
         "`loopherd setup --context` sets `context_window`, `default_context_limit` and \
          `shepherd.context_limit` in `config.toml`, and `loopherd config get|set|unset <key>` \
-         reads or writes one of those or `context_windows.<model>`",
+         reads or writes one key:",
         "found in the same order as a member's (see Handoffs), except that an unknown model gets \
          200000 with no `note`",
     ] {
@@ -1120,4 +1120,35 @@ fn the_shepherds_handoff_reads_reports_from_the_earlier_bound() {
         !own_handoff.contains("<your session start, or your oldest report not acted on>"),
         "{own_handoff}"
     );
+}
+
+fn config_keys(dir: &Path) -> Vec<String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .args(["config", "get", "no.such.key"])
+        .env("LOOPHERD_CONFIG_DIR", dir)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    let (_, list) = err.split_once("name one of ").expect("key list");
+    let (list, _) = list
+        .split_once(", or context_windows")
+        .expect("key list end");
+    list.split(", ").map(String::from).collect()
+}
+
+#[test]
+fn the_skill_names_every_key_loopherd_config_takes() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let sentence = flat_section(
+        &printed,
+        "`loopherd config get|set|unset <key>`",
+        "change them only when",
+    );
+    let keys = config_keys(home.path());
+    assert!(keys.len() >= 8, "{keys:?}");
+    for key in keys {
+        assert!(sentence.contains(&format!("`{key}`")), "{key}: {sentence}");
+    }
 }
