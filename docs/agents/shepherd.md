@@ -205,8 +205,15 @@ points at it. A restart re-renders the prompt file, so then have the lead
 restart onto it:
 
 ```bash
-loopherd tell lead-loopherd-cards "Your prompt file changed: at your next wake with no gate or reviewer running, stop every background shell and Monitor you started, write your handoff, report --kind handoff, then run loopherd restart --self."
+loopherd tell lead-loopherd-cards "Your prompt file changed: start no new gate or reviewer from now on; at your next wake with none running, stop every background shell and Monitor you started, write your handoff, report --kind handoff, then run loopherd restart --self."
 ```
+
+Without the hold, a lead with staggered workers starts the next gate or
+review on each wake, never reaches one with none running, and keeps the old
+prompt until its context limit. The tell lives only in the lead's context,
+which an auto-compaction can drop, so expect a `lead-loopherd-cards handoff
+…` line on your watch after it; if none comes within about an hour, send the
+tell again.
 
 For an unled herd, close out either way below; feed's `after_merge` and
 the reap (once the card is in Done) then close the grill's pane, worktree and
@@ -236,8 +243,10 @@ these closes it out. This fallback is best-effort in a led herd: your watch
 runs no member checks there (D72) and a reaped grill's `gone` prints
 nothing, so you see it only on your next wake for anything else, at the
 latest your watch's `--timeout 3600` exit, about an hour after the lead's
-reap (up to two after the merge if the lead found it by heartbeat), unless
-the human reports it first. Neither path needs the tab ID: the reap finds grill-<n>'s tab from its record.
+reap, unless the human reports it first. A reap that waited on the lead's
+heartbeat comes later still: its watch's hour runs from the watch's start
+and any other wake ends it early, so in a busy herd the heartbeat, and with
+it the reap of a merge its watch missed, can come hours after the merge. Neither path needs the tab ID: the reap finds grill-<n>'s tab from its record.
 If the PR reads anything but MERGED, close nothing out.
 
 Closing a grill tab by hand (`herdr tab close`) while the human is in it

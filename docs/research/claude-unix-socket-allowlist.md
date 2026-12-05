@@ -54,13 +54,14 @@ line for each socket only at the control run's time.
 The unsandboxed baseline row isn't recorded: its output wasn't saved, and the
 `.hits` files hold no line from it, only the control run's, though the server
 logged every accepted connection. Nothing records why (the files recreated or
-the server restarted before the sandboxed runs would explain it), so its
-`listed` and `unlisted` cells are marked unverified: they rest on the prober's
-unrecorded observation.
+the server restarted before the sandboxed runs would explain it), so every
+cell in the row is marked unverified: it rests on the prober's unrecorded
+observation. The ssh agent has no `.hits` file, so its cell had only the lost
+output to go on.
 
 | Run | listed | unlisted | ssh agent |
 |---|---|---|---|
-| Unsandboxed baseline | connected (unverified) | connected (unverified) | connected |
+| Unsandboxed baseline | connected (unverified) | connected (unverified) | connected (unverified) |
 | Native 2.1.330, path list | `socket()` → `EPERM` | not reached | not reached |
 | npm 2.1.330, path list | `socket()` → `EPERM` | not reached | not reached |
 | Native 2.1.330, `allowAllUnixSockets: true` (control) | connected | connected | connected |
