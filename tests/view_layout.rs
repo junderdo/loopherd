@@ -64,8 +64,10 @@ fn herdr_socket(socket: &Path) -> mpsc::Receiver<String> {
             let Ok(mut stream) = stream else { break };
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
-            let _ = writeln!(stream, r#"{{"id":"x","result":{{}}}}"#);
+            // Record before replying: the reply lets loopherd exit, and the
+            // test drains the channel as soon as it does.
             let _ = tx.send(line);
+            let _ = writeln!(stream, r#"{{"id":"x","result":{{}}}}"#);
         }
     });
     rx
