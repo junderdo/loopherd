@@ -918,7 +918,7 @@ fn an_install_backgrounded_by_a_script_runs_herdr_under_a_timeout() {
     // Without job control the job stays in the terminal's foreground group, but
     // bash starts it with SIGINT ignored, so Ctrl-C can't reach it.
     let shell = format!(
-        "exec bash -c \"nohup '{}' --with-herdr-plugin </dev/null & wait \\$!\"",
+        "exec bash -c \"'{}' --with-herdr-plugin </dev/null & wait \\$!\"",
         sandbox.root.join("scripts/install").display()
     );
 
