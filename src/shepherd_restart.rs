@@ -112,9 +112,9 @@ fn arm_record(r: &mut Recorded, now: SystemTime) -> Result<(), Refused> {
         ));
     }
     if !r.handoff_written {
-        return Err(Refused::Plain(
-            "no handoff was written since your handoff line; write it first".into(),
-        ));
+        return Err(Refused::Plain(r.handoff_skipped.take().unwrap_or_else(
+            || "no handoff was written since your handoff line; write it first".into(),
+        )));
     }
     let last = r.restart.last_self_restart.as_deref().and_then(parse_time);
     if let Some(last) = last.filter(|last| now < *last + GUARD) {
@@ -991,6 +991,27 @@ mod tests {
         fs::remove_file(w.path().join("handoffs/shepherd/handoff.md")).unwrap();
         let e = w.arm_at(ARMED, on()).err().unwrap();
         assert!(format!("{e:#}").contains("no handoff was written"), "{e:#}");
+        assert!(w.saved().get("self_restart").is_none());
+
+        let w = World::new();
+        let handoff = w.path().join("handoffs/shepherd/handoff.md");
+        let prev = w.path().join("handoffs/shepherd/prev.md");
+        fs::write(&prev, "resumed").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&prev)
+            .unwrap()
+            .set_modified(at(HANDOFF) + Duration::from_secs(60))
+            .unwrap();
+        let e = format!("{:#}", w.arm_at(ARMED, on()).err().unwrap());
+        assert!(
+            e.starts_with(&format!(
+                "shepherd's handoff {} is older than {}, which it resumed from; rewrite the handoff first",
+                handoff.display(),
+                prev.display()
+            )),
+            "{e}"
+        );
         assert!(w.saved().get("self_restart").is_none());
 
         let w = World::new();

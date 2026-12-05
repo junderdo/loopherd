@@ -95,10 +95,7 @@ pub fn restart(
         }
     }
     let Some(handoff) = handoff::find(req.state, name) else {
-        let path = handoff::path(req.state, name);
-        return Err(
-            Refusal::NoHandoff(format!("{name} has no handoff at {}", path.display())).into(),
-        );
+        return Err(Refusal::NoHandoff(handoff::missing(req.state, name)).into());
     };
     let agent = herdr
         .agents()?
@@ -503,10 +500,7 @@ pub fn schedule_member(member: &crate::ledger::AgentRecord, state: &Path) -> Res
         bail!("{name} isn't a lead; whoever reads its handoff line restarts it");
     }
     if handoff::find(state, &name).is_none() {
-        bail!(
-            "{name} has no handoff at {}",
-            handoff::path(state, &name).display()
-        );
+        bail!("{}", handoff::missing(state, &name));
     }
     match since_handoff(&state.join("reports"), &name)? {
         SinceHandoff::None => bail!(
@@ -1436,6 +1430,37 @@ mod tests {
         fs::remove_file(w.state.path().join("handoffs/lh-1/handoff.md")).unwrap();
         let (result, _) = w.restart(true, true);
         assert!(format!("{:#}", result.unwrap_err()).starts_with("lh-1 has no handoff at "),);
+        assert!(w.herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_handoff_older_than_the_resumed_one_is_named_in_the_refusal() {
+        let w = World::new();
+        w.stop(0, None);
+        let state = w.state.path();
+        let handoff = state.join("handoffs/lh-1/handoff.md");
+        let prev = state.join("handoffs/lh-1/prev.md");
+        fs::write(&prev, "resumed").unwrap();
+        let older = fs::metadata(&prev).unwrap().modified().unwrap() - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&handoff)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+
+        let (result, _) = w.restart(true, true);
+
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.starts_with(&format!(
+                "lh-1's handoff {} is older than {}, which it resumed from",
+                handoff.display(),
+                prev.display()
+            )),
+            "{err}"
+        );
+        assert!(err.contains("rewrite the handoff"), "{err}");
         assert!(w.herdr.prompts().is_empty());
     }
 
