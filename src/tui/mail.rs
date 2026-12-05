@@ -76,14 +76,15 @@ impl Mail {
         )
     }
 
-    /// The PR its newest `done` report links to (`…/pull/<n>`), if any.
+    /// The PR its newest `done` report links to last (`…/pull/<n>`), if any:
+    /// an earlier link is more often a PR it built on than one it opened.
     pub fn pr(&self, name: &str) -> Option<Pr> {
         let entries = self.boxes.get(name)?;
         let text = entries.iter().rev().find_map(|e| match &e.body {
             Body::Done { text } => Some(text),
             _ => None,
         })?;
-        text.split_whitespace().find_map(pr_link)
+        text.split_whitespace().rev().find_map(pr_link)
     }
 
     /// The context use and limit its newest stop recorded, unless a

@@ -1180,43 +1180,48 @@ fn padded(cells: &[String], widths: &[usize]) -> String {
     cells.join("  ")
 }
 
-/// `   ↳ reviewer  Review PR 325  4m`, under its member's name.
-/// Each lead subagent's id, by the member whose PR its description names.
+/// The member each lead subagent reviews, by the subagent's id.
 type Reviews<'a> = BTreeMap<&'a str, &'a str>;
 
 /// The lead subagents among `members` whose description names a member's
-/// PR as `PR <n>` or `PR #<n>`, mapped to that member's name.
+/// PR as `PR <n>` or `PR #<n>`. A PR two members share names neither.
 fn reviews<'a>(members: &'a [Member], mail: &Mail) -> Reviews<'a> {
-    let prs: BTreeMap<u64, &str> = members
-        .iter()
-        .filter_map(|m| Some((mail.pr(&m.name)?.number, m.name.as_str())))
-        .collect();
+    let mut prs: BTreeMap<u64, Option<&str>> = BTreeMap::new();
+    for m in members {
+        if let Some(pr) = mail.pr(&m.name) {
+            prs.entry(pr.number)
+                .and_modify(|shared| *shared = None)
+                .or_insert(Some(m.name.as_str()));
+        }
+    }
     members
         .iter()
         .filter(|m| m.lead)
         .flat_map(|lead| &lead.subagents)
         .filter_map(|subagent| {
             let number = named_pr(subagent.description.as_deref()?)?;
-            Some((subagent.id.as_str(), *prs.get(&number)?))
+            Some((subagent.id.as_str(), (*prs.get(&number)?)?))
         })
         .collect()
 }
 
+/// The number after the first `PR` that stands as its own word, then
+/// optional spaces and `#`, any case.
 fn named_pr(description: &str) -> Option<u64> {
-    let words: Vec<&str> = description.split_whitespace().collect();
-    words.windows(2).find_map(|pair| {
-        if !pair[0].eq_ignore_ascii_case("pr") {
-            return None;
+    let lower = description.to_ascii_lowercase();
+    lower.match_indices("pr").find_map(|(at, _)| {
+        let word_start = !lower[..at].ends_with(|c: char| c.is_alphanumeric());
+        let rest = lower[at + 2..].trim_start_matches(' ');
+        let rest = rest.strip_prefix('#').unwrap_or(rest);
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        match word_start {
+            true => rest[..digits].parse().ok(),
+            false => None,
         }
-        let number = pair[1].strip_prefix('#').unwrap_or(pair[1]);
-        let digits = number.len()
-            - number
-                .trim_start_matches(|c: char| c.is_ascii_digit())
-                .len();
-        number[..digits].parse().ok()
     })
 }
 
+/// `   ↳ reviewer  Review PR 325  4m`, under its member's name.
 fn subagent_row(subagent: &RunningSubagent, reviewing: Option<&str>) -> String {
     let mut cells = vec![format!("   ↳ {}", subagent.agent_type)];
     let description = subagent.description.clone();
@@ -2372,7 +2377,7 @@ max = 3
         post(
             mail.path(),
             "b",
-            done("opened https://github.com/o/r/pull/630."),
+            done("on https://github.com/o/r/pull/600, opened https://github.com/o/r/pull/630."),
         );
         post(mail.path(), "a", done("no link here"));
 
@@ -2455,6 +2460,10 @@ max = 3
         );
         post(mail.path(), "lead", reviewer("r2", "Review PR 12"));
         post(mail.path(), "lead", reviewer("r3", "Review PR 77"));
+        post(mail.path(), "lead", reviewer("r4", "Recheck (PR#630)"));
+        post(mail.path(), "lead", reviewer("r5", "Review PR 5"));
+        post(mail.path(), "a", done("https://github.com/o/r/pull/5"));
+        post(mail.path(), "lead", done("https://github.com/o/r/pull/5"));
 
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
         let rows = text(&render_at(&app, now, 120, 30));
@@ -2477,6 +2486,15 @@ max = 3
             row("↳ reviewer  Review PR 77").starts_with("↳ reviewer  Review PR 77  0s"),
             "{rows:#?}"
         );
+        assert!(
+            row("↳ reviewer  Recheck").starts_with("↳ reviewer  Recheck (PR#630) → b  0s"),
+            "{rows:#?}"
+        );
+        assert!(
+            row("↳ reviewer  Review PR 5 ").starts_with("↳ reviewer  Review PR 5  0s"),
+            "two members share PR 5: {rows:#?}"
+        );
+        assert!(!row("⠋ a").contains("reviewer running"), "{rows:#?}");
         assert!(
             row("⚠ b").contains(" blocked · reviewer running "),
             "{rows:#?}"

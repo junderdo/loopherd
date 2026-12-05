@@ -221,7 +221,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D212](decisions/D212.md) | Amends D174. The installer's by-hand herdr plugin reinstall installs over with no uninstall; a GitHub plugin from a source other than `junderdo/loopherd/herdr-plugin` is left as is; herdr before 0.9.4 re-enables a disabled plugin on install-over (LH-680). |
 | [D213](decisions/D213.md) | Amends D181. Claude's hand-back note is one line and a `[SYSTEM NOTIFICATION …]` preamble's body must be Claude's preamble sentences, so human text after the note or inside the preamble still answers a wait (LH-687). |
 | [D214](decisions/D214.md) | Amends D126 and D174. The installer's read-only `claude` and `herdr plugin list` calls share one wrapper: `timeout -k 5 10` (plain `timeout 10` where `timeout` rejects `-k`, as BusyBox before 1.35 does), stdin from `/dev/null`, under `setsid` where it exists (LH-688). |
-| [D215](decisions/D215.md) | The view shows each member's PR (`#<n>` column from its latest `done` report's `…/pull/<n>` link; full URL and worktree in the detail, WORKTREE off the list), names the member a lead subagent describing `PR <n>` reviews, and marks that member `· reviewer running` (LH-760). |
+| [D215](decisions/D215.md) | The view shows each member's PR (`#<n>` column from the last `…/pull/<n>` link in its latest `done` report; full URL and worktree in the detail, WORKTREE off the list), names the member a lead subagent describing `PR <n>` reviews, and marks that member `· reviewer running` (LH-760). |
 
 ## Emerging model
 
