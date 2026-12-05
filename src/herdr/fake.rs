@@ -105,7 +105,8 @@ struct State {
     prompts: Vec<(String, String)>,
     focused: Vec<String>,
     /// The pane herdr has focused: the last one focused, unless a move
-    /// took it out of its tab, when herdr focuses a pane left there.
+    /// took it out of its tab, when herdr focuses a pane left there, or it
+    /// closed (`State::focus_after_closing`).
     focus: Option<String>,
     splits: Vec<Split>,
     docks: Vec<Dock>,
@@ -139,6 +140,55 @@ struct State {
     agent_unreadable: bool,
     mutations: u32,
     calls: u32,
+}
+
+impl State {
+    fn panes_in_tab<'a>(&'a self, tab_id: &'a str) -> impl Iterator<Item = &'a FakePane> {
+        self.panes.iter().filter(move |p| p.tab_id == tab_id)
+    }
+
+    /// The pane focused last in `tab_id`, else its first.
+    fn tab_focus(&self, tab_id: &str) -> Option<String> {
+        let in_tab = |id: &&String| self.panes_in_tab(tab_id).any(|p| &p.id == *id);
+        let last = self.focused.iter().rev().find(in_tab);
+        last.or_else(|| self.panes_in_tab(tab_id).next().map(|p| &p.id))
+            .cloned()
+    }
+
+    /// Where herdr 0.9.5 moves focus when the focused `closed` pane closes:
+    /// within its tab, to the pane focused before it, else the next in layout
+    /// order, else the one before; from a tab's last pane, to the previous
+    /// tab's focus, or the next tab's from the first. herdr closes a
+    /// workspace its last pane leaves; the fake keeps it, focusing nothing.
+    /// herdr remembers one earlier focus per tab where the fake searches all.
+    fn focus_after_closing(&self, closed: &FakePane) -> Option<String> {
+        let tab: Vec<&str> = self
+            .panes_in_tab(&closed.tab_id)
+            .map(|p| p.id.as_str())
+            .collect();
+        if tab.len() > 1 {
+            let before = self
+                .focused
+                .iter()
+                .rev()
+                .find(|id| id.as_str() != closed.id && tab.contains(&id.as_str()));
+            let pos = tab.iter().position(|id| *id == closed.id)?;
+            let ordered = tab.get(pos + 1).unwrap_or(&tab[pos.saturating_sub(1)]);
+            return Some(before.map_or(*ordered, String::as_str).to_string());
+        }
+        let tabs: Vec<&str> = self
+            .tabs
+            .iter()
+            .filter(|t| t.workspace_id == closed.workspace_id)
+            .map(|t| t.id.as_str())
+            .collect();
+        let pos = tabs.iter().position(|id| *id == closed.tab_id)?;
+        let neighbor = match pos {
+            0 => tabs.get(1)?,
+            _ => tabs[pos - 1],
+        };
+        self.tab_focus(neighbor)
+    }
 }
 
 /// An opened plugin pane's entrypoint, placement and env, sorted by key.
@@ -859,18 +909,24 @@ impl Herdr for FakeHerdr {
         self.called();
         self.mutating();
         let mut state = self.state.lock().unwrap();
-        let closed = state.panes.iter().find(|p| p.id == pane_id).cloned();
+        let Some(closed) = state.panes.iter().find(|p| p.id == pane_id).cloned() else {
+            return Ok(());
+        };
+        let refocus = match state.focus.as_deref() == Some(pane_id) {
+            true => Some(state.focus_after_closing(&closed)),
+            false => None,
+        };
+        if !state
+            .panes
+            .iter()
+            .any(|p| p.tab_id == closed.tab_id && p.id != pane_id)
+        {
+            state.tabs.retain(|t| t.id != closed.tab_id);
+        }
         state.panes.retain(|p| p.id != pane_id);
         state.agents.retain(|a| a.pane_id != pane_id);
-        if let Some(closed) = closed.filter(|_| state.focus.as_deref() == Some(pane_id)) {
-            let in_tab = state.panes.iter().find(|p| p.tab_id == closed.tab_id);
-            let in_workspace = || {
-                state
-                    .panes
-                    .iter()
-                    .find(|p| p.workspace_id == closed.workspace_id)
-            };
-            state.focus = in_tab.or_else(in_workspace).map(|p| p.id.clone());
+        if let Some(focus) = refocus {
+            state.focus = focus;
         }
         Ok(())
     }

@@ -1297,21 +1297,71 @@ mod tests {
         assert_eq!(herdr.pane(&pane).unwrap().tab_id, tab);
     }
 
-    #[test]
-    fn closing_the_focused_pane_focuses_one_left_in_its_tab() {
-        let (herdr, pane, _) = two_tabs();
-        let tab = herdr.pane(&pane).unwrap().tab_id;
-        let left = herdr.split(&tab, Path::new("/src"));
-        let herdr = herdr.with_live_agent(None, None, &pane);
-        herdr.focus(&pane).unwrap();
-
-        herdr.close_pane(&pane).unwrap();
-
-        assert_eq!(herdr.focused_pane().unwrap(), Some(left));
+    /// A tab holding `a`, `b` and `c` in layout order, each running an agent.
+    fn three_panes() -> (FakeHerdr, [String; 3]) {
+        let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
+        let a = herdr.add_tab("w1", "a", Path::new("/src"), true);
+        let tab = herdr.pane(&a).unwrap().tab_id;
+        let b = herdr.split(&tab, Path::new("/src"));
+        let c = herdr.split(&tab, Path::new("/src"));
+        let herdr = [&a, &b, &c]
+            .iter()
+            .fold(herdr, |h, p| h.with_live_agent(None, None, p));
+        (herdr, [a, b, c])
     }
 
     #[test]
-    fn closing_the_last_focused_pane_of_a_tab_focuses_another_tab() {
+    fn closing_the_focused_pane_returns_focus_to_the_pane_focused_before_it() {
+        let (herdr, [a, _, c]) = three_panes();
+        herdr.focus(&c).unwrap();
+        herdr.focus(&a).unwrap();
+
+        herdr.close_pane(&a).unwrap();
+
+        assert_eq!(herdr.focused_pane().unwrap(), Some(c));
+    }
+
+    #[test]
+    fn closing_the_focused_pane_with_none_before_it_focuses_the_next_in_layout_order() {
+        let (herdr, [_, b, c]) = three_panes();
+        herdr.focus(&b).unwrap();
+
+        herdr.close_pane(&b).unwrap();
+
+        assert_eq!(herdr.focused_pane().unwrap(), Some(c));
+    }
+
+    #[test]
+    fn closing_the_focused_last_pane_in_layout_order_focuses_the_one_before_it() {
+        let (herdr, [_, b, c]) = three_panes();
+        herdr.focus(&c).unwrap();
+
+        herdr.close_pane(&c).unwrap();
+
+        assert_eq!(herdr.focused_pane().unwrap(), Some(b));
+    }
+
+    #[test]
+    fn closing_the_last_pane_of_a_tab_focuses_the_previous_tab_s_focused_pane() {
+        let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
+        herdr.add_tab("w1", "a", Path::new("/src"), true);
+        let b = herdr.add_tab("w1", "b", Path::new("/src"), true);
+        let tab_b = herdr.pane(&b).unwrap().tab_id;
+        let b2 = herdr.split(&tab_b, Path::new("/src"));
+        let c = herdr.add_tab("w1", "c", Path::new("/src"), true);
+        let herdr = herdr
+            .with_live_agent(None, None, &b2)
+            .with_live_agent(None, None, &c);
+        herdr.focus(&b2).unwrap();
+        herdr.focus(&c).unwrap();
+
+        herdr.close_pane(&c).unwrap();
+
+        assert_eq!(herdr.focused_pane().unwrap(), Some(b2));
+    }
+
+    #[test]
+    fn closing_the_last_pane_of_the_first_tab_focuses_the_next_tab() {
         let (herdr, pane, target) = two_tabs();
         let herdr = herdr.with_live_agent(None, None, &pane);
         herdr.focus(&pane).unwrap();
@@ -1319,6 +1369,16 @@ mod tests {
         herdr.close_pane(&pane).unwrap();
 
         assert_eq!(herdr.focused_pane().unwrap(), Some(target));
+    }
+
+    #[test]
+    fn closing_the_last_pane_of_a_tab_closes_the_tab() {
+        let (herdr, pane, _) = two_tabs();
+        let tab = herdr.pane(&pane).unwrap().tab_id;
+
+        herdr.close_pane(&pane).unwrap();
+
+        assert!(herdr.tabs().iter().all(|t| t.id != tab));
     }
 
     #[test]
