@@ -1,6 +1,7 @@
 //! `loopherd view`: the herd view, live.
 
 mod detail;
+mod gates;
 mod mail;
 mod since;
 pub mod theme;
@@ -8,7 +9,7 @@ mod ticker;
 mod title;
 mod watcher;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -32,6 +33,7 @@ use crate::ledger::Ledger;
 use crate::pause::Pauses;
 use crate::shepherd_pane::{self, Summoned, Switch, ViewPane};
 use crate::status::{Read, Subagents, aligned, read, row, sections, stray_lines, widths};
+use gates::Gates;
 use mail::{Mail, Waiting, waiting};
 use since::{Since, Staleness, staleness};
 use theme::{Palette, Theme};
@@ -78,7 +80,7 @@ pub enum Request {
 }
 
 pub enum Response {
-    Read(Options, Result<(Read, Mail, Outlines)>),
+    Read(Options, Result<Box<(Read, Mail, Outlines, Gates)>>),
     Focus(String, Result<()>),
     SavedTheme(Result<()>),
     Shepherd(Result<Summoned>),
@@ -108,7 +110,9 @@ pub fn serve(request: Request, herdr: &dyn Herdr, ledger: &dyn Ledger, dirs: &Di
             let read = read(herdr, ledger, &dirs.pauses, options, Some(&subagents)).map(|read| {
                 let mail = Mail::read(&dirs.mailboxes, &read.view);
                 let outlines = Outlines::read(&dirs.herds, &read.view);
-                (read, mail, outlines)
+                let heads = branch_heads(ledger);
+                let gates = Gates::read(&dirs.herds, &read.view, &heads, SystemTime::now());
+                Box::new((read, mail, outlines, gates))
             });
             Response::Read(options, read)
         }
@@ -125,6 +129,37 @@ pub fn serve(request: Request, herdr: &dyn Herdr, ledger: &dyn Ledger, dirs: &Di
             crate::config::view_layout(&dirs.config).0,
         )),
         Request::SwitchLayout => Response::SwitchedLayout(switch_layout(herdr, dirs)),
+    }
+}
+
+/// Each worker's local and origin branch heads, by its record's repo: a gated
+/// commit is one of them. Detached or unknown branches have none.
+fn branch_heads(ledger: &dyn Ledger) -> impl Fn(&Member) -> Vec<String> + '_ {
+    let repos = std::cell::OnceCell::new();
+    move |member| {
+        let repos: &BTreeMap<String, PathBuf> = repos.get_or_init(|| {
+            ledger
+                .entries()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, record)| (name, record.repo))
+                .collect()
+        });
+        let (Some(repo), Some(branch)) = (repos.get(&member.name), member.branch.as_deref()) else {
+            return vec![];
+        };
+        if branch == "detached" {
+            return vec![];
+        }
+        let refs = [
+            format!("refs/heads/{branch}"),
+            format!("refs/remotes/origin/{branch}"),
+        ];
+        let mut args = vec!["for-each-ref", "--format=%(objectname)"];
+        args.extend(refs.iter().map(String::as_str));
+        crate::worktree::git(repo, &args)
+            .map(|out| out.lines().map(str::to_string).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -206,6 +241,7 @@ pub struct App {
     /// Events that arrived with the last read, shown bold.
     fresh_events: HashSet<(String, usize, String)>,
     outlines: Outlines,
+    gates: Gates,
     since: Since,
     selected: usize,
     /// The selected row's identity, to keep it selected as rows re-sort.
@@ -305,6 +341,7 @@ impl App {
             seen_events: None,
             fresh_events: HashSet::new(),
             outlines: Outlines::default(),
+            gates: Gates::default(),
             since: Since::default(),
             selected: 0,
             selected_key: None,
@@ -371,7 +408,7 @@ impl App {
             Response::Read(_, result) => {
                 self.reading = None;
                 self.polled = Some(now);
-                let (read, mail, outlines) = result?;
+                let (read, mail, outlines, gates) = *result?;
                 self.since = self.since.observe(&read.view, now);
                 let events: HashSet<_> = mail
                     .events(&read.view)
@@ -384,6 +421,7 @@ impl App {
                 self.read = Some(read);
                 self.mail = mail;
                 self.outlines = outlines;
+                self.gates = gates;
                 let kept = self
                     .selected_key
                     .as_ref()
@@ -727,7 +765,7 @@ impl App {
                 let time = time(self.since.of(&m.name, now));
                 Detail {
                     title: m.name.clone(),
-                    lines: detail::member(m, &self.mail, &time, self.theme),
+                    lines: detail::member(m, &self.mail, &self.gates, &time, self.theme),
                 }
             }
             Target::Stray(s) => Detail {
@@ -896,6 +934,9 @@ impl App {
                     .zip(gauges)
                     .map(|(m, gauge)| {
                         let mut cells = row(m);
+                        if let Some(gate) = self.gates.status(m) {
+                            cells[1] = format!("{} · {gate}", cells[1]);
+                        }
                         cells.insert(2, time(self.since.of(&m.name, now)));
                         if gauged {
                             let gauge = gauge.as_ref().map(|g| g.content.to_string());
@@ -1016,7 +1057,10 @@ impl App {
                 .max()
                 .unwrap_or(0);
             let title = match view.herds.get(i) {
-                Some(herd) => self.outlines.title(herd, self.theme),
+                Some(herd) => {
+                    let waiting = self.gates.waited_on(herd);
+                    self.outlines.title(herd, waiting, self.theme)
+                }
                 None => Line::styled(format!(" {name} "), Modifier::BOLD),
             };
             let width = (widest.max(title.width()) + 2).min(u16::MAX as usize) as u16;
@@ -5003,5 +5047,243 @@ max = 3
 
         assert!(shown.contains("bringing up the shepherd"), "{shown}");
         assert!(!shown.contains("hasn't answered"), "{shown}");
+    }
+
+    /// Herd `prs` with lead `prs-lead` and workers `lh-1` and `lh-2`, each
+    /// worker on its own branch of a repo of its own.
+    struct GateWorld {
+        root: tempfile::TempDir,
+        _repos: Vec<tempfile::TempDir>,
+        ledger: MemLedger,
+        /// Each worker's branch head.
+        heads: BTreeMap<String, String>,
+    }
+
+    fn gate_world() -> GateWorld {
+        let root = config_dir(&[("prs", "repo = \"/r\"\n")], None);
+        let mut ledger = MemLedger::default();
+        let mut lead = entry("prs-lead", Some("prs"));
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        let (mut repos, mut heads) = (vec![], BTreeMap::new());
+        for name in ["lh-1", "lh-2"] {
+            let repo = on(&format!("feat/{name}"));
+            crate::worktree::testing::commit(repo.path(), name);
+            heads.insert(name.into(), crate::worktree::testing::head(repo.path()));
+            let mut worker = entry(name, Some("prs"));
+            worker.repo = repo.path().into();
+            worker.worktree = Some(repo.path().into());
+            ledger.0.insert(name.into(), worker);
+            repos.push(repo);
+        }
+        GateWorld {
+            root,
+            _repos: repos,
+            ledger,
+            heads,
+        }
+    }
+
+    impl GateWorld {
+        fn head(&self, name: &str) -> &str {
+            &self.heads[name]
+        }
+
+        fn broker(&self, folder: &str) -> std::path::PathBuf {
+            let dir = self.root.path().join("broker/prs-lead").join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        /// Asks the lead's broker to gate `rev` at `queued`, returning the request's id.
+        fn queue(&self, rev: &str, queued: SystemTime) -> String {
+            let nanos = queued.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+            let id = format!("{}-1", nanos.as_nanos());
+            let request = format!(r#"{{"op":{{"gate":{{"rev":"{rev}"}}}}}}"#);
+            std::fs::write(self.broker("requests").join(format!("{id}.json")), request).unwrap();
+            id
+        }
+
+        fn start(&self, id: &str, started: SystemTime) {
+            let mark = std::fs::File::create(self.broker("replies").join(format!("{id}.started")))
+                .unwrap();
+            mark.set_modified(started).unwrap();
+        }
+
+        /// The broker's answer to gating `sha`, finished at `finished`.
+        fn answer(&self, sha: &str, queued: SystemTime, finished: SystemTime, passed: bool) {
+            let id = self.queue(sha, queued);
+            std::fs::remove_file(self.broker("requests").join(format!("{id}.json"))).unwrap();
+            let (result, code) = if passed {
+                ("pass", 0)
+            } else {
+                ("failed: x", 1)
+            };
+            let reply = format!(
+                r#"{{"done":{{"out":"gate {sha} merged with origin/main 0abc: {result}","err":"","code":{code}}}}}"#
+            );
+            let path = self.broker("replies").join(format!("{id}.json"));
+            std::fs::write(&path, reply).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(finished)
+                .unwrap();
+        }
+
+        fn app(&self, herdr: &FakeHerdr, now: Instant) -> App {
+            app_in(self.root.path(), herdr, &self.ledger, now)
+        }
+    }
+
+    fn gate_herdr(lead: AgentStatus, workers: AgentStatus) -> FakeHerdr {
+        FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("prs-lead"), "w1:pprs-lead", lead))
+            .with_raw_agent(agent(Some("lh-1"), "w1:plh-1", workers))
+            .with_raw_agent(agent(Some("lh-2"), "w1:plh-2", workers))
+    }
+
+    fn ago(secs: u64) -> SystemTime {
+        SystemTime::now() - Duration::from_secs(secs)
+    }
+
+    /// The listed row of member `name`.
+    fn member_row(terminal: &Terminal<TestBackend>, name: &str) -> String {
+        let lines = lines(terminal);
+        lines
+            .iter()
+            .find(|l| l.contains(&format!(" {name} ")) && !l.contains('╭'))
+            .unwrap_or_else(|| panic!("no row {name} in {lines:#?}"))
+            .clone()
+    }
+
+    fn select_member(app: &mut App, name: &str, now: Instant) {
+        app.select(0);
+        for _ in 0..10 {
+            if app.selected_key == Some(Key::Member(name.into())) {
+                return;
+            }
+            app.press(KeyCode::Down, now);
+        }
+        panic!("{name} is never selected");
+    }
+
+    fn minute(at: SystemTime) -> String {
+        let stamp = humantime::format_rfc3339_seconds(at).to_string();
+        format!("{} {}", &stamp[..10], &stamp[11..16])
+    }
+
+    /// lh-1's gate runs, then an unmatched sha and lh-2's wait in the lane.
+    fn busy_lane(world: &GateWorld) -> (SystemTime, SystemTime) {
+        let (queued, started) = (ago(13 * 60 + 30), ago(150));
+        let id = world.queue(&world.head("lh-1")[..12], queued);
+        world.start(&id, started);
+        world.queue("ddd1234ffff", ago(11 * 60 + 30));
+        world.queue(world.head("lh-2"), ago(6 * 60 + 30));
+        (queued, started)
+    }
+
+    #[test]
+    fn a_workers_row_shows_its_queued_or_running_gate_and_the_leads_row_the_lane() {
+        let world = gate_world();
+        busy_lane(&world);
+        let now = Instant::now();
+
+        let app = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Done), now);
+
+        let terminal = render_at(&app, now, 220, 30);
+        assert!(
+            member_row(&terminal, "lh-1").contains(" done · gate running 2m "),
+            "{:#?}",
+            lines(&terminal)
+        );
+        assert!(member_row(&terminal, "lh-2").contains(" done · gate queued (2nd), 6m "));
+        assert!(
+            member_row(&terminal, "prs-lead (lead)")
+                .contains(" idle · gates: 1 running 2m, 2 queued, oldest 11m, unmatched ddd1234 ")
+        );
+        for worker in ["lh-1", "lh-2"] {
+            assert!(!member_row(&terminal, worker).contains("ddd1234"));
+        }
+    }
+
+    #[test]
+    fn a_herd_whose_members_all_wait_while_gates_are_open_says_it_waits_on_gates() {
+        let world = gate_world();
+        busy_lane(&world);
+        let now = Instant::now();
+
+        let waiting = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Done), now);
+        let working = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Working), now);
+
+        let terminal = render_tall(&waiting, now);
+        assert!(
+            title_row(&terminal, "prs").starts_with("│╭ prs  waiting on gates ─"),
+            "{:#?}",
+            lines(&terminal)
+        );
+        assert!(!title_row(&render_tall(&working, now), "prs").contains("waiting on gates"));
+    }
+
+    #[test]
+    fn the_detail_shows_a_workers_gate_with_its_times_and_the_leads_lane_in_order() {
+        let world = gate_world();
+        let (queued, started) = busy_lane(&world);
+        let now = Instant::now();
+        let mut app = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Done), now);
+        let (one, two) = (&world.head("lh-1")[..7], &world.head("lh-2")[..7]);
+
+        select_member(&mut app, "lh-1", now);
+        let worker = pane_text(&render_at(&app, now, 220, 30), "lh-1");
+        select_member(&mut app, "prs-lead", now);
+        let lead = pane_text(&render_at(&app, now, 220, 30), "prs-lead");
+
+        let times = format!("queued {} · started {}", minute(queued), minute(started));
+        assert!(
+            worker
+                .windows(2)
+                .any(|w| w == [format!("gate {one} running 2m"), times.clone()]),
+            "{worker:#?}"
+        );
+        let lane = [
+            "gates".to_string(),
+            format!("lh-1 {one} running 2m"),
+            "ddd1234 queued (1st), 11m".into(),
+            format!("lh-2 {two} queued (2nd), 6m"),
+        ];
+        assert!(lead.windows(4).any(|w| w == lane), "{lead:#?}");
+    }
+
+    #[test]
+    fn a_finished_gate_shows_as_the_workers_last_result_and_leaves_the_lane() {
+        let world = gate_world();
+        let finished = ago(90);
+        world.answer(world.head("lh-2"), ago(600), finished, true);
+        world.answer(world.head("lh-1"), ago(600), finished, false);
+        let now = Instant::now();
+        let mut app = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Done), now);
+        let two = &world.head("lh-2")[..7];
+
+        select_member(&mut app, "lh-2", now);
+        let terminal = render_at(&app, now, 220, 30);
+
+        let passed = format!("last gate {two} passed {}", minute(finished));
+        assert!(
+            pane_text(&terminal, "lh-2").contains(&passed),
+            "{:#?}",
+            lines(&terminal)
+        );
+        assert!(!member_row(&terminal, "lh-2").contains("gate"));
+        assert!(!member_row(&terminal, "prs-lead (lead)").contains("gates"));
+        assert!(!title_row(&terminal, "prs").contains("waiting on gates"));
+        select_member(&mut app, "lh-1", now);
+        let failed = pane_text(&render_at(&app, now, 220, 30), "lh-1");
+        assert!(
+            failed
+                .iter()
+                .any(|l| l.starts_with(&format!("last gate {} failed", &world.head("lh-1")[..7]))),
+            "{failed:#?}"
+        );
     }
 }

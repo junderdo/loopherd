@@ -46,7 +46,8 @@ impl Outlines {
         lines
     }
 
-    pub fn title(&self, herd: &Herd, theme: Theme) -> Line<'static> {
+    /// `gated`: every member waits while the lead's gates are open.
+    pub fn title(&self, herd: &Herd, gated: bool, theme: Theme) -> Line<'static> {
         let outline = self.0.get(&herd.name);
         let slots = match outline {
             Some(Ok(Outline { max: Some(max), .. })) => {
@@ -68,6 +69,10 @@ impl Outlines {
             let shown = pause.shown_reason().unwrap_or_else(|| "paused".into());
             spans.push(Span::raw("  "));
             spans.push(Span::styled(format!("⏸ {shown}"), theme.paused()));
+        }
+        if gated {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled("waiting on gates", theme.label()));
         }
         if let Some(Ok(Outline {
             switches: Some(switches),

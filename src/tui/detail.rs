@@ -4,13 +4,20 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::gates::Gates;
 use super::mail::Mail;
 use super::theme::Theme;
 use crate::herd_view::{Member, Stray};
 use crate::report::{Body, Stop};
 
 /// `time` is how long it has held its status, blank when unseen.
-pub fn member(member: &Member, mail: &Mail, time: &str, theme: Theme) -> Vec<Line<'static>> {
+pub fn member(
+    member: &Member,
+    mail: &Mail,
+    gates: &Gates,
+    time: &str,
+    theme: Theme,
+) -> Vec<Line<'static>> {
     let status = crate::status::label(member);
     let role = match (member.lead, &member.unsandboxed) {
         (true, Some(why)) => format!("lead, unsandboxed: {why}"),
@@ -51,6 +58,7 @@ pub fn member(member: &Member, mail: &Mail, time: &str, theme: Theme) -> Vec<Lin
     {
         lines.push(Line::raw(format!("stop {} {}", entry.when(), stopped(s))));
     }
+    lines.extend(gates.detail(member));
     if let Some(entry) = report
         && let Some((kind, text)) = entry.report()
     {
@@ -246,7 +254,13 @@ mod tests {
             in_review: false,
         };
 
-        let lines = member(&worker, &Mail::default(), "", Theme::from_env(None, true));
+        let lines = member(
+            &worker,
+            &Mail::default(),
+            &Gates::default(),
+            "",
+            Theme::from_env(None, true),
+        );
 
         assert_eq!(
             lines[1].to_string(),
