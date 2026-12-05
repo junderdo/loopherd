@@ -945,7 +945,8 @@ pub struct Follow<'a> {
 /// feed holds up no tell, except while a restart drains the broker. A lane
 /// holds at most [`LANE_WAITING`] requests waiting and refuses more as busy.
 /// While its lead reads retired it refuses every request it hasn't started,
-/// and returns once none is in flight.
+/// and returns once none is in flight. Once its leash dies, it does the same,
+/// but exits the process after [`LEASH_GRACE`] with any request still in flight.
 ///
 /// `inherited` is the lock a broker it replaced handed it across `exec`.
 /// When `host.follow` finds a new loopherd installed while no request is in
@@ -1028,6 +1029,7 @@ pub fn serve<L: Ledger + Clone + Send>(
             senders.push(tx);
         }
         let mut in_flight: HashMap<String, Lane> = HashMap::new();
+        let mut unleashed_at: Option<Instant> = None;
         loop {
             let mut answered = false;
             for (name, decided) in done.try_iter() {
@@ -1035,10 +1037,14 @@ pub fn serve<L: Ledger + Clone + Send>(
                 answered |= decided;
             }
             let unleashed = host.leash.is_some_and(|pid| !alive(pid));
+            if unleashed {
+                unleashed_at.get_or_insert_with(Instant::now);
+            }
+            let abandoning = unleashed_at.is_some_and(|at| at.elapsed() >= LEASH_GRACE);
             // Read every round: `lead` may relaunch a retired lead under its name.
             let read = retirement(ledger, lead);
             let stopping = unleashed || read.as_ref().is_ok_and(|&retired| retired);
-            if stopping && in_flight.is_empty() {
+            if stopping && (in_flight.is_empty() || abandoning) {
                 // Cleared before the last read, so a relaunch that saw the record finds this broker serving.
                 record.clear();
                 if !unleashed && unretired(ledger, lead) {
@@ -1050,8 +1056,15 @@ pub fn serve<L: Ledger + Clone + Send>(
                     // A request a relaunch let through is left for the relaunch's broker.
                     let retired = || unleashed || retirement(ledger, lead).unwrap_or(true);
                     for name in requests.names() {
-                        broker.job(&requests, &name, &replies, &retired);
+                        if !in_flight.contains_key(&name) {
+                            broker.job(&requests, &name, &replies, &retired);
+                        }
                     }
+                }
+                if !in_flight.is_empty() {
+                    // The scope would join a lane still waiting on its request, so leave without it.
+                    let _ = std::fs::remove_file(pid_file(paths, lead));
+                    std::process::exit(0);
                 }
                 return Ok(Served::Retired);
             }
@@ -1173,6 +1186,10 @@ fn retirement(ledger: &dyn Ledger, lead: &str) -> Result<bool> {
 
 /// How many requests a lane holds waiting behind the one it runs.
 const LANE_WAITING: usize = 8;
+
+/// How long requests in flight when its leash dies get to be answered before the
+/// broker exits without them: nothing bounds a herdr call, and their requester is gone.
+const LEASH_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lane {
