@@ -670,9 +670,12 @@ fn only_the_humans_shepherd_names_its_herdr_agent_at_session_start() {
         "If it answers `agent_launch_pending`, find your entry in `herdr agent list` \
          (its `pane_id` is `$HERDR_PANE_ID`)",
         "if its name is already `shepherd`, carry on without a warning",
-        "otherwise poll `herdr agent list` until its `launch_pending` clears \
-         (about a minute) and retry the rename",
-        "If it doesn't clear or the retry fails, warn as for any other error",
+        "otherwise poll `herdr agent list` every few seconds for up to a minute \
+         until its `launch_pending` clears, then retry the rename",
+        "If the retry answers `agent_name_taken`, stop and tell the human, as for \
+         the first rename: another shepherd started while you waited",
+        "If the flag is still set after that minute, or the retry fails any other way, \
+         warn as for any other error",
         "On any other error, carry on and tell the human that `s` can't find you",
     ] {
         assert!(naming.contains(rule), "{naming}");
