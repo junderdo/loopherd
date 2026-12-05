@@ -2,6 +2,7 @@
 //! from the Stop hook's mailbox entries; herdr's `blocked` and `gone` from
 //! entries the herdr plugin's event hook or this watch's poll records.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -213,6 +214,7 @@ pub fn watch(
             merges_due: false,
             problem: None,
             unreadable_pause: None,
+            bad_stalled_after: None,
         }),
         _ => None,
     };
@@ -227,6 +229,7 @@ pub fn watch(
             bad_timeout: None,
             failing: HashSet::new(),
             unlisted: None,
+            bad_stalled_after: HashMap::new(),
         }),
         _ => None,
     };
@@ -394,8 +397,9 @@ pub fn watch(
         let mut fired = None;
         if let Some(checks) = checks.as_mut().filter(|c| clock.elapsed() >= c.next) {
             let mut events = checks.run(ledger, warn)?;
-            let after = herd::stalled_after(checks.paths, &checks.herd);
-            let after = |_: &str| after.as_ref().map_or(stall::DEFAULT_AFTER, |a| *a);
+            let (after, problem) = herd::stalled_after(checks.paths, &checks.herd);
+            warn_once(&mut checks.bad_stalled_after, problem, warn);
+            let after = |_: &str| after;
             let stalled = Stalls {
                 dir,
                 busy_at: &busy_at,
@@ -443,14 +447,22 @@ pub fn watch(
             if lines.is_empty() && clock.elapsed() >= unled.next {
                 events = unled.run(ledger, warn)?;
                 let paths = unled.paths;
-                let after =
-                    |herd: &str| herd::stalled_after(paths, herd).unwrap_or(stall::DEFAULT_AFTER);
+                let read = RefCell::new(BTreeMap::new());
+                let after = |herd: &str| {
+                    let mut read = read.borrow_mut();
+                    let entry = read.entry(herd.to_string());
+                    entry.or_insert_with(|| herd::stalled_after(paths, herd)).0
+                };
                 let stalled = Stalls {
                     dir,
                     busy_at: &busy_at,
                     now: clock.now(),
                 }
                 .events(&mut unled.fired, ledger, &members, &after)?;
+                for (herd, (_, problem)) in read.into_inner() {
+                    let last = unled.bad_stalled_after.entry(herd).or_default();
+                    warn_once(last, problem, warn);
+                }
                 events.extend(
                     stalled
                         .into_iter()
@@ -693,10 +705,8 @@ impl Stalls<'_> {
             let Ok(parked) = stall::parked(self.dir, name, member.status, busy_at, self.now) else {
                 continue;
             };
-            let parked = parked.filter(|p| p.idle >= after(herd));
-            // Probed only now: a watch starting while the probe holds its lock fails.
             let watching = || lead_watch_running(self.dir, name).unwrap_or(false);
-            let parked = parked.filter(|_| !(member.lead && watching()));
+            let parked = stall::stalled(parked, after(herd), member.lead, watching);
             let prefix = stall_prefix(name);
             let event = parked.map(|p| Event {
                 key: format!("{prefix}{}", p.stop_at),
@@ -737,6 +747,8 @@ struct Checks<'a> {
     problem: Option<String>,
     /// Why the herd's pause file was last unreadable, warned once.
     unreadable_pause: Option<String>,
+    /// Why the herd's `stalled_after` was last unreadable, warned once.
+    bad_stalled_after: Option<String>,
 }
 
 impl Checks<'_> {
@@ -944,6 +956,8 @@ struct Unled<'a> {
     failing: HashSet<String>,
     /// Why the herd files last couldn't be listed, warned once.
     unlisted: Option<String>,
+    /// Why each herd's `stalled_after` was last unreadable, warned once.
+    bad_stalled_after: HashMap<String, Option<String>>,
 }
 
 /// Whether `herd` has an open member that `is`.
@@ -7189,6 +7203,39 @@ mod tests {
             world.lead_once_at("2026-11-01T09:05:00Z").unwrap(),
             ["lh-1 stalled  paused 5m: 1 shell"]
         );
+    }
+
+    #[test]
+    fn a_stalled_after_beside_a_misspelled_key_warns_once_and_uses_the_default() {
+        let fallback = "warning: cards's stalled_after is unreadable, using the default 30m: ";
+        for pane in ["w9:p0", "w9:p9"] {
+            let world = parked();
+            world.edit_herd(|h| format!("stalled_after = 5\nafter_merg = \"x\"\n{h}"));
+            let mut clock = steps_from("2026-11-01T09:05:00Z", |_| {});
+            let mut warnings = vec![];
+            let req = Request {
+                timeout: Some(Duration::from_secs(150)),
+                ..world.request(pane)
+            };
+
+            let woke = watch(
+                &world.herdr,
+                &world.ledger,
+                &world.reports(),
+                &req,
+                &mut clock,
+                &mut |w| warnings.push(w.to_string()),
+            )
+            .unwrap();
+
+            assert!(woke.is_none(), "{pane}: {:?}", woke.map(|w| w.lines));
+            let fell_back = warnings.iter().filter(|w| w.starts_with(fallback));
+            assert_eq!(fell_back.count(), 1, "{pane}: {warnings:?}");
+            assert_eq!(
+                world.lead_once_at("2026-11-01T09:31:00Z").unwrap(),
+                ["lh-1 stalled  paused 31m: 1 shell"]
+            );
+        }
     }
 
     #[test]

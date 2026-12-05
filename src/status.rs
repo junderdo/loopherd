@@ -273,11 +273,13 @@ fn status_of(
     let mailboxes = subagents.map(|s| (s, format == Format::Json));
     let Read {
         mut view,
-        problem,
+        mut problem,
         code,
     } = read_with(herdr, ledger, Some(pauses), options, only, true, mailboxes)?;
     if let Some(mailboxes) = subagents {
-        mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths));
+        let fallbacks = mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths));
+        let lines = problem.into_iter().chain(fallbacks).collect::<Vec<_>>();
+        problem = (!lines.is_empty()).then(|| lines.join("\n"));
         mark_waits(&mut view, mailboxes);
     }
     if let Some(queues) = queues {
@@ -302,30 +304,31 @@ fn status_of(
 }
 
 /// Marks each open herd member parked on a paused stop for at least its
-/// herd's `stalled_after`; the default without `paths`.
-fn mark_stalls(view: &mut View, mailboxes: &Subagents, paths: Option<&Paths>) {
+/// herd's `stalled_after`; the default without `paths`. Returns why each herd
+/// that has a file fell back to the default.
+fn mark_stalls(view: &mut View, mailboxes: &Subagents, paths: Option<&Paths>) -> Vec<String> {
+    let mut problems = vec![];
     for herd in &mut view.herds {
-        let after = paths
-            .and_then(|paths| herd::stalled_after(paths, &herd.name).ok())
-            .unwrap_or(stall::DEFAULT_AFTER);
+        let (after, problem) = paths.map_or((stall::DEFAULT_AFTER, None), |paths| {
+            herd::stalled_after(paths, &herd.name)
+        });
+        problems.extend(problem);
         for member in herd
             .members
             .iter_mut()
             .filter(|m| !m.gone && !m.attended && m.retired.is_none())
         {
             let dir = mailboxes.mailboxes;
-            let parked = stall::parked(dir, &member.name, member.status, None, mailboxes.now);
-            // A lead waiting on its own watch is idle by design. Probing takes the
-            // watch's lock, so only a lead that would otherwise show stalled.
+            let Ok(parked) = stall::parked(dir, &member.name, member.status, None, mailboxes.now)
+            else {
+                continue;
+            };
             let watching = || crate::watch::lead_watch_running(dir, &member.name).unwrap_or(false);
-            if let Ok(Some(parked)) = parked
-                && parked.idle >= after
-                && !(member.lead && watching())
-            {
-                member.stalled = Some(parked.minutes());
-            }
+            let stalled = stall::stalled(parked, after, member.lead, watching);
+            member.stalled = stalled.map(|p| p.minutes());
         }
     }
+    problems
 }
 
 /// Marks each open worker in review and sorts it where a done one goes.
@@ -1741,6 +1744,55 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         let named = |name: &str| members.iter().find(|m| m["name"] == name).unwrap();
         assert_eq!(named("zpr-1")["stalled"], 40);
         assert_eq!(named("zpr-2").get("stalled"), None);
+    }
+
+    #[test]
+    fn a_stalled_after_beside_a_misspelled_key_warns_and_uses_the_default() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        post(m, "zpr-1", "2026-11-21T09:00:00Z", stop_with(1));
+        let herdr = FakeHerdr::new(&[("w1", "main")]).with_raw_agent(agent(
+            Some("zpr-1"),
+            "w1:pzpr-1",
+            AgentStatus::Idle,
+        ));
+        let config = tempfile::tempdir().unwrap();
+        let herds = config.path().join("herds");
+        std::fs::create_dir(&herds).unwrap();
+        let herd = "repo = \"/r\"\nstalled_after = 5\nafter_merg = \"x\"\n";
+        std::fs::write(herds.join("prs.toml"), herd).unwrap();
+        let paths = Paths {
+            env: |_| None,
+            credential_helpers: |_| String::new(),
+            herds,
+            home: "/home/me".into(),
+            feed_lock: config.path().join("feed.lock"),
+            paused: config.path().join("paused"),
+        };
+        let queues = Queues {
+            paths: &paths,
+            timeout: Duration::from_secs(5),
+        };
+        let mailboxes = Subagents {
+            mailboxes: m,
+            now: humantime::parse_rfc3339("2026-11-21T09:10:00Z").unwrap(),
+        };
+
+        let out = status(
+            &herdr,
+            &ledger(),
+            &not_paused(),
+            Some(&queues),
+            Options::default(),
+            PLAIN,
+            Some(&mailboxes),
+        )
+        .unwrap();
+
+        assert!(out.stdout.contains("  zpr-1  idle  "), "{}", out.stdout);
+        let fallback = "warning: prs's stalled_after is unreadable, using the default 30m: ";
+        let fell_back = out.stderr.lines().filter(|l| l.starts_with(fallback));
+        assert_eq!(fell_back.count(), 1, "{}", out.stderr);
     }
 
     fn status_text(herdr: &FakeHerdr, ledger: &MemLedger, mailboxes: &Path) -> String {
