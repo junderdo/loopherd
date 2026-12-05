@@ -4249,7 +4249,8 @@ mod tests {
         // A serving broker recreates a missing folder each round, so move each one aside until the link lands.
         const ATTEMPTS: u32 = 100;
         for aside in 0..ATTEMPTS {
-            std::fs::rename(path, path.with_extension(format!("aside-{aside}"))).unwrap();
+            std::fs::rename(path, path.with_extension(format!("aside-{aside}")))
+                .unwrap_or_else(|e| panic!("move {} aside (attempt {aside}): {e}", path.display()));
             match std::os::unix::fs::symlink(target, path) {
                 Ok(()) => return,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
