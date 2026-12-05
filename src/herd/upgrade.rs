@@ -696,10 +696,17 @@ fn upgrade_herd(
                             path.display()
                         )?,
                         Some((path, text)) => {
-                            writeln!(out, "And the prompt it names:")?;
-                            let diff = similar::TextDiff::from_lines("", text.as_str());
-                            let shown = path.display().to_string();
-                            write!(out, "{}", diff.unified_diff().header("/dev/null", &shown))?;
+                            writeln!(
+                                out,
+                                "And the prompt it names belongs in {}:",
+                                path.display()
+                            )?;
+                            for line in text.lines() {
+                                match line {
+                                    "" => writeln!(out)?,
+                                    line => writeln!(out, "  {line}")?,
+                                }
+                            }
                         }
                         None => {}
                     }
@@ -1808,6 +1815,30 @@ merge = false # the human merges
         assert_eq!(
             pending,
             [(fits, vec!["grill", "groom"]), (too_long, vec!["grill"])]
+        );
+    }
+
+    #[test]
+    fn grill_batch_is_pending_only_for_a_herd_whose_tracker_reads_as_not_local() {
+        let without = LED.replace(
+            "[template.grill-batch]\nparams = [\"number\"]\nprompt = \"batch {number}\"\n\n",
+            "",
+        );
+        let (_dir, paths) = herds(&without);
+
+        let readable = pending(&paths, &|_| Some(false)).unwrap();
+        let unreadable = pending(&paths, &|_| None).unwrap();
+
+        assert_eq!(
+            readable,
+            [(
+                "h".to_string(),
+                vec!["lead-follow-ups-ready", "grill-batch"]
+            )]
+        );
+        assert_eq!(
+            unreadable,
+            [("h".to_string(), vec!["lead-follow-ups-ready"])]
         );
     }
 
