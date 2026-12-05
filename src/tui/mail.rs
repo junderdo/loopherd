@@ -13,7 +13,8 @@ use crate::report::{Body, Entry, history};
 #[derive(Debug, Default)]
 pub struct Mail {
     boxes: BTreeMap<String, Vec<Entry>>,
-    /// One short line per mailbox that is missing, unreadable or has bad lines.
+    /// A line per mailbox that is missing, unreadable or has bad lines; an
+    /// unreadable one names the file and its fix.
     pub warnings: Vec<String>,
 }
 
@@ -37,11 +38,7 @@ impl Mail {
                 Ok((entries, skipped)) => {
                     if let Some(e) = &skipped.unreadable_flat_file {
                         let flat = crate::report::flat_mailbox_path(dir, name);
-                        let flat = flat.display();
-                        mail.warnings.push(format!(
-                            "warning: {name}: unreadable {flat}: {}; fix: make {flat} readable",
-                            e.root_cause()
-                        ));
+                        mail.warnings.push(unreadable(name, &flat, e));
                     }
                     let bad = skipped.bad_lines;
                     let lines = if bad.len() == 1 { "line" } else { "lines" };
@@ -53,10 +50,17 @@ impl Mail {
                     }
                     mail.boxes.insert(name.clone(), entries);
                 }
-                Err(e) => mail.warnings.push(format!(
-                    "warning: {name}: unreadable mailbox: {}",
-                    e.root_cause()
-                )),
+                Err(e) => {
+                    // An unreadable flat file beside mailbox.jsonl lands in
+                    // `skipped`, so here it failed only if it stands alone.
+                    let path = crate::report::mailbox_path(dir, name);
+                    let path = if path.exists() {
+                        path
+                    } else {
+                        crate::report::flat_mailbox_path(dir, name)
+                    };
+                    mail.warnings.push(unreadable(name, &path, &e));
+                }
             }
         }
         mail
@@ -130,6 +134,14 @@ impl Mail {
         }
         false
     }
+}
+
+fn unreadable(name: &str, path: &Path, e: &anyhow::Error) -> String {
+    let path = path.display();
+    format!(
+        "warning: {name}: unreadable {path}: {}; fix: make {path} readable",
+        e.root_cause()
+    )
 }
 
 /// A mailbox entry as the ticker shows it.
