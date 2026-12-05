@@ -1322,21 +1322,21 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_focused_pane_with_none_before_it_focuses_the_next_in_layout_order() {
-        let (herdr, [_, b, c]) = three_panes();
-        herdr.focus(&b).unwrap();
-
-        herdr.close_pane(&b).unwrap();
-
-        assert_eq!(herdr.focused_pane().unwrap(), Some(c));
-    }
-
-    #[test]
-    fn closing_the_focused_last_pane_in_layout_order_focuses_the_one_before_it() {
-        let (herdr, [_, b, c]) = three_panes();
+    fn closing_a_pane_focused_from_the_tab_s_root_returns_focus_to_the_root() {
+        let (herdr, [a, _, c]) = three_panes();
         herdr.focus(&c).unwrap();
 
         herdr.close_pane(&c).unwrap();
+
+        assert_eq!(herdr.focused_pane().unwrap(), Some(a));
+    }
+
+    #[test]
+    fn closing_the_root_with_no_focus_before_it_focuses_the_next_in_layout_order() {
+        let (herdr, [a, b, _]) = three_panes();
+        herdr.focus(&a).unwrap();
+
+        herdr.close_pane(&a).unwrap();
 
         assert_eq!(herdr.focused_pane().unwrap(), Some(b));
     }

@@ -108,6 +108,8 @@ struct State {
     /// took it out of its tab, when herdr focuses a pane left there, or it
     /// closed (`State::focus_after_closing`).
     focus: Option<String>,
+    /// The pane each tab started focused on, its first, by tab.
+    roots: Vec<(String, String)>,
     splits: Vec<Split>,
     docks: Vec<Dock>,
     moves: u32,
@@ -147,16 +149,29 @@ impl State {
         self.panes.iter().filter(move |p| p.tab_id == tab_id)
     }
 
+    /// The panes focused in `tab_id`, oldest first, starting from the root
+    /// a tab opens focused on.
+    fn focus_history<'a>(&'a self, tab_id: &'a str) -> impl DoubleEndedIterator<Item = &'a str> {
+        let in_tab = move |id: &&String| self.panes_in_tab(tab_id).any(|p| &p.id == *id);
+        let root = self.roots.iter().find(|(t, _)| t == tab_id).map(|(_, p)| p);
+        let root = root.filter(in_tab);
+        root.into_iter()
+            .chain(self.focused.iter().filter(in_tab))
+            .map(String::as_str)
+    }
+
     /// The pane focused last in `tab_id`, else its first.
     fn tab_focus(&self, tab_id: &str) -> Option<String> {
-        let in_tab = |id: &&String| self.panes_in_tab(tab_id).any(|p| &p.id == *id);
-        let last = self.focused.iter().rev().find(in_tab);
-        last.or_else(|| self.panes_in_tab(tab_id).next().map(|p| &p.id))
-            .cloned()
+        let first = || self.panes_in_tab(tab_id).next().map(|p| p.id.as_str());
+        self.focus_history(tab_id)
+            .next_back()
+            .or_else(first)
+            .map(str::to_string)
     }
 
     /// Where herdr 0.9.5 moves focus when the focused `closed` pane closes:
-    /// within its tab, to the pane focused before it, else the next in layout
+    /// within its tab, to the pane focused before it (a tab opens focused on
+    /// its root), else the next in layout
     /// order, else the one before; from a tab's last pane, to the previous
     /// tab's focus, or the next tab's from the first. herdr closes a
     /// workspace its last pane leaves; the fake keeps it, focusing nothing.
@@ -168,13 +183,12 @@ impl State {
             .collect();
         if tab.len() > 1 {
             let before = self
-                .focused
-                .iter()
+                .focus_history(&closed.tab_id)
                 .rev()
-                .find(|id| id.as_str() != closed.id && tab.contains(&id.as_str()));
+                .find(|id| *id != closed.id);
             let pos = tab.iter().position(|id| *id == closed.id)?;
             let ordered = tab.get(pos + 1).unwrap_or(&tab[pos.saturating_sub(1)]);
-            return Some(before.map_or(*ordered, String::as_str).to_string());
+            return Some(before.unwrap_or(ordered).to_string());
         }
         let tabs: Vec<&str> = self
             .tabs
@@ -544,6 +558,7 @@ impl FakeHerdr {
             tab_id: format!("{workspace_id}:t{n}"),
             pane_id: format!("{workspace_id}:p{n}"),
         };
+        state.roots.push((tab.tab_id.clone(), tab.pane_id.clone()));
         state.tabs.push(FakeTab {
             id: tab.tab_id.clone(),
             workspace_id: workspace_id.to_string(),
@@ -956,6 +971,7 @@ impl Herdr for FakeHerdr {
                     label: n.to_string(),
                 };
                 state.tabs.push(tab.clone());
+                state.roots.push((tab.id.clone(), pane_id.to_string()));
                 tab.id
             }
             MoveTo::Beside {
