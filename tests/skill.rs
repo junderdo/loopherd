@@ -467,6 +467,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         "{lead}"
     );
     let handoffs = flat_section(&printed, "\n### Handoffs\n", "\n### Your own handoff\n");
+    assert!(!handoffs.contains("no `--self` behind it"), "{handoffs}");
     assert!(
         handoffs.contains(
             "naming each PR's current review file and whether its minors and nits are gathered"
@@ -1061,8 +1062,12 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
 
     let handoffs = flat_section(&printed, "\n### Handoffs\n", "\n### Your own handoff\n");
     for rule in [
-        "A lead's handoff before a revive has no `--self` behind it, so no `start` follows: \
-         don't restart it",
+        "A lead getting ready for a revive keeps its watch armed, so its handoff gets no \
+         `finished` and no `start`: its stops read `paused` while the watch runs. Don't \
+         restart it; after the revive, the human forces its restart only as below.",
+        "or a `self-restart` note arrives, restart the lead yourself; the locks make that safe \
+         beside a waiter. A note naming a revive's start is the exception: after a revive, \
+         forcing it is the human's, only as below.",
         "A lead stops every background shell and Monitor it started (TaskStop each), its \
          `loopherd watch` among them, before ending a handoff turn that runs `restart --self`",
         "**A lead restarts itself.** In a handoff turn, after reporting `--kind handoff` and \
