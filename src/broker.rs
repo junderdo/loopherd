@@ -2702,22 +2702,33 @@ fn marks_starts(lock: &Path) -> bool {
 /// a rewrite can mix the old and new bytes of a line or stop partway through
 /// the new record, alike for as long as the writer stalls.
 fn read_record(lock: &Path) -> Option<String> {
-    let given_up = Instant::now() + RECORD_SETTLES_WITHIN;
-    let mut text = std::fs::read_to_string(lock).ok()?;
+    read_until_settled(|| std::fs::read_to_string(lock).ok())
+}
+
+/// Past [`RECORD_SETTLES_WITHIN`] two agreeing reads suffice, whole or not;
+/// past [`RECORD_GIVEN_UP`] the last read does.
+fn read_until_settled(mut read: impl FnMut() -> Option<String>) -> Option<String> {
+    let started = Instant::now();
+    let mut text = read()?;
     loop {
-        let again = std::fs::read_to_string(lock).ok()?;
+        let again = read()?;
         // An older broker's record is one unterminated line, as `300`.
         let whole = again.ends_with('\n') || !again.contains('\n');
-        if (again == text && whole) || Instant::now() >= given_up {
+        let waited = started.elapsed();
+        let agree = again == text;
+        if (agree && (whole || waited >= RECORD_SETTLES_WITHIN)) || waited >= RECORD_GIVEN_UP {
             return Some(again);
         }
         text = again;
     }
 }
 
-/// Rewrites are rare, so a record still unsettled after this long is taken
-/// as last read.
+/// Rewrites are rare, so a record whose reads agree but stay unsettled
+/// this long is taken as read.
 const RECORD_SETTLES_WITHIN: Duration = Duration::from_millis(100);
+
+/// A record whose reads still disagree this long is taken as last read.
+const RECORD_GIVEN_UP: Duration = Duration::from_secs(1);
 
 /// Whether a restart holds `restart` exclusively. Probed shared, so probes
 /// running at once never mistake each other for a restart.
@@ -6742,6 +6753,27 @@ mod tests {
         assert_eq!(
             *tried.lock().unwrap(),
             vec![(installed.clone(), "lead-h".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn a_reader_held_up_past_the_settle_bound_still_compares_before_taking_a_read() {
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(match reads.get() {
+                1 => "30\nfailed 1 2\n".to_string(),
+                2 => {
+                    std::thread::sleep(RECORD_SETTLES_WITHIN + Duration::from_millis(10));
+                    "30\nfailed 1 3".to_string()
+                }
+                _ => "30\nfailed 1 345\n".to_string(),
+            })
+        };
+
+        assert_eq!(
+            read_until_settled(read).as_deref(),
+            Some("30\nfailed 1 345\n")
         );
     }
 
