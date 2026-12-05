@@ -20,7 +20,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D3](decisions/D3.md) | First pain to kill: repeating setup. |
 | [D4](decisions/D4.md) | Name: `loopherd`. |
 | [D5](decisions/D5.md) | Slice 1 is `loopherd spawn`: a herd-less tracer bullet that starts one agent and records it in a ledger. |
-| [D6](decisions/D6.md) | One machine, work and personal projects; a personal tool that teammates never consume. |
+| [D6](decisions/D6.md) | Superseded in part by D211: One machine, work and personal projects; a personal tool that teammates never consume. |
 | [D7](decisions/D7.md) | Herd files live only in `$XDG_CONFIG_HOME/loopherd/herds/<herd>.toml`, one file per herd. |
 | [D8](decisions/D8.md) | Slice 2: `loopherd revive` resumes non-retired ledger entries by session ID; `retire` marks one finished. |
 | [D9](decisions/D9.md) | Slice 3: herd files with member templates, and `loopherd add <herd> <template> <params…>` over spawn. |
@@ -217,6 +217,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D208](decisions/D208.md) | Amends D189, D89 and D100. A lead's file-tool deny also covers the main checkout's `.claude/settings.local.json`, which Claude Code reads for worktree sessions and which a lead under `auto` could write, and the other entries the sandbox mounts read-only in its `.claude` (`scheduled_tasks.json`, `launch.json`, `loop.md`, `output-styles`, `routines`) (LH-631). |
 | [D209](decisions/D209.md) | Amends D147 and D196. With herd tables present, the view's split measures the listed stray rows too: the list widens to hold them whole, or the detail stacks when they don't fit beside it; the strays title may be cut, and a strays-only list still stacks (LH-647). |
 | [D210](decisions/D210.md) | Revive waits for a stale watch's pid to let go of the lock, not for the lock to free, so a fresh watch is success; a dry run judges the watch from where the lead would resume; it refuses to signal across pid namespaces (LH-661). |
+| [D211](decisions/D211.md) | Supersedes D6's scope. Opt-in authority for a herd spanning machines: embedded (default), self-hosted on the LAN (v1), or a cloud Durable Object (future, paid). It holds state and herd definitions, never secrets; members are pinned to the herd's host, which also runs its loops; per-device paired tokens; a per-herd event log over WebSocket with cursors and idempotent writes; phone control page. |
 
 ## Emerging model
 
