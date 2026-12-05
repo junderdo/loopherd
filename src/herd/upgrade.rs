@@ -737,23 +737,25 @@ fn upgrade_herd(
                     }
                     show_elsewhere(out, &new.elsewhere)?;
                     if ask(input, out, "Apply?", true)? {
-                        backups.take(&file)?;
                         if let Some((path, text)) = &prompt {
                             write_new(path, text)?;
                         }
                         let mut named = false;
                         let added = edit(paths, herd, |doc| {
+                            named = prompt
+                                .as_ref()
+                                .is_some_and(|(path, _)| names_prompt(doc, paths, path));
                             // Added since it was read, by hand or another run.
                             if doc.get("template").and_then(|t| t.get(name)).is_some() {
-                                named = prompt
-                                    .as_ref()
-                                    .is_some_and(|(path, _)| names_prompt(doc, paths, path));
                                 return Ok(false);
                             }
+                            if let Some(queue) = &new.queue
+                                && unroutable(doc, name, queue).is_some()
+                            {
+                                return Ok(false);
+                            }
+                            backups.take(&file)?;
                             if let Some(queue) = &new.queue {
-                                if unroutable(doc, name, queue).is_some() {
-                                    return Ok(false);
-                                }
                                 route(doc, queue)?;
                             }
                             add_template(doc, name, &new.table)?;
@@ -1545,10 +1547,19 @@ merge = false # the human merges
     /// Runs an upgrade of h answering yes, with the herd file rewritten to
     /// `meanwhile` while the grill's offer waits.
     fn grill_applied_after(paths: &Paths, meanwhile: &str) -> Result<String> {
+        applied_after(paths, meanwhile, &render)
+    }
+
+    /// As `grill_applied_after`, offering what `offered` renders.
+    fn applied_after(
+        paths: &Paths,
+        meanwhile: &str,
+        offered: &dyn Fn(&str, &str) -> Result<NewTemplate>,
+    ) -> Result<String> {
         let file = paths.herds.join("h.toml");
         let render = |herd: &str, template: &str| {
             fs::write(&file, meanwhile).unwrap();
-            render(herd, template)
+            offered(herd, template)
         };
         let running_leads = BTreeSet::new();
         let mut input = "\n".as_bytes();
@@ -1579,7 +1590,7 @@ merge = false # the human merges
             "{printed}"
         );
         assert_eq!(text(&paths), by_hand);
-        assert!(!paths.herds.join("h-grill.md").exists());
+        assert_eq!(listing(&paths), ["h.toml"]);
     }
 
     #[test]
@@ -1606,7 +1617,55 @@ merge = false # the human merges
         assert!(grill_applied_after(&paths, &broken).is_err());
 
         assert_eq!(text(&paths), broken);
-        assert!(!paths.herds.join("h-grill.md").exists());
+        assert_eq!(listing(&paths), ["h.toml"]);
+    }
+
+    /// The herds dir's file names, sorted, without dot files.
+    fn listing(paths: &Paths) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(&paths.herds)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_routed_grill_unroutable_by_the_time_of_the_yes_keeps_a_prompt_the_herd_file_names() {
+        let routed = format!(
+            "{GRILLLESS}\n[queue]\ntemplate = \"issue\"\n# Prints tasks.\nsource = \"list\"\nmax = 2\n"
+        );
+        let (_dir, paths) = herds(&routed);
+        let by_hand = format!(
+            "{}\n[lead]\nprompt_file = \"h-grill.md\"\n",
+            routed.replace("source = \"list\"", "source = \"mine\"")
+        );
+        let routed_grill = |herd: &str, template: &str| {
+            let mut grill = render(herd, template)?;
+            grill.queue = Some(RoutedQueue {
+                before: queue(
+                    "template = \"issue\"\n# Prints tasks.\nsource = \"list\"\nmax = 2\n",
+                ),
+                after: queue(
+                    "templates = [\"issue\", \"grill\"]\n# Prints routed tasks.\n\
+                     source = \"routed list\"\nmax = 2\n",
+                ),
+            });
+            Ok(grill)
+        };
+
+        let printed = applied_after(&paths, &by_hand, &routed_grill).unwrap();
+
+        assert!(
+            printed.ends_with(&format!(
+                "Apply? [Y/n] Not applied: {} changed while the offer waited.\n",
+                paths.herds.join("h.toml").display()
+            )),
+            "{printed}"
+        );
+        assert_eq!(text(&paths), by_hand);
+        assert_eq!(listing(&paths), ["h-grill.md", "h.toml"]);
     }
 
     const UNROUTED: &str = "# Herd h\nrepo = \"/src/repo\"\n\n[queue]\ntemplate = \"issue\"\n\
