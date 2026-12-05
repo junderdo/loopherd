@@ -222,12 +222,13 @@ fn update_source(
     let upstream = format!("refs/remotes/origin/{default}");
     git.output(&["fetch", "-q", "origin"])?;
     let target = git.output(&["rev-parse", "--verify", &format!("{upstream}^{{commit}}")])?;
-    // A failed install leaves the record on the commit before the pull.
+    // A failed install leaves the record on the commit before the pull; with
+    // none, the binary is the build of whatever was checked out.
     let installed = match installed {
         Some(commit) if git.succeeds(&["cat-file", "-e", &format!("{commit}^{{commit}}")])? => {
             commit
         }
-        _ => git.output(&["rev-parse", "--verify", &format!("{local}^{{commit}}")])?,
+        _ => git.output(&["rev-parse", "--verify", "HEAD^{commit}"])?,
     };
     let short = |sha: &str| git.output(&["rev-parse", "--short", sha]);
     let behind: usize = git

@@ -991,6 +991,32 @@ fn a_record_without_a_commit_counts_the_checkout_as_installed() {
 }
 
 #[test]
+fn a_record_without_a_commit_counts_the_checked_out_head_not_the_default_branch() {
+    let source = Source::new();
+    let checkout = source.checkout();
+    source.git(&checkout, &["switch", "-q", "-c", "mine"]);
+    for i in 0..3 {
+        source.git(
+            &checkout,
+            &["commit", "-q", "--allow-empty", "-m", &format!("mine {i}")],
+        );
+    }
+    let mine = source.head(&checkout);
+    source.releases.record(&format!(
+        "kind = \"source\"\ncheckout = \"{}\"\n",
+        checkout.display()
+    ));
+
+    let out = source.run(&[]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        stdout(&out),
+        format!("loopherd is up to date ({})\n", source.short(&mine))
+    );
+}
+
+#[test]
 fn without_origin_head_it_asks_origin_for_its_default_branch() {
     let source = Source::new();
     source.git(&source.checkout(), &["remote", "set-head", "origin", "-d"]);
