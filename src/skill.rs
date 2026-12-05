@@ -649,6 +649,12 @@ mod tests {
         let next_steps = resume.find("carry on from its next steps").expect(resume);
         assert!(runbook < next_steps, "{resume}");
         assert!(resume.contains("the runbook wins"), "{resume}");
+        for fallback in [
+            "runbook, if it has one",
+            "by the handoff's method otherwise",
+        ] {
+            assert!(resume.contains(fallback), "{resume}");
+        }
     }
 
     #[test]
@@ -657,7 +663,7 @@ mod tests {
         for rule in [
             "names the work and the runbook's procedure for it",
             "grill <task> per the runbook's Grilling section",
-            "not a skill or method of its own",
+            "not a skill or method of its own, where the runbook has one; otherwise it names the method",
             "Where a handoff and the runbook disagree, the runbook wins",
         ] {
             assert!(

@@ -476,6 +476,9 @@ mod tests {
         let next_steps = prompt.find("the handoff's next steps").expect(&prompt);
         assert!(runbook < next_steps, "{prompt}");
         assert!(prompt.contains("the runbook wins"), "{prompt}");
+        for fallback in ["runbook, if it has one", "the handoff's method otherwise"] {
+            assert!(prompt.contains(fallback), "{prompt}");
+        }
         assert!(!handoff.exists() && moved.exists());
         assert!(started_prompt(state.path()).contains("Shepherd section"));
     }
