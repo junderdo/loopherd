@@ -2484,8 +2484,9 @@ fn warn_of_another_binary(
 }
 
 /// The first executable file named `name` in `path`'s dirs, the one a spawn of `name` runs.
+/// With PATH unset, glibc's execvp searches `/bin:/usr/bin`, and so does this.
 fn on_path(name: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
-    std::env::split_paths(path?)
+    std::env::split_paths(path.unwrap_or(OsStr::new("/bin:/usr/bin")))
         .map(|dir| dir.join(name))
         .find(|file| {
             file.metadata()
@@ -2822,6 +2823,17 @@ mod tests {
 
         assert_eq!(runnable(gone), PathBuf::from("loopherd"));
         assert_eq!(runnable(here.clone()), here);
+    }
+
+    #[test]
+    fn with_path_unset_a_bare_name_is_found_where_the_spawn_finds_it() {
+        let sh = on_path(Path::new("sh"), None);
+
+        assert!(sh.is_some());
+        assert_eq!(
+            sh,
+            on_path(Path::new("sh"), Some(OsStr::new("/bin:/usr/bin")))
+        );
     }
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{AgentRecord, FileLedger, Role};
