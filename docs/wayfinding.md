@@ -223,6 +223,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D214](decisions/D214.md) | Amends D126 and D174. The installer's read-only `claude` and `herdr plugin list` calls share one wrapper: `timeout -k 5 10` (plain `timeout 10` where `timeout` rejects `-k`, as BusyBox before 1.35 does), stdin from `/dev/null`, under `setsid` where it exists (LH-688). |
 | [D215](decisions/D215.md) | The view shows each member's PR (`#<n>` column from the last `…/pull/<n>` link in its latest `done` report; full URL and worktree in the detail, WORKTREE off the list), names the member a lead subagent describing `PR <n>` reviews, and marks that member `· reviewer running` (LH-760). |
 | [D216](decisions/D216.md) | A resumed shepherd reads the project's shepherd runbook before its handoff's next steps; a next step names the work and the runbook's procedure for it, not a skill (the method only where the project has no runbook or no procedure for it), and the runbook wins over the handoff (LH-719). |
+| [D217](decisions/D217.md) | A `permission-hook` on Claude's `PermissionRequest` records a member's `blocked` entry with a redacted one-line `reason` (`permission: <tool> <target>`) and the block mark; the watch's `blocked` line, the notification's `{text}` and `view`'s detail carry it until the mark clears, the detail falling back to the pane's last 5 lines; doctor warns when the hook is missing. Amends D66 and D133's hook set (LH-740). |
 
 ## Emerging model
 

@@ -43,7 +43,7 @@ walks a repo's setup.
 | `reports` | Print unread reports, questions first, and mark them read (`--herd`, `--all`). |
 | `status` | Members by herd with herdr's live status (`--all`, `--strays`, `--json`). |
 | `read <member>` | A member's last lines of output, unwrapped (`--lines`, 40 by default, up to 1000). |
-| `view` | The same as a live TUI, with each member's running subagents and its gate queued or running in the lead's broker, the lead's row summing its gate lane and the herd's title reading `waiting on gates` while every member waits on them; Enter focuses the member's pane, `s` focuses the shepherd or starts one beside the view (left of it, or below with `view.layout = "stacked"`), `v` switches the two between side by side and stacked, saving it as `view.layout`, `t` switches the theme, saving it as `view.theme` in `config.toml`, and `x` shows or hides strays. |
+| `view` | The same as a live TUI, with each member's running subagents, a blocked member's reason (the permission it waits on, else its pane's last lines) in its detail, and its gate queued or running in the lead's broker, the lead's row summing its gate lane and the herd's title reading `waiting on gates` while every member waits on them; Enter focuses the member's pane, `s` focuses the shepherd or starts one beside the view (left of it, or below with `view.layout = "stacked"`), `v` switches the two between side by side and stacked, saving it as `view.layout`, `t` switches the theme, saving it as `view.theme` in `config.toml`, and `x` shows or hides strays. |
 | `pr [url]` | The herdr plugin's PR link handler: the member that owns the PR in a popup, else the browser. |
 | `stats` | How each herd's work flowed: time to done, review rounds, time waiting on merge, and each run's outcome (`merged`, `closed`, `released`, `retired`), with medians over merged runs per herd and per template (`--herd`, `--since`, `--until`, `--json`). |
 
@@ -72,6 +72,6 @@ model unless `context_windows.<model>` or `context_window` overrides it.
 
 ## Hooks
 
-`stop-hook`, `session-hook`, `tool-hook`, `prompt-hook` and `subagent-hook`
-are the Claude hooks `install-hook` sets up, and `herdr-event-hook` is the
+`stop-hook`, `session-hook`, `tool-hook`, `prompt-hook`, `subagent-hook` and
+`permission-hook` are the Claude hooks `install-hook` sets up, and `herdr-event-hook` is the
 herdr plugin's. Claude and herdr run them; you don't.

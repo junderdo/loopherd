@@ -100,8 +100,9 @@ with `--again`.
 
 ## What the hooks do
 
-The hooks act only in a member's pane: they record each stop and each
-subagent it starts or finishes in its mailbox, keep its session current
+The hooks act only in a member's pane: they record each stop, each
+subagent it starts or finishes, and each permission dialog it blocks on
+(`PermissionRequest`, so `view` and `watch` say why) in its mailbox, keep its session current
 across `/clear` and resume, and deny a lead the commands its switches leave
 to you. `install-hook` backs up `settings.json` before changing it.
 

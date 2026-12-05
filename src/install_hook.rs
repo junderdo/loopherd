@@ -19,7 +19,7 @@ struct Hook {
     watched: bool,
 }
 
-const HOOKS: [Hook; 7] = [
+const HOOKS: [Hook; 8] = [
     Hook {
         event: "Stop",
         subcommand: "stop-hook",
@@ -68,6 +68,14 @@ const HOOKS: [Hook; 7] = [
     Hook {
         event: "SubagentStop",
         subcommand: "subagent-hook",
+        matcher: None,
+        timeout: 5,
+        watched: false,
+    },
+    // Only says why a member is blocked, in `view`, `watch` and notifications.
+    Hook {
+        event: "PermissionRequest",
+        subcommand: "permission-hook",
         matcher: None,
         timeout: 5,
         watched: false,
@@ -844,6 +852,9 @@ mod tests {
                 ]}],
                 "SubagentStop": [{"hooks": [
                     json!({"type": "command", "command": format!("'{EXE}' subagent-hook || true"), "timeout": 5})
+                ]}],
+                "PermissionRequest": [{"hooks": [
+                    json!({"type": "command", "command": format!("'{EXE}' permission-hook || true"), "timeout": 5})
                 ]}],
             }})
         );
