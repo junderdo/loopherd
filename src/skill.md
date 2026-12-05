@@ -863,6 +863,9 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   way round; run it in the member's own session. Members with no recorded
   socket are revived and take that server's. Neither holds when herdr
   can't name its socket: then nothing is skipped or filled in (D68).
+  It also skips an attended member the human closed (D140), and one whose
+  shell they exited when a watch, not the plugin's hook, recorded it: bring
+  that one back with `loopherd revive --name <member>`.
 - **herdr plugin.** `herdr plugin install <owner>/loopherd/herdr-plugin`
   (loopherd's README names the repo) adds plugin `loopherd`,
   whose `status` action runs `loopherd status`; its output and errors go
