@@ -475,8 +475,10 @@ model isn't in the table, have the human set its `context_windows.<model>`. When
    waits in the mailbox for the next watch. First restart any member
    whose `handoff` and `finished` lines you've already read and that is
    yours to restart, so the herd doesn't wait on the next shepherd.
-2. Read `loopherd reports --all --since <your session start, or your
-   oldest report not acted on>` and note every `question` or `done`
+2. Read `loopherd reports --all --since <whichever is earlier: your
+   session start or your oldest report not acted on>`, since a report
+   an earlier shepherd's watch printed and nobody answered falls before
+   your session start. Note every `question` or `done`
    report you haven't acted on, gate requests included, and who is
    waiting on what, leaving out the ones you answered. Do this whether or not a
    watch is armed. The next shepherd's watch prints, on its first poll,
