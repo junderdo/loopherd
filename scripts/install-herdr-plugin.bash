@@ -153,6 +153,9 @@ say_updated_herdr_plugin() {
 herdr_plugin_in_foreground() {
   local pgid tpgid
   (: </dev/tty) 2>/dev/null || return 1
+  # A script's `&` without job control stays in the foreground group, but
+  # starts the job with SIGINT ignored, which bash reports as this trap.
+  [[ "$(trap -p INT)" != "trap -- '' SIGINT" ]] || return 1
   read -r pgid tpgid < <(ps -o pgid= -o tpgid= -p $$ 2>/dev/null) || return 0
   [[ -z "$tpgid" || "$pgid" == "$tpgid" ]]
 }

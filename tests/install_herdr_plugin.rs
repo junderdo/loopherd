@@ -913,6 +913,29 @@ fn a_background_install_on_a_terminal_runs_herdr_under_a_timeout() {
 }
 
 #[test]
+fn an_install_backgrounded_by_a_script_runs_herdr_under_a_timeout() {
+    let sandbox = Sandbox::new();
+    // Without job control the job stays in the terminal's foreground group, but
+    // bash starts it with SIGINT ignored, so Ctrl-C can't reach it.
+    let shell = format!(
+        "exec bash -c \"nohup '{}' --with-herdr-plugin </dev/null & wait \\$!\"",
+        sandbox.root.join("scripts/install").display()
+    );
+
+    let Some(_) = sandbox.shell_on_terminal(&sandbox.path(), &shell, "") else {
+        return;
+    };
+
+    assert_eq!(sandbox.changes(), [format!("{INSTALL} --yes")]);
+    let runs = sandbox.timed_out_runs();
+    assert!(
+        runs.iter()
+            .any(|r| r.starts_with("timeout ") && r.ends_with(&format!("{INSTALL} --yes"))),
+        "{runs:?}"
+    );
+}
+
+#[test]
 fn a_herdr_whose_version_fails_is_told_to_reinstall_and_the_install_goes_on() {
     let sandbox = Sandbox::new();
     sandbox.installed("0.2.9", "github");
