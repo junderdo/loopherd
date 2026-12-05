@@ -33,9 +33,28 @@ fn path_without_herdr(dir: &Path) -> String {
 }
 
 fn entry(version: &str, kind: &str) -> String {
+    let source = if kind == "github" {
+        github_source("junderdo/loopherd/herdr-plugin")
+    } else {
+        format!(r#"{{"kind":"{kind}"}}"#)
+    };
+    entry_from(version, &source)
+}
+
+fn entry_from(version: &str, source: &str) -> String {
     format!(
-        r#"{{"plugin_id":"loopherd","enabled":true,"version":"{version}","plugin_root":"/plugins/loopherd","source":{{"kind":"{kind}"}}}}"#
+        r#"{{"plugin_id":"loopherd","enabled":true,"version":"{version}","plugin_root":"/plugins/loopherd","source":{source}}}"#
     )
+}
+
+/// herdr's `source` JSON for a plugin installed from `owner/repo[/subdir]`.
+fn github_source(from: &str) -> String {
+    let mut parts = from.splitn(3, '/');
+    let (owner, repo) = (parts.next().unwrap(), parts.next().unwrap());
+    let subdir = parts
+        .next()
+        .map_or("null".to_string(), |subdir| format!(r#""{subdir}""#));
+    format!(r#"{{"kind":"github","owner":"{owner}","repo":"{repo}","subdir":{subdir}}}"#)
 }
 
 fn github_entry(version: &str) -> String {
@@ -412,6 +431,33 @@ fn a_linked_or_newer_plugin_is_left_without_asking() {
 
         assert!(out.contains(says), "{kind} {version}: {out}");
         assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+    }
+}
+
+#[test]
+fn a_plugin_from_another_github_source_is_left_without_asking() {
+    for from in [
+        "someone/loopherd/herdr-plugin",
+        "junderdo/other/herdr-plugin",
+        "junderdo/loopherd",
+        "junderdo/loopherd/elsewhere",
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.listed(&entry_from("0.2.9", &github_source(from)));
+
+        let out = sandbox.install(&["--with-herdr-plugin"]);
+
+        assert!(
+            out.contains(&format!(
+                "loopherd's herdr plugin is installed from {from}; left as is"
+            )),
+            "{from}: {out}"
+        );
+        assert!(
+            sandbox.changes().is_empty(),
+            "{from}: {:?}",
+            sandbox.changes()
+        );
     }
 }
 
@@ -976,7 +1022,7 @@ fn a_herdr_without_plugin_update_is_not_offered_one() {
     assert!(!out.contains("Update loopherd's herdr plugin"), "{out}");
     assert!(
         out.contains(
-            "loopherd's herdr plugin 0.2.9 is older than this checkout's 0.3.0, and herdr 0.9.3 has no plugin update (0.9.4 or later); reinstall it by hand: herdr plugin uninstall loopherd && herdr plugin install junderdo/loopherd/herdr-plugin"
+            "loopherd's herdr plugin 0.2.9 is older than this checkout's 0.3.0, and herdr 0.9.3 has no plugin update (0.9.4 or later); reinstall it by hand: herdr plugin install junderdo/loopherd/herdr-plugin"
         ),
         "{out}"
     );
@@ -1019,7 +1065,7 @@ fn an_update_that_leaves_the_version_is_said() {
 
     assert!(
         out.contains(
-            "loopherd's herdr plugin is still 0.2.9 after the update, not this checkout's 0.3.0: herdr updates from the ref it installed, or GitHub main doesn't have 0.3.0 yet (a branch, or an unpushed main), which no reinstall fixes until it's on main. For a pinned ref, reinstall it by hand: herdr plugin uninstall loopherd && herdr plugin install junderdo/loopherd/herdr-plugin\n"
+            "loopherd's herdr plugin is still 0.2.9 after the update, not this checkout's 0.3.0: herdr updates from the ref it installed, or GitHub main doesn't have 0.3.0 yet (a branch, or an unpushed main), which no reinstall fixes until it's on main. For a pinned ref, reinstall it by hand: herdr plugin install junderdo/loopherd/herdr-plugin\n"
         ),
         "{out}"
     );

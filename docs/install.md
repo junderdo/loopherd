@@ -134,10 +134,15 @@ and the plugin is missing or older than the one it ships, and from source
 `scripts/install --with-herdr-plugin` installs or updates it without
 asking. Updating needs herdr 0.9.4; on an older herdr, or when an update
 leaves the version where it was, the installer prints the reinstall to run
-by hand. A release install pins the plugin to the release's tag, and moves
-an older plugin to the new tag by installing over it; a failed or
-declined install leaves the old one. Or by hand, from a release or from
-`main`:
+by hand, which installs over the plugin with no uninstall first. A
+release install, when `herdr plugin install --help` names `--ref`, pins
+the plugin to the release's tag, and moves an older plugin to the new tag
+by installing over it; a failed or declined install leaves the old one.
+herdr 0.9.4 and later keep a disabled plugin disabled across the
+install-over; an older herdr enables it again. When herdr doesn't take
+`--ref`, a release install comes from GitHub's default branch and says so.
+A plugin herdr installed from another GitHub source, such as a fork, is
+left as is. Or by hand, from a release or from `main`:
 
 ```bash
 herdr plugin install junderdo/loopherd/herdr-plugin --ref vX.Y.Z
