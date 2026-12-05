@@ -59,7 +59,9 @@ handoff context limits stay unset if you pressed Enter through all three, so
 an update asks them again. After it
 installs, or finds nothing new, it runs the installed binary's
 `loopherd herd upgrade`, which offers each herd what newer init writes;
-`--check` counts those instead.
+`--check` counts those instead. For a `--version` older than v0.2.1,
+which lacks `herd upgrade`, it skips the upgrade and says herds weren't
+offered new features.
 
 ## From source
 
