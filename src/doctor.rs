@@ -721,8 +721,11 @@ fn lead_arg_checks(paths: &Paths, herd: &str) -> Vec<Check> {
         true => crate::sandbox::herd_args_fix(herd, "it"),
         false => "drop it".into(),
     };
-    let herd_args = shared.then_some((herd, args.as_slice()));
-    let mut checks: Vec<Check> = crate::sandbox::launch_flag_refusals(&lead, &args, herd_args)
+    let prefix = match shared {
+        true => crate::sandbox::Prefix::HerdArgs(herd, &args),
+        false => crate::sandbox::Prefix::LeadArgs(&args),
+    };
+    let mut checks: Vec<Check> = crate::sandbox::launch_flag_refusals(&lead, &args, Some(prefix))
         .into_iter()
         .map(|why| failure(&name, why, fix.clone()))
         .collect();

@@ -1728,6 +1728,41 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_flag_beside_lead_args_is_dropped_only_where_it_is() {
+        for (lead_args, command_line, drop) in [
+            (
+                "\"--model\", \"opus\"",
+                &["--mcp-config", "x"][..],
+                "drop it from the command line",
+            ),
+            (
+                "\"--mcp-config\", \"x\"",
+                &[][..],
+                "drop it from [lead].args",
+            ),
+        ] {
+            let setup = Setup::with_lead(&format!("{PROMPT}\nargs = [{lead_args}]"));
+
+            let err = lead(
+                &herdr(),
+                &mut MemLedger::default(),
+                &setup.paths(),
+                &request(command_line),
+                Some("w1"),
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "sandbox: lead-h's args pass --mcp-config, which its launch takes; {drop}, \
+                     and name the servers it may use in [lead] mcp_servers"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn refused_args_from_the_herds_args_and_the_command_line_each_get_their_own_fix() {
         let setup = Setup::with_lead(PROMPT);
         let file = setup.root.join("config/herds/h.toml");
