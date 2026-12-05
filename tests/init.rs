@@ -6753,8 +6753,10 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
              commits or edits to <path>\" >&2; false)) && `\nand end it, before any `# <reason>`, \
              with ` && git push -q origin HEAD:main`"
         ),
-        "& ready-for-agent/' <path> && git commit -qm \"Mark <path> ready\" -- <path>`".into(),
-        "\\1 closed/' <path> && git commit -qm \"Close <path>\" -- <path>  # <reason>`".into(),
+        "- mark ready: `awk -v value=' ready-for-agent' '{{".into(),
+        "<path> > <path>.tmp && mv <path>.tmp <path> && git commit -qm \"Mark <path> ready\" -- <path>`".into(),
+        "- close: `awk -v value=' closed' -v replace=1 '{{".into(),
+        "<path> > <path>.tmp && mv <path>.tmp <path> && git commit -qm \"Close <path>\" -- <path>  # <reason>`".into(),
         "Never change a Status: line".into(),
     ] {
         assert!(
@@ -6956,7 +6958,10 @@ fn local_groom_line(fixture: &Fixture, form: &str, path: &str) -> String {
     let suffix = between("before any `# <reason>`, with `", "`");
     let command = between(&format!("- {form}: `"), "`");
     let command = command.split("  # <reason>").next().unwrap();
-    format!("{prefix}{command}{suffix}").replace("<path>", path)
+    format!("{prefix}{command}{suffix}")
+        .replace("<path>", path)
+        .replace("{{", "{")
+        .replace("}}", "}")
 }
 
 fn origin_main(fixture: &Fixture) -> String {
@@ -7093,6 +7098,55 @@ fn local_mark_ready_and_close_lines_rewrite_only_the_first_status_line_in_any_fo
                 fs::read_to_string(fixture.repo().join(path)).unwrap(),
                 after,
                 "{form} {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn local_mark_ready_and_close_lines_add_a_status_line_above_the_comments_when_none_exists() {
+    let crlf = ".scratch/auth/issues/05-crlf.md";
+    let bare = ".scratch/auth/issues/06-bare.md";
+    let issues = [
+        (
+            crlf,
+            "# 05: CRLF\r\n\r\nBody.\r\n\r\n## Comments\r\n\r\nStatus: an old note\r\n",
+        ),
+        (bare, "No heading and no status yet.\n"),
+    ];
+
+    for (status, form) in [("ready-for-agent", "mark ready"), ("closed", "close")] {
+        let fixture = local_groom_fixture(&issues);
+
+        for (path, after) in [
+            (
+                crlf,
+                format!(
+                    "# 05: CRLF\r\n\r\nBody.\r\n\r\nStatus: {status}\r\n\r\n## Comments\r\n\r\nStatus: an old note\r\n"
+                ),
+            ),
+            (
+                bare,
+                format!("No heading and no status yet.\n\nStatus: {status}\n"),
+            ),
+        ] {
+            let out = run_batch_line(&fixture, &local_groom_line(&fixture, form, path));
+
+            assert_ok(&out);
+            assert_eq!(
+                fs::read_to_string(fixture.repo().join(path)).unwrap(),
+                after,
+                "{form} {path}"
+            );
+        }
+        let backlog =
+            fixture.run(Command::new("sh").args(["-c", &fixture.herd_get("queue.backlog")]));
+        assert_ok(&backlog);
+        for path in [crlf, bare] {
+            assert!(
+                !text(&backlog.stdout).contains(path),
+                "{form}: {}",
+                text(&backlog.stdout)
             );
         }
     }
