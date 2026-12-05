@@ -14,6 +14,23 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
+# Runs a read-only claude or herdr call, bounded, with no terminal to read
+# from or stop on: uutils' timeout never KILLs a stopped child. setsid goes
+# outside timeout so the call's children stay in the group timeout kills.
+# No --foreground: BusyBox's timeout lacks it, and -k only from 1.35 on.
+run_read_only() {
+  local run=("$@")
+  if command -v timeout >/dev/null; then
+    if timeout -k 1 1 true 2>/dev/null; then
+      run=(timeout -k 5 10 "${run[@]}")
+    else
+      run=(timeout 10 "${run[@]}")
+    fi
+  fi
+  ! command -v setsid >/dev/null || run=(setsid "${run[@]}")
+  "${run[@]}" </dev/null 2>/dev/null
+}
+
 play_splash() {
   local splash_file="$root/scripts/install-splash.bash"
   [[ -r "$splash_file" ]] || return 0
