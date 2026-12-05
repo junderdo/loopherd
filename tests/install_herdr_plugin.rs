@@ -154,6 +154,7 @@ case "$*" in
     cat '{stub_dir}/version' 2>/dev/null || echo 'herdr 0.9.5' ;;
   "plugin list --plugin loopherd --json")
     [ ! -t 0 ] || echo "listed reading the terminal" >> '{stub_dir}/list-stdin'
+    ! (: </dev/tty) 2>/dev/null || echo "listed with a terminal" >> '{stub_dir}/list-tty'
     [ ! -e '{stub_dir}/list-fails' ] || exit 1
     cat '{stub_dir}/list.json' 2>/dev/null || echo '{{"id":"cli:plugin","result":{{"plugins":[],"type":"plugin_list"}}}}' ;;
   "plugin install"* | "plugin update"*)
@@ -864,7 +865,7 @@ fn with_herdr_plugin_runs_herdr_under_a_timeout() {
 }
 
 #[test]
-fn herdrs_plugin_list_is_killed_if_it_outlives_its_timeout() {
+fn herdrs_plugin_list_runs_under_a_timeout_that_kills_5s_after_its_term() {
     let sandbox = Sandbox::new();
 
     sandbox.install(&["--with-herdr-plugin"]);
@@ -875,6 +876,45 @@ fn herdrs_plugin_list_is_killed_if_it_outlives_its_timeout() {
             .any(|r| r == "timeout -k 5 10 herdr plugin list --plugin loopherd --json"),
         "{runs:?}"
     );
+}
+
+#[test]
+fn where_timeout_lacks_k_herdrs_plugin_list_runs_under_a_plain_timeout() {
+    let sandbox = Sandbox::new();
+    // Like BusyBox's timeout before 1.35.
+    executable(
+        &sandbox.fake_bin.join("timeout"),
+        format!(
+            "#!/bin/sh\necho \"timeout $*\" >> '{}/timeouts'\n[ \"$1\" != -k ] || {{ echo \"timeout: unrecognized option: k\" >&2; exit 1; }}\nshift\nexec \"$@\"\n",
+            sandbox.stub.display()
+        ),
+    );
+
+    sandbox.install(&["--with-herdr-plugin"]);
+
+    let runs = sandbox.timed_out_runs();
+    assert!(
+        runs.iter()
+            .any(|r| r == "timeout 10 herdr plugin list --plugin loopherd --json"),
+        "{runs:?}"
+    );
+    assert_eq!(sandbox.changes(), [format!("{INSTALL} --yes")]);
+}
+
+#[test]
+fn on_a_terminal_herdrs_plugin_list_has_no_terminal_to_stop_on() {
+    let sandbox = Sandbox::new();
+
+    let Some(out) = sandbox.on_terminal("y") else {
+        return;
+    };
+
+    assert_eq!(
+        fs::read_to_string(sandbox.stub.join("list-tty")).unwrap_or_default(),
+        "",
+        "{out}"
+    );
+    assert_eq!(sandbox.changes(), [INSTALL], "{out}");
 }
 
 #[test]
