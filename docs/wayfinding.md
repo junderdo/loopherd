@@ -220,6 +220,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D211](decisions/D211.md) | Supersedes D6's scope. Opt-in authority for a herd spanning machines: embedded (default), self-hosted on the LAN (v1), or a cloud Durable Object (future, paid). It holds state and herd definitions, never secrets; members are pinned to the herd's host, which also runs its loops; per-device paired tokens; a per-herd event log over WebSocket with cursors and idempotent writes; phone control page. |
 | [D212](decisions/D212.md) | Amends D174. The installer's by-hand herdr plugin reinstall installs over with no uninstall; a GitHub plugin from a source other than `junderdo/loopherd/herdr-plugin` is left as is; herdr before 0.9.4 re-enables a disabled plugin on install-over (LH-680). |
 | [D213](decisions/D213.md) | Amends D181. Claude's hand-back note is one line and a `[SYSTEM NOTIFICATION …]` preamble's body must be Claude's preamble sentences, so human text after the note or inside the preamble still answers a wait (LH-687). |
+| [D214](decisions/D214.md) | The view shows each member's PR (`#<n>` column from its latest `done` report's `…/pull/<n>` link; full URL and worktree in the detail, WORKTREE off the list), names the member a lead subagent describing `PR <n>` reviews, and marks that member `· reviewer running` (LH-760). |
 
 ## Emerging model
 

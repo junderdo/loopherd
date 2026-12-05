@@ -76,6 +76,16 @@ impl Mail {
         )
     }
 
+    /// The PR its newest `done` report links to (`…/pull/<n>`), if any.
+    pub fn pr(&self, name: &str) -> Option<Pr> {
+        let entries = self.boxes.get(name)?;
+        let text = entries.iter().rev().find_map(|e| match &e.body {
+            Body::Done { text } => Some(text),
+            _ => None,
+        })?;
+        text.split_whitespace().find_map(pr_link)
+    }
+
     /// The context use and limit its newest stop recorded, unless a
     /// `start` since then began a fresh session.
     pub fn context_use(&self, name: &str) -> Option<(u64, u64)> {
@@ -134,6 +144,23 @@ impl Mail {
         }
         false
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pr {
+    pub number: u64,
+    pub url: String,
+}
+
+/// `word`'s `http(s)://…/pull/<n>` link, less anything after the number.
+fn pr_link(word: &str) -> Option<Pr> {
+    let start = word.find("https://").or_else(|| word.find("http://"))?;
+    let link = &word[start..];
+    let (before, after) = link.split_once("/pull/")?;
+    let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let number = after[..digits].parse().ok()?;
+    let url = format!("{before}/pull/{number}");
+    Some(Pr { number, url })
 }
 
 fn unreadable(name: &str, path: &Path, e: &anyhow::Error) -> String {

@@ -60,7 +60,7 @@ const SHEEP: [&str; 4] = [
     "  ▌▐    ▌▐▓o▌",
 ];
 /// Over a member's cells, the time's column left blank.
-const HEADINGS: [&str; 6] = ["NAME", "STATUS", "", "BRANCH", "WORKTREE", "PANE"];
+const HEADINGS: [&str; 6] = ["NAME", "STATUS", "", "PR", "BRANCH", "PANE"];
 /// Where the CONTEXT column goes when any row has a gauge: after the status time.
 const GAUGE: usize = 3;
 /// The branch's leading characters the list must show for the detail to go beside it.
@@ -925,18 +925,33 @@ impl App {
             })
             .collect();
         let gauged = gauges.iter().flatten().any(Option::is_some);
+        let reviews: Vec<Reviews> = sections
+            .iter()
+            .map(|(_, members)| reviews(members, &self.mail))
+            .collect();
         let cells: Vec<Vec<Vec<String>>> = sections
             .iter()
             .zip(&gauges)
-            .map(|((_, members), gauges)| {
+            .zip(&reviews)
+            .map(|(((_, members), gauges), reviews)| {
                 members
                     .iter()
                     .zip(gauges)
                     .map(|(m, gauge)| {
                         let mut cells = row(m);
+                        // The worktree: the detail pane shows its whole path.
+                        cells.remove(3);
                         if let Some(gate) = self.gates.status(m) {
                             cells[1] = format!("{} · {gate}", cells[1]);
                         }
+                        if reviews.values().any(|name| *name == m.name) {
+                            cells[1] = format!("{} · reviewer running", cells[1]);
+                        }
+                        let pr = self.mail.pr(&m.name);
+                        cells.insert(
+                            2,
+                            pr.map(|pr| format!("#{}", pr.number)).unwrap_or_default(),
+                        );
                         cells.insert(2, time(self.since.of(&m.name, now)));
                         if gauged {
                             let gauge = gauge.as_ref().map(|g| g.content.to_string());
@@ -982,11 +997,15 @@ impl App {
         let spinner = self.opened.map_or(0, |at| {
             now.saturating_duration_since(at).as_millis() / TICK.as_millis()
         }) as usize;
-        let branch = if gauged { GAUGE + 1 } else { GAUGE };
+        let branch = if gauged { GAUGE + 2 } else { GAUGE + 1 };
         let mut panels = vec![];
         let mut target = 0;
-        for (i, (((name, members), cells), gauges)) in
-            sections.iter().zip(&cells).zip(gauges).enumerate()
+        for (i, ((((name, members), cells), gauges), reviews)) in sections
+            .iter()
+            .zip(&cells)
+            .zip(gauges)
+            .zip(&reviews)
+            .enumerate()
         {
             let (widths, heading) = match retired(members) {
                 true => &all,
@@ -1044,7 +1063,10 @@ impl App {
                 });
                 target += 1;
                 rows.extend(member.subagents.iter().map(|subagent| Row {
-                    line: Line::styled(subagent_row(subagent), Modifier::DIM),
+                    line: Line::styled(
+                        subagent_row(subagent, reviews.get(subagent.id.as_str()).copied()),
+                        Modifier::DIM,
+                    ),
                     target: None,
                 }));
             }
@@ -1159,9 +1181,49 @@ fn padded(cells: &[String], widths: &[usize]) -> String {
 }
 
 /// `   ↳ reviewer  Review PR 325  4m`, under its member's name.
-fn subagent_row(subagent: &RunningSubagent) -> String {
+/// Each lead subagent's id, by the member whose PR its description names.
+type Reviews<'a> = BTreeMap<&'a str, &'a str>;
+
+/// The lead subagents among `members` whose description names a member's
+/// PR as `PR <n>` or `PR #<n>`, mapped to that member's name.
+fn reviews<'a>(members: &'a [Member], mail: &Mail) -> Reviews<'a> {
+    let prs: BTreeMap<u64, &str> = members
+        .iter()
+        .filter_map(|m| Some((mail.pr(&m.name)?.number, m.name.as_str())))
+        .collect();
+    members
+        .iter()
+        .filter(|m| m.lead)
+        .flat_map(|lead| &lead.subagents)
+        .filter_map(|subagent| {
+            let number = named_pr(subagent.description.as_deref()?)?;
+            Some((subagent.id.as_str(), *prs.get(&number)?))
+        })
+        .collect()
+}
+
+fn named_pr(description: &str) -> Option<u64> {
+    let words: Vec<&str> = description.split_whitespace().collect();
+    words.windows(2).find_map(|pair| {
+        if !pair[0].eq_ignore_ascii_case("pr") {
+            return None;
+        }
+        let number = pair[1].strip_prefix('#').unwrap_or(pair[1]);
+        let digits = number.len()
+            - number
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .len();
+        number[..digits].parse().ok()
+    })
+}
+
+fn subagent_row(subagent: &RunningSubagent, reviewing: Option<&str>) -> String {
     let mut cells = vec![format!("   ↳ {}", subagent.agent_type)];
-    cells.extend(subagent.description.clone());
+    let description = subagent.description.clone();
+    cells.extend(match reviewing {
+        Some(member) => description.map(|d| format!("{d} → {member}")),
+        None => description,
+    });
     cells.push(age(subagent.age));
     cells.join("  ")
 }
@@ -2221,9 +2283,9 @@ max = 3
                 "╭ loopherd ────────────────────────────────────────────────────────────╮",
                 "│ ⚑ 0 questions · 1 blocked — b blocked                                │",
                 "│╭ prs ───────────────────────────────────────────────────────────────╮│",
-                "││   NAME  STATUS            BRANCH  WORKTREE  PANE                   ││",
-                "││ ⚠ b     blocked           -       wt-b      w1:tb/w1:pb            ││",
-                "││ ⠋ a     working           -       wt-a      w1:ta/w1:pa            ││",
+                "││   NAME  STATUS            PR  BRANCH  PANE                         ││",
+                "││ ⚠ b     blocked               -       w1:tb/w1:pb                  ││",
+                "││ ⠋ a     working               -       w1:ta/w1:pa                  ││",
                 "│╰────────────────────────────────────────────────────────────────────╯│",
                 "│╭ b ─────────────────────────────────────────────────────────────────╮│",
                 "││ blocked                                                            ││",
@@ -2232,9 +2294,9 @@ max = 3
                 "││ pane w1:tb/w1:pb                                                   ││",
                 "│╰────────────────────────────────────────────────────────────────────╯│",
                 "│╭ ungrouped ─────────────────────────────────────────────────────────╮│",
-                "││   NAME  STATUS            BRANCH  WORKTREE  PANE                   ││",
-                "││ ○ c     idle              -       wt-c      w1:tc/w1:pc            ││",
-                "││ ✕ old   gone              -       wt-old    w1:pold                ││",
+                "││   NAME  STATUS            PR  BRANCH  PANE                         ││",
+                "││ ○ c     idle                  -       w1:tc/w1:pc                  ││",
+                "││ ✕ old   gone                  -       w1:pold                      ││",
                 "│╰────────────────────────────────────────────────────────────────────╯│",
                 "│╭ +1 stray (live in herdr, not in loopherd's ledger) ────────────────╮│",
                 "│╰────────────────────────────────────────────────────────────────────╯│",
@@ -2300,6 +2362,127 @@ max = 3
         assert!(selected(&render_tall(&app, now)).starts_with("⠋ a "));
         app.press(KeyCode::Down, now);
         assert!(selected(&render_tall(&app, now)).starts_with("○ c "));
+    }
+
+    #[test]
+    fn a_members_pr_comes_from_its_latest_done_report_in_a_column_before_branch() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "b", done("https://github.com/o/r/pull/9 old"));
+        post(
+            mail.path(),
+            "b",
+            done("opened https://github.com/o/r/pull/630."),
+        );
+        post(mail.path(), "a", done("no link here"));
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let rows = text(&render_tall(&app, now));
+
+        let row = |start: &str| rows.iter().find(|r| r.starts_with(start)).unwrap();
+        assert!(row("NAME").contains("PR    BRANCH  PANE"), "{rows:#?}");
+        assert!(
+            row("⚠ b").ends_with("#630  -       w1:tb/w1:pb"),
+            "{rows:#?}"
+        );
+        assert!(
+            row("⠋ a").ends_with("      -       w1:ta/w1:pa"),
+            "{rows:#?}"
+        );
+        assert!(
+            row("○ c").ends_with("      -       w1:tc/w1:pc"),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn the_detail_shows_the_members_worktree_and_its_prs_url_underlined() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        post(
+            mail.path(),
+            "b",
+            done("opened (https://github.com/o/r/pull/630)"),
+        );
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let terminal = render_at(&app, now, 120, 24);
+
+        let shown = pane_text(&terminal, "b");
+        assert_eq!(
+            shown[2..5],
+            [
+                "worktree /nonexistent/wt-b",
+                "pr https://github.com/o/r/pull/630",
+                "pane w1:tb/w1:pb"
+            ],
+            "{shown:#?}"
+        );
+        let (x, y) = pos(&terminal, "pr https://");
+        let underlined = |x| {
+            cell(&terminal, (x, y))
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        };
+        assert!(!underlined(x));
+        assert!((x + 3..x + 3 + 31).all(underlined));
+    }
+
+    #[test]
+    fn a_leads_reviewer_names_the_member_whose_pr_it_reviews_and_marks_its_reviewer_running() {
+        let mut ledger = ledger();
+        let mut lead = entry("lead", Some("prs"));
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        let herdr = herdr().with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle));
+        let now = Instant::now();
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "b", done("https://github.com/o/r/pull/630"));
+        post(mail.path(), "c", done("https://github.com/o/r/pull/12"));
+        let reviewer = |id: &str, description: &str| {
+            Body::SubagentStart(report::Subagent {
+                id: id.into(),
+                agent_type: "reviewer".into(),
+                description: Some(description.into()),
+                session: Some("sess-lead".into()),
+                meta: None,
+            })
+        };
+        post(
+            mail.path(),
+            "lead",
+            reviewer("r1", "Review pr #630 round 1"),
+        );
+        post(mail.path(), "lead", reviewer("r2", "Review PR 12"));
+        post(mail.path(), "lead", reviewer("r3", "Review PR 77"));
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let rows = text(&render_at(&app, now, 120, 30));
+
+        let row = |start: &str| {
+            rows.iter()
+                .find(|r| r.starts_with(start))
+                .unwrap_or_else(|| panic!("{start} in {rows:#?}"))
+        };
+        assert!(
+            row("↳ reviewer  Review pr #630")
+                .starts_with("↳ reviewer  Review pr #630 round 1 → b  0s"),
+            "{rows:#?}"
+        );
+        assert!(
+            row("↳ reviewer  Review PR 12").starts_with("↳ reviewer  Review PR 12  0s"),
+            "c is in another herd: {rows:#?}"
+        );
+        assert!(
+            row("↳ reviewer  Review PR 77").starts_with("↳ reviewer  Review PR 77  0s"),
+            "{rows:#?}"
+        );
+        assert!(
+            row("⚠ b").contains(" blocked · reviewer running "),
+            "{rows:#?}"
+        );
+        assert!(row("✓ c").contains(" in review "), "{rows:#?}");
+        assert!(!row("✓ c").contains("reviewer running"), "{rows:#?}");
     }
 
     #[test]
@@ -2508,8 +2691,8 @@ max = 3
         for (heading, cell) in [
             ("NAME", "b     blocked"),
             ("STATUS", "blocked"),
-            ("BRANCH", "-       wt-b"),
-            ("WORKTREE", "wt-b"),
+            ("PR", "    -"),
+            ("BRANCH", "-       w1:tb"),
             ("PANE", "w1:tb"),
         ] {
             assert_eq!(
@@ -2755,9 +2938,9 @@ max = 3
                 "│╭ old-herd (retired only) ───────────────────────────────────────────╮│",
                 "│╰────────────────────────────────────────────────────────────────────╯│",
                 "│╭ prs ───────────────────────────────────────────────────────────────╮│",
-                "││   NAME    STATUS            BRANCH  WORKTREE   PANE                ││",
-                "││ ⚠ b       blocked           -       wt-b       w1:tb/w1:pb         ││",
-                "││ ⠋ a       working           -       wt-a       w1:ta/w1:pa         ││",
+                "││   NAME    STATUS            PR  BRANCH  PANE                       ││",
+                "││ ⚠ b       blocked               -       w1:tb/w1:pb                ││",
+                "││ ⠋ a       working               -       w1:ta/w1:pa                ││",
                 "│╰────────────────────────────────────────────────────────────────────╯│",
                 "│╭ b ─────────────────────────────────────────────────────────────────╮│",
                 "││ blocked                                                            ││",
@@ -2766,13 +2949,13 @@ max = 3
                 "││ pane w1:tb/w1:pb                                                   ││",
                 "│╰────────────────────────────────────────────────────────────────────╯│",
                 "│╭ ungrouped ─────────────────────────────────────────────────────────╮│",
-                "││   NAME    STATUS            BRANCH  WORKTREE   PANE                ││",
-                "││ ○ c       idle              -       wt-c       w1:tc/w1:pc         ││",
-                "││ ✕ old     gone              -       wt-old     w1:pold             ││",
+                "││   NAME    STATUS            PR  BRANCH  PANE                       ││",
+                "││ ○ c       idle                  -       w1:tc/w1:pc                ││",
+                "││ ✕ old     gone                  -       w1:pold                    ││",
                 "│╰────────────────────────────────────────────────────────────────────╯│",
                 "│╭ retired ───────────────────────────────────────────────────────────╮│",
-                "││   NAME    STATUS            BRANCH  WORKTREE   PANE                ││",
-                "││ · done-1  retired           -       wt-done-1  w1:pdone-1          ││",
+                "││   NAME    STATUS            PR  BRANCH  PANE                       ││",
+                "││ · done-1  retired               -       w1:pdone-1                 ││",
                 "│╰────────────────────────────────────────────────────────────────────╯│",
                 "│╭ +1 stray (live in herdr, not in loopherd's ledger) ────────────────╮│",
                 "││ w2:p7  /src/elsewhere  poking around                               ││",
@@ -2808,11 +2991,11 @@ max = 3
         let terminal = render(&app, t0 + Duration::from_secs(182));
         assert_eq!(
             text(&terminal)[5],
-            "✓ a     done     for 3m   -       wt-a      w1:ta/w1:pa"
+            "✓ a     done     for 3m       -       w1:ta/w1:pa"
         );
         assert_eq!(
             selected(&terminal),
-            "⚠ b     blocked           -       wt-b      w1:tb/w1:pb"
+            "⚠ b     blocked               -       w1:tb/w1:pb"
         );
     }
 
@@ -3464,37 +3647,26 @@ max = 3
         let (herdr, now) = (herdr(), Instant::now());
         let app = app(&herdr, &ledger(), now);
 
-        // The tables are 58 columns whole, 35 through the 6-column branch.
+        // The stray panel's 54 columns outgrow the tables; 39 go through the 6-column branch.
         let wide = render_at(&app, now, 120, 20);
         let (x, y) = pos(&wide, "╭ b ");
-        assert_eq!(x, 59, "{:#?}", lines(&wide));
+        assert_eq!(x, 55, "{:#?}", lines(&wide));
         assert_eq!(cell(&wide, (x, y)).fg, PURPLE);
         assert!(lines(&wide)[y as usize].starts_with("│╭ prs "));
 
-        let beside = render_at(&app, now, 77, 20);
-        assert_eq!(pos(&beside, "╭ b ").0, 36, "{:#?}", lines(&beside));
+        let beside = render_at(&app, now, 81, 20);
+        assert_eq!(pos(&beside, "╭ b ").0, 40, "{:#?}", lines(&beside));
 
-        let narrow = render_at(&app, now, 76, 20);
+        let narrow = render_at(&app, now, 80, 20);
         assert!(
             lines(&narrow)[2].starts_with("│╭ prs ") && lines(&narrow)[2].ends_with("─╮│"),
             "the list fills the width: {:#?}",
             lines(&narrow)
         );
-
-        let mut ledger = ledger();
-        ledger.0.get_mut("b").unwrap().worktree =
-            Some("/nonexistent/wt-b-on-a-branch-with-a-long-name".into());
-        let widened = render_at(&self::app(&herdr, &ledger, now), now, 77, 20);
-        assert_eq!(
-            pos(&widened, "╭ b ").0,
-            36,
-            "columns after the branch don't stack it: {:#?}",
-            lines(&widened)
-        );
     }
 
     /// The fixture's herds with `a`'s worktree on a 25-column branch, so its
-    /// list needs 79 columns whole and 37 to show the columns through
+    /// list needs 71 columns whole and 41 to show the columns through
     /// `feat/LH-`, and `b`'s detail selected.
     fn on_a_long_branch(now: Instant) -> (App, tempfile::TempDir) {
         let mut ledger = ledger();
@@ -3514,15 +3686,10 @@ max = 3
 
         let title = &lines(&terminal)[2];
         assert!(title.starts_with("│╭ prs "), "{:#?}", lines(&terminal));
-        assert_eq!(pos(&terminal, "╭ b ").0, 80, "{:#?}", lines(&terminal));
+        assert_eq!(pos(&terminal, "╭ b ").0, 72, "{:#?}", lines(&terminal));
         assert!(title.ends_with("─╮│"), "{:#?}", lines(&terminal));
         assert!(
-            lines(&terminal)[5].contains("feat/LH-533-a-long-branch  .tmp"),
-            "{:#?}",
-            lines(&terminal)
-        );
-        assert!(
-            lines(&terminal)[5].contains("w1:ta/w1:pa││"),
+            lines(&terminal)[5].contains("feat/LH-533-a-long-branch  w1:ta/w1:pa││"),
             "{:#?}",
             lines(&terminal)
         );
@@ -3533,13 +3700,14 @@ max = 3
         let now = Instant::now();
         let (app, _worktree) = on_a_long_branch(now);
 
-        let terminal = render_at(&app, now, 79, 20);
+        let terminal = render_at(&app, now, 83, 20);
 
-        // 77 body columns: 37 for the list, 40 for the detail.
-        assert_eq!(pos(&terminal, "╭ b ").0, 38, "{:#?}", lines(&terminal));
+        // 81 body columns: 41 for the list, 40 for the detail.
+        assert_eq!(pos(&terminal, "╭ b ").0, 42, "{:#?}", lines(&terminal));
         assert!(
-            lines(&terminal)[5]
-                .ends_with("working           feat/LH-││ worktree /nonexistent/wt-b           ││"),
+            lines(&terminal)[5].ends_with(
+                "working               feat/LH-││ worktree /nonexistent/wt-b           ││"
+            ),
             "the branch keeps its head: {:#?}",
             lines(&terminal)
         );
@@ -3550,7 +3718,7 @@ max = 3
         let now = Instant::now();
         let (app, _worktree) = on_a_long_branch(now);
 
-        let terminal = render_at(&app, now, 78, 20);
+        let terminal = render_at(&app, now, 82, 20);
 
         assert_eq!(pos(&terminal, "╭ b ").0, 1, "{:#?}", lines(&terminal));
     }
@@ -3560,7 +3728,7 @@ max = 3
         let now = Instant::now();
         let (app, _worktree) = on_a_long_branch(now);
 
-        for width in [79, 100, 121, 160] {
+        for width in [83, 100, 121, 160] {
             let terminal = render_at(&app, now, width, 20);
             let title = &lines(&terminal)[2];
             assert!(
@@ -3632,7 +3800,7 @@ max = 3
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
 
         let terminal = render_at(&app, now, 120, 20);
-        assert_eq!(pos(&terminal, "╭ b ").0, 59, "{:#?}", lines(&terminal));
+        assert_eq!(pos(&terminal, "╭ b ").0, 55, "{:#?}", lines(&terminal));
     }
 
     #[test]
@@ -3692,10 +3860,7 @@ max = 3
         let cramped = text(&render_at(&app, now, 72, 10));
         let body: Vec<&str> = cramped[2..6].iter().map(String::as_str).collect();
         assert!(body[0].starts_with("○ c "), "{cramped:#?}");
-        assert_eq!(
-            body[1],
-            "✕ old   gone              -       wt-old    w1:pold"
-        );
+        assert_eq!(body[1], "✕ old   gone                  -       w1:pold");
         assert!(body[2].starts_with("╰─"), "{cramped:#?}");
         assert!(body[3].starts_with("╭ c "), "{cramped:#?}");
     }
@@ -3871,7 +4036,7 @@ max = 3
             let app = app_with_mail(&herdr, &ledger, mail.path(), now);
             let terminal = render_at(&app, now, 120, 24);
             let (x, y) = pos(&terminal, &format!("{kind} 20"));
-            assert!(x > 60, "{kind} is in the pane");
+            assert!(x > pos(&terminal, "╭ b ").0, "{kind} is in the pane");
             assert_eq!(cell(&terminal, (x, y)).fg, color, "{kind}");
         }
     }
@@ -4178,12 +4343,12 @@ max = 3
         assert_eq!(
             shown[retired - 1..=retired],
             [
-                "││   NAME    STATUS                                 BRANCH  WORKTREE   PANE      ││                                                                           ││",
-                "││ · done-1  retired 2026-11-17T08:00:00Z           -       wt-done-1  w1:pdone-1││                                                                           ││",
+                "││   NAME    STATUS                                 PR  BRANCH  PANE      ││                                                                                  ││",
+                "││ · done-1  retired 2026-11-17T08:00:00Z               -       w1:pdone-1││                                                                                  ││",
             ]
         );
         assert!(
-            row("⚠ b").contains("⚠ b       blocked           -       wt-b"),
+            row("⚠ b").contains("⚠ b       blocked               -       w1:tb"),
             "{shown:#?}"
         );
     }
@@ -4216,13 +4381,13 @@ max = 3
                 .clone()
         };
         assert!(
-            row("done-1").contains("· done-1  retired 2026-11-17T08:00:00Z           -"),
+            row("done-1").contains("· done-1  retired 2026-11-17T08:00:00Z               -"),
             "{shown:#?}"
         );
         let glyph = glyph(&terminal, "done-1");
         assert!(glyph.modifier.contains(Modifier::DIM), "{glyph:?}");
         assert!(
-            row("a").contains("✓ a       done     for 1h   -"),
+            row("a").contains("✓ a       done     for 1h       -"),
             "{shown:#?}"
         );
     }
