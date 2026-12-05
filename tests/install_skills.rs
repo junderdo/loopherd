@@ -915,6 +915,35 @@ fn without_setsid_the_read_only_claude_calls_still_run_under_a_timeout() {
 }
 
 #[test]
+fn where_timeout_lacks_k_the_read_only_claude_calls_run_under_a_plain_timeout() {
+    let sandbox = Sandbox::new();
+    sandbox.log_wrappers();
+    // Like BusyBox's timeout before 1.35.
+    executable(
+        &sandbox.fake_bin.join("timeout"),
+        format!(
+            "#!/bin/sh\necho \"timeout $*\" >> '{}'\n[ \"$1\" != -k ] || {{ echo \"timeout: unrecognized option: k\" >&2; exit 1; }}\nshift\nexec \"$@\"\n",
+            sandbox.stub.join("log").display()
+        ),
+    );
+
+    fs::write(
+        sandbox.stub.join("installed.json"),
+        format!("[{{\"id\":\"{PLUGIN}\",\"version\":\"1.3.1\",\"scope\":\"user\"}}]"),
+    )
+    .unwrap();
+
+    let out = sandbox.install(&["--with-skills"]);
+
+    let line = "setsid timeout 10 claude plugin list --json".to_string();
+    assert!(sandbox.log().contains(&line), "{:?}", sandbox.log());
+    assert!(
+        out.contains("mattpocock-skills plugin is already installed"),
+        "{out}"
+    );
+}
+
+#[test]
 fn on_a_terminal_a_claude_reading_its_stdin_neither_stops_nor_takes_the_answers() {
     let sandbox = Sandbox::new();
     fs::write(sandbox.stub.join("reads-stdin"), "").unwrap();
