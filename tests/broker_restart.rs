@@ -962,12 +962,48 @@ fn an_install_that_vanishes_during_its_check_is_noted() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(
         notes[0].contains(&format!(
-            "{} vanished during its startup check",
+            "{}, which vanished during its startup check",
             installed.display()
         )),
         "{}",
         notes[0]
     );
+    assert_eq!(world.read_as_lead(), "served\n");
+}
+
+#[test]
+fn an_install_that_vanishes_during_its_check_and_comes_back_is_followed() {
+    let world = World::new();
+    let installed = world.install();
+    let _broker = world.broker_from(&installed);
+    world.wait_until_runs(file_id(&installed));
+    let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
+    let aside = world.root.path().join("aside");
+    let back = world.root.path().join("back");
+    let vanishing = world.root.path().join("vanishing");
+    executable(
+        &vanishing,
+        format!(
+            "#!/bin/sh\n\
+             [ -e {back} ] || mv {installed} {aside}\n\
+             exec {dev_build} \"$@\"\n",
+            back = back.display(),
+            installed = installed.display(),
+            aside = aside.display(),
+            dev_build = dev_build.display(),
+        ),
+    );
+
+    world.install_from(&vanishing);
+    wait_for_a_note(&world);
+    fs::write(&back, "").unwrap();
+    fs::rename(&aside, &installed).unwrap();
+    // Recorded as the binary the script execs, which only following the script reaches.
+    world.wait_until_runs(file_id(dev_build));
+
+    assert_eq!(notes(&world).len(), 1, "{:?}", notes(&world));
+    let lock = fs::read_to_string(world.config().join("broker/lead-k.lock")).unwrap();
+    assert!(!lock.lines().any(|l| l.starts_with("failed ")), "{lock}");
     assert_eq!(world.read_as_lead(), "served\n");
 }
 

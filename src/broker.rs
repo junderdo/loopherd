@@ -1120,7 +1120,9 @@ impl Installs<'_> {
     /// Re-execs the loopherd on PATH when it is another file than this
     /// broker runs and not one that already failed to take over. Returns
     /// only when it didn't move, noting the lead's mailbox and returning the
-    /// install if it tried, unless the install changed during its check.
+    /// install if it tried, unless the install changed during its check. An
+    /// install gone after its check is noted but not returned, so that file
+    /// is followed again should it come back.
     fn move_onto_newer(&mut self, paths: &Paths, lead: &str, lock: &Lock) -> Option<FileId> {
         self.looked = Instant::now();
         let exe = (self.follow.installed)()?;
@@ -1132,15 +1134,25 @@ impl Installs<'_> {
         if e.is::<ChangedDuringCheck>() {
             return None;
         }
-        self.failed = Some(file);
-        let text = format!(
-            "{lead}'s broker couldn't move onto the loopherd installed at {}, so it serves on \
-             its old build until that changes again: {e:#}; the shepherd runs \
-             loopherd broker-restart {lead}",
-            exe.display()
-        );
+        let vanished = e.is::<Vanished>();
+        let text = if vanished {
+            format!(
+                "{lead}'s broker couldn't move onto {e}, so it moves once one is installed there"
+            )
+        } else {
+            format!(
+                "{lead}'s broker couldn't move onto the loopherd installed at {}, so it serves on \
+                 its old build until that changes again: {e:#}; the shepherd runs \
+                 loopherd broker-restart {lead}",
+                exe.display()
+            )
+        };
         let note = crate::report::Entry::new(SystemTime::now(), Body::Note { text });
         let _ = crate::report::append(&paths.state_dir().join("reports"), lead, &note);
+        if vanished {
+            return None;
+        }
+        self.failed = Some(file);
         Some(file)
     }
 }
@@ -2188,7 +2200,7 @@ pub fn reexec(
     let checked = probe(exe, lead);
     // A missing file isn't a change to follow, as there is nothing to probe next.
     let Some(now) = FileId::of(exe) else {
-        return anyhow!("{} vanished during its startup check", exe.display());
+        return Vanished(exe.to_path_buf()).into();
     };
     // Compared first: a check that failed judged a file no longer installed.
     let Some(file) = probed.filter(|&file| now == file) else {
@@ -2234,6 +2246,23 @@ impl std::fmt::Display for ChangedDuringCheck {
 }
 
 impl std::error::Error for ChangedDuringCheck {}
+
+/// An install gone after its check, which isn't judged failed: the same file
+/// may come back.
+#[derive(Debug)]
+struct Vanished(PathBuf);
+
+impl std::fmt::Display for Vanished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}, which vanished during its startup check",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for Vanished {}
 
 fn probe(exe: &Path, lead: &str) -> Result<()> {
     let mut child = std::process::Command::new(exe)
