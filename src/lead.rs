@@ -605,6 +605,81 @@ mod tests {
         assert!(setup.worktree().exists(), "its worktree was removed");
     }
 
+    /// A [`MemLedger`] whose entries can't be read once `unreadable` is set.
+    struct GoesUnreadable {
+        ledger: MemLedger,
+        unreadable: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Ledger for GoesUnreadable {
+        fn entries(&self) -> Result<std::collections::BTreeMap<String, AgentRecord>> {
+            if self.unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("ledger unreadable");
+            }
+            self.ledger.entries()
+        }
+
+        fn record(&mut self, record: AgentRecord) -> Result<()> {
+            self.ledger.record(record)
+        }
+
+        fn update(
+            &mut self,
+            name: &str,
+            change: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
+        ) -> Result<AgentRecord> {
+            self.ledger.update(name, change)
+        }
+
+        fn remove_herd(
+            &mut self,
+            herd: &str,
+            before: &mut dyn FnMut(&[String]) -> Result<()>,
+        ) -> Result<crate::ledger::RemovedHerd> {
+            self.ledger.remove_herd(herd, before)
+        }
+
+        fn started(&mut self, name: &str, at: std::time::SystemTime, resumed: bool) -> Result<()> {
+            self.ledger.started(name, at, resumed)
+        }
+    }
+
+    #[test]
+    fn a_failed_spawn_keeps_its_launch_files_and_worktree_while_the_ledger_cant_be_read() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let unreadable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut herdr = herdr();
+        herdr.startup = Startup::Fails;
+        herdr.on_start = Some(Box::new({
+            let unreadable = unreadable.clone();
+            move || unreadable.store(true, std::sync::atomic::Ordering::SeqCst)
+        }));
+        let mut ledger = GoesUnreadable {
+            ledger: MemLedger::default(),
+            unreadable,
+        };
+
+        let err = lead(
+            &herdr,
+            &mut ledger,
+            &setup.paths(),
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("exited during startup"),
+            "{err:#}"
+        );
+        assert!(herdr.agents().unwrap().is_empty(), "herdr lists it");
+        for file in ["lead-h.lead.json", "lead-h.mcp.json", "lead-h.json"] {
+            let file = setup.root.join("config/sandbox").join(file);
+            assert!(file.exists(), "{} was removed", file.display());
+        }
+        assert!(setup.worktree().exists(), "its worktree was removed");
+    }
+
     #[test]
     fn a_failed_spawn_keeps_the_launch_files_and_worktree_a_retired_lead_left() {
         let setup = Setup::with_lead("prompt = \"go\"");
