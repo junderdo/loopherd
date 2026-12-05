@@ -868,30 +868,39 @@ enum ArgsFrom {
     Kept,
 }
 
+/// Where the args ahead of a lead's command-line args came from.
+pub enum Prefix<'a> {
+    /// Herd `herd`'s shared args, which its workers take too.
+    HerdArgs(&'a str, &'a [String]),
+    /// Its herd's own `[lead].args`.
+    LeadArgs(&'a [String]),
+}
+
 /// Why `args` pass each flag loopherd's launch of lead `name` takes, refused
-/// under every mode. `herd_args` is herd and args where the lead takes its
-/// herd's shared args, which its workers take too.
-pub fn launch_flag_refusals(
-    name: &str,
-    args: &[String],
-    herd_args: Option<(&str, &[String])>,
-) -> Vec<String> {
-    let drop = |flag: &str| match herd_args {
-        Some((herd, shared)) => {
-            let command_line = &args[shared.len().min(args.len())..];
-            match (
-                launch_flags_in(shared).contains(&flag),
-                launch_flags_in(command_line).contains(&flag),
-            ) {
-                (true, true) => format!(
-                    "{}, and drop it from the command line",
-                    herd_args_fix(herd, "it")
-                ),
-                (true, false) => herd_args_fix(herd, "it"),
-                (false, _) => "drop it from the command line".into(),
-            }
+/// under every mode. `prefix` is where the args ahead of the command line's
+/// came from; `None` when that isn't known.
+pub fn launch_flag_refusals(name: &str, args: &[String], prefix: Option<Prefix>) -> Vec<String> {
+    let drop = |flag: &str| {
+        let Some(prefix) = &prefix else {
+            return "drop it from [lead].args, the herd's args and the command line".into();
+        };
+        let configured = match prefix {
+            Prefix::HerdArgs(_, args) | Prefix::LeadArgs(args) => *args,
+        };
+        let command_line = &args[configured.len().min(args.len())..];
+        let on_command_line = launch_flags_in(command_line).contains(&flag);
+        if !launch_flags_in(configured).contains(&flag) {
+            return "drop it from the command line".into();
         }
-        None => "drop it from [lead].args, the herd's args and the command line".into(),
+        match (prefix, on_command_line) {
+            (Prefix::HerdArgs(herd, _), true) => format!(
+                "{}, and drop it from the command line",
+                herd_args_fix(herd, "it")
+            ),
+            (Prefix::HerdArgs(herd, _), false) => herd_args_fix(herd, "it"),
+            (Prefix::LeadArgs(_), true) => "drop it from [lead].args and the command line".into(),
+            (Prefix::LeadArgs(_), false) => "drop it from [lead].args".into(),
+        }
     };
     launch_flags_in(args)
         .into_iter()
@@ -936,11 +945,11 @@ fn arg_warnings(paths: &Paths, name: &str, lead: &Lead, from: ArgsFrom) -> Resul
         ArgsFrom::Fresh => Some(herd::lead_args(paths, &lead.herd)?),
         ArgsFrom::Kept => None,
     };
-    let herd_args = match &configured {
-        Some((args, true)) => Some((lead.herd.as_str(), args.as_slice())),
-        _ => None,
-    };
-    if let Some(why) = launch_flag_refusals(name, &lead.args, herd_args)
+    let prefix = configured.as_ref().map(|(args, shared)| match shared {
+        true => Prefix::HerdArgs(&lead.herd, args),
+        false => Prefix::LeadArgs(args),
+    });
+    if let Some(why) = launch_flag_refusals(name, &lead.args, prefix)
         .into_iter()
         .next()
     {
@@ -2457,12 +2466,70 @@ mod tests {
         let shared = ["--settings", "a"].map(String::from);
         let args = ["--settings", "a", "--mcp-config", "b"].map(String::from);
 
-        let refusals = launch_flag_refusals("lead-h", &args, Some(("h", &shared)));
+        let refusals = launch_flag_refusals("lead-h", &args, Some(Prefix::HerdArgs("h", &shared)));
 
         assert_eq!(
             refusals[1],
             "lead-h's args pass --mcp-config, which its launch takes; drop it from the \
              command line, and name the servers it may use in [lead] mcp_servers"
+        );
+    }
+
+    #[test]
+    fn a_launch_flag_only_on_the_command_line_beside_lead_args_is_dropped_there_alone() {
+        let own = ["--model", "opus"].map(String::from);
+        let args = ["--model", "opus", "--mcp-config", "x"].map(String::from);
+
+        let refusals = launch_flag_refusals("lead-h", &args, Some(Prefix::LeadArgs(&own)));
+
+        assert_eq!(
+            refusals,
+            [
+                "lead-h's args pass --mcp-config, which its launch takes; drop it from the \
+              command line, and name the servers it may use in [lead] mcp_servers"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_launch_flag_only_in_lead_args_is_dropped_from_lead_args_alone() {
+        let own = ["--mcp-config", "x"].map(String::from);
+        let args = ["--mcp-config", "x", "--model", "opus"].map(String::from);
+
+        let refusals = launch_flag_refusals("lead-h", &args, Some(Prefix::LeadArgs(&own)));
+
+        assert_eq!(
+            refusals,
+            [
+                "lead-h's args pass --mcp-config, which its launch takes; drop it from \
+              [lead].args, and name the servers it may use in [lead] mcp_servers"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_launch_flag_in_lead_args_and_on_the_command_line_is_dropped_from_both() {
+        let own = ["--settings", "a"].map(String::from);
+        let args = ["--settings", "a", "--settings", "b"].map(String::from);
+
+        let refusals = launch_flag_refusals("lead-h", &args, Some(Prefix::LeadArgs(&own)));
+
+        assert!(
+            refusals[0].contains("; drop it from [lead].args and the command line, and put"),
+            "{refusals:?}"
+        );
+    }
+
+    #[test]
+    fn a_launch_flag_in_kept_args_names_every_source() {
+        let args = ["--mcp-config", "x"].map(String::from);
+
+        let refusals = launch_flag_refusals("lead-h", &args, None);
+
+        assert!(
+            refusals[0]
+                .contains("; drop it from [lead].args, the herd's args and the command line,"),
+            "{refusals:?}"
         );
     }
 
