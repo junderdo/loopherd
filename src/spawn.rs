@@ -143,7 +143,8 @@ pub struct Spawned {
     pub no_session: Option<String>,
     /// Still at a dialog when the ready timeout ran out.
     pub blocked: bool,
-    /// Why the mailbox has no `start` entry for it, if it hasn't.
+    /// What went wrong recording its start: no `start` entry, or awaiting
+    /// marks left behind.
     pub unmarked: Option<String>,
     /// Why its pasted prompt isn't known to be submitted, if it isn't.
     pub unsubmitted: Option<String>,
@@ -152,10 +153,7 @@ pub struct Spawned {
 impl Spawned {
     /// What went wrong around a spawn that still went ahead.
     pub fn warnings(&self) -> Vec<String> {
-        let unmarked = self
-            .unmarked
-            .iter()
-            .map(|why| format!("no start entry in its mailbox: {why}"));
+        let unmarked = self.unmarked.iter().cloned();
         let no_session = self
             .no_session
             .iter()
@@ -317,8 +315,7 @@ fn record_started(ledger: &mut dyn Ledger, record: AgentRecord) -> Result<Option
     ledger.record(record).context("ledger")?;
     Ok(ledger
         .started(&name, SystemTime::now(), false)
-        .err()
-        .map(|e| format!("{e:#}")))
+        .unwrap_or_else(|e| Some(format!("no start entry in its mailbox: {e:#}"))))
 }
 
 impl SpawnRequest {

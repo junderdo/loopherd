@@ -1568,7 +1568,12 @@ mod tests {
             (self.race)(&mut self.inner);
             self.inner.remove_herd(herd, before)
         }
-        fn started(&mut self, name: &str, at: std::time::SystemTime, resumed: bool) -> Result<()> {
+        fn started(
+            &mut self,
+            name: &str,
+            at: std::time::SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
             self.inner.started(name, at, resumed)
         }
     }

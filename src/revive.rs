@@ -188,8 +188,9 @@ pub fn revive(
                                 .into(),
                         );
                     }
-                    if let Err(e) = ledger.started(&record.name, SystemTime::now(), true) {
-                        warnings.push(format!("no start entry in its mailbox: {e:#}"));
+                    match ledger.started(&record.name, SystemTime::now(), true) {
+                        Ok(uncleared) => warnings.extend(uncleared),
+                        Err(e) => warnings.push(format!("no start entry in its mailbox: {e:#}")),
                     }
                 }
                 Err(error) => {
@@ -2092,6 +2093,31 @@ mod tests {
     };
 
     #[test]
+    fn a_mark_its_start_can_t_clear_is_warned_of_without_claiming_no_start_entry() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut ledger = crate::ledger::FileLedger::new(state.path().join("ledger.json"));
+        ledger.record(record("a", cwd.path())).unwrap();
+        let reports = state.path().join("reports");
+        crate::awaiting::mark(&reports, "w1:p7", "a").unwrap();
+        fs::remove_file(reports.join(".awaiting-w1:p7.lock")).unwrap();
+        fs::create_dir(reports.join(".awaiting-w1:p7.lock")).unwrap();
+
+        let out = revive(&herdr(), &herdr_server(), &mut ledger, &request(), &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report()
+        .0;
+
+        assert!(
+            out.starts_with("warning a: its awaiting marks weren't all cleared: "),
+            "{out}"
+        );
+        assert!(out.ends_with("\nresumed a w1:p1"), "{out}");
+    }
+
+    #[test]
     fn starting_a_new_claude_clears_the_recorded_process() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr();
@@ -3784,7 +3810,7 @@ mod tests {
         ) -> Result<crate::ledger::RemovedHerd> {
             self.current.remove_herd(herd, before)
         }
-        fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<()> {
+        fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
             self.current.started(name, at, resumed)
         }
     }

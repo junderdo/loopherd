@@ -893,7 +893,12 @@ mod tests {
             ) -> anyhow::Result<crate::ledger::RemovedHerd> {
                 unreachable!()
             }
-            fn started(&mut self, n: &str, at: SystemTime, resumed: bool) -> anyhow::Result<()> {
+            fn started(
+                &mut self,
+                n: &str,
+                at: SystemTime,
+                resumed: bool,
+            ) -> anyhow::Result<Option<String>> {
                 self.1.started(n, at, resumed)
             }
         }

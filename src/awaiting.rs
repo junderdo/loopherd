@@ -83,12 +83,19 @@ pub fn unmark(dir: &Path, pane: &str, lead: &str) -> Option<String> {
         .map(|e| format!("warning: {e:#}"))
 }
 
-/// Removes every mark naming `lead`, whose new session waits on nothing.
-pub fn started(dir: &Path, lead: &str) -> Result<()> {
-    for pane in marked_panes(dir, lead)? {
-        unmark_locked(dir, &pane, lead)?;
-    }
-    Ok(())
+/// Removes every mark naming `lead`, whose new session waits on nothing;
+/// a warning naming any it couldn't remove.
+pub fn started(dir: &Path, lead: &str) -> Option<String> {
+    let panes = match marked_panes(dir, lead) {
+        Ok(panes) => panes,
+        Err(e) => return Some(format!("{e:#}")),
+    };
+    let failed: Vec<String> = panes
+        .iter()
+        .filter_map(|pane| unmark_locked(dir, pane, lead).err())
+        .map(|e| format!("{e:#}"))
+        .collect();
+    (!failed.is_empty()).then(|| failed.join("; "))
 }
 
 /// The lead's oldest question or gate request after its last `answered` or
@@ -120,7 +127,8 @@ fn unmark_locked(dir: &Path, pane: &str, lead: &str) -> Result<()> {
     }
 }
 
-/// The panes whose marks name `lead`.
+/// The panes whose marks name `lead`, skipping marks that can't be read, as
+/// junk the lead wrote into this directory.
 fn marked_panes(dir: &Path, lead: &str) -> Result<Vec<String>> {
     let read = match fs::read_dir(dir) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
@@ -137,7 +145,7 @@ fn marked_panes(dir: &Path, lead: &str) -> Result<Vec<String>> {
         else {
             continue;
         };
-        if read_mark(&entry.path())?.as_deref() == Some(lead) {
+        if read_mark(&entry.path()).ok().flatten().as_deref() == Some(lead) {
             panes.push(pane.to_string());
         }
     }
@@ -512,7 +520,7 @@ mod tests {
         mark(dir.path(), "p-lead", "lead-h").unwrap();
         mark(dir.path(), "p-other", "lead-o").unwrap();
 
-        started(dir.path(), "lead-h").unwrap();
+        assert_eq!(started(dir.path(), "lead-h"), None);
 
         assert!(!mark_path(dir.path(), "p-old").exists());
         assert!(!mark_path(dir.path(), "p-lead").exists());
@@ -576,5 +584,36 @@ mod tests {
             std::fs::read_to_string(mark_path(dir.path(), "p-lead")).unwrap(),
             "lead-o"
         );
+    }
+
+    #[test]
+    fn an_unreadable_mark_doesn_t_hide_another_s_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(mark_path(dir.path(), "p-dir")).unwrap();
+        std::fs::write(mark_path(dir.path(), "p-bytes"), [0xff, 0xfe]).unwrap();
+        file(
+            dir.path(),
+            Kind::Gate,
+            "Gate request: #9",
+            "2026-11-24T10:00:00Z",
+        );
+
+        assert_eq!(wait(dir.path(), "lead-h").map(|w| w.kind), Some(Kind::Gate));
+    }
+
+    #[test]
+    fn a_start_clears_every_readable_mark_and_warns_of_one_it_can_t_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        mark(dir.path(), "p-stuck", "lead-h").unwrap();
+        mark(dir.path(), "p-lead", "lead-h").unwrap();
+        std::fs::create_dir(mark_path(dir.path(), "p-dir")).unwrap();
+        std::fs::remove_file(dir.path().join(".awaiting-p-stuck.lock")).unwrap();
+        std::fs::create_dir(dir.path().join(".awaiting-p-stuck.lock")).unwrap();
+
+        let warning = started(dir.path(), "lead-h").unwrap();
+
+        assert!(warning.contains(".awaiting-p-stuck.lock"), "{warning}");
+        assert!(mark_path(dir.path(), "p-stuck").exists());
+        assert!(!mark_path(dir.path(), "p-lead").exists());
     }
 }
