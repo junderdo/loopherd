@@ -562,6 +562,42 @@ fn unescape_mount(field: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    use std::path::Path;
+    use std::process::Command;
+
+    const HELPERS_HOME: &str = "LOOPHERD_TEST_HELPERS_HOME";
+
+    /// The helpers the child-only test `test` prints for `home`, run where git
+    /// reads no config but `home`'s `.gitconfig`, whatever the runner sets.
+    pub(crate) fn helpers_in_child(test: &str, home: &Path) -> Vec<String> {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", test])
+            .env(HELPERS_HOME, home)
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("helper="))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// In a child of [`helpers_in_child`], prints what `read` finds under its home.
+    pub(crate) fn print_helpers_in_child(read: fn(&Path) -> String) {
+        if let Some(home) = std::env::var_os(HELPERS_HOME) {
+            for helper in read(Path::new(&home)).lines() {
+                println!("helper={helper}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -660,15 +696,21 @@ credential-store --file=/srv/not-git-credential-store
         )
         .unwrap();
 
-        let helpers = git_credential_helpers(home.path());
-
-        let lines: Vec<&str> = helpers.lines().collect();
-        assert!(lines.contains(&"store --file=/srv/a"), "{helpers:?}");
-        assert!(
-            lines.contains(&"store --file \"/srv/with space\""),
-            "{helpers:?}"
+        let helpers = testing::helpers_in_child(
+            "credentials::tests::prints_the_helpers_a_homes_git_config_sets",
+            home.path(),
         );
-        assert!(!helpers.contains("credential."), "{helpers:?}");
+
+        assert_eq!(
+            helpers,
+            ["store --file=/srv/a", "store --file \"/srv/with space\""]
+        );
+    }
+
+    /// Runs only as the child of the test above.
+    #[test]
+    fn prints_the_helpers_a_homes_git_config_sets() {
+        testing::print_helpers_in_child(git_credential_helpers);
     }
 
     /// Herd `h` on a GitHub repo, with its deploy key and token, kept under `root`.
