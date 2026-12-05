@@ -219,6 +219,7 @@ pub fn uninstall(layout: &Layout) -> Result<Outcome> {
     let mut outcome = direct(false);
     match link_state(real, link) {
         Link::Ours => {
+            refuse_a_directory_at_our_names(real)?;
             fs::remove_file(&at).with_context(|| format!("remove {}", at.display()))?;
             outcome.link = true;
         }
@@ -400,14 +401,11 @@ fn references_dir(skills_dir: &Path) -> PathBuf {
 /// Deletes the skill, the references loopherd ships or retired, and each
 /// directory that leaves empty. Returns whether any of them was there.
 fn remove(skills_dir: &Path) -> Result<bool> {
+    refuse_a_directory_at_our_names(skills_dir)?;
     let references = references_dir(skills_dir);
-    let ours = crate::references::ALL
-        .iter()
-        .map(|r| r.file_name())
-        .chain(crate::references::RETIRED.iter().map(|n| n.to_string()));
     let mut had_references = false;
     if fs::symlink_metadata(&references).is_ok_and(|m| m.is_dir()) {
-        for name in ours {
+        for name in our_reference_names() {
             had_references |= remove_if_present(&references.join(name))?;
         }
         let _ = fs::remove_dir(&references);
@@ -417,6 +415,31 @@ fn remove(skills_dir: &Path) -> Result<bool> {
     // Fails while the user keeps their own files there, which is the point.
     let _ = fs::remove_dir(path.parent().expect("the skill sits in a directory"));
     Ok(had_skill || had_references)
+}
+
+fn our_reference_names() -> impl Iterator<Item = String> {
+    crate::references::ALL
+        .iter()
+        .map(|r| r.file_name())
+        .chain(crate::references::RETIRED.iter().map(|n| n.to_string()))
+}
+
+/// Checked before anything is deleted, so a removal that would fail partway
+/// leaves the install whole.
+fn refuse_a_directory_at_our_names(skills_dir: &Path) -> Result<()> {
+    let references = references_dir(skills_dir);
+    let ours = our_reference_names()
+        .map(|name| references.join(name))
+        .chain([path(skills_dir)]);
+    for at in ours {
+        if fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+            anyhow::bail!(
+                "{} is a directory, so loopherd won't remove it or anything else; move it aside and rerun",
+                at.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -938,6 +961,28 @@ mod tests {
             real: dir.join(".agents/skills"),
             link: dir.join(".claude/skills"),
         }
+    }
+
+    #[test]
+    fn a_linked_uninstall_that_cant_remove_a_reference_leaves_the_install_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = linked(dir.path());
+        install(&layout).unwrap();
+        let real = dir.path().join(".agents/skills");
+        let setup = references(&real).join("setup.md");
+        fs::remove_file(&setup).unwrap();
+        fs::create_dir(&setup).unwrap();
+        let before = stale_references(&real.join(NAME));
+
+        let err = format!("{:#}", uninstall(&layout).unwrap_err());
+
+        assert!(err.contains(&setup.display().to_string()), "{err}");
+        assert_eq!(
+            link_state(&real, &dir.path().join(".claude/skills")),
+            Link::Ours
+        );
+        assert!(path(&real).is_file());
+        assert_eq!(stale_references(&real.join(NAME)), before);
     }
 
     #[test]
