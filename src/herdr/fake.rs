@@ -857,8 +857,19 @@ impl Herdr for FakeHerdr {
         self.called();
         self.mutating();
         let mut state = self.state.lock().unwrap();
+        let closed = state.panes.iter().find(|p| p.id == pane_id).cloned();
         state.panes.retain(|p| p.id != pane_id);
         state.agents.retain(|a| a.pane_id != pane_id);
+        if let Some(closed) = closed.filter(|_| state.focus.as_deref() == Some(pane_id)) {
+            let in_tab = state.panes.iter().find(|p| p.tab_id == closed.tab_id);
+            let in_workspace = || {
+                state
+                    .panes
+                    .iter()
+                    .find(|p| p.workspace_id == closed.workspace_id)
+            };
+            state.focus = in_tab.or_else(in_workspace).map(|p| p.id.clone());
+        }
         Ok(())
     }
 

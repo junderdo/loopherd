@@ -1282,4 +1282,28 @@ mod tests {
         assert_eq!(failed.at, DockStep::MoveOut);
         assert_eq!(herdr.pane(&pane).unwrap().tab_id, tab);
     }
+
+    #[test]
+    fn closing_the_focused_pane_focuses_one_left_in_its_tab() {
+        let (herdr, pane, _) = two_tabs();
+        let tab = herdr.pane(&pane).unwrap().tab_id;
+        let left = herdr.split(&tab, Path::new("/src"));
+        let herdr = herdr.with_live_agent(None, None, &pane);
+        herdr.focus(&pane).unwrap();
+
+        herdr.close_pane(&pane).unwrap();
+
+        assert_eq!(herdr.focused_pane().unwrap(), Some(left));
+    }
+
+    #[test]
+    fn closing_the_last_focused_pane_of_a_tab_focuses_another_tab() {
+        let (herdr, pane, target) = two_tabs();
+        let herdr = herdr.with_live_agent(None, None, &pane);
+        herdr.focus(&pane).unwrap();
+
+        herdr.close_pane(&pane).unwrap();
+
+        assert_eq!(herdr.focused_pane().unwrap(), Some(target));
+    }
 }
