@@ -4228,6 +4228,37 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_flag_in_lead_args_says_to_drop_it_from_lead_args() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\n\
+                 args = [\"--settings\", \"x.json\", \"--strict-mcp-config\"]\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        let problems: Vec<String> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.starts_with("failure herd h lead args"))
+            .collect();
+
+        assert_eq!(
+            problems,
+            [
+                "failure herd h lead args: lead-h's args pass --settings, which its sandbox's \
+                 settings file takes; drop it from [lead].args, and put those settings in \
+                 ~/.claude/settings.json; fix: drop it",
+                "failure herd h lead args: lead-h's args pass --strict-mcp-config, which its \
+                 launch takes; drop it from [lead].args, and name the servers it may use in \
+                 [lead] mcp_servers; fix: drop it",
+            ]
+        );
+    }
+
+    #[test]
     fn every_disallowed_lead_arg_is_reported_beside_each_launch_flag() {
         let m = machine(&ALL);
         let repo = m.herd("h");
