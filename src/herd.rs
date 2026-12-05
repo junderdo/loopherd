@@ -1849,14 +1849,21 @@ args = ["--model", "opus"]
             "[credential]\n\thelper = store --file=/srv/from-home\n",
         )
         .unwrap();
-        let paths = Paths::from_env().expect("from_env needs HOME set");
 
-        let helpers = (paths.credential_helpers)(home.path());
-
-        assert!(
-            helpers.lines().any(|h| h == "store --file=/srv/from-home"),
-            "{helpers:?}"
+        let helpers = crate::credentials::testing::helpers_in_child(
+            "herd::tests::prints_the_credential_helpers_paths_from_the_env_read",
+            home.path(),
         );
+
+        assert_eq!(helpers, ["store --file=/srv/from-home"]);
+    }
+
+    /// Runs only as the child of the test above.
+    #[test]
+    fn prints_the_credential_helpers_paths_from_the_env_read() {
+        crate::credentials::testing::print_helpers_in_child(|home| {
+            (Paths::from_env().unwrap().credential_helpers)(home)
+        });
     }
 
     #[test]
