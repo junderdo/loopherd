@@ -94,16 +94,19 @@ pub fn is_background_event(prompt: &str) -> bool {
         return false;
     }
     // Every candidate is a suffix of `prompt`, so its length names it.
-    let mut tried = HashSet::new();
+    let mut tried = HashSet::from([prompt.len()]);
     let mut todo = vec![prompt];
     while let Some(rest) = todo.pop() {
-        let rest = rest.trim_start();
         if rest.is_empty() {
             return true;
         }
-        if tried.insert(rest.len()) {
-            todo.extend(strip_subagent_message(rest));
-            todo.extend(notification_ends(rest));
+        let next = strip_subagent_message(rest)
+            .into_iter()
+            .chain(notification_ends(rest));
+        for candidate in next.map(str::trim_start) {
+            if tried.insert(candidate.len()) {
+                todo.push(candidate);
+            }
         }
     }
     false
@@ -112,7 +115,7 @@ pub fn is_background_event(prompt: &str) -> bool {
 /// What may follow one `<task-notification>` block at the start of `prompt`:
 /// after its first closing line, or, when that line sat inside a `<result>`
 /// field that could quote a notification, after the next closing line once
-/// the result has closed.
+/// the result has closed. A line opening the open field's name again nests in it.
 fn notification_ends(prompt: &str) -> Vec<&str> {
     const PREAMBLE: &str = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n";
     let block = match prompt.strip_prefix(PREAMBLE) {
@@ -127,12 +130,13 @@ fn notification_ends(prompt: &str) -> Vec<&str> {
     };
     let mut ends = Vec::new();
     let mut at = 0;
-    let mut field: Option<&str> = None;
+    // The open field's name, and how many lines opening that name it is deep.
+    let mut field: Option<(&str, usize)> = None;
     for (i, line) in body.split_inclusive('\n').enumerate() {
         at += line.len();
         let line = line.trim_end_matches('\n');
         if line == CLOSE || (i == 0 && is_one_line_block(line)) {
-            let quoted = field == Some("result");
+            let quoted = field.is_some_and(|(name, _)| name == "result");
             if quoted && !ends.is_empty() {
                 break;
             }
@@ -143,9 +147,12 @@ fn notification_ends(prompt: &str) -> Vec<&str> {
             continue;
         }
         field = match field {
-            Some(name) if line.contains(&format!("</{name}>")) => None,
-            Some(name) => Some(name),
-            None => opened_field(line),
+            Some((name, depth)) if opened_field(line) == Some(name) => Some((name, depth + 1)),
+            Some((name, depth)) if line.contains(&format!("</{name}>")) => {
+                (depth > 1).then_some((name, depth - 1))
+            }
+            Some(open) => Some(open),
+            None => opened_field(line).map(|name| (name, 1)),
         };
     }
     // The latest end first, so the stack in `is_background_event` tries the earliest first.
@@ -171,7 +178,8 @@ fn opened_field(line: &str) -> Option<&str> {
 }
 
 /// Whether `line`, the rest of an opening `<task-notification>` line, is the
-/// rest of a one-line block: only `<name>…</name>` fields, then the closing tag.
+/// rest of a one-line block: only `<name>…</name>` fields, then the closing
+/// tag. A field may hold anything but that closing tag.
 fn is_one_line_block(line: &str) -> bool {
     let mut rest = line.trim_start();
     while rest != CLOSE {
@@ -182,7 +190,7 @@ fn is_one_line_block(line: &str) -> bool {
         let Some(end) = rest.find(&close) else {
             return false;
         };
-        if rest[name.len() + 2..end].contains('<') {
+        if rest[name.len() + 2..end].contains(CLOSE) {
             return false;
         }
         rest = rest[end + close.len()..].trim_start();
@@ -684,6 +692,20 @@ pub(crate) mod tests {
         assert!(!is_background_event(
             "<task-notification><status>failed</status> use postgres</task-notification>"
         ));
+        assert!(!is_background_event(
+            "<task-notification><a>x </task-notification> use postgres </a></task-notification>"
+        ));
+    }
+
+    #[test]
+    fn a_one_line_block_may_nest_fields_and_quote_a_bare_angle_bracket() {
+        for block in [
+            "<task-notification><task-id>x</task-id><usage><n>1</n></usage></task-notification>",
+            "<task-notification><summary>ran grep '<a' f</summary></task-notification>",
+        ] {
+            assert!(is_background_event(block));
+            assert!(!is_background_event(&format!("{block} use postgres")));
+        }
     }
 
     #[test]
@@ -721,6 +743,13 @@ pub(crate) mod tests {
         let unclosed = "<task-notification>\n<result>x\n</task-notification>";
         assert!(!is_background_event(&format!(
             "{unclosed}\n\nuse postgres\n\n{block}"
+        )));
+        let quoting_a_whole_notification = "<task-notification>\n<result>\nThe log:\n\
+            <task-notification>\n<result>\nx\n</result>\n</task-notification>\nend\n\
+            </result>\n</task-notification>";
+        assert!(is_background_event(quoting_a_whole_notification));
+        assert!(!is_background_event(&format!(
+            "{quoting_a_whole_notification}\nuse postgres"
         )));
         let many = "<task-notification>\n</task-notification>\n".repeat(60);
         assert!(!is_background_event(&format!("{many}use postgres")));
