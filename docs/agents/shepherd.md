@@ -205,7 +205,7 @@ points at it. A restart re-renders the prompt file, so then have the lead
 restart onto it:
 
 ```bash
-loopherd tell lead-loopherd-cards "Your prompt file changed: stop every background shell and Monitor you started, write your handoff, report --kind handoff, then run loopherd restart --self."
+loopherd tell lead-loopherd-cards "Your prompt file changed: at your next wake with no gate or reviewer running, stop every background shell and Monitor you started, write your handoff, report --kind handoff, then run loopherd restart --self."
 ```
 
 For an unled herd, close out either way below; feed's `after_merge` and
@@ -235,8 +235,9 @@ Check grill-<n>'s row in `loopherd status` on each watch wake until one of
 these closes it out. This fallback is best-effort in a led herd: your watch
 runs no member checks there (D72) and a reaped grill's `gone` prints
 nothing, so you see it only on your next wake for anything else, at the
-latest your watch's `--timeout 3600` exit, about an hour after the merge,
-unless the human reports it first. Neither path needs the tab ID: the reap finds grill-<n>'s tab from its record.
+latest your watch's `--timeout 3600` exit, about an hour after the lead's
+reap (up to two after the merge if the lead found it by heartbeat), unless
+the human reports it first. Neither path needs the tab ID: the reap finds grill-<n>'s tab from its record.
 If the PR reads anything but MERGED, close nothing out.
 
 Closing a grill tab by hand (`herdr tab close`) while the human is in it
