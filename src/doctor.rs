@@ -264,20 +264,23 @@ fn lead_named_member_files(
                     format!("delete it, then quit lead {name}'s Claude and run loopherd revive --name {name}"),
                 )),
                 Some(record) if !record.retired && record.may_be_lead() => None,
-                Some(record) if !record.retired => Some(check(
+                Some(_) => Some(check(
                     format!(
                         "{} is worker {name}'s kept record, under a lead's name",
                         file.display()
                     ),
-                    format!("quit its Claude and run loopherd retire {name}"),
+                    format!("quit its Claude if it still runs, then run loopherd retire {name}"),
                 )),
-                _ => Some(check(
+                None => Some(check(
                     format!(
                         "{} keeps a worker under the lead name {name}, and the ledger holds no \
-                         unretired member {name}, so it is stale",
+                         member {name}, so it is stale",
                         file.display()
                     ),
-                    format!("delete it once no worker named {name} runs"),
+                    format!(
+                        "once no worker named {name} runs, delete it and the {name}.json and \
+                         {name}.mcp.json beside it"
+                    ),
                 )),
             }
         })
@@ -3825,23 +3828,24 @@ mod tests {
     #[test]
     fn a_worker_record_kept_under_a_lead_name_the_ledger_lacks_is_called_stale() {
         let stale = "warning sandbox lead-foo: <kept> keeps a worker under the lead name \
-                     lead-foo, and the ledger holds no unretired member lead-foo, so it is \
-                     stale; fix: delete it once no worker named lead-foo runs";
-        let mut retired = member("lead-foo", "h", "w1:p1", None);
-        retired.retired = true;
+                     lead-foo, and the ledger holds no member lead-foo, so it is stale; fix: \
+                     once no worker named lead-foo runs, delete it and the lead-foo.json and \
+                     lead-foo.mcp.json beside it";
 
-        for (lead, record) in [(false, None), (true, None), (false, Some(retired))] {
-            assert_eq!(member_file_warnings("lead-foo", lead, record), [stale]);
+        for lead in [false, true] {
+            assert_eq!(member_file_warnings("lead-foo", lead, None), [stale]);
         }
     }
 
     #[test]
-    fn an_unretired_worker_s_kept_record_under_a_lead_name_names_retire() {
+    fn a_worker_s_kept_record_under_a_lead_name_names_retire_retired_or_not() {
         let retire = "warning sandbox lead-q: <kept> is worker lead-q's kept record, under a \
-                      lead's name; fix: quit its Claude and run loopherd retire lead-q";
+                      lead's name; fix: quit its Claude if it still runs, then run loopherd \
+                      retire lead-q";
 
-        for lead in [false, true] {
-            let worker = member("lead-q", "h", "w1:p1", None);
+        for (lead, retired) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut worker = member("lead-q", "h", "w1:p1", None);
+            worker.retired = retired;
             assert_eq!(member_file_warnings("lead-q", lead, Some(worker)), [retire]);
         }
     }
@@ -3869,7 +3873,7 @@ mod tests {
                  would resume as lead lead-x from the kept lead-x.lead.json; fix: quit its \
                  Claude, run loopherd retire lead-x, and start it again under another name",
                 "warning sandbox lead-x: <kept> is worker lead-x's kept record, under a lead's \
-                 name; fix: quit its Claude and run loopherd retire lead-x",
+                 name; fix: quit its Claude if it still runs, then run loopherd retire lead-x",
             ]
         );
     }
