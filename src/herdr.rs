@@ -1306,4 +1306,15 @@ mod tests {
 
         assert_eq!(herdr.focused_pane().unwrap(), Some(target));
     }
+
+    #[test]
+    fn a_swap_fails_while_the_server_is_down() {
+        let (herdr, pane, target) = two_tabs();
+        herdr.set_unreachable(true);
+
+        let err = herdr.swap_into(&pane, &target).unwrap_err();
+
+        assert!(format!("{err:#}").contains("not running"), "{err:#}");
+        assert_eq!(herdr.mutations(), 0);
+    }
 }

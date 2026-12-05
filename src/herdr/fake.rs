@@ -935,6 +935,9 @@ impl Herdr for FakeHerdr {
 
     fn swap_into(&self, _pane_id: &str, _target: &str) -> Result<()> {
         self.called();
+        if self.is_down() {
+            bail!("herdr server not running");
+        }
         if self.fail_swap {
             bail!("herdr pane swap left them in place (not_found)");
         }
