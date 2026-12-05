@@ -1,6 +1,6 @@
 //! Git worktrees for spawned agents.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -727,29 +727,84 @@ fn untracked_in_the_way(repo: &Path, path: &Path, rev: &str) -> Result<Option<(S
         &["ls-files", "-z", "--others", "--exclude-standard"],
     )?;
     let tree = git_at(repo, path, &["ls-tree", "-r", "-z", rev])?;
-    // A submodule's path holds its own checkout, which git leaves alone.
-    let tracked: BTreeSet<&str> = tree
+    let tracked: BTreeMap<&str, bool> = tree
         .split('\0')
         .filter_map(|entry| entry.split_once('\t'))
-        .filter(|(meta, _)| !meta.starts_with("160000 "))
-        .map(|(_, path)| path)
+        .map(|(meta, path)| (path, meta.starts_with("160000 ")))
         .collect();
-    for file in untracked.split('\0').filter(|p| !p.is_empty()) {
+    let cone = sparse_cone(repo, path, tracked.keys().copied())?;
+    for listed in untracked.split('\0').filter(|p| !p.is_empty()) {
+        // An untracked nested repository is listed as its directory.
+        let file = listed.trim_end_matches('/');
+        let is_dir = file.len() < listed.len();
+        // A submodule's path holds its own checkout, so git keeps files inside it.
         let itself_or_a_parent = Path::new(file)
             .ancestors()
             .filter_map(Path::to_str)
-            .find(|p| tracked.contains(p));
+            .find(|p| match tracked.get(p) {
+                Some(&gitlink) => !gitlink || (*p == file && !is_dir),
+                None => false,
+            });
         if let Some(tracked) = itself_or_a_parent {
             return Ok(Some((file.to_string(), tracked.to_string())));
         }
+        // git doesn't write a path outside the sparse cone, but anything at
+        // it, even through a nested repo or a symlinked directory, would still
+        // show as a tracked change; only a regular file holds nothing there.
+        let regular_file =
+            !is_dir && std::fs::symlink_metadata(path.join(file)).is_ok_and(|meta| meta.is_file());
+        let cone = cone.as_ref().filter(|_| regular_file);
         let dir = format!("{file}/");
-        if let Some(inside) = tracked.range(dir.as_str()..).next()
-            && inside.starts_with(&dir)
-        {
+        let inside = tracked
+            .range(dir.as_str()..)
+            .map(|(path, _)| *path)
+            .take_while(|path| path.starts_with(&dir))
+            .find(|path| cone.is_none_or(|cone| cone.contains(*path)));
+        if let Some(inside) = inside {
             return Ok(Some((file.to_string(), inside.to_string())));
         }
     }
     Ok(None)
+}
+
+/// Those of `paths` the sparse checkout at `path` writes, or `None` when it
+/// isn't sparse or git can't say, so every path counts.
+fn sparse_cone<'a>(
+    repo: &Path,
+    path: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<Option<BTreeSet<String>>> {
+    let sparse = git_command(repo, path)?
+        .args(["config", "--bool", "core.sparseCheckout"])
+        .output()
+        .context("run git")?;
+    if String::from_utf8_lossy(&sparse.stdout).trim() != "true" {
+        return Ok(None);
+    }
+    let mut check = git_command(repo, path)?
+        .args(["sparse-checkout", "check-rules", "-z"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("run git")?;
+    let input: Vec<u8> = paths.flat_map(|p| p.bytes().chain([0])).collect();
+    let mut stdin = check.stdin.take().context("git stdin")?;
+    let writer = std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &input));
+    let out = check.wait_with_output().context("run git")?;
+    let written = writer.join().expect("stdin writer panicked");
+    // git before 2.41 has no check-rules, and it fails without a patterns file.
+    if !out.status.success() {
+        return Ok(None);
+    }
+    written.context("write to git")?;
+    Ok(Some(
+        String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect(),
+    ))
 }
 
 /// Turns off the hooks in the shared `.git`, which a lead can write.
@@ -2025,23 +2080,189 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_detached_worktree_with_an_untracked_nested_repo_origin_now_tracks_is_refused() {
+        for tracked in ["nested", "nested/x"] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+            let start = head(&wt);
+            git_in(&wt, &["init", "--quiet", "nested"]);
+            std::fs::write(wt.join("nested/mine"), "mine").unwrap();
+            land_tracked_file(root.path(), &repo, tracked);
+
+            let err = ensure_detached_worktree(&repo, "groom-h").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{} has untracked file nested where origin/main tracks {tracked}; \
+                     save or remove it, or remove the worktree, so it can start at origin/main",
+                    wt.display()
+                )
+            );
+            assert_eq!(head(&wt), start);
+        }
+    }
+
+    /// Lands a commit on origin's `main` with a submodule at `path`, returning it.
+    fn land_gitlink(root: &Path, repo: &Path, path: &str) -> String {
+        let feat = ensure_worktree(repo, "feat/sub").unwrap();
+        let gitlink = format!("160000,{},{path}", head(&feat));
+        git_in(&feat, &["update-index", "--add", "--cacheinfo", &gitlink]);
+        commit(&feat, "add a submodule");
+        push_head(&feat, "feat/sub");
+        merge_on_origin(root, "feat/sub");
+        head(&feat)
+    }
+
+    #[test]
+    fn a_reused_detached_worktree_with_an_untracked_file_where_origin_now_has_a_submodule_is_refused()
+     {
+        for (untracked, gitlink) in [("sub", "sub"), ("a", "a/sub")] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+            let start = head(&wt);
+            std::fs::write(wt.join(untracked), "mine").unwrap();
+            land_gitlink(root.path(), &repo, gitlink);
+
+            let err = ensure_detached_worktree(&repo, "groom-h").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{} has untracked file {untracked} where origin/main tracks {gitlink}; \
+                     save or remove it, or remove the worktree, so it can start at origin/main",
+                    wt.display()
+                )
+            );
+            assert_eq!(head(&wt), start);
+        }
+    }
+
+    #[test]
     fn a_reused_detached_worktree_moves_with_untracked_files_where_origin_now_has_a_submodule() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
         let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
         std::fs::create_dir_all(wt.join("sub")).unwrap();
         std::fs::write(wt.join("sub/x"), "mine").unwrap();
-        let feat = ensure_worktree(&repo, "feat/sub").unwrap();
-        let gitlink = format!("160000,{},sub", head(&feat));
-        git_in(&feat, &["update-index", "--add", "--cacheinfo", &gitlink]);
-        commit(&feat, "add a submodule");
-        push_head(&feat, "feat/sub");
-        merge_on_origin(root.path(), "feat/sub");
+        let landed = land_gitlink(root.path(), &repo, "sub");
 
         ensure_detached_worktree(&repo, "groom-h").unwrap();
 
-        assert_eq!(head(&wt), head(&feat));
+        assert_eq!(head(&wt), landed);
         assert_eq!(std::fs::read_to_string(wt.join("sub/x")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_reused_detached_worktree_moves_with_an_untracked_nested_repo_where_origin_now_has_a_submodule()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+        git_in(&wt, &["init", "--quiet", "sub"]);
+        std::fs::write(wt.join("sub/x"), "mine").unwrap();
+        let landed = land_gitlink(root.path(), &repo, "sub");
+
+        ensure_detached_worktree(&repo, "groom-h").unwrap();
+
+        assert_eq!(head(&wt), landed);
+        assert_eq!(std::fs::read_to_string(wt.join("sub/x")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_reused_sparse_detached_worktree_moves_with_an_untracked_file_where_origin_now_tracks_files_beneath_it_outside_its_cone()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+        git_in(&wt, &["sparse-checkout", "set", "keep"]);
+        std::fs::write(wt.join("out"), "mine").unwrap();
+        land_tracked_file(root.path(), &repo, "out/x");
+        let landed = head(&ensure_worktree(&repo, "feat/file").unwrap());
+
+        ensure_detached_worktree(&repo, "groom-h").unwrap();
+
+        assert_eq!(head(&wt), landed);
+        assert_eq!(std::fs::read_to_string(wt.join("out")).unwrap(), "mine");
+        assert_eq!(
+            git_at(
+                &repo,
+                &wt,
+                &["status", "--porcelain", "--untracked-files=no"]
+            )
+            .unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_reused_sparse_detached_worktree_with_a_nested_repo_or_dir_symlink_where_origin_now_tracks_files_beneath_it_outside_its_cone_is_refused()
+     {
+        let nested_repo = |wt: &Path| {
+            git_in(wt, &["init", "--quiet", "out"]);
+            std::fs::write(wt.join("out/x"), "mine").unwrap();
+        };
+        let dir_symlink = |wt: &Path| {
+            std::fs::create_dir_all(wt.join("elsewhere")).unwrap();
+            std::fs::write(wt.join("elsewhere/x"), "mine").unwrap();
+            std::os::unix::fs::symlink("elsewhere", wt.join("out")).unwrap();
+        };
+        for make_out in [&nested_repo as &dyn Fn(&Path), &dir_symlink] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+            let start = head(&wt);
+            git_in(&wt, &["sparse-checkout", "set", "keep"]);
+            make_out(&wt);
+            land_tracked_file(root.path(), &repo, "out/x");
+
+            let err = ensure_detached_worktree(&repo, "groom-h").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{} has untracked file out where origin/main tracks out/x; \
+                     save or remove it, or remove the worktree, so it can start at origin/main",
+                    wt.display()
+                )
+            );
+            assert_eq!(head(&wt), start);
+        }
+    }
+
+    #[test]
+    fn a_reused_sparse_detached_worktree_with_an_untracked_file_origin_now_tracks_is_refused_in_or_outside_its_cone()
+     {
+        for (untracked, tracked) in [
+            ("keep/x", "keep/x"),
+            ("keep", "keep/x"),
+            ("out/x", "out/x"),
+            ("out/x/y", "out/x"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+            let start = head(&wt);
+            git_in(&wt, &["sparse-checkout", "set", "keep"]);
+            let mine = wt.join(untracked);
+            std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+            std::fs::write(&mine, "mine").unwrap();
+            land_tracked_file(root.path(), &repo, tracked);
+
+            let err = ensure_detached_worktree(&repo, "groom-h").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{} has untracked file {untracked} where origin/main tracks {tracked}; \
+                     save or remove it, or remove the worktree, so it can start at origin/main",
+                    wt.display()
+                )
+            );
+            assert_eq!(head(&wt), start);
+        }
     }
 
     #[test]
