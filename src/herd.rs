@@ -1668,12 +1668,28 @@ impl HerdFile {
 }
 
 /// How long `herd`'s members may sit parked before a watch says they stalled,
-/// read even while an unrelated value in its file is invalid.
-pub fn stalled_after(paths: &Paths, herd: &str) -> Result<Duration> {
-    let file = load_unchecked(paths, herd)?;
-    file.check_stalled_after()
-        .with_context(|| format!("herd {herd}"))?;
-    Ok(file.stalled_after())
+/// read even while an unrelated value in its file is invalid. A herd without a
+/// file gets the default; one whose file can't give it, the default and why.
+pub fn stalled_after(paths: &Paths, herd: &str) -> (Duration, Option<String>) {
+    let read = || -> Result<Option<Duration>> {
+        if !file_of(&paths.herds, herd)?.exists() {
+            return Ok(None);
+        }
+        let file = load_unchecked(paths, herd)?;
+        file.check_stalled_after()?;
+        Ok(Some(file.stalled_after()))
+    };
+    let default = crate::stall::DEFAULT_AFTER;
+    match read() {
+        Ok(after) => (after.unwrap_or(default), None),
+        Err(e) => {
+            let minutes = default.as_secs() / 60;
+            let why = format!(
+                "warning: {herd}'s stalled_after is unreadable, using the default {minutes}m: {e:#}"
+            );
+            (default, Some(why))
+        }
+    }
 }
 
 impl QueueFile {
@@ -3224,13 +3240,39 @@ args = ["--model", "opus"]
 
         assert!(load(&config.paths().herds, "a").is_err());
         assert_eq!(
-            stalled_after(&config.paths(), "a").unwrap(),
-            Duration::from_secs(5 * 60)
+            stalled_after(&config.paths(), "a"),
+            (Duration::from_secs(5 * 60), None)
         );
-        let below = stalled_after(&config.paths(), "b").unwrap_err();
+        let (after, why) = stalled_after(&config.paths(), "b");
+        assert_eq!(after, crate::stall::DEFAULT_AFTER);
+        let why = why.unwrap();
         assert!(
-            format!("{below:#}").contains("at least 1 minute"),
-            "{below:#}"
+            why.starts_with("warning: b's stalled_after is unreadable, using the default 30m: ")
+        );
+        assert!(why.contains("at least 1 minute"), "{why}");
+    }
+
+    #[test]
+    fn stalled_after_says_why_a_structural_error_falls_back_but_not_a_missing_file() {
+        let config = Config::with(&[
+            (
+                "typo",
+                "repo = \"/r\"\nstalled_after = 5\nafter_merg = \"x\"\n",
+            ),
+            ("typed", "repo = \"/r\"\nstalled_after = \"5\"\n"),
+        ]);
+
+        for herd in ["typo", "typed"] {
+            let (after, why) = stalled_after(&config.paths(), herd);
+            assert_eq!(after, crate::stall::DEFAULT_AFTER);
+            let why = why.unwrap();
+            let start =
+                format!("warning: {herd}'s stalled_after is unreadable, using the default 30m: ");
+            assert!(why.starts_with(&start), "{why}");
+        }
+        assert_eq!(
+            stalled_after(&config.paths(), "gone"),
+            (crate::stall::DEFAULT_AFTER, None)
         );
     }
 
