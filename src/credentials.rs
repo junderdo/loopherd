@@ -337,15 +337,17 @@ pub fn human_credentials(
 
 /// The file a `store --file <path>` credential helper keeps tokens in.
 fn store_file(home: &Path, helper: &str) -> Option<PathBuf> {
-    // git runs a helper through sh: a bare name as `git credential-<name>`, a `!` one as is.
+    // git runs a helper through sh: a `!` one or an absolute path as is, a bare
+    // name as `git credential-<name>`.
     let shell = helper.strip_prefix('!');
     let words = shell_words(shell.unwrap_or(helper), home);
     let mut words = words.iter().map(String::as_str);
     let program = words.next()?;
     let program_name = Path::new(program).file_name();
-    let store = match (shell, program) {
-        (None, "store") => true,
-        (Some(_), _) if program_name == Some("git".as_ref()) => words.next()? == "credential-store",
+    let as_written = shell.is_some() || Path::new(program).is_absolute();
+    let store = match (as_written, program) {
+        (false, "store") => true,
+        (true, _) if program_name == Some("git".as_ref()) => words.next()? == "credential-store",
         _ => program_name == Some("git-credential-store".as_ref()),
     };
     if !store {
@@ -664,6 +666,9 @@ store --file=$HOMEDIR/other-variable
 !/usr/bin/git credential-store --file=/srv/bang-git-by-path
 !/usr/bin/git config --file=/srv/by-path-not-a-store
 !/usr/bin/gitk credential-store --file=/srv/not-git
+/usr/bin/git credential-store --file=/srv/git-by-path
+/usr/bin/git config --file=/srv/git-by-path-not-a-store
+git credential-store --file=/srv/git-gets-credential-prefixed
 credential-store --file=/srv/not-git-credential-store
 ";
 
@@ -682,6 +687,7 @@ credential-store --file=/srv/not-git-credential-store
                 (PathBuf::from("/srv/bang-git"), false),
                 (PathBuf::from("/srv/bang-dashed"), false),
                 (PathBuf::from("/srv/bang-git-by-path"), false),
+                (PathBuf::from("/srv/git-by-path"), false),
             ]
         );
     }
