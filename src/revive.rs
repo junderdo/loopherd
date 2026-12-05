@@ -463,8 +463,8 @@ fn rearm_lead(
             Ok(Holder::Stale(pid)) => match end_watch(procs, req, name, pid) {
                 Ok(signalled) => {
                     stale = signalled.then_some(pid);
-                    // A fresh watch may have taken the lock it left.
-                    watching = running();
+                    // Only a writer the listing names is a fresh watch; a probe isn't.
+                    watching = Ok(lock_holder(procs, &req.reports_dir, name).is_some());
                 }
                 Err(error) => watching = Err(error),
             },
@@ -554,8 +554,8 @@ fn lock_holder(procs: &dyn Procs, dir: &Path, lead: &str) -> Option<u32> {
 
 const STALE_WATCH_EXIT: Duration = Duration::from_secs(5);
 
-/// SIGTERMs `pid` if it still holds `lead`'s lock, and waits for it to stop
-/// holding it; whether it sent the signal.
+/// SIGTERMs `pid` if it still holds `lead`'s lock, and waits until the lock
+/// is free or another writer holds it; whether it sent the signal.
 fn end_watch(procs: &dyn Procs, req: &ReviveRequest, lead: &str, pid: u32) -> Result<bool> {
     let running = || crate::watch::lead_watch_running(&req.reports_dir, lead);
     if lock_holder(procs, &req.reports_dir, lead) != Some(pid) {
@@ -566,7 +566,11 @@ fn end_watch(procs: &dyn Procs, req: &ReviveRequest, lead: &str, pid: u32) -> Re
     }
     (req.terminate)(pid).with_context(|| format!("can't end stale watch pid {pid}"))?;
     let deadline = Instant::now() + STALE_WATCH_EXIT;
-    while lock_holder(procs, &req.reports_dir, lead) == Some(pid) {
+    // An exiting pid can drop out of the listing before its flock goes.
+    while match lock_holder(procs, &req.reports_dir, lead) {
+        Some(holder) => holder == pid,
+        None => running()?,
+    } {
         if Instant::now() >= deadline {
             bail!(
                 "stale watch pid {pid} still holds its lock {} after SIGTERM",
@@ -2729,6 +2733,47 @@ mod tests {
         terminate_watch(pid)?;
         hold_as(path, 5000);
         Ok(())
+    }
+
+    /// Ends watch `pid` so the lock listing loses it at once while its flock
+    /// stays held a moment longer, as an exiting process's does.
+    fn terminate_slowly(pid: u32) -> Result<()> {
+        TERMINATED.with_borrow_mut(|t| t.push(pid));
+        let (_, _, lock) = WATCHES.with_borrow_mut(|w| {
+            let at = w.iter().position(|(held, ..)| *held == pid).unwrap();
+            w.remove(at)
+        });
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(lock);
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_watch_still_holding_its_lock_unlisted_is_waited_out_then_re_armed() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            reports_dir: state.path().into(),
+            terminate: terminate_slowly,
+            ..request()
+        };
+        let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; prompted to re-arm its watch)",
+                0
+            )
+        );
+        assert_eq!(herdr.prompts(), rearmed("lead-h"));
     }
 
     #[test]
