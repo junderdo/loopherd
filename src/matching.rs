@@ -1,8 +1,34 @@
 //! Which live herdr agent is a ledger entry's, by retire `--close`'s rules:
-//! its name first, then its recorded pane running its own Claude session.
+//! its name first, then its recorded pane running its own Claude session, a
+//! session Claude continued counting as the one it continued in.
 
-use crate::herdr::Agent;
+use crate::herdr::{Agent, Herdr};
 use crate::ledger::AgentRecord;
+
+/// Gives each agent under a name or in a pane `records` holds the session
+/// Claude continued its own in, unless an entry already records its own.
+/// Strays keep theirs unread, since following a session reads its transcript.
+pub fn follow_continued<'a>(
+    herdr: &dyn Herdr,
+    agents: &mut [Agent],
+    records: impl IntoIterator<Item = &'a AgentRecord>,
+) {
+    let records: Vec<&AgentRecord> = records.into_iter().collect();
+    for agent in agents {
+        let Some(session) = &agent.session_id else {
+            continue;
+        };
+        let held = records
+            .iter()
+            .any(|r| r.session_id.as_ref() == Some(session));
+        let candidate = records
+            .iter()
+            .any(|r| r.pane_id == agent.pane_id || agent.name.as_deref() == Some(r.name.as_str()));
+        if candidate && !held {
+            agent.session_id = Some(herdr.live_session(session));
+        }
+    }
+}
 
 /// The entry's live agent, if any.
 pub fn live_agent<'a>(record: &AgentRecord, agents: &'a [Agent]) -> Option<&'a Agent> {

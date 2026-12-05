@@ -83,7 +83,10 @@ fn read_with(
         entries.retain(|_, r| r.herd.as_deref() == Some(herd));
     }
     let (agents, malformed, problem, code) = match herdr.agents() {
-        Ok(agents) => (Some(agents), false, None, 0),
+        Ok(mut agents) => {
+            crate::matching::follow_continued(herdr, &mut agents, entries.values());
+            (Some(agents), false, None, 0)
+        }
         Err(e) if e.downcast_ref::<MalformedReply>().is_some() => (
             None,
             true,
@@ -2340,5 +2343,31 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         assert_eq!(full.branch.as_deref(), Some("main"));
         assert_eq!(statuses.branch, None);
         assert_eq!(statuses.status, AgentStatus::Working);
+    }
+
+    /// Whether `grill`, recorded in session `new`, reads gone while herdr
+    /// lists its agent under `listed`, Claude having continued `old` in `new`.
+    fn gone_listed_under(listed: &str) -> bool {
+        let mut ledger = MemLedger::default();
+        let mut e = entry("grill", None, "grill");
+        e.session_id = Some("new".into());
+        ledger.0.insert(e.name.clone(), e);
+        let mut live = agent(Some("grill"), "w1:pgrill", AgentStatus::Idle);
+        live.session_id = Some(listed.into());
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(live)
+            .with_continuation("old", "new");
+        let read = read_statuses(&herdr, &ledger, Options::default()).unwrap();
+        read.view.ungrouped[0].gone
+    }
+
+    #[test]
+    fn a_member_whose_session_continued_from_the_one_herdr_lists_is_live() {
+        assert!(!gone_listed_under("old"));
+    }
+
+    #[test]
+    fn a_member_whose_pane_runs_an_unrelated_session_is_gone() {
+        assert!(gone_listed_under("other"));
     }
 }

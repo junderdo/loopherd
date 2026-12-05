@@ -196,6 +196,9 @@ pub trait Herdr {
     fn socket(&self) -> Option<PathBuf>;
     /// The server as `herdr status server` reports it, giving up after `timeout`.
     fn server(&self, timeout: Duration) -> Result<Server>;
+    /// The session Claude's `session` lives on in: herdr goes on listing an
+    /// agent under the session Claude continued from.
+    fn live_session(&self, session: &str) -> String;
 }
 
 /// Where a plugin pane opens.
@@ -1152,6 +1155,13 @@ impl Herdr for CliHerdr {
                 version: p.version,
                 linked: (p.source.kind == "local").then_some(p.plugin_root),
             }))
+    }
+
+    fn live_session(&self, session: &str) -> String {
+        match crate::install_hook::claude_dir() {
+            Ok(dir) => crate::continuation::live_session(&dir, session),
+            Err(_) => session.to_string(),
+        }
     }
 
     fn socket(&self) -> Option<PathBuf> {

@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow};
 
 use crate::herdr::Herdr;
 use crate::ledger::Ledger;
-use crate::matching::live_agent;
+use crate::matching::{follow_continued, live_agent};
 
 /// How many lines `loopherd read` gives unless asked for more.
 pub const DEFAULT_LINES: usize = 40;
@@ -19,7 +19,8 @@ pub fn read(herdr: &dyn Herdr, ledger: &dyn Ledger, name: &str, lines: usize) ->
         .entries()?
         .remove(name)
         .ok_or_else(|| anyhow!("no member is named {name}"))?;
-    let agents = herdr.agents()?;
+    let mut agents = herdr.agents()?;
+    follow_continued(herdr, &mut agents, [&record]);
     let agent =
         live_agent(&record, &agents).ok_or_else(|| anyhow!("no live agent matches {name}"))?;
     herdr.recent_text(&agent.pane_id, lines.clamp(1, MAX_READ_LINES))
@@ -72,5 +73,17 @@ mod tests {
             let err = read(&herdr, &ledger, name, 40).unwrap_err();
             assert_eq!(format!("{err:#}"), why);
         }
+    }
+
+    #[test]
+    fn reads_a_member_whose_session_continued_from_the_one_herdr_lists() {
+        let herdr = FakeHerdr::new(&[])
+            .with_live_agent(Some("lh-1"), Some("old"), "w9:p9")
+            .with_continuation("old", "new");
+        herdr.set_screen("w9:p9", "hello\n");
+        let mut ledger = ledger(&["lh-1"]);
+        ledger.0.get_mut("lh-1").unwrap().session_id = Some("new".into());
+
+        assert_eq!(read(&herdr, &ledger, "lh-1", 1).unwrap(), "hello\n");
     }
 }

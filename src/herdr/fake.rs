@@ -1,6 +1,6 @@
 //! In-memory herdr for tests.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -271,6 +271,8 @@ pub struct FakeHerdr {
     pub server: Option<Server>,
     /// The loopherd plugin; installed, enabled and at the crate's version by default.
     pub loopherd_plugin: Option<Plugin>,
+    /// Sessions Claude continued, each to the one it continued in.
+    pub continued: BTreeMap<String, String>,
     state: Mutex<State>,
 }
 
@@ -316,6 +318,7 @@ impl FakeHerdr {
                 version: env!("CARGO_PKG_VERSION").into(),
                 linked: None,
             }),
+            continued: BTreeMap::new(),
             state: Mutex::default(),
         }
     }
@@ -374,6 +377,12 @@ impl FakeHerdr {
 
     pub fn with_live_agent(self, name: Option<&str>, session: Option<&str>, pane_id: &str) -> Self {
         self.push_agent(name, session, pane_id, false);
+        self
+    }
+
+    /// Claude continued session `from` in `to`.
+    pub fn with_continuation(mut self, from: &str, to: &str) -> Self {
+        self.continued.insert(from.into(), to.into());
         self
     }
 
@@ -698,6 +707,17 @@ impl FakeHerdr {
 }
 
 impl Herdr for FakeHerdr {
+    fn live_session(&self, session: &str) -> String {
+        let mut live = session;
+        for _ in 0..self.continued.len() {
+            match self.continued.get(live) {
+                Some(next) => live = next,
+                None => break,
+            }
+        }
+        live.to_string()
+    }
+
     fn workspaces(&self) -> Result<Vec<Workspace>> {
         self.called();
         if self.is_down() {

@@ -1391,7 +1391,7 @@ fn pane_checks(
     if members.is_empty() {
         return vec![];
     }
-    let agents = match herdr.agents_within(HERDR_TIMEOUT) {
+    let mut agents = match herdr.agents_within(HERDR_TIMEOUT) {
         Ok(Some(agents)) => agents,
         Ok(None) => {
             let detail = format!(
@@ -1408,6 +1408,7 @@ fn pane_checks(
             )];
         }
     };
+    crate::matching::follow_continued(herdr, &mut agents, members.iter().copied());
     let on = here.map_or("herdr's default socket".into(), |s| s.display().to_string());
     let (other, local): (Vec<_>, Vec<_>) =
         members.iter().copied().partition(|r| elsewhere(here, r));
@@ -5128,6 +5129,25 @@ mod tests {
                 0
             )
         );
+    }
+
+    #[test]
+    fn a_member_whose_session_continued_from_the_one_herdr_lists_is_live_and_an_unrelated_one_warns()
+     {
+        let m = machine(&ALL);
+        let herdr = herdr()
+            .with_live_agent(Some("grill"), Some("old"), "w1:p1")
+            .with_live_agent(Some("other"), Some("stranger"), "w1:p2")
+            .with_continuation("old", "new");
+        let mut grill = member("grill", "h", "w1:p1", None);
+        grill.session_id = Some("new".into());
+        let mut other = member("other", "h", "w1:p2", None);
+        other.session_id = Some("new-other".into());
+        m.ledger(&[grill, other]);
+        let lines = text(&m.checks(None, &herdr).unwrap(), true);
+        assert!(!lines.contains("member grill"), "{lines}");
+        assert!(lines.contains("warning member other: "), "{lines}");
+        assert!(lines.contains("ok members: 1 live"), "{lines}");
     }
 
     #[test]
