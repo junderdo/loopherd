@@ -128,7 +128,8 @@ fn lock_id(meta: &std::fs::Metadata) -> String {
 
 /// The holders of `id` in the first two listings in a row that match byte for
 /// byte, or every pid any listing named when none match within
-/// [`PROC_LOCKS_READS`]. Two matching listings can't have both skipped a line.
+/// [`PROC_LOCKS_READS`]. Two matching listings can't have both skipped a line
+/// unless the same drop repeats at the same place.
 #[cfg(target_os = "linux")]
 fn agreed_holders(mut read: impl FnMut() -> io::Result<String>, id: &str) -> io::Result<Vec<u32>> {
     let mut seen = std::collections::BTreeSet::new();
@@ -392,6 +393,21 @@ mod tests {
         let agreed = agreed_holders(serve(reads), "08:20:77");
 
         assert_eq!(agreed.unwrap(), [7, 8]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listings_that_never_match_stop_at_the_read_cap_with_their_union() {
+        let mut made = 0;
+        let read = || {
+            made += 1;
+            Ok(listing(&[made], &[100 + made]))
+        };
+
+        let agreed = agreed_holders(read, "08:20:77");
+
+        assert_eq!(agreed.unwrap(), [101, 102, 103, 104, 105]);
+        assert_eq!(made as usize, PROC_LOCKS_READS);
     }
 
     #[cfg(target_os = "linux")]
