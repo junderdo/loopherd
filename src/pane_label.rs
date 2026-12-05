@@ -115,7 +115,7 @@ pub fn is_background_event(prompt: &str) -> bool {
 /// What may follow one `<task-notification>` block at the start of `prompt`:
 /// after its first closing line, or, when that line sat inside a `<result>`
 /// field that could quote a notification, after the next closing line once
-/// the result has closed. A line opening the open field's name again nests in it.
+/// the result has closed.
 fn notification_ends(prompt: &str) -> Vec<&str> {
     const PREAMBLE: &str = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n";
     // Each line Claude's preamble holds opens with one of these.
@@ -144,13 +144,12 @@ fn notification_ends(prompt: &str) -> Vec<&str> {
     };
     let mut ends = Vec::new();
     let mut at = 0;
-    // The open field's name, and how many lines opening that name it is deep.
-    let mut field: Option<(&str, usize)> = None;
+    let mut field: Option<&str> = None;
     for (i, line) in body.split_inclusive('\n').enumerate() {
         at += line.len();
         let line = line.trim_end_matches('\n');
         if line == CLOSE || (i == 0 && is_one_line_block(line)) {
-            let quoted = field.is_some_and(|(name, _)| name == "result");
+            let quoted = field == Some("result");
             if quoted && !ends.is_empty() {
                 break;
             }
@@ -160,13 +159,12 @@ fn notification_ends(prompt: &str) -> Vec<&str> {
             }
             continue;
         }
+        // No nesting, even of the same name: a stray opening line in a result
+        // mustn't keep it open past its own `</result>` and the human's text after.
         field = match field {
-            Some((name, depth)) if opened_field(line) == Some(name) => Some((name, depth + 1)),
-            Some((name, depth)) if line.contains(&format!("</{name}>")) => {
-                (depth > 1).then_some((name, depth - 1))
-            }
-            Some(open) => Some(open),
-            None => opened_field(line).map(|name| (name, 1)),
+            Some(name) if line.contains(&format!("</{name}>")) => None,
+            Some(name) => Some(name),
+            None => opened_field(line),
         };
     }
     // The latest end first, so the stack in `is_background_event` tries the earliest first.
@@ -762,12 +760,37 @@ pub(crate) mod tests {
         let quoting_a_whole_notification = "<task-notification>\n<result>\nThe log:\n\
             <task-notification>\n<result>\nx\n</result>\n</task-notification>\nend\n\
             </result>\n</task-notification>";
-        assert!(is_background_event(quoting_a_whole_notification));
-        assert!(!is_background_event(&format!(
-            "{quoting_a_whole_notification}\nuse postgres"
-        )));
+        assert!(!is_background_event(quoting_a_whole_notification));
         let many = "<task-notification>\n</task-notification>\n".repeat(60);
         assert!(!is_background_event(&format!("{many}use postgres")));
+    }
+
+    #[test]
+    fn a_stray_result_line_in_a_result_does_not_carry_it_past_the_human_s_text() {
+        let stray = "<task-notification>\n<task-id>a</task-id>\n<status>completed</status>\n\
+            <result>\nI found this in the log:\n<result>\n(truncated)\n</result>\n</task-notification>";
+        let summary_quotes = "<task-notification>\n<task-id>b</task-id>\n\
+            <summary>Agent \"fix </result> parsing\" completed</summary>\n\
+            <status>completed</status>\n</task-notification>";
+        let result_quotes = "<task-notification>\n<task-id>b</task-id>\n<status>completed</status>\n\
+            <result>\nfixed </result> parsing\n</result>\n</task-notification>";
+        let plain = "<task-notification>\n<task-id>b</task-id>\n<status>completed</status>\n</task-notification>";
+        let preamble = "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event.\n\n";
+        let handback = "Another Claude session sent a message:\n<agent-message from=\"a1\">\n\
+            [Subagent hand-back] The report follows:\n  fixed </result> parsing\n</agent-message>\n\n\
+            That \"other Claude session\" is an agent working inside this same session, so this was not typed by your user.";
+
+        for prompt in [
+            format!("{stray}\nuse postgres"),
+            format!("{stray}\nuse postgres\n\n{summary_quotes}"),
+            format!("{stray}\nuse postgres\n\n{result_quotes}"),
+            format!("{stray}\nwhy the stray </result>?\n\n{plain}"),
+            format!("{stray}\nuse postgres\n\n{preamble}{summary_quotes}"),
+            format!("{stray}\nuse postgres\n\n{handback}\n{plain}"),
+        ] {
+            assert!(!is_background_event(&prompt), "{prompt}");
+        }
+        assert!(is_background_event(stray));
     }
 
     #[test]
