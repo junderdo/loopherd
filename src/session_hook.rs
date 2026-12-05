@@ -663,7 +663,7 @@ mod tests {
                 name: &str,
                 at: std::time::SystemTime,
                 resumed: bool,
-            ) -> anyhow::Result<()> {
+            ) -> anyhow::Result<Option<String>> {
                 self.0.started(name, at, resumed)
             }
         }

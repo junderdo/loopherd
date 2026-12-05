@@ -4950,7 +4950,12 @@ mod tests {
         ) -> anyhow::Result<crate::ledger::RemovedHerd> {
             unreachable!()
         }
-        fn started(&mut self, name: &str, at: std::time::SystemTime, resumed: bool) -> Result<()> {
+        fn started(
+            &mut self,
+            name: &str,
+            at: std::time::SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
             self.0.borrow_mut().started(name, at, resumed)
         }
     }

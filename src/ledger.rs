@@ -229,8 +229,9 @@ pub trait Ledger {
         before: &mut dyn FnMut(&[String]) -> Result<()>,
     ) -> Result<RemovedHerd>;
     /// Appends a `start` boundary to `name`'s mailbox; `resumed` when the
-    /// conversation carried over, as on a revive.
-    fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<()>;
+    /// conversation carried over, as on a revive. A warning when the start is
+    /// recorded but an awaiting mark naming `name` couldn't be cleared.
+    fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>>;
     /// Whether this process is refused writing the ledger, as one in a
     /// lead's sandbox is (D97). Takes no lock.
     fn read_only(&self) -> Result<bool> {
@@ -489,10 +490,11 @@ impl Ledger for FileLedger {
         Ok(removed)
     }
 
-    fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<()> {
+    fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
         let reports = self.reports_dir()?;
         report::append(&reports, name, &Entry::new(at, Body::Start { resumed }))?;
-        crate::awaiting::started(&reports, name)
+        Ok(crate::awaiting::started(&reports, name)
+            .map(|e| format!("its awaiting marks weren't all cleared: {e}")))
     }
 }
 
@@ -533,9 +535,9 @@ impl Ledger for MemLedger {
         remove_herd_from(&mut self.0, herd, before)
     }
 
-    fn started(&mut self, name: &str, _at: SystemTime, _resumed: bool) -> Result<()> {
+    fn started(&mut self, name: &str, _at: SystemTime, _resumed: bool) -> Result<Option<String>> {
         self.1.push(name.into());
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -570,7 +572,7 @@ impl Ledger for NoMailbox {
         self.0.remove_herd(herd, before)
     }
 
-    fn started(&mut self, _: &str, _: SystemTime, _resumed: bool) -> Result<()> {
+    fn started(&mut self, _: &str, _: SystemTime, _resumed: bool) -> Result<Option<String>> {
         anyhow::bail!("disk full")
     }
 }
@@ -605,7 +607,7 @@ impl Ledger for NoUpdate {
         self.0.remove_herd(herd, before)
     }
 
-    fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<()> {
+    fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
         self.0.started(name, at, resumed)
     }
 }
@@ -1115,9 +1117,35 @@ mod tests {
         crate::awaiting::mark(&reports, "w1:p2", "lh-2").unwrap();
         let at = humantime::parse_rfc3339("2026-11-02T09:00:00Z").unwrap();
 
-        ledger.started("lh-1", at, true).unwrap();
+        assert_eq!(ledger.started("lh-1", at, true).unwrap(), None);
 
         assert!(!reports.join(".awaiting-w1:p1").exists());
         assert!(reports.join(".awaiting-w1:p2").exists());
+    }
+
+    #[test]
+    fn started_records_the_start_and_warns_of_a_mark_it_can_t_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = FileLedger::new(dir.path().join("loopherd/ledger.json"));
+        let reports = dir.path().join("loopherd/reports");
+        crate::awaiting::mark(&reports, "w1:p1", "lh-1").unwrap();
+        fs::remove_file(reports.join(".awaiting-w1:p1.lock")).unwrap();
+        fs::create_dir(reports.join(".awaiting-w1:p1.lock")).unwrap();
+        let at = humantime::parse_rfc3339("2026-11-02T09:00:00Z").unwrap();
+
+        let warning = ledger.started("lh-1", at, false).unwrap().unwrap();
+
+        assert!(
+            warning.starts_with("its awaiting marks weren't all cleared: "),
+            "{warning}"
+        );
+        let (entries, _) = report::history(&reports, "lh-1").unwrap();
+        assert!(matches!(
+            entries[..],
+            [Entry {
+                body: Body::Start { resumed: false },
+                ..
+            }]
+        ));
     }
 }

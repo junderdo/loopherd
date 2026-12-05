@@ -2530,7 +2530,12 @@ mod tests {
         ) -> anyhow::Result<crate::ledger::RemovedHerd> {
             unreachable!()
         }
-        fn started(&mut self, _: &str, _: std::time::SystemTime, _resumed: bool) -> Result<()> {
+        fn started(
+            &mut self,
+            _: &str,
+            _: std::time::SystemTime,
+            _resumed: bool,
+        ) -> Result<Option<String>> {
             anyhow::bail!("read-only")
         }
     }
