@@ -2507,6 +2507,28 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_whose_session_continued_into_a_background_one_fails_naming_that_one() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([stub("a", cwd.path())]);
+        let req = ReviveRequest {
+            backgrounded: |s| (s == "live").then(|| "9dcf060f".into()),
+            ..request()
+        };
+        let (out, code) = revive(&herdr, &herdr_server(), &mut ledger, &req, &continued)
+            .unwrap()
+            .report();
+        assert_eq!(
+            out,
+            "failed a: start: session live is running in the background as 9dcf060f; \
+             stop it with claude stop 9dcf060f (or claude attach 9dcf060f and quit it), \
+             then run loopherd revive --name a"
+        );
+        assert_eq!(code, 1);
+        assert!(herdr.started().is_empty());
+    }
+
+    #[test]
     fn a_started_lead_whose_pane_shows_a_subagent_view_is_not_prompted() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr();

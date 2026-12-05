@@ -1,6 +1,8 @@
 //! Claude Code sessions moved to the background, which `claude --resume` with
 //! any other args refuses to start while they run.
 
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -12,11 +14,20 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 /// The short id of the running background session that holds `session`, if
 /// `claude agents --json` lists one within [`LIST_TIMEOUT`].
 pub fn backgrounded(session: &str) -> Option<String> {
+    let claude = claude(crate::on_path("claude"), std::env::var_os("HOME"));
     held_by(
-        Command::new("claude").args(["agents", "--json"]),
+        Command::new(claude).args(["agents", "--json"]),
         LIST_TIMEOUT,
         session,
     )
+}
+
+/// The `claude` on PATH, else the native install's: herdr's server, which
+/// runs the startup revive, may not have `~/.local/bin` on its PATH.
+fn claude(on_path: Option<PathBuf>, home: Option<OsString>) -> PathBuf {
+    on_path
+        .or_else(|| home.map(|home| PathBuf::from(home).join(".local/bin/claude")))
+        .unwrap_or_else(|| "claude".into())
 }
 
 /// What `listing` names as holding `session`; nothing when it fails or
@@ -52,6 +63,22 @@ mod tests {
         {"pid": 1, "id": "9dcf060f", "kind": "background", "sessionId": "9dcf060f-e522", "status": "busy", "state": "blocked"},
         {"pid": 2, "kind": "interactive", "sessionId": "f5a85a71-fe24", "status": "idle"}
     ]"#;
+
+    #[test]
+    fn claude_off_path_is_run_from_the_native_install_dir() {
+        assert_eq!(
+            claude(None, Some("/home/u".into())),
+            PathBuf::from("/home/u/.local/bin/claude")
+        );
+    }
+
+    #[test]
+    fn claude_on_path_is_run_from_there() {
+        assert_eq!(
+            claude(Some("/opt/bin/claude".into()), Some("/home/u".into())),
+            PathBuf::from("/opt/bin/claude")
+        );
+    }
 
     #[test]
     fn a_listing_still_running_at_its_deadline_names_nothing() {
