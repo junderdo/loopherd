@@ -4566,14 +4566,14 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    // Status, read tolerantly: a busy socket under full-suite load reads as not blocked.
-    let status = || {
+    // Read tolerantly: a busy socket or a cut-off reply under full-suite load reads as Null.
+    let agent = || {
         let out = dev("herdr").args(["agent", "get", &name]).output().unwrap();
-        if out.status.success() {
-            json(&out)["result"]["agent"]["agent_status"].clone()
-        } else {
-            Value::Null
-        }
+        out.status
+            .success()
+            .then(|| serde_json::from_slice::<Value>(&out.stdout).ok())
+            .flatten()
+            .map_or(Value::Null, |v| v["result"]["agent"].clone())
     };
     // The turn's end, not a guess at its length: a dialog never ends it, so a blocked agent fails now.
     // `no stop (status idle)` with the prompt still in the input box means it was never submitted.
@@ -4583,15 +4583,20 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
         if record["stop"]["at"].is_string() {
             break record;
         }
-        let status = status();
-        if status == "blocked" {
-            // Without herdr's hook, post-turn UI can read as blocked just before the Stop hook writes.
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            let record = shepherd_json(&state);
-            if record["stop"]["at"].is_string() {
-                break record;
+        let mut status = agent()["agent_status"].clone();
+        // Without herdr's hook, post-turn UI can read as blocked just before the Stop hook writes.
+        let grace = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while status == "blocked" {
+            if shepherd_json(&state)["stop"]["at"].is_string() {
+                break;
             }
-            panic!("blocked before its stop:\n{}", screen());
+            assert!(
+                std::time::Instant::now() < grace,
+                "blocked before its stop:\n{}",
+                screen()
+            );
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            status = agent()["agent_status"].clone();
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -4624,11 +4629,10 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
         if attempt == "restarted" {
             break;
         }
-        let agent = herdr_ok(&["agent", "get", &name]);
         assert!(
             std::time::Instant::now() < deadline,
             "no self-restart: {record}\n{}\n{}",
-            agent["result"]["agent"],
+            agent(),
             screen()
         );
         std::thread::sleep(std::time::Duration::from_secs(1));
