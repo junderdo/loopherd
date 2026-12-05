@@ -87,6 +87,8 @@ pub struct Recorded {
     pub used: bool,
     /// `handoffs/shepherd.md` was written after the record, so a `/clear` resumes from it.
     pub handoff_written: bool,
+    /// Why no handoff counts as written, when one was skipped as older than `prev.md`.
+    pub handoff_skipped: Option<String>,
     pub restart: Restart,
 }
 
@@ -157,6 +159,7 @@ pub fn update<T>(
     let mut recorded = Recorded {
         used: record.used,
         handoff_written: handoff_written_after(state, &record.at)?.is_some(),
+        handoff_skipped: handoff::skipped(state, context::SHEPHERD),
         restart: record.restart.clone(),
     };
     let out = change(&mut recorded);

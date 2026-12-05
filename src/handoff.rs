@@ -34,18 +34,32 @@ pub fn find(state: &Path, name: &str) -> Option<PathBuf> {
 /// Why [`find`] gave nothing for `name`, naming a file it skipped as older
 /// than [`prev`] and what to do about it.
 pub fn missing(state: &Path, name: &str) -> String {
-    let prev = prev(state, name);
-    let skipped = modified(&prev).and_then(|read| newer(state, name, |at| at < read));
-    match skipped {
-        Some(file) => format!(
-            "{name}'s handoff {} is older than {}, which it resumed from; rewrite the handoff, \
-             or remove {} if a rewrite is still older (the clock stepped back)",
-            file.display(),
-            prev.display(),
-            prev.display()
-        ),
-        None => format!("{name} has no handoff at {}", path(state, name).display()),
+    skipped(state, name)
+        .unwrap_or_else(|| format!("{name} has no handoff at {}", path(state, name).display()))
+}
+
+/// When [`find`] gives nothing because a file is older than [`prev`], says
+/// so and how to get past it without resuming a stale handoff.
+pub fn skipped(state: &Path, name: &str) -> Option<String> {
+    if find(state, name).is_some() {
+        return None;
     }
+    let prev = prev(state, name);
+    let read = modified(&prev)?;
+    let file = newer(state, name, |at| at < read)?;
+    // A rewrite goes to `path`, so only a flat file could outlive it and win once prev.md is gone.
+    let flat = flat(state, name);
+    let leftover = match modified(&flat) {
+        Some(_) => format!("move {} out of handoffs/, then ", flat.display()),
+        None => String::new(),
+    };
+    Some(format!(
+        "{name}'s handoff {} is older than {}, which it resumed from; rewrite the handoff first, \
+         and only if the rewrite is still older (the clock stepped back), {leftover}remove {}",
+        file.display(),
+        prev.display(),
+        prev.display()
+    ))
 }
 
 /// The newer of [`path`] and [`flat`] whose mtime passes `keep`.
@@ -322,16 +336,45 @@ mod tests {
         set_aside(state, "lh-1", &find(state, "lh-1").unwrap()).unwrap();
 
         assert_eq!(find(state, "lh-1"), None);
+        assert_eq!(
+            missing(state, "lh-1"),
+            format!(
+                "lh-1's handoff {} is older than {}, which it resumed from; rewrite the handoff first, \
+                 and only if the rewrite is still older (the clock stepped back), remove {}",
+                path(state, "lh-1").display(),
+                prev(state, "lh-1").display(),
+                prev(state, "lh-1").display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_skipped_handoff_with_a_flat_leftover_says_to_move_it_before_removing_prev() {
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path();
+        let flat = state.join("handoffs/lh-1.md");
+        written_at(&flat, "stale", "2026-11-20T10:00:00Z");
+        written_at(&path(state, "lh-1"), "resumed", "2026-11-20T11:00:00Z");
+        fs::create_dir_all(state.join("handoffs/lh-1.prev.md/x")).unwrap();
+        set_aside(state, "lh-1", &find(state, "lh-1").unwrap()).unwrap();
+        written_at(&path(state, "lh-1"), "rewrite", "2026-11-20T10:30:00Z");
+
+        assert_eq!(find(state, "lh-1"), None);
         let why = missing(state, "lh-1");
-        let prev = prev(state, "lh-1");
         assert!(
             why.starts_with(&format!(
-                "lh-1's handoff {} is older than {}, which it resumed from; rewrite the handoff",
-                path(state, "lh-1").display(),
-                prev.display()
+                "lh-1's handoff {} is older than",
+                path(state, "lh-1").display()
             )),
             "{why}"
         );
-        assert!(why.contains(&format!("remove {}", prev.display())), "{why}");
+        assert!(
+            why.ends_with(&format!(
+                "(the clock stepped back), move {} out of handoffs/, then remove {}",
+                flat.display(),
+                prev(state, "lh-1").display()
+            )),
+            "{why}"
+        );
     }
 }
