@@ -256,18 +256,7 @@ fn broker_restart_replaces_a_running_broker_with_one_from_this_binary() {
 #[test]
 fn a_reinstall_while_broker_restart_waits_still_leaves_a_broker_serving() {
     let world = World::new();
-    let (started, release) = (
-        world.root.path().join("started"),
-        world.root.path().join("release"),
-    );
-    let herdr = world.root.path().join("bin/herdr");
-    let stub = fs::read_to_string(&herdr).unwrap();
-    let gated = format!(
-        "touch {}; until [ -e {} ]; do sleep 0.02; done; echo served",
-        started.display(),
-        release.display()
-    );
-    executable(&herdr, stub.replace("echo served", &gated));
+    let (started, release) = world.gate_reads();
     let installed = world.root.path().join("install/loopherd");
     let reinstall = || {
         let part = installed.with_extension("part");
@@ -680,7 +669,7 @@ fn a_broker_keeps_its_lock_held_through_the_exec_onto_a_reinstall() {
 }
 
 impl World {
-    /// Makes herdr's `agent read` wait for a `release` file, returning
+    /// Makes herdr's `agent read` wait for a `release` file, or a minute, returning
     /// `(started, release)`: the file it touches on entry, and the one it waits for.
     fn gate_reads(&self) -> (std::path::PathBuf, std::path::PathBuf) {
         let (started, release) = (
@@ -689,10 +678,13 @@ impl World {
         );
         let herdr = self.root.path().join("bin/herdr");
         let stub = fs::read_to_string(&herdr).unwrap();
+        // Bounded, and ended by the tempdir going, so a killed test's broker isn't held serving it.
         let gated = format!(
-            "touch {}; until [ -e {} ]; do sleep 0.02; done; echo served",
+            "touch {}; n=0; until [ -e {} ] || [ ! -d {} ] || [ $n -ge 1200 ]; \
+             do sleep 0.05; n=$((n+1)); done; echo served",
             started.display(),
-            release.display()
+            release.display(),
+            self.root.path().display()
         );
         executable(&herdr, stub.replace("echo served", &gated));
         (started, release)
