@@ -2490,6 +2490,15 @@ fn alive(pid: u32) -> bool {
     pid > 0
         && (unsafe { libc::kill(pid, 0) } == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+        && !zombie(pid)
+}
+
+/// Whether `/proc` shows `pid` exited and waiting to be reaped, which signal 0 can't tell.
+fn zombie(pid: libc::pid_t) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rfind(')')
+            .is_some_and(|end| stat[end + 1..].split_whitespace().next() == Some("Z"))
+    })
 }
 
 fn write_replacing(path: &Path, text: &str) -> Result<()> {

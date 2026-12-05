@@ -256,18 +256,7 @@ fn broker_restart_replaces_a_running_broker_with_one_from_this_binary() {
 #[test]
 fn a_reinstall_while_broker_restart_waits_still_leaves_a_broker_serving() {
     let world = World::new();
-    let (started, release) = (
-        world.root.path().join("started"),
-        world.root.path().join("release"),
-    );
-    let herdr = world.root.path().join("bin/herdr");
-    let stub = fs::read_to_string(&herdr).unwrap();
-    let gated = format!(
-        "touch {}; until [ -e {} ]; do sleep 0.02; done; echo served",
-        started.display(),
-        release.display()
-    );
-    executable(&herdr, stub.replace("echo served", &gated));
+    let (started, release) = world.gate_reads();
     let installed = world.root.path().join("install/loopherd");
     let reinstall = || {
         let part = installed.with_extension("part");
@@ -680,7 +669,7 @@ fn a_broker_keeps_its_lock_held_through_the_exec_onto_a_reinstall() {
 }
 
 impl World {
-    /// Makes herdr's `agent read` wait for a `release` file, returning
+    /// Makes herdr's `agent read` wait for a `release` file, or a minute, returning
     /// `(started, release)`: the file it touches on entry, and the one it waits for.
     fn gate_reads(&self) -> (std::path::PathBuf, std::path::PathBuf) {
         let (started, release) = (
@@ -689,10 +678,13 @@ impl World {
         );
         let herdr = self.root.path().join("bin/herdr");
         let stub = fs::read_to_string(&herdr).unwrap();
+        // Bounded, and ended by the tempdir going, so a killed test's broker isn't held serving it.
         let gated = format!(
-            "touch {}; until [ -e {} ]; do sleep 0.02; done; echo served",
+            "touch {}; n=0; until [ -e {} ] || [ ! -d {} ] || [ $n -ge 1200 ]; \
+             do sleep 0.05; n=$((n+1)); done; echo served",
             started.display(),
-            release.display()
+            release.display(),
+            self.root.path().display()
         );
         executable(&herdr, stub.replace("echo served", &gated));
         (started, release)
@@ -1226,6 +1218,18 @@ impl Leash {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+
+    /// SIGKILLs the leash and leaves it unreaped, as a stopped parent would.
+    fn kill_leaving_a_zombie(&mut self) {
+        let pid = libc::pid_t::try_from(self.0.id()).unwrap();
+        // SAFETY: SIGKILL to a child this test spawned and has not reaped.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        let given_up = Instant::now() + Duration::from_secs(2);
+        while state_and_parent(self.0.id()).is_none_or(|(state, _)| state != "Z") {
+            assert!(Instant::now() < given_up, "the leash never became a zombie");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 impl Drop for Leash {
@@ -1239,14 +1243,6 @@ impl World {
         let mut loopherd = self.loopherd(None, &[]);
         loopherd.env(LEASH_ENV, leash.pid());
         Broker::start(loopherd, &self.config(), "lead-k", "k")
-    }
-
-    fn read_as_lead_in_flight(&self) -> Child {
-        self.loopherd(Some("w1:p1"), &["read", "lh-1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
     }
 
     fn stops_serving_within(&self, within: Duration) -> bool {
@@ -1278,13 +1274,24 @@ fn a_broker_exits_and_frees_its_lock_once_the_process_it_is_leashed_to_is_killed
 }
 
 #[test]
-fn a_request_in_flight_when_the_leash_dies_is_answered_before_the_broker_exits() {
+fn a_broker_exits_once_the_process_it_is_leashed_to_dies_unreaped() {
     let world = World::new();
-    fs::write(world.hold(), "").unwrap();
     let mut leash = Leash::new();
     let mut broker = world.broker_leashed_to(&leash);
-    let in_flight = world.read_as_lead_in_flight();
-    std::thread::sleep(Duration::from_millis(300));
+
+    leash.kill_leaving_a_zombie();
+
+    assert!(broker.wait_exited(Duration::from_secs(2)));
+    assert!(!world.serving());
+}
+
+#[test]
+fn a_request_in_flight_when_the_leash_dies_is_answered_before_the_broker_exits() {
+    let world = World::new();
+    let (started, release) = world.gate_reads();
+    let mut leash = Leash::new();
+    let mut broker = world.broker_leashed_to(&leash);
+    let in_flight = world.read_in_flight(&started);
 
     leash.kill();
     std::thread::sleep(Duration::from_millis(300));
@@ -1292,7 +1299,7 @@ fn a_request_in_flight_when_the_leash_dies_is_answered_before_the_broker_exits()
         !broker.wait_exited(Duration::ZERO),
         "exited with a request in flight"
     );
-    fs::remove_file(world.hold()).unwrap();
+    fs::write(&release, "").unwrap();
 
     let read = wait_with_timeout(in_flight, Duration::from_secs(10));
     assert_eq!(stdout(&read), "served\n");
