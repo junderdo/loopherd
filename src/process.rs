@@ -363,7 +363,36 @@ pub fn claim(
     })
 }
 
+/// Sends SIGTERM to `pid`, refusing where `/proc`'s pids, which name it,
+/// aren't the ones `kill` takes.
 pub fn terminate(pid: u32) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return terminate_with(Path::new("/proc"), pid);
+    #[cfg(not(target_os = "linux"))]
+    return kill(pid);
+}
+
+/// `proc` mounted from another pid namespace, as a sandbox may bind the
+/// host's, numbers its pids differently from `kill`.
+#[cfg(target_os = "linux")]
+fn terminate_with(proc: &Path, pid: u32) -> Result<()> {
+    use anyhow::Context;
+    let link = proc.join("self");
+    let seen = std::fs::read_link(&link)
+        .with_context(|| format!("refusing to signal: can't read {}", link.display()))?;
+    let me = std::process::id();
+    if seen.to_str().and_then(|s| s.parse::<u32>().ok()) != Some(me) {
+        anyhow::bail!(
+            "refusing to signal: {} is pid {}, not this process's {me}, \
+             so its pids are another pid namespace's",
+            link.display(),
+            seen.display()
+        );
+    }
+    kill(pid)
+}
+
+fn kill(pid: u32) -> Result<()> {
     let pid = libc::pid_t::try_from(pid)?;
     // SAFETY: kill takes no pointers.
     if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
@@ -512,6 +541,23 @@ mod tests {
         let writable = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         let _watch = crate::lock::Lock::try_take(writable).unwrap().unwrap();
         assert_eq!(ProcFs.flock_writers(&path), Some(vec![std::process::id()]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminate_refuses_when_proc_belongs_to_another_pid_namespace() {
+        let proc = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("4242", proc.path().join("self")).unwrap();
+        let error = terminate_with(proc.path(), std::process::id()).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "refusing to signal: {}/self is pid 4242, not this process's {}, \
+                 so its pids are another pid namespace's",
+                proc.path().display(),
+                std::process::id()
+            )
+        );
     }
 
     #[test]
