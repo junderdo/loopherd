@@ -4737,7 +4737,8 @@ mod tests {
     fn a_broker_retiring_idle_answers_the_requests_still_waiting_as_retired() {
         let world = World::new();
         world.add(member("lh-1", Some("h")));
-        let serving = world.serve_every(telling_herdr(), Duration::from_secs(1));
+        let ledger = Scripted::new(&world, vec![]);
+        let serving = world.serve_on(telling_herdr(), Duration::from_secs(1), ledger.clone());
         let client = Client {
             answer_within: Some(Duration::from_secs(5)),
             ..world.client()
@@ -4745,8 +4746,11 @@ mod tests {
         // Answered in a round, so the broker now sleeps out its poll.
         assert_eq!(client.call(&tell("lh-1", "hi")).unwrap().2, 0);
 
+        // Paused, so no round that wakes early decides the request before the retirement lands.
+        let paused = ledger.paused.lock().unwrap();
         hand_over(&world, "0-001", &tell("lh-1", "late"));
         world.retire("lead-h");
+        drop(paused);
 
         assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
         assert!(
@@ -4757,11 +4761,13 @@ mod tests {
     type Entries = std::collections::BTreeMap<String, AgentRecord>;
     type NextRead = Box<dyn FnOnce(&FileLedger) -> Result<Entries> + Send>;
 
-    /// The world's ledger, whose reads take the next of `reads` while any are left.
+    /// The world's ledger, whose reads take the next of `reads` while any are
+    /// left, and wait while a test holds `paused`.
     #[derive(Clone)]
     struct Scripted {
         file: FileLedger,
         reads: Arc<Mutex<std::collections::VecDeque<NextRead>>>,
+        paused: Arc<Mutex<()>>,
     }
 
     impl Scripted {
@@ -4769,6 +4775,7 @@ mod tests {
             Scripted {
                 file: world.ledger(),
                 reads: Arc::new(Mutex::new(reads.into())),
+                paused: Arc::default(),
             }
         }
 
@@ -4779,6 +4786,7 @@ mod tests {
 
     impl Ledger for Scripted {
         fn entries(&self) -> Result<Entries> {
+            drop(self.paused.lock().unwrap());
             let next = self.reads.lock().unwrap().pop_front();
             next.map_or_else(|| self.file.entries(), |read| read(&self.file))
         }
