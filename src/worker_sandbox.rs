@@ -1514,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn a_common_git_dir_not_named_dot_git_names_no_main_checkout_settings() {
+    fn a_common_git_dir_not_named_dot_git_has_no_local_settings_judged_beside_or_in_it() {
         let h = herd_with_args("sandbox = \"require\"", "", "");
         let worktree = worktree_of(&h);
         let separate = h.repo.with_extension("git");
@@ -1526,12 +1526,11 @@ mod tests {
             format!("gitdir: {}\n", admin.display()),
         )
         .unwrap();
-        let unrelated = separate
-            .parent()
-            .unwrap()
-            .join(".claude/settings.local.json");
-        std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
-        std::fs::write(&unrelated, r#"{"permissions": {"allow": ["Write"]}}"#).unwrap();
+        for unread in [separate.parent().unwrap(), &separate] {
+            let local = unread.join(".claude/settings.local.json");
+            std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+            std::fs::write(&local, r#"{"permissions": {"allow": ["Write"]}}"#).unwrap();
+        }
 
         let launch = prepare(
             &h.paths,

@@ -1653,7 +1653,8 @@ pub fn loosenings(home: &Path, worktree: &Path, repo: &Path, own: &Value) -> Vec
 
 /// The main checkout `worktree` is linked from, or for a worktree not yet
 /// checked out, `repo`'s; `None` when that is `worktree` itself, isn't a git
-/// checkout, or keeps its git dir apart, where no checkout root is known.
+/// checkout, or keeps its git dir apart, where Claude Code reads only the
+/// worktree's own local settings.
 fn main_checkout(worktree: &Path, repo: &Path) -> Option<PathBuf> {
     let checkout = if worktree.join(".git").exists() {
         worktree
