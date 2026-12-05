@@ -225,6 +225,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D216](decisions/D216.md) | A resumed shepherd reads the project's shepherd runbook before its handoff's next steps; a next step names the work and the runbook's procedure for it, not a skill (the method only where the project has no runbook or no procedure for it), and the runbook wins over the handoff (LH-719). |
 | [D217](decisions/D217.md) | A session Claude continued counts as the member's own wherever a live herdr agent is matched to a member (`status`, the herd view, `doctor`, `read`, `retire`): an agent under a recorded name or pane, whose session no entry records, is matched under the session it resolves to (LH-737). |
 | [D219](decisions/D219.md) | A lead's broker appends each gate run (member, head, base, queued/start/end, pass or fail) to `gates/<herd>.jsonl`, rotated once at 1 MiB, and `stats` adds per run `gates`, `re-gates`, `gate time` and `lead wait` (each `done` to the lead's next gate start, PR review subagent or merge) with medians and maxima; `-` for runs started before the herd's first recorded gate (LH-744). |
+| [D220](decisions/D220.md) | Squash-and-merge is the default merge: `init` writes `--squash` (asking when the repo also allows merge commits), reaping and `release` treat a branch as merged when it is an ancestor of the base or merging it would leave the base's tree unchanged (git only), a stacked child merges main after its parent squashes, and `herd upgrade` offers `squash-merge` to existing lead prompts (LH-763). |
 
 ## Emerging model
 
