@@ -90,8 +90,8 @@ impl EmbeddedAuthority {
         self.state_dir().join("reports")
     }
 
-    /// The state dir, for a path handed to another process: a sandbox rule,
-    /// a written handoff, a printed mailbox. A test caps its callers.
+    /// The state dir, for a path handed to another process: a written
+    /// handoff, the view's split pane. A test caps its callers.
     pub fn local_paths(&self) -> &Path {
         self.shepherd.state()
     }
@@ -313,21 +313,22 @@ mod tests {
     const LOCAL_PATHS_CALLERS: &[(&str, &str)] = &[
         // The handoff writer.
         ("main.rs", "run_handoff"),
-        // A member's sandbox rules name state files.
-        ("sandbox.rs", "*"),
-        ("worker_sandbox.rs", "*"),
-        // Mailbox paths shown to the human and to members.
-        ("report.rs", "shown_mailbox"),
+        // The view's split pane, pinned to this state dir.
+        ("main.rs", "run_view"),
     ];
 
     #[test]
     fn only_paths_handed_to_another_process_come_from_local_paths() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut strays = vec![];
-        for entry in fs::read_dir(&src).unwrap() {
-            let path = entry.unwrap().path();
-            let file = path.file_name().unwrap().to_str().unwrap().to_string();
-            if file == "authority.rs" || path.extension().is_none_or(|e| e != "rs") {
+        for path in rust_files(&src) {
+            let file = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            if file == "authority.rs" {
                 continue;
             }
             let text = fs::read_to_string(&path).unwrap();
@@ -341,13 +342,26 @@ mod tests {
                 }
                 let allowed = LOCAL_PATHS_CALLERS
                     .iter()
-                    .any(|&(f, func)| f == file && (func == "*" || func == function));
-                if line.contains(".local_paths()") && !allowed {
+                    .any(|&(f, func)| f == file && func == function);
+                if line.contains("local_paths(") && !allowed {
                     strays.push(format!("{file}: {function}"));
                 }
             }
         }
         assert_eq!(strays, Vec::<String>::new());
+    }
+
+    fn rust_files(dir: &Path) -> Vec<PathBuf> {
+        let mut files = vec![];
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(rust_files(&path));
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+        files
     }
 
     fn function_named(line: &str) -> Option<&str> {

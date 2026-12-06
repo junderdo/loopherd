@@ -1539,7 +1539,7 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
     let subscriber = SocketSubscriber::new(CliHerdr.socket());
     let (herds, state, config) = (
         Paths::from_env()?,
-        authority.state_dir().to_path_buf(),
+        authority.local_paths().to_path_buf(),
         config_path()?,
     );
     let view_pane = match own_pane() {
