@@ -9,12 +9,13 @@ use std::time::SystemTime;
 use anyhow::Result;
 use serde_json::Value;
 
+use crate::authority::ShepherdRecord;
 use crate::context::Check;
 use crate::continuation::{follow_recorded, live_for};
 use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::process::{self, Claim, Procs};
 use crate::report::{Background, Body, Entry, Stop, Tally, Unknown, append, member_of_own_pane};
-use crate::shepherd_resume::{self, Place, StopAt};
+use crate::shepherd_resume::{Place, StopAt};
 
 /// Where the hook runs: `$HERDR_PANE_ID`, `$HERDR_SOCKET_PATH` and `$CLAUDE_PID`.
 pub struct Pane<'a> {
@@ -185,12 +186,17 @@ fn settle(
 
 /// Records a stop of the shepherd's Claude at `place` in its handoff record,
 /// read as a member's stop is; nothing when no record names `place`.
-pub fn shepherd_stopped(state: &Path, place: &Place, input: &[u8], now: SystemTime) -> Result<()> {
+pub fn shepherd_stopped(
+    shepherd: &dyn ShepherdRecord,
+    place: &Place,
+    input: &[u8],
+    now: SystemTime,
+) -> Result<()> {
     let stop = StopAt {
         at: humantime::format_rfc3339_nanos(now).to_string(),
         stop: parse(input),
     };
-    shepherd_resume::update(state, place, |r| r.restart.stop = Some(stop))?;
+    shepherd.update(place, |r| r.restart.stop = Some(stop))?;
     Ok(())
 }
 
@@ -239,6 +245,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::authority::{Authority, EmbeddedAuthority};
     use crate::ledger::{AgentRecord, MemLedger, NoUpdate, Process};
     use crate::process::{CLAUDE, FakeProcs, PANE_SHELL};
 
@@ -254,7 +261,10 @@ mod tests {
             },
         };
         let at = humantime::parse_rfc3339("2026-11-19T10:00:00Z").unwrap();
-        shepherd_resume::record(state.path(), &place, None, "s-1", at).unwrap();
+        EmbeddedAuthority::at(state.path())
+            .shepherd()
+            .record(&place, None, "s-1", at)
+            .unwrap();
         let paused = br#"{"background_tasks":[{"type":"shell"}],"session_crons":[]}"#;
         let other = Place {
             process: Process {
@@ -264,14 +274,26 @@ mod tests {
             ..place.clone()
         };
 
-        shepherd_stopped(state.path(), &other, paused, at).unwrap();
+        shepherd_stopped(
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            &other,
+            paused,
+            at,
+        )
+        .unwrap();
         let saved = || -> serde_json::Value {
             serde_json::from_slice(&std::fs::read(state.path().join("shepherd.json")).unwrap())
                 .unwrap()
         };
         assert!(saved().get("stop").is_none());
 
-        shepherd_stopped(state.path(), &place, paused, at).unwrap();
+        shepherd_stopped(
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            &place,
+            paused,
+            at,
+        )
+        .unwrap();
         let stop = &saved()["stop"];
         assert_eq!(stop["at"], "2026-11-19T10:00:00.000000000Z");
         assert_eq!(stop["background"]["shells"], 1);

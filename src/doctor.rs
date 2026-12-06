@@ -11,11 +11,11 @@ use serde::Serialize;
 
 use anyhow::{Result, bail};
 
+use crate::authority::{Authority, EmbeddedAuthority};
 use crate::herd::MergeGuard;
 use crate::herd::Paths;
 use crate::herdr::{Herdr, Server};
 use crate::ledger::AgentRecord;
-use crate::ledger::{FileLedger, Ledger};
 use crate::merge_guard::{DEFAULT_BRANCH_RULESET, FORCE_PUSH_RULESET};
 use crate::pause::Reading;
 use crate::sandbox::{SandboxMode, Sockets, Unavailable};
@@ -68,7 +68,7 @@ pub const MIN_HERDR: &str = "0.9.5";
 /// Where the config, herd and state checks read, gathered by the caller.
 pub struct Setup {
     pub paths: Paths,
-    pub ledger: FileLedger,
+    pub authority: EmbeddedAuthority,
 }
 
 /// Every check, the herd, repo and state ones only for `herd` when given.
@@ -1053,7 +1053,7 @@ fn state_checks(
     binary: &BrokersOwn,
 ) -> Vec<Check> {
     let mut checks = pause_checks(&setup.paths, only);
-    let entries = match setup.ledger.entries() {
+    let entries = match setup.authority.ledger().entries() {
         Ok(entries) => entries,
         Err(e) => {
             checks.insert(
@@ -1069,13 +1069,12 @@ fn state_checks(
         .into_values()
         .filter(|r| only.is_none_or(|herd| r.herd.as_deref() == Some(herd)))
         .collect();
-    if let Ok(dir) = setup.ledger.reports_dir() {
-        for member in &members {
-            checks.extend(mailbox_checks(&dir, &member.name));
-        }
-        for member in members.iter().filter(|r| !r.retired) {
-            checks.extend(window_check(&dir, &member.name));
-        }
+    let dir = setup.authority.reports_dir();
+    for member in &members {
+        checks.extend(mailbox_checks(&dir, &member.name));
+    }
+    for member in members.iter().filter(|r| !r.retired) {
+        checks.extend(window_check(&dir, &member.name));
     }
     checks.extend(
         members
@@ -1934,7 +1933,7 @@ mod tests {
     use super::*;
     use crate::herdr::Plugin;
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
-    use crate::ledger::AgentRecord;
+    use crate::ledger::{AgentRecord, FileLedger, Ledger};
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
 
@@ -2031,7 +2030,7 @@ mod tests {
                 feed_lock: dir.path().join("state/feed.lock"),
                 paused: dir.path().join("state/paused"),
             },
-            ledger: FileLedger::new(dir.path().join("state/ledger.json")),
+            authority: EmbeddedAuthority::at(&dir.path().join("state")),
         };
         Machine {
             install: Install {
@@ -3578,6 +3577,7 @@ mod tests {
         let serving = std::thread::spawn(move || {
             let herdr = herdr();
             let host = crate::broker::Host {
+                shepherd: &crate::authority::MemShepherd::default(),
                 herdr: &herdr,
                 procs: &crate::process::ProcFs,
                 claude_dir: None,
@@ -3589,7 +3589,14 @@ mod tests {
                 leash: None,
             };
             let poll = Duration::from_millis(10);
-            crate::broker::serve(&host, &ledger, &paths, "lead-up", poll, None)
+            crate::broker::serve(
+                &host,
+                &crate::authority::MemAuthority::new(ledger.clone()),
+                &paths,
+                "lead-up",
+                poll,
+                None,
+            )
         });
         let given_up = std::time::Instant::now() + Duration::from_secs(5);
         while !crate::broker::running(m.paths(), "lead-up") {

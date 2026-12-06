@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, anyhow, bail};
 
+use crate::authority::ShepherdRecord;
 use crate::context;
 use crate::handoff;
 use crate::herdr::{AgentStatus, Herdr};
@@ -16,7 +17,7 @@ use crate::ledger::Process;
 use crate::lock::Lock;
 use crate::pane_label;
 use crate::restart;
-use crate::shepherd_resume::{self, Attempt, AttemptState, Place, Recorded, StopAt};
+use crate::shepherd_resume::{Attempt, AttemptState, Place, Recorded, StopAt};
 use crate::subagent_view::{TEXT_REACHES_SUBAGENT, input_box_empty, shows_subagent_view};
 use crate::watch::Clock;
 
@@ -56,6 +57,7 @@ pub struct Armed {
 /// within [`GUARD`]; that last also goes to `notify`.
 pub fn arm(
     state: &Path,
+    shepherd: &dyn ShepherdRecord,
     place: &Place,
     switches: &Switches,
     clock: &mut dyn Clock,
@@ -72,8 +74,9 @@ pub fn arm(
     }
     let waiter = claim(state, clock)?;
     let now = clock.now();
-    let armed =
-        shepherd_resume::update(state, place, |r| arm_record(r, now))?.ok_or_else(|| {
+    let armed = shepherd
+        .update(place, |r| arm_record(r, now))?
+        .ok_or_else(|| {
             anyhow!(
                 "no handoff of yours is recorded for pane {} and this Claude; {MANUAL}",
                 place.pane
@@ -150,6 +153,7 @@ fn claim(state: &Path, clock: &mut dyn Clock) -> Result<Lock> {
 pub struct Waiter<'a> {
     pub herdr: &'a dyn Herdr,
     pub state: &'a Path,
+    pub shepherd: &'a dyn ShepherdRecord,
     /// Where pane labels are marked, so the human's next prompt clears one.
     pub mailboxes: &'a Path,
     pub place: &'a Place,
@@ -236,8 +240,9 @@ fn paused(from: SystemTime, to: SystemTime) -> bool {
 }
 
 fn check(w: &Waiter, now: SystemTime, quiet_from: SystemTime) -> Result<Gate> {
-    let Some((used, restart)) =
-        shepherd_resume::update(w.state, w.place, |r| (r.used, r.restart.clone()))?
+    let Some((used, restart)) = w
+        .shepherd
+        .update(w.place, |r| (r.used, r.restart.clone()))?
     else {
         return Ok(GiveUp("its handoff record was replaced".into()));
     };
@@ -313,7 +318,7 @@ fn check(w: &Waiter, now: SystemTime, quiet_from: SystemTime) -> Result<Gate> {
 /// check, then sends `/clear` and, once the resume marks the record used,
 /// `go`; without the resume, the paste line naming the handoff.
 fn restart_now(w: &Waiter, clock: &mut dyn Clock, notify: &mut dyn FnMut(&str)) -> Result<Waited> {
-    let started = shepherd_resume::update(w.state, w.place, |r| {
+    let started = w.shepherd.update(w.place, |r| {
         let Some(attempt) = r.restart.self_restart.as_mut() else {
             return false;
         };
@@ -329,12 +334,11 @@ fn restart_now(w: &Waiter, clock: &mut dyn Clock, notify: &mut dyn FnMut(&str)) 
     let pane = &w.place.pane;
     w.herdr.prompt(pane, "/clear")?;
     let cleared = time(clock.now());
-    shepherd_resume::update(w.state, w.place, |r| {
-        r.restart.last_self_restart = Some(cleared)
-    })?;
+    w.shepherd
+        .update(w.place, |r| r.restart.last_self_restart = Some(cleared))?;
     let deadline = clock.now() + RESUME_WAIT;
     let resumed = loop {
-        let used = shepherd_resume::update(w.state, w.place, |r| r.used)?;
+        let used = w.shepherd.update(w.place, |r| r.used)?;
         if used == Some(true) {
             break true;
         }
@@ -404,7 +408,7 @@ pub fn refused(w: &Waiter, why: &str, notify: &mut dyn FnMut(&str)) -> Result<()
 }
 
 fn set_state(w: &Waiter, state: AttemptState, why: Option<String>) -> Result<()> {
-    shepherd_resume::update(w.state, w.place, |r| {
+    w.shepherd.update(w.place, |r| {
         if let Some(attempt) = r.restart.self_restart.as_mut() {
             attempt.state = state;
             attempt.why = why;
@@ -419,6 +423,7 @@ fn set_state(w: &Waiter, state: AttemptState, why: Option<String>) -> Result<()>
 /// made from a finished background task changes nothing.
 pub fn prompted(
     state: &Path,
+    shepherd: &dyn ShepherdRecord,
     place: &Place,
     input: &[u8],
     notify: &mut dyn FnMut(&str),
@@ -430,7 +435,7 @@ pub fn prompted(
     }
     // A free claim means no waiter runs: it never started, or died.
     let waiter_runs = restart::take(state, context::SHEPHERD, "waiter")?.is_none();
-    let ended = shepherd_resume::update(state, place, |r| {
+    let ended = shepherd.update(place, |r| {
         let attempt = r.restart.self_restart.as_mut();
         let attempt = attempt.filter(|a| a.state == AttemptState::Pending && !r.used)?;
         let (state, why, told) = match waiter_runs {
@@ -479,6 +484,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
     use crate::subagent_view::screens::MAIN_VIEW;
 
@@ -560,7 +566,10 @@ mod tests {
         /// [`PANE`] with an empty input box, with the switch on and the hook in.
         fn new() -> World {
             let state = tempfile::tempdir().unwrap();
-            shepherd_resume::record(state.path(), &place(), None, "s-old", at(RECORDED)).unwrap();
+            EmbeddedAuthority::at(state.path())
+                .shepherd()
+                .record(&place(), None, "s-old", at(RECORDED))
+                .unwrap();
             let handoff = handoff::path(state.path(), context::SHEPHERD);
             fs::create_dir_all(handoff.parent().unwrap()).unwrap();
             fs::write(&handoff, "## Next steps\n").unwrap();
@@ -596,6 +605,7 @@ mod tests {
             let mut notify = |text: &str| self.notified.borrow_mut().push(text.into());
             arm(
                 self.path(),
+                EmbeddedAuthority::at(self.path()).shepherd(),
                 &place(),
                 &switches,
                 &mut clock_at(now, |_| {}),
@@ -614,7 +624,7 @@ mod tests {
             let input =
                 json!({"hook_event_name": "Stop", "background_tasks": tasks, "session_crons": []});
             crate::stop_hook::shepherd_stopped(
-                self.path(),
+                EmbeddedAuthority::at(self.path()).shepherd(),
                 &place(),
                 input.to_string().as_bytes(),
                 now,
@@ -627,6 +637,7 @@ mod tests {
             let mut notify = |text: &str| self.notified.borrow_mut().push(text.into());
             prompted(
                 self.path(),
+                EmbeddedAuthority::at(self.path()).shepherd(),
                 &place(),
                 input.to_string().as_bytes(),
                 &mut notify,
@@ -643,7 +654,9 @@ mod tests {
                 .any(|(_, text)| text == "/clear");
             if cleared {
                 let input = br#"{"source":"clear","session_id":"s-new"}"#;
-                shepherd_resume::session_started(self.path(), &place(), input, &|s| s.into())
+                EmbeddedAuthority::at(self.path())
+                    .shepherd()
+                    .session_started(&place(), input, &|s| s.into())
                     .unwrap();
             }
         }
@@ -667,9 +680,11 @@ mod tests {
                 Ok(self.enabled.get())
             };
             let mailboxes = self.path().join("reports");
+            let authority = EmbeddedAuthority::at(self.path());
             let waiter = Waiter {
                 herdr: &self.herdr,
                 state: self.path(),
+                shepherd: authority.shepherd(),
                 mailboxes: &mailboxes,
                 place: &place(),
                 alive: &alive,
@@ -737,9 +752,10 @@ mod tests {
             let cleared = w.herdr.prompts().iter().any(|(_, t)| t == "/clear");
             if cleared && told.borrow().is_none() {
                 let input = br#"{"source":"clear","session_id":"s-new"}"#;
-                *told.borrow_mut() =
-                    shepherd_resume::session_started(w.path(), &place(), input, &|s| s.into())
-                        .unwrap();
+                *told.borrow_mut() = EmbeddedAuthority::at(w.path())
+                    .shepherd()
+                    .session_started(&place(), input, &|s| s.into())
+                    .unwrap();
             }
         });
         let told = told.into_inner().unwrap();
@@ -1022,6 +1038,7 @@ mod tests {
         let mut notify = |_: &str| {};
         let e = arm(
             w.path(),
+            EmbeddedAuthority::at(w.path()).shepherd(),
             &elsewhere,
             &on(),
             &mut clock_at(ARMED, |_| {}),
@@ -1035,10 +1052,12 @@ mod tests {
     #[test]
     fn arming_within_30_minutes_of_the_last_self_restart_is_refused_and_notified() {
         let w = World::new();
-        shepherd_resume::update(w.path(), &place(), |r| {
-            r.restart.last_self_restart = Some("2026-11-19T09:40:00Z".into())
-        })
-        .unwrap();
+        EmbeddedAuthority::at(w.path())
+            .shepherd()
+            .update(&place(), |r| {
+                r.restart.last_self_restart = Some("2026-11-19T09:40:00Z".into())
+            })
+            .unwrap();
 
         let e = w.arm_at(ARMED, on()).err().unwrap();
 
@@ -1058,14 +1077,10 @@ mod tests {
         w.wait(|_| w.resume_on_clear());
         let last = w.saved()["last_self_restart"].clone();
 
-        shepherd_resume::record(
-            w.path(),
-            &place(),
-            None,
-            "s-new",
-            at("2026-11-19T10:20:00Z"),
-        )
-        .unwrap();
+        EmbeddedAuthority::at(w.path())
+            .shepherd()
+            .record(&place(), None, "s-new", at("2026-11-19T10:20:00Z"))
+            .unwrap();
 
         assert_eq!(w.saved()["last_self_restart"], last);
         assert!(w.saved().get("self_restart").is_none());
@@ -1158,7 +1173,10 @@ mod tests {
         w.arm();
         let waited = w.wait(|_| {
             let input = br#"{"source":"clear","session_id":"s-new"}"#;
-            shepherd_resume::session_started(w.path(), &place(), input, &|s| s.into()).unwrap();
+            EmbeddedAuthority::at(w.path())
+                .shepherd()
+                .session_started(&place(), input, &|s| s.into())
+                .unwrap();
         });
         assert_eq!(waited, Waited::Stopped);
         assert!(w.sent().is_empty());

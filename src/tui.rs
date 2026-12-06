@@ -25,6 +25,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
 use ratatui::{Frame, Terminal};
 
+use crate::authority::{Authority, ShepherdRecord};
 use crate::herd;
 use crate::herd_view::{Member, Options, RunningSubagent, Stray};
 use crate::herdr::Herdr;
@@ -94,13 +95,17 @@ pub struct Dirs {
     pub herds: herd::Paths,
     /// config.toml, where a theme picked with `t` is saved.
     pub config: PathBuf,
-    /// loopherd's state, where the shepherd's handoff and record are.
-    pub state: PathBuf,
     /// The pane `s` splits a shepherd off; `None` in a popup, which has no pane.
     pub view_pane: Option<ViewPane>,
 }
 
-pub fn serve(request: Request, herdr: &dyn Herdr, ledger: &dyn Ledger, dirs: &Dirs) -> Response {
+pub fn serve(
+    request: Request,
+    herdr: &dyn Herdr,
+    authority: &dyn Authority,
+    dirs: &Dirs,
+) -> Response {
+    let ledger = authority.ledger();
     match request {
         Request::Read(options) => {
             let subagents = Subagents {
@@ -125,11 +130,13 @@ pub fn serve(request: Request, herdr: &dyn Herdr, ledger: &dyn Ledger, dirs: &Di
         Request::Shepherd => Response::Shepherd(shepherd_pane::summon(
             herdr,
             &crate::process::ProcFs,
-            &dirs.state,
+            authority.shepherd(),
             dirs.view_pane.as_ref(),
             crate::config::view_layout(&dirs.config).0,
         )),
-        Request::SwitchLayout => Response::SwitchedLayout(switch_layout(herdr, dirs)),
+        Request::SwitchLayout => {
+            Response::SwitchedLayout(switch_layout(herdr, authority.shepherd(), dirs))
+        }
     }
 }
 
@@ -165,12 +172,12 @@ fn branch_heads(ledger: &dyn Ledger) -> impl Fn(&Member) -> Vec<String> + '_ {
 }
 
 /// Switches the shepherd and the view to the other layout and saves it.
-fn switch_layout(herdr: &dyn Herdr, dirs: &Dirs) -> Result<Switch> {
+fn switch_layout(herdr: &dyn Herdr, shepherd: &dyn ShepherdRecord, dirs: &Dirs) -> Result<Switch> {
     let from = crate::config::view_layout(&dirs.config).0;
     let switched = shepherd_pane::switch_layout(
         herdr,
         &crate::process::ProcFs,
-        &dirs.state,
+        shepherd,
         dirs.view_pane.as_ref(),
         from,
     )?;
@@ -182,16 +189,19 @@ fn switch_layout(herdr: &dyn Herdr, dirs: &Dirs) -> Result<Switch> {
 }
 
 /// Serves requests in order on its own thread until the sender drops.
-fn spawn_reader<H, L>(herdr: H, ledger: L, dirs: Dirs) -> (Sender<Request>, Receiver<Response>)
+fn spawn_reader<H, A>(herdr: H, authority: A, dirs: Dirs) -> (Sender<Request>, Receiver<Response>)
 where
     H: Herdr + Send + 'static,
-    L: Ledger + Send + 'static,
+    A: Authority + Send + 'static,
 {
     let (requests, inbox) = mpsc::channel();
     let (outbox, responses) = mpsc::channel();
     std::thread::spawn(move || {
         for request in inbox {
-            if outbox.send(serve(request, &herdr, &ledger, &dirs)).is_err() {
+            if outbox
+                .send(serve(request, &herdr, &authority, &dirs))
+                .is_err()
+            {
                 break;
             }
         }
@@ -1301,10 +1311,10 @@ fn exit_on_hangup() -> Result<()> {
 /// Runs the TUI until `q`, Ctrl+C, SIGTERM or SIGHUP, reading again on each
 /// herdr event and polling as a fallback. Exits 128 + the signal's number when
 /// a signal stopped it, and 128 + SIGHUP when the terminal hangs up.
-pub fn run<H, S, L>(
+pub fn run<H, S, A>(
     herdr: H,
     subscriber: S,
-    ledger: L,
+    authority: A,
     dirs: Dirs,
     options: Options,
     theme: Theme,
@@ -1313,12 +1323,12 @@ pub fn run<H, S, L>(
 where
     H: Herdr + Send + 'static,
     S: Subscriber + 'static,
-    L: Ledger + Send + 'static,
+    A: Authority + Send + 'static,
 {
     catch_stop_signals()?;
     exit_on_hangup()?;
     let config = dirs.config.clone();
-    let reader = spawn_reader(herdr, ledger, dirs);
+    let reader = spawn_reader(herdr, authority, dirs);
     let watch = watch(subscriber);
     let mut terminal = ratatui::try_init()?;
     let result = run_loop(
@@ -1420,6 +1430,7 @@ mod tests {
     use ratatui::style::{Color, Modifier};
 
     use super::*;
+    use crate::authority::MemAuthority;
     use crate::herdr::fake::{FakeHerdr, FakeSubscriber, Which};
     use crate::herdr::{Agent, AgentStatus, Side};
     use crate::ledger::{AgentRecord, MemLedger};
@@ -1590,8 +1601,11 @@ max = 3
             config: root.join("config.toml"),
             ..nowhere()
         };
-        app.apply(serve(request, herdr, ledger, &dirs), now)
-            .unwrap();
+        app.apply(
+            serve(request, herdr, &MemAuthority::new(ledger.clone()), &dirs),
+            now,
+        )
+        .unwrap();
         app
     }
 
@@ -1828,7 +1842,6 @@ max = 3
             mailboxes: mailboxes.into(),
             herds: plain_herds(),
             config: "/nonexistent/config.toml".into(),
-            state: "/nonexistent/state".into(),
             view_pane: None,
         }
     }
@@ -1838,7 +1851,12 @@ max = 3
     }
 
     fn serve_quiet(request: Request, herdr: &FakeHerdr, ledger: &MemLedger) -> Response {
-        serve(request, herdr, ledger, &dirs(quiet_mail(ledger).path()))
+        serve(
+            request,
+            herdr,
+            &MemAuthority::new(ledger.clone()),
+            &dirs(quiet_mail(ledger).path()),
+        )
     }
 
     /// The app after one read with `mailboxes`.
@@ -1850,8 +1868,16 @@ max = 3
     ) -> App {
         let mut app = App::new(Options::default(), truecolor());
         let request = app.tick(now).unwrap();
-        app.apply(serve(request, herdr, ledger, &dirs(mailboxes)), now)
-            .unwrap();
+        app.apply(
+            serve(
+                request,
+                herdr,
+                &MemAuthority::new(ledger.clone()),
+                &dirs(mailboxes),
+            ),
+            now,
+        )
+        .unwrap();
         app
     }
 
@@ -1913,7 +1939,12 @@ max = 3
         mailboxes: &std::path::Path,
         now: Instant,
     ) {
-        let response = serve(Request::Read(app.options), herdr, ledger, &dirs(mailboxes));
+        let response = serve(
+            Request::Read(app.options),
+            herdr,
+            &MemAuthority::new(ledger.clone()),
+            &dirs(mailboxes),
+        );
         app.apply(response, now).unwrap();
     }
 
@@ -2020,8 +2051,16 @@ max = 3
             "⚑ 0 questions · 1 blocked — b blocked"
         );
         let request = app.press(KeyCode::Char('a'), now).unwrap();
-        app.apply(serve(request, &herdr, &ledger, &dirs(mail.path())), now)
-            .unwrap();
+        app.apply(
+            serve(
+                request,
+                &herdr,
+                &MemAuthority::new(ledger.clone()),
+                &dirs(mail.path()),
+            ),
+            now,
+        )
+        .unwrap();
         assert_eq!(
             banner(&render(&app, now)),
             "⚑ 0 questions · 1 blocked — b blocked",
@@ -2895,7 +2934,7 @@ max = 3
         let response = serve(
             Request::SaveTheme(Palette::Catppuccin),
             &herdr(),
-            &ledger(),
+            &MemAuthority::new(ledger()),
             &dirs,
         );
         assert!(matches!(response, Response::SavedTheme(Ok(()))));
@@ -3342,7 +3381,7 @@ max = 3
     ) -> Option<i32> {
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || {
-            let reader = spawn_reader(herdr, ledger(), nowhere());
+            let reader = spawn_reader(herdr, MemAuthority::new(ledger()), nowhere());
             let watch = watch(FakeSubscriber::default());
             let mut terminal = Terminal::new(TestBackend::new(72, 14)).unwrap();
             let mut keys = keys.into_iter();
@@ -3383,7 +3422,7 @@ max = 3
         herdr.agents_gate = Some(gate.into());
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
-        let reader = spawn_reader(herdr, ledger(), nowhere());
+        let reader = spawn_reader(herdr, MemAuthority::new(ledger()), nowhere());
         let mut keys = vec![
             None,
             Some(key(KeyCode::Char('t'))),
@@ -3587,7 +3626,7 @@ max = 3
         let response = serve(
             request,
             &herdr,
-            &ledger,
+            &MemAuthority::new(ledger.clone()),
             &Dirs {
                 pauses: Pauses::under(root.path()),
                 mailboxes: quiet_mail(&ledger).path().into(),
@@ -3617,7 +3656,7 @@ max = 3
         let subscriber = fake.clone();
         let (quit, quitting) = mpsc::channel::<()>();
         let looping = std::thread::spawn(move || {
-            let reader = spawn_reader(herdr, ledger(), nowhere());
+            let reader = spawn_reader(herdr, MemAuthority::new(ledger()), nowhere());
             let watch = watch(subscriber);
             let mut terminal = Terminal::new(TestBackend::new(72, 14)).unwrap();
             run_loop(
@@ -4482,8 +4521,16 @@ max = 3
         );
         let mut app = app_with_mail(&herdr, &ledger, mail.path(), now);
         let request = app.press(KeyCode::Char('a'), now).unwrap();
-        app.apply(serve(request, &herdr, &ledger, &dirs(mail.path())), now)
-            .unwrap();
+        app.apply(
+            serve(
+                request,
+                &herdr,
+                &MemAuthority::new(ledger.clone()),
+                &dirs(mail.path()),
+            ),
+            now,
+        )
+        .unwrap();
         for _ in 0..4 {
             app.press(KeyCode::Down, now);
         }
@@ -4746,8 +4793,16 @@ max = 3
     ) {
         let now = Instant::now();
         let request = app.press(key, now).unwrap();
-        app.apply(serve(request, herdr, ledger, &dirs(mailboxes)), now)
-            .unwrap();
+        app.apply(
+            serve(
+                request,
+                herdr,
+                &MemAuthority::new(ledger.clone()),
+                &dirs(mailboxes),
+            ),
+            now,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -4970,10 +5025,9 @@ max = 3
         assert_eq!(ticker(&terminal)[0], "10:05 a done shipped");
     }
 
-    /// The view's dirs with `state` for the shepherd record, run in `pane`.
-    fn shepherd_dirs(state: &std::path::Path, pane: Option<&str>) -> Dirs {
+    /// The view's dirs, run in `pane`.
+    fn shepherd_dirs(pane: Option<&str>) -> Dirs {
         Dirs {
-            state: state.into(),
             view_pane: pane.map(|pane| ViewPane {
                 pane: pane.into(),
                 cwd: "/repo".into(),
@@ -4986,14 +5040,22 @@ max = 3
     fn press_shepherd(app: &mut App, herdr: &FakeHerdr, ledger: &MemLedger, dirs: &Dirs) -> String {
         let now = Instant::now();
         let request = app.press(KeyCode::Char('s'), now).unwrap();
-        app.apply(serve(request, herdr, ledger, dirs), now).unwrap();
+        app.apply(
+            serve(request, herdr, &MemAuthority::new(ledger.clone()), dirs),
+            now,
+        )
+        .unwrap();
         lines(&render_tall(app, now)).concat()
     }
 
     fn press_layout(app: &mut App, herdr: &FakeHerdr, ledger: &MemLedger, dirs: &Dirs) -> String {
         let now = Instant::now();
         let request = app.press(KeyCode::Char('v'), now).unwrap();
-        app.apply(serve(request, herdr, ledger, dirs), now).unwrap();
+        app.apply(
+            serve(request, herdr, &MemAuthority::new(ledger.clone()), dirs),
+            now,
+        )
+        .unwrap();
         lines(&render_tall(app, now)).concat()
     }
 
@@ -5007,7 +5069,7 @@ max = 3
         std::fs::write(&path, config).unwrap();
         let dirs = Dirs {
             config: path,
-            ..shepherd_dirs(state, Some(&view))
+            ..shepherd_dirs(Some(&view))
         };
         (herdr, dirs)
     }
@@ -5052,7 +5114,7 @@ max = 3
         let config = state.path().join("config.toml");
         let dirs = Dirs {
             config: config.clone(),
-            ..shepherd_dirs(state.path(), Some(&view))
+            ..shepherd_dirs(Some(&view))
         };
         let mut app = app(&herdr, &ledger, now);
 
@@ -5109,15 +5171,9 @@ max = 3
     fn s_focuses_a_live_shepherd_and_starts_nothing() {
         let (ledger, now) = (ledger(), Instant::now());
         let herdr = herdr().with_live_agent(Some("shepherd"), None, "w1:ps");
-        let state = tempfile::tempdir().unwrap();
         let mut app = app(&herdr, &ledger, now);
 
-        let shown = press_shepherd(
-            &mut app,
-            &herdr,
-            &ledger,
-            &shepherd_dirs(state.path(), Some("w1:pv")),
-        );
+        let shown = press_shepherd(&mut app, &herdr, &ledger, &shepherd_dirs(Some("w1:pv")));
 
         assert_eq!(herdr.focused(), ["w1:ps"]);
         assert_eq!(herdr.mutations(), 0);
@@ -5128,8 +5184,7 @@ max = 3
     fn s_with_no_shepherd_starts_one_left_of_the_view_then_focuses_it() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let view = herdr.add_tab("w1", "view", std::path::Path::new("/repo"), true);
-        let state = tempfile::tempdir().unwrap();
-        let dirs = shepherd_dirs(state.path(), Some(&view));
+        let dirs = shepherd_dirs(Some(&view));
         let mut app = app(&herdr, &ledger, now);
 
         let shown = press_shepherd(&mut app, &herdr, &ledger, &dirs);
@@ -5158,7 +5213,7 @@ max = 3
         std::fs::write(&config, "[view]\nlayout = \"stacked\"\n").unwrap();
         let dirs = Dirs {
             config,
-            ..shepherd_dirs(state.path(), Some(&view))
+            ..shepherd_dirs(Some(&view))
         };
         let mut app = app(&herdr, &ledger, now);
 
@@ -5175,15 +5230,9 @@ max = 3
     fn s_in_a_popup_focuses_a_live_shepherd() {
         let (ledger, now) = (ledger(), Instant::now());
         let herdr = herdr().with_live_agent(Some("shepherd"), None, "w1:ps");
-        let state = tempfile::tempdir().unwrap();
         let mut app = app(&herdr, &ledger, now);
 
-        let shown = press_shepherd(
-            &mut app,
-            &herdr,
-            &ledger,
-            &shepherd_dirs(state.path(), None),
-        );
+        let shown = press_shepherd(&mut app, &herdr, &ledger, &shepherd_dirs(None));
 
         assert_eq!(herdr.focused(), ["w1:ps"]);
         assert_eq!(herdr.mutations(), 0);
@@ -5194,8 +5243,7 @@ max = 3
     fn while_the_shepherd_comes_up_a_second_s_is_ignored_and_q_waits_for_it() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let view = herdr.add_tab("w1", "view", std::path::Path::new("/repo"), true);
-        let state = tempfile::tempdir().unwrap();
-        let dirs = shepherd_dirs(state.path(), Some(&view));
+        let dirs = shepherd_dirs(Some(&view));
         let mut app = app(&herdr, &ledger, now);
         let request = app.press(KeyCode::Char('s'), now).unwrap();
 
@@ -5208,8 +5256,11 @@ max = 3
             "{shown}"
         );
 
-        app.apply(serve(request, &herdr, &ledger, &dirs), now)
-            .unwrap();
+        app.apply(
+            serve(request, &herdr, &MemAuthority::new(ledger.clone()), &dirs),
+            now,
+        )
+        .unwrap();
         assert!(app.quit());
         assert_eq!(herdr.started().len(), 1);
     }
@@ -5231,15 +5282,9 @@ max = 3
     #[test]
     fn s_in_a_popup_with_no_shepherd_says_to_open_the_view_as_a_pane() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
-        let state = tempfile::tempdir().unwrap();
         let mut app = app(&herdr, &ledger, now);
 
-        let shown = press_shepherd(
-            &mut app,
-            &herdr,
-            &ledger,
-            &shepherd_dirs(state.path(), None),
-        );
+        let shown = press_shepherd(&mut app, &herdr, &ledger, &shepherd_dirs(None));
 
         assert_eq!(herdr.mutations(), 0);
         assert!(

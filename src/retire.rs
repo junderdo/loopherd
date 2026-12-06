@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, anyhow, bail};
 
+use crate::authority::ShepherdRecord;
 use crate::herdr::{Agent, AgentStatus, Herdr, Pane, Server};
 use crate::ledger::{AgentRecord, Ledger, Outcome};
 use crate::matching::{by_name, follow_continued, live_agent, same_session, session_conflict};
@@ -194,6 +195,7 @@ pub fn retire_and_close(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
     ledger: &mut dyn Ledger,
+    shepherd: &dyn ShepherdRecord,
     guard: &Guard,
     name: &str,
     now: SystemTime,
@@ -235,13 +237,7 @@ pub fn retire_and_close(
             None
         }
         TabFate::Ours { tab_id, pane_id } => {
-            out.extend(return_focus(
-                herdr,
-                procs,
-                guard.state_dir(),
-                &record,
-                &pane_id,
-            ));
+            out.extend(return_focus(herdr, procs, shepherd, &record, &pane_id));
             herdr.close_tab(&tab_id)?;
             out.push(format!("closed tab {tab_id}"));
             None
@@ -317,15 +313,14 @@ pub fn retire_and_close(
     Ok(())
 }
 
-/// Focuses the live shepherd's pane, as the herd view's `s` finds it in
-/// `state`, else the attended member's return pane, if the human is looking
-/// at its pane `pane_id`: a reap hours after the merge mustn't pull them off
-/// other work. When neither takes focus, herdr picks the next tab, and the
+/// Focuses the live shepherd's pane, as the herd view's `s` finds it, else
+/// the attended member's return pane, if the human is looking at its pane
+/// `pane_id`: a reap hours after the merge mustn't pull them off other work. When neither takes focus, herdr picks the next tab, and the
 /// last line warns why. A shepherd in another herdr is warned of either way.
 fn return_focus(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
-    state: &Path,
+    shepherd: &dyn ShepherdRecord,
     record: &AgentRecord,
     pane_id: &str,
 ) -> Vec<String> {
@@ -339,7 +334,7 @@ fn return_focus(
     }
     let mut why = vec![];
     let mut elsewhere = None;
-    let shepherd = match live_shepherd(herdr, procs, state) {
+    let live = match live_shepherd(herdr, procs, shepherd) {
         Ok(Live::Here(pane)) => Some(pane),
         Ok(Live::Elsewhere(place)) => {
             let outside = format!(
@@ -364,7 +359,7 @@ fn return_focus(
         why.push("no return pane recorded".to_string());
     }
     let mut failed: Vec<(String, String)> = vec![];
-    for pane in shepherd.into_iter().chain(back) {
+    for pane in live.into_iter().chain(back) {
         if failed.iter().any(|(tried, _)| *tried == pane) {
             continue;
         }
@@ -750,6 +745,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
     use crate::ledger::{Attended, MemLedger, Process, Role};
     use crate::process::{CLAUDE, FakeProcs};
@@ -1078,6 +1074,7 @@ mod tests {
             herdr,
             &FakeProcs::default(),
             ledger,
+            &crate::authority::MemShepherd::default(),
             &open_guard(),
             "a",
             halloween_noon(),
@@ -1158,7 +1155,10 @@ mod tests {
                 start: 7,
             },
         };
-        crate::shepherd_resume::record(state.path(), &place, None, "s1", halloween_noon()).unwrap();
+        EmbeddedAuthority::at(state.path())
+            .shepherd()
+            .record(&place, None, "s1", halloween_noon())
+            .unwrap();
         let mut procs = FakeProcs::default();
         procs.add(4242, CLAUDE, 1, 7);
         let herdr = FakeHerdr::new(&[("w1", "loopherd")])
@@ -1173,6 +1173,7 @@ mod tests {
             &herdr,
             &procs,
             &mut ledger,
+            EmbeddedAuthority::at(state.path()).shepherd(),
             &Guard::new(crate::herd::Paths::under(state.path()), None),
             "a",
             halloween_noon(),
@@ -1201,7 +1202,9 @@ mod tests {
                     start: 7,
                 },
             };
-            crate::shepherd_resume::record(state.path(), &place, None, "s1", halloween_noon())
+            EmbeddedAuthority::at(state.path())
+                .shepherd()
+                .record(&place, None, "s1", halloween_noon())
                 .unwrap();
             let mut procs = FakeProcs::default();
             procs.add(4242, CLAUDE, 1, 7);
@@ -1221,6 +1224,7 @@ mod tests {
                 &herdr,
                 &procs,
                 &mut ledger,
+                EmbeddedAuthority::at(state.path()).shepherd(),
                 &Guard::new(crate::herd::Paths::under(state.path()), None),
                 "a",
                 halloween_noon(),
@@ -1838,6 +1842,7 @@ mod tests {
             herdr,
             &FakeProcs::default(),
             ledger,
+            &crate::authority::MemShepherd::default(),
             guard,
             "a",
             halloween_noon(),
@@ -1984,6 +1989,7 @@ mod tests {
             &herdr,
             &FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &guard,
             "a",
             halloween_noon(),
@@ -2072,6 +2078,7 @@ mod tests {
             &herdr,
             &FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &open_guard(),
             "a",
             halloween_noon(),
@@ -2147,6 +2154,7 @@ mod tests {
             &two_workspaces(),
             &FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &guard,
             "lead-h",
             halloween_noon(),
@@ -2248,6 +2256,7 @@ mod tests {
             &herdr,
             &FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &open_guard(),
             "a",
             halloween_noon(),
@@ -2330,6 +2339,7 @@ mod tests {
             &herdr,
             &FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &open_guard(),
             "a",
             halloween_noon(),
@@ -2361,6 +2371,7 @@ mod tests {
             &herdr,
             &FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &open_guard(),
             "a",
             halloween_noon(),
@@ -2631,6 +2642,7 @@ mod tests {
             &herdr,
             &FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &open_guard(),
             "a",
             halloween_noon(),
@@ -2659,6 +2671,7 @@ mod tests {
             &herdr,
             &FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &open_guard(),
             "a",
             halloween_noon(),
@@ -2677,6 +2690,7 @@ mod tests {
             &herdr,
             &FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &open_guard(),
             "a",
             later,
@@ -2892,6 +2906,7 @@ mod tests {
             &herdr,
             &FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &open_guard(),
             "a",
             halloween_noon(),
@@ -2919,6 +2934,7 @@ mod tests {
             &herdr,
             &FakeProcs::default(),
             &mut ledger,
+            &crate::authority::MemShepherd::default(),
             &open_guard(),
             "a",
             halloween_noon(),
@@ -2972,6 +2988,7 @@ mod tests {
             herdr,
             &FakeProcs::default(),
             ledger,
+            &crate::authority::MemShepherd::default(),
             &open_guard(),
             "a",
             halloween_noon(),

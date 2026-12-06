@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::herd::{self, Paths};
-use crate::ledger::{FileLedger, Ledger};
+use crate::ledger::Ledger;
 
 /// A herd's pause as shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -164,7 +164,7 @@ impl Pauses {
 
 /// `$XDG_STATE_HOME/loopherd/paused`, beside the ledger.
 pub fn dir() -> Result<PathBuf> {
-    Ok(FileLedger::default_path()?.with_file_name("paused"))
+    Ok(crate::authority::state_dir_from_env()?.join("paused"))
 }
 
 /// `herd`'s pause file; a name that can't be a herd's is never paused.

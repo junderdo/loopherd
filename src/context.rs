@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::authority::ShepherdRecord;
 use crate::config::{self, ConfigFile};
 use crate::continuation::{is_plain_name, live_transcript, session_in, transcript_of};
 use crate::handoff;
@@ -656,7 +657,7 @@ pub struct ShepherdHandoff {
     pub session: String,
     marker: PathBuf,
     /// The pane's shell, or why it isn't recorded.
-    resume: Option<(PathBuf, shepherd_resume::Place, Result<Process, String>)>,
+    resume: Option<(shepherd_resume::Place, Result<Process, String>)>,
 }
 
 impl ShepherdHandoff {
@@ -673,17 +674,15 @@ impl ShepherdHandoff {
     /// Records where the shepherd runs for its resume, warning on `warn` if
     /// that fails, then remembers the session was told, so no later watch
     /// tells it again.
-    pub fn mark(self, warn: &mut dyn FnMut(String)) -> Result<()> {
-        if let Some((state, place, shell)) = &self.resume {
+    pub fn mark(self, shepherd: &dyn ShepherdRecord, warn: &mut dyn FnMut(String)) -> Result<()> {
+        if let Some((place, shell)) = &self.resume {
             if let Err(why) = shell {
                 warn(format!(
                     "record the shepherd's pane shell, so the beside-shepherd view checks its Claude instead: {why}"
                 ));
             }
             let shell = shell.as_ref().ok().copied();
-            if let Err(e) =
-                shepherd_resume::record(state, place, shell, &self.session, SystemTime::now())
-            {
+            if let Err(e) = shepherd.record(place, shell, &self.session, SystemTime::now()) {
                 warn(format!(
                     "record the shepherd's resume, so paste the handoff line after /clear: {e:#}"
                 ));
@@ -724,7 +723,7 @@ pub fn shepherd_handoff(check: &ShepherdCheck) -> Option<ShepherdHandoff> {
         marker,
         resume: place().map(|place| {
             let shell = pane_shell(check, pid);
-            (check.state.to_path_buf(), place, shell)
+            (place, shell)
         }),
     })
 }
@@ -1971,6 +1970,7 @@ mod tests {
 #[cfg(test)]
 mod shepherd_tests {
     use super::*;
+    use crate::authority::{Authority, EmbeddedAuthority};
     use crate::process::FakeProcs;
 
     const SESSION: &str = "d7acc609-7ff5-45ff-84c9-c4b088fb954e";
@@ -2041,7 +2041,11 @@ mod shepherd_tests {
                 shell_pid: &|| Ok(self.shell_pid),
             })?;
             let line = handoff.line.clone();
-            handoff.mark(&mut |w| panic!("{w}")).unwrap();
+            handoff
+                .mark(EmbeddedAuthority::at(&self.state()).shepherd(), &mut |w| {
+                    panic!("{w}")
+                })
+                .unwrap();
             Some(line)
         }
 
@@ -2145,7 +2149,9 @@ mod shepherd_tests {
             let mut warned = vec![];
             shepherd_handoff(&check)
                 .unwrap()
-                .mark(&mut |w| warned.push(w))
+                .mark(EmbeddedAuthority::at(&state).shepherd(), &mut |w| {
+                    warned.push(w)
+                })
                 .unwrap();
 
             let [warning] = warned.as_slice() else {
@@ -2181,7 +2187,9 @@ mod shepherd_tests {
             };
             shepherd_handoff(&check)
                 .unwrap()
-                .mark(&mut |w| panic!("{w}"))
+                .mark(EmbeddedAuthority::at(&state).shepherd(), &mut |w| {
+                    panic!("{w}")
+                })
                 .unwrap();
             assert!(!state.join("shepherd.json").exists());
             fs::remove_dir_all(state.join("handoff-asked")).unwrap();
@@ -2207,7 +2215,9 @@ mod shepherd_tests {
         let mut warned = vec![];
         shepherd_handoff(&check)
             .unwrap()
-            .mark(&mut |w| warned.push(w))
+            .mark(EmbeddedAuthority::at(&state).shepherd(), &mut |w| {
+                warned.push(w)
+            })
             .unwrap();
         assert_eq!(warned.len(), 1, "{warned:?}");
         assert!(warned[0].contains("shepherd.json"), "{warned:?}");
