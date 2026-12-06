@@ -1,4 +1,4 @@
-//! The one place a herd's state is read and written (D211, D220). Outside
+//! The one place a herd's state is read and written (D211, D221). Outside
 //! this module the ledger and the shepherd record go through an
 //! [`Authority`], never their files.
 
