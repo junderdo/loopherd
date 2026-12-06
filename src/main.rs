@@ -928,10 +928,7 @@ fn main() -> ExitCode {
             name,
             text,
             text_file,
-        } => (
-            "tell",
-            state().and_then(|mut a| run_tell(&mut a, &name, text, text_file)),
-        ),
+        } => ("tell", run_tell(state(), &name, text, text_file)),
         Command::Read { name, lines } => (
             "read",
             state().and_then(|mut a| {
@@ -958,13 +955,8 @@ fn main() -> ExitCode {
             "restart",
             state().and_then(|mut a| run_restart_self(&mut a)),
         ),
-        Command::RestartWait { name } => (
-            "restart-wait",
-            state().and_then(|mut a| run_restart_wait(&mut a, &name)),
-        ),
-        Command::Broker { lead, check } => {
-            ("broker", state().and_then(|a| run_broker(&a, &lead, check)))
-        }
+        Command::RestartWait { name } => ("restart-wait", run_restart_wait(state(), &name)),
+        Command::Broker { lead, check } => ("broker", run_broker(state(), &lead, check)),
         Command::BrokerRestart { lead } => (
             "broker-restart",
             state().and_then(|a| run_broker_restart(&a, &lead)),
@@ -980,7 +972,7 @@ fn main() -> ExitCode {
             json,
         } => (
             "stats",
-            state().and_then(|a| run_stats(&a, herd, usage::Window { since, until }, json)),
+            run_stats(state(), herd, usage::Window { since, until }, json),
         ),
         Command::View {
             beside_shepherd: true,
@@ -998,7 +990,7 @@ fn main() -> ExitCode {
             "report",
             state().and_then(|mut a| run_report(&mut a, kind, as_name, &text)),
         ),
-        Command::Handoff => ("handoff", state().and_then(|a| run_handoff(&a))),
+        Command::Handoff => ("handoff", run_handoff(state())),
         Command::Reports {
             names,
             herd,
@@ -1017,25 +1009,13 @@ fn main() -> ExitCode {
             "watch",
             state().and_then(|a| run_watch(&a, &herds, timeout, settings)),
         ),
-        Command::StopHook => ("stop-hook", state().and_then(|mut a| run_stop_hook(&mut a))),
-        Command::HerdrEventHook => (
-            "herdr-event-hook",
-            state().and_then(|mut a| run_herdr_event_hook(&mut a)),
-        ),
-        Command::SessionHook => (
-            "session-hook",
-            state().and_then(|mut a| run_session_hook(&mut a)),
-        ),
-        Command::PromptHook => ("prompt-hook", state().and_then(|a| run_prompt_hook(&a))),
-        Command::SubagentHook => (
-            "subagent-hook",
-            state().and_then(|mut a| run_subagent_hook(&mut a)),
-        ),
-        Command::PermissionHook => (
-            "permission-hook",
-            state().and_then(|a| run_permission_hook(&a)),
-        ),
-        Command::ToolHook => ("tool-hook", state().and_then(|a| run_tool_hook(&a))),
+        Command::StopHook => ("stop-hook", run_stop_hook(state())),
+        Command::HerdrEventHook => ("herdr-event-hook", run_herdr_event_hook(state())),
+        Command::SessionHook => ("session-hook", run_session_hook(state())),
+        Command::PromptHook => ("prompt-hook", run_prompt_hook(state())),
+        Command::SubagentHook => ("subagent-hook", run_subagent_hook(state())),
+        Command::PermissionHook => ("permission-hook", run_permission_hook(state())),
+        Command::ToolHook => ("tool-hook", run_tool_hook(state())),
         Command::FileHook => ("file-hook", run_file_hook()),
         Command::NotifyRun {
             member,
@@ -1514,7 +1494,7 @@ fn run_status(
 }
 
 fn run_stats(
-    authority: &EmbeddedAuthority,
+    authority: Result<EmbeddedAuthority>,
     herd: Option<String>,
     window: usage::Window,
     json: bool,
@@ -1530,6 +1510,7 @@ fn run_stats(
             .error(ErrorKind::ValueValidation, "--until must be after --since")
             .exit();
     }
+    let authority = authority?;
     let ledger = authority.ledger();
     let claude_dir = install_hook::claude_dir().ok();
     let query = stats::Query {
@@ -1774,7 +1755,7 @@ fn run_prompt(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Res
 }
 
 fn run_tell(
-    authority: &mut EmbeddedAuthority,
+    authority: Result<EmbeddedAuthority>,
     name: &str,
     text: Option<String>,
     text_file: Option<PathBuf>,
@@ -1786,8 +1767,9 @@ fn run_tell(
         }
         (None, None) => unreachable!("clap requires text or --text-file"),
     };
+    let mut authority = authority?;
     run_routed(
-        authority,
+        &mut authority,
         &broker::Op::Tell {
             name: name.into(),
             text,
@@ -1971,7 +1953,7 @@ fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
     Ok(())
 }
 
-fn run_broker(authority: &EmbeddedAuthority, lead: &str, check: bool) -> Result<i32> {
+fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> Result<i32> {
     // Before anything slow: an install landing during startup renames over this image's path.
     let origin = broker::origin();
     let inherited = broker::inherited_lock();
@@ -1993,6 +1975,7 @@ fn run_broker(authority: &EmbeddedAuthority, lead: &str, check: bool) -> Result<
         // SAFETY: the broker has started no threads yet.
         unsafe { std::env::set_var(name, value) };
     }
+    let authority = authority?;
     let host = broker::Host {
         herdr: &CliHerdr,
         procs: &process::ProcFs,
@@ -2012,7 +1995,7 @@ fn run_broker(authority: &EmbeddedAuthority, lead: &str, check: bool) -> Result<
     };
     let served = broker::serve(
         &host,
-        authority,
+        &authority,
         &paths,
         lead,
         Duration::from_millis(100),
@@ -2068,15 +2051,16 @@ fn run_broker_restart(authority: &EmbeddedAuthority, lead: &str) -> Result<i32> 
     Ok(0)
 }
 
-fn run_restart_wait(authority: &mut EmbeddedAuthority, name: &str) -> Result<i32> {
+fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<i32> {
     let fd = std::env::var(WAITER_FD)
         .ok()
         .and_then(|v| v.parse::<i32>().ok())
         .context("restart-wait runs only from `loopherd restart --self`, which holds its claim")?;
+    let mut authority = authority?;
     let state = authority.state_dir().to_path_buf();
     // No member may be named `shepherd`.
     if name == context::SHEPHERD {
-        return run_shepherd_wait(authority, fd);
+        return run_shepherd_wait(&authority, fd);
     }
     let _claim = restart::adopt_claim(&state, name, fd)?;
     let paths = Paths::from_env().inspect_err(|e| {
@@ -2216,13 +2200,14 @@ fn run_report(
     Ok(0)
 }
 
-fn run_handoff(authority: &EmbeddedAuthority) -> Result<i32> {
+fn run_handoff(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let mut text = String::new();
     std::io::stdin()
         .read_to_string(&mut text)
         .context("read the handoff from stdin")?;
+    let authority = authority?;
     let ledger = authority.ledger();
-    let name = match own_broker(authority) {
+    let name = match own_broker(&authority) {
         Some(broker) => broker.lead().to_string(),
         None => {
             let own_pane = own_pane();
@@ -2491,7 +2476,7 @@ fn live_session(session: &str) -> String {
     CliHerdr.live_session(session)
 }
 
-fn run_stop_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
+fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     // Outside herdr there is no member to find; skip even the ledger read.
     let Some(pane) = own_pane() else {
         return Ok(0);
@@ -2507,6 +2492,7 @@ fn run_stop_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
         socket: socket.as_deref(),
         claude_pid: process::claude_pid_from_env(&process::ProcFs),
     };
+    let mut authority = authority?;
     let reports = authority.reports_dir();
     let state = authority.state_dir().to_path_buf();
     if let Some(place) = shepherd_here(authority.shepherd(), Some(pane.id))
@@ -2547,11 +2533,12 @@ fn run_stop_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
 
 /// Exits 0 on every error, after printing it: a running watch's poll
 /// still covers a missed `blocked` or `gone`, though not a missed move.
-fn run_herdr_event_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
-    let mut record = || -> Result<()> {
+fn run_herdr_event_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
+    let record = || -> Result<()> {
         let event = std::env::var("HERDR_PLUGIN_EVENT").context("no HERDR_PLUGIN_EVENT")?;
         let json =
             std::env::var("HERDR_PLUGIN_EVENT_JSON").context("no HERDR_PLUGIN_EVENT_JSON")?;
+        let mut authority = authority?;
         let reports = authority.reports_dir();
         pane_event::event_hook(
             authority.ledger_mut(),
@@ -2569,7 +2556,7 @@ fn run_herdr_event_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
     Ok(0)
 }
 
-fn run_session_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
+fn run_session_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -2584,6 +2571,7 @@ fn run_session_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
         socket: socket.as_deref(),
         claude_pid: process::claude_pid_from_env(&process::ProcFs),
     };
+    let mut authority = authority?;
     match shepherd_resume(authority.shepherd(), &pane, &input) {
         Ok(None) => {}
         Ok(Some(context)) => println!(
@@ -2649,7 +2637,7 @@ fn own_place(pane: Option<&str>) -> Option<shepherd_resume::Place> {
     })
 }
 
-fn run_subagent_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
+fn run_subagent_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -2658,6 +2646,7 @@ fn run_subagent_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
         .read_to_end(&mut input)
         .context("read hook input")?;
     let socket = socket_from_env();
+    let mut authority = authority?;
     let reports = authority.reports_dir();
     let pane = subagent_hook::Pane {
         id: &pane,
@@ -2675,7 +2664,7 @@ fn run_subagent_hook(authority: &mut EmbeddedAuthority) -> Result<i32> {
     Ok(0)
 }
 
-fn run_permission_hook(authority: &EmbeddedAuthority) -> Result<i32> {
+fn run_permission_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -2684,6 +2673,7 @@ fn run_permission_hook(authority: &EmbeddedAuthority) -> Result<i32> {
         .read_to_end(&mut input)
         .context("read hook input")?;
     let socket = socket_from_env();
+    let authority = authority?;
     let reports = authority.reports_dir();
     let pane = subagent_hook::Pane {
         id: &pane,
@@ -2700,7 +2690,7 @@ fn run_permission_hook(authority: &EmbeddedAuthority) -> Result<i32> {
     Ok(0)
 }
 
-fn run_prompt_hook(authority: &EmbeddedAuthority) -> Result<i32> {
+fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -2708,6 +2698,7 @@ fn run_prompt_hook(authority: &EmbeddedAuthority) -> Result<i32> {
     std::io::stdin()
         .read_to_end(&mut input)
         .context("read hook input")?;
+    let authority = authority?;
     let ledger = authority.ledger();
     let state = authority.state_dir().to_path_buf();
     if let Some(place) = shepherd_here(authority.shepherd(), Some(&pane)) {
@@ -2746,7 +2737,7 @@ fn run_prompt_hook(authority: &EmbeddedAuthority) -> Result<i32> {
     Ok(0)
 }
 
-fn run_tool_hook(authority: &EmbeddedAuthority) -> Result<i32> {
+fn run_tool_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -2757,6 +2748,7 @@ fn run_tool_hook(authority: &EmbeddedAuthority) -> Result<i32> {
     std::io::stdin()
         .read_to_end(&mut input)
         .context("read hook input")?;
+    let authority = authority?;
     let ledger = authority.ledger();
     let pane = tool_hook::Pane {
         id: &pane,
