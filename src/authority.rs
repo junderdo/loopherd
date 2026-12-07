@@ -1,19 +1,47 @@
 //! The one place a herd's state is read and written (D211, D221). Outside
-//! this module the ledger and the shepherd record go through an
-//! [`Authority`], never their files.
+//! this module the ledger, the shepherd record, handoffs and pauses go
+//! through an [`Authority`], never their files.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
+use crate::handoff::{FileHandoffs, SetAside};
 use crate::ledger::{FileLedger, Ledger, Process};
+use crate::pause::{FilePaused, Reading};
 use crate::shepherd_resume::{FileShepherd, NewResume, Place, Recorded};
 
 pub trait Authority {
     fn ledger(&self) -> &dyn Ledger;
     fn ledger_mut(&mut self) -> &mut dyn Ledger;
     fn shepherd(&self) -> &dyn ShepherdRecord;
+    fn handoffs(&self) -> &dyn Handoffs;
+    fn paused(&self) -> &dyn Paused;
+}
+
+/// Each agent's handoff. The agent writes it itself, to the path
+/// `handoff::path` gives under [`EmbeddedAuthority::local_paths`].
+pub trait Handoffs: Sync {
+    /// `name`'s handoff waiting to be read, if any.
+    fn find(&self, name: &str) -> Option<PathBuf>;
+    /// Why [`find`](Handoffs::find) gave nothing for `name`, and what to do about it.
+    fn missing(&self, name: &str) -> String;
+    /// Moves `handoff`, as [`find`](Handoffs::find) gave it, to where a read
+    /// handoff goes, so no later restart reuses it.
+    fn set_aside(&self, name: &str, handoff: &Path) -> Result<SetAside>;
+}
+
+/// The herds paused, whose `feed` spawns no new workers (D23).
+pub trait Paused: Sync {
+    /// `herd`'s pause; a name that can't be a herd's is never paused.
+    fn read(&self, herd: &str) -> Reading;
+    /// Every pause by herd name; fails when they can't be listed.
+    fn all(&self) -> Result<Vec<(String, Reading)>>;
+    /// Records `herd` paused since `since`, RFC 3339, replacing any pause.
+    fn write(&self, herd: &str, since: &str, reason: Option<&str>) -> Result<()>;
+    /// Lifts `herd`'s pause; false when it had none.
+    fn remove(&self, herd: &str) -> Result<bool>;
 }
 
 /// Where the shepherd's Claude last ran, and the handoff it resumes from.
@@ -66,6 +94,8 @@ impl dyn ShepherdRecord + '_ {
 pub struct EmbeddedAuthority {
     ledger: FileLedger,
     shepherd: FileShepherd,
+    handoffs: FileHandoffs,
+    paused: FilePaused,
 }
 
 impl EmbeddedAuthority {
@@ -77,6 +107,8 @@ impl EmbeddedAuthority {
         EmbeddedAuthority {
             ledger: FileLedger::new(state.join("ledger.json")),
             shepherd: FileShepherd::new(state),
+            handoffs: FileHandoffs::new(state),
+            paused: FilePaused::new(&crate::pause::dir_in(state)),
         }
     }
 
@@ -109,15 +141,32 @@ impl Authority for EmbeddedAuthority {
     fn shepherd(&self) -> &dyn ShepherdRecord {
         &self.shepherd
     }
+
+    fn handoffs(&self) -> &dyn Handoffs {
+        &self.handoffs
+    }
+
+    fn paused(&self) -> &dyn Paused {
+        &self.paused
+    }
 }
 
-/// A test's ledger, the in-memory one by default, and an in-memory shepherd
-/// record that never sees a handoff, so it never resumes.
+/// A test's ledger, the in-memory one by default, an in-memory shepherd
+/// record and handoffs that never see a handoff, so nothing resumes, and
+/// pauses, in memory unless a test gives a temp dir's.
 #[cfg(test)]
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MemAuthority<L = crate::ledger::MemLedger> {
     pub ledger: L,
     pub shepherd: std::sync::Arc<MemShepherd>,
+    pub paused: std::sync::Arc<dyn Paused + Send>,
+}
+
+#[cfg(test)]
+impl<L: Ledger + Default> Default for MemAuthority<L> {
+    fn default() -> Self {
+        Self::new(L::default())
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +175,15 @@ impl<L: Ledger> MemAuthority<L> {
         MemAuthority {
             ledger,
             shepherd: Default::default(),
+            paused: std::sync::Arc::new(MemPaused::default()),
+        }
+    }
+
+    /// With the pause files in `dir`.
+    pub fn paused_in(self, dir: &Path) -> Self {
+        MemAuthority {
+            paused: std::sync::Arc::new(FilePaused::new(dir)),
+            ..self
         }
     }
 }
@@ -142,6 +200,91 @@ impl<L: Ledger> Authority for MemAuthority<L> {
 
     fn shepherd(&self) -> &dyn ShepherdRecord {
         &*self.shepherd
+    }
+
+    fn handoffs(&self) -> &dyn Handoffs {
+        &NoHandoffs
+    }
+
+    fn paused(&self) -> &dyn Paused {
+        &*self.paused
+    }
+}
+
+#[cfg(test)]
+pub struct NoHandoffs;
+
+#[cfg(test)]
+impl Handoffs for NoHandoffs {
+    fn find(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn missing(&self, name: &str) -> String {
+        format!("{name} has no handoff")
+    }
+
+    fn set_aside(&self, name: &str, _: &Path) -> Result<SetAside> {
+        anyhow::bail!("{name} has no handoff to set aside")
+    }
+}
+
+/// No herd is ever paused, for a test's `const` request.
+#[cfg(test)]
+pub struct Unpaused;
+
+#[cfg(test)]
+impl Paused for Unpaused {
+    fn read(&self, _: &str) -> Reading {
+        Reading::Unpaused
+    }
+
+    fn all(&self) -> Result<Vec<(String, Reading)>> {
+        Ok(vec![])
+    }
+
+    fn write(&self, herd: &str, _: &str, _: Option<&str>) -> Result<()> {
+        anyhow::bail!("{herd} can't be paused here")
+    }
+
+    fn remove(&self, _: &str) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// Pauses by herd: each one's `since` and reason.
+#[cfg(test)]
+#[derive(Default)]
+pub struct MemPaused(std::sync::Mutex<std::collections::BTreeMap<String, crate::pause::Pause>>);
+
+#[cfg(test)]
+impl Paused for MemPaused {
+    fn read(&self, herd: &str) -> Reading {
+        match self.0.lock().unwrap().get(herd) {
+            Some(pause) => Reading::Paused(pause.clone()),
+            None => Reading::Unpaused,
+        }
+    }
+
+    fn all(&self) -> Result<Vec<(String, Reading)>> {
+        let pauses = self.0.lock().unwrap();
+        let reading = |(herd, pause): (&String, &crate::pause::Pause)| {
+            (herd.clone(), Reading::Paused(pause.clone()))
+        };
+        Ok(pauses.iter().map(reading).collect())
+    }
+
+    fn write(&self, herd: &str, since: &str, reason: Option<&str>) -> Result<()> {
+        let pause = crate::pause::Pause {
+            since: Some(since.into()),
+            reason: reason.map(String::from),
+        };
+        self.0.lock().unwrap().insert(herd.into(), pause);
+        Ok(())
+    }
+
+    fn remove(&self, herd: &str) -> Result<bool> {
+        Ok(self.0.lock().unwrap().remove(herd).is_some())
     }
 }
 
@@ -308,11 +451,76 @@ mod tests {
         assert_eq!(shepherd.update(&place(), |r| r.used).unwrap(), Some(false));
     }
 
+    #[test]
+    fn a_pause_is_a_file_named_for_its_herd_in_the_state_dir_s_paused_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let paused = authority.paused();
+
+        paused
+            .write("prs", "2026-12-05T10:00:00Z", Some("freeze"))
+            .unwrap();
+
+        let file = state.path().join("paused/prs");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"since": "2026-12-05T10:00:00Z", "reason": "freeze"})
+        );
+        let pause = paused.read("prs").pause().unwrap();
+        assert_eq!(pause.since.as_deref(), Some("2026-12-05T10:00:00Z"));
+        assert_eq!(paused.all().unwrap().len(), 1);
+        assert!(paused.remove("prs").unwrap());
+        assert!(!file.exists());
+        assert!(!paused.remove("prs").unwrap());
+    }
+
+    #[test]
+    fn a_handoff_is_read_from_its_agent_s_dir_and_set_aside_beside_it() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let handoffs = authority.handoffs();
+        assert_eq!(handoffs.find("lh-1"), None);
+        let written = state.path().join("handoffs/lh-1/handoff.md");
+        fs::create_dir_all(written.parent().unwrap()).unwrap();
+        fs::write(&written, "## State\n").unwrap();
+
+        assert_eq!(handoffs.find("lh-1"), Some(written.clone()));
+        let aside = handoffs.set_aside("lh-1", &written).unwrap();
+
+        let prev = state.path().join("handoffs/lh-1/prev.md");
+        assert_eq!(aside.prev, prev);
+        assert_eq!(fs::read_to_string(prev).unwrap(), "## State\n");
+        assert_eq!(handoffs.find("lh-1"), None);
+        assert!(
+            handoffs
+                .missing("lh-1")
+                .contains(&written.display().to_string())
+        );
+    }
+
+    #[test]
+    fn a_test_s_pauses_round_trip_in_memory() {
+        let authority = MemAuthority::<crate::ledger::MemLedger>::default();
+        let paused = authority.paused();
+
+        paused.write("prs", "2026-12-05T10:00:00Z", None).unwrap();
+
+        assert!(paused.read("prs").pause().is_some());
+        assert!(paused.read("docs").pause().is_none());
+        assert!(paused.remove("prs").unwrap());
+        assert!(paused.all().unwrap().is_empty());
+    }
+
     /// The paths a process hands to another, which an authority off this
     /// machine can't serve; any new caller must be added here on purpose.
     const LOCAL_PATHS_CALLERS: &[(&str, &str)] = &[
         // The handoff writer.
         ("main.rs", "run_handoff"),
+        // The stop hook, whose ask names where a member writes its handoff.
+        ("main.rs", "run_stop_hook"),
+        // The shepherd's restart waiter, which pastes its handoff's path.
+        ("main.rs", "run_shepherd_wait"),
         // The view's split pane, pinned to this state dir.
         ("main.rs", "run_view"),
     ];

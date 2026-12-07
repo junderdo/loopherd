@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::authority::ShepherdRecord;
+use crate::authority::{Handoffs, ShepherdRecord};
 use crate::config::{self, ConfigFile};
 use crate::continuation::{is_plain_name, live_transcript, session_in, transcript_of};
 use crate::handoff;
@@ -383,6 +383,7 @@ pub fn handoff_block(
     input: &[u8],
     limit: &dyn Fn(Option<&str>) -> Result<SessionLimit>,
     state: &Path,
+    handoffs: &dyn Handoffs,
     note: &dyn Fn(String) -> Result<()>,
 ) -> Check {
     let Ok(input) = serde_json::from_slice::<Value>(input) else {
@@ -424,7 +425,7 @@ pub fn handoff_block(
     // A failed note must not skip the check; it surfaces only when nothing is asked.
     let deferred = |t: u64| subagents_running(&input) && t * 2 <= limit * 3;
     let reason = match tokens.filter(|&t| t > limit && !deferred(t)) {
-        Some(tokens) => ask(member, tokens, session, limit, state, note),
+        Some(tokens) => ask(member, tokens, session, limit, state, handoffs, note),
         None => Ok(None),
     };
     let reason = match reason {
@@ -452,6 +453,7 @@ fn ask(
     session: &str,
     limit: u64,
     state: &Path,
+    handoffs: &dyn Handoffs,
     note: &dyn Fn(String) -> Result<()>,
 ) -> Result<Option<String>> {
     let asked = state.join("handoff-asked");
@@ -460,9 +462,9 @@ fn ask(
         return Ok(None);
     }
     // Rotate before marking, so a failed rotation leaves the ask for the next stop.
-    let moved = match handoff::find(state, &member.name) {
+    let moved = match handoffs.find(&member.name) {
         Some(last) if !written_this_run(&last, state, &member.name)? => {
-            let aside = handoff::set_aside(state, &member.name, &last)?;
+            let aside = handoffs.set_aside(&member.name, &last)?;
             if let Some(warning) = aside.warning
                 && let Err(e) = note(format!("my Stop hook {warning}"))
             {
@@ -793,6 +795,18 @@ fn last_turn(transcript: &Path) -> Option<Turn> {
 mod tests {
     use super::*;
     use crate::ledger::Role;
+
+    /// [`super::handoff_block`] with the handoffs in `state`.
+    fn handoff_block(
+        member: &AgentRecord,
+        input: &[u8],
+        limit: &dyn Fn(Option<&str>) -> Result<SessionLimit>,
+        state: &Path,
+        note: &dyn Fn(String) -> Result<()>,
+    ) -> Check {
+        let handoffs = crate::handoff::FileHandoffs::new(state);
+        super::handoff_block(member, input, limit, state, &handoffs, note)
+    }
 
     fn config(text: Option<&str>) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();

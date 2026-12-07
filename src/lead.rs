@@ -3698,6 +3698,8 @@ mod tests {
             herdr,
             ledger,
             paths: &paths,
+            handoffs: &crate::handoff::FileHandoffs::new(paths.state_dir()),
+            paused: &crate::pause::FilePaused::new(&paths.paused),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {

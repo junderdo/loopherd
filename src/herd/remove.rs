@@ -52,7 +52,7 @@ pub fn remove(
         );
     }
     refuse_open(herdr, herd, &entries, &members)?;
-    for dir in ["reports", "handoffs"].map(|d| state.join(d)) {
+    for dir in [state.join("reports"), handoff::root(state)] {
         if dir.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
             bail!("refused: {} is a symlink", dir.display());
         }

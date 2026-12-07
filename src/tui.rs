@@ -90,7 +90,8 @@ pub enum Response {
 
 /// Where the reader finds what isn't in herdr or the ledger.
 pub struct Dirs {
-    pub pauses: Pauses,
+    /// Where herd files are listed for pauses; `None` when the environment names no config dir.
+    pub pause_herds: Option<PathBuf>,
     pub mailboxes: PathBuf,
     pub herds: herd::Paths,
     /// config.toml, where a theme picked with `t` is saved.
@@ -112,7 +113,11 @@ pub fn serve(
                 mailboxes: &dirs.mailboxes,
                 now: SystemTime::now(),
             };
-            let read = read(herdr, ledger, &dirs.pauses, options, Some(&subagents)).map(|read| {
+            let pauses = Pauses {
+                store: authority.paused(),
+                herds: dirs.pause_herds.clone(),
+            };
+            let read = read(herdr, ledger, &pauses, options, Some(&subagents)).map(|read| {
                 let mut mail = Mail::read(&dirs.mailboxes, &read.view);
                 mail.read_tails(herdr, &read.view);
                 let outlines = Outlines::read(&dirs.herds, &read.view);
@@ -1595,17 +1600,15 @@ max = 3
         let mut app = App::new(Options::default(), truecolor());
         let request = app.tick(now).unwrap();
         let dirs = Dirs {
-            pauses: Pauses::under(root),
+            pause_herds: Some(root.join("herds")),
             mailboxes: quiet_mail(ledger).path().into(),
             herds: herd::Paths::under(root),
             config: root.join("config.toml"),
             ..nowhere()
         };
-        app.apply(
-            serve(request, herdr, &MemAuthority::new(ledger.clone()), &dirs),
-            now,
-        )
-        .unwrap();
+        let authority = MemAuthority::new(ledger.clone()).paused_in(&root.join("paused"));
+        app.apply(serve(request, herdr, &authority, &dirs), now)
+            .unwrap();
         app
     }
 
@@ -1838,7 +1841,7 @@ max = 3
 
     fn dirs(mailboxes: &std::path::Path) -> Dirs {
         Dirs {
-            pauses: Pauses::under(std::path::Path::new("/nonexistent")),
+            pause_herds: Some("/nonexistent/herds".into()),
             mailboxes: mailboxes.into(),
             herds: plain_herds(),
             config: "/nonexistent/config.toml".into(),
@@ -3626,9 +3629,9 @@ max = 3
         let response = serve(
             request,
             &herdr,
-            &MemAuthority::new(ledger.clone()),
+            &MemAuthority::new(ledger.clone()).paused_in(&root.path().join("paused")),
             &Dirs {
-                pauses: Pauses::under(root.path()),
+                pause_herds: Some(root.path().join("herds")),
                 mailboxes: quiet_mail(&ledger).path().into(),
                 herds: plain_herds(),
                 config: root.path().join("config.toml"),

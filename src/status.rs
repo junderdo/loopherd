@@ -712,7 +712,7 @@ mod tests {
     }
 
     const PLAIN: Format = Format::Text { color: false };
-    fn not_paused() -> Pauses {
+    fn not_paused() -> Pauses<'static> {
         Pauses::under(Path::new("/nonexistent"))
     }
 
@@ -974,7 +974,7 @@ mod tests {
     fn no_config_dir_warns_that_memberless_pauses_are_hidden() {
         let root = paused_docs();
         let pauses = Pauses {
-            dir: root.path().join("paused"),
+            store: &crate::pause::FilePaused::new(&root.path().join("paused")),
             herds: None,
         };
 

@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::authority::Paused;
 use crate::herd::{self, Paths};
 use crate::ledger::Ledger;
 
@@ -98,21 +99,20 @@ pub struct Done {
     pub code: i32,
 }
 
-/// Where `status` and `view` find pauses, and the herd files that make a
+/// The pauses `status` and `view` show, and the herd files that make a
 /// pause worth showing.
-pub struct Pauses {
-    pub dir: PathBuf,
+pub struct Pauses<'a> {
+    pub store: &'a dyn Paused,
     /// `None` when the environment names no config dir.
     pub herds: Option<PathBuf>,
 }
 
-impl Pauses {
-    /// Needs `$HOME` only when neither `$XDG_STATE_HOME` nor a config dir is set.
-    pub fn from_env() -> Result<Pauses> {
-        Ok(Pauses {
-            dir: dir()?,
+impl<'a> Pauses<'a> {
+    pub fn from_env(store: &'a dyn Paused) -> Pauses<'a> {
+        Pauses {
+            store,
             herds: herd::herds_dir(),
-        })
+        }
     }
 
     /// Each herd's pause, for the herds in `known` and those with a herd file,
@@ -137,14 +137,14 @@ impl Pauses {
                 Err(e) => Some(format!("warning: can't list herd files, {hidden}: {e:#}")),
             },
         };
-        let readings = match all(&self.dir) {
+        let readings = match self.store.all() {
             Ok(pauses) => pauses
                 .into_iter()
                 .filter(|(h, _)| herds.contains(h))
                 .collect(),
             Err(_) => herds
                 .into_iter()
-                .map(|h| (h.clone(), read(&self.dir, &h)))
+                .map(|h| (h.clone(), self.store.read(&h)))
                 .collect(),
         };
         (readings, warning)
@@ -152,11 +152,11 @@ impl Pauses {
 }
 
 #[cfg(test)]
-impl Pauses {
+impl Pauses<'static> {
     /// Pauses in `root/paused`, herd files in `root/herds`.
-    pub fn under(root: &Path) -> Pauses {
+    pub fn under(root: &Path) -> Pauses<'static> {
         Pauses {
-            dir: root.join("paused"),
+            store: Box::leak(Box::new(FilePaused::new(&root.join("paused")))),
             herds: Some(root.join("herds")),
         }
     }
@@ -164,11 +164,58 @@ impl Pauses {
 
 /// `$XDG_STATE_HOME/loopherd/paused`, beside the ledger.
 pub fn dir() -> Result<PathBuf> {
-    Ok(crate::authority::state_dir_from_env()?.join("paused"))
+    Ok(dir_in(&crate::authority::state_dir_from_env()?))
 }
 
-/// `herd`'s pause file; a name that can't be a herd's is never paused.
-pub fn read(dir: &Path, herd: &str) -> Reading {
+/// A state dir's `paused/`.
+pub fn dir_in(state: &Path) -> PathBuf {
+    state.join("paused")
+}
+
+/// A file per paused herd, holding a [`Record`].
+#[derive(Clone)]
+pub struct FilePaused {
+    dir: PathBuf,
+}
+
+impl FilePaused {
+    /// The pauses in `dir`, [`dir_in`] a state dir.
+    pub fn new(dir: &Path) -> Self {
+        FilePaused {
+            dir: dir.to_path_buf(),
+        }
+    }
+}
+
+impl Paused for FilePaused {
+    fn read(&self, herd: &str) -> Reading {
+        read(&self.dir, herd)
+    }
+
+    fn all(&self) -> Result<Vec<(String, Reading)>> {
+        all(&self.dir)
+    }
+
+    fn write(&self, herd: &str, since: &str, reason: Option<&str>) -> Result<()> {
+        let record = Record {
+            since: since.into(),
+            reason: reason.map(String::from),
+        };
+        write(&self.dir, herd, &record)
+    }
+
+    fn remove(&self, herd: &str) -> Result<bool> {
+        let file = self.dir.join(herd);
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            removed => removed
+                .map(|()| true)
+                .with_context(|| format!("remove {}", file.display())),
+        }
+    }
+}
+
+fn read(dir: &Path, herd: &str) -> Reading {
     if !herd::is_name(herd) {
         return Reading::Unpaused;
     }
@@ -197,8 +244,7 @@ pub fn read(dir: &Path, herd: &str) -> Reading {
     }
 }
 
-/// Every pause file by herd name.
-pub fn all(dir: &Path) -> Result<Vec<(String, Reading)>> {
+fn all(dir: &Path) -> Result<Vec<(String, Reading)>> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         entries => entries.with_context(|| format!("read {}", dir.display()))?,
@@ -222,7 +268,13 @@ pub fn all(dir: &Path) -> Result<Vec<(String, Reading)>> {
 /// Pauses each herd, keeping an existing pause's time and replacing its
 /// reason only when `reason` is given; an empty one clears it. An unreadable
 /// pause file is replaced by a fresh pause. A herd that fails doesn't stop the rest.
-pub fn pause(paths: &Paths, herds: Herds, reason: Option<&str>, now: SystemTime) -> Result<Done> {
+pub fn pause(
+    paths: &Paths,
+    paused: &dyn Paused,
+    herds: Herds,
+    reason: Option<&str>,
+    now: SystemTime,
+) -> Result<Done> {
     if reason.is_some_and(|r| r.chars().any(unprintable)) {
         bail!("a reason can't hold control or format characters such as a newline");
     }
@@ -230,7 +282,7 @@ pub fn pause(paths: &Paths, herds: Herds, reason: Option<&str>, now: SystemTime)
     let mut lines = vec![];
     let herds = resolve(paths, herds, &mut lines)?;
     Ok(each(lines, herds, |herd| {
-        let (record, verb) = match read(&paths.paused, herd) {
+        let (record, verb) = match paused.read(herd) {
             Reading::Paused(Pause {
                 since: Some(since),
                 reason,
@@ -244,7 +296,7 @@ pub fn pause(paths: &Paths, herds: Herds, reason: Option<&str>, now: SystemTime)
                 (Record { since, reason }, "now")
             }
         };
-        write(&paths.paused, herd, &record)?;
+        paused.write(herd, &record.since, record.reason.as_deref())?;
         let pause = Pause {
             since: Some(record.since),
             reason: record.reason,
@@ -258,22 +310,24 @@ pub fn pause(paths: &Paths, herds: Herds, reason: Option<&str>, now: SystemTime)
 /// A herd that fails doesn't stop the rest.
 /// Each led herd resumed has its lead's watch announce its claimable tasks
 /// again, `reports` holding the watch's fired keys and locks.
-pub fn resume(paths: &Paths, ledger: &dyn Ledger, reports: &Path, herds: Herds) -> Result<Done> {
+pub fn resume(
+    paths: &Paths,
+    paused: &dyn Paused,
+    ledger: &dyn Ledger,
+    reports: &Path,
+    herds: Herds,
+) -> Result<Done> {
     let entries = ledger.entries().context("ledger")?;
     let mut lines = vec![];
     let herds = match herds {
-        Herds::One(herd) if herd::is_name(herd) && paths.paused.join(herd).exists() => {
+        Herds::One(herd) if !matches!(paused.read(herd), Reading::Unpaused) => {
             vec![herd.to_string()]
         }
         herds => resolve(paths, herds, &mut lines)?,
     };
     Ok(each(lines, herds, |herd| {
-        let file = paths.paused.join(herd);
-        match std::fs::remove_file(&file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(format!("{herd} is not paused"));
-            }
-            removed => removed.with_context(|| format!("remove {}", file.display()))?,
+        if !paused.remove(herd)? {
+            return Ok(format!("{herd} is not paused"));
         }
         let lead = entries
             .values()
@@ -406,6 +460,22 @@ mod tests {
 
     use super::*;
     use crate::ledger::{AgentRecord, MemLedger};
+
+    /// [`super::pause`] with the pauses `paths` names.
+    fn pause(paths: &Paths, herds: Herds, reason: Option<&str>, now: SystemTime) -> Result<Done> {
+        super::pause(paths, &FilePaused::new(&paths.paused), herds, reason, now)
+    }
+
+    /// [`super::resume`] with the pauses `paths` names.
+    fn resume(paths: &Paths, ledger: &dyn Ledger, reports: &Path, herds: Herds) -> Result<Done> {
+        super::resume(
+            paths,
+            &FilePaused::new(&paths.paused),
+            ledger,
+            reports,
+            herds,
+        )
+    }
 
     struct Setup {
         dir: tempfile::TempDir,

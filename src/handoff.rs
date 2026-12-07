@@ -8,9 +8,44 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
-/// `name`'s own directory under `handoffs/`.
+use crate::authority::Handoffs;
+
+/// The handoffs in a state dir on this machine.
+#[derive(Clone)]
+pub struct FileHandoffs {
+    state: PathBuf,
+}
+
+impl FileHandoffs {
+    pub fn new(state: &Path) -> Self {
+        FileHandoffs {
+            state: state.to_path_buf(),
+        }
+    }
+}
+
+impl Handoffs for FileHandoffs {
+    fn find(&self, name: &str) -> Option<PathBuf> {
+        find(&self.state, name)
+    }
+
+    fn missing(&self, name: &str) -> String {
+        missing(&self.state, name)
+    }
+
+    fn set_aside(&self, name: &str, handoff: &Path) -> Result<SetAside> {
+        set_aside(&self.state, name, handoff)
+    }
+}
+
+/// The directory every agent's handoffs sit under.
+pub fn root(state: &Path) -> PathBuf {
+    state.join("handoffs")
+}
+
+/// `name`'s own directory under [`root`].
 pub fn dir(state: &Path, name: &str) -> PathBuf {
-    state.join("handoffs").join(name)
+    root(state).join(name)
 }
 
 /// Where `name` writes its handoff.
@@ -144,11 +179,11 @@ pub fn files(state: &Path, name: &str) -> [PathBuf; 4] {
 
 /// Where an older release wrote `name`'s handoff, which [`find`] still reads.
 pub fn flat(state: &Path, name: &str) -> PathBuf {
-    state.join("handoffs").join(format!("{name}.md"))
+    root(state).join(format!("{name}.md"))
 }
 
 fn flat_prev(state: &Path, name: &str) -> PathBuf {
-    state.join("handoffs").join(format!("{name}.prev.md"))
+    root(state).join(format!("{name}.prev.md"))
 }
 
 #[cfg(test)]
