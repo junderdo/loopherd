@@ -9,7 +9,7 @@ use crate::broker::{LockHeld, StartBroker};
 use crate::herd::{Paths, Switches, lead_config, plan};
 use crate::herdr::Herdr;
 use crate::ledger::{Ledger, Role};
-use crate::report::{self, Body, Entry};
+use crate::report::{Body, Entry, Mailboxes};
 use crate::sandbox::{self, Probe};
 use crate::spawn::{Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, spawn};
 use crate::template::Template;
@@ -32,6 +32,7 @@ pub struct LeadRequest {
 pub fn lead(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
+    mailboxes: &Mailboxes,
     paths: &Paths,
     req: &LeadRequest,
     inherited_workspace: Option<&str>,
@@ -107,7 +108,7 @@ pub fn lead(
             warning += &format!("; not flagged in the ledger: {e:#}");
         }
         let note = Entry::new(SystemTime::now(), Body::Note { text });
-        if let Err(e) = report::append(&paths.state_dir().join("reports"), &name, &note) {
+        if let Err(e) = mailboxes.append(&name, &note) {
             warning += &format!("; not noted in its mailbox: {e:#}");
         }
         warnings.push(warning);
@@ -175,6 +176,7 @@ fn discard_unstarted(
 pub fn run(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
+    mailboxes: &Mailboxes,
     paths: &Paths,
     req: &LeadRequest,
     dry_run: bool,
@@ -184,7 +186,8 @@ pub fn run(
         let plan = self::dry_run(herdr, ledger, paths, req, inherited_workspace)?;
         return Ok((plan, 0));
     }
-    let (name, spawned, warnings) = lead(herdr, ledger, paths, req, inherited_workspace)?;
+    let (name, spawned, warnings) =
+        lead(herdr, ledger, mailboxes, paths, req, inherited_workspace)?;
     let (report, code) = spawned.report(&name);
     let warnings: String = warnings.iter().map(|w| format!("warning: {w}\n")).collect();
     Ok((warnings + &report, code))
@@ -460,6 +463,7 @@ mod tests {
         let result = lead(
             &herdr(),
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("nope"),
@@ -476,6 +480,7 @@ mod tests {
         let result = lead(
             &herdr().with_agent("lead-h"),
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -494,6 +499,7 @@ mod tests {
         let result = lead(
             &herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -512,6 +518,7 @@ mod tests {
         let result = lead(
             &herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -530,6 +537,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -560,6 +568,7 @@ mod tests {
         let result = lead(
             &*herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -591,6 +600,7 @@ mod tests {
         let result = lead(
             &*herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -667,6 +677,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -690,7 +701,15 @@ mod tests {
         let setup = Setup::with_lead("prompt = \"go\"");
         let mut ledger = MemLedger::default();
         let paths = setup.paths();
-        lead(&herdr(), &mut ledger, &paths, &request(&[]), Some("w1")).unwrap();
+        lead(
+            &herdr(),
+            &mut ledger,
+            &Mailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
         ledger.0.get_mut("lead-h").unwrap().retired = true;
         let mut other_session = herdr();
         other_session.fail_create_tab = true;
@@ -698,6 +717,7 @@ mod tests {
         let err = lead(
             &other_session,
             &mut ledger,
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -724,6 +744,7 @@ mod tests {
         let (name, spawned, _) = lead(
             &herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&["--effort", "max"]),
             Some("w1"),
@@ -771,6 +792,7 @@ mod tests {
         lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -837,6 +859,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -915,6 +938,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -932,6 +956,7 @@ mod tests {
         lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -969,6 +994,7 @@ mod tests {
         lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -990,6 +1016,7 @@ mod tests {
         lead(
             &herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -1110,6 +1137,7 @@ mod tests {
         let (_, _, warnings) = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -1143,6 +1171,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -1209,6 +1238,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -1295,6 +1325,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -1327,6 +1358,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -1358,6 +1390,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -1398,6 +1431,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -1432,8 +1466,15 @@ mod tests {
                 sandbox: no_socket_filter,
                 ..request(&[])
             };
-            let started = lead(&herdr, &mut ledger, &setup.paths(), &req, Some("w1"))
-                .map(|(_, _, warnings)| warnings);
+            let started = lead(
+                &herdr,
+                &mut ledger,
+                &Mailboxes::in_state(setup.paths().state_dir()),
+                &setup.paths(),
+                &req,
+                Some("w1"),
+            )
+            .map(|(_, _, warnings)| warnings);
             let flagged = ledger
                 .0
                 .get("lead-h")
@@ -1480,7 +1521,15 @@ mod tests {
         };
         let mut ledger = crate::ledger::NoUpdate(MemLedger::default());
 
-        let (_, _, warnings) = lead(&herdr, &mut ledger, &paths, &req, Some("w1")).unwrap();
+        let (_, _, warnings) = lead(
+            &herdr,
+            &mut ledger,
+            &Mailboxes::in_state(paths.state_dir()),
+            &paths,
+            &req,
+            Some("w1"),
+        )
+        .unwrap();
 
         let file = setup.root.join("home/.claude/settings.json");
         assert_eq!(
@@ -1517,6 +1566,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &req,
             Some("w1"),
@@ -1554,6 +1604,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -1577,6 +1628,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -1602,6 +1654,7 @@ mod tests {
             let err = lead(
                 &herdr,
                 &mut MemLedger::default(),
+                &Mailboxes::in_state(setup.paths().state_dir()),
                 &setup.paths(),
                 &request(&[flag]),
                 Some("w1"),
@@ -1640,6 +1693,7 @@ mod tests {
             let (out, code) = run(
                 &herdr,
                 &mut MemLedger::default(),
+                &Mailboxes::in_state(setup.paths().state_dir()),
                 &setup.paths(),
                 &request(args),
                 false,
@@ -1694,6 +1748,7 @@ mod tests {
             let err = lead(
                 &herdr,
                 &mut MemLedger::default(),
+                &Mailboxes::in_state(setup.paths().state_dir()),
                 &setup.paths(),
                 &request(args),
                 Some("w1"),
@@ -1736,6 +1791,7 @@ mod tests {
             let err = lead(
                 &herdr(),
                 &mut MemLedger::default(),
+                &Mailboxes::in_state(setup.paths().state_dir()),
                 &setup.paths(),
                 &request(&["--verbose"]),
                 Some("w1"),
@@ -1763,6 +1819,7 @@ mod tests {
         let err = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -1826,6 +1883,7 @@ mod tests {
             let err = lead(
                 &herdr(),
                 &mut MemLedger::default(),
+                &Mailboxes::in_state(setup.paths().state_dir()),
                 &setup.paths(),
                 &request(command_line),
                 Some("w1"),
@@ -1856,6 +1914,7 @@ mod tests {
         let err = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&["--frobnicate"]),
             Some("w1"),
@@ -1992,6 +2051,7 @@ mod tests {
         let (out, code) = run(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&["--add-dir", "/srv"]),
             false,
@@ -2003,7 +2063,9 @@ mod tests {
                        --add-dir /srv, from the command line";
         assert_eq!(code, 0);
         assert!(out.starts_with(&format!("warning: {warning}\n")), "{out}");
-        let (mailbox, _) = report::history(&setup.root.join("state/reports"), "lead-h").unwrap();
+        let (mailbox, _) = Mailboxes::at(&setup.root.join("state/reports"))
+            .history("lead-h")
+            .unwrap();
         assert!(
             mailbox.iter().any(|e| e.body
                 == Body::Note {
@@ -2031,6 +2093,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -2056,6 +2119,7 @@ mod tests {
         let err = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -2070,6 +2134,7 @@ mod tests {
         run(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             false,
@@ -2101,6 +2166,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -2126,6 +2192,7 @@ mod tests {
         let (out, code) = run(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             false,
@@ -2142,7 +2209,9 @@ mod tests {
         );
         assert_eq!(code, 0);
         assert!(out.starts_with(&format!("warning: {warning}\n")), "{out}");
-        let (mailbox, _) = report::history(&setup.root.join("state/reports"), "lead-h").unwrap();
+        let (mailbox, _) = Mailboxes::at(&setup.root.join("state/reports"))
+            .history("lead-h")
+            .unwrap();
         assert!(
             mailbox.iter().any(|e| e.body
                 == Body::Note {
@@ -2166,6 +2235,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&["--dangerously-skip-permissions"]),
             Some("w1"),
@@ -2191,6 +2261,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&["--settings", "/mine.json"]),
             Some("w1"),
@@ -2214,6 +2285,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -2285,6 +2357,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -2399,6 +2472,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -2435,6 +2509,7 @@ mod tests {
             lead(
                 &herdr,
                 &mut MemLedger::default(),
+                &Mailboxes::in_state(setup.paths().state_dir()),
                 &setup.paths(),
                 &request(&[]),
                 Some("w1"),
@@ -2503,6 +2578,7 @@ mod tests {
             let err = lead(
                 &herdr,
                 &mut MemLedger::default(),
+                &Mailboxes::in_state(setup.paths().state_dir()),
                 &setup.paths(),
                 &request(&[]),
                 Some("w1"),
@@ -2534,6 +2610,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &req,
             Some("w1"),
@@ -2560,6 +2637,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -2589,6 +2667,7 @@ mod tests {
             let err = lead(
                 &herdr,
                 &mut MemLedger::default(),
+                &Mailboxes::in_state(setup.paths().state_dir()),
                 &setup.paths(),
                 &request(&[]),
                 Some("w1"),
@@ -2627,6 +2706,7 @@ mod tests {
                 let err = lead(
                     &herdr,
                     &mut MemLedger::default(),
+                    &Mailboxes::in_state(setup.paths().state_dir()),
                     &setup.paths(),
                     &request(&[]),
                     Some("w1"),
@@ -2665,6 +2745,7 @@ mod tests {
         let (_, _, warnings) = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -2691,6 +2772,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &req,
             Some("w1"),
@@ -2730,6 +2812,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -2765,6 +2848,7 @@ mod tests {
         let (out, code) = run(
             &herdr,
             &mut ledger,
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             false,
@@ -2782,7 +2866,9 @@ mod tests {
         assert!(out.starts_with(&format!("warning: {warning}\n")), "{out}");
         assert!(herdr.started()[0].args.contains(&"--settings".to_string()));
         assert_eq!(ledger.0["lead-h"].unsandboxed, None);
-        let (mailbox, _) = report::history(&setup.root.join("state/reports"), "lead-h").unwrap();
+        let (mailbox, _) = Mailboxes::at(&setup.root.join("state/reports"))
+            .history("lead-h")
+            .unwrap();
         assert!(
             mailbox.iter().any(|e| e.body
                 == Body::Note {
@@ -2813,6 +2899,7 @@ mod tests {
         let started = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -2855,6 +2942,7 @@ mod tests {
         let started = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -2882,6 +2970,7 @@ mod tests {
         let err = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -2915,6 +3004,7 @@ mod tests {
         let err = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -2940,6 +3030,7 @@ mod tests {
         let err = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -2967,6 +3058,7 @@ mod tests {
         let err = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -2996,6 +3088,7 @@ mod tests {
         let err = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
@@ -3054,6 +3147,7 @@ mod tests {
         let err = lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3091,6 +3185,7 @@ mod tests {
         let err = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3120,6 +3215,7 @@ mod tests {
         let err = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3149,6 +3245,7 @@ mod tests {
         lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3167,6 +3264,7 @@ mod tests {
         let err = lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3195,8 +3293,16 @@ mod tests {
             ..request(&[])
         };
 
-        let (out, code) =
-            run(&herdr, &mut ledger, &setup.paths(), &req, false, Some("w1")).unwrap();
+        let (out, code) = run(
+            &herdr,
+            &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &req,
+            false,
+            Some("w1"),
+        )
+        .unwrap();
 
         let warning = "lead-h runs without its sandbox (bubblewrap not installed), \
                        guarded by its tool hook alone";
@@ -3207,7 +3313,9 @@ mod tests {
             ledger.0["lead-h"].unsandboxed.as_deref(),
             Some("bubblewrap not installed")
         );
-        let (mailbox, _) = report::history(&setup.root.join("state/reports"), "lead-h").unwrap();
+        let (mailbox, _) = Mailboxes::at(&setup.root.join("state/reports"))
+            .history("lead-h")
+            .unwrap();
         assert!(
             mailbox.iter().any(|e| e.body
                 == Body::Note {
@@ -3233,6 +3341,7 @@ mod tests {
         let (_, code) = run(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &req,
             false,
@@ -3263,6 +3372,7 @@ mod tests {
         let (report, code) = run(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &req,
             false,
@@ -3293,6 +3403,7 @@ mod tests {
         let (out, code) = run(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &req,
             false,
@@ -3327,6 +3438,7 @@ mod tests {
         let (out, code) = run(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &req,
             false,
@@ -3361,6 +3473,7 @@ mod tests {
         let (out, _) = run(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &req,
             false,
@@ -3385,6 +3498,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3400,6 +3514,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3415,6 +3530,7 @@ mod tests {
         lead(
             &herdr(),
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&["--verbose"]),
             Some("w1"),
@@ -3428,7 +3544,15 @@ mod tests {
 
     fn lead_err(setup: &Setup, ledger: &mut MemLedger) -> String {
         let herdr = herdr();
-        let err = lead(&herdr, ledger, &setup.paths(), &request(&[]), Some("w1")).unwrap_err();
+        let err = lead(
+            &herdr,
+            ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap_err();
         assert!(herdr.tabs().is_empty());
         format!("{err:#}")
     }
@@ -3450,6 +3574,7 @@ mod tests {
         lead(
             &herdr(),
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3471,6 +3596,7 @@ mod tests {
         lead(
             &herdr(),
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3486,6 +3612,7 @@ mod tests {
         lead(
             &herdr(),
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3531,6 +3658,7 @@ mod tests {
         lead(
             &herdr(),
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3552,6 +3680,7 @@ mod tests {
         lead(
             &herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3569,7 +3698,7 @@ mod tests {
             "lead-h",
             now,
             crate::ledger::Outcome::Retired,
-            std::path::Path::new("/nonexistent/reports"),
+            &Mailboxes::at(std::path::Path::new("/nonexistent/reports")),
             None,
             None,
             &mut out,
@@ -3595,6 +3724,7 @@ mod tests {
         lead(
             &herdr(),
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3614,7 +3744,7 @@ mod tests {
             "lead-h",
             std::time::SystemTime::now(),
             crate::ledger::Outcome::Retired,
-            std::path::Path::new("/nonexistent/reports"),
+            &Mailboxes::at(std::path::Path::new("/nonexistent/reports")),
             None,
             None,
             &mut out,
@@ -3635,6 +3765,7 @@ mod tests {
         lead(
             &herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3657,7 +3788,7 @@ mod tests {
             "lead-h",
             std::time::SystemTime::now(),
             crate::ledger::Outcome::Retired,
-            std::path::Path::new("/nonexistent/reports"),
+            &Mailboxes::at(std::path::Path::new("/nonexistent/reports")),
             None,
             Some(&own_pane),
             &mut out,
@@ -3698,6 +3829,7 @@ mod tests {
             herdr,
             ledger,
             paths: &paths,
+            mailboxes: &Mailboxes::in_state(paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&paths.paused),
             procs: &crate::process::ProcFs,
@@ -3733,6 +3865,7 @@ mod tests {
         lead(
             herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3810,13 +3943,29 @@ mod tests {
         let setup = Setup::with_lead("prompt = \"go\"");
         let mut ledger = MemLedger::default();
         let req = request(&[]);
-        lead(&herdr(), &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
+        lead(
+            &herdr(),
+            &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &req,
+            Some("w1"),
+        )
+        .unwrap();
         let first = ledger.0.get_mut("lead-h").unwrap();
         first.created = "2026-11-01T00:00:00Z".into();
         first.retired = true;
         let first = first.clone();
 
-        let (name, _, _) = lead(&herdr(), &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
+        let (name, _, _) = lead(
+            &herdr(),
+            &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &req,
+            Some("w1"),
+        )
+        .unwrap();
 
         assert_eq!(name, "lead-h");
         let entry = &ledger.0["lead-h"];
@@ -3832,7 +3981,15 @@ mod tests {
         setup.copy_herd("b");
         let mut ledger = MemLedger::default();
         let paths = setup.paths();
-        lead(&herdr(), &mut ledger, &paths, &request_for("a"), Some("w1")).unwrap();
+        lead(
+            &herdr(),
+            &mut ledger,
+            &Mailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request_for("a"),
+            Some("w1"),
+        )
+        .unwrap();
         let worker = AgentRecord {
             name: "b-worker".into(),
             herd: Some("b".into()),
@@ -3845,10 +4002,26 @@ mod tests {
         };
         ledger.0.insert(worker.name.clone(), worker);
 
-        lead(&herdr(), &mut ledger, &paths, &request_for("b"), Some("w1")).unwrap();
+        lead(
+            &herdr(),
+            &mut ledger,
+            &Mailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request_for("b"),
+            Some("w1"),
+        )
+        .unwrap();
         assert!(ledger.0["lead-b"].is_lead());
 
-        let err = lead(&herdr(), &mut ledger, &paths, &request_for("a"), Some("w1")).unwrap_err();
+        let err = lead(
+            &herdr(),
+            &mut ledger,
+            &Mailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request_for("a"),
+            Some("w1"),
+        )
+        .unwrap_err();
         assert_eq!(
             format!("{err:#}"),
             "a already has a lead, lead-a; retire it first"
@@ -3862,6 +4035,7 @@ mod tests {
         lead(
             &herdr(),
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3889,6 +4063,7 @@ mod tests {
         lead(
             &herdr(),
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -3907,6 +4082,7 @@ mod tests {
             let err = lead(
                 &herdr,
                 &mut MemLedger::default(),
+                &Mailboxes::in_state(setup.paths().state_dir()),
                 &setup.paths(),
                 &request_for(herd),
                 Some("w1"),
@@ -3926,6 +4102,7 @@ mod tests {
         lead(
             &herdr(),
             &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request_for(&"h".repeat(27)),
             Some("w1"),
@@ -3942,6 +4119,7 @@ mod tests {
         let (plan, code) = run(
             &herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             true,
@@ -3957,6 +4135,7 @@ mod tests {
         let (report, code) = run(
             &herdr,
             &mut ledger,
+            &Mailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             false,

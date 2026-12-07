@@ -13,7 +13,7 @@ use crate::herdr::{AgentStatus, Herdr};
 use crate::lead::{LeadPrompt, rendered};
 use crate::ledger::{Ledger, Process};
 use crate::lock::Lock;
-use crate::report::{Body, Entry, SinceHandoff, append, member_of_own_pane, since_handoff};
+use crate::report::{Body, Entry, Mailboxes, SinceHandoff, member_of_own_pane};
 use crate::sandbox::{self, Running};
 use crate::shell::quote;
 use crate::subagent_view::ensure_main_view;
@@ -30,8 +30,9 @@ pub struct RestartRequest<'a> {
     pub own_lineage: &'a [Process],
     /// Reads a pane's shell process from herdr.
     pub pane_shell: &'a dyn Fn(&str) -> Result<Option<Process>>,
-    /// loopherd's state dir, holding `reports/`.
+    /// loopherd's state dir, holding the `restarts/` claims.
     pub state: &'a Path,
+    pub mailboxes: &'a Mailboxes,
     pub handoffs: &'a dyn Handoffs,
     /// Where a lead's switches and review-round limit are read from.
     pub paths: &'a Paths,
@@ -115,7 +116,7 @@ pub fn restart(
         .into());
     }
     if !req.force
-        && let Some(why) = unfinished(req.state, name, agent.status)?
+        && let Some(why) = unfinished(req.mailboxes, name, agent.status)?
     {
         // A lead can't force a restart; its broker refuses --force.
         let why = match req.caller {
@@ -259,8 +260,8 @@ pub fn restart(
 /// Why `name` can't be restarted without `--force` yet, if anything: it must
 /// have reported a handoff since its last start, stopped finished with nothing
 /// in flight since, and show idle or done in herdr.
-fn unfinished(state: &Path, name: &str, status: AgentStatus) -> Result<Option<String>> {
-    Ok(match since_handoff(&state.join("reports"), name)? {
+fn unfinished(mailboxes: &Mailboxes, name: &str, status: AgentStatus) -> Result<Option<String>> {
+    Ok(match mailboxes.since_handoff(name)? {
         SinceHandoff::None => Some(format!(
             "{name} hasn't handed off since it started (after a revive, check `loopherd reports --all {name}` for its handoff)"
         )),
@@ -390,7 +391,7 @@ fn poll_then_restart(
         }
         // Reports first: a restart moves the handoff aside before it logs the
         // start, so a start seen here means the handoff is gone.
-        let since = since_handoff(&req.state.join("reports"), name)?;
+        let since = req.mailboxes.since_handoff(name)?;
         between_reads();
         let Some(handoff) = waiting_handoff() else {
             return Ok(Ok(Waited::RestartedElsewhere));
@@ -415,7 +416,7 @@ fn poll_then_restart(
                             },
                         );
                         // The restart is done; a lost note mustn't read as a failed one.
-                        let _ = append(&req.state.join("reports"), name, &note);
+                        let _ = req.mailboxes.append(name, &note);
                     }
                     return Ok(Ok(Waited::Restarted));
                 }
@@ -450,12 +451,12 @@ fn waiting_on(herdr: &dyn Herdr, req: &RestartRequest) -> Result<Option<String>>
     if agent.status == AgentStatus::Blocked {
         return Ok(Some(format!("{name} is blocked in pane {}", agent.pane_id)));
     }
-    unfinished(req.state, name, agent.status)
+    unfinished(req.mailboxes, name, agent.status)
 }
 
 fn gave_up(req: &RestartRequest, text: String) -> Result<Waited> {
     let note = Entry::new(SystemTime::now(), Body::Note { text });
-    append(&req.state.join("reports"), req.name, &note)?;
+    req.mailboxes.append(req.name, &note)?;
     Ok(Waited::GaveUp)
 }
 
@@ -478,6 +479,7 @@ pub fn schedule_self(
     own_pane: Option<&str>,
     own_lineage: &[Process],
     state: &Path,
+    mailboxes: &Mailboxes,
     handoffs: &dyn Handoffs,
 ) -> Result<Scheduled> {
     let pane = own_pane.ok_or_else(|| {
@@ -492,7 +494,7 @@ pub fn schedule_self(
                 "no member runs in pane {pane} of this herdr, and no shepherd handoff is recorded for this pane and Claude"
             )
         })?;
-    schedule_member(member, state, handoffs)
+    schedule_member(member, state, mailboxes, handoffs)
 }
 
 /// Claims a self-restart for `member`, as [`schedule_self`] does once it has
@@ -500,6 +502,7 @@ pub fn schedule_self(
 pub fn schedule_member(
     member: &crate::ledger::AgentRecord,
     state: &Path,
+    mailboxes: &Mailboxes,
     handoffs: &dyn Handoffs,
 ) -> Result<Scheduled> {
     let name = member.name.clone();
@@ -509,7 +512,7 @@ pub fn schedule_member(
     if handoffs.find(&name).is_none() {
         bail!("{}", handoffs.missing(&name));
     }
-    match since_handoff(&state.join("reports"), &name)? {
+    match mailboxes.since_handoff(&name)? {
         SinceHandoff::None => bail!(
             "{name} hasn't reported --kind handoff since it started; write its handoff, report it, then run this"
         ),
@@ -634,7 +637,7 @@ mod tests {
     use super::*;
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
     use crate::ledger::{AgentRecord, MemLedger};
-    use crate::report::{Background, Body, Entry, Stop, Tally, append};
+    use crate::report::{Background, Body, Entry, Stop, Tally};
     use crate::subagent_view::screens::{MAIN_VIEW, SUBAGENT_PICKER, SUBAGENT_PROMPT};
     use std::path::{Path, PathBuf};
 
@@ -816,12 +819,9 @@ mod tests {
 
         fn put_at(&self, at: &str, body: Body) {
             let at = humantime::parse_rfc3339(at).unwrap();
-            append(
-                &self.state.path().join("reports"),
-                "lh-1",
-                &Entry::new(at, body),
-            )
-            .unwrap();
+            Mailboxes::at(&self.state.path().join("reports"))
+                .append("lh-1", &Entry::new(at, body))
+                .unwrap();
         }
 
         /// A finished stop after a handoff report.
@@ -890,6 +890,7 @@ mod tests {
                 force,
                 own_pane,
                 state: self.state.path(),
+                mailboxes: &Mailboxes::in_state(self.state.path()),
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
                 caller: self.caller,
@@ -947,6 +948,7 @@ mod tests {
                 own_lineage: &[],
                 pane_shell: &|_| Ok(Some(crate::process::PANE_SHELL)),
                 state: self.state.path(),
+                mailboxes: &Mailboxes::in_state(self.state.path()),
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
                 caller: None,
@@ -965,7 +967,8 @@ mod tests {
         }
 
         fn notes(&self) -> Vec<String> {
-            crate::report::history(&self.state.path().join("reports"), "lh-1")
+            Mailboxes::at(&self.state.path().join("reports"))
+                .history("lh-1")
                 .unwrap()
                 .0
                 .into_iter()
@@ -1390,6 +1393,7 @@ mod tests {
             stop.as_bytes(),
             &crate::context::fixed_limit(100),
             w.state.path(),
+            &Mailboxes::in_state(w.state.path()),
             &crate::handoff::FileHandoffs::new(w.state.path()),
             w.state.path(),
             &|_| Ok(()),
@@ -2645,6 +2649,7 @@ mod tests {
             own_pane,
             &[],
             w.state.path(),
+            &Mailboxes::in_state(w.state.path()),
             &crate::handoff::FileHandoffs::new(w.state.path()),
         )
     }
@@ -3030,6 +3035,7 @@ mod tests {
                 Some("w1:p1"),
                 &[],
                 w.state.path(),
+                &Mailboxes::in_state(w.state.path()),
                 &crate::handoff::FileHandoffs::new(w.state.path())
             )
             .err()

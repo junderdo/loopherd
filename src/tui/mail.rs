@@ -1,4 +1,4 @@
-//! The members' mailboxes as the view reads them: through `report::history`,
+//! The members' mailboxes as the view reads them: through `Mailboxes::history`,
 //! with no cursor and no lock, so the view never consumes a report that
 //! `loopherd reports` or the watch would print.
 
@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::herd_view::{Member, View};
 use crate::herdr::{AgentStatus, Herdr};
 use crate::pane_event::{block_reason, retracted};
-use crate::report::{Body, Entry, history};
+use crate::report::{Body, Entry, Mailboxes, local};
 
 #[derive(Debug, Default)]
 pub struct Mail {
@@ -22,24 +22,25 @@ pub struct Mail {
 
 impl Mail {
     /// The mailboxes of `view`'s members. Retired ones, listed only with
-    /// `all`, are read for the detail pane and never warned about.
-    pub fn read(dir: &Path, view: &View) -> Mail {
+    /// `all`, are read for the detail pane and never warned about. A warning
+    /// names a file under `local_dir`, the mailboxes' directory on this machine.
+    pub fn read(mailboxes: &Mailboxes, local_dir: &Path, view: &View) -> Mail {
         let mut mail = Mail::default();
         for member in view.retired.iter().flatten() {
-            if let Ok((entries, _)) = history(dir, &member.name) {
+            if let Ok((entries, _)) = mailboxes.history(&member.name) {
                 mail.boxes.insert(member.name.clone(), entries);
             }
         }
         for member in active(view) {
             let name = &member.name;
-            if !crate::report::has_mailbox(dir, name) {
+            if !mailboxes.has(name) {
                 mail.warnings.push(format!("warning: {name}: no mailbox"));
                 continue;
             }
-            match history(dir, name) {
+            match mailboxes.history(name) {
                 Ok((entries, skipped)) => {
                     if let Some(e) = &skipped.unreadable_flat_file {
-                        let flat = crate::report::flat_mailbox_path(dir, name);
+                        let flat = local::flat_mailbox(local_dir, name);
                         mail.warnings.push(unreadable(name, &flat, e));
                     }
                     let bad = skipped.bad_lines;
@@ -51,7 +52,7 @@ impl Mail {
                         ));
                     }
                     if member.status == AgentStatus::Blocked
-                        && let Some(reason) = block_reason(dir, name, &entries)
+                        && let Some(reason) = block_reason(mailboxes, name, &entries)
                     {
                         mail.blocks
                             .insert(name.clone(), Why::Reason(reason.to_string()));
@@ -59,13 +60,13 @@ impl Mail {
                     mail.boxes.insert(name.clone(), entries);
                 }
                 Err(e) => {
-                    // An unreadable flat file beside mailbox.jsonl lands in
+                    // An unreadable flat file beside the mailbox file lands in
                     // `skipped`, so here it failed only if it stands alone.
-                    let path = crate::report::mailbox_path(dir, name);
+                    let path = local::mailbox(local_dir, name);
                     let path = if path.exists() {
                         path
                     } else {
-                        crate::report::flat_mailbox_path(dir, name)
+                        local::flat_mailbox(local_dir, name)
                     };
                     mail.warnings.push(unreadable(name, &path, &e));
                 }

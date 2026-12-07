@@ -14,7 +14,7 @@ use crate::context::Check;
 use crate::continuation::{follow_recorded, live_for};
 use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::process::{self, Claim, Procs};
-use crate::report::{Background, Body, Entry, Stop, Tally, Unknown, append, member_of_own_pane};
+use crate::report::{Background, Body, Entry, Mailboxes, Stop, Tally, Unknown, member_of_own_pane};
 use crate::shepherd_resume::{Place, StopAt};
 
 /// Where the hook runs: `$HERDR_PANE_ID`, `$HERDR_SOCKET_PATH` and `$CLAUDE_PID`.
@@ -50,7 +50,7 @@ pub enum Stopped {
 pub fn stop_hook(
     ledger: &mut dyn Ledger,
     procs: &dyn Procs,
-    dir: &Path,
+    mailboxes: &Mailboxes,
     pane: &Pane,
     input: &[u8],
     now: SystemTime,
@@ -86,7 +86,7 @@ pub fn stop_hook(
                 if let Err(e) = follow_session(ledger, &entries, member, &stop) {
                     warn(format!("could not update {}'s session: {e:#}", member.name));
                 }
-                return settle(dir, pane, member, stop, now, handoff, warn);
+                return settle(mailboxes, pane, member, stop, now, handoff, warn);
             }
             Some(ours) => {
                 warn(format!(
@@ -103,7 +103,9 @@ pub fn stop_hook(
                             Claim::Declined
                         });
                 match claim {
-                    Claim::Claimed => return settle(dir, pane, member, stop, now, handoff, warn),
+                    Claim::Claimed => {
+                        return settle(mailboxes, pane, member, stop, now, handoff, warn);
+                    }
                     Claim::Nested => {
                         warn(format!(
                             "dropped a stop from process {pid} in {}'s pane; it is not the pane's top-level Claude",
@@ -125,7 +127,7 @@ pub fn stop_hook(
         ));
         return Ok(None);
     }
-    settle(dir, pane, member, stop, now, handoff, warn)
+    settle(mailboxes, pane, member, stop, now, handoff, warn)
 }
 
 fn follow_session(
@@ -157,7 +159,7 @@ fn follow_session(
 /// `handoff` files the stop with a warning and whatever it measured. Only a member recorded in this
 /// pane's herdr is asked, never a socketless one.
 fn settle(
-    dir: &Path,
+    mailboxes: &Mailboxes,
     pane: &Pane,
     member: &AgentRecord,
     mut stop: Stop,
@@ -180,7 +182,7 @@ fn settle(
     stop.context = check.measured.map(|m| m.tokens);
     stop.limit = check.measured.map(|m| m.limit);
     stop.window = check.window;
-    append(dir, &name, &Entry::new(now, Body::Stop(stop)))?;
+    mailboxes.append(&name, &Entry::new(now, Body::Stop(stop)))?;
     Ok(Some(Stopped::Filed(name)))
 }
 
@@ -389,7 +391,7 @@ mod tests {
         let filed = stop_hook(
             ledger,
             procs,
-            dir,
+            &Mailboxes::at(dir),
             &pane,
             input.as_bytes(),
             at(),
@@ -837,7 +839,7 @@ mod tests {
         let stopped = stop_hook(
             ledger,
             &FakeProcs::default(),
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &pane,
             input.as_bytes(),
             at(),
@@ -979,7 +981,7 @@ mod tests {
         let who = stop_hook(
             &mut l,
             &two_claudes(),
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &pane,
             stop_from("branched").as_bytes(),
             at(),
@@ -1057,7 +1059,7 @@ mod tests {
         stop_hook(
             ledger,
             &two_claudes(),
-            dir,
+            &Mailboxes::at(dir),
             &pane,
             input.as_bytes(),
             at(),
@@ -1088,6 +1090,7 @@ mod tests {
                 input.as_bytes(),
                 &crate::context::fixed_limit(100),
                 &state,
+                &Mailboxes::in_state(&state),
                 &crate::handoff::FileHandoffs::new(&state),
                 &state,
                 &|_| Ok(()),
@@ -1153,6 +1156,7 @@ mod tests {
                 input.as_bytes(),
                 &crate::context::fixed_limit(100),
                 &state,
+                &Mailboxes::in_state(&state),
                 &crate::handoff::FileHandoffs::new(&state),
                 &state,
                 &|_| Ok(()),
@@ -1244,7 +1248,7 @@ mod tests {
         let stopped = stop_hook(
             &mut l,
             &FakeProcs::default(),
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &pane,
             b"{}",
             at(),

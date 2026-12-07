@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::notify;
-use crate::report::{self, Body, Entry, member_in};
+use crate::report::{Body, Entry, Mailboxes, member_in};
 
 /// The suffix of the mark `<member>.block-recorded`, present while the
 /// member's current block has its `blocked` entry.
@@ -26,7 +26,7 @@ pub const BLOCK_RECORDED: &str = "block-recorded";
 /// else records nothing. `pane_shell` reads a pane's shell process from herdr.
 pub fn event_hook(
     ledger: &mut dyn Ledger,
-    dir: &Path,
+    mailboxes: &Mailboxes,
     event: &str,
     json: &str,
     socket: Option<&Path>,
@@ -39,8 +39,10 @@ pub fn event_hook(
     let (key, held_in): (_, fn(&AgentRecord) -> Option<&str>) = match event {
         "tab.closed" => ("tab_id", |m| m.tab_id.as_deref()),
         "workspace.closed" => ("workspace_id", |m| Some(&m.workspace)),
-        "pane.moved" => return follow_move(ledger, &entries, dir, data, socket, now, pane_shell),
-        _ => return pane_event(&entries, dir, event, data, socket, now),
+        "pane.moved" => {
+            return follow_move(ledger, &entries, mailboxes, data, socket, now, pane_shell);
+        }
+        _ => return pane_event(&entries, mailboxes, event, data, socket, now),
     };
     let Some(id) = data[key].as_str() else {
         return Ok(());
@@ -52,7 +54,7 @@ pub fn event_hook(
     let failed: Vec<String> = entries
         .values()
         .filter(|m| !m.retired && m.socket.as_deref() == socket && held_in(m) == Some(id))
-        .filter_map(|m| record_closed_gone(&*ledger, dir, &m.name, closed, now).err())
+        .filter_map(|m| record_closed_gone(&*ledger, mailboxes, &m.name, closed, now).err())
         .map(|e| format!("{e:#}"))
         .collect();
     match failed.is_empty() {
@@ -69,7 +71,7 @@ pub fn event_hook(
 fn follow_move(
     ledger: &mut dyn Ledger,
     entries: &BTreeMap<String, AgentRecord>,
-    dir: &Path,
+    mailboxes: &Mailboxes,
     data: &Value,
     socket: Option<&Path>,
     now: SystemTime,
@@ -132,19 +134,14 @@ fn follow_move(
         } => Some(w.as_str()) == previous_workspace,
         _ => false,
     };
-    report::append_unless(
-        dir,
-        &member.name,
-        &Entry::new(now, Body::Moved {}),
-        |entries| {
-            // A gone for a place this live pane left is false whatever came after it.
-            let last = entries
-                .iter()
-                .rev()
-                .find(|e| matches!(e.body, Body::Gone { .. } | Body::Moved {}));
-            !last.is_some_and(|e| left(&e.body))
-        },
-    )?;
+    mailboxes.append_unless(&member.name, &Entry::new(now, Body::Moved {}), |entries| {
+        // A gone for a place this live pane left is false whatever came after it.
+        let last = entries
+            .iter()
+            .rev()
+            .find(|e| matches!(e.body, Body::Gone { .. } | Body::Moved {}));
+        !last.is_some_and(|e| left(&e.body))
+    })?;
     let unread = |why: String| {
         anyhow!(
             "{} followed to {pane}, but {why}, so its old pane id {previous_pane} matches no process",
@@ -160,7 +157,7 @@ fn follow_move(
 
 fn pane_event(
     entries: &BTreeMap<String, AgentRecord>,
-    dir: &Path,
+    mailboxes: &Mailboxes,
     event: &str,
     data: &Value,
     socket: Option<&Path>,
@@ -174,16 +171,16 @@ fn pane_event(
     };
     match (event, data["agent_status"].as_str()) {
         ("pane.agent_status_changed", Some("blocked")) => {
-            record_blocked(dir, &member.name, now)?;
+            record_blocked(mailboxes, &member.name, now)?;
         }
         ("pane.agent_status_changed", Some("working" | "idle" | "done")) => {
-            notify::forget_block(dir, &member.name)?;
+            notify::forget_block(mailboxes.reports_dir(), &member.name)?;
         }
         ("pane.exited", _) => {
-            record_gone(dir, &member.name, None, now)?;
+            record_gone(mailboxes, &member.name, None, now)?;
         }
         ("pane.closed", _) => {
-            record_gone(dir, &member.name, Some(pane), now)?;
+            record_gone(mailboxes, &member.name, Some(pane), now)?;
         }
         _ => {}
     }
@@ -192,7 +189,8 @@ fn pane_event(
 
 /// Appends a `blocked` entry to `name`'s mailbox unless its current block
 /// already has one. Returns whether it appended.
-pub fn record_blocked(dir: &Path, name: &str, now: SystemTime) -> Result<bool> {
+pub fn record_blocked(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Result<bool> {
+    let dir = mailboxes.reports_dir();
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mark = dir.join(format!("{name}.{BLOCK_RECORDED}"));
     match OpenOptions::new().write(true).create_new(true).open(&mark) {
@@ -200,7 +198,7 @@ pub fn record_blocked(dir: &Path, name: &str, now: SystemTime) -> Result<bool> {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("create {}", mark.display())),
     }
-    if let Err(e) = report::append(dir, name, &Entry::new(now, Body::Blocked { reason: None })) {
+    if let Err(e) = mailboxes.append(name, &Entry::new(now, Body::Blocked { reason: None })) {
         // Unmarked, the next blocked event or poll records it again.
         let _ = fs::remove_file(&mark);
         return Err(e);
@@ -211,7 +209,13 @@ pub fn record_blocked(dir: &Path, name: &str, now: SystemTime) -> Result<bool> {
 /// Appends a `blocked` entry with `reason` to `name`'s mailbox, even when its
 /// current block already has one, and marks the block recorded so herdr's
 /// sighting of it adds no bare entry after the reason.
-pub fn record_block_reason(dir: &Path, name: &str, reason: &str, now: SystemTime) -> Result<()> {
+pub fn record_block_reason(
+    mailboxes: &Mailboxes,
+    name: &str,
+    reason: &str,
+    now: SystemTime,
+) -> Result<()> {
+    let dir = mailboxes.reports_dir();
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mark = dir.join(format!("{name}.{BLOCK_RECORDED}"));
     let marked = match OpenOptions::new().write(true).create_new(true).open(&mark) {
@@ -220,7 +224,7 @@ pub fn record_block_reason(dir: &Path, name: &str, reason: &str, now: SystemTime
         Err(e) => return Err(e).with_context(|| format!("create {}", mark.display())),
     };
     let reason = Some(reason.to_string());
-    if let Err(e) = report::append(dir, name, &Entry::new(now, Body::Blocked { reason })) {
+    if let Err(e) = mailboxes.append(name, &Entry::new(now, Body::Blocked { reason })) {
         if marked {
             let _ = fs::remove_file(&mark);
         }
@@ -230,8 +234,13 @@ pub fn record_block_reason(dir: &Path, name: &str, reason: &str, now: SystemTime
 }
 
 /// The reason `name` is blocked, as `entries` (its mailbox) last recorded it
-/// for the block still marked in `dir`.
-pub fn block_reason<'a>(dir: &Path, name: &str, entries: &'a [Entry]) -> Option<&'a str> {
+/// for the block still marked beside the mailboxes.
+pub fn block_reason<'a>(
+    mailboxes: &Mailboxes,
+    name: &str,
+    entries: &'a [Entry],
+) -> Option<&'a str> {
+    let dir = mailboxes.reports_dir();
     if !dir.join(format!("{name}.{BLOCK_RECORDED}")).exists() {
         return None;
     }
@@ -248,20 +257,27 @@ const DIALOG_GRACE: Duration = Duration::from_secs(15);
 
 /// Whether `name`'s block was just recorded with a reason, so herdr may not
 /// show it blocked yet.
-pub fn dialog_pending(dir: &Path, name: &str, now: SystemTime) -> bool {
+pub fn dialog_pending(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> bool {
+    let dir = mailboxes.reports_dir();
     let mark = dir.join(format!("{name}.{BLOCK_RECORDED}"));
     let fresh = fs::metadata(&mark)
         .and_then(|m| m.modified())
         .is_ok_and(|at| now.duration_since(at).unwrap_or_default() < DIALOG_GRACE);
     fresh
-        && report::history(dir, name)
-            .is_ok_and(|(entries, _)| block_reason(dir, name, &entries).is_some())
+        && mailboxes
+            .history(name)
+            .is_ok_and(|(entries, _)| block_reason(mailboxes, name, &entries).is_some())
 }
 
 /// Appends a `gone` entry to `name`'s mailbox, holding `closed` when its
 /// pane was closed, unless one is there with no sign of life after it.
 /// Returns whether it appended.
-fn record_gone(dir: &Path, name: &str, closed: Option<&str>, now: SystemTime) -> Result<bool> {
+fn record_gone(
+    mailboxes: &Mailboxes,
+    name: &str,
+    closed: Option<&str>,
+    now: SystemTime,
+) -> Result<bool> {
     let gone = Entry::new(
         now,
         Body::Gone {
@@ -270,7 +286,7 @@ fn record_gone(dir: &Path, name: &str, closed: Option<&str>, now: SystemTime) ->
             workspace: None,
         },
     );
-    report::append_unless(dir, name, &gone, already_gone)
+    mailboxes.append_unless(name, &gone, already_gone)
 }
 
 #[derive(Clone, Copy)]
@@ -283,7 +299,7 @@ enum Closed<'a> {
 /// the ledger, read under the mailbox lock, no longer holds it there.
 fn record_closed_gone(
     ledger: &dyn Ledger,
-    dir: &Path,
+    mailboxes: &Mailboxes,
     name: &str,
     closed: Closed,
     now: SystemTime,
@@ -307,7 +323,7 @@ fn record_closed_gone(
         ),
     };
     let (Closed::Tab(id) | Closed::Workspace(id)) = closed;
-    report::append_unless(dir, name, &Entry::new(now, body), |entries| {
+    mailboxes.append_unless(name, &Entry::new(now, body), |entries| {
         let moved_out = ledger
             .entries()
             .is_ok_and(|e| e.get(name).is_some_and(|m| !still_in(m, id)));
@@ -358,7 +374,7 @@ pub fn retracted(later: &[Entry]) -> bool {
 /// last saw the member live: a member back in its pane without a start can
 /// go again. A retracted `gone` doesn't count.
 pub fn record_gone_after(
-    dir: &Path,
+    mailboxes: &Mailboxes,
     name: &str,
     now: SystemTime,
     seen_live: SystemTime,
@@ -372,7 +388,7 @@ pub fn record_gone_after(
             workspace: None,
         },
     );
-    report::append_unless(dir, name, &gone, |entries| {
+    mailboxes.append_unless(name, &gone, |entries| {
         entries.iter().enumerate().any(|(i, e)| {
             matches!(e.body, Body::Gone { .. })
                 && !retracted(&entries[i + 1..])
@@ -410,7 +426,7 @@ mod tests {
         let socket = Some(Path::new(SOCKET));
         event_hook(
             ledger,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             "pane.moved",
             moved,
             socket,
@@ -551,7 +567,7 @@ mod tests {
         let socket = Some(Path::new(SOCKET));
         event_hook(
             &mut ledger,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             "tab.closed",
             closed,
             socket,
@@ -576,7 +592,7 @@ mod tests {
             "previous_tab_id":"w1:t1","previous_workspace_id":"w1"}}"#;
         event_hook(
             &mut ledger,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             "tab.closed",
             closed,
             socket,
@@ -586,7 +602,7 @@ mod tests {
         .unwrap();
         event_hook(
             &mut ledger,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             "pane.moved",
             moved,
             socket,
@@ -595,7 +611,8 @@ mod tests {
         )
         .unwrap();
 
-        let recorded = record_gone_after(dir.path(), "lh-1", then, seen_live, None).unwrap();
+        let recorded =
+            record_gone_after(&Mailboxes::at(dir.path()), "lh-1", then, seen_live, None).unwrap();
 
         assert!(recorded);
         assert_eq!(kinds(dir.path()), [r#""gone""#, r#""moved""#, r#""gone""#]);
@@ -609,7 +626,7 @@ mod tests {
         let socket = Some(Path::new(SOCKET));
         event_hook(
             ledger,
-            dir,
+            &Mailboxes::at(dir),
             event,
             &json,
             socket,
@@ -620,8 +637,8 @@ mod tests {
     }
 
     fn reason_now(dir: &Path) -> Option<String> {
-        let (entries, _) = report::history(dir, "lh-1").unwrap();
-        block_reason(dir, "lh-1", &entries).map(str::to_string)
+        let (entries, _) = Mailboxes::at(dir).history("lh-1").unwrap();
+        block_reason(&Mailboxes::at(dir), "lh-1", &entries).map(str::to_string)
     }
 
     #[test]
@@ -630,7 +647,7 @@ mod tests {
         let mut ledger = lh_1_in("w1:t1");
 
         record_block_reason(
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             "lh-1",
             "permission: Bash rm x",
             SystemTime::now(),

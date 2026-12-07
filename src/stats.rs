@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::gate_runs::GateRun;
 use crate::ledger::{AgentRecord, Ledger, Outcome};
-use crate::report::{self, Body, Entry};
+use crate::report::{Body, Entry, Mailboxes};
 use crate::usage::{self, Usage, Window};
 
 pub struct Query<'a> {
@@ -116,7 +116,7 @@ pub struct Spread {
 /// Herds by name, from members with a herd; leads and attended members are left out.
 pub fn stats(
     ledger: &dyn Ledger,
-    reports_dir: &Path,
+    mailboxes: &Mailboxes,
     query: &Query,
 ) -> Result<(Vec<Herd>, Vec<String>)> {
     let mut by_herd: BTreeMap<String, Vec<AgentRecord>> = BTreeMap::new();
@@ -165,7 +165,7 @@ pub fn stats(
         let lead_names: BTreeSet<&str> = lead_runs.iter().map(|r| r.name.as_str()).collect();
         let mut lead_entries = vec![];
         for name in lead_names {
-            match report::history(reports_dir, name) {
+            match mailboxes.history(name) {
                 Ok((entries, bad)) => {
                     warnings.extend(bad);
                     lead_entries.extend(entries);
@@ -180,7 +180,7 @@ pub fn stats(
         for record in records {
             let started = parse_time(&record.created);
             let retired_at = record.retired_at.as_deref().and_then(parse_time);
-            let entries = match report::history(reports_dir, &record.name) {
+            let entries = match mailboxes.history(&record.name) {
                 Ok((entries, bad)) => {
                     warnings.extend(bad);
                     Some(entries)

@@ -2,7 +2,6 @@
 //! Claude about to ask for a tool's permission is blocked on that dialog, so
 //! its mailbox gets a `blocked` entry naming the tool and what it would run.
 
-use std::path::Path;
 use std::time::SystemTime;
 
 use anyhow::Result;
@@ -11,14 +10,14 @@ use serde_json::Value;
 use crate::ledger::Ledger;
 use crate::notify;
 use crate::pane_event::record_block_reason;
-use crate::report::member_of_own_pane;
+use crate::report::{Mailboxes, member_of_own_pane};
 use crate::subagent_hook::Pane;
 
 /// Records the permission request `input` describes as the block of the
 /// member in `pane`; returns the member's name if it did.
 pub fn permission_hook(
     ledger: &dyn Ledger,
-    dir: &Path,
+    mailboxes: &Mailboxes,
     pane: &Pane,
     input: &[u8],
     now: SystemTime,
@@ -30,7 +29,7 @@ pub fn permission_hook(
     let Some(member) = member_of_own_pane(&entries, pane.id, pane.lineage, pane.socket) else {
         return Ok(None);
     };
-    record_block_reason(dir, &member.name, &reason, now)?;
+    record_block_reason(mailboxes, &member.name, &reason, now)?;
     Ok(Some(member.name.clone()))
 }
 
@@ -54,11 +53,12 @@ fn reason(input: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::Duration;
 
     use super::*;
     use crate::ledger::{AgentRecord, MemLedger};
-    use crate::report::{Body, history};
+    use crate::report::Body;
 
     const SOCKET: &str = "/run/herdr/herdr.sock";
 
@@ -96,11 +96,12 @@ mod tests {
             socket: Some(Path::new(SOCKET)),
             lineage: &[],
         };
-        permission_hook(ledger, dir, &pane, input, at(0)).unwrap()
+        permission_hook(ledger, &Mailboxes::at(dir), &pane, input, at(0)).unwrap()
     }
 
     fn reasons(dir: &Path, name: &str) -> Vec<Option<String>> {
-        history(dir, name)
+        Mailboxes::at(dir)
+            .history(name)
             .unwrap()
             .0
             .into_iter()
@@ -143,7 +144,8 @@ mod tests {
         );
 
         run(&ledger, dir.path(), "w1:p1", &input);
-        let recorded = crate::pane_event::record_blocked(dir.path(), "lh-1", at(1)).unwrap();
+        let recorded =
+            crate::pane_event::record_blocked(&Mailboxes::at(dir.path()), "lh-1", at(1)).unwrap();
 
         assert!(!recorded);
         let reasons = reasons(dir.path(), "lh-1");
