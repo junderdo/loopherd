@@ -743,7 +743,7 @@ store --filed=/srv/not-an-option
             definitions: crate::herd::Paths::definitions_at(&root.join("config/herds")),
             herds: root.join("config/herds"),
             home: PathBuf::from("/home/me"),
-            feed_lock: root.join("feed.lock"),
+            state: root.to_path_buf(),
             paused: root.join("paused"),
         };
         let repo = root.join("repo");
@@ -877,7 +877,7 @@ server:/share /mnt/nfs 9p rw,aname=other 0 0
             definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
             herds: dir.path().join("config/herds"),
             home: dir.path().to_path_buf(),
-            feed_lock: dir.path().join("feed.lock"),
+            state: dir.path().to_path_buf(),
             paused: dir.path().join("paused"),
         };
         let file = ssh_config(&paths);

@@ -3411,7 +3411,7 @@ mod tests {
             definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
             herds: dir.path().join("config/herds"),
             home: dir.path().join("home"),
-            feed_lock: dir.path().join("state/feed.lock"),
+            state: dir.path().join("state"),
             paused: dir.path().join("state/paused"),
         };
 
@@ -3433,7 +3433,7 @@ mod tests {
             definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
             herds: dir.path().join("config/herds"),
             home: dir.path().join("home"),
-            feed_lock: dir.path().join("state/feed.lock"),
+            state: dir.path().join("state"),
             paused: dir.path().join("state/paused"),
         };
         let pinned = serde_json::json!({"env": {"CLAUDE_CODE_TMPDIR": "/tmp", "GH_TOKEN": "t"}});

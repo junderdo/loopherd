@@ -18,6 +18,7 @@ use crate::herdr::{Herdr, Server};
 use crate::ledger::AgentRecord;
 use crate::merge_guard::{DEFAULT_BRANCH_RULESET, FORCE_PUSH_RULESET};
 use crate::pause::Reading;
+use crate::report::{Mailboxes, local};
 use crate::sandbox::{SandboxMode, Sockets, Unavailable};
 use crate::worker_sandbox::WorkerSandbox;
 use serde_json::Value;
@@ -1069,12 +1070,13 @@ fn state_checks(
         .into_values()
         .filter(|r| only.is_none_or(|herd| r.herd.as_deref() == Some(herd)))
         .collect();
-    let dir = setup.authority.reports_dir();
+    let mailboxes = setup.authority.mailboxes();
+    let local = crate::report::local::dir(setup.authority.local_paths());
     for member in &members {
-        checks.extend(mailbox_checks(&dir, &member.name));
+        checks.extend(mailbox_checks(mailboxes, &local, &member.name));
     }
     for member in members.iter().filter(|r| !r.retired) {
-        checks.extend(window_check(&dir, &member.name));
+        checks.extend(window_check(mailboxes, &member.name));
     }
     checks.extend(
         members
@@ -1331,19 +1333,20 @@ fn pause_checks(paths: &Paths, paused: &dyn Paused, only: Option<&str>) -> Vec<C
 }
 
 /// A failure each for `name`'s mailbox being unreadable, its flat file
-/// being unreadable, and its lines that don't parse.
-fn mailbox_checks(dir: &Path, name: &str) -> Vec<Check> {
+/// being unreadable, and its lines that don't parse. A fix names a file
+/// under `local_dir`, the mailboxes' directory on this machine.
+fn mailbox_checks(mailboxes: &Mailboxes, local_dir: &Path, name: &str) -> Vec<Check> {
     let check = format!("mailbox {name}");
-    let skipped = match crate::report::history(dir, name) {
+    let skipped = match mailboxes.history(name) {
         Ok((_, skipped)) => skipped,
         Err(e) => {
-            let fix = format!("make {} readable", crate::report::shown_mailbox(dir, name));
+            let fix = format!("make {} readable", local::shown_mailbox(local_dir, name));
             return vec![failure(&check, message(&e), fix)];
         }
     };
     let mut checks = vec![];
     if let Some(e) = skipped.unreadable_flat_file {
-        let flat = crate::report::flat_mailbox_path(dir, name);
+        let flat = local::flat_mailbox(local_dir, name);
         let fix = format!("make {} readable", flat.display());
         checks.push(failure(&check, message(&e), fix));
     }
@@ -1360,8 +1363,8 @@ fn mailbox_checks(dir: &Path, name: &str) -> Vec<Check> {
 }
 
 /// The context window `name`'s last stop was measured against, and its source.
-fn window_check(dir: &Path, name: &str) -> Option<Check> {
-    let (entries, _) = crate::report::history(dir, name).ok()?;
+fn window_check(mailboxes: &Mailboxes, name: &str) -> Option<Check> {
+    let (entries, _) = mailboxes.history(name).ok()?;
     let window = entries.iter().rev().find_map(|e| match &e.body {
         crate::report::Body::Stop(stop) => Some(stop.window.as_ref()),
         _ => None,
@@ -2027,7 +2030,7 @@ mod tests {
                 definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
                 herds: dir.path().join("config/herds"),
                 home: dir.path().to_path_buf(),
-                feed_lock: dir.path().join("state/feed.lock"),
+                state: dir.path().join("state"),
                 paused: dir.path().join("state/paused"),
             },
             authority: EmbeddedAuthority::new(
@@ -3588,6 +3591,7 @@ mod tests {
                 shepherd: &crate::authority::MemShepherd::default(),
                 handoffs: &crate::authority::NoHandoffs,
                 paused: &crate::authority::MemPaused::default(),
+                locks: &crate::authority::MemLocks::default(),
                 herdr: &herdr,
                 procs: &crate::process::ProcFs,
                 claude_dir: None,
@@ -5110,10 +5114,18 @@ mod tests {
             tokens: 500_000,
             from: WindowFrom::ModelConfig("claude-mystery-9".into()),
         };
-        crate::report::append(&reports, "a", &stop(Some(unknown))).unwrap();
-        crate::report::append(&reports, "a", &stop(Some(opus.clone()))).unwrap();
-        crate::report::append(&reports, "b", &stop(Some(own))).unwrap();
-        crate::report::append(&reports, "old", &stop(Some(opus))).unwrap();
+        Mailboxes::at(&reports)
+            .append("a", &stop(Some(unknown)))
+            .unwrap();
+        Mailboxes::at(&reports)
+            .append("a", &stop(Some(opus.clone())))
+            .unwrap();
+        Mailboxes::at(&reports)
+            .append("b", &stop(Some(own)))
+            .unwrap();
+        Mailboxes::at(&reports)
+            .append("old", &stop(Some(opus)))
+            .unwrap();
         let checks = checks(&m.install, &m.setup, None, &herdr).unwrap();
         let shown: Vec<_> = text(&checks, true)
             .lines()
@@ -5737,7 +5749,7 @@ mod tests {
                 definitions: crate::herd::Paths::definitions_at(&self.dir.path().join("herds")),
                 herds: self.dir.path().join("herds"),
                 home: self.dir.path().to_path_buf(),
-                feed_lock: self.dir.path().join("feed.lock"),
+                state: self.dir.path().to_path_buf(),
                 paused: self.dir.path().join("paused"),
             }
         }

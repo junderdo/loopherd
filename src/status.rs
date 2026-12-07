@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -13,7 +13,7 @@ use crate::herd_view::{Herd, Member, Options, QueueTasks, Tasks, View, Waiting, 
 use crate::herdr::{AgentStatus, Herdr, MalformedReply};
 use crate::ledger::{AgentRecord, Ledger};
 use crate::pause;
-use crate::report::Body;
+use crate::report::{Body, Mailboxes};
 use crate::stall;
 pub use crate::subagents::Subagents;
 use crate::watch::printable;
@@ -326,7 +326,9 @@ fn mark_stalls(view: &mut View, mailboxes: &Subagents, paths: Option<&Paths>) ->
             else {
                 continue;
             };
-            let watching = || crate::watch::lead_watch_running(dir, &member.name).unwrap_or(false);
+            let watching = || {
+                crate::watch::lead_watch_running(dir.reports_dir(), &member.name).unwrap_or(false)
+            };
             let stalled = stall::stalled(parked, after, member.lead, watching);
             member.stalled = stalled.map(|p| p.minutes());
         }
@@ -336,7 +338,7 @@ fn mark_stalls(view: &mut View, mailboxes: &Subagents, paths: Option<&Paths>) ->
 
 /// Marks each open worker in review and sorts it where a done one goes.
 /// Leads and slotless members wait on no review, so they keep herdr's status.
-fn mark_reviews(view: &mut View, entries: &BTreeMap<String, AgentRecord>, mailboxes: &Path) {
+fn mark_reviews(view: &mut View, entries: &BTreeMap<String, AgentRecord>, mailboxes: &Mailboxes) {
     let groups = view.herds.iter_mut().map(|h| &mut h.members);
     for members in groups.chain([&mut view.ungrouped]) {
         for member in members.iter_mut() {
@@ -351,8 +353,8 @@ fn mark_reviews(view: &mut View, entries: &BTreeMap<String, AgentRecord>, mailbo
 
 /// Whether `name`'s latest report since its latest start is a done report;
 /// an unreadable mailbox says no.
-fn done_since_start(mailboxes: &Path, name: &str) -> bool {
-    let Ok((mut entries, _)) = crate::report::history(mailboxes, name) else {
+fn done_since_start(mailboxes: &Mailboxes, name: &str) -> bool {
+    let Ok((mut entries, _)) = mailboxes.history(name) else {
         return false;
     };
     // An older release may still append to the flat file, which reads first.
@@ -1476,7 +1478,9 @@ gone: no live agent matches it; `loopherd revive` can bring it back
 
     fn post(dir: &Path, name: &str, at: &str, body: crate::report::Body) {
         let at = humantime::parse_rfc3339(at).unwrap();
-        crate::report::append(dir, name, &crate::report::Entry::new(at, body)).unwrap();
+        Mailboxes::at(dir)
+            .append(name, &crate::report::Entry::new(at, body))
+            .unwrap();
     }
 
     fn subagent(
@@ -1572,7 +1576,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             SubagentStart(subagent("d1", "reviewer", "sess-old", None)),
         );
         let subagents = Subagents {
-            mailboxes: m,
+            mailboxes: &Mailboxes::at(m),
             now: humantime::parse_rfc3339("2026-11-21T10:04:30Z").unwrap(),
         };
 
@@ -1625,8 +1629,9 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         let mut lead = entry("lead-prs", Some("prs"), "lead-prs");
         lead.role = Some(crate::ledger::Role::Lead);
         ledger.0.insert(lead.name.clone(), lead);
+        let store = Mailboxes::at(m);
         let at = |now: &str| Subagents {
-            mailboxes: m,
+            mailboxes: &store,
             now: humantime::parse_rfc3339(now).unwrap(),
         };
         let lead_row = |now: &str| {
@@ -1702,8 +1707,9 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", AgentStatus::Idle))
             .with_raw_agent(agent(Some("zpr-2"), "w1:pzpr-2", AgentStatus::Working))
             .with_raw_agent(agent(Some("lh-42"), "w1:plh-42", AgentStatus::Idle));
+        let store = Mailboxes::at(m);
         let at = |now: &str| Subagents {
-            mailboxes: m,
+            mailboxes: &store,
             now: humantime::parse_rfc3339(now).unwrap(),
         };
         let status_at = |now: &str, format: Format| {
@@ -1770,7 +1776,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             definitions: crate::herd::Paths::definitions_at(&herds),
             herds,
             home: "/home/me".into(),
-            feed_lock: config.path().join("feed.lock"),
+            state: config.path().to_path_buf(),
             paused: config.path().join("paused"),
         };
         let queues = Queues {
@@ -1778,7 +1784,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             timeout: Duration::from_secs(5),
         };
         let mailboxes = Subagents {
-            mailboxes: m,
+            mailboxes: &Mailboxes::at(m),
             now: humantime::parse_rfc3339("2026-11-21T09:10:00Z").unwrap(),
         };
 
@@ -1800,8 +1806,9 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     fn status_text(herdr: &FakeHerdr, ledger: &MemLedger, mailboxes: &Path) -> String {
+        let mailboxes = Mailboxes::at(mailboxes);
         let mailboxes = Subagents {
-            mailboxes,
+            mailboxes: &mailboxes,
             now: humantime::parse_rfc3339("2026-11-25T12:00:00Z").unwrap(),
         };
         let options = Options::default();
@@ -1964,7 +1971,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             .with_raw_agent(agent(Some("prs-b"), "w1:pprs-b", AgentStatus::Blocked))
             .with_raw_agent(agent(Some("prs-c"), "w1:pprs-c", AgentStatus::Idle));
         let mailboxes = Subagents {
-            mailboxes: m,
+            mailboxes: &Mailboxes::at(m),
             now: humantime::parse_rfc3339("2026-11-25T12:00:00Z").unwrap(),
         };
         let json = |format| {
@@ -2006,7 +2013,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         ledger.0.insert(lead.name.clone(), lead);
         let lead_row = || {
             let mailboxes = Subagents {
-                mailboxes: m,
+                mailboxes: &Mailboxes::at(m),
                 now: humantime::parse_rfc3339("2026-11-21T09:40:00Z").unwrap(),
             };
             let options = Options::default();

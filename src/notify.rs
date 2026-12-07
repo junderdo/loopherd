@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use crate::lock::Lock;
 use crate::pane_event::BLOCK_RECORDED;
-use crate::report::{self, Body, Entry};
+use crate::report::{Body, Entry, Mailboxes};
 use crate::shell;
 use crate::template::Template;
 
@@ -262,8 +262,13 @@ pub fn send(
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Runs `launch` within `timeout`. A failure appends a note to its member's
-/// mailbox in `mailboxes`, once until that sender next succeeds.
-pub fn run(launch: &Launch, mailboxes: &Path, timeout: Duration, now: SystemTime) -> Result<()> {
+/// mailbox, once until that sender next succeeds.
+pub fn run(
+    launch: &Launch,
+    mailboxes: &Mailboxes,
+    timeout: Duration,
+    now: SystemTime,
+) -> Result<()> {
     let (program, args) = launch.args.split_first().context("no program")?;
     let mut command = Command::new(program);
     command.args(args);
@@ -285,7 +290,7 @@ pub fn run(launch: &Launch, mailboxes: &Path, timeout: Duration, now: SystemTime
     };
     match problem {
         Some(problem) => failed(launch, mailboxes, &problem, now),
-        None => match fs::remove_file(marker(mailboxes, launch.sender)) {
+        None => match fs::remove_file(marker(mailboxes.reports_dir(), launch.sender)) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e).context("clear the failure mark"),
             _ => Ok(()),
         },
@@ -301,24 +306,26 @@ fn marker(mailboxes: &Path, sender: Sender) -> std::path::PathBuf {
 
 /// Notes in its member's mailbox that `launch` failed with `problem`, unless
 /// its sender failed since it last succeeded.
-pub fn failed(launch: &Launch, mailboxes: &Path, problem: &str, now: SystemTime) -> Result<()> {
+pub fn failed(
+    launch: &Launch,
+    mailboxes: &Mailboxes,
+    problem: &str,
+    now: SystemTime,
+) -> Result<()> {
     let what = match launch.sender {
         Sender::Herdr => "herdr's toast",
         Sender::Command => "notify command",
     };
-    let mark = marker(mailboxes, launch.sender);
-    fs::create_dir_all(mailboxes).with_context(|| format!("create {}", mailboxes.display()))?;
+    let dir = mailboxes.reports_dir();
+    let mark = marker(dir, launch.sender);
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     match OpenOptions::new().write(true).create_new(true).open(&mark) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(()),
         opened => opened.with_context(|| format!("create {}", mark.display()))?,
     };
     let text =
         format!("{what} failed ({problem}); further failures go unnoted until it next succeeds");
-    let noted = report::append(
-        mailboxes,
-        &launch.member,
-        &Entry::new(now, Body::Note { text }),
-    );
+    let noted = mailboxes.append(&launch.member, &Entry::new(now, Body::Note { text }));
     if noted.is_err() {
         // Unmarked, so the next failure tries the note again.
         let _ = fs::remove_file(&mark);
@@ -1044,7 +1051,13 @@ mod tests {
         let out = dir.path().join("out");
         let script = format!("printf '%s|' \"$@\" > {}", out.display());
 
-        run(&stub(&script), dir.path(), SOON, SystemTime::now()).unwrap();
+        run(
+            &stub(&script),
+            &Mailboxes::at(dir.path()),
+            SOON,
+            SystemTime::now(),
+        )
+        .unwrap();
 
         assert_eq!(fs::read_to_string(out).unwrap(), "Which way?|");
         assert!(mailbox(dir.path()).is_empty());
@@ -1055,10 +1068,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fail = stub("echo nope >&2; exit 3");
 
-        run(&fail, dir.path(), SOON, SystemTime::now()).unwrap();
-        run(&fail, dir.path(), SOON, SystemTime::now()).unwrap();
-        run(&stub("true"), dir.path(), SOON, SystemTime::now()).unwrap();
-        run(&fail, dir.path(), SOON, SystemTime::now()).unwrap();
+        run(&fail, &Mailboxes::at(dir.path()), SOON, SystemTime::now()).unwrap();
+        run(&fail, &Mailboxes::at(dir.path()), SOON, SystemTime::now()).unwrap();
+        run(
+            &stub("true"),
+            &Mailboxes::at(dir.path()),
+            SOON,
+            SystemTime::now(),
+        )
+        .unwrap();
+        run(&fail, &Mailboxes::at(dir.path()), SOON, SystemTime::now()).unwrap();
 
         let failed = note(
             "notify command failed (exit 3: nope); \
@@ -1075,7 +1094,7 @@ mod tests {
         let hung = stub("sleep 30");
         run(
             &hung,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             Duration::from_millis(200),
             SystemTime::now(),
         )
@@ -1100,10 +1119,16 @@ mod tests {
             args: args(&["/nonexistent/herdr"]),
         };
 
-        run(&missing(Sender::Herdr), dir.path(), SOON, SystemTime::now()).unwrap();
+        run(
+            &missing(Sender::Herdr),
+            &Mailboxes::at(dir.path()),
+            SOON,
+            SystemTime::now(),
+        )
+        .unwrap();
         run(
             &missing(Sender::Command),
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             SOON,
             SystemTime::now(),
         )
@@ -1567,14 +1592,14 @@ mod tests {
 
         failed(
             &stub("true"),
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             "could not start loopherd",
             SystemTime::now(),
         )
         .unwrap();
         failed(
             &stub("true"),
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             "could not start loopherd",
             SystemTime::now(),
         )
@@ -2134,7 +2159,7 @@ mod tests {
 
         run(
             &stub("echo 'naïve=ok: café' >&2; exit 3"),
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             SOON,
             SystemTime::now(),
         )
@@ -2160,9 +2185,9 @@ mod tests {
         fs::create_dir_all(dir.path().join("lh-3/mailbox.jsonl")).unwrap();
         let fail = stub("exit 3");
 
-        assert!(run(&fail, dir.path(), SOON, SystemTime::now()).is_err());
+        assert!(run(&fail, &Mailboxes::at(dir.path()), SOON, SystemTime::now()).is_err());
         fs::remove_dir(dir.path().join("lh-3/mailbox.jsonl")).unwrap();
-        run(&fail, dir.path(), SOON, SystemTime::now()).unwrap();
+        run(&fail, &Mailboxes::at(dir.path()), SOON, SystemTime::now()).unwrap();
 
         assert_eq!(
             mailbox(dir.path()),

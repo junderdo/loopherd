@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -14,7 +14,7 @@ use crate::herd::{self, Paths};
 use crate::ledger::Ledger;
 use crate::lock::Lock;
 use crate::notify::{self, Kind, Waiting};
-use crate::report::{self, Body};
+use crate::report::{Body, Mailboxes};
 
 /// The least time between two lookups, across every watch the lead arms.
 const POLL_EVERY: Duration = Duration::from_secs(60);
@@ -41,7 +41,7 @@ pub struct MergeAlerts {
     lead: String,
     /// The lead's ledger `created`, telling its state from a predecessor's.
     created: String,
-    mailboxes: PathBuf,
+    mailboxes: Mailboxes,
     /// Whether the last lookup failed, so a streak warns once.
     failing: bool,
     /// This watch's last lookup, which holds the next off when the window
@@ -65,12 +65,12 @@ struct State {
 }
 
 impl MergeAlerts {
-    pub fn new(herd: &str, lead: &str, created: &str, mailboxes: &Path) -> MergeAlerts {
+    pub fn new(herd: &str, lead: &str, created: &str, mailboxes: &Mailboxes) -> MergeAlerts {
         MergeAlerts {
             herd: herd.into(),
             lead: lead.into(),
             created: created.into(),
-            mailboxes: mailboxes.into(),
+            mailboxes: mailboxes.clone(),
             failing: false,
             looked: None,
         }
@@ -187,8 +187,12 @@ impl MergeAlerts {
         // Marked only once the window is saved, so an unsaved one finds them again
         // unmarked, and under one lock, so two watches don't each count a part.
         let urls: Vec<&str> = prs.iter().map(|pr| pr.url.as_str()).collect();
-        let marked =
-            notify::first_to_notify_each(&self.mailboxes, &self.lead, Kind::MergeAlert, &urls);
+        let marked = notify::first_to_notify_each(
+            self.mailboxes.reports_dir(),
+            &self.lead,
+            Kind::MergeAlert,
+            &urls,
+        );
         let unsent = match marked {
             Ok(unsent) => unsent,
             Err(e) => {
@@ -231,7 +235,7 @@ impl MergeAlerts {
     /// `gone`, ignoring a predecessor's entries.
     fn revived(&self) -> Result<Option<SystemTime>> {
         let created = parse(&self.created)?;
-        let (entries, _) = report::history(&self.mailboxes, &self.lead)?;
+        let (entries, _) = self.mailboxes.history(&self.lead)?;
         let mut revived = None;
         let mut down = false;
         for entry in entries {
@@ -251,7 +255,9 @@ impl MergeAlerts {
     }
 
     fn path(&self) -> PathBuf {
-        self.mailboxes.join(format!("{}.merges", self.lead))
+        self.mailboxes
+            .reports_dir()
+            .join(format!("{}.merges", self.lead))
     }
 
     /// `None` when there is none or it can't be parsed, which starts a new window.
@@ -267,8 +273,8 @@ impl MergeAlerts {
     fn save(&self, state: &State) -> Result<()> {
         let path = self.path();
         let text = serde_json::to_string(state)?;
-        fs::create_dir_all(&self.mailboxes)
-            .with_context(|| format!("create {}", self.mailboxes.display()))?;
+        let dir = self.mailboxes.reports_dir();
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let lock = path.with_extension("merges.lock");
         let file = fs::OpenOptions::new()
             .create(true)
@@ -334,6 +340,7 @@ mod rfc3339 {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -364,7 +371,7 @@ mod tests {
                 definitions: crate::herd::Paths::definitions_at(&herds),
                 herds,
                 home: PathBuf::from("/home/me"),
-                feed_lock: dir.path().join("feed.lock"),
+                state: dir.path().to_path_buf(),
                 paused: dir.path().join("paused"),
             };
             World { dir, paths }
@@ -375,7 +382,12 @@ mod tests {
         }
 
         fn watch(&self) -> MergeAlerts {
-            MergeAlerts::new("cards", "lead-cards", CREATED, &self.mailboxes())
+            MergeAlerts::new(
+                "cards",
+                "lead-cards",
+                CREATED,
+                &Mailboxes::at(&self.mailboxes()),
+            )
         }
 
         /// What one watch's lookup at `at` sends and warns.

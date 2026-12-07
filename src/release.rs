@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use crate::github::{PrLookup, PullRequests};
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Ledger, Outcome};
-use crate::report::{Body, Entry, append};
+use crate::report::{Body, Entry, Mailboxes};
 use crate::retire::open_tab;
 use crate::sandbox::Guard;
 use crate::watch::forget_member;
@@ -33,7 +33,7 @@ pub fn release(
     name: &str,
     fate: Fate,
     now: SystemTime,
-    mailboxes: &Path,
+    mailboxes: &Mailboxes,
     out: &mut Vec<String>,
 ) -> Result<()> {
     let mut others = ledger.entries()?;
@@ -169,7 +169,7 @@ fn mark_released(
     record: &AgentRecord,
     others: &BTreeMap<String, AgentRecord>,
     now: SystemTime,
-    mailboxes: &Path,
+    mailboxes: &Mailboxes,
     out: &mut Vec<String>,
 ) -> Result<()> {
     let name = &record.name;
@@ -189,7 +189,7 @@ fn mark_released(
             out.push(format!("released {name}: feed may spawn it again"));
             let text = format!("released: feed may spawn {name} again");
             let note = Entry::new(now, Body::Note { text });
-            if let Err(e) = append(mailboxes, name, &note) {
+            if let Err(e) = mailboxes.append(name, &note) {
                 out.push(format!("warning: note to {name}'s mailbox: {e:#}"));
             }
         }
@@ -198,7 +198,7 @@ fn mark_released(
         .values()
         .find(|r| r.is_lead() && !r.retired && r.herd.is_some() && r.herd == record.herd);
     if let Some(lead) = lead
-        && let Err(e) = forget_member(mailboxes, &lead.name, name)
+        && let Err(e) = forget_member(mailboxes.reports_dir(), &lead.name, name)
     {
         out.push(format!(
             "warning: {}'s watch won't announce {name} claimable: {e:#}; rerun to retry",
@@ -259,7 +259,7 @@ mod tests {
     use crate::herd::Paths;
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{MemLedger, Role};
-    use crate::report::history;
+    use crate::report::Mailboxes;
     use crate::worktree::ensure_worktree;
     use crate::worktree::testing::{
         commit, git_in, has_branch, head, head_of, push_head, repo_with_origin,
@@ -362,7 +362,7 @@ mod tests {
                 name,
                 fate,
                 now,
-                &mailboxes,
+                &Mailboxes::at(&mailboxes),
                 &mut out,
             )?;
             Ok(out)
@@ -538,7 +538,7 @@ mod tests {
         );
         assert!(released.retired);
         assert_eq!(released.outcome, Some(Outcome::Released));
-        let (entries, _) = history(&s.mailboxes(), "zpr-1").unwrap();
+        let (entries, _) = Mailboxes::at(&s.mailboxes()).history("zpr-1").unwrap();
         assert_eq!(
             entries.last().unwrap().body,
             Body::Note {
@@ -1149,7 +1149,7 @@ mod tests {
             definitions: crate::herd::Paths::definitions_at(&herds),
             herds,
             home: PathBuf::from("/home/me"),
-            feed_lock: s.root.path().join("feed.lock"),
+            state: s.root.path().to_path_buf(),
             paused: s.root.path().join("paused"),
         };
         let queue = crate::herd::queue(&paths, "prs").unwrap();

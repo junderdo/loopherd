@@ -15,7 +15,7 @@ use crate::herdr::{
 use crate::ledger::{AgentRecord, Ledger};
 use crate::lock::Lock;
 use crate::process::{Procs, is_herdr};
-use crate::report::{Body, Entry, append};
+use crate::report::{Body, Entry, Mailboxes};
 use crate::sandbox::{self, Probe};
 use crate::subagent_view::{ShowsSubagentView, TEXT_REACHES_SUBAGENT, ensure_main_view};
 use crate::worker_sandbox;
@@ -38,8 +38,8 @@ pub struct ReviveRequest {
     pub settle_timeout: Duration,
     pub poll_interval: Duration,
     pub start_timeout: Duration,
-    /// Members' mailboxes, where watches also hold their locks.
-    pub reports_dir: PathBuf,
+    /// Members' mailboxes, beside which watches hold their locks.
+    pub mailboxes: Mailboxes,
     /// How long to wait for another revive to finish before giving up.
     pub lock_timeout: Duration,
     /// Run by herdr's startup hook, with the socket herdr gave it: only entries
@@ -87,7 +87,7 @@ pub fn revive(
 ) -> Result<Revived> {
     // A second revive, such as herdr's startup hook beside a manual one, waits,
     // then finds what the first started alive.
-    let _only_revive = only_revive(&req.reports_dir, req.lock_timeout)?;
+    let _only_revive = only_revive(req.mailboxes.reports_dir(), req.lock_timeout)?;
     let mut agents = settled_agents(herdr, req).context("settle")?;
     // herdr may still list a continued session under its old id.
     for agent in &mut agents {
@@ -228,7 +228,7 @@ pub fn revive(
             .map(|w| format!("herdr's startup revive: warning: {w}"))
         {
             let note = Entry::new(SystemTime::now(), Body::Note { text });
-            if let Err(e) = append(&req.reports_dir, &record.name, &note) {
+            if let Err(e) = req.mailboxes.append(&record.name, &note) {
                 warnings.push(format!("no note in its mailbox: {e:#}"));
             }
         }
@@ -261,7 +261,7 @@ pub fn revive(
         {
             let text = format!("herdr's startup revive: {line}");
             let note = Entry::new(SystemTime::now(), Body::Note { text });
-            if let Err(e) = append(&req.reports_dir, &record.name, &note) {
+            if let Err(e) = req.mailboxes.append(&record.name, &note) {
                 warnings.push(format!("no note in its mailbox: {e:#}"));
             }
         }
@@ -445,7 +445,7 @@ fn rearm_lead(
             false
         })
     };
-    let running = || crate::watch::lead_watch_running(&req.reports_dir, name);
+    let running = || crate::watch::lead_watch_running(req.mailboxes.reports_dir(), name);
     let mut watching = running();
     let mut stale = None;
     if let (Ok(true), Some(judged_in)) = (&watching, &judged_in) {
@@ -465,7 +465,7 @@ fn rearm_lead(
                 Ok(signalled) => {
                     stale = signalled.then_some(pid);
                     // Only a writer the listing names is a fresh watch; a probe isn't.
-                    watching = Ok(lock_holder(procs, &req.reports_dir, name).is_some());
+                    watching = Ok(lock_holder(procs, req.mailboxes.reports_dir(), name).is_some());
                 }
                 Err(error) => watching = Err(error),
             },
@@ -516,7 +516,7 @@ fn stale_watch(
     lead: &str,
     pane: Option<&str>,
 ) -> Result<Holder> {
-    let Some(pid) = lock_holder(procs, &req.reports_dir, lead) else {
+    let Some(pid) = lock_holder(procs, req.mailboxes.reports_dir(), lead) else {
         return Ok(Holder::Unnamed);
     };
     if let Some(pane) = pane {
@@ -558,8 +558,8 @@ const STALE_WATCH_EXIT: Duration = Duration::from_secs(5);
 /// SIGTERMs `pid` if it still holds `lead`'s lock, and waits until the lock
 /// is free or another writer holds it; whether it sent the signal.
 fn end_watch(procs: &dyn Procs, req: &ReviveRequest, lead: &str, pid: u32) -> Result<bool> {
-    let running = || crate::watch::lead_watch_running(&req.reports_dir, lead);
-    if lock_holder(procs, &req.reports_dir, lead) != Some(pid) {
+    let running = || crate::watch::lead_watch_running(req.mailboxes.reports_dir(), lead);
+    if lock_holder(procs, req.mailboxes.reports_dir(), lead) != Some(pid) {
         if !running()? {
             return Ok(false);
         }
@@ -568,7 +568,7 @@ fn end_watch(procs: &dyn Procs, req: &ReviveRequest, lead: &str, pid: u32) -> Re
     (req.terminate)(pid).with_context(|| format!("can't end stale watch pid {pid}"))?;
     let deadline = Instant::now() + STALE_WATCH_EXIT;
     // An exiting pid can drop out of the listing before its flock goes.
-    while match lock_holder(procs, &req.reports_dir, lead) {
+    while match lock_holder(procs, req.mailboxes.reports_dir(), lead) {
         Some(holder) => holder == pid,
         None => running()?,
     } {
@@ -835,8 +835,8 @@ fn kept_lead(
 /// tab or workspace, rather than its pane exiting or herdr losing it; an
 /// unreadable mailbox isn't. A subagent's stop may land after it while Claude
 /// shuts down.
-fn last_is_closed(reports: &Path, record: &AgentRecord) -> bool {
-    crate::report::history(reports, &record.name).is_ok_and(|(entries, _)| {
+fn last_is_closed(mailboxes: &Mailboxes, record: &AgentRecord) -> bool {
+    mailboxes.history(&record.name).is_ok_and(|(entries, _)| {
         let last = entries
             .iter()
             .rev()
@@ -917,7 +917,7 @@ fn revive_one(
         return alive;
     }
     // A pane the human closed before the merge is one they were done with.
-    if record.attended.is_some() && req.name.is_none() && last_is_closed(&req.reports_dir, record) {
+    if record.attended.is_some() && req.name.is_none() && last_is_closed(&req.mailboxes, record) {
         return Outcome::Skipped("attended, and the human closed it".into());
     }
     if let Some(holder) = agents
@@ -1139,7 +1139,7 @@ mod tests {
             settle_timeout: Duration::from_secs(5),
             poll_interval: Duration::ZERO,
             start_timeout: Duration::from_secs(60),
-            reports_dir: own_reports_dir(),
+            mailboxes: Mailboxes::at(&own_reports_dir()),
             lock_timeout: Duration::from_secs(10),
             startup: None,
             server: None,
@@ -1174,7 +1174,7 @@ mod tests {
             definitions: crate::herd::Paths::definitions_at(&herds),
             herds,
             home: PathBuf::from("/home/me"),
-            feed_lock: root.join("state/feed.lock"),
+            state: root.join("state"),
             paused: root.join("state/paused"),
         }
     }
@@ -1755,7 +1755,9 @@ mod tests {
             workspace: None,
         };
         let at = humantime::parse_rfc3339("2026-11-01T09:00:00Z").unwrap();
-        append(&own_reports_dir(), "grill-1", &Entry::new(at, gone)).unwrap();
+        Mailboxes::at(&own_reports_dir())
+            .append("grill-1", &Entry::new(at, gone))
+            .unwrap();
         let late = Body::SubagentStop(crate::report::Subagent {
             id: "a1".into(),
             agent_type: "reviewer".into(),
@@ -1763,7 +1765,9 @@ mod tests {
             session: None,
             meta: None,
         });
-        append(&own_reports_dir(), "grill-1", &Entry::new(at, late)).unwrap();
+        Mailboxes::at(&own_reports_dir())
+            .append("grill-1", &Entry::new(at, late))
+            .unwrap();
         let mut ledger = ledger([closed]);
 
         let herdr = herdr();
@@ -1825,7 +1829,7 @@ mod tests {
                     let no_shell = |_: &str| Ok(None);
                     crate::pane_event::event_hook(
                         &mut ledger,
-                        &dir,
+                        &Mailboxes::at(&dir),
                         event,
                         &json,
                         None,
@@ -1836,7 +1840,8 @@ mod tests {
                 }
                 By::Watch { closed } => {
                     let pane = closed.then_some("w1:p1");
-                    crate::pane_event::record_gone_after(&dir, &name, at, at, pane).unwrap();
+                    crate::pane_event::record_gone_after(&Mailboxes::at(&dir), &name, at, at, pane)
+                        .unwrap();
                 }
             }
 
@@ -2587,7 +2592,7 @@ mod tests {
         let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            reports_dir: state.path().into(),
+            mailboxes: Mailboxes::at(state.path()),
             ..request()
         };
         let (out, code) = run(&herdr, &mut ledger, &req);
@@ -2693,7 +2698,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            reports_dir: state.into(),
+            mailboxes: Mailboxes::at(state),
             ..request()
         };
         revive(herdr, procs, &mut ledger, &req, &|s| s.to_string())
@@ -2756,7 +2761,7 @@ mod tests {
             let cwd = tempfile::tempdir().unwrap();
             let mut ledger = ledger([lead("lead-h", cwd.path())]);
             let req = ReviveRequest {
-                reports_dir: state.path().into(),
+                mailboxes: Mailboxes::at(state.path()),
                 dry_run: true,
                 ..request()
             };
@@ -2808,7 +2813,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            reports_dir: state.path().into(),
+            mailboxes: Mailboxes::at(state.path()),
             terminate: terminate_slowly,
             ..request()
         };
@@ -2834,7 +2839,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            reports_dir: state.path().into(),
+            mailboxes: Mailboxes::at(state.path()),
             terminate: terminate_and_rewatch,
             ..request()
         };
@@ -2861,7 +2866,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            reports_dir: state.path().into(),
+            mailboxes: Mailboxes::at(state.path()),
             dry_run: true,
             ..request()
         };
@@ -2925,7 +2930,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            reports_dir: state.path().into(),
+            mailboxes: Mailboxes::at(state.path()),
             terminate: |_| bail!("Operation not permitted"),
             ..request()
         };
@@ -3025,7 +3030,7 @@ mod tests {
         let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            reports_dir: state.path().into(),
+            mailboxes: Mailboxes::at(state.path()),
             ..request()
         };
         run(&herdr, &mut ledger, &req);
@@ -3873,7 +3878,7 @@ mod tests {
         ]);
         let req = ReviveRequest {
             dry_run: true,
-            reports_dir: state.path().into(),
+            mailboxes: Mailboxes::at(state.path()),
             ..request()
         };
         let (out, _) = run(&herdr, &mut ledger, &req);
@@ -3898,7 +3903,7 @@ mod tests {
 
     fn startup(reports_dir: &Path) -> ReviveRequest {
         ReviveRequest {
-            reports_dir: reports_dir.into(),
+            mailboxes: Mailboxes::at(reports_dir),
             startup: Some("/run/dev.sock".into()),
             server: Some(SERVER),
             ..request()
@@ -4116,7 +4121,7 @@ mod tests {
     }
 
     fn notes(dir: &Path, name: &str) -> Vec<String> {
-        let (entries, skipped) = crate::report::history(dir, name).unwrap();
+        let (entries, skipped) = Mailboxes::at(dir).history(name).unwrap();
         let warnings: Vec<_> = skipped.into_iter().collect();
         assert!(warnings.is_empty(), "{warnings:?}");
         entries
@@ -4250,7 +4255,7 @@ mod tests {
         let herdr = herdr();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            reports_dir: state.path().into(),
+            mailboxes: Mailboxes::at(state.path()),
             ..request()
         };
 

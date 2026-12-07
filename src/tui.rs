@@ -90,7 +90,8 @@ pub enum Response {
 
 /// Where the reader finds what isn't in herdr or the ledger.
 pub struct Dirs {
-    pub mailboxes: PathBuf,
+    /// The mailboxes' directory on this machine, for the paths a warning names.
+    pub local_mailboxes: PathBuf,
     pub herds: herd::Paths,
     /// config.toml, where a theme picked with `t` is saved.
     pub config: PathBuf,
@@ -108,7 +109,7 @@ pub fn serve(
     match request {
         Request::Read(options) => {
             let subagents = Subagents {
-                mailboxes: &dirs.mailboxes,
+                mailboxes: authority.mailboxes(),
                 now: SystemTime::now(),
             };
             let pauses = Pauses {
@@ -116,7 +117,7 @@ pub fn serve(
                 herds: authority.herds(),
             };
             let read = read(herdr, ledger, &pauses, options, Some(&subagents)).map(|read| {
-                let mut mail = Mail::read(&dirs.mailboxes, &read.view);
+                let mut mail = Mail::read(authority.mailboxes(), &dirs.local_mailboxes, &read.view);
                 mail.read_tails(herdr, &read.view);
                 let outlines = Outlines::read(&dirs.herds, &read.view);
                 let heads = branch_heads(ledger);
@@ -1430,6 +1431,8 @@ where
 mod tests {
     use std::time::Duration;
 
+    use crate::report::Mailboxes;
+
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Cell;
@@ -1601,7 +1604,7 @@ max = 3
         let mut app = App::new(Options::default(), truecolor());
         let request = app.tick(now).unwrap();
         let dirs = Dirs {
-            mailboxes: quiet_mail(ledger).path().into(),
+            local_mailboxes: quiet_mail(ledger).path().into(),
             herds: herd::Paths::under(root),
             config: root.join("config.toml"),
             ..nowhere()
@@ -1609,7 +1612,7 @@ max = 3
         let authority = MemAuthority::new(ledger.clone())
             .paused_in(&root.join("paused"))
             .herds_in(root);
-        app.apply(serve(request, herdr, &authority, &dirs), now)
+        app.apply(serve_in(request, herdr, authority, &dirs), now)
             .unwrap();
         app
     }
@@ -1810,7 +1813,9 @@ max = 3
     }
 
     fn post(dir: &std::path::Path, name: &str, body: Body) {
-        report::append(dir, name, &Entry::new(SystemTime::now(), body)).unwrap();
+        Mailboxes::at(dir)
+            .append(name, &Entry::new(SystemTime::now(), body))
+            .unwrap();
     }
 
     fn stop() -> Body {
@@ -1843,11 +1848,26 @@ max = 3
 
     fn dirs(mailboxes: &std::path::Path) -> Dirs {
         Dirs {
-            mailboxes: mailboxes.into(),
+            local_mailboxes: mailboxes.into(),
             herds: plain_herds(),
             config: "/nonexistent/config.toml".into(),
             view_pane: None,
         }
+    }
+
+    /// [`serve`] with `authority` keeping its mailboxes where `dirs` says.
+    fn serve_in(
+        request: Request,
+        herdr: &FakeHerdr,
+        authority: MemAuthority,
+        dirs: &Dirs,
+    ) -> Response {
+        serve(
+            request,
+            herdr,
+            &authority.with_mailboxes(&dirs.local_mailboxes),
+            dirs,
+        )
     }
 
     fn nowhere() -> Dirs {
@@ -1855,10 +1875,10 @@ max = 3
     }
 
     fn serve_quiet(request: Request, herdr: &FakeHerdr, ledger: &MemLedger) -> Response {
-        serve(
+        serve_in(
             request,
             herdr,
-            &MemAuthority::new(ledger.clone()),
+            MemAuthority::new(ledger.clone()),
             &dirs(quiet_mail(ledger).path()),
         )
     }
@@ -1873,10 +1893,10 @@ max = 3
         let mut app = App::new(Options::default(), truecolor());
         let request = app.tick(now).unwrap();
         app.apply(
-            serve(
+            serve_in(
                 request,
                 herdr,
-                &MemAuthority::new(ledger.clone()),
+                MemAuthority::new(ledger.clone()),
                 &dirs(mailboxes),
             ),
             now,
@@ -1943,10 +1963,10 @@ max = 3
         mailboxes: &std::path::Path,
         now: Instant,
     ) {
-        let response = serve(
+        let response = serve_in(
             Request::Read(app.options),
             herdr,
-            &MemAuthority::new(ledger.clone()),
+            MemAuthority::new(ledger.clone()),
             &dirs(mailboxes),
         );
         app.apply(response, now).unwrap();
@@ -2056,10 +2076,10 @@ max = 3
         );
         let request = app.press(KeyCode::Char('a'), now).unwrap();
         app.apply(
-            serve(
+            serve_in(
                 request,
                 &herdr,
-                &MemAuthority::new(ledger.clone()),
+                MemAuthority::new(ledger.clone()),
                 &dirs(mail.path()),
             ),
             now,
@@ -2175,7 +2195,9 @@ max = 3
             since: None,
             tail: None,
         };
-        let printed = report::reports(&ledger, mail.path(), &filter).unwrap();
+        let printed = Mailboxes::at(mail.path())
+            .reports(&ledger, &filter)
+            .unwrap();
         assert!(
             printed.lines.iter().any(|l| l.contains("which base?")),
             "{:#?}",
@@ -2467,8 +2489,13 @@ max = 3
         let mail = quiet_mail(&ledger);
         herdr.set_screen("w1:pb", "Do you want to proceed?\n");
         let reason = "permission: Bash rm wt/.claude/settings.local.json";
-        crate::pane_event::record_block_reason(mail.path(), "b", reason, SystemTime::now())
-            .unwrap();
+        crate::pane_event::record_block_reason(
+            &Mailboxes::at(mail.path()),
+            "b",
+            reason,
+            SystemTime::now(),
+        )
+        .unwrap();
 
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
         let shown = pane_text(&render_at(&app, now, 120, 24), "b");
@@ -2935,10 +2962,10 @@ max = 3
             config: config.clone(),
             ..nowhere()
         };
-        let response = serve(
+        let response = serve_in(
             Request::SaveTheme(Palette::Catppuccin),
             &herdr(),
-            &MemAuthority::new(ledger()),
+            MemAuthority::new(ledger()),
             &dirs,
         );
         assert!(matches!(response, Response::SavedTheme(Ok(()))));
@@ -3627,14 +3654,14 @@ max = 3
         let mut app = App::new(Options::default(), truecolor());
         app.set_live(true);
         let request = app.tick(t0).unwrap();
-        let response = serve(
+        let response = serve_in(
             request,
             &herdr,
-            &MemAuthority::new(ledger.clone())
+            MemAuthority::new(ledger.clone())
                 .paused_in(&root.path().join("paused"))
                 .herds_in(root.path()),
             &Dirs {
-                mailboxes: quiet_mail(&ledger).path().into(),
+                local_mailboxes: quiet_mail(&ledger).path().into(),
                 herds: plain_herds(),
                 config: root.path().join("config.toml"),
                 ..nowhere()
@@ -4022,7 +4049,9 @@ max = 3
 
     fn post_at(dir: &std::path::Path, name: &str, at: &str, body: Body) {
         let at = humantime::parse_rfc3339(at).unwrap();
-        report::append(dir, name, &Entry::new(at, body)).unwrap();
+        Mailboxes::at(dir)
+            .append(name, &Entry::new(at, body))
+            .unwrap();
     }
 
     /// A worktree on branch `feat/x`.
@@ -4365,7 +4394,9 @@ max = 3
             since: None,
             tail: None,
         };
-        let printed = report::reports(&ledger, mail.path(), &filter).unwrap();
+        let printed = Mailboxes::at(mail.path())
+            .reports(&ledger, &filter)
+            .unwrap();
         assert!(
             printed.lines.iter().any(|l| l.contains("shipped it")),
             "{:#?}",
@@ -4527,10 +4558,10 @@ max = 3
         let mut app = app_with_mail(&herdr, &ledger, mail.path(), now);
         let request = app.press(KeyCode::Char('a'), now).unwrap();
         app.apply(
-            serve(
+            serve_in(
                 request,
                 &herdr,
-                &MemAuthority::new(ledger.clone()),
+                MemAuthority::new(ledger.clone()),
                 &dirs(mail.path()),
             ),
             now,
@@ -4799,10 +4830,10 @@ max = 3
         let now = Instant::now();
         let request = app.press(key, now).unwrap();
         app.apply(
-            serve(
+            serve_in(
                 request,
                 herdr,
-                &MemAuthority::new(ledger.clone()),
+                MemAuthority::new(ledger.clone()),
                 &dirs(mailboxes),
             ),
             now,
@@ -4850,7 +4881,9 @@ max = 3
             since: None,
             tail: None,
         };
-        let printed = report::reports(&ledger, mail.path(), &filter).unwrap();
+        let printed = Mailboxes::at(mail.path())
+            .reports(&ledger, &filter)
+            .unwrap();
         assert!(
             printed.lines.iter().any(|l| l.contains("shipped")),
             "{:#?}",
@@ -5046,7 +5079,7 @@ max = 3
         let now = Instant::now();
         let request = app.press(KeyCode::Char('s'), now).unwrap();
         app.apply(
-            serve(request, herdr, &MemAuthority::new(ledger.clone()), dirs),
+            serve_in(request, herdr, MemAuthority::new(ledger.clone()), dirs),
             now,
         )
         .unwrap();
@@ -5057,7 +5090,7 @@ max = 3
         let now = Instant::now();
         let request = app.press(KeyCode::Char('v'), now).unwrap();
         app.apply(
-            serve(request, herdr, &MemAuthority::new(ledger.clone()), dirs),
+            serve_in(request, herdr, MemAuthority::new(ledger.clone()), dirs),
             now,
         )
         .unwrap();
@@ -5262,7 +5295,7 @@ max = 3
         );
 
         app.apply(
-            serve(request, &herdr, &MemAuthority::new(ledger.clone()), &dirs),
+            serve_in(request, &herdr, MemAuthority::new(ledger.clone()), &dirs),
             now,
         )
         .unwrap();

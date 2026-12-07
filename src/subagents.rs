@@ -2,17 +2,16 @@
 //! subagent hook records in its mailbox.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::herd_view::{Member, RunningSubagent, View};
 use crate::ledger::AgentRecord;
-use crate::report::{Body, Entry, Subagent, Tally, history};
+use crate::report::{Body, Entry, Mailboxes, Subagent, Tally};
 use crate::subagent_hook::description;
 
 /// Where members' running subagents are read, and the time their ages run to.
 pub struct Subagents<'a> {
-    pub mailboxes: &'a Path,
+    pub mailboxes: &'a Mailboxes,
     pub now: SystemTime,
 }
 
@@ -28,7 +27,7 @@ pub fn fill(view: &mut View, ledger: &BTreeMap<String, AgentRecord>, from: &Suba
 }
 
 fn fill_member(member: &mut Member, ledger: &BTreeMap<String, AgentRecord>, from: &Subagents) {
-    let Ok((entries, _)) = history(from.mailboxes, &member.name) else {
+    let Ok((entries, _)) = from.mailboxes.history(&member.name) else {
         return;
     };
     let session = ledger

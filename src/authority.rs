@@ -1,26 +1,62 @@
 //! The one place a herd's state is read and written (D211, D221). Outside
-//! this module the ledger, the shepherd record, handoffs, pauses and herd
-//! definitions go through an [`Authority`], never their files.
+//! this module the ledger, the shepherd record, handoffs, pauses, brief
+//! locks and herd definitions go through an [`Authority`], never their files.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
+use crate::brief_lock::FileLocks;
 use crate::handoff::{FileHandoffs, SetAside};
 use crate::herd::FileHerds;
 use crate::ledger::{FileLedger, Ledger, Process};
 use crate::pause::{FilePaused, Reading};
+use crate::report::Mailboxes;
 use crate::shepherd_resume::{FileShepherd, NewResume, Place, Recorded};
 
 pub trait Authority {
     fn ledger(&self) -> &dyn Ledger;
     fn ledger_mut(&mut self) -> &mut dyn Ledger;
     fn shepherd(&self) -> &dyn ShepherdRecord;
+    fn mailboxes(&self) -> &Mailboxes;
     fn handoffs(&self) -> &dyn Handoffs;
     fn paused(&self) -> &dyn Paused;
     fn herds(&self) -> &dyn Herds;
+    fn locks(&self) -> &dyn Locks;
+}
+
+/// Locks held only briefly, for mutual exclusion (D221). Liveness locks,
+/// held for a process's life, stay host-local and aren't here.
+pub trait Locks: Sync {
+    /// The lock that keeps `feed`, `add` and `release` from filling a
+    /// queue's slots at once; fails while another holds it past a second.
+    fn feed(&self) -> Result<Held>;
+    /// Whether a feed holds the feed lock, probed without waiting.
+    fn feeding(&self) -> Result<bool>;
+    /// The lock that runs one feed's after_merge commands at a time, waited
+    /// for up to `bound`; fails naming the lock and its holder past that.
+    fn after_merge(&self, bound: Duration) -> Result<Held>;
+}
+
+/// A [`Locks`] lock, released when dropped.
+pub struct Held {
+    _guard: Box<dyn Send>,
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Held")
+    }
+}
+
+impl Held {
+    pub fn new(guard: impl Send + 'static) -> Held {
+        Held {
+            _guard: Box::new(guard),
+        }
+    }
 }
 
 /// Each herd's definition, and the prompt files a definition names (D7).
@@ -180,9 +216,11 @@ impl dyn ShepherdRecord + '_ {
 pub struct EmbeddedAuthority {
     ledger: FileLedger,
     shepherd: FileShepherd,
+    mailboxes: Mailboxes,
     handoffs: FileHandoffs,
     paused: FilePaused,
     herds: Arc<FileHerds>,
+    locks: FileLocks,
 }
 
 impl EmbeddedAuthority {
@@ -197,12 +235,14 @@ impl EmbeddedAuthority {
         EmbeddedAuthority {
             ledger: FileLedger::new(state.join("ledger.json")),
             shepherd: FileShepherd::new(state),
+            mailboxes: Mailboxes::in_state(state),
             handoffs: FileHandoffs::new(state),
             paused: FilePaused::new(&crate::pause::dir_in(state)),
             herds: Arc::new(match config {
                 Some(config) => FileHerds::new(config),
                 None => FileHerds::unplaced(),
             }),
+            locks: FileLocks::new(state),
         }
     }
 
@@ -222,13 +262,14 @@ impl EmbeddedAuthority {
         self.shepherd.state()
     }
 
-    /// The members' mailboxes, which are not yet behind the authority.
-    pub fn reports_dir(&self) -> PathBuf {
-        self.state_dir().join("reports")
+    /// The sidecar marks and locks beside the mailboxes, not yet behind
+    /// the authority.
+    pub fn reports_dir(&self) -> &Path {
+        self.mailboxes.reports_dir()
     }
 
-    /// The state dir, for a path handed to another process: a written
-    /// handoff, the view's split pane. A test caps its callers.
+    /// The state dir, for a path printed, deleted or handed to another
+    /// process, such as a written handoff or the view's split pane. A test caps its callers.
     pub fn local_paths(&self) -> &Path {
         self.shepherd.state()
     }
@@ -247,6 +288,10 @@ impl Authority for EmbeddedAuthority {
         &self.shepherd
     }
 
+    fn mailboxes(&self) -> &Mailboxes {
+        &self.mailboxes
+    }
+
     fn handoffs(&self) -> &dyn Handoffs {
         &self.handoffs
     }
@@ -258,35 +303,40 @@ impl Authority for EmbeddedAuthority {
     fn herds(&self) -> &dyn Herds {
         &*self.herds
     }
+
+    fn locks(&self) -> &dyn Locks {
+        &self.locks
+    }
 }
 
 /// A test's ledger, the in-memory one by default, an in-memory shepherd
-/// record and handoffs that never see a handoff, so nothing resumes,
-/// pauses, in memory unless a test gives a temp dir's, and no herds.
+/// record and handoffs that never see a handoff, so nothing resumes, pauses,
+/// in memory unless a test gives a temp dir's, mailboxes in a temp dir of its
+/// own, and no herds.
 #[cfg(test)]
 #[derive(Clone)]
 pub struct MemAuthority<L = crate::ledger::MemLedger> {
     pub ledger: L,
     pub shepherd: std::sync::Arc<MemShepherd>,
+    pub mailboxes: Mailboxes,
+    _reports: std::sync::Arc<tempfile::TempDir>,
     pub paused: std::sync::Arc<dyn Paused + Send>,
     pub herds: Arc<dyn Herds>,
-}
-
-#[cfg(test)]
-impl<L: Ledger + Default> Default for MemAuthority<L> {
-    fn default() -> Self {
-        Self::new(L::default())
-    }
+    pub locks: std::sync::Arc<MemLocks>,
 }
 
 #[cfg(test)]
 impl<L: Ledger> MemAuthority<L> {
     pub fn new(ledger: L) -> Self {
+        let reports = tempfile::tempdir().unwrap();
         MemAuthority {
             ledger,
             shepherd: Default::default(),
+            mailboxes: Mailboxes::at(reports.path()),
+            _reports: std::sync::Arc::new(reports),
             paused: std::sync::Arc::new(MemPaused::default()),
             herds: Arc::new(NoHerds),
+            locks: Default::default(),
         }
     }
 
@@ -308,6 +358,22 @@ impl<L: Ledger> MemAuthority<L> {
 }
 
 #[cfg(test)]
+impl<L> MemAuthority<L> {
+    /// Keeps the mailboxes in `dir`, which the test owns.
+    pub fn with_mailboxes(mut self, dir: &Path) -> Self {
+        self.mailboxes = Mailboxes::at(dir);
+        self
+    }
+}
+
+#[cfg(test)]
+impl<L: Ledger + Default> Default for MemAuthority<L> {
+    fn default() -> Self {
+        MemAuthority::new(L::default())
+    }
+}
+
+#[cfg(test)]
 impl<L: Ledger> Authority for MemAuthority<L> {
     fn ledger(&self) -> &dyn Ledger {
         &self.ledger
@@ -321,6 +387,10 @@ impl<L: Ledger> Authority for MemAuthority<L> {
         &*self.shepherd
     }
 
+    fn mailboxes(&self) -> &Mailboxes {
+        &self.mailboxes
+    }
+
     fn handoffs(&self) -> &dyn Handoffs {
         &NoHandoffs
     }
@@ -331,6 +401,32 @@ impl<L: Ledger> Authority for MemAuthority<L> {
 
     fn herds(&self) -> &dyn Herds {
         &*self.herds
+    }
+
+    fn locks(&self) -> &dyn Locks {
+        &*self.locks
+    }
+}
+
+/// Brief locks held in memory, shared by the clones of one [`MemLocks`].
+#[cfg(test)]
+#[derive(Default)]
+pub struct MemLocks(std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<&'static str>>>);
+
+#[cfg(test)]
+impl MemLocks {
+    fn take(&self, name: &'static str, bound: Duration) -> Option<Held> {
+        let given_up = std::time::Instant::now() + bound;
+        loop {
+            if self.0.lock().unwrap().insert(name) {
+                let held = MemHeld(self.0.clone(), name);
+                return Some(Held::new(held));
+            }
+            if std::time::Instant::now() >= given_up {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -375,6 +471,40 @@ impl Herds for NoHerds {
             std::io::ErrorKind::NotFound,
             format!("no prompt file {}", file.display()),
         ))
+    }
+}
+
+#[cfg(test)]
+struct MemHeld(
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<&'static str>>>,
+    &'static str,
+);
+
+#[cfg(test)]
+impl Drop for MemHeld {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(self.1);
+    }
+}
+
+#[cfg(test)]
+impl Locks for MemLocks {
+    fn feed(&self) -> Result<Held> {
+        self.take("feed", crate::brief_lock::FEED_GRACE)
+            .context(crate::brief_lock::FEED_RUNNING)
+    }
+
+    fn feeding(&self) -> Result<bool> {
+        Ok(self.0.lock().unwrap().contains("feed"))
+    }
+
+    fn after_merge(&self, bound: Duration) -> Result<Held> {
+        self.take("after-merge", bound).with_context(|| {
+            format!(
+                "after_merge held past {}",
+                humantime::format_duration(bound)
+            )
+        })
     }
 }
 
@@ -440,6 +570,25 @@ impl Paused for Unpaused {
 
     fn delete(&self, stored: &Stored) -> Result<()> {
         anyhow::bail!("no pause {stored} to delete")
+    }
+}
+
+/// Every lock free, for a test's `const` request.
+#[cfg(test)]
+pub struct FreeLocks;
+
+#[cfg(test)]
+impl Locks for FreeLocks {
+    fn feed(&self) -> Result<Held> {
+        Ok(Held::new(()))
+    }
+
+    fn feeding(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn after_merge(&self, _: Duration) -> Result<Held> {
+        Ok(Held::new(()))
     }
 }
 
@@ -576,6 +725,7 @@ mod tests {
 
     use super::*;
     use crate::ledger::AgentRecord;
+    use crate::report::{Body, Entry};
 
     fn place() -> Place {
         Place {
@@ -653,6 +803,75 @@ mod tests {
             .unwrap();
 
         assert_eq!(shepherd.update(&place(), |r| r.used).unwrap(), Some(false));
+    }
+
+    fn note(at: &str, text: &str) -> Entry {
+        let at = humantime::parse_rfc3339(at).unwrap();
+        Entry::new(at, Body::Note { text: text.into() })
+    }
+
+    #[test]
+    fn the_mailboxes_are_under_reports_in_the_state_dir_an_older_flat_file_read_first() {
+        let state = tempfile::tempdir().unwrap();
+        let reports = state.path().join("reports");
+        fs::create_dir(&reports).unwrap();
+        let flat = serde_json::to_string(&note("2026-12-05T10:00:00Z", "flat")).unwrap();
+        fs::write(reports.join("lh-1.jsonl"), flat + "\n").unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+
+        let mailboxes = authority.mailboxes();
+        mailboxes
+            .append("lh-1", &note("2026-12-05T11:00:00Z", "new"))
+            .unwrap();
+
+        assert!(reports.join("lh-1/mailbox.jsonl").is_file());
+        let (entries, _) = mailboxes.history("lh-1").unwrap();
+        let texts: Vec<_> = entries
+            .iter()
+            .map(|e| match &e.body {
+                Body::Note { text } => text.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(texts, ["flat", "new"]);
+    }
+
+    /// Text naming a mailbox's or its cursors' files, or building the store
+    /// from a path, which only the embedded modules may hold.
+    const MAILBOX_FILES: &[&str] = &[
+        "mailbox.jsonl",
+        "\".cursor",
+        ".watch-cursor",
+        "Mailboxes::at(",
+        "Mailboxes::in_state(",
+    ];
+
+    /// The embedded modules: the store itself, and the file ledger, which
+    /// marks a member's start in its mailbox.
+    const MAILBOX_MODULES: &[&str] = &["authority.rs", "report.rs", "ledger.rs"];
+
+    #[test]
+    fn only_the_embedded_modules_name_mailbox_files() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut strays = vec![];
+        for path in rust_files(&src) {
+            let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
+            if MAILBOX_MODULES.contains(&file) {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                if line.trim_start() == "mod tests {" {
+                    break;
+                }
+                if !line.trim_start().starts_with("//")
+                    && MAILBOX_FILES.iter().any(|name| line.contains(name))
+                {
+                    strays.push(format!("{file}: {}", line.trim()));
+                }
+            }
+        }
+        assert_eq!(strays, Vec::<String>::new());
     }
 
     #[test]
@@ -769,8 +988,44 @@ mod tests {
         assert!(paused.all().unwrap().is_empty());
     }
 
-    /// The paths a process hands to another, which an authority off this
-    /// machine can't serve; any new caller must be added here on purpose.
+    #[test]
+    fn the_brief_locks_are_flocks_on_feed_lock_and_locks_after_merge_lock() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let locks = authority.locks();
+        assert!(!locks.feeding().unwrap());
+
+        let _feed = locks.feed().unwrap();
+        let _after_merge = locks.after_merge(Duration::ZERO).unwrap();
+
+        assert!(locks.feeding().unwrap());
+        for held in ["feed.lock", "locks/after-merge.lock"] {
+            let file = fs::File::open(state.path().join(held)).unwrap();
+            assert!(
+                crate::lock::Lock::try_take(file).unwrap().is_none(),
+                "{held}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_s_brief_locks_are_held_in_memory_until_dropped() {
+        let authority = MemAuthority::<crate::ledger::MemLedger>::default();
+        let locks = authority.locks();
+
+        let feed = locks.feed().unwrap();
+
+        assert!(locks.feeding().unwrap());
+        let refused = locks.feed().unwrap_err();
+        assert_eq!(format!("{refused:#}"), crate::brief_lock::FEED_RUNNING);
+        let _after_merge = locks.after_merge(Duration::ZERO).unwrap();
+        assert!(locks.after_merge(Duration::ZERO).is_err());
+        drop(feed);
+        assert!(!locks.feeding().unwrap());
+    }
+
+    /// The paths a process prints, deletes or hands to another, which an
+    /// authority off this machine can't serve; any new caller must be added here on purpose.
     const LOCAL_PATHS_CALLERS: &[(&str, &str)] = &[
         // The handoff writer.
         ("main.rs", "run_handoff"),
@@ -778,8 +1033,13 @@ mod tests {
         ("main.rs", "run_stop_hook"),
         // The shepherd's restart waiter, which pastes its handoff's path.
         ("main.rs", "run_shepherd_wait"),
-        // The view's split pane, pinned to this state dir.
+        // The view's split pane, pinned to this state dir, and the mailbox
+        // paths its warnings print.
         ("main.rs", "run_view"),
+        // The mailbox paths doctor's fixes print.
+        ("doctor.rs", "state_checks"),
+        // The mailbox and handoff files herd remove deletes and prints.
+        ("main.rs", "run_herd"),
     ];
 
     #[test]
