@@ -68,7 +68,7 @@ pub fn find(state: &Path, name: &str) -> Option<PathBuf> {
 
 /// Why [`find`] gave nothing for `name`, naming a file it skipped as older
 /// than [`prev`] and what to do about it.
-pub fn missing(state: &Path, name: &str) -> String {
+fn missing(state: &Path, name: &str) -> String {
     skipped(state, name)
         .unwrap_or_else(|| format!("{name} has no handoff at {}", path(state, name).display()))
 }

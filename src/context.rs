@@ -384,6 +384,7 @@ pub fn handoff_block(
     limit: &dyn Fn(Option<&str>) -> Result<SessionLimit>,
     state: &Path,
     handoffs: &dyn Handoffs,
+    local: &Path,
     note: &dyn Fn(String) -> Result<()>,
 ) -> Check {
     let Ok(input) = serde_json::from_slice::<Value>(input) else {
@@ -425,7 +426,7 @@ pub fn handoff_block(
     // A failed note must not skip the check; it surfaces only when nothing is asked.
     let deferred = |t: u64| subagents_running(&input) && t * 2 <= limit * 3;
     let reason = match tokens.filter(|&t| t > limit && !deferred(t)) {
-        Some(tokens) => ask(member, tokens, session, limit, state, handoffs, note),
+        Some(tokens) => ask(member, tokens, session, limit, state, handoffs, local, note),
         None => Ok(None),
     };
     let reason = match reason {
@@ -447,6 +448,7 @@ fn subagents_running(input: &Value) -> bool {
         .is_some_and(|tasks| tasks.iter().any(|t| t["type"] == "subagent"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ask(
     member: &AgentRecord,
     tokens: u64,
@@ -454,6 +456,7 @@ fn ask(
     limit: u64,
     state: &Path,
     handoffs: &dyn Handoffs,
+    local: &Path,
     note: &dyn Fn(String) -> Result<()>,
 ) -> Result<Option<String>> {
     let asked = state.join("handoff-asked");
@@ -474,9 +477,9 @@ fn ask(
         }
         _ => None,
     };
-    let dir = handoff::dir(state, &member.name);
+    let dir = handoff::dir(local, &member.name);
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let handoff = handoff::path(state, &member.name);
+    let handoff = handoff::path(local, &member.name);
     fs::create_dir_all(&asked).with_context(|| format!("create {}", asked.display()))?;
     match fs::OpenOptions::new()
         .write(true)
@@ -805,7 +808,7 @@ mod tests {
         note: &dyn Fn(String) -> Result<()>,
     ) -> Check {
         let handoffs = crate::handoff::FileHandoffs::new(state);
-        super::handoff_block(member, input, limit, state, &handoffs, note)
+        super::handoff_block(member, input, limit, state, &handoffs, state, note)
     }
 
     fn config(text: Option<&str>) -> (tempfile::TempDir, PathBuf) {

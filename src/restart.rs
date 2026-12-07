@@ -1391,6 +1391,7 @@ mod tests {
             &crate::context::fixed_limit(100),
             w.state.path(),
             &crate::handoff::FileHandoffs::new(w.state.path()),
+            w.state.path(),
             &|_| Ok(()),
         )
         .reason

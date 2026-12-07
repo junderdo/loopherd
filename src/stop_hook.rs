@@ -1089,6 +1089,7 @@ mod tests {
                 &crate::context::fixed_limit(100),
                 &state,
                 &crate::handoff::FileHandoffs::new(&state),
+                &state,
                 &|_| Ok(()),
             )
         };
@@ -1153,6 +1154,7 @@ mod tests {
                 &crate::context::fixed_limit(100),
                 &state,
                 &crate::handoff::FileHandoffs::new(&state),
+                &state,
                 &|_| Ok(()),
             )
         };

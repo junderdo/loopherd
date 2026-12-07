@@ -154,6 +154,8 @@ pub struct Waiter<'a> {
     pub herdr: &'a dyn Herdr,
     pub state: &'a Path,
     pub handoffs: &'a dyn Handoffs,
+    /// The state dir whose handoff path is pasted to the shepherd.
+    pub local: &'a Path,
     pub shepherd: &'a dyn ShepherdRecord,
     /// Where pane labels are marked, so the human's next prompt clears one.
     pub mailboxes: &'a Path,
@@ -351,7 +353,7 @@ fn restart_now(w: &Waiter, clock: &mut dyn Clock, notify: &mut dyn FnMut(&str)) 
     let handoff = w
         .handoffs
         .find(context::SHEPHERD)
-        .unwrap_or_else(|| handoff::path(w.state, context::SHEPHERD));
+        .unwrap_or_else(|| handoff::path(w.local, context::SHEPHERD));
     let paste = format!(
         "continue as the loopherd shepherd from {}",
         handoff.display()
@@ -688,6 +690,7 @@ mod tests {
                 herdr: &self.herdr,
                 state: self.path(),
                 handoffs: authority.handoffs(),
+                local: self.path(),
                 shepherd: authority.shepherd(),
                 mailboxes: &mailboxes,
                 place: &place(),

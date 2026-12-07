@@ -2103,8 +2103,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
 }
 
 fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> Result<i32> {
-    // A restart with no resume pastes the handoff's path to the shepherd.
-    let state = authority.local_paths();
+    let state = authority.state_dir();
     let mailboxes = authority.reports_dir();
     let config_file = Paths::from_env().map(|p| p.herds.with_file_name("config.toml"));
     let mut notify = |text: &str| match &config_file {
@@ -2125,6 +2124,8 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> R
         herdr: &CliHerdr,
         state,
         handoffs: authority.handoffs(),
+        // A restart with no resume pastes the handoff's path to the shepherd.
+        local: authority.local_paths(),
         shepherd: authority.shepherd(),
         mailboxes: &mailboxes,
         place: &place,
@@ -2508,9 +2509,9 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     };
     let mut authority = authority?;
     let reports = authority.reports_dir();
+    let state = authority.state_dir().to_path_buf();
     // The ask names where the member writes its handoff.
-    let state = authority.local_paths().to_path_buf();
-    // A second handle, since the ledger is borrowed mutably below.
+    let local = authority.local_paths().to_path_buf();
     let handoffs = authority.clone();
     if let Some(place) = shepherd_here(authority.shepherd(), Some(pane.id))
         && let Err(e) =
@@ -2526,7 +2527,15 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
             let entry = report::Entry::new(SystemTime::now(), report::Body::Note { text });
             report::append(&reports, &member.name, &entry)
         };
-        context::handoff_block(member, &input, &limit, &state, handoffs.handoffs(), &note)
+        context::handoff_block(
+            member,
+            &input,
+            &limit,
+            &state,
+            handoffs.handoffs(),
+            &local,
+            &note,
+        )
     };
     let stopped = stop_hook::stop_hook(
         authority.ledger_mut(),
