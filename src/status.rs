@@ -1769,7 +1769,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             credential_helpers: |_| String::new(),
             herds,
             home: "/home/me".into(),
-            feed_lock: config.path().join("feed.lock"),
+            state: config.path().to_path_buf(),
             paused: config.path().join("paused"),
         };
         let queues = Queues {

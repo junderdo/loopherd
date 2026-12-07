@@ -3408,7 +3408,7 @@ mod tests {
             credential_helpers: |_| String::new(),
             herds: dir.path().join("config/herds"),
             home: dir.path().join("home"),
-            feed_lock: dir.path().join("state/feed.lock"),
+            state: dir.path().join("state"),
             paused: dir.path().join("state/paused"),
         };
 
@@ -3429,7 +3429,7 @@ mod tests {
             credential_helpers: |_| String::new(),
             herds: dir.path().join("config/herds"),
             home: dir.path().join("home"),
-            feed_lock: dir.path().join("state/feed.lock"),
+            state: dir.path().join("state"),
             paused: dir.path().join("state/paused"),
         };
         let pinned = serde_json::json!({"env": {"CLAUDE_CODE_TMPDIR": "/tmp", "GH_TOKEN": "t"}});
