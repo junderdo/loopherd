@@ -12,6 +12,7 @@ use crate::herdr::{
     AgentStatus, DockStep, Herdr, Side, StartOutcome, WaitOutcome, dock, wait_for_shell_prompt,
 };
 use crate::process::{self, Procs};
+use crate::prompt;
 use crate::shepherd_resume::Place;
 use crate::view_pane::{self, Layout};
 
@@ -21,7 +22,8 @@ pub enum Summoned {
     Started(String),
     /// Started in the pane, which then couldn't be focused, for the reason given.
     Unfocused(String, String),
-    /// Started in the pane, which got no start prompt, for the reason given.
+    /// Started in the pane, whose start prompt wasn't sent or submitted, for
+    /// the reason given.
     Unprompted(String, String),
     /// The recorded shepherd's Claude still runs, but not in a pane of this
     /// herdr that the view can focus, so nothing starts.
@@ -244,7 +246,9 @@ fn start_in(
         Err(e) => Err(e),
     };
     if let Ok(None) = prompted {
-        return Ok(None);
+        // The prompt is in its input box, so the handoff stays used.
+        let unsubmitted = prompt::ensure_submitted(herdr, SHEPHERD, pane).err();
+        return Ok(unsubmitted.map(|e| format!("{e:#}")));
     }
     let undone = resume.map(|r| shepherd.undo_resume(r)).transpose();
     match (prompted, undone) {
@@ -778,6 +782,56 @@ mod tests {
             herdr.agent("shepherd").unwrap().status,
             AgentStatus::Working
         );
+    }
+
+    #[test]
+    fn a_prompt_whose_enter_a_fresh_claude_swallows_is_submitted_again() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.swallow_enters(1);
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(summoned, Summoned::Started(split.pane.clone()));
+        assert_eq!(herdr.submits(), vec!["shepherd".to_string()]);
+        assert_eq!(
+            herdr.agent("shepherd").unwrap().status,
+            AgentStatus::Working
+        );
+    }
+
+    #[test]
+    fn a_prompt_left_unsubmitted_keeps_the_pane_and_says_to_press_enter() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.swallow_enters(10);
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        let Summoned::Unprompted(pane, why) = summoned else {
+            panic!("{summoned:?}");
+        };
+        assert_eq!(pane, split.pane);
+        assert!(why.contains("press Enter"), "{why}");
+        assert!(herdr.has_pane(&split.pane));
     }
 
     #[test]
