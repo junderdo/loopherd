@@ -1229,7 +1229,12 @@ mod tests {
             now: SystemTime::now(),
             claude_dir: None,
         };
-        let (herds, _) = crate::stats::stats(&ledger, reports.path(), &query).unwrap();
+        let (herds, _) = crate::stats::stats(
+            &ledger,
+            &crate::report::Mailboxes::at(reports.path()),
+            &query,
+        )
+        .unwrap();
         let retired: Vec<_> = herds[0]
             .retired
             .iter()

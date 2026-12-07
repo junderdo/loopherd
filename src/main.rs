@@ -93,7 +93,7 @@ use crate::herdr::{CliHerdr, Herdr, socket_from_env};
 use crate::lead::LeadRequest;
 use crate::ledger::{Ledger, Process, Role};
 use crate::process::Procs;
-use crate::report::{Filter, Kind, Reporter, report, reports};
+use crate::report::{Filter, Kind, Reporter, report};
 use crate::revive::{ReviveRequest, revive};
 use crate::spawn::{Checkout, Prompt, SHELL_TIMEOUT, SpawnRequest, spawn};
 use crate::status::{Format, Queues};
@@ -1203,7 +1203,7 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
             keep_history,
         } => {
             let mut authority = authority?;
-            let state = authority.state_dir().to_path_buf();
+            let state = authority.local_paths().to_path_buf();
             let ledger = authority.ledger_mut();
             let how = herd::Removal {
                 dry_run,
@@ -1309,7 +1309,7 @@ fn run_resume(authority: &EmbeddedAuthority, herds: &HerdsArg) -> Result<i32> {
     let paths = Paths::from_env().context("herd")?;
     let ledger = authority.ledger();
     let reports = authority.reports_dir();
-    let done = pause::resume(&paths, ledger, &reports, herds.herds())?;
+    let done = pause::resume(&paths, ledger, reports, herds.herds())?;
     done.lines.iter().for_each(|line| println!("{line}"));
     Ok(done.code)
 }
@@ -1388,7 +1388,7 @@ fn run_revive(
         settle_timeout: Duration::from_secs(30),
         poll_interval: Duration::from_millis(250),
         start_timeout: Duration::from_secs(60),
-        reports_dir: authority.reports_dir(),
+        mailboxes: authority.mailboxes().clone(),
         lock_timeout: Duration::from_secs(600),
         server: startup.is_some().then(std::os::unix::process::parent_id),
         startup,
@@ -1474,7 +1474,7 @@ fn run_status(
     });
     let queues = paths.as_ref().map(|paths| Queues { paths, timeout });
     let subagents = status::Subagents {
-        mailboxes: &authority.reports_dir(),
+        mailboxes: authority.mailboxes(),
         now: SystemTime::now(),
     };
     let out = status::status(
@@ -1521,7 +1521,7 @@ fn run_stats(
         state_dir: Some(authority.state_dir()),
     };
     require_known(ledger, herd.as_deref())?;
-    let (herds, warnings) = stats::stats(ledger, &authority.reports_dir(), &query)?;
+    let (herds, warnings) = stats::stats(ledger, authority.mailboxes(), &query)?;
     match json {
         true => println!(
             "{}",
@@ -1559,7 +1559,7 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
     let dirs = tui::Dirs {
         pauses: pause::Pauses::from_env()?,
         herds,
-        mailboxes: authority.reports_dir(),
+        local_mailboxes: report::local::dir(&state),
         config,
         view_pane,
     };
@@ -1668,7 +1668,7 @@ fn view_outcome(how: &view_pane::How) -> String {
 
 fn run_pr(authority: &EmbeddedAuthority, url: Option<String>, popup: bool) -> Result<i32> {
     let ledger = authority.ledger();
-    let reports = authority.reports_dir();
+    let mailboxes = authority.mailboxes();
     if popup {
         use std::io::IsTerminal;
         let width = match std::io::stdout().is_terminal() {
@@ -1683,7 +1683,7 @@ fn run_pr(authority: &EmbeddedAuthority, url: Option<String>, popup: bool) -> Re
                 &var("LOOPHERD_PR_MEMBER")?,
                 &var("LOOPHERD_PR_URL")?,
                 &ledger.entries()?,
-                &reports,
+                mailboxes,
                 &CliHerdr,
                 width,
             )
@@ -1714,7 +1714,7 @@ fn run_pr(authority: &EmbeddedAuthority, url: Option<String>, popup: bool) -> Re
     let shown = pr_link::click(
         &url,
         &entries,
-        &reports,
+        mailboxes,
         &CliHerdr,
         &github::GhCli::default(),
         &mut open_in_browser,
@@ -1790,6 +1790,7 @@ fn run_op(
         herdr: &CliHerdr,
         ledger: authority.ledger_mut(),
         shepherd: shepherd.shepherd(),
+        mailboxes: shepherd.mailboxes(),
         paths: &paths,
         procs: &process::ProcFs,
         claude_dir: install_hook::claude_dir().ok(),
@@ -1898,8 +1899,8 @@ fn arm_shepherd(
         enabled: config::self_restart(&config)?,
         prompt_hook: install_hook::prompt_hook_installed(&install_hook::default_settings()?)?,
     };
-    let mailboxes = authority.reports_dir();
-    let mut notify = |text: &str| notify_self_restart(text, &config, &mailboxes);
+    let mailboxes = authority.mailboxes();
+    let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
     shepherd_restart::arm(
         authority.state_dir(),
         authority.shepherd(),
@@ -2058,6 +2059,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         .context("restart-wait runs only from `loopherd restart --self`, which holds its claim")?;
     let mut authority = authority?;
     let state = authority.state_dir().to_path_buf();
+    let mailboxes = authority.mailboxes().clone();
     // No member may be named `shepherd`.
     if name == context::SHEPHERD {
         return run_shepherd_wait(&authority, fd);
@@ -2066,7 +2068,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
     let paths = Paths::from_env().inspect_err(|e| {
         let text = format!("self-restart failed: {e:#}");
         let note = report::Entry::new(SystemTime::now(), report::Body::Note { text });
-        let _ = report::append(&state.join("reports"), name, &note);
+        let _ = mailboxes.append(name, &note);
     })?;
     let req = restart::RestartRequest {
         name,
@@ -2075,6 +2077,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         own_lineage: &[],
         pane_shell: &pane_shell,
         state: &state,
+        mailboxes: &mailboxes,
         paths: &paths,
         caller: None,
         settle_timeout: Duration::from_secs(30),
@@ -2093,10 +2096,10 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
 
 fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> Result<i32> {
     let state = authority.state_dir();
-    let mailboxes = authority.reports_dir();
+    let mailboxes = authority.mailboxes();
     let config_file = Paths::from_env().map(|p| p.herds.with_file_name("config.toml"));
     let mut notify = |text: &str| match &config_file {
-        Ok(config_file) => notify_self_restart(text, config_file, &mailboxes),
+        Ok(config_file) => notify_self_restart(text, config_file, mailboxes),
         Err(e) => eprintln!("loopherd restart-wait: warning: sent no notification: {e:#}"),
     };
     let Some((place, _)) = authority.shepherd().place() else {
@@ -2113,7 +2116,7 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> R
         herdr: &CliHerdr,
         state,
         shepherd: authority.shepherd(),
-        mailboxes: &mailboxes,
+        mailboxes: authority.reports_dir(),
         place: &place,
         alive: &alive,
         enabled: &enabled,
@@ -2133,7 +2136,7 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> R
 }
 
 /// Sends `text` as the shepherd's `self_restart` notification.
-fn notify_self_restart(text: &str, config: &Path, mailboxes: &Path) {
+fn notify_self_restart(text: &str, config: &Path, mailboxes: &report::Mailboxes) {
     let waiting = notify::Waiting {
         herd: None,
         member: context::SHEPHERD.into(),
@@ -2170,7 +2173,7 @@ fn run_report(
                     "loopherd report: warning: {e:#}; writing the report directly{unlabelled}"
                 );
                 let entry = report::Entry::new(SystemTime::now(), report::Body::report(kind, text));
-                report::append(&authority.reports_dir(), broker.lead(), &entry)?;
+                authority.mailboxes().append(broker.lead(), &entry)?;
                 return Ok(0);
             }
             done => return done,
@@ -2185,15 +2188,28 @@ fn run_report(
         own_socket: own_socket.as_deref(),
         as_name: as_name.as_deref(),
     };
-    let mailboxes = authority.reports_dir();
-    let name = report(ledger, &mailboxes, &who, kind, text, SystemTime::now())?;
+    let name = report(
+        ledger,
+        authority.mailboxes(),
+        &who,
+        kind,
+        text,
+        SystemTime::now(),
+    )?;
     let config = Paths::from_env().map(|p| p.herds.with_file_name("config.toml"));
     let labels = config.is_ok_and(|config| notify::labels_panes(&config));
     if kind != Kind::Question || !labels {
         return Ok(0);
     }
     if let Some(pane) = &own_pane
-        && let Err(e) = pane_label::lead_asked(&CliHerdr, ledger, &mailboxes, pane, &name, text)
+        && let Err(e) = pane_label::lead_asked(
+            &CliHerdr,
+            ledger,
+            authority.reports_dir(),
+            pane,
+            &name,
+            text,
+        )
     {
         eprintln!("loopherd report: warning: label pane {pane}: {e:#}");
     }
@@ -2255,7 +2271,7 @@ fn run_reports(
         since,
         tail,
     };
-    let read = reports(ledger, &authority.reports_dir(), &filter)?;
+    let read = authority.mailboxes().reports(ledger, &filter)?;
     for line in read.lines {
         println!("{line}");
     }
@@ -2339,8 +2355,8 @@ fn run_watch(
     let state = authority.state_dir().to_path_buf();
     let handoff = || shepherd_handoff(&herd_paths, &state);
     let config = herd_paths.herds.with_file_name("config.toml");
-    let mailboxes = authority.reports_dir();
-    let notify_own = |events: &[notify::Waiting]| notify_waiting(events, &config, &mailboxes);
+    let mailboxes = authority.mailboxes();
+    let notify_own = |events: &[notify::Waiting]| notify_waiting(events, &config, mailboxes);
     let gh = github::GhCli::default();
     let req = watch::Request {
         shepherd_handoff: Some(&handoff),
@@ -2352,7 +2368,7 @@ fn run_watch(
     let woke = watch::watch(
         &CliHerdr,
         ledger,
-        &authority.reports_dir(),
+        authority.mailboxes(),
         &req,
         &mut watch::RealClock::start(),
         &mut |warning| eprintln!("loopherd watch: {warning}"),
@@ -2366,7 +2382,7 @@ fn run_watch(
         .try_for_each(|line| writeln!(out, "{line}"))
         .and_then(|()| out.flush())
         .context("print the wake; left it unread")?;
-    notify_waiting(&wake.waiting, &config, &mailboxes);
+    notify_waiting(&wake.waiting, &config, mailboxes);
     wake.mark_read(authority.shepherd(), &mut |warning| {
         eprintln!("loopherd watch: warning: {warning}")
     })?;
@@ -2383,7 +2399,7 @@ fn merge_lookups<'a>(config: &Path, gh: &'a dyn github::Merges) -> Option<&'a dy
 
 /// Launches each notification `config` asks for as its own `notify-run`,
 /// so neither a slow command nor its failure holds up the watch.
-fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &Path) {
+fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &report::Mailboxes) {
     if waiting.is_empty() {
         return;
     }
@@ -2396,7 +2412,7 @@ fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &Path) 
         }
     };
     let exe = broker::runnable_exe().unwrap_or_else(|_| PathBuf::from("loopherd"));
-    let sent = notify::send(&config, mailboxes, waiting, &mut |launch| {
+    let sent = notify::send(&config, mailboxes.reports_dir(), waiting, &mut |launch| {
         let sender = match launch.sender {
             notify::Sender::Herdr => "herdr",
             notify::Sender::Command => "command",
@@ -2438,7 +2454,7 @@ fn run_notify(
     };
     notify::run(
         &launch,
-        &authority.reports_dir(),
+        authority.mailboxes(),
         notify::TIMEOUT,
         SystemTime::now(),
     )?;
@@ -2493,7 +2509,7 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         claude_pid: process::claude_pid_from_env(&process::ProcFs),
     };
     let mut authority = authority?;
-    let reports = authority.reports_dir();
+    let mailboxes = authority.mailboxes().clone();
     let state = authority.state_dir().to_path_buf();
     if let Some(place) = shepherd_here(authority.shepherd(), Some(pane.id))
         && let Err(e) =
@@ -2507,14 +2523,14 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         };
         let note = |text| {
             let entry = report::Entry::new(SystemTime::now(), report::Body::Note { text });
-            report::append(&reports, &member.name, &entry)
+            mailboxes.append(&member.name, &entry)
         };
-        context::handoff_block(member, &input, &limit, &state, &note)
+        context::handoff_block(member, &input, &limit, &state, &mailboxes, &note)
     };
     let stopped = stop_hook::stop_hook(
         authority.ledger_mut(),
         &process::ProcFs,
-        &reports,
+        &mailboxes,
         &pane,
         &input,
         SystemTime::now(),
@@ -2539,10 +2555,10 @@ fn run_herdr_event_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         let json =
             std::env::var("HERDR_PLUGIN_EVENT_JSON").context("no HERDR_PLUGIN_EVENT_JSON")?;
         let mut authority = authority?;
-        let reports = authority.reports_dir();
+        let mailboxes = authority.mailboxes().clone();
         pane_event::event_hook(
             authority.ledger_mut(),
-            &reports,
+            &mailboxes,
             &event,
             &json,
             socket_from_env().as_deref(),
@@ -2583,8 +2599,7 @@ fn run_session_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         ),
         Err(e) => eprintln!("loopherd session-hook: warning: shepherd resume: {e:#}"),
     }
-    if let Err(e) =
-        pane_label::session_started(&CliHerdr, &authority.reports_dir(), pane.id, &input)
+    if let Err(e) = pane_label::session_started(&CliHerdr, authority.reports_dir(), pane.id, &input)
     {
         eprintln!(
             "loopherd session-hook: warning: clear pane {}'s label: {e:#}",
@@ -2647,7 +2662,7 @@ fn run_subagent_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         .context("read hook input")?;
     let socket = socket_from_env();
     let mut authority = authority?;
-    let reports = authority.reports_dir();
+    let mailboxes = authority.mailboxes().clone();
     let pane = subagent_hook::Pane {
         id: &pane,
         lineage: &own_lineage(),
@@ -2655,7 +2670,7 @@ fn run_subagent_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     };
     subagent_hook::subagent_hook(
         authority.ledger_mut(),
-        &reports,
+        &mailboxes,
         &pane,
         &input,
         SystemTime::now(),
@@ -2674,7 +2689,6 @@ fn run_permission_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         .context("read hook input")?;
     let socket = socket_from_env();
     let authority = authority?;
-    let reports = authority.reports_dir();
     let pane = subagent_hook::Pane {
         id: &pane,
         lineage: &own_lineage(),
@@ -2682,7 +2696,7 @@ fn run_permission_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     };
     permission_hook::permission_hook(
         authority.ledger(),
-        &reports,
+        authority.mailboxes(),
         &pane,
         &input,
         SystemTime::now(),
@@ -2702,10 +2716,10 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let ledger = authority.ledger();
     let state = authority.state_dir().to_path_buf();
     if let Some(place) = shepherd_here(authority.shepherd(), Some(&pane)) {
-        let mailboxes = authority.reports_dir();
+        let mailboxes = authority.mailboxes();
         let mut notify = |text: &str| match Paths::from_env() {
             Ok(paths) => {
-                notify_self_restart(text, &paths.herds.with_file_name("config.toml"), &mailboxes)
+                notify_self_restart(text, &paths.herds.with_file_name("config.toml"), mailboxes)
             }
             Err(e) => eprintln!("loopherd prompt-hook: warning: sent no notification: {e:#}"),
         };
@@ -2722,10 +2736,9 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
             Err(e) => eprintln!("loopherd prompt-hook: warning: shepherd self-restart: {e:#}"),
         }
     }
-    let mailboxes = authority.reports_dir();
     if let Err(e) = awaiting::prompted(
         ledger,
-        &mailboxes,
+        authority.mailboxes(),
         &pane,
         &own_lineage(),
         &input,
@@ -2733,7 +2746,7 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     ) {
         eprintln!("loopherd prompt-hook: warning: answer the lead's wait: {e:#}");
     }
-    pane_label::prompted(&CliHerdr, &mailboxes, &pane, &input)?;
+    pane_label::prompted(&CliHerdr, authority.reports_dir(), &pane, &input)?;
     Ok(0)
 }
 
@@ -3176,11 +3189,13 @@ fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
         sandbox: sandbox::probe,
         broker: broker::start,
     };
+    let mailboxes = authority.mailboxes().clone();
     let ledger = authority.ledger_mut();
     let inherited = inherited_workspace(ledger)?;
     let (message, code) = lead::run(
         &CliHerdr,
         ledger,
+        &mailboxes,
         &paths,
         &req,
         args.dry_run,

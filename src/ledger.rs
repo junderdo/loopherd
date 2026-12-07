@@ -353,11 +353,6 @@ impl FileLedger {
             .to_path_buf())
     }
 
-    /// The members' mailboxes, beside the ledger.
-    pub fn reports_dir(&self) -> Result<PathBuf> {
-        Ok(self.dir()?.join("reports"))
-    }
-
     /// Whether the ledger lock, or the nearest folder above it that exists,
     /// may be written. Creates nothing, so a dry run leaves no trace.
     fn writable(&self) -> Result<bool> {
@@ -481,9 +476,9 @@ impl Ledger for FileLedger {
     }
 
     fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-        let reports = self.reports_dir()?;
-        report::append(&reports, name, &Entry::new(at, Body::Start { resumed }))?;
-        Ok(crate::awaiting::started(&reports, name)
+        let mailboxes = report::Mailboxes::in_state(&self.dir()?);
+        mailboxes.append(name, &Entry::new(at, Body::Start { resumed }))?;
+        Ok(crate::awaiting::started(mailboxes.reports_dir(), name)
             .map(|e| format!("its awaiting marks weren't all cleared: {e}")))
     }
 }
@@ -605,6 +600,7 @@ impl Ledger for NoUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::Mailboxes;
 
     fn record(name: &str, prompt_sent: bool) -> AgentRecord {
         AgentRecord {
@@ -1129,7 +1125,7 @@ mod tests {
             warning.starts_with("its awaiting marks weren't all cleared: "),
             "{warning}"
         );
-        let (entries, _) = report::history(&reports, "lh-1").unwrap();
+        let (entries, _) = Mailboxes::at(&reports).history("lh-1").unwrap();
         assert!(matches!(
             entries[..],
             [Entry {

@@ -1,13 +1,12 @@
 //! A member parked on its own background work: its last stop left work in
 //! flight, nothing has come from it since, and herdr shows it idle.
 
-use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 
 use crate::herdr::AgentStatus;
-use crate::report::{Body, history};
+use crate::report::{Body, Mailboxes};
 
 /// How long a member may sit parked before it counts as stalled, unless its
 /// herd file sets `stalled_after`.
@@ -42,10 +41,10 @@ pub fn stalled(
     (!(lead && watching())).then_some(parked)
 }
 
-/// `name`'s parked state at `now`, from its mailbox in `dir`. `busy_at`, when
+/// `name`'s parked state at `now`, from its mailbox. `busy_at`, when
 /// a watch last saw it working or blocked, restarts the clock.
 pub fn parked(
-    dir: &Path,
+    mailboxes: &Mailboxes,
     name: &str,
     status: AgentStatus,
     busy_at: Option<SystemTime>,
@@ -54,7 +53,7 @@ pub fn parked(
     if !matches!(status, AgentStatus::Idle | AgentStatus::Done) {
         return Ok(None);
     }
-    let (entries, _) = history(dir, name)?;
+    let (entries, _) = mailboxes.history(name)?;
     let mut last = None;
     for entry in entries {
         match &entry.body {

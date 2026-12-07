@@ -17,7 +17,7 @@ use crate::continuation::{is_plain_name, live_transcript, session_in, transcript
 use crate::handoff;
 use crate::ledger::{AgentRecord, Process};
 use crate::process::{self, Procs};
-use crate::report::{self, Body};
+use crate::report::{Body, Mailboxes};
 use crate::shepherd_resume;
 
 /// The shepherd's handoff file's name; no member may take it.
@@ -383,6 +383,7 @@ pub fn handoff_block(
     input: &[u8],
     limit: &dyn Fn(Option<&str>) -> Result<SessionLimit>,
     state: &Path,
+    mailboxes: &Mailboxes,
     note: &dyn Fn(String) -> Result<()>,
 ) -> Check {
     let Ok(input) = serde_json::from_slice::<Value>(input) else {
@@ -424,7 +425,7 @@ pub fn handoff_block(
     // A failed note must not skip the check; it surfaces only when nothing is asked.
     let deferred = |t: u64| subagents_running(&input) && t * 2 <= limit * 3;
     let reason = match tokens.filter(|&t| t > limit && !deferred(t)) {
-        Some(tokens) => ask(member, tokens, session, limit, state, note),
+        Some(tokens) => ask(member, tokens, session, limit, state, mailboxes, note),
         None => Ok(None),
     };
     let reason = match reason {
@@ -452,6 +453,7 @@ fn ask(
     session: &str,
     limit: u64,
     state: &Path,
+    mailboxes: &Mailboxes,
     note: &dyn Fn(String) -> Result<()>,
 ) -> Result<Option<String>> {
     let asked = state.join("handoff-asked");
@@ -461,7 +463,7 @@ fn ask(
     }
     // Rotate before marking, so a failed rotation leaves the ask for the next stop.
     let moved = match handoff::find(state, &member.name) {
-        Some(last) if !written_this_run(&last, state, &member.name)? => {
+        Some(last) if !written_this_run(&last, mailboxes, &member.name)? => {
             let aside = handoff::set_aside(state, &member.name, &last)?;
             if let Some(warning) = aside.warning
                 && let Err(e) = note(format!("my Stop hook {warning}"))
@@ -497,8 +499,8 @@ fn ask(
 /// Whether `handoff` was written after `name`'s last context boundary in its
 /// mailbox: a `start` with a fresh context (not a revive's) or a `handoff`
 /// report, which consumed the file before it. Without one, it is last time's.
-fn written_this_run(handoff: &Path, state: &Path, name: &str) -> Result<bool> {
-    let (entries, _) = report::history(&state.join("reports"), name)?;
+fn written_this_run(handoff: &Path, mailboxes: &Mailboxes, name: &str) -> Result<bool> {
+    let (entries, _) = mailboxes.history(name)?;
     let boundary = entries
         .iter()
         .rev()
@@ -1061,9 +1063,16 @@ mod tests {
         }
 
         fn block(&self, who: &AgentRecord, input: &[u8], limit: u64) -> Option<String> {
-            handoff_block(who, input, &fixed_limit(limit), &self.state(), &|_| Ok(()))
-                .reason
-                .unwrap()
+            handoff_block(
+                who,
+                input,
+                &fixed_limit(limit),
+                &self.state(),
+                &Mailboxes::in_state(&self.state()),
+                &|_| Ok(()),
+            )
+            .reason
+            .unwrap()
         }
     }
 
@@ -1192,6 +1201,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &fixed_limit(100),
             &w.state(),
+            &Mailboxes::in_state(&w.state()),
             &|_| Ok(()),
         );
 
@@ -1293,12 +1303,9 @@ mod tests {
 
     fn posted(state: &Path, name: &str, at: &str, body: Body) {
         let at = humantime::parse_rfc3339(at).unwrap();
-        crate::report::append(
-            &state.join("reports"),
-            name,
-            &crate::report::Entry::new(at, body),
-        )
-        .unwrap();
+        Mailboxes::at(&state.join("reports"))
+            .append(name, &crate::report::Entry::new(at, body))
+            .unwrap();
     }
 
     fn fresh_start() -> Body {
@@ -1451,6 +1458,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &fixed_limit(100),
             &w.state(),
+            &Mailboxes::in_state(&w.state()),
             &note,
         )
         .reason
@@ -1517,6 +1525,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &fixed_limit(100),
             &w.state(),
+            &Mailboxes::in_state(&w.state()),
             &|text| panic!("noted {text}"),
         )
         .reason
@@ -1545,6 +1554,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &fixed_limit(100),
             &w.state(),
+            &Mailboxes::in_state(&w.state()),
             &|_| anyhow::bail!("mailbox full"),
         )
         .reason
@@ -1568,6 +1578,7 @@ mod tests {
                 &w.stop("s1", &t, ""),
                 &fixed_limit(100),
                 &w.state(),
+                &Mailboxes::in_state(&w.state()),
                 &|_| Ok(())
             )
             .reason
@@ -1583,9 +1594,14 @@ mod tests {
         let who = member("lh-1", None);
         let t = w.transcript(&[assistant(0, 0, 160_001, false)]);
         let broken = |_: Option<&str>| Err(anyhow::anyhow!("config.toml: TOML parse error"));
-        let reason = handoff_block(&who, &w.stop("s1", &t, ""), &broken, &w.state(), &|_| {
-            anyhow::bail!("mailbox full")
-        })
+        let reason = handoff_block(
+            &who,
+            &w.stop("s1", &t, ""),
+            &broken,
+            &w.state(),
+            &Mailboxes::in_state(&w.state()),
+            &|_| anyhow::bail!("mailbox full"),
+        )
         .reason
         .unwrap()
         .unwrap();
@@ -1600,9 +1616,16 @@ mod tests {
         for _ in 0..2 {
             let stop = w.stop("s1", &t, "");
             assert_eq!(
-                handoff_block(&who, &stop, &broken, &w.state(), &note)
-                    .reason
-                    .unwrap(),
+                handoff_block(
+                    &who,
+                    &stop,
+                    &broken,
+                    &w.state(),
+                    &Mailboxes::in_state(&w.state()),
+                    &note
+                )
+                .reason
+                .unwrap(),
                 None
             );
         }
@@ -1624,6 +1647,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &|_| Err(anyhow::anyhow!("bad")),
             &w.state(),
+            &Mailboxes::in_state(&w.state()),
             &|_| anyhow::bail!("mailbox full"),
         )
         .reason
@@ -1645,6 +1669,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &|_| Err(anyhow::anyhow!("bad")),
             &w.state(),
+            &Mailboxes::in_state(&w.state()),
             &|_| anyhow::bail!("mailbox full"),
         );
         assert!(noted.reason.is_err());
@@ -1659,6 +1684,7 @@ mod tests {
             &w.stop("s2", &t, ""),
             &fixed_limit(100),
             &w.state(),
+            &Mailboxes::in_state(&w.state()),
             &|_| Ok(()),
         );
         assert!(asked.reason.is_err());
@@ -1677,7 +1703,15 @@ mod tests {
         let who = member("lh-1", None);
         let t = w.transcript(&[assistant(0, 0, 120_000, false)]);
         let measure = |input: &[u8], limit: &dyn Fn(Option<&str>) -> Result<SessionLimit>| {
-            handoff_block(&who, input, limit, &w.state(), &|_| Ok(())).measured
+            handoff_block(
+                &who,
+                input,
+                limit,
+                &w.state(),
+                &Mailboxes::in_state(&w.state()),
+                &|_| Ok(()),
+            )
+            .measured
         };
         let at = |limit| {
             Some(Measured {
@@ -1826,6 +1860,7 @@ mod tests {
                 &w.stop("s1", &t, ""),
                 &limit,
                 &w.state(),
+                &Mailboxes::in_state(&w.state()),
                 &|_| Ok(()),
             );
             assert_eq!(
@@ -1856,6 +1891,7 @@ mod tests {
                 &w.stop(session, &t, ""),
                 &limit,
                 &w.state(),
+                &Mailboxes::in_state(&w.state()),
                 &|text| {
                     noted.borrow_mut().push(text);
                     Ok(())
@@ -1892,6 +1928,7 @@ mod tests {
                 &w.stop("s1", &t, ""),
                 &limit,
                 &w.state(),
+                &Mailboxes::in_state(&w.state()),
                 &|text| {
                     noted.borrow_mut().push(text);
                     Ok(())
@@ -1942,6 +1979,7 @@ mod tests {
             input,
             &|_| Err(anyhow::anyhow!("bad")),
             &w.state(),
+            &Mailboxes::in_state(&w.state()),
             &|text| {
                 noted.borrow_mut().push(text);
                 Ok(())

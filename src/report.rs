@@ -242,37 +242,146 @@ pub enum Unknown {
 /// Appends a report from the member `who` resolves to; returns its name.
 pub fn report(
     ledger: &dyn Ledger,
-    dir: &Path,
+    mailboxes: &Mailboxes,
     who: &Reporter,
     kind: Kind,
     text: &str,
     now: SystemTime,
 ) -> Result<String> {
     let name = reporter(ledger, who)?;
-    append(dir, &name, &Entry::new(now, Body::report(kind, text)))?;
+    mailboxes.append(&name, &Entry::new(now, Body::report(kind, text)))?;
     Ok(name)
+}
+
+const DIR: &str = "reports";
+
+/// The members' mailboxes and the cursors that read them: one directory,
+/// `reports` under the state dir.
+#[derive(Clone, Debug)]
+pub struct Mailboxes {
+    dir: PathBuf,
+}
+
+impl Mailboxes {
+    pub fn in_state(state: &Path) -> Mailboxes {
+        Mailboxes::at(&local::dir(state))
+    }
+
+    /// The mailboxes kept directly in `dir`.
+    pub fn at(dir: &Path) -> Mailboxes {
+        Mailboxes {
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    /// The directory, for the sidecar marks and locks kept beside the
+    /// mailboxes until they move behind this store.
+    pub fn reports_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Whether `name` has a mailbox in either layout.
+    pub fn has(&self, name: &str) -> bool {
+        has_mailbox(&self.dir, name)
+    }
+
+    pub fn append(&self, name: &str, entry: &Entry) -> Result<()> {
+        append(&self.dir, name, entry)
+    }
+
+    /// Appends `entry` unless `already` holds for the entries there, read
+    /// under the same lock. Returns whether it appended.
+    pub fn append_unless(
+        &self,
+        name: &str,
+        entry: &Entry,
+        already: impl Fn(&[Entry]) -> bool,
+    ) -> Result<bool> {
+        append_unless(&self.dir, name, entry, already)
+    }
+
+    /// Every entry in `name`'s mailbox in file order, and what it skipped.
+    /// Reads no cursor and takes no lock.
+    pub fn history(&self, name: &str) -> Result<(Vec<Entry>, Skipped)> {
+        history(&self.dir, name)
+    }
+
+    /// Reads `name`'s mailbox back to its last handoff or start.
+    pub fn since_handoff(&self, name: &str) -> Result<SinceHandoff> {
+        since_handoff(&self.dir, name)
+    }
+
+    /// The reports `filter` selects, one rendered line each, unread only
+    /// unless `filter.all`; marks those read. Unread, questions come first.
+    pub fn reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<Read> {
+        reports(ledger, &self.dir, filter)
+    }
+
+    /// [`Mailboxes::reports`], leaving the cursor where it was until the
+    /// caller saves `Pending`, once what was read is safely out.
+    pub fn peek_reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<(Read, Pending)> {
+        reports_with(ledger, &self.dir, filter, Locked::Take)
+    }
+
+    /// Each of `names` with an unread `stop`, `blocked` or `gone` entry,
+    /// with its whole mailbox so a stop can be judged against what came
+    /// before. Saving `Pending` marks everything read on the watch cursor,
+    /// which `reports` never moves.
+    pub fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
+        unread_wakes(&self.dir, names)
+    }
+}
+
+/// Mailbox paths on this machine, for a path printed or deleted: under
+/// [`local::dir`] of the state dir from `EmbeddedAuthority::local_paths`.
+pub mod local {
+    use std::path::{Path, PathBuf};
+
+    /// The mailboxes' directory under `state`.
+    pub fn dir(state: &Path) -> PathBuf {
+        state.join(super::DIR)
+    }
+
+    pub fn mailbox(dir: &Path, name: &str) -> PathBuf {
+        super::mailbox_path(dir, name)
+    }
+
+    pub fn flat_mailbox(dir: &Path, name: &str) -> PathBuf {
+        super::flat_mailbox_path(dir, name)
+    }
+
+    /// The directory holding `name`'s mailbox.
+    pub fn mailbox_dir(dir: &Path, name: &str) -> PathBuf {
+        dir.join(name)
+    }
+
+    /// The files holding `name`'s mailbox: those that exist, or where its
+    /// next report goes when neither does.
+    pub fn shown_mailbox(dir: &Path, name: &str) -> String {
+        super::shown_mailbox(dir, name)
+    }
 }
 
 /// Where `name`'s reports are appended: a directory of its own under `dir`,
 /// so a sandbox can allow one agent's mailbox without the others.
-pub fn mailbox_path(dir: &Path, name: &str) -> PathBuf {
+fn mailbox_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(name).join("mailbox.jsonl")
 }
 
 /// Where older releases kept `name`'s mailbox. It no longer grows, and is
 /// read as the start of the mailbox, so cursor offsets into it stay valid.
-pub fn flat_mailbox_path(dir: &Path, name: &str) -> PathBuf {
+fn flat_mailbox_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.jsonl"))
 }
 
 /// Whether `name` has a mailbox in either layout.
-pub fn has_mailbox(dir: &Path, name: &str) -> bool {
+fn has_mailbox(dir: &Path, name: &str) -> bool {
     mailbox_path(dir, name).exists() || flat_mailbox_path(dir, name).exists()
 }
 
 /// The files holding `name`'s mailbox, for messages: those that exist, or
 /// where its next report goes when neither does.
-pub fn shown_mailbox(dir: &Path, name: &str) -> String {
+fn shown_mailbox(dir: &Path, name: &str) -> String {
     let (flat, path) = (flat_mailbox_path(dir, name), mailbox_path(dir, name));
     match (flat.exists(), path.exists()) {
         (true, true) => format!("{} and {}", flat.display(), path.display()),
@@ -290,15 +399,12 @@ fn open_mailbox(dir: &Path, name: &str) -> Result<(PathBuf, Lock)> {
     Ok((path, file))
 }
 
-/// Appends `entry` to `name`'s mailbox in `dir`.
-pub fn append(dir: &Path, name: &str, entry: &Entry) -> Result<()> {
+fn append(dir: &Path, name: &str, entry: &Entry) -> Result<()> {
     let (path, mut file) = open_mailbox(dir, name)?;
     append_locked(&mut file, &path, entry)
 }
 
-/// Appends `entry` to `name`'s mailbox in `dir` unless `already` holds for
-/// the entries there, read under the same lock. Returns whether it appended.
-pub fn append_unless(
+fn append_unless(
     dir: &Path,
     name: &str,
     entry: &Entry,
@@ -425,9 +531,7 @@ pub struct Filter<'a> {
     pub tail: Option<NonZeroUsize>,
 }
 
-/// The reports `filter` selects, one rendered line each, unread only unless
-/// `filter.all`; marks those read. Unread, questions come first.
-pub fn reports(ledger: &dyn Ledger, dir: &Path, filter: &Filter) -> Result<Read> {
+fn reports(ledger: &dyn Ledger, dir: &Path, filter: &Filter) -> Result<Read> {
     // Held from read to save, so concurrent readers print each report once.
     if !dir.is_dir() {
         return Ok(Read::default());
@@ -439,12 +543,6 @@ pub fn reports(ledger: &dyn Ledger, dir: &Path, filter: &Filter) -> Result<Read>
     let (read, pending) = reports_with(ledger, dir, filter, Locked::Held)?;
     pending.save_with(Locked::Held)?;
     Ok(read)
-}
-
-/// [`reports`], leaving the cursor where it was until the caller saves
-/// `Pending`, once what was read is safely out.
-pub fn peek_reports(ledger: &dyn Ledger, dir: &Path, filter: &Filter) -> Result<(Read, Pending)> {
-    reports_with(ledger, dir, filter, Locked::Take)
 }
 
 /// `reports --since`: anything `stats --since` takes, a time as `reports`
@@ -534,11 +632,7 @@ fn reports_with(
     Ok((read, pending))
 }
 
-/// Each of `names` with an unread `stop`, `blocked` or `gone` entry, with its
-/// whole mailbox so a stop can be judged against what came before. Saving
-/// `Pending` marks everything read on the watch cursor, which `reports` never
-/// moves.
-pub fn unread_wakes(dir: &Path, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
+fn unread_wakes(dir: &Path, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
     let names: Vec<String> = mailboxes(dir)?
         .into_iter()
         .filter(|n| names.contains(n))
@@ -583,8 +677,7 @@ pub enum SinceHandoff {
     Stopped(Stop),
 }
 
-/// Reads `name`'s mailbox back to its last handoff or start.
-pub fn since_handoff(dir: &Path, name: &str) -> Result<SinceHandoff> {
+fn since_handoff(dir: &Path, name: &str) -> Result<SinceHandoff> {
     if !has_mailbox(dir, name) {
         return Ok(SinceHandoff::None);
     }
@@ -630,9 +723,7 @@ impl IntoIterator for Skipped {
     }
 }
 
-/// Every entry in `name`'s mailbox in file order, and what it skipped.
-/// Reads no cursor and takes no lock.
-pub fn history(dir: &Path, name: &str) -> Result<(Vec<Entry>, Skipped)> {
+fn history(dir: &Path, name: &str) -> Result<(Vec<Entry>, Skipped)> {
     if !has_mailbox(dir, name) {
         return Ok((vec![], Skipped::default()));
     }
@@ -1132,7 +1223,7 @@ mod tests {
 
         let name = report(
             &ledger,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &from_pane("w1:p2"),
             Kind::Done,
             "opened PR #9",
@@ -1163,7 +1254,7 @@ mod tests {
 
         let name = report(
             &ledger,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &who,
             Kind::Note,
             "hi",
@@ -1213,7 +1304,7 @@ mod tests {
             };
             let err = report(
                 &ledger,
-                dir.path(),
+                &Mailboxes::at(dir.path()),
                 &who,
                 Kind::Note,
                 "hi",
@@ -1232,7 +1323,7 @@ mod tests {
             as_name: Some(name),
             own_lineage: &[],
         };
-        report(ledger, dir, &who, kind, text, at(time)).unwrap();
+        report(ledger, &Mailboxes::at(dir), &who, kind, text, at(time)).unwrap();
     }
 
     const UNREAD: Filter = Filter {
@@ -2394,11 +2485,15 @@ mod tests {
 
         let (stops, _unsaved) = unread_wakes(dir.path(), &names).unwrap();
         assert_eq!(stops.len(), 1);
-        let (_, pending) = peek_reports(&ledger, dir.path(), &UNREAD).unwrap();
+        let (_, pending) = Mailboxes::at(dir.path())
+            .peek_reports(&ledger, &UNREAD)
+            .unwrap();
         drop(pending);
         assert_eq!(read_stops(dir.path(), &names).len(), 1);
 
-        let (read, stale) = peek_reports(&ledger, dir.path(), &UNREAD).unwrap();
+        let (read, stale) = Mailboxes::at(dir.path())
+            .peek_reports(&ledger, &UNREAD)
+            .unwrap();
         assert_eq!(read.lines.len(), 1);
         send(
             &ledger,
@@ -2644,7 +2739,7 @@ mod tests {
         };
         let name = report(
             &ledger,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &who,
             Kind::Note,
             "hi",

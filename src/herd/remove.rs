@@ -207,9 +207,9 @@ fn member_files(state: &Path, names: &[String], mailboxes: bool) -> Vec<PathBuf>
     let mut files = Vec::new();
     for name in names {
         if mailboxes {
-            let reports = state.join("reports");
-            files.push(report::mailbox_path(&reports, name));
-            files.push(report::flat_mailbox_path(&reports, name));
+            let reports = report::local::dir(state);
+            files.push(report::local::mailbox(&reports, name));
+            files.push(report::local::flat_mailbox(&reports, name));
         }
         files.extend(handoff::files(state, name));
     }
@@ -221,7 +221,7 @@ fn member_dirs(state: &Path, names: &[String], mailboxes: bool) -> Vec<PathBuf> 
     let mailbox_dirs = names
         .iter()
         .filter(|_| mailboxes)
-        .map(|n| state.join("reports").join(n));
+        .map(|n| report::local::mailbox_dir(&report::local::dir(state), n));
     names
         .iter()
         .map(|n| handoff::dir(state, n))
@@ -707,7 +707,12 @@ mod tests {
             now: std::time::SystemTime::now(),
             claude_dir: None,
         };
-        let (herds, _) = crate::stats::stats(&s.ledger, &s.path("state/reports"), &query).unwrap();
+        let (herds, _) = crate::stats::stats(
+            &s.ledger,
+            &crate::report::Mailboxes::at(&s.path("state/reports")),
+            &query,
+        )
+        .unwrap();
         herds
             .into_iter()
             .map(|h| (h.herd, h.retired.into_iter().map(|r| r.started).collect()))

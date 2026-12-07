@@ -13,7 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::herd_view::member as member_view;
 use crate::herdr::{Herdr, Placement};
 use crate::ledger::AgentRecord;
-use crate::report::{self, Entry, Kind};
+use crate::report::{Entry, Kind, Mailboxes};
 use crate::status;
 use crate::watch::printable;
 
@@ -50,13 +50,13 @@ pub trait PrHeads {
 pub fn click(
     url: &str,
     entries: &BTreeMap<String, AgentRecord>,
-    reports_dir: &Path,
+    mailboxes: &Mailboxes,
     herdr: &dyn Herdr,
     heads: &dyn PrHeads,
     browser: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<Shown> {
     if let Some(pr) = pr_url(url)
-        && let Some(member) = owner(pr, entries, reports_dir, heads)
+        && let Some(member) = owner(pr, entries, mailboxes, heads)
     {
         let env = [
             ("LOOPHERD_PR_MEMBER", member.as_str()),
@@ -76,7 +76,7 @@ pub fn click(
 fn owner(
     pr: &str,
     entries: &BTreeMap<String, AgentRecord>,
-    reports_dir: &Path,
+    mailboxes: &Mailboxes,
     heads: &dyn PrHeads,
 ) -> Option<String> {
     let head = heads.head_of(pr).unwrap_or_else(|e| {
@@ -96,7 +96,7 @@ fn owner(
             return on_head.iter().find(|r| !r.retired).map(|r| r.name.clone());
         }
     }
-    named_in_reports(pr, entries, reports_dir)
+    named_in_reports(pr, entries, mailboxes)
 }
 
 /// `record` is on `branch`: its recorded branch or, for a detached spawn,
@@ -140,11 +140,11 @@ fn pr_url(url: &str) -> Option<&str> {
 fn named_in_reports(
     pr: &str,
     entries: &BTreeMap<String, AgentRecord>,
-    reports_dir: &Path,
+    mailboxes: &Mailboxes,
 ) -> Option<String> {
     let mut first: Option<(SystemTime, &str)> = None;
     for record in entries.values().filter(|r| !r.retired && !r.is_lead()) {
-        let history = match report::history(reports_dir, &record.name) {
+        let history = match mailboxes.history(&record.name) {
             Ok((history, _)) => history,
             Err(e) => {
                 eprintln!("loopherd pr: skipping {}'s reports: {e:#}", record.name);
@@ -184,7 +184,7 @@ pub fn card(
     member: &str,
     pr: &str,
     entries: &BTreeMap<String, AgentRecord>,
-    reports_dir: &Path,
+    mailboxes: &Mailboxes,
     herdr: &dyn Herdr,
     width: usize,
 ) -> Result<String> {
@@ -201,7 +201,7 @@ pub fn card(
         }
         Err(_) => "unknown (herdr unreachable)".to_string(),
     };
-    let (history, _) = report::history(reports_dir, member)?;
+    let (history, _) = mailboxes.history(member)?;
     let reports: Vec<(&Entry, Kind, &str)> = current_run(&history, record)
         .filter_map(|e| e.report().map(|(kind, text)| (e, kind, text)))
         .collect();
@@ -340,7 +340,9 @@ mod tests {
 
     fn done(dir: &Path, name: &str, minutes: u64, text: &str) {
         let body = Body::Done { text: text.into() };
-        report::append(dir, name, &Entry::new(at(minutes), body)).unwrap();
+        Mailboxes::at(dir)
+            .append(name, &Entry::new(at(minutes), body))
+            .unwrap();
     }
 
     struct Clicked {
@@ -424,10 +426,17 @@ mod tests {
         herdr: FakeHerdr,
     ) -> Clicked {
         let mut opened = vec![];
-        let shown = click(url, &entries(records), dir, &herdr, &heads, &mut |url| {
-            opened.push(url.to_string());
-            Ok(())
-        })
+        let shown = click(
+            url,
+            &entries(records),
+            &Mailboxes::at(dir),
+            &herdr,
+            &heads,
+            &mut |url| {
+                opened.push(url.to_string());
+                Ok(())
+            },
+        )
         .unwrap();
         Clicked {
             shown,
@@ -913,7 +922,9 @@ mod tests {
 
     fn note(dir: &Path, name: &str, minutes: u64, text: &str) {
         let body = Body::Note { text: text.into() };
-        report::append(dir, name, &Entry::new(at(minutes), body)).unwrap();
+        Mailboxes::at(dir)
+            .append(name, &Entry::new(at(minutes), body))
+            .unwrap();
     }
 
     #[test]
@@ -925,7 +936,7 @@ mod tests {
         done(dir.path(), "lh-1", 5, &format!("{PR} first round"));
         done(dir.path(), "lh-1", 9, "fixed the review\nsecond line");
         let start = Entry::new(at(10), Body::Start { resumed: true });
-        report::append(dir.path(), "lh-1", &start).unwrap();
+        Mailboxes::at(dir.path()).append("lh-1", &start).unwrap();
         let herdr = FakeHerdr::new(&[]).with_raw_agent(crate::herdr::Agent {
             name: Some("lh-1".into()),
             pane_id: "w1:p1".into(),
@@ -942,7 +953,7 @@ mod tests {
             "lh-1",
             PR,
             &entries([record("lh-1")]),
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &herdr,
             80,
         )
@@ -982,7 +993,15 @@ mod tests {
         let herdr = FakeHerdr::new(&[]);
         herdr.set_unreachable(true);
 
-        let text = card("lh-1", PR, &entries([bare]), dir.path(), &herdr, 80).unwrap();
+        let text = card(
+            "lh-1",
+            PR,
+            &entries([bare]),
+            &Mailboxes::at(dir.path()),
+            &herdr,
+            80,
+        )
+        .unwrap();
 
         assert_eq!(
             text,
@@ -1011,7 +1030,7 @@ mod tests {
             "lh-1",
             PR,
             &entries([record("lh-1")]),
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &FakeHerdr::new(&[]),
             80,
         )
@@ -1051,7 +1070,7 @@ mod tests {
             "lh-1",
             PR,
             &entries([record("lh-1")]),
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &FakeHerdr::new(&[]),
             40,
         )
@@ -1072,7 +1091,7 @@ mod tests {
             "lh-1",
             PR,
             &entries([record("lh-1")]),
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &FakeHerdr::new(&[]),
             30,
         )

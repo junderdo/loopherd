@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::continuation::{follow_recorded, live_for};
 use crate::ledger::{AgentRecord, Ledger, Process};
-use crate::report::{Body, Entry, Subagent, append, member_of_own_pane};
+use crate::report::{Body, Entry, Mailboxes, Subagent, member_of_own_pane};
 
 /// Where the hook runs: `$HERDR_PANE_ID` and `$HERDR_SOCKET_PATH`.
 pub struct Pane<'a> {
@@ -25,7 +25,7 @@ pub struct Pane<'a> {
 /// member in `pane`; returns the member's name if it did.
 pub fn subagent_hook(
     ledger: &mut dyn Ledger,
-    dir: &Path,
+    mailboxes: &Mailboxes,
     pane: &Pane,
     input: &[u8],
     now: SystemTime,
@@ -64,7 +64,7 @@ pub fn subagent_hook(
         Event::Start => Body::SubagentStart(subagent),
         Event::Stop => Body::SubagentStop(subagent),
     };
-    append(dir, &member.name, &Entry::new(now, body))?;
+    mailboxes.append(&member.name, &Entry::new(now, body))?;
     Ok(Some(member.name))
 }
 
@@ -125,7 +125,7 @@ mod tests {
 
     use super::*;
     use crate::ledger::{AgentRecord, MemLedger};
-    use crate::report::{Body, Subagent, history};
+    use crate::report::{Body, Subagent};
 
     const SOCKET: &str = "/run/herdr/herdr.sock";
 
@@ -183,9 +183,14 @@ mod tests {
             socket: Some(Path::new(SOCKET)),
             lineage: &[],
         };
-        subagent_hook(ledger, dir, &pane, input.as_bytes(), at(0), &|s| {
-            s.to_string()
-        })
+        subagent_hook(
+            ledger,
+            &Mailboxes::at(dir),
+            &pane,
+            input.as_bytes(),
+            at(0),
+            &|s| s.to_string(),
+        )
         .unwrap()
     }
 
@@ -239,7 +244,7 @@ mod tests {
     }
 
     fn bodies(dir: &Path, name: &str) -> Vec<Body> {
-        let (entries, skipped) = history(dir, name).unwrap();
+        let (entries, skipped) = Mailboxes::at(dir).history(name).unwrap();
         let bad: Vec<_> = skipped.into_iter().collect();
         assert!(bad.is_empty(), "{bad:?}");
         entries.into_iter().map(|e| e.body).collect()
@@ -271,7 +276,7 @@ mod tests {
                 meta: Some(meta),
             })]
         );
-        let (entries, _) = history(mail.path(), "lh-1").unwrap();
+        let (entries, _) = Mailboxes::at(mail.path()).history("lh-1").unwrap();
         assert_eq!(
             entries[0].at,
             humantime::format_rfc3339_nanos(at(0)).to_string()

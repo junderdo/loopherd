@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 
 use crate::ledger::{Ledger, Process};
 use crate::lock::Lock;
-use crate::report::{Body, Entry, Kind, append, history};
+use crate::report::{Body, Entry, Kind, Mailboxes};
 
 /// What a lead has waited on since its last `answered` or `start`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,12 +41,13 @@ pub fn mark(dir: &Path, pane: &str, lead: &str) -> Result<()> {
 /// as a reused pane id's.
 pub fn prompted(
     ledger: &dyn Ledger,
-    dir: &Path,
+    mailboxes: &Mailboxes,
     pane: &str,
     lineage: &[Process],
     input: &[u8],
     now: SystemTime,
 ) -> Result<()> {
+    let dir = mailboxes.reports_dir();
     if !mark_path(dir, pane).exists() {
         return Ok(());
     }
@@ -69,7 +70,7 @@ pub fn prompted(
     if !own {
         return Ok(());
     }
-    append(dir, &lead, &Entry::new(now, Body::Answered {}))?;
+    mailboxes.append(&lead, &Entry::new(now, Body::Answered {}))?;
     forget(&path)
 }
 
@@ -100,8 +101,8 @@ pub fn started(dir: &Path, lead: &str) -> Option<String> {
 
 /// The lead's oldest question or gate request after its last `answered` or
 /// `start`, while a mark lets a prompt answer it: a wait nothing can end isn't shown.
-pub fn wait(dir: &Path, lead: &str) -> Option<Wait> {
-    let (entries, _) = history(dir, lead).ok()?;
+pub fn wait(mailboxes: &Mailboxes, lead: &str) -> Option<Wait> {
+    let (entries, _) = mailboxes.history(lead).ok()?;
     let mut oldest = None;
     for entry in &entries {
         match &entry.body {
@@ -112,7 +113,7 @@ pub fn wait(dir: &Path, lead: &str) -> Option<Wait> {
     }
     let (kind, _) = oldest?.report()?;
     let since = humantime::parse_rfc3339_weak(&oldest?.at).ok()?;
-    if marked_panes(dir, lead).ok()?.is_empty() {
+    if marked_panes(mailboxes.reports_dir(), lead).ok()?.is_empty() {
         return None;
     }
     Some(Wait { kind, since })
@@ -188,7 +189,7 @@ fn lock(dir: &Path, pane: &str) -> Result<Lock> {
 mod tests {
     use super::*;
     use crate::ledger::{AgentRecord, MemLedger, Role};
-    use crate::report::{Body, Entry, append, history};
+    use crate::report::{Body, Entry};
 
     fn lead(name: &str, pane: &str) -> AgentRecord {
         AgentRecord {
@@ -239,12 +240,9 @@ mod tests {
     }
 
     fn file(dir: &Path, kind: Kind, text: &str, when: &str) {
-        append(
-            dir,
-            "lead-h",
-            &Entry::new(at(when), Body::report(kind, text)),
-        )
-        .unwrap();
+        Mailboxes::at(dir)
+            .append("lead-h", &Entry::new(at(when), Body::report(kind, text)))
+            .unwrap();
         mark(dir, "p-lead", "lead-h").unwrap();
     }
 
@@ -260,7 +258,15 @@ mod tests {
 
     fn prompt_in(ledger: &MemLedger, dir: &Path, pane: &str, text: &str, when: &str) {
         let input = serde_json::json!({ "prompt": text }).to_string();
-        prompted(ledger, dir, pane, &[], input.as_bytes(), at(when)).unwrap();
+        prompted(
+            ledger,
+            &Mailboxes::at(dir),
+            pane,
+            &[],
+            input.as_bytes(),
+            at(when),
+        )
+        .unwrap();
     }
 
     const NOTIFICATION: &str = "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>";
@@ -276,7 +282,7 @@ mod tests {
         );
 
         assert_eq!(
-            wait(dir.path(), "lead-h"),
+            wait(&Mailboxes::at(dir.path()), "lead-h"),
             Some(Wait {
                 kind: Kind::Gate,
                 since: at("2026-11-24T23:22:00Z")
@@ -285,8 +291,8 @@ mod tests {
 
         prompt(dir.path(), "gate #9 passed", "2026-11-24T23:40:00Z");
 
-        assert_eq!(wait(dir.path(), "lead-h"), None);
-        let (entries, _) = history(dir.path(), "lead-h").unwrap();
+        assert_eq!(wait(&Mailboxes::at(dir.path()), "lead-h"), None);
+        let (entries, _) = Mailboxes::at(dir.path()).history("lead-h").unwrap();
         assert_eq!(
             entries.last(),
             Some(&Entry::new(at("2026-11-24T23:40:00Z"), Body::Answered {}))
@@ -305,9 +311,12 @@ mod tests {
 
         prompt(dir.path(), NOTIFICATION, "2026-11-24T23:40:00Z");
 
-        assert_eq!(wait(dir.path(), "lead-h").map(|w| w.kind), Some(Kind::Gate));
+        assert_eq!(
+            wait(&Mailboxes::at(dir.path()), "lead-h").map(|w| w.kind),
+            Some(Kind::Gate)
+        );
         prompt(dir.path(), "go on", "2026-11-24T23:41:00Z");
-        assert_eq!(wait(dir.path(), "lead-h"), None);
+        assert_eq!(wait(&Mailboxes::at(dir.path()), "lead-h"), None);
     }
 
     #[test]
@@ -328,7 +337,7 @@ mod tests {
 
         prompt(dir.path(), "postgres on 5432", "2026-11-24T10:30:00Z");
 
-        assert_eq!(wait(dir.path(), "lead-h"), None);
+        assert_eq!(wait(&Mailboxes::at(dir.path()), "lead-h"), None);
     }
 
     #[test]
@@ -348,7 +357,7 @@ mod tests {
         );
 
         assert_eq!(
-            wait(dir.path(), "lead-h"),
+            wait(&Mailboxes::at(dir.path()), "lead-h"),
             Some(Wait {
                 kind: Kind::Question,
                 since: at("2026-11-24T10:00:00Z")
@@ -372,24 +381,24 @@ mod tests {
             "2026-11-24T10:01:00Z",
         );
         let start = Entry::new(at("2026-11-24T10:10:00Z"), Body::Start { resumed: false });
-        append(dir.path(), "lead-h", &start).unwrap();
+        Mailboxes::at(dir.path()).append("lead-h", &start).unwrap();
 
-        assert_eq!(wait(dir.path(), "lead-h"), None);
+        assert_eq!(wait(&Mailboxes::at(dir.path()), "lead-h"), None);
     }
 
     #[test]
     fn a_note_or_a_later_report_neither_waits_nor_answers() {
         let dir = tempfile::tempdir().unwrap();
-        append(
-            dir.path(),
-            "lead-h",
-            &Entry::new(
-                at("2026-11-24T09:00:00Z"),
-                Body::report(Kind::Note, "starting"),
-            ),
-        )
-        .unwrap();
-        assert_eq!(wait(dir.path(), "lead-h"), None);
+        Mailboxes::at(dir.path())
+            .append(
+                "lead-h",
+                &Entry::new(
+                    at("2026-11-24T09:00:00Z"),
+                    Body::report(Kind::Note, "starting"),
+                ),
+            )
+            .unwrap();
+        assert_eq!(wait(&Mailboxes::at(dir.path()), "lead-h"), None);
 
         file(
             dir.path(),
@@ -397,18 +406,18 @@ mod tests {
             "which DB?",
             "2026-11-24T10:00:00Z",
         );
-        append(
-            dir.path(),
-            "lead-h",
-            &Entry::new(
-                at("2026-11-24T10:05:00Z"),
-                Body::report(Kind::Note, "still here"),
-            ),
-        )
-        .unwrap();
+        Mailboxes::at(dir.path())
+            .append(
+                "lead-h",
+                &Entry::new(
+                    at("2026-11-24T10:05:00Z"),
+                    Body::report(Kind::Note, "still here"),
+                ),
+            )
+            .unwrap();
 
         assert_eq!(
-            wait(dir.path(), "lead-h").map(|w| w.since),
+            wait(&Mailboxes::at(dir.path()), "lead-h").map(|w| w.since),
             Some(at("2026-11-24T10:00:00Z"))
         );
     }
@@ -441,8 +450,11 @@ mod tests {
             "2026-11-24T10:05:00Z",
         );
 
-        assert_eq!(wait(dir.path(), "lead-h").map(|w| w.kind), Some(Kind::Gate));
-        let (entries, _) = history(dir.path(), "lead-h").unwrap();
+        assert_eq!(
+            wait(&Mailboxes::at(dir.path()), "lead-h").map(|w| w.kind),
+            Some(Kind::Gate)
+        );
+        let (entries, _) = Mailboxes::at(dir.path()).history("lead-h").unwrap();
         assert!(!entries.iter().any(|e| e.body == Body::Answered {}));
     }
 
@@ -468,7 +480,7 @@ mod tests {
             "2026-11-24T10:05:00Z",
         );
 
-        let (entries, _) = history(dir.path(), "lead-h").unwrap();
+        let (entries, _) = Mailboxes::at(dir.path()).history("lead-h").unwrap();
         assert!(!entries.iter().any(|e| e.body == Body::Answered {}));
     }
 
@@ -492,17 +504,17 @@ mod tests {
 
         prompted(
             &ledger,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             "p-lead",
             &[],
             input.as_bytes(),
             at("2026-11-24T10:05:00Z"),
         )
         .unwrap();
-        assert!(wait(dir.path(), "lead-h").is_some());
+        assert!(wait(&Mailboxes::at(dir.path()), "lead-h").is_some());
         prompted(
             &ledger,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             "p-lead",
             &[shell],
             input.as_bytes(),
@@ -510,7 +522,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(wait(dir.path(), "lead-h"), None);
+        assert_eq!(wait(&Mailboxes::at(dir.path()), "lead-h"), None);
     }
 
     #[test]
@@ -533,20 +545,23 @@ mod tests {
     #[test]
     fn a_wait_filed_without_a_mark_is_not_shown() {
         let dir = tempfile::tempdir().unwrap();
-        append(
-            dir.path(),
-            "lead-h",
-            &Entry::new(
-                at("2026-11-24T10:00:00Z"),
-                Body::report(Kind::Gate, "Gate request: #9"),
-            ),
-        )
-        .unwrap();
+        Mailboxes::at(dir.path())
+            .append(
+                "lead-h",
+                &Entry::new(
+                    at("2026-11-24T10:00:00Z"),
+                    Body::report(Kind::Gate, "Gate request: #9"),
+                ),
+            )
+            .unwrap();
 
-        assert_eq!(wait(dir.path(), "lead-h"), None);
+        assert_eq!(wait(&Mailboxes::at(dir.path()), "lead-h"), None);
 
         mark(dir.path(), "p-lead", "lead-h").unwrap();
-        assert_eq!(wait(dir.path(), "lead-h").map(|w| w.kind), Some(Kind::Gate));
+        assert_eq!(
+            wait(&Mailboxes::at(dir.path()), "lead-h").map(|w| w.kind),
+            Some(Kind::Gate)
+        );
     }
 
     #[test]
@@ -598,7 +613,10 @@ mod tests {
             "2026-11-24T10:00:00Z",
         );
 
-        assert_eq!(wait(dir.path(), "lead-h").map(|w| w.kind), Some(Kind::Gate));
+        assert_eq!(
+            wait(&Mailboxes::at(dir.path()), "lead-h").map(|w| w.kind),
+            Some(Kind::Gate)
+        );
     }
 
     #[test]

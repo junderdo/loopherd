@@ -405,6 +405,7 @@ pub struct Added {
 pub fn add(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
+    mailboxes: &crate::report::Mailboxes,
     paths: &Paths,
     req: &AddRequest,
     inherited_workspace: Option<&str>,
@@ -427,6 +428,7 @@ pub fn add(
     let (spawned, sandbox_warnings) = crate::worker_sandbox::spawn(
         herdr,
         ledger,
+        mailboxes,
         paths,
         &spawn_req,
         inherited_workspace,
@@ -1875,6 +1877,7 @@ args = ["--model", "opus"]
         let Added { name, spawned, .. } = add(
             &herdr,
             &mut ledger,
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["1050"]),
             Some("w1"),
@@ -1967,6 +1970,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut ledger,
+            &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1050"]),
             Some("w1"),
@@ -2029,6 +2033,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut ledger,
+            &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1050"]),
             Some("w1"),
@@ -2054,7 +2059,15 @@ args = ["--model", "opus"]
         let mut req = request("prs", "pr", &["1050"]);
         req.claude_args = vec!["--add-dir".into(), "/tmp".into()];
 
-        let err = add(&herdr, &mut ledger, &paths, &req, Some("w1")).unwrap_err();
+        let err = add(
+            &herdr,
+            &mut ledger,
+            &crate::report::Mailboxes::in_state(paths.state_dir()),
+            &paths,
+            &req,
+            Some("w1"),
+        )
+        .unwrap_err();
 
         assert!(
             format!("{err:#}").contains("its args may loosen its sandbox or permissions"),
@@ -2087,6 +2100,7 @@ args = ["--model", "opus"]
             let err = add(
                 &herdr,
                 &mut ledger,
+                &crate::report::Mailboxes::in_state(paths.state_dir()),
                 &paths,
                 &request("prs", "pr", &["x"]),
                 Some("w1"),
@@ -2119,6 +2133,7 @@ args = ["--model", "opus"]
         add(
             &herdr,
             &mut ledger,
+            &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1050"]),
             Some("w1"),
@@ -2157,6 +2172,7 @@ args = ["--model", "opus"]
         add(
             &herdr,
             &mut MemLedger::default(),
+            &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1"]),
             Some("w1"),
@@ -2184,6 +2200,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut MemLedger::default(),
+            &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1050"]),
             Some("w1"),
@@ -2207,6 +2224,7 @@ args = ["--model", "opus"]
         add(
             &added,
             &mut MemLedger::default(),
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &req,
             Some("w1"),
@@ -2230,7 +2248,15 @@ args = ["--model", "opus"]
             ..request("prs", "pr", &["1050"])
         };
 
-        let err = add(&herdr, &mut ledger, &config.paths(), &req, Some("w1")).unwrap_err();
+        let err = add(
+            &herdr,
+            &mut ledger,
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
+            &config.paths(),
+            &req,
+            Some("w1"),
+        )
+        .unwrap_err();
 
         assert!(
             format!("{err:#}").contains("zpr-1050 can't start sandboxed"),
@@ -2256,6 +2282,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut MemLedger::default(),
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["1050"]),
             Some("w1"),
@@ -2279,7 +2306,15 @@ args = ["--model", "opus"]
             ..request("prs", "pr", &["1050"])
         };
 
-        let added = add(&herdr, &mut ledger, &config.paths(), &req, Some("w1")).unwrap();
+        let added = add(
+            &herdr,
+            &mut ledger,
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
+            &config.paths(),
+            &req,
+            Some("w1"),
+        )
+        .unwrap();
 
         let rec = &ledger.0["zpr-1050"];
         assert_eq!(
@@ -2374,6 +2409,7 @@ args = ["--model", "opus"]
             add(
                 &herdr,
                 &mut ledger,
+                &crate::report::Mailboxes::in_state(config.paths().state_dir()),
                 &config.paths(),
                 &request("prs", "pr", &[number]),
                 Some("w1"),
@@ -2405,6 +2441,7 @@ args = ["--model", "opus"]
             add(
                 &herdr,
                 &mut ledger,
+                &crate::report::Mailboxes::in_state(config.paths().state_dir()),
                 &config.paths(),
                 &request("prs", template, params),
                 Some("w1"),
@@ -2441,6 +2478,7 @@ args = ["--model", "opus"]
         add(
             &herdr,
             &mut ledger,
+            &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1"]),
             Some("w1"),
@@ -2451,6 +2489,7 @@ args = ["--model", "opus"]
         let added = add(
             &herdr,
             &mut ledger,
+            &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["2"]),
             Some("w1"),
@@ -2463,7 +2502,15 @@ args = ["--model", "opus"]
     fn add_err(config: &Config, req: &AddRequest) -> String {
         let herdr = herdr();
         let mut ledger = MemLedger::default();
-        let err = add(&herdr, &mut ledger, &config.paths(), req, Some("w1")).unwrap_err();
+        let err = add(
+            &herdr,
+            &mut ledger,
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
+            &config.paths(),
+            req,
+            Some("w1"),
+        )
+        .unwrap_err();
         assert!(herdr.tabs().is_empty(), "{err:#}");
         assert!(ledger.0.is_empty(), "{err:#}");
         format!("{err:#}")
@@ -2596,8 +2643,15 @@ args = ["--model", "opus"]
     fn add_ok(config: &Config, req: &AddRequest) -> (FakeHerdr, MemLedger, String) {
         let herdr = herdr();
         let mut ledger = MemLedger::default();
-        let Added { name, .. } =
-            add(&herdr, &mut ledger, &config.paths(), req, Some("w1")).unwrap();
+        let Added { name, .. } = add(
+            &herdr,
+            &mut ledger,
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
+            &config.paths(),
+            req,
+            Some("w1"),
+        )
+        .unwrap();
         (herdr, ledger, name)
     }
 
@@ -2621,6 +2675,7 @@ args = ["--model", "opus"]
         let added = add(
             &herdr,
             &mut ledger,
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &attended_request(Some("w1:p9"), true),
             Some("w1"),
@@ -2661,7 +2716,15 @@ args = ["--model", "opus"]
             ready_timeout: Duration::ZERO,
             ..attended_request(Some("w1:p9"), true)
         };
-        let added = add(&blocked, &mut ledger, &config.paths(), &req, Some("w1")).unwrap();
+        let added = add(
+            &blocked,
+            &mut ledger,
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
+            &config.paths(),
+            &req,
+            Some("w1"),
+        )
+        .unwrap();
         assert!(added.spawned.blocked);
         assert_eq!(blocked.focused(), Vec::<String>::new());
     }
@@ -2799,6 +2862,7 @@ args = ["--model", "opus"]
         add(
             &herdr,
             &mut ledger,
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["7"]),
             Some("w1"),
@@ -2921,7 +2985,15 @@ args = ["--model", "opus"]
             let herdr = herdr().with_agent("t");
             let mut ledger = MemLedger::default();
             let req = request("h", "t", &[]);
-            let err = add(&herdr, &mut ledger, &config.paths(), &req, Some("w1")).unwrap_err();
+            let err = add(
+                &herdr,
+                &mut ledger,
+                &crate::report::Mailboxes::in_state(config.paths().state_dir()),
+                &config.paths(),
+                &req,
+                Some("w1"),
+            )
+            .unwrap_err();
             let source = if prompt.starts_with("prompt_file") {
                 format!("prompt_file {}", path.display())
             } else {
@@ -2979,6 +3051,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut ledger,
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["1"]),
             Some("w1"),
@@ -3004,6 +3077,7 @@ args = ["--model", "opus"]
         let Added { name, spawned, .. } = add(
             &herdr,
             &mut ledger,
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["1"]),
             Some("w1"),
@@ -3018,6 +3092,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut ledger,
+            &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["1"]),
             Some("w1"),
