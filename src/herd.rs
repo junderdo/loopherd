@@ -10,7 +10,6 @@ use serde::Deserialize;
 
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Attended, Ledger};
-use crate::lock::Lock;
 use crate::sandbox::{Probe, SandboxMode, UnixSockets};
 use crate::spawn::{Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, preview};
 use crate::template::Template;
@@ -279,12 +278,8 @@ fn env_var(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name).filter(|v| !v.is_empty())
 }
 
-/// How long [`Paths::lock_feed`] waits out another holder.
-const FEED_LOCK_GRACE: Duration = Duration::from_secs(1);
-
-/// Where herd files live, the home a leading `~` expands to, the lock
-/// that keeps `feed` and `add` from filling a queue's slots at once, and
-/// the paused herds' files.
+/// Where herd files live, the home a leading `~` expands to, loopherd's
+/// state dir, and the paused herds' files.
 #[derive(Debug, Clone)]
 pub struct Paths {
     /// Looks up the environment variables that move the human's credentials
@@ -295,7 +290,7 @@ pub struct Paths {
     pub credential_helpers: fn(&Path) -> String,
     pub herds: PathBuf,
     pub home: PathBuf,
-    pub feed_lock: PathBuf,
+    pub state: PathBuf,
     pub paused: PathBuf,
 }
 
@@ -305,15 +300,15 @@ impl Paths {
         self.herds.parent().unwrap_or(&self.herds)
     }
 
-    /// loopherd's state dir, holding the ledger beside the feed lock.
+    /// loopherd's state dir, holding the ledger.
     pub fn state_dir(&self) -> &Path {
-        self.feed_lock.parent().unwrap_or(&self.feed_lock)
+        &self.state
     }
 
-    /// The state dir's `locks/`, which a sandboxed lead can't read, so it
+    /// The brief locks' dir, which a sandboxed lead can't read, so it
     /// can't take a lock there and wedge the process that waits on it.
     pub fn locks_dir(&self) -> PathBuf {
-        self.state_dir().join("locks")
+        crate::brief_lock::dir_in(&self.state)
     }
 
     /// `$LOOPHERD_CONFIG_DIR/herds`, else `$XDG_CONFIG_HOME/loopherd/herds`,
@@ -325,50 +320,29 @@ impl Paths {
             credential_helpers: crate::credentials::git_credential_helpers,
             herds: herds_dir().context("HOME is not set")?,
             home,
-            feed_lock: crate::authority::state_dir_from_env()?.join("feed.lock"),
+            state: crate::authority::state_dir_from_env()?,
             paused: crate::pause::dir()?,
         })
-    }
-
-    /// Takes the feed lock; fails if another run holds it past
-    /// [`FEED_LOCK_GRACE`], which outlasts a lead's watch probing it.
-    pub fn lock_feed(&self) -> Result<Lock> {
-        let path = &self.feed_lock;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        let file =
-            std::fs::File::create(path).with_context(|| format!("open {}", path.display()))?;
-        let given_up = std::time::Instant::now() + FEED_LOCK_GRACE;
-        loop {
-            let attempt = file
-                .try_clone()
-                .with_context(|| format!("open {}", path.display()))?;
-            if let Some(lock) =
-                Lock::try_take(attempt).with_context(|| format!("lock {}", path.display()))?
-            {
-                return Ok(lock);
-            }
-            if std::time::Instant::now() >= given_up {
-                bail!("feed, add or release already running; retry once it ends");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
     }
 }
 
 #[cfg(test)]
 impl Paths {
-    /// Herd files, the feed lock and pauses under `root`; home is `/home/me`.
+    /// Herd files, the state and pauses under `root`; home is `/home/me`.
     pub fn under(root: &Path) -> Paths {
         Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
             herds: root.join("herds"),
             home: PathBuf::from("/home/me"),
-            feed_lock: root.join("feed.lock"),
+            state: root.to_path_buf(),
             paused: root.join("paused"),
         }
+    }
+
+    /// The brief locks in the state dir, as the embedded authority keeps them.
+    pub fn locks(&self) -> crate::brief_lock::FileLocks {
+        crate::brief_lock::FileLocks::new(&self.state)
     }
 }
 
@@ -399,12 +373,13 @@ pub struct Added {
 /// Spawns a member of `req.herd`.
 ///
 /// Into a herd with a `[queue]`, fails while `feed` holds the feed lock
-/// past [`Paths::lock_feed`]'s 1s wait, and adds past the
+/// past [`Locks::feed`](crate::authority::Locks::feed)'s 1s wait, and adds past the
 /// queue's `max` with a warning: `add` is the human's override. A member
 /// that holds no slot skips both.
 pub fn add(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
+    locks: &dyn crate::authority::Locks,
     mailboxes: &crate::report::Mailboxes,
     paths: &Paths,
     req: &AddRequest,
@@ -420,7 +395,7 @@ pub fn add(
             .queue
             .map(|q| q.max as usize),
     };
-    let _feed = max.map(|_| paths.lock_feed()).transpose()?;
+    let _feed = max.map(|_| locks.feed()).transpose()?;
     let held = match max {
         Some(_) => members(ledger, &req.herd)?,
         None => 0,
@@ -1773,6 +1748,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, UNIX_EPOCH};
 
+    use crate::authority::Locks;
+
     use super::*;
     use crate::herdr::fake::FakeHerdr;
 
@@ -1817,7 +1794,7 @@ args = ["--model", "opus"]
                 credential_helpers: |_| String::new(),
                 herds: self.dir.path().join("herds"),
                 home: PathBuf::from("/home/me"),
-                feed_lock: self.dir.path().join("feed.lock"),
+                state: self.dir.path().to_path_buf(),
                 paused: self.dir.path().join("paused"),
             }
         }
@@ -1890,6 +1867,7 @@ args = ["--model", "opus"]
         let Added { name, spawned, .. } = add(
             &herdr,
             &mut ledger,
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["1050"]),
@@ -1983,6 +1961,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut ledger,
+            &paths.locks(),
             &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1050"]),
@@ -2046,6 +2025,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut ledger,
+            &paths.locks(),
             &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1050"]),
@@ -2075,6 +2055,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut ledger,
+            &paths.locks(),
             &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &req,
@@ -2113,6 +2094,7 @@ args = ["--model", "opus"]
             let err = add(
                 &herdr,
                 &mut ledger,
+                &paths.locks(),
                 &crate::report::Mailboxes::in_state(paths.state_dir()),
                 &paths,
                 &request("prs", "pr", &["x"]),
@@ -2146,6 +2128,7 @@ args = ["--model", "opus"]
         add(
             &herdr,
             &mut ledger,
+            &paths.locks(),
             &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1050"]),
@@ -2185,6 +2168,7 @@ args = ["--model", "opus"]
         add(
             &herdr,
             &mut MemLedger::default(),
+            &paths.locks(),
             &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1"]),
@@ -2213,6 +2197,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut MemLedger::default(),
+            &paths.locks(),
             &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1050"]),
@@ -2237,6 +2222,7 @@ args = ["--model", "opus"]
         add(
             &added,
             &mut MemLedger::default(),
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &req,
@@ -2264,6 +2250,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut ledger,
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &req,
@@ -2295,6 +2282,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut MemLedger::default(),
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["1050"]),
@@ -2322,6 +2310,7 @@ args = ["--model", "opus"]
         let added = add(
             &herdr,
             &mut ledger,
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &req,
@@ -2349,44 +2338,33 @@ args = ["--model", "opus"]
     fn a_second_feed_lock_is_refused_until_the_first_is_dropped() {
         let config = Config::with(&[]);
         let paths = config.paths();
-        let first = paths.lock_feed().unwrap();
-        let err = paths.lock_feed().unwrap_err();
+        let first = paths.locks().feed().unwrap();
+        let err = paths.locks().feed().unwrap_err();
         assert_eq!(
             format!("{err:#}"),
             "feed, add or release already running; retry once it ends"
         );
         drop(first);
-        paths.lock_feed().unwrap();
+        paths.locks().feed().unwrap();
     }
 
     #[test]
     fn a_feed_lock_held_briefly_is_waited_for() {
         let config = Config::with(&[]);
         let paths = config.paths();
-        let probe = paths.lock_feed().unwrap();
+        let probe = paths.locks().feed().unwrap();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             drop(probe);
         });
-        paths.lock_feed().unwrap();
+        paths.locks().feed().unwrap();
         release.join().unwrap();
-    }
-
-    #[test]
-    fn dropping_the_feed_lock_frees_it_while_a_spawning_thread_holds_a_copy() {
-        let config = Config::with(&[]);
-        let paths = config.paths();
-        let first = paths.lock_feed().unwrap();
-        // A child forked by another test thread holds this copy until it execs.
-        let _inherited = first.try_clone().unwrap();
-        drop(first);
-        paths.lock_feed().unwrap();
     }
 
     #[test]
     fn add_into_a_queue_herd_is_refused_while_feed_runs() {
         let config = Config::with(&[("prs", &queue_herd(5))]);
-        let _feed = config.paths().lock_feed().unwrap();
+        let _feed = config.paths().locks().feed().unwrap();
         let err = add_err(&config, &request("prs", "pr", &["1"]));
         assert_eq!(
             err,
@@ -2397,7 +2375,7 @@ args = ["--model", "opus"]
     #[test]
     fn add_into_a_herd_without_a_queue_ignores_a_running_feed() {
         let config = Config::with(&[("prs", PR_HERD)]);
-        let _feed = config.paths().lock_feed().unwrap();
+        let _feed = config.paths().locks().feed().unwrap();
         let (herdr, _, name) = add_ok(&config, &request("prs", "pr", &["1"]));
         assert_eq!(name, "zpr-1");
         assert_eq!(herdr.tabs().len(), 1);
@@ -2424,6 +2402,7 @@ args = ["--model", "opus"]
             add(
                 &herdr,
                 &mut ledger,
+                &config.paths().locks(),
                 &crate::report::Mailboxes::in_state(config.paths().state_dir()),
                 &config.paths(),
                 &request("prs", "pr", &[number]),
@@ -2456,6 +2435,7 @@ args = ["--model", "opus"]
             add(
                 &herdr,
                 &mut ledger,
+                &config.paths().locks(),
                 &crate::report::Mailboxes::in_state(config.paths().state_dir()),
                 &config.paths(),
                 &request("prs", template, params),
@@ -2493,6 +2473,7 @@ args = ["--model", "opus"]
         add(
             &herdr,
             &mut ledger,
+            &paths.locks(),
             &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["1"]),
@@ -2504,6 +2485,7 @@ args = ["--model", "opus"]
         let added = add(
             &herdr,
             &mut ledger,
+            &paths.locks(),
             &crate::report::Mailboxes::in_state(paths.state_dir()),
             &paths,
             &request("prs", "pr", &["2"]),
@@ -2520,6 +2502,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut ledger,
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             req,
@@ -2661,6 +2644,7 @@ args = ["--model", "opus"]
         let Added { name, .. } = add(
             &herdr,
             &mut ledger,
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             req,
@@ -2690,6 +2674,7 @@ args = ["--model", "opus"]
         let added = add(
             &herdr,
             &mut ledger,
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &attended_request(Some("w1:p9"), true),
@@ -2734,6 +2719,7 @@ args = ["--model", "opus"]
         let added = add(
             &blocked,
             &mut ledger,
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &req,
@@ -2877,6 +2863,7 @@ args = ["--model", "opus"]
         add(
             &herdr,
             &mut ledger,
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["7"]),
@@ -3003,6 +2990,7 @@ args = ["--model", "opus"]
             let err = add(
                 &herdr,
                 &mut ledger,
+                &config.paths().locks(),
                 &crate::report::Mailboxes::in_state(config.paths().state_dir()),
                 &config.paths(),
                 &req,
@@ -3066,6 +3054,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut ledger,
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["1"]),
@@ -3092,6 +3081,7 @@ args = ["--model", "opus"]
         let Added { name, spawned, .. } = add(
             &herdr,
             &mut ledger,
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["1"]),
@@ -3107,6 +3097,7 @@ args = ["--model", "opus"]
         let err = add(
             &herdr,
             &mut ledger,
+            &config.paths().locks(),
             &crate::report::Mailboxes::in_state(config.paths().state_dir()),
             &config.paths(),
             &request("prs", "pr", &["1"]),

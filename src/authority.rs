@@ -1,12 +1,13 @@
 //! The one place a herd's state is read and written (D211, D221). Outside
-//! this module the ledger, the shepherd record, handoffs and pauses go
-//! through an [`Authority`], never their files.
+//! this module the ledger, the shepherd record, handoffs, pauses and brief
+//! locks go through an [`Authority`], never their files.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
+use crate::brief_lock::FileLocks;
 use crate::handoff::{FileHandoffs, SetAside};
 use crate::ledger::{FileLedger, Ledger, Process};
 use crate::pause::{FilePaused, Reading};
@@ -20,6 +21,39 @@ pub trait Authority {
     fn mailboxes(&self) -> &Mailboxes;
     fn handoffs(&self) -> &dyn Handoffs;
     fn paused(&self) -> &dyn Paused;
+    fn locks(&self) -> &dyn Locks;
+}
+
+/// Locks held only briefly, for mutual exclusion (D221). Liveness locks,
+/// held for a process's life, stay host-local and aren't here.
+pub trait Locks: Sync {
+    /// The lock that keeps `feed`, `add` and `release` from filling a
+    /// queue's slots at once; fails while another holds it past a second.
+    fn feed(&self) -> Result<Held>;
+    /// Whether a feed holds the feed lock, probed without waiting.
+    fn feeding(&self) -> Result<bool>;
+    /// The lock that runs one feed's after_merge commands at a time, waited
+    /// for up to `bound`; fails naming the lock and its holder past that.
+    fn after_merge(&self, bound: Duration) -> Result<Held>;
+}
+
+/// A [`Locks`] lock, released when dropped.
+pub struct Held {
+    _guard: Box<dyn Send>,
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Held")
+    }
+}
+
+impl Held {
+    pub fn new(guard: impl Send + 'static) -> Held {
+        Held {
+            _guard: Box::new(guard),
+        }
+    }
 }
 
 /// Each agent's handoff. The agent writes it itself, to the path
@@ -146,6 +180,7 @@ pub struct EmbeddedAuthority {
     mailboxes: Mailboxes,
     handoffs: FileHandoffs,
     paused: FilePaused,
+    locks: FileLocks,
 }
 
 impl EmbeddedAuthority {
@@ -160,6 +195,7 @@ impl EmbeddedAuthority {
             mailboxes: Mailboxes::in_state(state),
             handoffs: FileHandoffs::new(state),
             paused: FilePaused::new(&crate::pause::dir_in(state)),
+            locks: FileLocks::new(state),
         }
     }
 
@@ -205,6 +241,10 @@ impl Authority for EmbeddedAuthority {
     fn paused(&self) -> &dyn Paused {
         &self.paused
     }
+
+    fn locks(&self) -> &dyn Locks {
+        &self.locks
+    }
 }
 
 /// A test's ledger, the in-memory one by default, an in-memory shepherd
@@ -219,6 +259,7 @@ pub struct MemAuthority<L = crate::ledger::MemLedger> {
     pub mailboxes: Mailboxes,
     _reports: std::sync::Arc<tempfile::TempDir>,
     pub paused: std::sync::Arc<dyn Paused + Send>,
+    pub locks: std::sync::Arc<MemLocks>,
 }
 
 #[cfg(test)]
@@ -231,6 +272,7 @@ impl<L: Ledger> MemAuthority<L> {
             mailboxes: Mailboxes::at(reports.path()),
             _reports: std::sync::Arc::new(reports),
             paused: std::sync::Arc::new(MemPaused::default()),
+            locks: Default::default(),
         }
     }
 
@@ -283,6 +325,66 @@ impl<L: Ledger> Authority for MemAuthority<L> {
 
     fn paused(&self) -> &dyn Paused {
         &*self.paused
+    }
+
+    fn locks(&self) -> &dyn Locks {
+        &*self.locks
+    }
+}
+
+/// Brief locks held in memory, shared by the clones of one [`MemLocks`].
+#[cfg(test)]
+#[derive(Default)]
+pub struct MemLocks(std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<&'static str>>>);
+
+#[cfg(test)]
+impl MemLocks {
+    fn take(&self, name: &'static str, bound: Duration) -> Option<Held> {
+        let given_up = std::time::Instant::now() + bound;
+        loop {
+            if self.0.lock().unwrap().insert(name) {
+                let held = MemHeld(self.0.clone(), name);
+                return Some(Held::new(held));
+            }
+            if std::time::Instant::now() >= given_up {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[cfg(test)]
+struct MemHeld(
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<&'static str>>>,
+    &'static str,
+);
+
+#[cfg(test)]
+impl Drop for MemHeld {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(self.1);
+    }
+}
+
+#[cfg(test)]
+impl Locks for MemLocks {
+    fn feed(&self) -> Result<Held> {
+        self.take("feed", crate::brief_lock::FEED_GRACE)
+            .context(crate::brief_lock::FEED_RUNNING)
+    }
+
+    fn feeding(&self) -> Result<bool> {
+        Ok(self.0.lock().unwrap().contains("feed"))
+    }
+
+    fn after_merge(&self, bound: Duration) -> Result<Held> {
+        self.take("after-merge", bound).with_context(|| {
+            format!(
+                "after_merge held past {}",
+                humantime::format_duration(bound)
+            )
+        })
     }
 }
 
@@ -348,6 +450,25 @@ impl Paused for Unpaused {
 
     fn delete(&self, stored: &Stored) -> Result<()> {
         anyhow::bail!("no pause {stored} to delete")
+    }
+}
+
+/// Every lock free, for a test's `const` request.
+#[cfg(test)]
+pub struct FreeLocks;
+
+#[cfg(test)]
+impl Locks for FreeLocks {
+    fn feed(&self) -> Result<Held> {
+        Ok(Held::new(()))
+    }
+
+    fn feeding(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn after_merge(&self, _: Duration) -> Result<Held> {
+        Ok(Held::new(()))
     }
 }
 
@@ -692,6 +813,42 @@ mod tests {
         assert!(paused.read("docs").pause().is_none());
         assert!(paused.remove("prs").unwrap());
         assert!(paused.all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_brief_locks_are_flocks_on_feed_lock_and_locks_after_merge_lock() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let locks = authority.locks();
+        assert!(!locks.feeding().unwrap());
+
+        let _feed = locks.feed().unwrap();
+        let _after_merge = locks.after_merge(Duration::ZERO).unwrap();
+
+        assert!(locks.feeding().unwrap());
+        for held in ["feed.lock", "locks/after-merge.lock"] {
+            let file = fs::File::open(state.path().join(held)).unwrap();
+            assert!(
+                crate::lock::Lock::try_take(file).unwrap().is_none(),
+                "{held}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_s_brief_locks_are_held_in_memory_until_dropped() {
+        let authority = MemAuthority::<crate::ledger::MemLedger>::default();
+        let locks = authority.locks();
+
+        let feed = locks.feed().unwrap();
+
+        assert!(locks.feeding().unwrap());
+        let refused = locks.feed().unwrap_err();
+        assert_eq!(format!("{refused:#}"), crate::brief_lock::FEED_RUNNING);
+        let _after_merge = locks.after_merge(Duration::ZERO).unwrap();
+        assert!(locks.after_merge(Duration::ZERO).is_err());
+        drop(feed);
+        assert!(!locks.feeding().unwrap());
     }
 
     /// The paths a process prints, deletes or hands to another, which an

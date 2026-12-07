@@ -11,7 +11,7 @@ use crate::authority::ShepherdRecord;
 use crate::herd::{AddRequest, Paths, Queue, holds_slot, lead_switches, members, queue, resolve};
 use crate::herdr::Herdr;
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Outcome, Process};
-use crate::lock::Lock;
+
 use crate::process::{Procs, live};
 use crate::report::{Body, Entry, Mailboxes};
 use crate::retire::retire_and_close;
@@ -49,6 +49,7 @@ pub struct FeedRequest<'a> {
     /// Tells whether another feed's recorded process still runs.
     pub procs: &'a dyn Procs,
     pub paused: &'a dyn crate::authority::Paused,
+    pub locks: &'a dyn crate::authority::Locks,
     /// Where an attended member's reap looks for the shepherd to focus.
     pub shepherd: &'a dyn ShepherdRecord,
     /// The lead a broker runs this feed for, which no pane names.
@@ -814,21 +815,11 @@ pub struct Pending {
 /// marking it noted. Call it after releasing feed's lock: it waits for,
 /// then holds, its own lock beside it, so two live feeds never run
 /// after_merge at once.
-pub fn run_after_merge(
-    ledger: &mut dyn Ledger,
-    paths: &Paths,
-    req: &FeedRequest,
-    fed: &mut Fed,
-) -> Result<()> {
+pub fn run_after_merge(ledger: &mut dyn Ledger, req: &FeedRequest, fed: &mut Fed) -> Result<()> {
     let Some(pending) = fed.pending.take() else {
         return Ok(());
     };
-    let dir = paths.locks_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let path = dir.join("after-merge.lock");
-    let file = std::fs::File::create(&path).with_context(|| format!("open {}", path.display()))?;
-    let _lock = Lock::wait(file, req.after_merge_wait)
-        .with_context(|| format!("lock {}", path.display()))?;
+    let _lock = req.locks.after_merge(req.after_merge_wait)?;
     for name in &pending.members {
         let (line, text) = match run_commands(
             &pending.commands,
@@ -1088,6 +1079,8 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use crate::lock::Lock;
+
     use super::*;
     use crate::herd::Paths;
     use crate::herdr::fake::FakeHerdr;
@@ -1210,6 +1203,7 @@ mod tests {
                         owner: OWNER,
                         procs: &*LIVE,
                         paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
+                        locks: &crate::authority::MemLocks::default(),
                         lead: None,
                         sandbox: || Ok(crate::sandbox::Sockets::Blocked),
                     };
@@ -1241,7 +1235,7 @@ mod tests {
                 credential_helpers: |_| String::new(),
                 herds: self.config.path().join("herds"),
                 home: PathBuf::from("/home/me"),
-                feed_lock: self.config.path().join("feed.lock"),
+                state: self.config.path().to_path_buf(),
                 paused: self.config.path().join("paused"),
             }
         }
@@ -1260,7 +1254,7 @@ mod tests {
         ) -> Result<Fed> {
             let req = self.request(dry_run, pane);
             let mut fed = feed(herdr, ledger, &self.paths(), &req, Some("w1"))?;
-            run_after_merge(ledger, &self.paths(), &req, &mut fed)?;
+            run_after_merge(ledger, &req, &mut fed)?;
             Ok(fed)
         }
 
@@ -2375,7 +2369,7 @@ mod tests {
             credential_helpers: |_| String::new(),
             herds: config.path().join("herds"),
             home: PathBuf::from("/home/me"),
-            feed_lock: config.path().join("feed.lock"),
+            state: config.path().to_path_buf(),
             paused: config.path().join("paused"),
         };
         let req = FeedRequest {
@@ -2394,6 +2388,7 @@ mod tests {
             owner: OWNER,
             procs: &*LIVE,
             paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
+            locks: &crate::authority::MemLocks::default(),
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
         };
@@ -2525,6 +2520,7 @@ mod tests {
             owner: OWNER,
             procs: &*LIVE,
             paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
+            locks: &crate::authority::MemLocks::default(),
             lead: None,
             own_lineage: vec![],
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
@@ -2597,6 +2593,7 @@ mod tests {
             owner: OWNER,
             procs: &*LIVE,
             paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
+            locks: &crate::authority::MemLocks::default(),
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
         };
@@ -2744,6 +2741,7 @@ mod tests {
             owner: OWNER,
             procs: &*LIVE,
             paused: &crate::pause::FilePaused::new(&setup.paths().paused),
+            locks: &crate::authority::MemLocks::default(),
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
         };
@@ -3460,7 +3458,7 @@ mod tests {
 
         let mut first = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
         let second = setup.feed(&herdr, &mut ledger, false).unwrap();
-        run_after_merge(&mut ledger, &setup.paths(), &req, &mut first).unwrap();
+        run_after_merge(&mut ledger, &req, &mut first).unwrap();
 
         assert_eq!(
             second.lines,
@@ -3544,6 +3542,7 @@ mod tests {
 
     /// The request [`Setup::request`] makes, with notes going to `mailboxes`.
     fn request_to(mailboxes: PathBuf, dry_run: bool, pane: Option<&str>) -> FeedRequest<'static> {
+        let state = mailboxes.parent().unwrap().to_path_buf();
         FeedRequest {
             shepherd: Box::leak(Box::new(crate::authority::MemShepherd::default())),
             herd: "prs".into(),
@@ -3559,6 +3558,7 @@ mod tests {
             owner: OWNER,
             procs: &*LIVE,
             paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
+            locks: Box::leak(Box::new(crate::brief_lock::FileLocks::new(&state))),
             lead: None,
             own_lineage: vec![],
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
@@ -3586,7 +3586,7 @@ mod tests {
             .map(|m| member(m, Some("prs"), false))
             .collect();
         let req = setup.request(false, None);
-        run_after_merge(&mut ledger(&records), &setup.paths(), &req, &mut fed).unwrap();
+        run_after_merge(&mut ledger(&records), &req, &mut fed).unwrap();
         fed.lines
     }
 
@@ -3620,7 +3620,7 @@ mod tests {
         });
 
         let mut ledger = ledger(&[member("zpr-1", Some("prs"), false)]);
-        let ran = run_after_merge(&mut ledger, &setup.paths(), &req, &mut fed);
+        let ran = run_after_merge(&mut ledger, &req, &mut fed);
         releasing.join().unwrap();
 
         ran.unwrap();
@@ -3640,7 +3640,7 @@ mod tests {
             .unwrap();
 
         let mut ledger = ledger(&[member("zpr-1", Some("prs"), false)]);
-        let e = run_after_merge(&mut ledger, &setup.paths(), &req, &mut fed).unwrap_err();
+        let e = run_after_merge(&mut ledger, &req, &mut fed).unwrap_err();
 
         let e = format!("{e:#}");
         assert!(
@@ -3690,7 +3690,6 @@ mod tests {
             .map(|m| member(m, Some("prs"), false))
             .collect();
         let mut fed = pending_fed(&setup, &["echo >> runs"], &members);
-        let paths = setup.paths();
         let mailboxes = setup.config.path().join("reports");
         // Not scoped: a scope joins its threads even after a failed assert, so a stuck feed would hang.
         let feeding = std::thread::spawn(move || {
@@ -3699,7 +3698,7 @@ mod tests {
                 after_merge_timeout: Duration::from_secs(60),
                 ..request_to(mailboxes, false, None)
             };
-            run_after_merge(&mut ledger(&records), &paths, &req, &mut fed).unwrap();
+            run_after_merge(&mut ledger(&records), &req, &mut fed).unwrap();
             fed.lines
         });
         let file = fs::File::create(&lock).unwrap();
@@ -3796,7 +3795,7 @@ mod tests {
         let mut fed = pending_fed(&setup, &["true"], &["zpr-1"]);
         let req = setup.request(false, None);
 
-        run_after_merge(&mut MemLedger::default(), &setup.paths(), &req, &mut fed).unwrap();
+        run_after_merge(&mut MemLedger::default(), &req, &mut fed).unwrap();
 
         assert_eq!(fed.lines[0], "after_merge zpr-1: ok");
         assert!(
@@ -4023,7 +4022,7 @@ mod tests {
         let req = setup.request(false, None);
 
         let mut fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
-        run_after_merge(&mut ledger, &setup.paths(), &req, &mut fed).unwrap();
+        run_after_merge(&mut ledger, &req, &mut fed).unwrap();
 
         assert!(
             fed.lines.contains(&format!("warning: zpr-1: {LATE}")),
@@ -4356,7 +4355,7 @@ mod tests {
         };
 
         let mut fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
-        run_after_merge(&mut ledger, &setup.paths(), &req, &mut fed).unwrap();
+        run_after_merge(&mut ledger, &req, &mut fed).unwrap();
 
         assert_eq!(
             fed.lines[0],

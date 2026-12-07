@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::authority::{Paused, ShepherdRecord};
+use crate::authority::{Locks, Paused, ShepherdRecord};
 use crate::context::ShepherdHandoff;
 use crate::feed::{claimable, claimable_count, run_check, run_in_repo, run_source};
 use crate::github::Merges;
@@ -125,6 +125,8 @@ pub struct Request<'a> {
     pub herd_files: Option<&'a Paths>,
     /// Where the checks and the shepherd's drain read pauses.
     pub paused: &'a dyn Paused,
+    /// Where a lead's claimable check sees a feed running.
+    pub locks: &'a dyn Locks,
     /// How long each check's command may run. The shepherd's watch reads it
     /// only for its unled herds' checks, and warns rather than fails on it.
     pub check_timeout: fn() -> Result<Duration>,
@@ -214,6 +216,7 @@ pub fn watch(
             alerts: MergeAlerts::new(herd, name, created, mailboxes),
             paths,
             paused: req.paused,
+            locks: req.locks,
             procs: req.procs,
             timeout: (req.check_timeout)()?,
             fired: Fired::load(dir, name, created)?,
@@ -750,6 +753,7 @@ struct Checks<'a> {
     alerts: MergeAlerts,
     paths: &'a Paths,
     paused: &'a dyn Paused,
+    locks: &'a dyn Locks,
     procs: &'a dyn Procs,
     timeout: Duration,
     fired: Fired,
@@ -875,7 +879,7 @@ impl Checks<'_> {
                         }
                     }
                     // A running feed may be spawning these before it records them.
-                    if !feeding(self.paths)? {
+                    if !self.locks.feeding()? {
                         events.extend(
                             names
                                 .into_iter()
@@ -1303,18 +1307,6 @@ fn run_member_check(
             Unchecked::Failed(why(&command, &e))
         }
     }))
-}
-
-/// Whether a feed holds the feed lock, probed without waiting.
-fn feeding(paths: &Paths) -> Result<bool> {
-    let path = &paths.feed_lock;
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
-    };
-    let free = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?;
-    Ok(free.is_none())
 }
 
 /// The events a watch's checks have printed, one per line of
@@ -1754,6 +1746,7 @@ pub fn lead_watch_running(dir: &Path, lead: &str) -> Result<bool> {
 /// Holds the reader's lock in `dir`, with this process's PID in it, or
 /// fails naming the lock and its holder while another watch has it.
 fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
+    // A liveness lock, held for the watch's life, so it stays host-local (D221).
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let path = match reader {
         Reader::Shepherd => dir.join("watch.lock"),
@@ -2058,6 +2051,7 @@ mod tests {
         own_socket: None,
         herd_files: None,
         paused: &crate::authority::Unpaused,
+        locks: &crate::authority::FreeLocks,
         check_timeout: || bail!("no check timeout in this test"),
         shepherd_handoff: None,
         notify_own: None,
@@ -2490,6 +2484,7 @@ mod tests {
         own_socket: None,
         herd_files: None,
         paused: &crate::authority::Unpaused,
+        locks: &crate::authority::FreeLocks,
         check_timeout: || bail!("no check timeout in this test"),
         shepherd_handoff: None,
         notify_own: None,
@@ -4346,6 +4341,7 @@ mod tests {
         repo: tempfile::TempDir,
         paths: crate::herd::Paths,
         paused: crate::pause::FilePaused,
+        locks: crate::brief_lock::FileLocks,
         ledger: MemLedger,
         herdr: FakeHerdr,
         broker: Option<Lock>,
@@ -4372,7 +4368,7 @@ mod tests {
                 credential_helpers: |_| String::new(),
                 herds: config.path().join("herds"),
                 home: PathBuf::from("/home/me"),
-                feed_lock: config.path().join("feed.lock"),
+                state: config.path().to_path_buf(),
                 paused: config.path().join("paused"),
             };
             let worker = AgentRecord {
@@ -4391,6 +4387,7 @@ mod tests {
                 config,
                 repo,
                 paused: crate::pause::FilePaused::new(&paths.paused),
+                locks: paths.locks(),
                 paths,
                 ledger,
                 herdr,
@@ -4412,6 +4409,7 @@ mod tests {
             Request {
                 herd_files: Some(&self.paths),
                 paused: &self.paused,
+                locks: &self.locks,
                 check_timeout: || Ok(Duration::from_secs(5)),
                 ..from_pane(pane)
             }
@@ -5411,7 +5409,7 @@ mod tests {
     fn no_card_is_claimable_while_a_feed_holds_the_feed_lock() {
         let world = Checked::new();
         world.touch("tasks", "1\n2\n");
-        let feeding = world.paths.lock_feed().unwrap();
+        let feeding = world.paths.locks().feed().unwrap();
         assert_eq!(world.once("w9:p0"), None);
         drop(feeding);
         assert_eq!(world.once("w9:p0").unwrap(), ["lh-2 claimable"]);

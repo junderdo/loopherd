@@ -1,6 +1,7 @@
 mod authority;
 mod awaiting;
 mod background;
+mod brief_lock;
 mod broker;
 mod config;
 mod context;
@@ -1803,6 +1804,7 @@ fn run_op(
         mailboxes: shepherd.mailboxes(),
         handoffs: shepherd.handoffs(),
         paused: shepherd.paused(),
+        locks: shepherd.locks(),
         paths: &paths,
         procs: &process::ProcFs,
         claude_dir: install_hook::claude_dir().ok(),
@@ -2000,6 +2002,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         shepherd: authority.shepherd(),
         handoffs: authority.handoffs(),
         paused: authority.paused(),
+        locks: authority.locks(),
         follow: Some(broker::Follow {
             installed: &|| installed_as(&origin.as_ref()?.path),
             reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
@@ -2366,6 +2369,7 @@ fn run_watch(
         as_lead: Some(&as_lead),
         herd_files: Some(&herd_paths),
         paused: authority.paused(),
+        locks: authority.locks(),
         check_timeout: remote_timeout,
         shepherd_handoff: None,
         procs: &process::ProcFs,

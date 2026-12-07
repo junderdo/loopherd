@@ -1173,7 +1173,7 @@ mod tests {
             credential_helpers: |_| String::new(),
             herds,
             home: PathBuf::from("/home/me"),
-            feed_lock: root.join("state/feed.lock"),
+            state: root.join("state"),
             paused: root.join("state/paused"),
         }
     }

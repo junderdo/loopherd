@@ -1148,7 +1148,7 @@ mod tests {
             credential_helpers: |_| String::new(),
             herds,
             home: PathBuf::from("/home/me"),
-            feed_lock: s.root.path().join("feed.lock"),
+            state: s.root.path().to_path_buf(),
             paused: s.root.path().join("paused"),
         };
         let queue = crate::herd::queue(&paths, "prs").unwrap();

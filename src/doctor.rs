@@ -2029,7 +2029,7 @@ mod tests {
                 credential_helpers: |_| String::new(),
                 herds: dir.path().join("config/herds"),
                 home: dir.path().to_path_buf(),
-                feed_lock: dir.path().join("state/feed.lock"),
+                state: dir.path().join("state"),
                 paused: dir.path().join("state/paused"),
             },
             authority: EmbeddedAuthority::at(&dir.path().join("state")),
@@ -3587,6 +3587,7 @@ mod tests {
                 shepherd: &crate::authority::MemShepherd::default(),
                 handoffs: &crate::authority::NoHandoffs,
                 paused: &crate::authority::MemPaused::default(),
+                locks: &crate::authority::MemLocks::default(),
                 herdr: &herdr,
                 procs: &crate::process::ProcFs,
                 claude_dir: None,
@@ -5743,7 +5744,7 @@ mod tests {
                 credential_helpers: |_| String::new(),
                 herds: self.dir.path().join("herds"),
                 home: self.dir.path().to_path_buf(),
-                feed_lock: self.dir.path().join("feed.lock"),
+                state: self.dir.path().to_path_buf(),
                 paused: self.dir.path().join("paused"),
             }
         }

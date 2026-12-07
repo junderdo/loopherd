@@ -403,7 +403,7 @@ mod tests {
                 credential_helpers: |_| String::new(),
                 herds: self.root.join("config/herds"),
                 home: PathBuf::from("/home/me"),
-                feed_lock: self.root.join("state/feed.lock"),
+                state: self.root.join("state"),
                 paused: self.root.join("state/paused"),
             }
         }
@@ -3832,6 +3832,7 @@ mod tests {
             mailboxes: &Mailboxes::in_state(paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&paths.paused),
+            locks: &paths.locks(),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {

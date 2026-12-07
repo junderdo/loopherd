@@ -565,6 +565,7 @@ pub fn adopt_claim(state: &Path, name: &str, fd: std::os::fd::RawFd) -> Result<L
 }
 
 /// `name`'s `kind` lock under the state dir, or `None` while another holds it.
+/// A restart claim is a liveness lock, so it stays host-local (D221).
 pub fn take(state: &Path, name: &str, kind: &str) -> Result<Option<Lock>> {
     let dir = state.join("restarts");
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
@@ -1012,7 +1013,7 @@ mod tests {
                 credential_helpers: |_| String::new(),
                 herds: config.join("herds"),
                 home: self.state.path().join("home"),
-                feed_lock: config.join("feed.lock"),
+                state: config.clone(),
                 paused: config.join("paused"),
             }
         }

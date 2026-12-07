@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{Authority, Handoffs, Paused, ShepherdRecord};
+use crate::authority::{Authority, Handoffs, Locks, Paused, ShepherdRecord};
 use crate::context::SHEPHERD;
 use crate::feed::{FeedRequest, ForLead, run_after_merge};
 use crate::github::PullRequests;
@@ -129,6 +129,7 @@ pub struct Ctx<'a> {
     pub mailboxes: &'a Mailboxes,
     pub handoffs: &'a dyn Handoffs,
     pub paused: &'a dyn Paused,
+    pub locks: &'a dyn Locks,
     pub paths: &'a Paths,
     pub procs: &'a dyn Procs,
     pub claude_dir: Option<PathBuf>,
@@ -591,6 +592,7 @@ fn feed_request<'a>(
         owner: caller.process,
         procs: ctx.procs,
         paused: ctx.paused,
+        locks: ctx.locks,
         shepherd: ctx.shepherd,
         lead: caller.lead.clone(),
         sandbox: crate::sandbox::probe,
@@ -607,7 +609,7 @@ fn feed(
     let req = feed_request(ctx, herd, dry_run, ready_timeout_secs)?;
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // A dry run changes nothing, so it must not block a real one.
-        let lock = (!dry_run).then(|| ctx.paths.lock_feed()).transpose()?;
+        let lock = (!dry_run).then(|| ctx.locks.feed()).transpose()?;
         let inherited = ctx.inherited_workspace()?;
         let mut fed =
             crate::feed::feed(ctx.herdr, ctx.ledger, ctx.paths, &req, inherited.as_deref())?;
@@ -616,7 +618,7 @@ fn feed(
             sink.out(line);
         }
         let printed = fed.lines.len();
-        run_after_merge(ctx.ledger, ctx.paths, &req, &mut fed)?;
+        run_after_merge(ctx.ledger, &req, &mut fed)?;
         for line in &fed.lines[printed..] {
             sink.out(line);
         }
@@ -660,6 +662,7 @@ fn add(ctx: &mut Ctx, req: &AddRequest, dry_run: bool, sink: &mut dyn Sink) -> R
     let added = crate::herd::add(
         ctx.herdr,
         ctx.ledger,
+        ctx.locks,
         ctx.mailboxes,
         ctx.paths,
         req,
@@ -782,7 +785,7 @@ fn release(
 ) -> Result<i32> {
     use crate::worktree::Fate;
     // A feed spawning this name owns its fresh worktree before the ledger says so.
-    let _feed = ctx.paths.lock_feed()?;
+    let _feed = ctx.locks.feed()?;
     let fate = match (keep_branch, drop_branch) {
         (true, _) => Fate::Keep,
         (_, true) => Fate::Drop,
@@ -987,6 +990,7 @@ pub struct Host<'a> {
     pub shepherd: &'a dyn ShepherdRecord,
     pub handoffs: &'a dyn Handoffs,
     pub paused: &'a dyn Paused,
+    pub locks: &'a dyn Locks,
     /// Moves the broker onto a reinstalled loopherd; `None` keeps it on its own.
     pub follow: Option<Follow<'a>>,
     /// A process whose exit stops the broker as its lead's retirement does.
@@ -1561,6 +1565,7 @@ impl Broker<'_> {
             mailboxes,
             handoffs: self.host.handoffs,
             paused: self.host.paused,
+            locks: self.host.locks,
             paths: self.paths,
             procs: self.host.procs,
             claude_dir: self.host.claude_dir.clone(),
@@ -3145,6 +3150,7 @@ pub fn stand_in(paths: &Paths, lead: &str) -> Lock {
     take_lock(paths, lead).unwrap().expect("no broker holds it")
 }
 
+/// A liveness lock, held for the broker's life, so it stays host-local (D221).
 fn lock_file(paths: &Paths, lead: &str) -> PathBuf {
     dir(paths).join(format!("{lead}.lock"))
 }
@@ -3374,6 +3380,7 @@ mod tests {
             shepherd: Box::leak(Box::new(crate::authority::MemShepherd::default())),
             handoffs: &crate::authority::NoHandoffs,
             paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
+            locks: Box::leak(Box::new(crate::authority::MemLocks::default())),
             herdr,
             procs: &crate::process::ProcFs,
             claude_dir: None,
@@ -3419,6 +3426,7 @@ mod tests {
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
+            locks: &world.paths.locks(),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3830,6 +3838,7 @@ mod tests {
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
+            locks: &world.paths.locks(),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3870,6 +3879,7 @@ mod tests {
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
+            locks: &world.paths.locks(),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3920,6 +3930,7 @@ mod tests {
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
+            locks: &world.paths.locks(),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3977,6 +3988,7 @@ mod tests {
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
+            locks: &world.paths.locks(),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -4033,6 +4045,7 @@ mod tests {
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
+            locks: &world.paths.locks(),
             procs: &crate::process::ProcFs,
             claude_dir: Some(claude_dir),
             caller: Caller {
@@ -6764,6 +6777,7 @@ mod tests {
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
+            locks: &world.paths.locks(),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
