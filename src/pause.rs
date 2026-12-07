@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::Paused;
+use crate::authority::{Paused, Stored};
 use crate::herd::{self, Paths};
 use crate::ledger::Ledger;
 
@@ -212,6 +212,17 @@ impl Paused for FilePaused {
                 .map(|()| true)
                 .with_context(|| format!("remove {}", file.display())),
         }
+    }
+
+    fn stored(&self, herd: &str) -> Result<Option<Stored>> {
+        if !herd::is_name(herd) {
+            return Ok(None);
+        }
+        Stored::at(&self.dir.join(herd))
+    }
+
+    fn delete(&self, stored: &Stored) -> Result<()> {
+        stored.delete_file()
     }
 }
 

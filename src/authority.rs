@@ -30,6 +30,49 @@ pub trait Handoffs: Sync {
     /// Moves `handoff`, as [`find`](Handoffs::find) gave it, to where a read
     /// handoff goes, so no later restart reuses it.
     fn set_aside(&self, name: &str, handoff: &Path) -> Result<SetAside>;
+    /// `name`'s handoff files there are, read or not and in either layout,
+    /// for a sweep; fails when one can't be checked.
+    fn stored(&self, name: &str) -> Result<Vec<Stored>>;
+    /// Deletes one of [`stored`](Handoffs::stored)'s files.
+    fn delete(&self, stored: &Stored) -> Result<()>;
+    /// Refuses when the handoffs' folder, or any of `names`' own, is a symlink.
+    fn refuse_links(&self, names: &[String]) -> Result<()>;
+    /// Removes `name`'s own folder once empty; with `dry_run`, only says it would.
+    fn remove_dir(&self, name: &str, dry_run: bool) -> Result<Emptied>;
+}
+
+/// A record a sweep deletes, shown as where it lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored(PathBuf);
+
+impl Stored {
+    /// What is at `path`, itself and not a symlink's target, if anything.
+    pub fn at(path: &Path) -> Result<Option<Stored>> {
+        match path.symlink_metadata() {
+            Ok(_) => Ok(Some(Stored(path.to_path_buf()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
+        }
+    }
+
+    /// Deletes the file, as a file store's [`Handoffs::delete`] or [`Paused::delete`] does.
+    pub fn delete_file(&self) -> Result<()> {
+        std::fs::remove_file(&self.0).with_context(|| format!("remove {self}"))
+    }
+}
+
+impl std::fmt::Display for Stored {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.0.display())
+    }
+}
+
+/// What [`Handoffs::remove_dir`] did with a folder, named as it shows.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Emptied {
+    Absent,
+    Removed(String),
+    KeptNotEmpty(String),
 }
 
 /// The herds paused, whose `feed` spawns no new workers (D23).
@@ -42,6 +85,10 @@ pub trait Paused: Sync {
     fn write(&self, herd: &str, since: &str, reason: Option<&str>) -> Result<()>;
     /// Lifts `herd`'s pause; false when it had none.
     fn remove(&self, herd: &str) -> Result<bool>;
+    /// `herd`'s pause for a sweep, readable or not; fails when it can't be checked.
+    fn stored(&self, herd: &str) -> Result<Option<Stored>>;
+    /// Deletes what [`stored`](Paused::stored) gave.
+    fn delete(&self, stored: &Stored) -> Result<()>;
 }
 
 /// Where the shepherd's Claude last ran, and the handoff it resumes from.
@@ -227,6 +274,22 @@ impl Handoffs for NoHandoffs {
     fn set_aside(&self, name: &str, _: &Path) -> Result<SetAside> {
         anyhow::bail!("{name} has no handoff to set aside")
     }
+
+    fn stored(&self, _: &str) -> Result<Vec<Stored>> {
+        Ok(vec![])
+    }
+
+    fn delete(&self, stored: &Stored) -> Result<()> {
+        anyhow::bail!("no handoff {stored} to delete")
+    }
+
+    fn refuse_links(&self, _: &[String]) -> Result<()> {
+        Ok(())
+    }
+
+    fn remove_dir(&self, _: &str, _: bool) -> Result<Emptied> {
+        Ok(Emptied::Absent)
+    }
 }
 
 /// No herd is ever paused, for a test's `const` request.
@@ -249,6 +312,14 @@ impl Paused for Unpaused {
 
     fn remove(&self, _: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    fn stored(&self, _: &str) -> Result<Option<Stored>> {
+        Ok(None)
+    }
+
+    fn delete(&self, stored: &Stored) -> Result<()> {
+        anyhow::bail!("no pause {stored} to delete")
     }
 }
 
@@ -285,6 +356,19 @@ impl Paused for MemPaused {
 
     fn remove(&self, herd: &str) -> Result<bool> {
         Ok(self.0.lock().unwrap().remove(herd).is_some())
+    }
+
+    fn stored(&self, herd: &str) -> Result<Option<Stored>> {
+        let paused = self.0.lock().unwrap().contains_key(herd);
+        Ok(paused.then(|| Stored(PathBuf::from(herd))))
+    }
+
+    fn delete(&self, stored: &Stored) -> Result<()> {
+        let herd = stored.0.to_string_lossy();
+        match self.remove(&herd)? {
+            true => Ok(()),
+            false => anyhow::bail!("{herd} is not paused"),
+        }
     }
 }
 
