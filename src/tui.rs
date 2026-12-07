@@ -452,6 +452,9 @@ impl App {
                     Ok(Summoned::Unfocused(pane, e)) => {
                         format!("started the shepherd in {pane}; focus failed: {e}")
                     }
+                    Ok(Summoned::Unprompted(pane, why)) => {
+                        format!("started the shepherd in {pane}, but {why}")
+                    }
                     Ok(Summoned::Elsewhere(place)) => format!(
                         "the shepherd's Claude (pid {}) runs in {} on {}; not starting another",
                         place.process.pid,
