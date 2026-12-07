@@ -398,6 +398,7 @@ mod tests {
             Paths {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
+                definitions: crate::herd::Paths::definitions_at(&self.root.join("config/herds")),
                 herds: self.root.join("config/herds"),
                 home: PathBuf::from("/home/me"),
                 feed_lock: self.root.join("state/feed.lock"),

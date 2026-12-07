@@ -740,6 +740,7 @@ store --filed=/srv/not-an-option
         let paths = Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
+            definitions: crate::herd::Paths::definitions_at(&root.join("config/herds")),
             herds: root.join("config/herds"),
             home: PathBuf::from("/home/me"),
             feed_lock: root.join("feed.lock"),
@@ -873,6 +874,7 @@ server:/share /mnt/nfs 9p rw,aname=other 0 0
         let paths = Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
+            definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
             herds: dir.path().join("config/herds"),
             home: dir.path().to_path_buf(),
             feed_lock: dir.path().join("feed.lock"),

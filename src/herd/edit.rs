@@ -14,7 +14,8 @@ use crate::lock::Lock;
 
 /// The value at dotted `key` in `herd`'s file, as TOML; an error when unset.
 pub fn get(paths: &Paths, herd: &str, key: &str) -> Result<String> {
-    let doc = read(&file_of(&paths.herds, herd)?)?;
+    let herds = &*paths.definitions;
+    let doc = parse(&herds.read(herd)?, &herds.location(herd)?)?;
     let keys = parse_key(key)?;
     let mut item = doc.as_item();
     for k in &keys {
@@ -159,10 +160,6 @@ fn lock(file: &Path) -> Result<Lock> {
         .open(&path)
         .with_context(|| format!("open {}", path.display()))?;
     Lock::wait(opened, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
-}
-
-fn read(file: &Path) -> Result<DocumentMut> {
-    parse(&read_text(file)?, file)
 }
 
 fn read_text(file: &Path) -> Result<String> {

@@ -1146,6 +1146,7 @@ mod tests {
         let paths = crate::herd::Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
+            definitions: crate::herd::Paths::definitions_at(&herds),
             herds,
             home: PathBuf::from("/home/me"),
             feed_lock: s.root.path().join("feed.lock"),

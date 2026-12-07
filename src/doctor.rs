@@ -125,7 +125,7 @@ fn sandbox_check(install: &Install, setup: &Result<Setup>) -> Check {
         Err(Unavailable { why, fix }) => (why, fix),
     };
     let has_lead = |paths: &Paths| {
-        crate::herd::names(&paths.herds).is_ok_and(|herds| {
+        paths.definitions.names().is_ok_and(|herds| {
             herds
                 .iter()
                 .any(|herd| crate::herd::lead_sandbox(paths, herd).is_ok())
@@ -144,7 +144,7 @@ fn sandbox_check(install: &Install, setup: &Result<Setup>) -> Check {
 fn sockets_check(why: &str, fix: &str, setup: &Result<Setup>) -> Check {
     use crate::sandbox::WhenLoosened;
     let refused = |paths: &Paths| {
-        crate::herd::names(&paths.herds).is_ok_and(|herds| {
+        paths.definitions.names().is_ok_and(|herds| {
             herds.iter().any(|herd| {
                 crate::herd::lead_sandbox(paths, herd).is_ok()
                     && !crate::sandbox::sockets_open(paths, herd).unwrap_or(false)
@@ -477,17 +477,17 @@ fn self_restart_checks(set: Option<bool>, config: &Path, install: &Install) -> V
 fn herd_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
     let herds = match only {
         Some(herd) => vec![herd.to_string()],
-        None => match crate::herd::names(&paths.herds) {
+        None => match paths.definitions.names() {
             Ok(names) => names,
             Err(e) => {
-                let fix = format!("fix {} by hand", paths.herds.display());
+                let fix = format!("fix {} by hand", paths.definitions.folder().display());
                 return vec![failure("herd files", message(&e), fix)];
             }
         },
     };
     let mut checks = vec![];
     for herd in herds {
-        let file = paths.herds.join(format!("{herd}.toml"));
+        let file = paths.definitions.location(&herd).unwrap_or_default();
         let name = format!("herd {herd}");
         let repo = match crate::herd::checked_repo(paths, &herd) {
             Ok(repo) => repo,
@@ -658,7 +658,7 @@ fn worker_guard_checks(paths: &Paths, herd: &str) -> Vec<Check> {
 fn unix_socket_checks(install: &Install, paths: &Paths, only: Option<&str>) -> Vec<Check> {
     let herds = match only {
         Some(herd) => vec![herd.to_string()],
-        None => crate::herd::names(&paths.herds).unwrap_or_default(),
+        None => paths.definitions.names().unwrap_or_default(),
     };
     let interop = match install.wsl_interop {
         true => {
@@ -847,7 +847,7 @@ struct RepoLead {
 /// repo, looked up only for repos a credentials lead runs on, since only
 /// `loopherd merge-guard` makes them.
 pub fn ruleset_checks(paths: &Paths, only: Option<&str>, rules: &dyn Rulesets) -> Vec<Check> {
-    let Ok(herds) = crate::herd::names(&paths.herds) else {
+    let Ok(herds) = paths.definitions.names() else {
         return vec![];
     };
     let mut repos: Vec<(PathBuf, Vec<RepoLead>)> = vec![];
@@ -1746,7 +1746,7 @@ pub fn tracker_checks(
 ) -> Vec<Check> {
     let names = match only {
         Some(herd) => Ok(vec![herd.to_string()]),
-        None => crate::herd::names(&paths.herds),
+        None => paths.definitions.names(),
     };
     let names = match names {
         Ok(names) => names,
@@ -2024,12 +2024,16 @@ mod tests {
             paths: Paths {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
+                definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
                 herds: dir.path().join("config/herds"),
                 home: dir.path().to_path_buf(),
                 feed_lock: dir.path().join("state/feed.lock"),
                 paused: dir.path().join("state/paused"),
             },
-            authority: EmbeddedAuthority::at(&dir.path().join("state")),
+            authority: EmbeddedAuthority::new(
+                &dir.path().join("state"),
+                Some(&dir.path().join("config")),
+            ),
         };
         Machine {
             install: Install {
@@ -5730,6 +5734,7 @@ mod tests {
             crate::herd::Paths {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
+                definitions: crate::herd::Paths::definitions_at(&self.dir.path().join("herds")),
                 herds: self.dir.path().join("herds"),
                 home: self.dir.path().to_path_buf(),
                 feed_lock: self.dir.path().join("feed.lock"),

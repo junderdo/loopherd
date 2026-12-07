@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 
 use super::edit::{edit, replace};
-use super::{Paths, SwitchValues, expand_home, file_of, lead_defaults, load, names};
+use super::{Paths, SwitchValues, expand_home, file_of, lead_defaults, load};
 use prompt::{Anchored, Place, Placed};
 
 mod prompt;
@@ -476,11 +476,13 @@ pub fn upgrade(
     let herd_named = herd.is_some();
     let herds = match herd {
         Some(herd) => vec![herd.to_string()],
-        None => names(&paths.herds)?,
+        None => paths.definitions.names()?,
     };
     let mut backups = Backups::new(how.now);
     for herd in &herds {
-        if let Err(invalid) = super::checked(&file_of(&paths.herds, herd)?, paths) {
+        // A name that can't be a herd's fails the run rather than being skipped.
+        paths.definitions.location(herd)?;
+        if let Err(invalid) = super::checked(herd, paths) {
             if herd_named {
                 bail!("{herd}: {invalid}");
             }
@@ -501,8 +503,8 @@ pub fn pending(
 ) -> Result<Vec<(String, Vec<&'static str>)>> {
     let defaults = lead_defaults(paths)?;
     let mut pending = vec![];
-    for herd in names(&paths.herds)? {
-        if super::checked(&file_of(&paths.herds, &herd)?, paths).is_err() {
+    for herd in paths.definitions.names()? {
+        if super::checked(&herd, paths).is_err() {
             continue;
         }
         let ids = offered(paths, &herd, &defaults, local_tracker)?;
@@ -527,7 +529,7 @@ fn offered(
     defaults: &SwitchValues,
     local_tracker: &dyn Fn(&Path) -> Option<bool>,
 ) -> Result<Vec<&'static Migration>> {
-    let declined = load(&paths.herds, herd)?.declined;
+    let declined = load(&*paths.definitions, herd)?.declined;
     let doc = read(&file_of(&paths.herds, herd)?)?;
     Ok(MIGRATIONS
         .iter()

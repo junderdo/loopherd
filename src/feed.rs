@@ -1238,6 +1238,7 @@ mod tests {
             Paths {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
+                definitions: crate::herd::Paths::definitions_at(&self.config.path().join("herds")),
                 herds: self.config.path().join("herds"),
                 home: PathBuf::from("/home/me"),
                 feed_lock: self.config.path().join("feed.lock"),
@@ -2370,6 +2371,7 @@ mod tests {
         let paths = Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
+            definitions: crate::herd::Paths::definitions_at(&config.path().join("herds")),
             herds: config.path().join("herds"),
             home: PathBuf::from("/home/me"),
             feed_lock: config.path().join("feed.lock"),
