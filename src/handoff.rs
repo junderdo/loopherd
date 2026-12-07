@@ -8,9 +8,82 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
-/// `name`'s own directory under `handoffs/`.
+use crate::authority::{Emptied, Handoffs, Stored};
+
+/// The handoffs in a state dir on this machine.
+#[derive(Clone)]
+pub struct FileHandoffs {
+    state: PathBuf,
+}
+
+impl FileHandoffs {
+    pub fn new(state: &Path) -> Self {
+        FileHandoffs {
+            state: state.to_path_buf(),
+        }
+    }
+}
+
+impl Handoffs for FileHandoffs {
+    fn find(&self, name: &str) -> Option<PathBuf> {
+        find(&self.state, name)
+    }
+
+    fn missing(&self, name: &str) -> String {
+        missing(&self.state, name)
+    }
+
+    fn set_aside(&self, name: &str, handoff: &Path) -> Result<SetAside> {
+        set_aside(&self.state, name, handoff)
+    }
+
+    fn stored(&self, name: &str) -> Result<Vec<Stored>> {
+        let mut stored = vec![];
+        for file in files(&self.state, name) {
+            stored.extend(Stored::at(&file)?);
+        }
+        Ok(stored)
+    }
+
+    fn delete(&self, stored: &Stored) -> Result<()> {
+        stored.delete_file()
+    }
+
+    fn refuse_links(&self, names: &[String]) -> Result<()> {
+        let dirs = names.iter().map(|name| dir(&self.state, name));
+        for dir in std::iter::once(root(&self.state)).chain(dirs) {
+            if dir.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                anyhow::bail!("refused: {} is a symlink", dir.display());
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_dir(&self, name: &str, dry_run: bool) -> Result<Emptied> {
+        let dir = dir(&self.state, name);
+        let Some(stored) = Stored::at(&dir)? else {
+            return Ok(Emptied::Absent);
+        };
+        if !dry_run {
+            match fs::remove_dir(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                    return Ok(Emptied::KeptNotEmpty(stored.to_string()));
+                }
+                removed => removed.with_context(|| format!("remove {stored}"))?,
+            }
+        }
+        Ok(Emptied::Removed(stored.to_string()))
+    }
+}
+
+/// The directory every agent's handoffs sit under.
+pub fn root(state: &Path) -> PathBuf {
+    state.join("handoffs")
+}
+
+/// `name`'s own directory under [`root`].
 pub fn dir(state: &Path, name: &str) -> PathBuf {
-    state.join("handoffs").join(name)
+    root(state).join(name)
 }
 
 /// Where `name` writes its handoff.
@@ -33,7 +106,7 @@ pub fn find(state: &Path, name: &str) -> Option<PathBuf> {
 
 /// Why [`find`] gave nothing for `name`, naming a file it skipped as older
 /// than [`prev`] and what to do about it.
-pub fn missing(state: &Path, name: &str) -> String {
+fn missing(state: &Path, name: &str) -> String {
     skipped(state, name)
         .unwrap_or_else(|| format!("{name} has no handoff at {}", path(state, name).display()))
 }
@@ -144,11 +217,11 @@ pub fn files(state: &Path, name: &str) -> [PathBuf; 4] {
 
 /// Where an older release wrote `name`'s handoff, which [`find`] still reads.
 pub fn flat(state: &Path, name: &str) -> PathBuf {
-    state.join("handoffs").join(format!("{name}.md"))
+    root(state).join(format!("{name}.md"))
 }
 
 fn flat_prev(state: &Path, name: &str) -> PathBuf {
-    state.join("handoffs").join(format!("{name}.prev.md"))
+    root(state).join(format!("{name}.prev.md"))
 }
 
 #[cfg(test)]

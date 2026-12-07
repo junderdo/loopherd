@@ -12,7 +12,6 @@ use crate::herd::{AddRequest, Paths, Queue, holds_slot, lead_switches, members, 
 use crate::herdr::Herdr;
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Outcome, Process};
 use crate::lock::Lock;
-use crate::pause;
 use crate::process::{Procs, live};
 use crate::report::{Body, Entry, append};
 use crate::retire::retire_and_close;
@@ -49,6 +48,7 @@ pub struct FeedRequest<'a> {
     pub owner: Process,
     /// Tells whether another feed's recorded process still runs.
     pub procs: &'a dyn Procs,
+    pub paused: &'a dyn crate::authority::Paused,
     /// Where an attended member's reap looks for the shepherd to focus.
     pub shepherd: &'a dyn ShepherdRecord,
     /// The lead a broker runs this feed for, which no pane names.
@@ -92,7 +92,7 @@ pub fn feed(
         herdr.workspaces().context("herdr")?;
     }
     let mut lines = vec![];
-    let reading = pause::read(&paths.paused, &req.herd);
+    let reading = req.paused.read(&req.herd);
     if let Some(pause) = reading.pause() {
         lines.extend(reading.warning(&req.herd));
         let reaped = reap(herdr, ledger, paths, &queue, req, &mut lines)?;
@@ -1208,6 +1208,7 @@ mod tests {
                         after_merge_wait: Duration::from_secs(5),
                         owner: OWNER,
                         procs: &*LIVE,
+                        paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
                         lead: None,
                         sandbox: || Ok(crate::sandbox::Sockets::Blocked),
                     };
@@ -1263,7 +1264,12 @@ mod tests {
         }
 
         fn request(&self, dry_run: bool, pane: Option<&str>) -> FeedRequest<'static> {
-            request_to(self.config.path().join("reports"), dry_run, pane)
+            FeedRequest {
+                paused: Box::leak(Box::new(crate::pause::FilePaused::new(
+                    &self.paths().paused,
+                ))),
+                ..request_to(self.config.path().join("reports"), dry_run, pane)
+            }
         }
 
         /// A herd `prs` whose template `pr` has done and merged checks
@@ -2384,6 +2390,7 @@ mod tests {
             after_merge_wait: Duration::from_secs(5),
             owner: OWNER,
             procs: &*LIVE,
+            paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
         };
@@ -2513,6 +2520,7 @@ mod tests {
             after_merge_wait: Duration::from_secs(5),
             owner: OWNER,
             procs: &*LIVE,
+            paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
             lead: None,
             own_lineage: vec![],
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
@@ -2584,6 +2592,7 @@ mod tests {
             after_merge_wait: Duration::from_secs(5),
             owner: OWNER,
             procs: &*LIVE,
+            paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
         };
@@ -2649,7 +2658,14 @@ mod tests {
     fn pause_herd(setup: &Setup) {
         let at = humantime::parse_rfc3339("2026-11-05T09:00:00Z").unwrap();
         let herds = crate::pause::Herds::One("prs");
-        crate::pause::pause(&setup.paths(), herds, Some("freeze"), at).unwrap();
+        crate::pause::pause(
+            &setup.paths(),
+            &crate::pause::FilePaused::new(&setup.paths().paused),
+            herds,
+            Some("freeze"),
+            at,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -2723,6 +2739,7 @@ mod tests {
             after_merge_wait: Duration::from_secs(5),
             owner: OWNER,
             procs: &*LIVE,
+            paused: &crate::pause::FilePaused::new(&setup.paths().paused),
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
         };
@@ -2780,7 +2797,14 @@ mod tests {
         pause_herd(&setup);
         let herds = crate::pause::Herds::One("prs");
         let reports = setup.config.path().join("reports");
-        crate::pause::resume(&setup.paths(), &ledger, &reports, herds).unwrap();
+        crate::pause::resume(
+            &setup.paths(),
+            &crate::pause::FilePaused::new(&setup.paths().paused),
+            &ledger,
+            &reports,
+            herds,
+        )
+        .unwrap();
 
         let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
 
@@ -3530,6 +3554,7 @@ mod tests {
             after_merge_wait: Duration::from_secs(10),
             owner: OWNER,
             procs: &*LIVE,
+            paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
             lead: None,
             own_lineage: vec![],
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),

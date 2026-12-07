@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::authority::ShepherdRecord;
+use crate::authority::{Paused, ShepherdRecord};
 use crate::context::ShepherdHandoff;
 use crate::feed::{claimable, claimable_count, run_check, run_in_repo, run_source};
 use crate::github::Merges;
@@ -125,6 +125,8 @@ pub struct Request<'a> {
     /// Where a lead's watch finds its herd file for its merged and
     /// claimable checks; `None` runs no checks.
     pub herd_files: Option<&'a Paths>,
+    /// Where the checks and the shepherd's drain read pauses.
+    pub paused: &'a dyn Paused,
     /// How long each check's command may run. The shepherd's watch reads it
     /// only for its unled herds' checks, and warns rather than fails on it.
     pub check_timeout: fn() -> Result<Duration>,
@@ -212,6 +214,7 @@ pub fn watch(
             herd: herd.clone(),
             alerts: MergeAlerts::new(herd, name, created, dir),
             paths,
+            paused: req.paused,
             procs: req.procs,
             timeout: (req.check_timeout)()?,
             fired: Fired::load(dir, name, created)?,
@@ -226,6 +229,7 @@ pub fn watch(
     let mut unled = match (&reader, req.herd_files) {
         (Reader::Shepherd, Some(paths)) => Some(Unled {
             paths,
+            paused: req.paused,
             dir,
             herds: req.herds,
             check_timeout: req.check_timeout,
@@ -608,10 +612,10 @@ fn drained(
     members: &[Member],
     led_members: &[Member],
 ) -> Result<Option<String>> {
-    let Some(paths) = req.herd_files else {
+    if req.herd_files.is_none() {
         return Ok(None);
-    };
-    let paused = |herd: &str| matches!(pause::read(&paths.paused, herd), pause::Reading::Paused(_));
+    }
+    let paused = |herd: &str| matches!(req.paused.read(herd), pause::Reading::Paused(_));
     let entries = ledger.entries()?;
     // A slot-less member is no worker, but while it may still work its events need
     // the watch; an attended one's are the human's, so only a gone not yet printed counts.
@@ -745,6 +749,7 @@ struct Checks<'a> {
     herd: String,
     alerts: MergeAlerts,
     paths: &'a Paths,
+    paused: &'a dyn Paused,
     procs: &'a dyn Procs,
     timeout: Duration,
     fired: Fired,
@@ -823,7 +828,7 @@ impl Checks<'_> {
             }
         }
         // Read last, so a pause during the member checks counts.
-        let reading = pause::read(&self.paths.paused, &self.herd);
+        let reading = self.paused.read(&self.herd);
         let warning = reading.warning(&self.herd);
         warn_once(&mut self.unreadable_pause, warning, warn);
         let paused = reading.pause().is_some();
@@ -952,6 +957,7 @@ const NO_WORKERS: &str = "no workers open";
 /// and whether it is out of work.
 struct Unled<'a> {
     paths: &'a Paths,
+    paused: &'a dyn Paused,
     /// Where the leads' fired files are.
     dir: &'a Path,
     /// Only these herds; empty is every herd.
@@ -1023,7 +1029,7 @@ impl Unled<'_> {
         };
         let mut events = vec![];
         for (herd, idle, attended) in unled {
-            let paused = pause::read(&self.paths.paused, &herd).pause().is_some();
+            let paused = self.paused.read(&herd).pause().is_some();
             if paused && !attended {
                 continue;
             }
@@ -2051,6 +2057,7 @@ mod tests {
         own_pane: None,
         own_socket: None,
         herd_files: None,
+        paused: &crate::authority::Unpaused,
         check_timeout: || bail!("no check timeout in this test"),
         shepherd_handoff: None,
         notify_own: None,
@@ -2456,6 +2463,7 @@ mod tests {
         own_pane: None,
         own_socket: None,
         herd_files: None,
+        paused: &crate::authority::Unpaused,
         check_timeout: || bail!("no check timeout in this test"),
         shepherd_handoff: None,
         notify_own: None,
@@ -4260,6 +4268,7 @@ mod tests {
         config: tempfile::TempDir,
         repo: tempfile::TempDir,
         paths: crate::herd::Paths,
+        paused: crate::pause::FilePaused,
         ledger: MemLedger,
         herdr: FakeHerdr,
         broker: Option<Lock>,
@@ -4304,6 +4313,7 @@ mod tests {
             Checked {
                 config,
                 repo,
+                paused: crate::pause::FilePaused::new(&paths.paused),
                 paths,
                 ledger,
                 herdr,
@@ -4324,6 +4334,7 @@ mod tests {
         fn request(&self, pane: &'static str) -> Request<'_> {
             Request {
                 herd_files: Some(&self.paths),
+                paused: &self.paused,
                 check_timeout: || Ok(Duration::from_secs(5)),
                 ..from_pane(pane)
             }
@@ -5439,13 +5450,27 @@ mod tests {
     impl Checked {
         fn pause(&self) {
             let herds = crate::pause::Herds::One("cards");
-            crate::pause::pause(&self.paths, herds, None, SystemTime::now()).unwrap();
+            crate::pause::pause(
+                &self.paths,
+                &crate::pause::FilePaused::new(&self.paths.paused),
+                herds,
+                None,
+                SystemTime::now(),
+            )
+            .unwrap();
         }
 
         fn resume(&self) {
             let herds = crate::pause::Herds::One("cards");
             let reports = self.config.path().join("reports");
-            crate::pause::resume(&self.paths, &self.ledger, &reports, herds).unwrap();
+            crate::pause::resume(
+                &self.paths,
+                &crate::pause::FilePaused::new(&self.paths.paused),
+                &self.ledger,
+                &reports,
+                herds,
+            )
+            .unwrap();
         }
     }
 
@@ -6094,6 +6119,7 @@ mod tests {
         fn shepherd_request(&self) -> Request<'_> {
             Request {
                 herd_files: Some(&self.paths),
+                paused: &self.paused,
                 check_timeout: || Ok(Duration::from_secs(5)),
                 ..ONCE
             }
@@ -6660,6 +6686,7 @@ mod tests {
         let req = Request {
             timeout: Some(Duration::from_secs(10)),
             herd_files: Some(&world.paths),
+            paused: &crate::pause::FilePaused::new(&world.paths.paused),
             ..EVERY
         };
         assert_eq!(
@@ -6679,6 +6706,7 @@ mod tests {
             let req = Request {
                 timeout,
                 herd_files: Some(&self.paths),
+                paused: &self.paused,
                 ..EVERY
             };
             let mut clock = steps(step);

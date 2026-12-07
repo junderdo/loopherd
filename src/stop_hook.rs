@@ -1088,6 +1088,8 @@ mod tests {
                 input.as_bytes(),
                 &crate::context::fixed_limit(100),
                 &state,
+                &crate::handoff::FileHandoffs::new(&state),
+                &state,
                 &|_| Ok(()),
             )
         };
@@ -1150,6 +1152,8 @@ mod tests {
                 m,
                 input.as_bytes(),
                 &crate::context::fixed_limit(100),
+                &state,
+                &crate::handoff::FileHandoffs::new(&state),
                 &state,
                 &|_| Ok(()),
             )
