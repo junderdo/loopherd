@@ -174,8 +174,8 @@ impl EmbeddedAuthority {
         self.mailboxes.reports_dir()
     }
 
-    /// The state dir, for a path handed to another process: a written
-    /// handoff, the view's split pane. A test caps its callers.
+    /// The state dir, for a path printed, deleted or handed to another
+    /// process, such as a written handoff or the view's split pane. A test caps its callers.
     pub fn local_paths(&self) -> &Path {
         self.shepherd.state()
     }
@@ -694,8 +694,8 @@ mod tests {
         assert!(paused.all().unwrap().is_empty());
     }
 
-    /// The paths a process hands to another, which an authority off this
-    /// machine can't serve; any new caller must be added here on purpose.
+    /// The paths a process prints, deletes or hands to another, which an
+    /// authority off this machine can't serve; any new caller must be added here on purpose.
     const LOCAL_PATHS_CALLERS: &[(&str, &str)] = &[
         // The handoff writer.
         ("main.rs", "run_handoff"),

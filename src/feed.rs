@@ -36,7 +36,7 @@ pub struct FeedRequest<'a> {
     pub own_lineage: Vec<Process>,
     /// `$HERDR_SOCKET_PATH`: which herdr `own_pane` is in.
     pub own_socket: Option<PathBuf>,
-    /// Where members' mailboxes live, for after_merge's notes.
+    /// Where members' mailboxes live, for after_merge's notes and spawn warnings.
     pub mailboxes: Mailboxes,
     /// Where Claude keeps transcripts, to record a retired member's tokens.
     pub claude_dir: Option<PathBuf>,

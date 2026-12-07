@@ -255,14 +255,14 @@ pub fn report(
 
 const DIR: &str = "reports";
 
-/// The members' mailboxes and the cursors that read them: one directory,
-/// `reports` under the state dir.
+/// The members' mailboxes and the cursors that read them, in one directory.
 #[derive(Clone, Debug)]
 pub struct Mailboxes {
     dir: PathBuf,
 }
 
 impl Mailboxes {
+    /// The mailboxes under `reports` in the state dir.
     pub fn in_state(state: &Path) -> Mailboxes {
         Mailboxes::at(&local::dir(state))
     }

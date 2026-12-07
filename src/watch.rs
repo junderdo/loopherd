@@ -179,7 +179,7 @@ impl Wake {
 /// Polls until a member needs the shepherd and returns what woke it; `None`
 /// when `req.timeout` passes first. Calls `warn` as herdr becomes unreadable
 /// and for each bad mailbox line. Refuses to run beside another watch on
-/// `dir`.
+/// the mailboxes' directory.
 pub fn watch(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
