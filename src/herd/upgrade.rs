@@ -357,9 +357,10 @@ fn lead_prompt(herd: &Herd, anchored: &'static Anchored) -> State {
             let Some(file) = file.as_str() else {
                 return State::Current;
             };
-            let path = herd.paths.herds.join(expand_home(file, &herd.paths.home));
+            let file = expand_home(file, &herd.paths.home);
+            let path = herd.paths.definitions.prompt_location(&file);
             // An unreadable prompt fails the herd's checks, which say so.
-            let Ok(text) = fs::read_to_string(&path) else {
+            let Ok(text) = herd.paths.definitions.read_prompt(&file) else {
                 return State::Current;
             };
             match anchored.place(&text) {
@@ -530,7 +531,12 @@ fn offered(
     local_tracker: &dyn Fn(&Path) -> Option<bool>,
 ) -> Result<Vec<&'static Migration>> {
     let declined = load(&*paths.definitions, herd)?.declined;
-    let doc = read(&file_of(&paths.herds, herd)?)?;
+    let file = paths.definitions.location(herd)?;
+    let doc: DocumentMut = paths
+        .definitions
+        .read(herd)?
+        .parse()
+        .with_context(|| file.display().to_string())?;
     Ok(MIGRATIONS
         .iter()
         .filter(|m| !declined.iter().any(|id| id == m.id))
@@ -1350,9 +1356,12 @@ merge = false # the human merges
         )
         .unwrap();
         let missing = upgraded(&paths, Some("nope")).unwrap_err();
-        assert!(
-            format!("{missing:#}").starts_with("nope: invalid nope.toml: "),
-            "{missing:#}"
+        assert_eq!(
+            format!("{missing:#}"),
+            format!(
+                "nope: invalid nope.toml: {}",
+                std::io::Error::from_raw_os_error(2)
+            )
         );
         let invalid = upgraded(&paths, Some("b")).unwrap_err();
         assert!(

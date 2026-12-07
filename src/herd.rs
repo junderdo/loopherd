@@ -1292,6 +1292,8 @@ fn checked(herd: &str, paths: &Paths) -> std::result::Result<HerdFile, String> {
     let file = herds.location(herd).map_err(|e| format!("{e:#}"))?;
     herds
         .read(herd)
+        // The store's read names the file; this message names it already.
+        .map_err(|e| anyhow::anyhow!("{}", e.root_cause()))
         .and_then(|text| check(herd, &text, paths, Fix::Commands))
         .map_err(|e| {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
