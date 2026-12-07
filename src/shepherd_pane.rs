@@ -2,13 +2,15 @@
 //! else a new one split off the view's on the side `view.layout` picks.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 
 use crate::authority::ShepherdRecord;
 use crate::context::SHEPHERD;
-use crate::herdr::{DockStep, Herdr, Side, dock, wait_for_shell_prompt};
+use crate::herdr::{
+    AgentStatus, DockStep, Herdr, Side, StartOutcome, WaitOutcome, dock, wait_for_shell_prompt,
+};
 use crate::process::{self, Procs};
 use crate::shepherd_resume::Place;
 use crate::view_pane::{self, Layout};
@@ -19,6 +21,8 @@ pub enum Summoned {
     Started(String),
     /// Started in the pane, which then couldn't be focused, for the reason given.
     Unfocused(String, String),
+    /// Started in the pane, which got no start prompt, for the reason given.
+    Unprompted(String, String),
     /// The recorded shepherd's Claude still runs, but not in a pane of this
     /// herdr that the view can focus, so nothing starts.
     Elsewhere(Place),
@@ -122,13 +126,21 @@ fn start_beside(
         &view.cwd,
         &env,
     )?;
-    if let Err(e) = start_in(herdr, shepherd, &pane) {
-        let _ = herdr.close_pane(&pane);
-        return Err(e);
-    }
-    match herdr.focus(&pane) {
-        Ok(()) => Ok(Summoned::Started(pane)),
-        Err(e) => Ok(Summoned::Unfocused(pane, format!("{e:#}"))),
+    let unprompted = match start_in(herdr, shepherd, &pane) {
+        Ok(unprompted) => unprompted,
+        Err(e) => {
+            let _ = herdr.close_pane(&pane);
+            return Err(e);
+        }
+    };
+    match (herdr.focus(&pane), unprompted) {
+        (Ok(()), None) => Ok(Summoned::Started(pane)),
+        (Ok(()), Some(why)) => Ok(Summoned::Unprompted(pane, why)),
+        (Err(e), None) => Ok(Summoned::Unfocused(pane, format!("{e:#}"))),
+        (Err(e), Some(why)) => Ok(Summoned::Unprompted(
+            pane,
+            format!("{why}; focus failed: {e:#}"),
+        )),
     }
 }
 
@@ -210,22 +222,68 @@ fn left_in(herdr: &dyn Herdr, pane: &str, view_tab: &str) -> Option<String> {
     ))
 }
 
-/// Starts the shepherd in `pane`, giving the handoff back when the start fails.
-fn start_in(herdr: &dyn Herdr, shepherd: &dyn ShepherdRecord, pane: &str) -> Result<()> {
+/// Starts the shepherd in `pane`, then prompts it once herdr sees it idle:
+/// a Claude given its prompt at launch isn't idle until that turn ends, so
+/// the start would time out. `Some` says why a started shepherd got no prompt;
+/// the handoff is given back then, and when the start fails.
+fn start_in(
+    herdr: &dyn Herdr,
+    shepherd: &dyn ShepherdRecord,
+    pane: &str,
+) -> Result<Option<String>> {
     wait_for_shell_prompt(herdr, pane, SHELL_TIMEOUT, SHELL_POLL)?;
     let resume = shepherd.new_resume(herdr.socket().as_deref())?;
     let prompt = resume
         .as_ref()
         .map_or(START_PROMPT, |r| &r.prompt)
         .to_string();
-    // A blocked start waits on a dialog in the pane, which focusing shows.
-    let Err(e) = herdr.start_claude(SHEPHERD, pane, START_TIMEOUT, &[prompt]) else {
-        return Ok(());
+    let deadline = Instant::now() + START_TIMEOUT;
+    let prompted = match herdr.start_claude(SHEPHERD, pane, START_TIMEOUT, &[]) {
+        Ok(StartOutcome::Ready(_)) => herdr.prompt(SHEPHERD, &prompt).map(|()| None),
+        Ok(StartOutcome::Blocked) => Ok(prompt_once_unblocked(herdr, pane, &prompt, deadline)),
+        Err(e) => Err(e),
     };
-    match resume.map(|r| shepherd.undo_resume(r)).transpose() {
-        Ok(_) => Err(e),
-        Err(undo) => Err(e.context(format!("and the handoff wasn't given back: {undo:#}"))),
+    if let Ok(None) = prompted {
+        return Ok(None);
     }
+    let undone = resume.map(|r| shepherd.undo_resume(r)).transpose();
+    match (prompted, undone) {
+        (Ok(why), Ok(_)) => Ok(why),
+        (Ok(why), Err(undo)) => {
+            Ok(why.map(|why| format!("{why}, and the handoff wasn't given back: {undo:#}")))
+        }
+        (Err(e), Ok(_)) => Err(e),
+        (Err(e), Err(undo)) => {
+            Err(e.context(format!("and the handoff wasn't given back: {undo:#}")))
+        }
+    }
+}
+
+/// Shows the dialog a blocked start waits on, and prompts the shepherd if the
+/// human clears it before `deadline`; `Some` says why it got no prompt. The
+/// pane stays either way: the human may be answering in it.
+fn prompt_once_unblocked(
+    herdr: &dyn Herdr,
+    pane: &str,
+    prompt: &str,
+    deadline: Instant,
+) -> Option<String> {
+    let _ = herdr.focus(pane);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let unprompted = match herdr.wait(SHEPHERD, &[AgentStatus::Idle], remaining) {
+        Ok(WaitOutcome::Reached) => match herdr.prompt(SHEPHERD, prompt) {
+            Ok(()) => return None,
+            Err(e) => format!("its prompt failed after a dialog: {e:#}"),
+        },
+        Ok(WaitOutcome::TimedOut) => format!(
+            "it still waited on a dialog after {}s",
+            START_TIMEOUT.as_secs()
+        ),
+        Err(e) => format!("waiting on its dialog failed: {e:#}"),
+    };
+    Some(format!(
+        "{unprompted}, so it got no prompt; tell it to run `loopherd --skill`"
+    ))
 }
 
 #[cfg(test)]
@@ -298,8 +356,8 @@ mod tests {
             Layout::Stacked,
         )
         .unwrap();
-        let [started] = herdr.started().try_into().unwrap();
-        let [prompt] = started.args.try_into().unwrap();
+        let [(name, prompt)] = herdr.prompts().try_into().unwrap();
+        assert_eq!(name, "shepherd");
         prompt
     }
 
@@ -400,7 +458,8 @@ mod tests {
             (started.name.as_str(), started.pane_id.as_str()),
             ("shepherd", pane.as_str())
         );
-        let [prompt] = started.args.try_into().unwrap();
+        assert!(started.args.is_empty(), "{:?}", started.args);
+        let [(_, prompt)] = herdr.prompts().try_into().unwrap();
         assert!(prompt.contains("`loopherd --skill`"), "{prompt}");
         assert!(prompt.contains("Shepherd section"), "{prompt}");
         assert_eq!(herdr.focused(), vec![pane.clone()]);
@@ -691,6 +750,165 @@ mod tests {
         let error = format!("{:#}", failed.unwrap_err());
         assert!(error.contains("process-info failed"), "{error}");
         assert!(herdr.splits().is_empty() && herdr.started().is_empty());
+    }
+
+    #[test]
+    fn a_shepherd_still_busy_with_its_prompt_keeps_its_pane() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "main")]);
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(summoned, Summoned::Started(split.pane.clone()));
+        assert!(herdr.has_pane(&split.pane));
+        let [started] = herdr.started().try_into().unwrap();
+        assert!(started.args.is_empty(), "{:?}", started.args);
+        let [(_, prompt)] = herdr.prompts().try_into().unwrap();
+        assert!(prompt.contains("Shepherd section"), "{prompt}");
+        assert_eq!(
+            herdr.agent("shepherd").unwrap().status,
+            AgentStatus::Working
+        );
+    }
+
+    #[test]
+    fn a_start_blocked_on_a_dialog_is_focused_and_prompted_once_the_dialog_clears() {
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.startup = Startup::BlockedThenIdle;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(summoned, Summoned::Started(split.pane.clone()));
+        assert_eq!(
+            herdr.focused(),
+            vec![split.pane.clone(), split.pane.clone()]
+        );
+        let [(_, prompt)] = herdr.prompts().try_into().unwrap();
+        assert!(prompt.contains("Shepherd section"), "{prompt}");
+    }
+
+    #[test]
+    fn a_start_still_blocked_at_its_timeout_keeps_its_pane_unprompted_and_gives_back_the_handoff() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.startup = Startup::BlockedForever;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        let Summoned::Unprompted(pane, why) = summoned else {
+            panic!("{summoned:?}");
+        };
+        assert_eq!(pane, split.pane);
+        assert!(why.contains("dialog"), "{why}");
+        assert!(herdr.has_pane(&split.pane));
+        assert_eq!(
+            herdr.focused(),
+            vec![split.pane.clone(), split.pane.clone()]
+        );
+        assert!(herdr.prompts().is_empty());
+        assert!(handoff.exists());
+    }
+
+    #[test]
+    fn a_prompt_refused_after_a_dialog_keeps_the_pane_unprompted() {
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.startup = Startup::BlockedThenIdle;
+        herdr.fail_prompt = true;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        let Summoned::Unprompted(pane, why) = summoned else {
+            panic!("{summoned:?}");
+        };
+        assert_eq!(pane, split.pane);
+        assert!(why.contains("prompt refused"), "{why}");
+        assert!(herdr.has_pane(&split.pane));
+    }
+
+    #[test]
+    fn a_start_that_times_out_closes_its_pane_and_gives_back_the_handoff() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.startup = Startup::Hangs;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let failed = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        );
+
+        assert!(failed.is_err());
+        let [split] = herdr.splits().try_into().unwrap();
+        assert!(!herdr.has_pane(&split.pane));
+        assert!(handoff.exists());
+    }
+
+    #[test]
+    fn a_refused_prompt_closes_the_pane_and_gives_back_the_handoff() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.fail_prompt = true;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let failed = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        );
+
+        assert!(failed.is_err());
+        let [split] = herdr.splits().try_into().unwrap();
+        assert!(!herdr.has_pane(&split.pane));
+        assert!(handoff.exists());
     }
 
     #[test]
