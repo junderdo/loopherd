@@ -249,8 +249,8 @@ fn member_files(records: &Records, names: &[String], mailboxes: bool) -> Result<
     for name in names {
         if mailboxes {
             let reports = records.reports;
-            files.push(Doomed::File(report::mailbox_path(reports, name)));
-            files.push(Doomed::File(report::flat_mailbox_path(reports, name)));
+            files.push(Doomed::File(report::local::mailbox(reports, name)));
+            files.push(Doomed::File(report::local::flat_mailbox(reports, name)));
         }
         let handoffs = records.handoffs.stored(name)?;
         files.extend(handoffs.into_iter().map(Doomed::Handoff));
@@ -263,7 +263,7 @@ fn mailbox_dirs(records: &Records, names: &[String], mailboxes: bool) -> Vec<Pat
     names
         .iter()
         .filter(|_| mailboxes)
-        .map(|n| records.reports.join(n))
+        .map(|n| report::local::mailbox_dir(records.reports, n))
         .collect()
 }
 
@@ -814,7 +814,12 @@ mod tests {
             now: std::time::SystemTime::now(),
             claude_dir: None,
         };
-        let (herds, _) = crate::stats::stats(&s.ledger, &s.path("state/reports"), &query).unwrap();
+        let (herds, _) = crate::stats::stats(
+            &s.ledger,
+            &crate::report::Mailboxes::at(&s.path("state/reports")),
+            &query,
+        )
+        .unwrap();
         herds
             .into_iter()
             .map(|h| (h.herd, h.retired.into_iter().map(|r| r.started).collect()))

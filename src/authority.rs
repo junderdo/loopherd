@@ -11,12 +11,14 @@ use crate::brief_lock::FileLocks;
 use crate::handoff::{FileHandoffs, SetAside};
 use crate::ledger::{FileLedger, Ledger, Process};
 use crate::pause::{FilePaused, Reading};
+use crate::report::Mailboxes;
 use crate::shepherd_resume::{FileShepherd, NewResume, Place, Recorded};
 
 pub trait Authority {
     fn ledger(&self) -> &dyn Ledger;
     fn ledger_mut(&mut self) -> &mut dyn Ledger;
     fn shepherd(&self) -> &dyn ShepherdRecord;
+    fn mailboxes(&self) -> &Mailboxes;
     fn handoffs(&self) -> &dyn Handoffs;
     fn paused(&self) -> &dyn Paused;
     fn locks(&self) -> &dyn Locks;
@@ -175,6 +177,7 @@ impl dyn ShepherdRecord + '_ {
 pub struct EmbeddedAuthority {
     ledger: FileLedger,
     shepherd: FileShepherd,
+    mailboxes: Mailboxes,
     handoffs: FileHandoffs,
     paused: FilePaused,
     locks: FileLocks,
@@ -189,6 +192,7 @@ impl EmbeddedAuthority {
         EmbeddedAuthority {
             ledger: FileLedger::new(state.join("ledger.json")),
             shepherd: FileShepherd::new(state),
+            mailboxes: Mailboxes::in_state(state),
             handoffs: FileHandoffs::new(state),
             paused: FilePaused::new(&crate::pause::dir_in(state)),
             locks: FileLocks::new(state),
@@ -200,13 +204,14 @@ impl EmbeddedAuthority {
         self.shepherd.state()
     }
 
-    /// The members' mailboxes, which are not yet behind the authority.
-    pub fn reports_dir(&self) -> PathBuf {
-        self.state_dir().join("reports")
+    /// The sidecar marks and locks beside the mailboxes, not yet behind
+    /// the authority.
+    pub fn reports_dir(&self) -> &Path {
+        self.mailboxes.reports_dir()
     }
 
-    /// The state dir, for a path handed to another process: a written
-    /// handoff, the view's split pane. A test caps its callers.
+    /// The state dir, for a path printed, deleted or handed to another
+    /// process, such as a written handoff or the view's split pane. A test caps its callers.
     pub fn local_paths(&self) -> &Path {
         self.shepherd.state()
     }
@@ -225,6 +230,10 @@ impl Authority for EmbeddedAuthority {
         &self.shepherd
     }
 
+    fn mailboxes(&self) -> &Mailboxes {
+        &self.mailboxes
+    }
+
     fn handoffs(&self) -> &dyn Handoffs {
         &self.handoffs
     }
@@ -239,30 +248,29 @@ impl Authority for EmbeddedAuthority {
 }
 
 /// A test's ledger, the in-memory one by default, an in-memory shepherd
-/// record and handoffs that never see a handoff, so nothing resumes, and
-/// pauses, in memory unless a test gives a temp dir's.
+/// record and handoffs that never see a handoff, so nothing resumes, pauses,
+/// in memory unless a test gives a temp dir's, and mailboxes in a temp dir of
+/// its own.
 #[cfg(test)]
 #[derive(Clone)]
 pub struct MemAuthority<L = crate::ledger::MemLedger> {
     pub ledger: L,
     pub shepherd: std::sync::Arc<MemShepherd>,
+    pub mailboxes: Mailboxes,
+    _reports: std::sync::Arc<tempfile::TempDir>,
     pub paused: std::sync::Arc<dyn Paused + Send>,
     pub locks: std::sync::Arc<MemLocks>,
 }
 
 #[cfg(test)]
-impl<L: Ledger + Default> Default for MemAuthority<L> {
-    fn default() -> Self {
-        Self::new(L::default())
-    }
-}
-
-#[cfg(test)]
 impl<L: Ledger> MemAuthority<L> {
     pub fn new(ledger: L) -> Self {
+        let reports = tempfile::tempdir().unwrap();
         MemAuthority {
             ledger,
             shepherd: Default::default(),
+            mailboxes: Mailboxes::at(reports.path()),
+            _reports: std::sync::Arc::new(reports),
             paused: std::sync::Arc::new(MemPaused::default()),
             locks: Default::default(),
         }
@@ -278,6 +286,22 @@ impl<L: Ledger> MemAuthority<L> {
 }
 
 #[cfg(test)]
+impl<L> MemAuthority<L> {
+    /// Keeps the mailboxes in `dir`, which the test owns.
+    pub fn with_mailboxes(mut self, dir: &Path) -> Self {
+        self.mailboxes = Mailboxes::at(dir);
+        self
+    }
+}
+
+#[cfg(test)]
+impl<L: Ledger + Default> Default for MemAuthority<L> {
+    fn default() -> Self {
+        MemAuthority::new(L::default())
+    }
+}
+
+#[cfg(test)]
 impl<L: Ledger> Authority for MemAuthority<L> {
     fn ledger(&self) -> &dyn Ledger {
         &self.ledger
@@ -289,6 +313,10 @@ impl<L: Ledger> Authority for MemAuthority<L> {
 
     fn shepherd(&self) -> &dyn ShepherdRecord {
         &*self.shepherd
+    }
+
+    fn mailboxes(&self) -> &Mailboxes {
+        &self.mailboxes
     }
 
     fn handoffs(&self) -> &dyn Handoffs {
@@ -577,6 +605,7 @@ mod tests {
 
     use super::*;
     use crate::ledger::AgentRecord;
+    use crate::report::{Body, Entry};
 
     fn place() -> Place {
         Place {
@@ -654,6 +683,75 @@ mod tests {
             .unwrap();
 
         assert_eq!(shepherd.update(&place(), |r| r.used).unwrap(), Some(false));
+    }
+
+    fn note(at: &str, text: &str) -> Entry {
+        let at = humantime::parse_rfc3339(at).unwrap();
+        Entry::new(at, Body::Note { text: text.into() })
+    }
+
+    #[test]
+    fn the_mailboxes_are_under_reports_in_the_state_dir_an_older_flat_file_read_first() {
+        let state = tempfile::tempdir().unwrap();
+        let reports = state.path().join("reports");
+        fs::create_dir(&reports).unwrap();
+        let flat = serde_json::to_string(&note("2026-12-05T10:00:00Z", "flat")).unwrap();
+        fs::write(reports.join("lh-1.jsonl"), flat + "\n").unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+
+        let mailboxes = authority.mailboxes();
+        mailboxes
+            .append("lh-1", &note("2026-12-05T11:00:00Z", "new"))
+            .unwrap();
+
+        assert!(reports.join("lh-1/mailbox.jsonl").is_file());
+        let (entries, _) = mailboxes.history("lh-1").unwrap();
+        let texts: Vec<_> = entries
+            .iter()
+            .map(|e| match &e.body {
+                Body::Note { text } => text.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(texts, ["flat", "new"]);
+    }
+
+    /// Text naming a mailbox's or its cursors' files, or building the store
+    /// from a path, which only the embedded modules may hold.
+    const MAILBOX_FILES: &[&str] = &[
+        "mailbox.jsonl",
+        "\".cursor",
+        ".watch-cursor",
+        "Mailboxes::at(",
+        "Mailboxes::in_state(",
+    ];
+
+    /// The embedded modules: the store itself, and the file ledger, which
+    /// marks a member's start in its mailbox.
+    const MAILBOX_MODULES: &[&str] = &["authority.rs", "report.rs", "ledger.rs"];
+
+    #[test]
+    fn only_the_embedded_modules_name_mailbox_files() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut strays = vec![];
+        for path in rust_files(&src) {
+            let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
+            if MAILBOX_MODULES.contains(&file) {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                if line.trim_start() == "mod tests {" {
+                    break;
+                }
+                if !line.trim_start().starts_with("//")
+                    && MAILBOX_FILES.iter().any(|name| line.contains(name))
+                {
+                    strays.push(format!("{file}: {}", line.trim()));
+                }
+            }
+        }
+        assert_eq!(strays, Vec::<String>::new());
     }
 
     #[test]
@@ -753,8 +851,8 @@ mod tests {
         assert!(!locks.feeding().unwrap());
     }
 
-    /// The paths a process hands to another, which an authority off this
-    /// machine can't serve; any new caller must be added here on purpose.
+    /// The paths a process prints, deletes or hands to another, which an
+    /// authority off this machine can't serve; any new caller must be added here on purpose.
     const LOCAL_PATHS_CALLERS: &[(&str, &str)] = &[
         // The handoff writer.
         ("main.rs", "run_handoff"),
@@ -762,8 +860,13 @@ mod tests {
         ("main.rs", "run_stop_hook"),
         // The shepherd's restart waiter, which pastes its handoff's path.
         ("main.rs", "run_shepherd_wait"),
-        // The view's split pane, pinned to this state dir.
+        // The view's split pane, pinned to this state dir, and the mailbox
+        // paths its warnings print.
         ("main.rs", "run_view"),
+        // The mailbox paths doctor's fixes print.
+        ("doctor.rs", "state_checks"),
+        // The mailbox and handoff files herd remove deletes and prints.
+        ("main.rs", "run_herd"),
     ];
 
     #[test]

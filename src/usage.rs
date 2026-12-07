@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::continuation::transcript_of;
 use crate::ledger::AgentRecord;
-use crate::report::{self, Body, Entry};
+use crate::report::{Body, Entry, Mailboxes};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
@@ -52,7 +52,7 @@ pub fn total(usage: &Usage) -> Tokens {
 /// entry, unless its run has one; a warning line when that fails. Leads, and
 /// workers with no transcript left, get none.
 pub fn record_at_retire(
-    mailboxes: &Path,
+    mailboxes: &Mailboxes,
     claude_dir: Option<&Path>,
     member: &AgentRecord,
     now: SystemTime,
@@ -65,7 +65,7 @@ pub fn record_at_retire(
 }
 
 fn record(
-    mailboxes: &Path,
+    mailboxes: &Mailboxes,
     claude_dir: &Path,
     member: &AgentRecord,
     now: SystemTime,
@@ -73,7 +73,7 @@ fn record(
     let created = parse_time(&member.created);
     // A reused name's mailbox still holds its earlier run's entries.
     let in_run = |e: &&Entry| created.is_none_or(|c| parse_time(&e.at).is_some_and(|at| at >= c));
-    let (entries, _) = report::history(mailboxes, &member.name)?;
+    let (entries, _) = mailboxes.history(&member.name)?;
     let run = sessions(entries.iter().filter(in_run), member.session_id.as_deref());
     let Some(models) = of_sessions(claude_dir, &run, &Window::default()) else {
         return Ok(());
@@ -85,7 +85,7 @@ fn record(
         .and_then(parse_time)
         .unwrap_or(now);
     let entry = Entry::new(at, Body::Usage { models });
-    report::append_unless(mailboxes, &member.name, &entry, |entries| {
+    mailboxes.append_unless(&member.name, &entry, |entries| {
         entries
             .iter()
             .filter(in_run)

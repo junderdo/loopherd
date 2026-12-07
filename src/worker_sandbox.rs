@@ -11,7 +11,7 @@ use crate::handoff;
 use crate::herd::{self, Paths};
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Ledger};
-use crate::report::{self, Body, Entry};
+use crate::report::{Body, Entry, Mailboxes};
 use crate::sandbox::{
     ALLOWED_ARGS, Sockets, Unavailable, UnixSockets, confine_credentials, disallowed_warning,
     edit_rule, entries_but, file_rule, launch_flag_refusal, launch_flags_in, loosened_warning,
@@ -585,6 +585,7 @@ pub fn configured_arg_findings(paths: &Paths, herd: &str) -> Result<ArgFindings>
 pub fn spawn(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
+    mailboxes: &Mailboxes,
     paths: &Paths,
     req: &SpawnRequest,
     inherited_workspace: Option<&str>,
@@ -663,7 +664,6 @@ pub fn spawn(
             *warning += &format!("; not flagged in the ledger: {e:#}");
         }
     }
-    let mailboxes = paths.state_dir().join("reports");
     for warning in &mut warnings {
         let note = Entry::new(
             SystemTime::now(),
@@ -671,7 +671,7 @@ pub fn spawn(
                 text: warning.clone(),
             },
         );
-        if let Err(e) = report::append(&mailboxes, &req.name, &note) {
+        if let Err(e) = mailboxes.append(&req.name, &note) {
             *warning += &format!("; not noted in its mailbox: {e:#}");
         }
     }

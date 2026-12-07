@@ -13,7 +13,7 @@ use crate::herdr::Herdr;
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Outcome, Process};
 
 use crate::process::{Procs, live};
-use crate::report::{Body, Entry, append};
+use crate::report::{Body, Entry, Mailboxes};
 use crate::retire::retire_and_close;
 use crate::sandbox::{self, Guard};
 use crate::shell::run_within;
@@ -36,8 +36,8 @@ pub struct FeedRequest<'a> {
     pub own_lineage: Vec<Process>,
     /// `$HERDR_SOCKET_PATH`: which herdr `own_pane` is in.
     pub own_socket: Option<PathBuf>,
-    /// Where members' mailboxes live, for after_merge's notes.
-    pub mailboxes: PathBuf,
+    /// Where members' mailboxes live, for after_merge's notes and spawn warnings.
+    pub mailboxes: Mailboxes,
     /// Where Claude keeps transcripts, to record a retired member's tokens.
     pub claude_dir: Option<PathBuf>,
     /// How long each after_merge command may run.
@@ -208,6 +208,7 @@ pub fn feed(
         let started = crate::worker_sandbox::spawn(
             herdr,
             ledger,
+            &req.mailboxes,
             paths,
             &spawn_req,
             inherited_workspace,
@@ -796,7 +797,7 @@ fn set_after_merge(ledger: &mut dyn Ledger, name: &str, state: AfterMerge) -> Re
 /// Appends `text` to `name`'s mailbox as a note, warning in `lines` if it can't.
 fn note(req: &FeedRequest, name: &str, text: &str, lines: &mut Vec<String>) {
     let entry = Entry::new(SystemTime::now(), Body::Note { text: text.into() });
-    if let Err(e) = append(&req.mailboxes, name, &entry) {
+    if let Err(e) = req.mailboxes.append(name, &entry) {
         lines.push(format!("warning: note to {name}'s mailbox: {e:#}"));
     }
 }
@@ -1195,7 +1196,7 @@ mod tests {
                         own_pane: None,
                         own_lineage: vec![],
                         own_socket: None,
-                        mailboxes: PathBuf::from("/nonexistent/reports"),
+                        mailboxes: Mailboxes::at(&PathBuf::from("/nonexistent/reports")),
                         claude_dir: None,
                         after_merge_timeout: Duration::from_secs(5),
                         after_merge_wait: Duration::from_secs(5),
@@ -1457,7 +1458,8 @@ mod tests {
             now: SystemTime::now(),
             claude_dir: None,
         };
-        let (herds, _) = crate::stats::stats(&ledger, reports.path(), &query).unwrap();
+        let (herds, _) =
+            crate::stats::stats(&ledger, &Mailboxes::at(reports.path()), &query).unwrap();
         let earlier: Vec<_> = herds[0]
             .retired
             .iter()
@@ -1913,8 +1915,9 @@ mod tests {
             ledger.0["zpr-1"].unsandboxed.as_deref(),
             Some("it has no worktree of its own, and its sandbox won't open the main checkout")
         );
-        let (mailbox, _) =
-            crate::report::history(&setup.config.path().join("reports"), "zpr-1").unwrap();
+        let (mailbox, _) = Mailboxes::at(&setup.config.path().join("reports"))
+            .history("zpr-1")
+            .unwrap();
         assert!(
             mailbox.iter().any(|e| e.body
                 == crate::report::Body::Note {
@@ -2378,7 +2381,7 @@ mod tests {
             own_pane: None,
             own_lineage: vec![],
             own_socket: None,
-            mailboxes: config.path().join("reports"),
+            mailboxes: Mailboxes::at(&config.path().join("reports")),
             claude_dir: None,
             after_merge_timeout: Duration::from_secs(5),
             after_merge_wait: Duration::from_secs(5),
@@ -2486,7 +2489,8 @@ mod tests {
         let fed = feed(&herdr(), &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
 
         assert!(ledger.0["zpr-1"].retired, "{:?}", fed.lines);
-        let mailbox = fs::read_to_string(req.mailboxes.join("zpr-1/mailbox.jsonl")).unwrap();
+        let mailbox =
+            fs::read_to_string(req.mailboxes.reports_dir().join("zpr-1/mailbox.jsonl")).unwrap();
         let entry: serde_json::Value = serde_json::from_str(mailbox.trim_end()).unwrap();
         assert_eq!(entry["kind"], "usage");
         assert_eq!(
@@ -2509,7 +2513,7 @@ mod tests {
             command_timeout: Duration::from_secs(1),
             own_pane: Some(ledger.0["zpr-1"].pane_id.clone()),
             own_socket: None,
-            mailboxes: PathBuf::from("/nonexistent/reports"),
+            mailboxes: Mailboxes::at(&PathBuf::from("/nonexistent/reports")),
             claude_dir: None,
             after_merge_timeout: Duration::from_secs(5),
             after_merge_wait: Duration::from_secs(5),
@@ -2582,7 +2586,7 @@ mod tests {
             own_pane: None,
             own_lineage: vec![],
             own_socket: None,
-            mailboxes: PathBuf::from("/nonexistent/reports"),
+            mailboxes: Mailboxes::at(&PathBuf::from("/nonexistent/reports")),
             claude_dir: None,
             after_merge_timeout: Duration::from_secs(5),
             after_merge_wait: Duration::from_secs(5),
@@ -2730,7 +2734,7 @@ mod tests {
             own_pane: None,
             own_lineage: vec![],
             own_socket: None,
-            mailboxes: PathBuf::from("/nonexistent/reports"),
+            mailboxes: Mailboxes::at(&PathBuf::from("/nonexistent/reports")),
             claude_dir: None,
             after_merge_timeout: Duration::from_secs(5),
             after_merge_wait: Duration::from_secs(5),
@@ -3547,7 +3551,7 @@ mod tests {
             command_timeout: Duration::from_secs(1),
             own_pane: pane.map(str::to_string),
             own_socket: pane.map(|_| PathBuf::from("/s")),
-            mailboxes,
+            mailboxes: Mailboxes::at(&mailboxes),
             claude_dir: None,
             after_merge_timeout: Duration::from_secs(2),
             after_merge_wait: Duration::from_secs(10),
