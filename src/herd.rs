@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::authority::Herds;
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Attended, Ledger};
 use crate::sandbox::{Probe, SandboxMode, UnixSockets};
@@ -16,10 +17,13 @@ use crate::template::Template;
 use crate::worker_sandbox::WorkerSandbox;
 
 mod edit;
+mod files;
 mod remove;
 mod upgrade;
 
 pub use edit::{get, replace, rewrite, set, unset};
+pub use files::FileHerds;
+use files::{file_of, herd_files};
 pub use remove::{Records, Removal, remove};
 pub use upgrade::{NewTemplate, RoutedQueue, Upgrade, new_features, pending, upgrade};
 
@@ -264,14 +268,22 @@ fn yes() -> bool {
     true
 }
 
+/// loopherd's config dir: `$LOOPHERD_CONFIG_DIR`, else
+/// `$XDG_CONFIG_HOME/loopherd`, else `~/.config/loopherd`; `None` when it
+/// needs `$HOME` and that is unset.
+pub fn config_dir_from_env() -> Option<PathBuf> {
+    Some(
+        match (env_var("LOOPHERD_CONFIG_DIR"), env_var("XDG_CONFIG_HOME")) {
+            (Some(dir), _) => PathBuf::from(dir),
+            (None, Some(xdg)) => PathBuf::from(xdg).join("loopherd"),
+            (None, None) => PathBuf::from(env_var("HOME")?).join(".config/loopherd"),
+        },
+    )
+}
+
 /// [`Paths::from_env`]'s herds dir; `None` when it needs `$HOME` and that is unset.
 pub fn herds_dir() -> Option<PathBuf> {
-    let config = match (env_var("LOOPHERD_CONFIG_DIR"), env_var("XDG_CONFIG_HOME")) {
-        (Some(dir), _) => PathBuf::from(dir),
-        (None, Some(xdg)) => PathBuf::from(xdg).join("loopherd"),
-        (None, None) => PathBuf::from(env_var("HOME")?).join(".config/loopherd"),
-    };
-    Some(config.join("herds"))
+    Some(config_dir_from_env()?.join("herds"))
 }
 
 fn env_var(name: &str) -> Option<std::ffi::OsString> {
@@ -280,7 +292,7 @@ fn env_var(name: &str) -> Option<std::ffi::OsString> {
 
 /// Where herd files live, the home a leading `~` expands to, loopherd's
 /// state dir, and the paused herds' files.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Paths {
     /// Looks up the environment variables that move the human's credentials
     /// and Claude Code's temp dir; this process's own under [`Paths::from_env`]; tests supply their own.
@@ -288,10 +300,24 @@ pub struct Paths {
     /// Every `credential.helper` the human's git config, read from `home`, sets, one per line;
     /// [`crate::credentials::git_credential_helpers`] under [`Paths::from_env`]; tests supply their own.
     pub credential_helpers: fn(&Path) -> String,
+    /// The herds dir, for the writers not yet behind [`Paths::definitions`].
     pub herds: PathBuf,
+    /// The authority's herd definitions.
+    pub definitions: std::sync::Arc<dyn crate::authority::Herds>,
     pub home: PathBuf,
     pub state: PathBuf,
     pub paused: PathBuf,
+}
+
+impl std::fmt::Debug for Paths {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Paths")
+            .field("herds", &self.herds)
+            .field("home", &self.home)
+            .field("state", &self.state)
+            .field("paused", &self.paused)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Paths {
@@ -319,6 +345,7 @@ impl Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
             herds: herds_dir().context("HOME is not set")?,
+            definitions: crate::authority::EmbeddedAuthority::from_env()?.shared_herds(),
             home,
             state: crate::authority::state_dir_from_env()?,
             paused: crate::pause::dir()?,
@@ -334,10 +361,16 @@ impl Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
             herds: root.join("herds"),
+            definitions: crate::authority::EmbeddedAuthority::at(root).shared_herds(),
             home: PathBuf::from("/home/me"),
             state: root.to_path_buf(),
             paused: root.join("paused"),
         }
+    }
+
+    /// Herd definitions in a test's herds dir `herds`.
+    pub fn definitions_at(herds: &Path) -> std::sync::Arc<dyn Herds> {
+        std::sync::Arc::new(FileHerds::in_dir(herds))
     }
 
     /// The brief locks in the state dir, as the embedded authority keeps them.
@@ -390,7 +423,7 @@ pub fn add(
     let attended = member_of.is_some_and(|m| m.attended.is_some());
     let max = match member_of.is_some_and(|m| m.no_slot) {
         true => None,
-        false => load(&paths.herds, &req.herd)
+        false => load(&*paths.definitions, &req.herd)
             .context("herd")?
             .queue
             .map(|q| q.max as usize),
@@ -442,9 +475,9 @@ pub fn members(ledger: &dyn Ledger, herd: &str) -> Result<usize> {
         .count())
 }
 
-/// Whether `herd` has a herd file in `dir` or any ledger record, retired included.
-pub fn known(dir: &Path, ledger: &dyn Ledger, herd: &str) -> Result<bool> {
-    if is_name(herd) && dir.join(format!("{herd}.toml")).is_file() {
+/// Whether `herd` has a herd file in `herds` or any ledger record, retired included.
+pub fn known(herds: &dyn Herds, ledger: &dyn Ledger, herd: &str) -> Result<bool> {
+    if is_name(herd) && herds.defines(herd).unwrap_or(false) {
         return Ok(true);
     }
     let entries = ledger.entries().context("ledger")?;
@@ -524,14 +557,14 @@ pub struct Queue {
 }
 
 pub fn queue(paths: &Paths, herd: &str) -> Result<Queue> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     queue_in(&file, paths, herd)?.with_context(|| format!("herd: {herd} has no [queue]"))
 }
 
 /// What a lead's watch checks in `herd`: its members' checks, and its
 /// queue if it has one.
 pub fn lead_checks(paths: &Paths, herd: &str) -> Result<(MemberChecks, Option<Queue>)> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     let checks = MemberChecks {
         repo: expand_home(&file.repo, &paths.home),
         done: checks_of(&file, "done", |t| t.done.as_deref())?,
@@ -675,7 +708,7 @@ impl MemberCheck {
 
 /// The spawn request for `req`, from the named herd file alone.
 pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
-    let herd = load(&paths.herds, &req.herd).context("herd")?;
+    let herd = load(&*paths.definitions, &req.herd).context("herd")?;
     let template = herd.template.get(&req.template).with_context(|| {
         let known: Vec<&str> = herd.template.keys().map(String::as_str).collect();
         format!(
@@ -851,7 +884,7 @@ pub struct LeadConfig {
 pub const LEAD_KEYS: [&str; 5] = ["name", "herd", "worktree", "switches", "review_rounds"];
 
 pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -877,10 +910,10 @@ pub fn context_limit(
     model: Option<&str>,
 ) -> Result<crate::context::SessionLimit> {
     let own = match (&member.herd, &member.template) {
-        (Some(herd), _) if member.is_lead() => load(&paths.herds, herd)?
+        (Some(herd), _) if member.is_lead() => load(&*paths.definitions, herd)?
             .lead
             .and_then(|lead| lead.context_limit),
-        (Some(herd), Some(template)) => load(&paths.herds, herd)?
+        (Some(herd), Some(template)) => load(&*paths.definitions, herd)?
             .template
             .get(template)
             .and_then(|t| t.context_limit),
@@ -896,7 +929,7 @@ pub fn config_file(paths: &Paths) -> PathBuf {
 /// Whether `herd`'s file defines `template`.
 /// Whether a herd's template is attended; `None` when the herd has no such template.
 pub fn template_attended(paths: &Paths, herd: &str, template: &str) -> Result<Option<bool>> {
-    Ok(load(&paths.herds, herd)?
+    Ok(load(&*paths.definitions, herd)?
         .template
         .get(template)
         .map(|t| t.attended))
@@ -911,15 +944,13 @@ pub fn repo(paths: &Paths, herd: &str) -> Result<PathBuf> {
 
 /// A herd's file parsed without checking its values.
 fn load_unchecked(paths: &Paths, herd: &str) -> Result<HerdFile> {
-    let file = file_of(&paths.herds, herd)?;
-    let text =
-        std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
-    toml::from_str(&text).with_context(|| file.display().to_string())
+    let herds = &*paths.definitions;
+    toml::from_str(&herds.read(herd)?).with_context(|| shown(herds, herd))
 }
 
 /// A herd's lead's switches and sandbox mode, without reading its prompt.
 pub fn lead_sandbox(paths: &Paths, herd: &str) -> Result<(Switches, SandboxMode)> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -929,7 +960,7 @@ pub fn lead_sandbox(paths: &Paths, herd: &str) -> Result<(Switches, SandboxMode)
 /// The args a herd's lead starts with before the command line's: `[lead].args`,
 /// else the herd's `args`, which `true` marks as also its workers'.
 pub fn lead_args(paths: &Paths, herd: &str) -> Result<(Vec<String>, bool)> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -941,7 +972,7 @@ pub fn lead_args(paths: &Paths, herd: &str) -> Result<(Vec<String>, bool)> {
 
 /// The MCP servers a herd's `[lead]` names, which its lead alone gets.
 pub fn lead_mcp_servers(paths: &Paths, herd: &str) -> Result<Vec<String>> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -950,7 +981,7 @@ pub fn lead_mcp_servers(paths: &Paths, herd: &str) -> Result<Vec<String>> {
 
 /// The Unix sockets a herd's `[lead]` opens to its lead; `None` is none.
 pub fn lead_unix_sockets(paths: &Paths, herd: &str) -> Result<Option<UnixSockets>> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -959,7 +990,7 @@ pub fn lead_unix_sockets(paths: &Paths, herd: &str) -> Result<Option<UnixSockets
 
 /// The commands a herd's `[lead]` gates a merge with; empty when it sets none.
 pub fn lead_gate(paths: &Paths, herd: &str) -> Result<Vec<String>> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -976,7 +1007,7 @@ pub struct Worker {
 
 /// A herd's `[worker]`; off with no Unix sockets when the herd has none.
 pub fn worker(paths: &Paths, herd: &str) -> Result<Worker> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     let worker = file.worker.unwrap_or_default();
     Ok(Worker {
         sandbox: worker.sandbox,
@@ -992,7 +1023,7 @@ pub fn member_args(
     herd: &str,
     template: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let mut file = load(&paths.herds, herd).context("herd")?;
+    let mut file = load(&*paths.definitions, herd).context("herd")?;
     let template = file
         .template
         .remove(template)
@@ -1002,7 +1033,7 @@ pub fn member_args(
 
 /// The herd's `args` and each template's, each named by where it's set.
 pub fn args_by_source(paths: &Paths, herd: &str) -> Result<Vec<(Vec<String>, String)>> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     let templates =
         (file.template.into_iter()).map(|(name, t)| (t.args, format!("template {name}'s args")));
     Ok(std::iter::once((file.args, format!("herd {herd}'s args")))
@@ -1018,7 +1049,7 @@ pub fn lead_switches(paths: &Paths, herd: &str) -> Result<Switches> {
 /// How `herd`'s lead is kept from merging: `None` without a `[lead]`, or
 /// with `merge` on, which ignores `merge_guard`.
 pub fn merge_guard(paths: &Paths, herd: &str) -> Result<Option<MergeGuard>> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     let Some(lead) = file.lead else {
         return Ok(None);
     };
@@ -1030,7 +1061,7 @@ pub fn merge_guard(paths: &Paths, herd: &str) -> Result<Option<MergeGuard>> {
 /// workers are confined from the human's. A broken `config.toml`, which
 /// `herds` and doctor report, counts as merge off, keeping the confinement.
 pub fn guards_by_credentials(paths: &Paths, herd: &str) -> Result<bool> {
-    let file = load(&paths.herds, herd).context("herd")?;
+    let file = load(&*paths.definitions, herd).context("herd")?;
     Ok(file
         .lead
         .is_some_and(|lead| lead.guards_by_credentials(paths)))
@@ -1058,7 +1089,7 @@ pub struct Outline {
 }
 
 pub fn outline(paths: &Paths, herd: &str) -> Result<Outline> {
-    let file = load(&paths.herds, herd)?;
+    let file = load(&*paths.definitions, herd)?;
     let (switches, defaults_problem) = match &file.lead {
         None => (None, None),
         Some(lead) => match lead_defaults(paths) {
@@ -1118,10 +1149,13 @@ fn read_prompt(
             text: text.clone(),
         },
         (None, Some(file)) => {
-            let path = paths.herds.join(expand_home(file, &paths.home));
+            let file = expand_home(file, &paths.home);
+            let path = paths.definitions.prompt_location(&file);
             Prompt {
                 source: format!("prompt_file {}", path.display()),
-                text: std::fs::read_to_string(&path)
+                text: paths
+                    .definitions
+                    .read_prompt(&file)
                     .with_context(|| format!("prompt_file: read {}", path.display()))?,
             }
         }
@@ -1152,7 +1186,7 @@ fn expand_home(path: &str, home: &Path) -> PathBuf {
     }
 }
 
-/// Every herd file in `paths.herds`, sorted by herd name, with a usage line
+/// Every herd file in `paths.definitions`, sorted by herd name, with a usage line
 /// per template. Exits 1 if `config.toml` or any herd file is invalid; warns,
 /// without changing the exit, when panes are labelled but Claude's `settings`
 /// lack the prompt hook that clears a label.
@@ -1186,17 +1220,16 @@ pub fn herds(
             Ok(_) => {}
         }
     }
-    let files = herd_files(&paths.herds)?;
-    if files.is_empty() {
+    let names = paths.definitions.names()?;
+    if names.is_empty() {
         lines.push(format!(
             "no herds: add a herd file at {}/<herd>.toml",
-            paths.herds.display()
+            paths.definitions.folder().display()
         ));
     }
     let mut valid = Vec::new();
-    for file in &files {
-        let herd = file.file_stem().unwrap_or_default().to_string_lossy();
-        match checked(file, paths) {
+    for herd in names {
+        match checked(&herd, paths) {
             Ok(parsed) => {
                 let reading = paused.read(&herd);
                 let paused = match reading.pause() {
@@ -1205,7 +1238,7 @@ pub fn herds(
                 };
                 lines.extend(describe(&herd, &parsed, &paused, defaults.as_ref()));
                 lines.extend(reading.warning(&herd).map(|w| format!("  {w}")));
-                valid.push(herd.into_owned());
+                valid.push(herd);
             }
             Err(invalid) => {
                 lines.push(invalid);
@@ -1249,18 +1282,19 @@ fn prompt_hook_warning(config: &Path, settings: &Path, herds: &[String]) -> Opti
 /// `herd`'s repo, with a leading `~` expanded, once its file passes the checks
 /// `herds` runs; otherwise the line `herds` prints for it.
 pub fn checked_repo(paths: &Paths, herd: &str) -> std::result::Result<PathBuf, String> {
-    let file = file_of(&paths.herds, herd).map_err(|e| format!("{e:#}"))?;
-    checked(&file, paths).map(|parsed| expand_home(&parsed.repo, &paths.home))
+    checked(herd, paths).map(|parsed| expand_home(&parsed.repo, &paths.home))
 }
 
-/// `file` read and checked, or `herds`' line calling it invalid.
-fn checked(file: &Path, paths: &Paths) -> std::result::Result<HerdFile, String> {
-    std::fs::read_to_string(file)
-        .map_err(anyhow::Error::from)
-        .and_then(|text| {
-            let herd = file.file_stem().unwrap_or_default().to_string_lossy();
-            check(&herd, &text, paths, Fix::Commands)
-        })
+/// `herd`'s definition read and checked, or `herds`' line calling it
+/// invalid, or why `herd` can't name one.
+fn checked(herd: &str, paths: &Paths) -> std::result::Result<HerdFile, String> {
+    let herds = &*paths.definitions;
+    let file = herds.location(herd).map_err(|e| format!("{e:#}"))?;
+    herds
+        .read(herd)
+        // The store's read names the file; this message names it already.
+        .map_err(|e| anyhow::anyhow!("{}", e.root_cause()))
+        .and_then(|text| check(herd, &text, paths, Fix::Commands))
         .map_err(|e| {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
             format!("invalid {name}: {}", format!("{e:#}").trim_end())
@@ -1381,28 +1415,6 @@ fn check_mcp_servers(servers: &[String]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The `*.toml` files in `dir` by herd name, skipping hidden ones; none if `dir` is missing.
-fn herd_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    let entries = match std::fs::read_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        entries => entries.with_context(|| format!("read {}", dir.display()))?,
-    };
-    let mut files = Vec::new();
-    for entry in entries {
-        let path = entry
-            .with_context(|| format!("read {}", dir.display()))?
-            .path();
-        let hidden = path
-            .file_name()
-            .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
-        if !hidden && path.extension().is_some_and(|e| e == "toml") {
-            files.push(path);
-        }
-    }
-    files.sort_by(|a, b| a.file_stem().cmp(&b.file_stem()));
-    Ok(files)
 }
 
 /// `defaults` is `None` while `config.toml` is invalid.
@@ -1581,18 +1593,8 @@ const BUILT_INS: [&str; 5] = ["name", "herd", "branch", "worktree", "pane"];
 
 /// Fails as `feed` does when `herd` has no herd file.
 pub fn require(paths: &Paths, herd: &str) -> Result<()> {
-    let file = file_of(&paths.herds, herd).context("herd")?;
-    std::fs::metadata(&file)
-        .with_context(|| format!("read {}", file.display()))
-        .context("herd")?;
+    paths.definitions.present(herd).context("herd")?;
     Ok(())
-}
-
-/// The name of every herd with a herd file, sorted.
-pub fn names(dir: &Path) -> Result<Vec<String>> {
-    let files = herd_files(dir)?;
-    let stems = files.iter().filter_map(|f| f.file_stem());
-    Ok(stems.map(|s| s.to_string_lossy().into_owned()).collect())
 }
 
 /// Whether `herd` can name a herd file.
@@ -1600,18 +1602,14 @@ pub fn is_name(herd: &str) -> bool {
     !(herd.is_empty() || herd.starts_with('.') || herd.contains('/'))
 }
 
-fn file_of(dir: &Path, herd: &str) -> Result<PathBuf> {
-    if !is_name(herd) {
-        bail!("{herd:?} is not a herd name");
-    }
-    Ok(dir.join(format!("{herd}.toml")))
+fn load(herds: &dyn Herds, herd: &str) -> Result<HerdFile> {
+    parse(&herds.read(herd)?).with_context(|| shown(herds, herd))
 }
 
-fn load(dir: &Path, herd: &str) -> Result<HerdFile> {
-    let file = file_of(dir, herd)?;
-    let text =
-        std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
-    parse(&text).with_context(|| file.display().to_string())
+/// Where `herd`'s definition is, for a message about one already read.
+fn shown(herds: &dyn Herds, herd: &str) -> String {
+    let file = herds.location(herd).unwrap_or_default();
+    file.display().to_string()
 }
 
 fn parse(text: &str) -> Result<HerdFile> {
@@ -1653,7 +1651,8 @@ impl HerdFile {
 /// file gets the default; one whose file can't give it, the default and why.
 pub fn stalled_after(paths: &Paths, herd: &str) -> (Duration, Option<String>) {
     let read = || -> Result<Option<Duration>> {
-        if !file_of(&paths.herds, herd)?.exists() {
+        paths.definitions.location(herd)?;
+        if paths.definitions.present(herd).is_err() {
             return Ok(None);
         }
         let file = load_unchecked(paths, herd)?;
@@ -1792,6 +1791,7 @@ args = ["--model", "opus"]
             Paths {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
+                definitions: crate::herd::Paths::definitions_at(&self.dir.path().join("herds")),
                 herds: self.dir.path().join("herds"),
                 home: PathBuf::from("/home/me"),
                 state: self.dir.path().to_path_buf(),
@@ -3326,7 +3326,7 @@ args = ["--model", "opus"]
             ("b", "repo = \"/r\"\nstalled_after = 0\n"),
         ]);
 
-        assert!(load(&config.paths().herds, "a").is_err());
+        assert!(load(&*config.paths().definitions, "a").is_err());
         assert_eq!(
             stalled_after(&config.paths(), "a"),
             (Duration::from_secs(5 * 60), None)
@@ -3529,6 +3529,7 @@ args = ["--model", "opus"]
         fs::write(config.path().join("herds/notes.md"), "").unwrap();
         fs::write(config.path().join("herds/.draft.toml"), "repo = ").unwrap();
         let missing = Paths {
+            definitions: Paths::definitions_at(&config.path().join("nope/herds")),
             herds: config.path().join("nope/herds"),
             ..config.paths()
         };

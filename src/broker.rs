@@ -346,7 +346,7 @@ fn status(ctx: &mut Ctx, all: bool, json: bool, color: bool, sink: &mut dyn Sink
     };
     let pauses = crate::pause::Pauses {
         store: ctx.paused,
-        herds: Some(ctx.paths.herds.clone()),
+        herds: &*ctx.paths.definitions,
     };
     let timeout = crate::worktree::remote_timeout().unwrap_or_else(|e| {
         let default = humantime::format_duration(crate::worktree::REMOTE_TIMEOUT);
@@ -4475,7 +4475,7 @@ mod tests {
 
         let pauses = crate::pause::Pauses {
             store: &crate::pause::FilePaused::new(&world.paths.paused),
-            herds: Some(world.paths.herds.clone()),
+            herds: &*world.paths.definitions,
         };
         let direct = crate::status::herd_status(
             &telling_herdr(),

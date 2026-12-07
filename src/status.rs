@@ -184,7 +184,7 @@ pub struct Queues<'a> {
 /// the view left out. Herd files that can't be read or listed are left to
 /// `herds` and the pause warning.
 fn add_tasks(herds: &mut Vec<Herd>, queues: &Queues, ledger: &dyn Ledger, only: Option<&str>) {
-    let Ok(names) = herd::names(&queues.paths.herds) else {
+    let Ok(names) = queues.paths.definitions.names() else {
         return;
     };
     for name in names.into_iter().filter(|n| only.is_none_or(|h| h == n)) {
@@ -977,7 +977,7 @@ mod tests {
         let root = paused_docs();
         let pauses = Pauses {
             store: &crate::pause::FilePaused::new(&root.path().join("paused")),
-            herds: None,
+            herds: &crate::herd::FileHerds::unplaced(),
         };
 
         let out = status(
@@ -1773,6 +1773,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         let paths = Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
+            definitions: crate::herd::Paths::definitions_at(&herds),
             herds,
             home: "/home/me".into(),
             state: config.path().to_path_buf(),

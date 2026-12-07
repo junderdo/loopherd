@@ -31,7 +31,7 @@ pub(super) fn rerun(
     }
     let herd_file = paths.herds.join(format!("{name}.toml"));
     let lead_file = paths.herds.join(format!("{name}-lead.md"));
-    let recorded = Recorded::read(&herd_file);
+    let recorded = Recorded::read(paths, &name);
     let mut run = Rerun {
         paths,
         name: &name,

@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{Paused, Stored};
+use crate::authority::{self, NoConfigDir, Paused, Stored};
 use crate::herd::{self, Paths};
 use crate::ledger::Ledger;
 
@@ -103,18 +103,10 @@ pub struct Done {
 /// pause worth showing.
 pub struct Pauses<'a> {
     pub store: &'a dyn Paused,
-    /// `None` when the environment names no config dir.
-    pub herds: Option<PathBuf>,
+    pub herds: &'a dyn authority::Herds,
 }
 
 impl<'a> Pauses<'a> {
-    pub fn from_env(store: &'a dyn Paused) -> Pauses<'a> {
-        Pauses {
-            store,
-            herds: herd::herds_dir(),
-        }
-    }
-
     /// Each herd's pause, for the herds in `known` and those with a herd file,
     /// and a warning when the herd files can't be listed. When the pause dir
     /// can't be listed, each of those herds' files is read by name, so a pause
@@ -125,17 +117,13 @@ impl<'a> Pauses<'a> {
     ) -> (Vec<(String, Reading)>, Option<String>) {
         let mut herds: BTreeSet<String> = known.into_iter().collect();
         let hidden = "so a paused herd with no members isn't shown";
-        let warning = match &self.herds {
-            None => Some(format!(
-                "warning: no config dir (set HOME or XDG_CONFIG_HOME), {hidden}"
-            )),
-            Some(dir) => match herd::names(dir) {
-                Ok(names) => {
-                    herds.extend(names);
-                    None
-                }
-                Err(e) => Some(format!("warning: can't list herd files, {hidden}: {e:#}")),
-            },
+        let warning = match self.herds.names() {
+            Ok(names) => {
+                herds.extend(names);
+                None
+            }
+            Err(e) if e.is::<NoConfigDir>() => Some(format!("warning: {e}, {hidden}")),
+            Err(e) => Some(format!("warning: can't list herd files, {hidden}: {e:#}")),
         };
         let readings = match self.store.all() {
             Ok(pauses) => pauses
@@ -157,7 +145,7 @@ impl Pauses<'static> {
     pub fn under(root: &Path) -> Pauses<'static> {
         Pauses {
             store: Box::leak(Box::new(FilePaused::new(&root.join("paused")))),
-            herds: Some(root.join("herds")),
+            herds: Box::leak(Box::new(herd::FileHerds::new(root))),
         }
     }
 }
@@ -398,11 +386,11 @@ fn resolve(paths: &Paths, herds: Herds, lines: &mut Vec<String>) -> Result<Vec<S
             Ok(vec![herd.into()])
         }
         Herds::All => {
-            let names = herd::names(&paths.herds)?;
+            let names = paths.definitions.names()?;
             if names.is_empty() {
                 lines.push(format!(
                     "no herds: add a herd file at {}/<herd>.toml",
-                    paths.herds.display()
+                    paths.definitions.folder().display()
                 ));
             }
             Ok(names)

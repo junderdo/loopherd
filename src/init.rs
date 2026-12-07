@@ -456,7 +456,7 @@ fn settle(
     }
     let herd_file = paths.herds.join(format!("{name}.toml"));
     let recorded = match mode {
-        Mode::Diff => Recorded::read(&herd_file),
+        Mode::Diff => Recorded::read(paths, &name),
         Mode::Write => None,
     };
     let choice = match req.tracker {
@@ -1492,8 +1492,8 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
 }
 
 /// The gh account `[template.issue]`'s checks run as, from their `--user <login>`.
-fn recorded_account(herd_file: &Path) -> Option<String> {
-    let herd: toml::Table = fs::read_to_string(herd_file).ok()?.parse().ok()?;
+fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
+    let herd: toml::Table = paths.definitions.read(herd).ok()?.parse().ok()?;
     let issue = herd.get("template")?.get("issue")?;
     ["done", "merged"]
         .iter()
@@ -1541,7 +1541,7 @@ pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTe
         _ => bail!("init writes no template {template}"),
     };
     let repo = herd::repo(paths, herd)?;
-    let account = recorded_account(&paths.herds.join(format!("{herd}.toml")));
+    let account = recorded_account(paths, herd);
     let req = Request {
         dir: &repo,
         herd: Some(herd),
@@ -2214,11 +2214,11 @@ fn refuse_other_repo(paths: &Paths, herd: &str, repo: &Path) -> Result<()> {
 
 /// The herd that runs `repo`; an error for a herd file init can't read.
 fn herd_running(paths: &Paths, repo: &Path) -> Result<Option<String>> {
-    for other in herd::names(&paths.herds)? {
-        let file = paths.herds.join(format!("{other}.toml"));
-        if !fs::metadata(&file).is_ok_and(|m| m.is_file()) {
+    for other in paths.definitions.names()? {
+        if !paths.definitions.defines(&other).unwrap_or(false) {
             continue;
         }
+        let file = paths.definitions.location(&other)?;
         let other_repo = herd::repo(paths, &other).with_context(|| {
             format!(
                 "can't tell which repo {} runs; fix or remove it",
@@ -2256,8 +2256,9 @@ struct Recorded {
 }
 
 impl Recorded {
-    fn read(herd_file: &Path) -> Option<Recorded> {
-        let herd: toml::Table = fs::read_to_string(herd_file).ok()?.parse().ok()?;
+    fn read(paths: &Paths, name: &str) -> Option<Recorded> {
+        let text = paths.definitions.read(name).ok()?;
+        let herd: toml::Table = text.parse().ok()?;
         let issue = herd
             .get("template")
             .and_then(|t| t.get("issue"))
@@ -2286,11 +2287,12 @@ impl Recorded {
             let branch = line.strip_prefix("If ")?.split_once(" moves under you")?.0;
             Some(branch.to_string())
         });
-        let account = fs::read_to_string(herd_file).ok().and_then(|text| {
-            let (_, rest) = text.split_once("gh auth token --user ")?;
-            let account = rest.split(|c: char| c == ')' || c.is_whitespace()).next()?;
-            Some(account.to_string())
-        });
+        let account = text
+            .split_once("gh auth token --user ")
+            .and_then(|(_, rest)| {
+                let account = rest.split(|c: char| c == ')' || c.is_whitespace()).next()?;
+                Some(account.to_string())
+            });
         Some(Recorded {
             checks_reworded: checks.len() != items.len(),
             account,

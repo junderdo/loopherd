@@ -312,6 +312,7 @@ mod tests {
         let paths = crate::herd::Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
+            definitions: crate::herd::Paths::definitions_at(dir.path()),
             herds: dir.path().to_path_buf(),
             home: dir.path().to_path_buf(),
             state: dir.path().to_path_buf(),

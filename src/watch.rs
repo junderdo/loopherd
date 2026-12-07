@@ -997,7 +997,7 @@ impl Unled<'_> {
     /// keeps its streak, and one whose herd file, source or backlog fails or
     /// runs out of the round's time is no event; a failure warns once a streak.
     fn run(&mut self, ledger: &dyn Ledger, warn: &mut dyn FnMut(&str)) -> Result<Vec<Event>> {
-        let names = herd::names(&self.paths.herds);
+        let names = self.paths.definitions.names();
         let problem = (names.as_ref().err()).map(|e| format!("warning: list herd files: {e:#}"));
         warn_once(&mut self.unlisted, problem, warn);
         let Ok(names) = names else {
@@ -4366,6 +4366,7 @@ mod tests {
             let paths = crate::herd::Paths {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
+                definitions: crate::herd::Paths::definitions_at(&config.path().join("herds")),
                 herds: config.path().join("herds"),
                 home: PathBuf::from("/home/me"),
                 state: config.path().to_path_buf(),

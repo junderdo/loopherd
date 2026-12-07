@@ -2096,7 +2096,9 @@ pub fn create_state(paths: &Paths, name: &str) -> Result<()> {
     let state = paths.state_dir();
     let requests = crate::broker::requests_dir(paths, name);
     // Every herd's lead and the shepherd, so one started later sits in a folder a literal deny names.
-    let leads: Vec<String> = herd::names(&paths.herds)?
+    let leads: Vec<String> = paths
+        .definitions
+        .names()?
         .into_iter()
         .filter_map(|herd| crate::lead::lead_name(&herd).ok())
         .collect();
@@ -3406,6 +3408,7 @@ mod tests {
         let paths = |base: &Path| Paths {
             env: crate::test_fakes::fake_env(&[("CLAUDE_CODE_TMPDIR", base), ("TMPDIR", base)]),
             credential_helpers: |_| String::new(),
+            definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
             herds: dir.path().join("config/herds"),
             home: dir.path().join("home"),
             state: dir.path().join("state"),
@@ -3427,6 +3430,7 @@ mod tests {
         let paths = Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
+            definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
             herds: dir.path().join("config/herds"),
             home: dir.path().join("home"),
             state: dir.path().join("state"),

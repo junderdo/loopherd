@@ -1,14 +1,16 @@
 //! The one place a herd's state is read and written (D211, D221). Outside
-//! this module the ledger, the shepherd record, handoffs, pauses and brief
-//! locks go through an [`Authority`], never their files.
+//! this module the ledger, the shepherd record, handoffs, pauses, brief
+//! locks and herd definitions go through an [`Authority`], never their files.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
 use crate::brief_lock::FileLocks;
 use crate::handoff::{FileHandoffs, SetAside};
+use crate::herd::FileHerds;
 use crate::ledger::{FileLedger, Ledger, Process};
 use crate::pause::{FilePaused, Reading};
 use crate::report::Mailboxes;
@@ -21,6 +23,7 @@ pub trait Authority {
     fn mailboxes(&self) -> &Mailboxes;
     fn handoffs(&self) -> &dyn Handoffs;
     fn paused(&self) -> &dyn Paused;
+    fn herds(&self) -> &dyn Herds;
     fn locks(&self) -> &dyn Locks;
 }
 
@@ -55,6 +58,41 @@ impl Held {
         }
     }
 }
+
+/// Each herd's definition, and the prompt files a definition names (D7).
+pub trait Herds: Send + Sync {
+    /// Every defined herd's name, sorted; none when nothing is defined.
+    fn names(&self) -> Result<Vec<String>>;
+    /// `herd`'s definition; fails, naming where it looked, when it can't be read.
+    fn read(&self, herd: &str) -> Result<String>;
+    /// Whether `herd` has a definition; fails for a name that can't be a herd's.
+    fn defines(&self, herd: &str) -> Result<bool>;
+    /// Fails, naming where it looked, when nothing is where `herd`'s
+    /// definition goes, without reading it.
+    fn present(&self, herd: &str) -> Result<()>;
+    /// Where `herd`'s definition is, as messages name it; fails for a name
+    /// that can't be a herd's.
+    fn location(&self, herd: &str) -> Result<PathBuf>;
+    /// Where the definitions are, as messages name it.
+    fn folder(&self) -> &Path;
+    /// Where the prompt file a definition names as `file` is, as messages name it.
+    fn prompt_location(&self, file: &Path) -> PathBuf;
+    /// The prompt file a definition names as `file`, relative to the
+    /// definitions unless absolute; the bare error, for the caller to name.
+    fn read_prompt(&self, file: &Path) -> std::io::Result<String>;
+}
+
+/// A [`Herds`] read when the environment names no config dir.
+#[derive(Debug)]
+pub struct NoConfigDir;
+
+impl std::fmt::Display for NoConfigDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "no config dir (set HOME or XDG_CONFIG_HOME)")
+    }
+}
+
+impl std::error::Error for NoConfigDir {}
 
 /// Each agent's handoff. The agent writes it itself, to the path
 /// `handoff::path` gives under [`EmbeddedAuthority::local_paths`].
@@ -172,7 +210,8 @@ impl dyn ShepherdRecord + '_ {
     }
 }
 
-/// The state files on this machine, under `$XDG_STATE_HOME/loopherd`.
+/// The state files on this machine, under `$XDG_STATE_HOME/loopherd`, and
+/// the herd definitions, under loopherd's config dir.
 #[derive(Clone)]
 pub struct EmbeddedAuthority {
     ledger: FileLedger,
@@ -180,23 +219,42 @@ pub struct EmbeddedAuthority {
     mailboxes: Mailboxes,
     handoffs: FileHandoffs,
     paused: FilePaused,
+    herds: Arc<FileHerds>,
     locks: FileLocks,
 }
 
 impl EmbeddedAuthority {
     pub fn from_env() -> Result<Self> {
-        Ok(Self::at(&state_dir_from_env()?))
+        let config = crate::herd::config_dir_from_env();
+        Ok(Self::new(&state_dir_from_env()?, config.as_deref()))
     }
 
-    pub fn at(state: &Path) -> Self {
+    /// The state files in `state` and the herd definitions in `config`; with
+    /// no `config`, every herd read fails with [`NoConfigDir`].
+    pub fn new(state: &Path, config: Option<&Path>) -> Self {
         EmbeddedAuthority {
             ledger: FileLedger::new(state.join("ledger.json")),
             shepherd: FileShepherd::new(state),
             mailboxes: Mailboxes::in_state(state),
             handoffs: FileHandoffs::new(state),
             paused: FilePaused::new(&crate::pause::dir_in(state)),
+            herds: Arc::new(match config {
+                Some(config) => FileHerds::new(config),
+                None => FileHerds::unplaced(),
+            }),
             locks: FileLocks::new(state),
         }
+    }
+
+    /// Both roots in one temp dir, laid out as `Paths::under` lays them.
+    #[cfg(test)]
+    pub fn at(root: &Path) -> Self {
+        Self::new(root, Some(root))
+    }
+
+    /// The herd definitions, for a [`crate::herd::Paths`] to carry.
+    pub fn shared_herds(&self) -> Arc<dyn Herds> {
+        self.herds.clone()
     }
 
     /// For state not yet behind the authority, which still names its files.
@@ -242,6 +300,10 @@ impl Authority for EmbeddedAuthority {
         &self.paused
     }
 
+    fn herds(&self) -> &dyn Herds {
+        &*self.herds
+    }
+
     fn locks(&self) -> &dyn Locks {
         &self.locks
     }
@@ -249,8 +311,8 @@ impl Authority for EmbeddedAuthority {
 
 /// A test's ledger, the in-memory one by default, an in-memory shepherd
 /// record and handoffs that never see a handoff, so nothing resumes, pauses,
-/// in memory unless a test gives a temp dir's, and mailboxes in a temp dir of
-/// its own.
+/// in memory unless a test gives a temp dir's, mailboxes in a temp dir of its
+/// own, and no herds.
 #[cfg(test)]
 #[derive(Clone)]
 pub struct MemAuthority<L = crate::ledger::MemLedger> {
@@ -259,6 +321,7 @@ pub struct MemAuthority<L = crate::ledger::MemLedger> {
     pub mailboxes: Mailboxes,
     _reports: std::sync::Arc<tempfile::TempDir>,
     pub paused: std::sync::Arc<dyn Paused + Send>,
+    pub herds: Arc<dyn Herds>,
     pub locks: std::sync::Arc<MemLocks>,
 }
 
@@ -272,7 +335,16 @@ impl<L: Ledger> MemAuthority<L> {
             mailboxes: Mailboxes::at(reports.path()),
             _reports: std::sync::Arc::new(reports),
             paused: std::sync::Arc::new(MemPaused::default()),
+            herds: Arc::new(NoHerds),
             locks: Default::default(),
+        }
+    }
+
+    /// With the herd definitions in the config dir `config`.
+    pub fn herds_in(self, config: &Path) -> Self {
+        MemAuthority {
+            herds: Arc::new(FileHerds::new(config)),
+            ..self
         }
     }
 
@@ -327,6 +399,10 @@ impl<L: Ledger> Authority for MemAuthority<L> {
         &*self.paused
     }
 
+    fn herds(&self) -> &dyn Herds {
+        &*self.herds
+    }
+
     fn locks(&self) -> &dyn Locks {
         &*self.locks
     }
@@ -351,6 +427,50 @@ impl MemLocks {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+}
+
+#[cfg(test)]
+pub struct NoHerds;
+
+#[cfg(test)]
+impl Herds for NoHerds {
+    fn names(&self) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+
+    fn read(&self, herd: &str) -> Result<String> {
+        anyhow::bail!("no herd {herd}")
+    }
+
+    fn defines(&self, herd: &str) -> Result<bool> {
+        self.location(herd).map(|_| false)
+    }
+
+    fn present(&self, herd: &str) -> Result<()> {
+        self.read(herd).map(drop)
+    }
+
+    fn location(&self, herd: &str) -> Result<PathBuf> {
+        if !crate::herd::is_name(herd) {
+            anyhow::bail!("{herd:?} is not a herd name");
+        }
+        Ok(PathBuf::from(herd))
+    }
+
+    fn folder(&self) -> &Path {
+        Path::new("")
+    }
+
+    fn prompt_location(&self, file: &Path) -> PathBuf {
+        file.to_path_buf()
+    }
+
+    fn read_prompt(&self, file: &Path) -> std::io::Result<String> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no prompt file {}", file.display()),
+        ))
     }
 }
 
@@ -799,6 +919,59 @@ mod tests {
             handoffs
                 .missing("lh-1")
                 .contains(&written.display().to_string())
+        );
+    }
+
+    #[test]
+    fn herd_definitions_are_read_from_the_config_dir_s_herds_dir_not_the_state_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let herds = config.path().join("herds");
+        fs::create_dir(&herds).unwrap();
+        fs::write(herds.join("prs.toml"), "repo = \"/src/prs\"\n").unwrap();
+        fs::write(herds.join("docs.toml"), "repo = \"/src/docs\"\n").unwrap();
+        fs::write(herds.join(".draft.toml"), "repo = ").unwrap();
+        fs::write(herds.join("prs-lead.md"), "lead {herd}\n").unwrap();
+        fs::create_dir(state.path().join("herds")).unwrap();
+        fs::write(state.path().join("herds/stray.toml"), "").unwrap();
+        let authority = EmbeddedAuthority::new(state.path(), Some(config.path()));
+        let definitions = authority.herds();
+
+        assert_eq!(definitions.names().unwrap(), ["docs", "prs"]);
+        assert_eq!(definitions.read("prs").unwrap(), "repo = \"/src/prs\"\n");
+        assert!(definitions.defines("prs").unwrap());
+        assert!(!definitions.defines("stray").unwrap());
+        assert_eq!(definitions.location("prs").unwrap(), herds.join("prs.toml"));
+        let prompt = Path::new("prs-lead.md");
+        assert_eq!(definitions.read_prompt(prompt).unwrap(), "lead {herd}\n");
+        assert_eq!(
+            definitions.prompt_location(prompt),
+            herds.join("prs-lead.md")
+        );
+        let missing = definitions.read("stray").unwrap_err();
+        assert!(
+            format!("{missing:#}")
+                .starts_with(&format!("read {}", herds.join("stray.toml").display())),
+            "{missing:#}"
+        );
+        assert!(definitions.read("../prs").is_err());
+        fs::create_dir(herds.join("dir.toml")).unwrap();
+        assert!(definitions.present("dir").is_ok());
+        assert!(!definitions.defines("dir").unwrap());
+        assert!(definitions.present("stray").is_err());
+    }
+
+    #[test]
+    fn with_no_config_dir_every_herd_read_says_so() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::new(state.path(), None);
+        let definitions = authority.herds();
+
+        assert!(definitions.names().unwrap_err().is::<NoConfigDir>());
+        let err = definitions.read("prs").unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "no config dir (set HOME or XDG_CONFIG_HOME)"
         );
     }
 

@@ -1475,7 +1475,10 @@ fn run_status(
             color: std::io::stdout().is_terminal(),
         },
     };
-    let pauses = pause::Pauses::from_env(authority.paused());
+    let pauses = pause::Pauses {
+        store: authority.paused(),
+        herds: authority.herds(),
+    };
     // Paths needs HOME; without it status counts no herd's tasks.
     let paths = Paths::from_env().ok();
     let timeout = remote_timeout().unwrap_or_else(|e| {
@@ -1568,7 +1571,6 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
     };
     let recorded = record_view(&state);
     let dirs = tui::Dirs {
-        pause_herds: crate::herd::herds_dir(),
         herds,
         local_mailboxes: report::local::dir(&state),
         config,
@@ -2307,7 +2309,7 @@ fn run_reports(
 /// Refuses a `--herd` naming no herd, so a typo isn't read as a quiet herd.
 fn require_known(ledger: &dyn Ledger, herd: Option<&str>) -> Result<()> {
     match herd {
-        Some(herd) if !herd::known(&Paths::from_env()?.herds, ledger, herd)? => {
+        Some(herd) if !herd::known(&*Paths::from_env()?.definitions, ledger, herd)? => {
             bail!("no herd {herd}")
         }
         _ => Ok(()),
@@ -2341,7 +2343,7 @@ fn run_watch(
         if !herd::is_name(herd) {
             bail!("{herd:?} is not a herd name");
         }
-        if !herd_paths.herds.join(format!("{herd}.toml")).is_file() {
+        if !authority.herds().defines(herd).unwrap_or(false) {
             eprintln!("loopherd watch: warning: no herd file for {herd}");
         }
     }
