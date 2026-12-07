@@ -6,10 +6,19 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::{Paths, expand_home, file_of, herd_files};
+use crate::authority::{Emptied, Handoffs, Paused, Stored};
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Ledger, herd_runs};
+use crate::report;
 use crate::retire::open_tab;
-use crate::{handoff, report};
+
+/// Where a removed herd's members' records are: their mailboxes, under
+/// `reports`, and their handoffs and the herd's pause, in their stores.
+pub struct Records<'a> {
+    pub reports: &'a Path,
+    pub handoffs: &'a dyn Handoffs,
+    pub paused: &'a dyn Paused,
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Removal {
@@ -21,7 +30,7 @@ pub struct Removal {
 
 /// Removes `herd`'s file, its lead's and templates' prompts, its pause,
 /// every run of it in the ledger, archived ones included, and the mailboxes
-/// and handoffs of names left with no run in loopherd's `state` dir, pushing
+/// and handoffs of names left with no run, from `records`, pushing
 /// a line per thing removed or kept to `out`, including before an error. Refuses,
 /// changing nothing, while any member is not retired, ran on another herdr
 /// session, or herdr may still show its agent or pane, or herdr can't say.
@@ -31,7 +40,7 @@ pub fn remove(
     paths: &Paths,
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
-    state: &Path,
+    records: &Records,
     herd: &str,
     how: Removal,
     out: &mut Vec<String>,
@@ -52,13 +61,16 @@ pub fn remove(
         );
     }
     refuse_open(herdr, herd, &entries, &members)?;
-    for dir in ["reports", "handoffs"].map(|d| state.join(d)) {
-        if dir.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-            bail!("refused: {} is a symlink", dir.display());
-        }
+    if records
+        .reports
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_symlink())
+    {
+        bail!("refused: {} is a symlink", records.reports.display());
     }
+    records.handoffs.refuse_links(&[])?;
 
-    let mut own = vec![paths.paused.join(herd)];
+    let mut own = vec![];
     if has_file {
         for prompt in own_prompts(paths, herd, &file) {
             match prompt {
@@ -78,10 +90,17 @@ pub fn remove(
             .map(|r| r.name.clone())
             .collect(),
     };
-    for path in member_files(state, &names, mailboxes).iter().chain(&own) {
+    for doomed in member_files(records, &names, mailboxes)? {
+        if let Doomed::File(path) = doomed {
+            present(&path)?;
+        }
+    }
+    records.paused.stored(herd)?;
+    for path in &own {
         present(path)?;
     }
-    for dir in member_dirs(state, &names, mailboxes) {
+    records.handoffs.refuse_links(&names)?;
+    for dir in mailbox_dirs(records, &names, mailboxes) {
         if dir.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
             bail!("refused: {} is a symlink", dir.display());
         }
@@ -95,7 +114,7 @@ pub fn remove(
     let trim_line =
         |n: &String| format!("{verb} {herd}'s runs from ledger entry {n}; its other runs stay");
     if how.dry_run || (names.is_empty() && trimmed.is_empty()) {
-        delete_members(state, &names, mailboxes, verb, how, out)?;
+        delete_members(records, &names, mailboxes, verb, how, out)?;
         if mailboxes {
             out.extend(names.iter().map(|n| format!("{verb} ledger entry {n}")));
             out.extend(trimmed.iter().map(trim_line));
@@ -110,14 +129,14 @@ pub fn remove(
                     {
                         return Ok(());
                     }
-                    delete_members(state, std::slice::from_ref(name), false, verb, how, out)
+                    delete_members(records, std::slice::from_ref(name), false, verb, how, out)
                 })
                 .context("ledger")?;
         }
     } else {
         let removed = ledger
             .remove_herd(herd, &mut |names| {
-                delete_members(state, names, true, verb, how, out)
+                delete_members(records, names, true, verb, how, out)
             })
             .context("ledger")?;
         out.extend(
@@ -132,7 +151,12 @@ pub fn remove(
         let kept = |n: &String| format!("kept {herd}'s runs in ledger entry {n}");
         out.extend(trimmed.iter().map(kept));
     }
-    delete_all(&own, verb, how, out)
+    let pause = records.paused.stored(herd)?.map(Doomed::Pause);
+    let own: Vec<Doomed> = pause
+        .into_iter()
+        .chain(own.into_iter().map(Doomed::File))
+        .collect();
+    delete_all(&own, records, verb, how, out)
 }
 
 /// Whether `record` keeps a run when `herd`'s go, so its name keeps its files.
@@ -202,44 +226,71 @@ fn open_tab_of(
     })
 }
 
-/// Each member's handoffs, after its mailbox when `mailboxes`.
-fn member_files(state: &Path, names: &[String], mailboxes: bool) -> Vec<PathBuf> {
+/// A file a removal deletes: a mailbox, prompt or herd file by its path,
+/// or a handoff or pause through its store.
+enum Doomed {
+    File(PathBuf),
+    Handoff(Stored),
+    Pause(Stored),
+}
+
+impl std::fmt::Display for Doomed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Doomed::File(path) => write!(f, "{}", path.display()),
+            Doomed::Handoff(stored) | Doomed::Pause(stored) => write!(f, "{stored}"),
+        }
+    }
+}
+
+/// Each member's handoffs there are, after its mailbox when `mailboxes`.
+fn member_files(records: &Records, names: &[String], mailboxes: bool) -> Result<Vec<Doomed>> {
     let mut files = Vec::new();
     for name in names {
         if mailboxes {
-            let reports = report::local::dir(state);
-            files.push(report::local::mailbox(&reports, name));
-            files.push(report::local::flat_mailbox(&reports, name));
+            let reports = records.reports;
+            files.push(Doomed::File(report::local::mailbox(reports, name)));
+            files.push(Doomed::File(report::local::flat_mailbox(reports, name)));
         }
-        files.extend(handoff::files(state, name));
+        let handoffs = records.handoffs.stored(name)?;
+        files.extend(handoffs.into_iter().map(Doomed::Handoff));
     }
-    files
+    Ok(files)
 }
 
-/// Each member's handoff dir, and its mailbox dir when `mailboxes`.
-fn member_dirs(state: &Path, names: &[String], mailboxes: bool) -> Vec<PathBuf> {
-    let mailbox_dirs = names
-        .iter()
-        .filter(|_| mailboxes)
-        .map(|n| report::local::mailbox_dir(&report::local::dir(state), n));
+/// Each member's mailbox dir when `mailboxes`.
+fn mailbox_dirs(records: &Records, names: &[String], mailboxes: bool) -> Vec<PathBuf> {
     names
         .iter()
-        .map(|n| handoff::dir(state, n))
-        .chain(mailbox_dirs)
+        .filter(|_| mailboxes)
+        .map(|n| report::local::mailbox_dir(records.reports, n))
         .collect()
 }
 
 /// Deletes each member's files, then its handoff and mailbox dirs once empty.
 fn delete_members(
-    state: &Path,
+    records: &Records,
     names: &[String],
     mailboxes: bool,
     verb: &str,
     how: Removal,
     out: &mut Vec<String>,
 ) -> Result<()> {
-    delete_all(&member_files(state, names, mailboxes), verb, how, out)?;
-    for dir in member_dirs(state, names, mailboxes) {
+    delete_all(
+        &member_files(records, names, mailboxes)?,
+        records,
+        verb,
+        how,
+        out,
+    )?;
+    for name in names {
+        match records.handoffs.remove_dir(name, how.dry_run)? {
+            Emptied::Absent => {}
+            Emptied::Removed(dir) => out.push(format!("{verb} {dir}")),
+            Emptied::KeptNotEmpty(dir) => out.push(format!("kept {dir}: not empty")),
+        }
+    }
+    for dir in mailbox_dirs(records, names, mailboxes) {
         if !present(&dir)? {
             continue;
         }
@@ -257,19 +308,34 @@ fn delete_members(
     Ok(())
 }
 
-/// Stats every path before deleting any.
-fn delete_all(paths: &[PathBuf], verb: &str, how: Removal, out: &mut Vec<String>) -> Result<()> {
+/// Stats every path before deleting any; the stores' files were found there.
+fn delete_all(
+    doomed: &[Doomed],
+    records: &Records,
+    verb: &str,
+    how: Removal,
+    out: &mut Vec<String>,
+) -> Result<()> {
     let mut found = vec![];
-    for path in paths {
-        if present(path)? {
-            found.push(path);
+    for doomed in doomed {
+        let there = match doomed {
+            Doomed::File(path) => present(path)?,
+            Doomed::Handoff(_) | Doomed::Pause(_) => true,
+        };
+        if there {
+            found.push(doomed);
         }
     }
-    for path in found {
+    for doomed in found {
         if !how.dry_run {
-            std::fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
+            match doomed {
+                Doomed::File(path) => std::fs::remove_file(path)
+                    .with_context(|| format!("remove {}", path.display()))?,
+                Doomed::Handoff(stored) => records.handoffs.delete(stored)?,
+                Doomed::Pause(stored) => records.paused.delete(stored)?,
+            }
         }
-        out.push(format!("{verb} {}", path.display()));
+        out.push(format!("{verb} {doomed}"));
     }
     Ok(())
 }
@@ -420,18 +486,30 @@ mod tests {
         /// The lines pushed, even before an error.
         fn remove_partly(&mut self, herd: &str, how: Removal) -> (String, Result<()>) {
             let paths = Paths::under(self.dir.path());
-            let state = self.path("state");
+            let records = self.records();
             let mut out = vec![];
             let result = remove(
                 &paths,
                 &self.herdr,
                 &mut self.ledger,
-                &state,
+                &records,
                 herd,
                 how,
                 &mut out,
             );
             (out.iter().map(|l| format!("{l}\n")).collect(), result)
+        }
+
+        /// Mailboxes and handoffs under `state/`, pauses under `paused/`.
+        fn records(&self) -> Records<'static> {
+            let state = self.path("state");
+            Records {
+                reports: Box::leak(Box::new(state.join("reports"))),
+                handoffs: Box::leak(Box::new(crate::handoff::FileHandoffs::new(&state))),
+                paused: Box::leak(Box::new(crate::pause::FilePaused::new(
+                    &self.path("paused"),
+                ))),
+            }
         }
 
         fn names(&self) -> Vec<String> {
@@ -670,6 +748,35 @@ mod tests {
         let root = s.dir.path().display();
         assert_eq!(out, format!("removed {root}/herds/new.toml\n"));
         assert_eq!(s.names(), ["other"]);
+    }
+
+    #[test]
+    fn lifts_the_herds_pause_in_whatever_store_holds_it() {
+        let mut s = Setup::new();
+        s.write("herds/new.toml", "repo = \"/r\"\n");
+        let paused = crate::authority::MemPaused::default();
+        paused.write("new", "2026-12-07T09:00:00Z", None).unwrap();
+        let records = Records {
+            paused: &paused,
+            ..s.records()
+        };
+        let mut out = vec![];
+
+        let paths = Paths::under(s.dir.path());
+        let how = Removal::default();
+        remove(
+            &paths,
+            &s.herdr,
+            &mut s.ledger,
+            &records,
+            "new",
+            how,
+            &mut out,
+        )
+        .unwrap();
+
+        assert_eq!(paused.read("new").pause(), None);
+        assert_eq!(out[0], "removed new");
     }
 
     #[test]
@@ -1103,7 +1210,7 @@ mod tests {
             &paths,
             &s.herdr,
             &mut ledger,
-            &s.path("state"),
+            &s.records(),
             "old",
             how,
             &mut out,
@@ -1134,7 +1241,7 @@ mod tests {
             &paths,
             &s.herdr,
             &mut ledger,
-            &s.path("state"),
+            &s.records(),
             "old",
             how,
             &mut out,
@@ -1168,7 +1275,7 @@ mod tests {
             &paths,
             &s.herdr,
             &mut ledger,
-            &s.path("state"),
+            &s.records(),
             "old",
             Removal::default(),
             &mut out,

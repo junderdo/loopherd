@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::authority::Handoffs;
 use crate::continuation::follow_recorded;
-use crate::handoff;
 use crate::herd::Paths;
 use crate::herdr::{AgentStatus, Herdr};
 use crate::lead::{LeadPrompt, rendered};
@@ -30,9 +30,10 @@ pub struct RestartRequest<'a> {
     pub own_lineage: &'a [Process],
     /// Reads a pane's shell process from herdr.
     pub pane_shell: &'a dyn Fn(&str) -> Result<Option<Process>>,
-    /// loopherd's state dir, holding `handoffs/`.
+    /// loopherd's state dir, holding the `restarts/` claims.
     pub state: &'a Path,
     pub mailboxes: &'a Mailboxes,
+    pub handoffs: &'a dyn Handoffs,
     /// Where a lead's switches and review-round limit are read from.
     pub paths: &'a Paths,
     /// The lead whose sandboxed Claude runs this loopherd, if one does: it
@@ -95,8 +96,8 @@ pub fn restart(
             }
         }
     }
-    let Some(handoff) = handoff::find(req.state, name) else {
-        return Err(Refusal::NoHandoff(handoff::missing(req.state, name)).into());
+    let Some(handoff) = req.handoffs.find(name) else {
+        return Err(Refusal::NoHandoff(req.handoffs.missing(name)).into());
     };
     let agent = herdr
         .agents()?
@@ -215,7 +216,7 @@ pub fn restart(
         .session_id
         .unwrap_or(new);
     // Moved aside once the new session is confirmed, so no later restart resumes from it.
-    let aside = handoff::set_aside(req.state, name, &handoff)?;
+    let aside = req.handoffs.set_aside(name, &handoff)?;
     let read = aside.prev;
     let shell = (current.pane_id != agent.pane_id && current.env_pane_id.is_none())
         .then(|| (req.pane_shell)(&agent.pane_id));
@@ -354,7 +355,7 @@ fn poll_then_restart(
     between_reads: &dyn Fn(),
 ) -> Result<Result<Waited, String>> {
     let name = req.name;
-    let waiting_handoff = || handoff::find(req.state, name);
+    let waiting_handoff = || req.handoffs.find(name);
     let deadline = Instant::now() + give_up;
     // Room for a running restart to settle before the waiter stops on it.
     let busy_deadline = deadline + 2 * req.settle_timeout;
@@ -479,6 +480,7 @@ pub fn schedule_self(
     own_lineage: &[Process],
     state: &Path,
     mailboxes: &Mailboxes,
+    handoffs: &dyn Handoffs,
 ) -> Result<Scheduled> {
     let pane = own_pane.ok_or_else(|| {
         anyhow!(
@@ -492,7 +494,7 @@ pub fn schedule_self(
                 "no member runs in pane {pane} of this herdr, and no shepherd handoff is recorded for this pane and Claude"
             )
         })?;
-    schedule_member(member, state, mailboxes)
+    schedule_member(member, state, mailboxes, handoffs)
 }
 
 /// Claims a self-restart for `member`, as [`schedule_self`] does once it has
@@ -501,13 +503,14 @@ pub fn schedule_member(
     member: &crate::ledger::AgentRecord,
     state: &Path,
     mailboxes: &Mailboxes,
+    handoffs: &dyn Handoffs,
 ) -> Result<Scheduled> {
     let name = member.name.clone();
     if !member.is_lead() {
         bail!("{name} isn't a lead; whoever reads its handoff line restarts it");
     }
-    if handoff::find(state, &name).is_none() {
-        bail!("{}", handoff::missing(state, &name));
+    if handoffs.find(&name).is_none() {
+        bail!("{}", handoffs.missing(&name));
     }
     match mailboxes.since_handoff(&name)? {
         SinceHandoff::None => bail!(
@@ -888,6 +891,7 @@ mod tests {
                 own_pane,
                 state: self.state.path(),
                 mailboxes: &Mailboxes::in_state(self.state.path()),
+                handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
                 caller: self.caller,
                 settle_timeout: Duration::from_millis(50),
@@ -945,6 +949,7 @@ mod tests {
                 pane_shell: &|_| Ok(Some(crate::process::PANE_SHELL)),
                 state: self.state.path(),
                 mailboxes: &Mailboxes::in_state(self.state.path()),
+                handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
                 caller: None,
                 settle_timeout: Duration::from_millis(50),
@@ -1389,6 +1394,8 @@ mod tests {
             &crate::context::fixed_limit(100),
             w.state.path(),
             &Mailboxes::in_state(w.state.path()),
+            &crate::handoff::FileHandoffs::new(w.state.path()),
+            w.state.path(),
             &|_| Ok(()),
         )
         .reason
@@ -2643,6 +2650,7 @@ mod tests {
             &[],
             w.state.path(),
             &Mailboxes::in_state(w.state.path()),
+            &crate::handoff::FileHandoffs::new(w.state.path()),
         )
     }
 
@@ -3027,7 +3035,8 @@ mod tests {
                 Some("w1:p1"),
                 &[],
                 w.state.path(),
-                &Mailboxes::in_state(w.state.path())
+                &Mailboxes::in_state(w.state.path()),
+                &crate::handoff::FileHandoffs::new(w.state.path())
             )
             .err()
             .unwrap()

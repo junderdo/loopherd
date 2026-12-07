@@ -21,7 +21,7 @@ mod remove;
 mod upgrade;
 
 pub use edit::{get, replace, rewrite, set, unset};
-pub use remove::{Removal, remove};
+pub use remove::{Records, Removal, remove};
 pub use upgrade::{NewTemplate, RoutedQueue, Upgrade, new_features, pending, upgrade};
 
 #[derive(Debug, Deserialize)]
@@ -1181,7 +1181,11 @@ fn expand_home(path: &str, home: &Path) -> PathBuf {
 /// per template. Exits 1 if `config.toml` or any herd file is invalid; warns,
 /// without changing the exit, when panes are labelled but Claude's `settings`
 /// lack the prompt hook that clears a label.
-pub fn herds(paths: &Paths, settings: &Path) -> Result<(String, i32)> {
+pub fn herds(
+    paths: &Paths,
+    paused: &dyn crate::authority::Paused,
+    settings: &Path,
+) -> Result<(String, i32)> {
     let mut lines = Vec::new();
     let mut code = 0;
     let defaults = match crate::config::read(&config_file(paths)) {
@@ -1219,7 +1223,7 @@ pub fn herds(paths: &Paths, settings: &Path) -> Result<(String, i32)> {
         let herd = file.file_stem().unwrap_or_default().to_string_lossy();
         match checked(file, paths) {
             Ok(parsed) => {
-                let reading = crate::pause::read(&paths.paused, &herd);
+                let reading = paused.read(&herd);
                 let paused = match reading.pause() {
                     Some(pause) => format!("paused {}", pause.when()),
                     None => "paused no".into(),
@@ -1771,6 +1775,15 @@ mod tests {
 
     use super::*;
     use crate::herdr::fake::FakeHerdr;
+
+    /// [`super::herds`] with the pauses `paths` names.
+    fn herds(paths: &Paths, settings: &Path) -> Result<(String, i32)> {
+        super::herds(
+            paths,
+            &crate::pause::FilePaused::new(&paths.paused),
+            settings,
+        )
+    }
     use crate::ledger::MemLedger;
 
     const PR_HERD: &str = r#"
@@ -2394,7 +2407,9 @@ args = ["--model", "opus"]
     fn add_into_a_paused_herd_still_adds() {
         let config = Config::with(&[("prs", &queue_herd(5))]);
         let herds = crate::pause::Herds::One("prs");
-        crate::pause::pause(&config.paths(), herds, None, std::time::SystemTime::now()).unwrap();
+        let paths = config.paths();
+        let paused = crate::pause::FilePaused::new(&paths.paused);
+        crate::pause::pause(&paths, &paused, herds, None, std::time::SystemTime::now()).unwrap();
         let (herdr, _, name) = add_ok(&config, &request("prs", "pr", &["1"]));
         assert_eq!(name, "zpr-1");
         assert_eq!(herdr.tabs().len(), 1);

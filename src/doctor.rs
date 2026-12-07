@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use anyhow::{Result, bail};
 
-use crate::authority::{Authority, EmbeddedAuthority};
+use crate::authority::{Authority, EmbeddedAuthority, Paused};
 use crate::herd::MergeGuard;
 use crate::herd::Paths;
 use crate::herdr::{Herdr, Server};
@@ -1053,7 +1053,7 @@ fn state_checks(
     here: Option<&Path>,
     binary: &BrokersOwn,
 ) -> Vec<Check> {
-    let mut checks = pause_checks(&setup.paths, only);
+    let mut checks = pause_checks(&setup.paths, setup.authority.paused(), only);
     let entries = match setup.authority.ledger().entries() {
         Ok(entries) => entries,
         Err(e) => {
@@ -1303,14 +1303,13 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
     ))
 }
 
-fn pause_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
-    let dir = &paths.paused;
+fn pause_checks(paths: &Paths, paused: &dyn Paused, only: Option<&str>) -> Vec<Check> {
     let readings = match only {
-        Some(herd) => vec![(herd.to_string(), crate::pause::read(dir, herd))],
-        None => match crate::pause::all(dir) {
+        Some(herd) => vec![(herd.to_string(), paused.read(herd))],
+        None => match paused.all() {
             Ok(readings) => readings,
             Err(e) => {
-                let fix = format!("fix {} by hand", dir.display());
+                let fix = format!("fix {} by hand", paths.paused.display());
                 return vec![failure("pause files", message(&e), fix)];
             }
         },
@@ -2933,7 +2932,12 @@ mod tests {
         let m = machine(&ALL);
         m.herd("good");
         m.herd_file("bad", "repo = \"/r\"\ncolour = 1\n");
-        let (herds, _) = crate::herd::herds(m.paths(), &m.install.settings).unwrap();
+        let (herds, _) = crate::herd::herds(
+            m.paths(),
+            &crate::pause::FilePaused::new(&m.paths().paused),
+            &m.install.settings,
+        )
+        .unwrap();
         let file = m.paths().herds.join("bad.toml");
         let checks = m.checks(None, &herdr()).unwrap();
         let bad = checks.iter().find(|c| c.name == "herd bad").unwrap();
@@ -3581,6 +3585,8 @@ mod tests {
             let herdr = herdr();
             let host = crate::broker::Host {
                 shepherd: &crate::authority::MemShepherd::default(),
+                handoffs: &crate::authority::NoHandoffs,
+                paused: &crate::authority::MemPaused::default(),
                 herdr: &herdr,
                 procs: &crate::process::ProcFs,
                 claude_dir: None,
@@ -5852,7 +5858,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            crate::pause::read(&paths.paused, "a"),
+            crate::pause::FilePaused::new(&paths.paused).read("a"),
             crate::pause::Reading::Paused(_)
         ));
         assert_eq!(

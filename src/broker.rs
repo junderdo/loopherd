@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{Authority, ShepherdRecord};
+use crate::authority::{Authority, Handoffs, Paused, ShepherdRecord};
 use crate::context::SHEPHERD;
 use crate::feed::{FeedRequest, ForLead, run_after_merge};
 use crate::github::PullRequests;
@@ -127,6 +127,8 @@ pub struct Ctx<'a> {
     pub ledger: &'a mut dyn Ledger,
     pub shepherd: &'a dyn ShepherdRecord,
     pub mailboxes: &'a Mailboxes,
+    pub handoffs: &'a dyn Handoffs,
+    pub paused: &'a dyn Paused,
     pub paths: &'a Paths,
     pub procs: &'a dyn Procs,
     pub claude_dir: Option<PathBuf>,
@@ -287,6 +289,7 @@ impl Op {
                         &own_record(ctx.herdr, &*ctx.ledger, &lead.name)?,
                         state,
                         ctx.mailboxes,
+                        ctx.handoffs,
                     )?,
                     None => crate::restart::schedule_self(
                         ctx.herdr,
@@ -295,6 +298,7 @@ impl Op {
                         &caller.lineage,
                         state,
                         ctx.mailboxes,
+                        ctx.handoffs,
                     )?,
                 };
                 (ctx.spawn_waiter)(&scheduled.name, scheduled.waiter)?;
@@ -340,7 +344,7 @@ fn status(ctx: &mut Ctx, all: bool, json: bool, color: bool, sink: &mut dyn Sink
         false => Format::Text { color },
     };
     let pauses = crate::pause::Pauses {
-        dir: ctx.paths.paused.clone(),
+        store: ctx.paused,
         herds: Some(ctx.paths.herds.clone()),
     };
     let timeout = crate::worktree::remote_timeout().unwrap_or_else(|e| {
@@ -586,6 +590,7 @@ fn feed_request<'a>(
         after_merge_wait: FEED_WITHIN,
         owner: caller.process,
         procs: ctx.procs,
+        paused: ctx.paused,
         shepherd: ctx.shepherd,
         lead: caller.lead.clone(),
         sandbox: crate::sandbox::probe,
@@ -685,6 +690,7 @@ fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Resul
         pane_shell: &pane_shell,
         state: ctx.paths.state_dir(),
         mailboxes: ctx.mailboxes,
+        handoffs: ctx.handoffs,
         paths: ctx.paths,
         caller: caller.lead.as_ref().map(|lead| lead.name.as_str()),
         settle_timeout: Duration::from_secs(30),
@@ -979,6 +985,8 @@ pub struct Host<'a> {
     pub spawn_waiter: SpawnWaiter,
     pub prs: &'a (dyn PullRequests + Sync),
     pub shepherd: &'a dyn ShepherdRecord,
+    pub handoffs: &'a dyn Handoffs,
+    pub paused: &'a dyn Paused,
     /// Moves the broker onto a reinstalled loopherd; `None` keeps it on its own.
     pub follow: Option<Follow<'a>>,
     /// A process whose exit stops the broker as its lead's retirement does.
@@ -1551,6 +1559,8 @@ impl Broker<'_> {
             ledger,
             shepherd: self.host.shepherd,
             mailboxes,
+            handoffs: self.host.handoffs,
+            paused: self.host.paused,
             paths: self.paths,
             procs: self.host.procs,
             claude_dir: self.host.claude_dir.clone(),
@@ -3269,8 +3279,14 @@ mod tests {
             let paths = self.paths.clone();
             let serving = std::thread::spawn(move || {
                 let mailboxes = crate::report::local::dir(paths.state_dir());
+                let handoffs = crate::handoff::FileHandoffs::new(paths.state_dir());
+                let paused = crate::pause::FilePaused::new(&paths.paused);
                 let served = serve(
-                    &host(&herdr),
+                    &Host {
+                        handoffs: &handoffs,
+                        paused: &paused,
+                        ..host(&herdr)
+                    },
                     &MemAuthority::new(ledger).with_mailboxes(&mailboxes),
                     &paths,
                     "lead-h",
@@ -3356,6 +3372,8 @@ mod tests {
     fn host(herdr: &FakeHerdr) -> Host<'_> {
         Host {
             shepherd: Box::leak(Box::new(crate::authority::MemShepherd::default())),
+            handoffs: &crate::authority::NoHandoffs,
+            paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
             herdr,
             procs: &crate::process::ProcFs,
             claude_dir: None,
@@ -3399,6 +3417,8 @@ mod tests {
             ledger: &mut ledger,
             paths: &world.paths,
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
+            paused: &crate::pause::FilePaused::new(&world.paths.paused),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3808,6 +3828,8 @@ mod tests {
             ledger: &mut ledger,
             paths: &world.paths,
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
+            paused: &crate::pause::FilePaused::new(&world.paths.paused),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3846,6 +3868,8 @@ mod tests {
             ledger: &mut ledger,
             paths: &world.paths,
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
+            paused: &crate::pause::FilePaused::new(&world.paths.paused),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3894,6 +3918,8 @@ mod tests {
             ledger: &mut ledger,
             paths: &world.paths,
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
+            paused: &crate::pause::FilePaused::new(&world.paths.paused),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3949,6 +3975,8 @@ mod tests {
             ledger: &mut ledger,
             paths: &world.paths,
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
+            paused: &crate::pause::FilePaused::new(&world.paths.paused),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -4003,6 +4031,8 @@ mod tests {
             ledger: &mut ledger,
             paths: &world.paths,
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
+            paused: &crate::pause::FilePaused::new(&world.paths.paused),
             procs: &crate::process::ProcFs,
             claude_dir: Some(claude_dir),
             caller: Caller {
@@ -4431,7 +4461,7 @@ mod tests {
             run_here(&own, &world, client.as_ref(), &status_op(true, false)).unwrap();
 
         let pauses = crate::pause::Pauses {
-            dir: world.paths.paused.clone(),
+            store: &crate::pause::FilePaused::new(&world.paths.paused),
             herds: Some(world.paths.herds.clone()),
         };
         let direct = crate::status::herd_status(
@@ -6732,6 +6762,8 @@ mod tests {
             ledger: &mut ledger,
             paths: &world.paths,
             mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
+            paused: &crate::pause::FilePaused::new(&world.paths.paused),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
