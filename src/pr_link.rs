@@ -192,7 +192,8 @@ pub fn card(
         .get(member)
         .ok_or_else(|| anyhow!("{member} is not in the ledger"))?;
     let status = match herdr.agents() {
-        Ok(agents) => {
+        Ok(mut agents) => {
+            crate::matching::follow_continued(herdr, &mut agents, entries.values());
             let live = member_view(record, Some(&agents), |_| None);
             match live.gone {
                 true => "gone".to_string(),
@@ -980,6 +981,26 @@ mod tests {
                  q or Esc to close\n"
             )
         );
+    }
+
+    #[test]
+    fn the_card_shows_a_member_whose_session_continued_from_the_one_herdr_lists_as_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[])
+            .with_live_agent(Some("lh-1"), Some("old"), "w1:p1")
+            .with_continuation("old", "abc");
+
+        let text = card(
+            "lh-1",
+            PR,
+            &entries([record("lh-1")]),
+            &Mailboxes::at(dir.path()),
+            &herdr,
+            80,
+        )
+        .unwrap();
+
+        assert!(text.contains("status    idle\n"), "{text}");
     }
 
     #[test]
