@@ -94,7 +94,7 @@ pub fn refuse_unfinished(
     };
     if let Some(theirs) = &record.socket {
         match &here {
-            Some(here) if here == theirs => {}
+            Some(here) if record.on_herdr(Some(here)) => {}
             Some(here) => bail!(
                 "{name} is on herdr session {}, not this one ({}){there}",
                 theirs.display(),
@@ -265,7 +265,7 @@ pub fn retire_and_close(
         }
     };
     // Another session's herdr can't see the lead's tab, so it can't tell it has ended.
-    let here = record.socket.is_none() || record.socket == herdr.socket();
+    let here = record.on_herdr(herdr.socket().as_deref());
     out.extend(guard.forget_launch(&record, here && tab_open.is_none()));
     if let Some(path) = &record.worktree {
         if let Some(other) = other_user(ledger, name, path)? {
@@ -3558,6 +3558,76 @@ mod tests {
                 .starts_with("can't tell whether a is still at work; pass --force"),
             "{err}"
         );
+    }
+
+    /// `herdr` on a real socket file, and `a` recorded on it through a symlinked dir.
+    fn on_a_symlinked_spelling_of_the_socket(
+        run: &Path,
+        herdr: &mut FakeHerdr,
+        ledger: &mut MemLedger,
+    ) {
+        let socket = run.join("herdr.sock");
+        std::fs::write(&socket, "").unwrap();
+        std::os::unix::fs::symlink(run, run.join("link")).unwrap();
+        herdr.socket = Some(socket);
+        ledger.0.get_mut("a").unwrap().socket = Some(run.join("link/herdr.sock"));
+    }
+
+    #[test]
+    fn a_member_on_another_spelling_of_this_herdrs_socket_is_not_refused_as_elsewhere() {
+        let root = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let (mut herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        on_a_symlinked_spelling_of_the_socket(run.path(), &mut herdr, &mut ledger);
+        mailbox(reports.path(), "a", vec![started(), done()]);
+
+        refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false).unwrap();
+    }
+
+    #[test]
+    fn a_member_on_another_spelling_of_a_stopped_herdrs_removed_socket_is_not_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let (mut herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        on_a_symlinked_spelling_of_the_socket(run.path(), &mut herdr, &mut ledger);
+        std::fs::remove_file(run.path().join("herdr.sock")).unwrap();
+        herdr.set_unreachable(true);
+
+        refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false).unwrap();
+    }
+
+    #[test]
+    fn close_removes_the_sandbox_files_of_a_member_on_another_spelling_of_this_herdrs_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let (mut herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        on_a_symlinked_spelling_of_the_socket(run.path(), &mut herdr, &mut ledger);
+        let paths = crate::herd::Paths::under(config.path());
+        let member = crate::worker_sandbox::member_file(&paths, "a");
+        std::fs::create_dir_all(member.parent().unwrap()).unwrap();
+        std::fs::write(&member, "{}").unwrap();
+
+        let mut out = vec![];
+        retire_and_close(
+            &herdr,
+            &FakeProcs::default(),
+            &mut ledger,
+            &crate::authority::MemShepherd::default(),
+            &Guard::new(paths, None),
+            "a",
+            halloween_noon(),
+            Outcome::Retired,
+            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            None,
+            None,
+            &mut out,
+        )
+        .unwrap();
+
+        assert!(!member.exists(), "{out:?}");
     }
 
     #[test]

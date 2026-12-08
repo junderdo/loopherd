@@ -88,7 +88,7 @@ pub fn checks(
     checks.extend(skill_check(install));
     checks.push(running_binary(install));
     checks.push(sandbox_check(install, setup));
-    let (herdr_checks, answered, here) = herdr_checks(herdr);
+    let (herdr_checks, answered, here, retire_from) = herdr_checks(herdr);
     checks.extend(herdr_checks);
     match setup {
         Ok(setup) => {
@@ -101,6 +101,7 @@ pub fn checks(
                 herd,
                 answered.then_some(herdr),
                 here.as_deref(),
+                retire_from.as_deref(),
                 &BrokersOwn::of(install),
             ));
         }
@@ -260,7 +261,7 @@ fn lead_named_worker_check(
 
 /// Kept worker records under a `lead-*` name, which make `calling_lead` skip
 /// that lead's settings. Only herd `only`'s lead's, when given. Each fix
-/// follows what `ledger` holds under the name, and where `here`'s herdr runs.
+/// follows what `ledger` holds under the name, and whether `here` is its herdr's socket.
 fn lead_named_member_files(
     paths: &Paths,
     ledger: &BTreeMap<String, AgentRecord>,
@@ -1046,11 +1047,13 @@ fn disagreements(repo: &Path, leads: &[RepoLead], found: &[Value]) -> Vec<(Strin
 
 /// The ledger, pause files and mailboxes, each lead's broker against
 /// `binary`, and, when `herdr` answered, each unretired member's pane on `here`.
+/// A fix naming `retire` runs it where `retire_from`'s herdr sees the member.
 fn state_checks(
     setup: &Setup,
     only: Option<&str>,
     herdr: Option<&dyn Herdr>,
     here: Option<&Path>,
+    retire_from: Option<&Path>,
     binary: &BrokersOwn,
 ) -> Vec<Check> {
     let mut checks = pause_checks(&setup.paths, setup.authority.paused(), only);
@@ -1065,7 +1068,7 @@ fn state_checks(
         }
     };
     checks.insert(0, ok("ledger", format!("{} entries", entries.len())));
-    let named_files = lead_named_member_files(&setup.paths, &entries, only, here);
+    let named_files = lead_named_member_files(&setup.paths, &entries, only, retire_from);
     let members: Vec<_> = entries
         .into_values()
         .filter(|r| only.is_none_or(|herd| r.herd.as_deref() == Some(herd)))
@@ -1094,7 +1097,7 @@ fn state_checks(
         members
             .iter()
             .filter(|r| !r.retired && !r.may_be_lead() && r.name.starts_with("lead-"))
-            .filter_map(|worker| lead_named_worker_check(&setup.paths, worker, here)),
+            .filter_map(|worker| lead_named_worker_check(&setup.paths, worker, retire_from)),
     );
     checks.extend(named_files);
     checks.extend(
@@ -1375,11 +1378,7 @@ fn window_check(mailboxes: &Mailboxes, name: &str) -> Option<Check> {
 /// Whether `record` is on another herdr than the one at `here`. With herdr's
 /// socket unknown, a recorded one can't be shown to be this herdr's.
 fn elsewhere(here: Option<&Path>, record: &crate::ledger::AgentRecord) -> bool {
-    match (here, &record.socket) {
-        (Some(here), Some(there)) => !same_file(here, there),
-        (None, Some(_)) => true,
-        (_, None) => false,
-    }
+    !record.on_herdr(here)
 }
 
 /// Each member on `here`'s herdr whose pane is gone warns; those on another
@@ -1616,22 +1615,35 @@ fn running_binary(install: &Install) -> Check {
 /// How long herdr's status probe may take; a wedged server never answers.
 const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The herdr checks, whether its server answered, and the socket of a herdr
-/// that is running, answering or not.
-fn herdr_checks(herdr: &dyn Herdr) -> (Vec<Check>, bool, Option<PathBuf>) {
+/// The herdr checks, whether its server answered, the socket of a herdr that
+/// is running, answering or not, and the socket `retire` here would compare a
+/// record's against, running or not.
+fn herdr_checks(herdr: &dyn Herdr) -> (Vec<Check>, bool, Option<PathBuf>, Option<PathBuf>) {
     match herdr.server(HERDR_TIMEOUT) {
         Ok(Server::Running { socket, version }) => {
             let mut checks = running_checks(socket.clone(), version);
             checks.push(plugin_check(herdr));
-            (checks, true, socket)
+            (checks, true, socket.clone(), socket)
         }
         Ok(Server::NoAnswer { socket }) => {
             let check = unreached(Ok(Server::NoAnswer {
                 socket: socket.clone(),
             }));
-            (vec![check], false, socket)
+            (vec![check], false, socket.clone(), socket)
         }
-        not_running => (vec![unreached(not_running)], false, None),
+        Ok(Server::NotRunning { socket }) => {
+            let check = unreached(Ok(Server::NotRunning {
+                socket: socket.clone(),
+            }));
+            (vec![check], false, None, socket)
+        }
+        Ok(Server::Missing) => (
+            vec![unreached(Ok(Server::Missing))],
+            false,
+            None,
+            herdr.socket(),
+        ),
+        not_running => (vec![unreached(not_running)], false, None, None),
     }
 }
 
@@ -4052,6 +4064,7 @@ mod tests {
             r#"{"herd":"h","template":"t","args":[]}"#,
         )
         .unwrap();
+        m.herd("h");
         let mut lead = member("lead-h", "h", "w1:p1", None);
         lead.role = Some(crate::ledger::Role::Lead);
         let spawned = member("lead-w", "h", "w1:p4", None);
@@ -4063,7 +4076,7 @@ mod tests {
 
         let found: Vec<_> = problems(&m, &herdr())
             .into_iter()
-            .filter(|p| p.starts_with("warning worker lead-") && p.contains("under a lead's name"))
+            .filter(|p| p.starts_with("warning worker lead-"))
             .collect();
 
         assert_eq!(
@@ -4080,9 +4093,13 @@ mod tests {
         );
     }
 
-    /// The `worker lead-*` lead-name warnings for a template worker `lead-x`
-    /// with a member file and a bare spawn `lead-w`, each recorded on `socket`.
+    /// The `worker lead-*` warnings for a template worker `lead-x` with a
+    /// member file and a bare spawn `lead-w`, each recorded on `socket`.
     fn lead_named_worker_warnings(socket: Option<&str>) -> Vec<String> {
+        lead_named_worker_warnings_from(socket, &herdr())
+    }
+
+    fn lead_named_worker_warnings_from(socket: Option<&str>, herdr: &FakeHerdr) -> Vec<String> {
         let m = machine(&ALL);
         let dir = m.paths().config_dir().join("sandbox");
         std::fs::create_dir_all(&dir).unwrap();
@@ -4098,14 +4115,58 @@ mod tests {
             r#"{"herd":"h","template":"t","args":[]}"#,
         )
         .unwrap();
+        m.herd("h");
         let spawned = member("lead-w", "h", "w1:p4", socket);
         let mut worker = member("lead-x", "h", "w1:p2", socket);
         worker.template = Some("t".into());
         m.ledger(&[spawned, worker]);
-        problems(&m, &herdr())
+        problems(&m, herdr)
             .into_iter()
-            .filter(|p| p.starts_with("warning worker lead-") && p.contains("under a lead's name"))
+            .filter(|p| p.starts_with("warning worker lead-"))
             .collect()
+    }
+
+    const PLAIN_RETIRE_WARNINGS: [&str; 2] = [
+        "warning worker lead-w: lead-w is a worker under a lead's name, which revive would \
+         resume as lead lead-w from the kept lead-w.lead.json; fix: quit its Claude, run \
+         loopherd retire --close lead-w and start it again under another name",
+        "warning worker lead-x: lead-x is a worker under a lead's name, which revive would \
+         resume as lead lead-x from the kept lead-x.lead.json; fix: quit its Claude, run \
+         loopherd retire --close lead-x, whose sandbox files go once its tab is closed, and \
+         start it again under another name",
+    ];
+
+    #[test]
+    fn a_socketless_lead_named_worker_names_a_plain_retire() {
+        assert_eq!(lead_named_worker_warnings(None), PLAIN_RETIRE_WARNINGS);
+    }
+
+    #[test]
+    fn a_lead_named_worker_on_another_spelling_of_this_herdrs_socket_names_a_plain_retire() {
+        let run = tempfile::tempdir().unwrap();
+        let socket = run.path().join("herdr.sock");
+        std::fs::write(&socket, "").unwrap();
+        let link = run.path().join("link");
+        std::os::unix::fs::symlink(run.path(), &link).unwrap();
+        let mut herdr = herdr();
+        herdr.socket = Some(socket);
+        let recorded = link.join("herdr.sock");
+
+        assert_eq!(
+            lead_named_worker_warnings_from(recorded.to_str(), &herdr),
+            PLAIN_RETIRE_WARNINGS
+        );
+    }
+
+    #[test]
+    fn a_lead_named_worker_on_this_herdrs_socket_names_a_plain_retire_while_it_is_down() {
+        let herdr = herdr();
+        herdr.set_unreachable(true);
+
+        assert_eq!(
+            lead_named_worker_warnings_from(Some(FAKE_SOCKET), &herdr),
+            PLAIN_RETIRE_WARNINGS
+        );
     }
 
     #[test]
