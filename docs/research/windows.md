@@ -28,8 +28,11 @@ below comes from docs or source, and the ones never exercised are listed in
   `--settings` flag works there. The sandbox is the blocker: on native Windows
   Claude Code runs commands unsandboxed. loopherd's lead containment (D83, D89,
   D105, D107, D131) assumes that sandbox exists.
-- **loopherd has no Windows code path.** No `cfg(unix)` or `cfg(windows)` gate
-  appears in `src/`, `std::os::unix` is used in 34 files, and `libc` supplies
+- **loopherd has no Windows code path.** `src/` has no `cfg(windows)` path;
+  its only gates are Linux/macOS splits (`cfg(target_os = ...)`, as in
+  `src/lock.rs` and `src/broker.rs`) and four `cfg(unix)` tests, three
+  symlink and one file mode (`src/config.rs:669`, `:687`, `:706`, `:1057`). `std::os::unix` is used in
+  34 files, and `libc` supplies
   `flock`, `fork`, `setsid`, `kill`, `killpg`, `sigaction`, `poll`, `fcntl`,
   `openat` and the rest. It would not compile for MSVC. CI builds only Linux
   musl and macOS targets (`.github/workflows/release.yml:34-42`).
@@ -68,7 +71,7 @@ below comes from docs or source, and the ones never exercised are listed in
 | Git Bash | **Optional.** "Without Git for Windows, Claude Code runs shell commands via the PowerShell tool." The Bash tool and the Monitor tool need it. | setup.md "Install on native Windows"; tools-reference.md |
 | `CLAUDE_CODE_GIT_BASH_PATH` | Points to `bash.exe` or `sh.exe`. Any other value is ignored with a `--debug` warning, and auto-detection runs instead. | https://code.claude.com/docs/en/env-vars.md |
 | Hook shell | The `shell` field defaults to `"bash"`, meaning Git Bash on Windows and `sh` elsewhere. It falls back to `"powershell"` when Git Bash is absent. In **exec form** (`command` plus `args`) no shell runs, and `command` must be a real `.exe`; `.cmd` and `.bat` shims won't spawn. | https://code.claude.com/docs/en/hooks.md "Command hook fields", "Exec form on Windows" |
-| No Git Bash | Shell-form `PreToolUse` and `PermissionRequest` hooks then accept only exit 0 or 2. Any other code counts as a failure unless `onFailure` is set. Windows has no `/dev/tty` for hooks. | hooks.md |
+| No Git Bash | For command hooks on `PreToolUse`, `PermissionRequest` and `PreSkillShellCommand`, "any exit code other than 0 or 2 from that hook counts as a failure, even when it prints JSON". `onFailure` (`continue` or `block`) decides what a failure does; it doesn't stop the exit code counting as one. Windows has no `/dev/tty` for hooks. | hooks.md "Failed hooks on Windows without Git Bash" |
 | Settings | `~/.claude` is `%USERPROFILE%\.claude`, and `CLAUDE_CONFIG_DIR` overrides it. `~/.claude.json` is `%USERPROFILE%\.claude.json`. On Windows, `settings.local.json` stays beside `settings.json` and is not moved to the repo root. | https://code.claude.com/docs/en/settings.md |
 | `--settings` | Takes inline JSON or a file path, ranked above user, project and local settings and below managed settings. Hooks, permissions and sandbox keys in it apply. A file path avoids Windows quoting problems. | settings.md |
 | Permission modes | The same names everywhere: `default`/`manual`, `acceptEdits`, `plan`, `auto`, `dontAsk` and `bypassPermissions`. `auto` needs v2.1.233 or later on native Windows. The root refusal for `bypassPermissions` applies only on Linux and macOS. | https://code.claude.com/docs/en/permission-modes.md |
@@ -85,8 +88,9 @@ The sandbox row is what matters most for loopherd:
 
 ## 3. loopherd's Unix dependencies
 
-The inventory is taken from the code at this branch's base (`0d31ef39`). Sites
-in tests are noted only where tests are the main use.
+The inventory is taken from the code at `0d31ef39`; sites added by LH-788 cite
+`a89d0915`, so line numbers can differ between the two. Sites in tests are
+noted only where tests are the main use.
 
 ### Sockets
 
@@ -105,8 +109,15 @@ in tests are noted only where tests are the main use.
   `LOCK_EX|LOCK_NB`, and `:64` unlocks. `src/broker.rs:2755-2756` takes
   `LOCK_SH|LOCK_NB` directly.
 - **Holder lookup:** `src/lock.rs:82` and `:101-133` (Linux only) read
-  `/proc/locks` to name a lock's holder (D109). `src/process.rs:51-53` uses
-  the same lookup.
+  `/proc/locks` to name a lock's holder (D109). `src/process.rs:51-53`
+  (`Procs::flock_writers`) uses the same lookup, and `src/revive.rs:550`
+  (`lock_holder`) calls it to find the process holding a lead's watch lock.
+
+### Positional file I/O
+
+- **`std::os::unix::fs::FileExt`:** `src/report.rs:11` and `:462`
+  (`ends_in_newline`, `read_exact_at`), and `src/broker.rs:1396-1408`
+  (rewriting a record in place with `write_all_at`, so the lock on it holds).
 
 ### Processes: /proc, ps and liveness
 
@@ -118,6 +129,9 @@ in tests are noted only where tests are the main use.
   `/proc/self/exe`.
 - **Termination:** `src/process.rs:369-398` sends `SIGTERM`, checking the pid
   against `/proc` first.
+- **Parent pid:** `src/main.rs:1405` (`run_revive`) and `:1440`
+  (`reopen_views`) call `std::os::unix::process::parent_id()` for the herdr
+  server's pid under `revive --startup`.
 
 ### Signals, detached processes and process groups
 
@@ -127,7 +141,10 @@ in tests are noted only where tests are the main use.
 - **`restart --self` waiter (LH-665):** `src/main.rs:1812-1849`
   (`spawn_waiter`) does `pre_exec` with `fork`, `_exit` and `setsid`, so init
   reaps the waiter, and it passes the claimed lock's fd to the child in
-  `WAITER_FD`. The lock is inherited across exec.
+  `WAITER_FD`. The lock is inherited across exec. The child side is
+  `src/restart.rs:541-563` (`adopt_claim`): it `libc::fstat`s the fd, matches
+  its `st_dev`/`st_ino` against the lock file's `MetadataExt` `dev()`/`ino()`,
+  adopts it with `from_raw_fd`, and sets `FD_CLOEXEC` with `fcntl(F_SETFD)`.
 - **notify-run:** `src/main.rs:2279-2287` spawns it with `process_group(0)`.
 - **Command timeouts:** `src/shell.rs:14-34` and `:79-83` run every timed
   command in its own group with `process_group(0)` and kill the group with
@@ -145,6 +162,8 @@ in tests are noted only where tests are the main use.
   feed source and the herd's commands with `sh -c`, including `gate` (D149).
 - **after_merge:** `src/feed.rs:888-895` runs `sh -c` with
   `exec >"$LOOPHERD_AFTER_MERGE_LOG" 2>&1`, a POSIX redirect.
+- **Tracker check:** `src/doctor.rs:1805-1814` (`tracker`) runs a herd's
+  `queue.*` commands with `sh -c`.
 - **Self-update:** `src/update.rs:408-410` runs the downloaded `install.sh`
   with `sh`. `:484-529` downloads with `curl` or `wget`, and `:292` runs
   `scripts/install`.
@@ -154,8 +173,10 @@ in tests are noted only where tests are the main use.
   and `'C:\...'` quoting differs. The `|| true` absorbs exit 2, which Claude
   Code reads as a blocking verdict, not a failure, so a missing or old binary
   (clap exits 2 on an unknown subcommand) never blocks a stop, tool call or
-  prompt (`:110-113`). The hooks it registers are stop, session, tool (Bash
-  matcher), prompt and subagent (`:25-70`).
+  prompt (`:110-113`). The hooks it registers (`:20-75`) are `Stop` and
+  `StopFailure` (`stop-hook`), `SessionStart`, `PreToolUse` (Bash matcher),
+  `UserPromptSubmit`, and `SubagentStart` and `SubagentStop`; only
+  `PreToolUse` has a matcher.
 - **init output:** `src/init.rs:185` (`LOCAL_STATUS_AWK`) and `:1194` emit sh
   and awk text that goes into generated herd files.
 - **Browser opener:** `src/main.rs:1644-1649` picks `open` or `xdg-open`.
@@ -167,6 +188,14 @@ in tests are noted only where tests are the main use.
   `src/sandbox.rs:1882-1890`. Directories get `0o700` in
   `src/merge_guard.rs:175` and in `src/sandbox.rs:2132-2142`, which also
   checks the owner's uid against `geteuid`.
+- **Inode identity:** `src/notify.rs:433-437` (`mark_id`) uses `MetadataExt`
+  `ino()` so a mark removed and made again reads as new.
+- **Path bytes:** `OsStrExt::as_bytes` builds C strings for `access` in
+  `src/init.rs:2112-2133` (`refuse_unwritable`) and `src/ledger.rs:379-392`
+  (`writable`); `src/process.rs:119` uses it on macOS process args.
+  `src/credentials.rs:510-530` (`drvfs_mounts`) builds paths with
+  `OsStringExt::from_vec`. Windows `OsStr` has no portable byte
+  view.
 - **Broker request dir:** `src/broker.rs:1661-1767` works with `mkdirat`,
   `openat(O_NOFOLLOW)`, `fdopendir`, `fstatat` and `unlinkat` (D98 request
   files). `src/broker.rs:3238-3258` sets mode `0o755` and refuses root.
@@ -193,6 +222,10 @@ in tests are noted only where tests are the main use.
 - **WSL interop:** `:297` detects it under `/proc/sys/fs/binfmt_misc`.
 - **Windows drives:** `:2158` reads `/proc/mounts` to deny members Windows
   drives. `src/doctor.rs:21-145` turns all of this into checks.
+- **`/proc` refusal (D131):** `src/file_hook.rs:1-114` is a credentials
+  member's `PreToolUse` hook on Read and Grep that refuses any path resolving
+  into `/proc`, where processes' `environ` keeps the GitHub tokens. It is part
+  of the containment and has no Windows counterpart.
 
 On native Windows none of it applies: there are no drvfs mounts, and the
 "Windows drives" are the only drives.
@@ -227,16 +260,21 @@ design question.
 | `UnixStream` to herdr (`herdr.rs`, `herdr/events.rs`) | `interprocess` `local_socket` with `GenericNamespaced`, which is what herdr itself uses and so is wire-compatible. Alternatively, route events through the `herdr` CLI. Read on a thread, since pipes have no read timeouts. | M |
 | Default herdr socket path | Resolve as herdr does: `--session`, then `HERDR_SOCKET_PATH`, then `HERDR_SESSION`, then `%APPDATA%\herdr`. Treat the marker file as a hint only. | S |
 | `libc::flock` (`lock.rs`, `broker.rs`) | std `File::lock`, `try_lock` and `lock_shared` (stable in 1.89; `LockFileEx` on Windows). Open with read or write, not append-only. The locks are mandatory byte-range locks, so lock dedicated `.lock` files only. This also removes `libc` on Unix. | S |
-| `/proc/locks` holder naming (D109) | No equivalent. The holder writes its pid into the lock file, or the error names no holder. | S |
+| `FileExt` `read_exact_at`/`write_all_at` (`report.rs`, `broker.rs`) | `std::os::windows::fs::FileExt` `seek_read`/`seek_write`, which move the file cursor, unlike `pread`/`pwrite`; loop until the buffer is full. | S |
+| `/proc/locks` holder naming (D109, `revive.rs` `lock_holder`) | No equivalent. The holder writes its pid into the lock file, or the error names no holder. | S |
 | `/proc/<pid>/*`, `kill(pid,0)`, `ps` | `sysinfo` (`System::process`, `start_time`, `cmd`, `cwd`, `exe`), or `windows-sys` `OpenProcess` plus `WaitForSingleObject(h,0)`. `GetExitCodeProcess` is unsafe for a process that exits with 259 (`STILL_ACTIVE`). pid and start_time together guard against pid reuse. | M |
+| `std::os::unix::process::parent_id` (`main.rs` `revive --startup`) | No std equivalent. sysinfo `Process::parent`, or a `CreateToolhelp32Snapshot` walk for `th32ParentProcessID`. The parent pid can be reused, so check its start time. | S |
 | `SIGTERM` to a pid | `TerminateProcess` (`Child::kill` or sysinfo `kill`); there is no graceful signal. A graceful stop needs an app-level request, such as a stop file, which the broker already has (D98). | M |
 | `setsid` detach (broker, waiter) | `creation_flags(DETACHED_PROCESS \| CREATE_NEW_PROCESS_GROUP)`, plus `CREATE_BREAKAWAY_FROM_JOB` if the pane's job allows it (unconfirmed under ConPTY). | M |
-| Waiter's fork+setsid and inherited lock fd (`main.rs:1812`) | There is no fork. Spawn detached, and pass the lock as an inheritable handle (`HANDLE` value in env) or have the child retake it. Redesign the claim handover. | L |
+| Waiter's fork+setsid and inherited lock fd (`main.rs:1934`, and `restart.rs` `adopt_claim`'s `fstat`, `dev`/`ino` match and `FD_CLOEXEC`) | There is no fork. Spawn detached, and pass the lock as an inheritable handle (`HANDLE` value in env) or have the child retake it. Redesign the claim handover. | L |
 | `process_group(0)` plus `killpg` timeouts (`shell.rs`) | A Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, terminated on timeout, or a sysinfo tree kill. MSYS `exec` creates separate Windows processes, so a job is the reliable route. | M |
 | `sigaction` SIGTERM/SIGHUP and `poll` POLLHUP (`tui.rs`) | `SetConsoleCtrlHandler` (`ctrlc` covers only C and BREAK, not `CTRL_CLOSE_EVENT`), and crossterm's input stream ending for hang-up. | M |
-| `sh -c` for templates, `gate`, `after_merge` and the feed source | Run Git Bash's `bash.exe -c` by absolute path. Find it from `CLAUDE_CODE_GIT_BASH_PATH`, then `HKLM`/`HKCU\Software\GitForWindows\InstallPath`, then `git` on PATH, then `C:\Program Files\Git\bin\bash.exe`. **Never** use bare `bash`, which may be WSL's `System32\bash.exe`. Alternatively, make the shell per-herd configurable (`pwsh -c`). Existing herd files are sh. | M (L if a second shell dialect is supported) |
+| `sh -c` for templates, `gate`, `after_merge`, the feed source and doctor's `queue.*` tracker check | Run Git Bash's `bash.exe -c` by absolute path. Find it from `CLAUDE_CODE_GIT_BASH_PATH`, then `HKLM`/`HKCU\Software\GitForWindows\InstallPath`, then `git` on PATH, then `C:\Program Files\Git\bin\bash.exe`. **Never** use bare `bash`, which may be WSL's `System32\bash.exe`. Alternatively, make the shell per-herd configurable (`pwsh -c`). Existing herd files are sh. | M (L if a second shell dialect is supported) |
 | `0o600`/`0o700` secret modes, uid checks | Files under `%USERPROFILE%` inherit a user-only DACL (secondary sources only). For anything outside the profile, set a protected DACL with `SetNamedSecurityInfoW` (SDDL `D:P(A;;GA;;;SY)(A;;GA;;;OW)`, as herdr's pipe does). The uid check becomes an owner-SID check. | M |
 | `openat`/`fstatat`/`O_NOFOLLOW` (broker request dir) | There is no dirfd API in std. Use `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` and check the attribute for reparse points, or drop the TOCTOU guard where the directory is user-only. | M |
+| `MetadataExt` `ino` (`notify.rs` `mark_id`) | `std::os::windows::fs::MetadataExt` lacks a stable file index; use `GetFileInformationByHandle` (volume serial plus file index), or drop identity for mtime plus size. | S |
+| `OsStrExt`/`OsStringExt` byte views (`init.rs`, `ledger.rs`, `process.rs`, `credentials.rs`) | `to_str` where UTF-8 is enough, `encode_wide` for Win32 calls. `access(W_OK)` becomes a test open or a DACL check; `drvfs_mounts` and the macOS args don't apply. | S |
+| `/proc` refusal file hook (`file_hook.rs`, D131) | None needed for `/proc`. Whether Windows has another place a member could read other processes' tokens from is part of the containment decision. | open |
 | `symlink` (skill install) | `symlink_dir` needs Developer Mode or privilege. A **junction** (`junction` crate) needs none and is directory-only. A copy also works. | S |
 | XDG and `HOME` dirs | Keep `XDG_*` as overrides, as herdr does, then fall back to `%APPDATA%\loopherd` for config and `%LOCALAPPDATA%\loopherd` for state. `dirs::state_dir()` is `None` on Windows, so a hand-rolled resolver is needed. `claude_dir` already honours `CLAUDE_CONFIG_DIR`; its `HOME` fallback becomes `%USERPROFILE%`. | S |
 | Hook command string (`install_hook.rs:115`) | Exec form (`{"command": "C:\\...\\loopherd.exe", "args": ["stop-hook"]}`) needs no shell but **loses the `\|\| true` guarantee**: exit 2 is a blocking verdict, not a failure, so `onFailure` doesn't apply, and it has no effect on `Stop`/`SubagentStop` anyway (hooks.md, `onFailure`). An old `loopherd.exe` without the subcommand exits 2 from clap and blocks every stop, prompt or Bash call; an always-exit-0 subcommand doesn't help, since the old binary lacks it. Options, open for the grill: keep shell form under Git Bash (`'<exe>' <sub> \|\| true` as today); `"shell": "powershell"` with an explicit exit-0 wrapper (`& '<exe>' <sub>; exit 0`); or exec form, accepting the risk. | open |
@@ -388,6 +426,11 @@ It is viable, with these caveats:
 - **No Windows host:** live behaviour of herdr's `agent start`, `pane
   process-info`, prompt detection and `agent start -- <args>` quoting with
   PowerShell panes.
+- **`agent read` under ConPTY:** whether scrollback, ANSI sequences and line
+  wrapping in `agent read` output match Unix, which loopherd's readers parse.
+- **`events.subscribe` over the pipe:** whether the subscription stream
+  behaves the same over a named pipe. Pipes have no read timeouts, so the event
+  reader's ack timeout (`src/herdr/events.rs:132`, `set_read_timeout`) has to change.
 - **Pipe access:** whether a plain `File::open(r"\\.\pipe\…")` works against
   herdr, versus needing `interprocess`.
 - **Claude Code:** the managed-settings path on Windows, the official Git Bash
