@@ -650,8 +650,7 @@ mod tests {
         assert!(runbook < next_steps, "{resume}");
         assert!(resume.contains("the runbook wins"), "{resume}");
         for fallback in [
-            "where it has one",
-            "the herd file's `repo =`",
+            "the herd file's `repo =`), where it has one (`docs/agents/shepherd.md`",
             "by the handoff's method otherwise",
         ] {
             assert!(resume.contains(fallback), "{resume}");

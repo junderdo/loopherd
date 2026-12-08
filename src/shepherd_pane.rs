@@ -551,8 +551,7 @@ mod tests {
         assert!(runbook < next_steps, "{prompt}");
         assert!(prompt.contains("the runbook wins"), "{prompt}");
         for fallback in [
-            "where it has one",
-            "the herd file's `repo =`",
+            "the herd file's `repo =`), where it has one (`docs/agents/shepherd.md`",
             "the handoff's method otherwise",
         ] {
             assert!(prompt.contains(fallback), "{prompt}");
