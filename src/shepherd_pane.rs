@@ -545,12 +545,16 @@ mod tests {
         assert!(prompt.contains("resuming after your handoff"), "{prompt}");
         assert!(prompt.contains(&moved.display().to_string()), "{prompt}");
         let runbook = prompt
-            .find("read this project's shepherd runbook")
+            .find("read the shepherd runbook of each repo your herds sit in")
             .expect(&prompt);
         let next_steps = prompt.find("the handoff's next steps").expect(&prompt);
         assert!(runbook < next_steps, "{prompt}");
         assert!(prompt.contains("the runbook wins"), "{prompt}");
-        for fallback in ["runbook, if it has one", "the handoff's method otherwise"] {
+        for fallback in [
+            "where it has one",
+            "the herd file's `repo =`",
+            "the handoff's method otherwise",
+        ] {
             assert!(prompt.contains(fallback), "{prompt}");
         }
         assert!(!handoff.exists() && moved.exists());

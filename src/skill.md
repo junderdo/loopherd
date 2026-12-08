@@ -381,10 +381,13 @@ The plan, in order.
 What would bite whoever picks this up.
 ```
 
-A next step names the work and the runbook's procedure for it ("grill
-<task> per the runbook's Grilling section"), not a skill or method of its
-own, where the runbook has one; otherwise it names the method. Where a
-handoff and the runbook disagree, the runbook wins.
+A shepherd's next step names the work and, where the runbook has a
+procedure for it, points to that instead of a skill or method of its own
+("grill <task> per the runbook's Grilling section"); where it has none,
+the step names the method. Where a handoff and the runbook disagree, the
+runbook wins. A lead's procedures live in its prompt file, so a lead's next
+step points there the same way, never to a runbook: its successor is never
+sent to one.
 
 **Restart** whoever's `handoff` line you read: a lead restarts its own
 workers, and the shepherd restarts workers of unled herds and members in no
@@ -539,9 +542,9 @@ pasted line, run `loopherd --skill`, read the handoff at the path it names
 (or `prev.md` beside it, if a resume already moved it there),
 `loopherd status` and `loopherd reports --all --tail 40` (for a fuller
 history, `--since <time>` or plain `--all`), then re-arm your watch,
-read this project's shepherd runbook, if it has one
-(`docs/agents/shepherd.md` unless its AGENTS.md says otherwise), and carry
-on from its next steps, each by the runbook's procedure where it has one
+read the shepherd runbook of each repo your herds sit in (the herd file's
+`repo =`), where it has one (`docs/agents/shepherd.md` unless that repo's
+AGENTS.md says otherwise), and carry on from its next steps, each by the runbook's procedure where it has one
 and by the handoff's method otherwise: where they disagree, the runbook
 wins.
 

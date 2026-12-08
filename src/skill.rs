@@ -644,13 +644,14 @@ mod tests {
         let own = section("\n### Your own handoff\n", "\n### Notifying the human\n");
         let resume = &own[own.find("In a fresh session").expect(&own)..];
         let runbook = resume
-            .find("read this project's shepherd runbook")
+            .find("read the shepherd runbook of each repo your herds sit in")
             .expect(resume);
         let next_steps = resume.find("carry on from its next steps").expect(resume);
         assert!(runbook < next_steps, "{resume}");
         assert!(resume.contains("the runbook wins"), "{resume}");
         for fallback in [
-            "runbook, if it has one",
+            "where it has one",
+            "the herd file's `repo =`",
             "by the handoff's method otherwise",
         ] {
             assert!(resume.contains(fallback), "{resume}");
@@ -661,10 +662,12 @@ mod tests {
     fn a_handoffs_next_step_names_the_work_and_the_runbooks_procedure_not_a_method() {
         let handoffs = section("\n### Handoffs\n", "**Restart**");
         for rule in [
-            "names the work and the runbook's procedure for it",
+            "A shepherd's next step names the work and, where the runbook has a procedure for it, points to that instead of a skill or method of its own",
             "grill <task> per the runbook's Grilling section",
-            "not a skill or method of its own, where the runbook has one; otherwise it names the method",
+            "where it has none, the step names the method",
             "Where a handoff and the runbook disagree, the runbook wins",
+            "A lead's procedures live in its prompt file",
+            "never to a runbook",
         ] {
             assert!(
                 handoffs.contains(rule),
