@@ -1,0 +1,190 @@
+# Authority wire protocol, v1
+
+How a client (a laptop's loopherd, later a host's outbox or the phone page)
+talks to a self-hosted or cloud **authority** (D211, D223). An authority
+keeps one **event log per herd**. It orders writes, numbers them, and serves
+them to clients, who resume from a cursor.
+
+`src/herd_log.rs` is this contract in code: the `HerdLog` trait, an in-process
+log, and the conformance suite every placement runs. Where this page and the
+suite disagree, the suite wins; fix this page.
+
+## Open question
+
+**Is the per-herd log the embedded authority's source of truth too, or only
+the wire's?** This is not decided yet. Either embedded loopherd keeps a herd
+log whose events its state files derive from, or it keeps writing its files
+and only a served authority turns them into a log. Nothing on this page
+depends on the answer: a served authority speaks this log either way.
+
+## Transport and addressing
+
+- TLS only, with the server's self-signed certificate. A client pins the
+  SHA-256 fingerprint of the leaf certificate's DER bytes when it pairs, and
+  refuses any other certificate. There is no plain-text or unauthenticated
+  mode.
+- A server listens only on the interfaces given in its config or flags.
+- Every path starts with `/v1`. A breaking change takes a new prefix.
+- A herd is addressed by its name, the same name as its herd file
+  (`herd::is_name`: not empty, no `/`, no leading `.`), percent-encoded as
+  one path segment.
+
+| Path | Method | What |
+|---|---|---|
+| `/v1/pair` | `POST` | Trade a pairing code for a device token (no bearer token) |
+| `/v1/herds` | `GET` | Names of the herds that have a log |
+| `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
+
+## Devices and tokens
+
+- `loopherd authority pair` on the server prints a one-time code (and a
+  terminal QR of it). The code is good for one pairing and expires after
+  10 minutes.
+- The client sends `POST /v1/pair` with
+  `{"code": "<code>", "device": "<device name>"}`. The server answers
+  `{"device": "<device name>", "token": "<token>"}`. The token is 32 random
+  bytes, base64url without padding, and is shown only this once. The server
+  keeps only its SHA-256.
+- Every other request carries `Authorization: Bearer <token>`. That includes
+  the WebSocket upgrade, so tokens never appear in URLs.
+- Revoking a device invalidates its token at once. The server closes the
+  device's open sockets with close code `4401`.
+- Device names are unique per authority. Pairing with a name already in use
+  is refused with `device_exists`; revoke the old device first.
+
+## Events
+
+An event is one JSON object:
+
+```json
+{"seq": 42, "write_id": "laptop-7f3c9a1e-0005", "body": {"kind": "…", "…": "…"}}
+```
+
+- `seq` is assigned by the authority: 1 for a herd's first event, then one
+  more for each event, with no gaps. Sequence numbers are per herd; two herds'
+  numbers say nothing about each other's order.
+- `write_id` comes from the client that wrote the event (below).
+- `body` is the change itself, any JSON value. The log orders and stores
+  bodies without reading them. The stores that write them (ledger, mailboxes,
+  handoffs, paused, locks, shepherd record, herd definitions) will use
+  objects with a `kind`, specified with those stores' move onto the wire
+  (LH-810).
+- A herd's log exists from its first event. A served herd's first events
+  hold the state the server adopted from its files.
+- v1 keeps all history. Compaction comes later.
+
+### Cursors
+
+A **cursor** is the `seq` of the last event a client has applied, and 0 for
+none. Reading "after cursor `c`" gives every event with `seq > c`, in order.
+A client stores its cursor per herd and per authority, and resumes from it
+after a disconnect, so it neither misses nor repeats an event. A cursor
+greater than the herd's last `seq` is refused with `cursor_ahead`. The
+client's cursor then belongs to some other history, for example after a
+server's state was reset, and the client must start again from a snapshot.
+
+### Snapshots
+
+A **snapshot** is the herd's state folded from events 1 to its `cursor`.
+A new client takes a snapshot, then follows the log after the snapshot's
+cursor. The fold is the authority's; clients apply later events with the
+same fold.
+
+### Write IDs
+
+Every write carries a `write_id` the client makes: 1 to 128 printable ASCII
+characters with no spaces. The client's device name, a random part and a
+counter keep IDs unique, for example `laptop-7f3c9a1e-0005`. A client that
+doesn't know whether a write landed (a dropped socket, an outbox replay)
+sends it again with the same ID. Within a herd, an ID is applied at most
+once:
+
+- The same ID with the same body is acknowledged again with the original
+  `seq` and `"duplicate": true`. Nothing is appended.
+- The same ID with a different body is refused with `write_id_reused`.
+- IDs are scoped to their herd; the same ID in another herd is unrelated.
+
+## The log socket
+
+`GET /v1/herds/<herd>/log` upgraded to a WebSocket. Every message is one JSON
+text frame with a `type`.
+
+A client that reads sends one of these, once per socket:
+
+```json
+{"type": "snapshot"}
+{"type": "follow", "cursor": 42}
+```
+
+- To `snapshot`, the server sends
+  `{"type": "snapshot", "cursor": 42, "state": …}`, then follows from that
+  cursor.
+- To `follow`, the server sends every event after `cursor`, then
+  `{"type": "caught_up", "cursor": <last seq sent>}`, then keeps following.
+  `caught_up` is what lets a client read a finite backlog and stop.
+- Following means each new event is sent as
+  `{"type": "event", "seq": …, "write_id": …, "body": …}` as it is appended,
+  in `seq` order, with none skipped.
+
+A client may write at any time, including as its first message or on a
+socket that never reads:
+
+```json
+{"type": "write", "write_id": "laptop-7f3c9a1e-0005", "body": {"kind": "…"}}
+```
+
+The server answers each write with
+`{"type": "ack", "write_id": "…", "seq": 43, "duplicate": false}` or an
+error naming the `write_id`. The writer also receives its own event on the
+stream like everyone else; acks and events may interleave in either order.
+
+Opening a socket to a herd with no log succeeds; its first write creates
+the herd's log. A `snapshot` or `follow` of a herd with no log is refused
+with `unknown_herd`, and the socket closes.
+
+## Errors
+
+An error is one JSON object with a stable `code` and a human `message`.
+Before the upgrade it is the HTTP response body. On the socket it is a frame
+`{"type": "error", "code": "…", "message": "…"}`, carrying `write_id` when it
+answers a write.
+
+| `code` | HTTP | On the socket | When |
+|---|---|---|---|
+| `unauthorized` | 401 | close `4401` | Token missing, unknown or revoked |
+| `bad_pairing_code` | 403 | | Pairing code wrong, used or expired |
+| `device_exists` | 409 | | Pairing with a device name already in use |
+| `bad_herd_name` | 400 | | The path's herd isn't a herd name |
+| `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
+| `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event |
+| `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice |
+| `bad_write_id` | | frame, socket stays open | Write ID empty, too long or not printable ASCII |
+| `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
+| `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |
+
+A failed certificate pin is the client's own refusal: it drops the
+connection before sending its token.
+
+## Conformance
+
+`herd_log::conformance` holds the checks every log passes, whatever holds
+it: in process, behind `loopherd authority serve` through the client, or a
+future cloud authority. They cover numbering from 1 with no gaps, reading
+after a cursor, refusing a cursor ahead, applying a repeated write ID once,
+refusing a reused ID with a different body, per-herd write IDs, snapshots
+as the fold up to their cursor, following a snapshot without missing or
+repeating an event, unknown herds, bad names and IDs, and one total order
+under concurrent writers.
+
+A placement runs the suite with
+`herd_log_conformance!(|fold| <a fresh, empty log of that placement, folding with fold>)`.
+Each check builds its own and reuses herd names, so the log must not be
+shared between checks. The suite gives its own fold, so it runs against an
+authority started for the test with that fold: an in-process `serve` reached
+through the client, or a cloud authority's test build. A deployed authority,
+whose fold is fixed, isn't a target. The suite is test-only code in the
+binary crate, so it runs from the crate's own tests.
+
+The suite also races retries of one write ID and takes snapshots during
+writes, because a remote authority can get either wrong where the
+in-process log's single lock can't.

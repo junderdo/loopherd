@@ -14,6 +14,7 @@ mod gate_runs;
 mod github;
 mod handoff;
 mod herd;
+mod herd_log;
 mod herd_view;
 mod herdr;
 mod herdr_keys;

@@ -1,0 +1,428 @@
+//! A herd's event log, the core of the authority wire contract in
+//! `docs/protocol.md`: the log orders each herd's writes, numbers them from 1,
+//! applies a write ID at most once, and serves events after a cursor or as a
+//! snapshot to follow from.
+#![cfg_attr(not(test), allow(dead_code))] // Its first callers are the authority server and client.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+
+use serde_json::Value;
+
+/// The longest write ID a log takes, in bytes.
+pub const MAX_WRITE_ID: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub seq: u64,
+    pub write_id: String,
+    pub body: Value,
+}
+
+/// A herd's state folded up to `cursor`, the last event it includes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub cursor: u64,
+    pub state: Value,
+}
+
+/// Folds one event into a herd's state, which starts as `null`.
+pub type Fold = fn(&mut Value, &Event);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appended {
+    New(u64),
+    /// The write ID was already applied, at this sequence number; nothing changed.
+    Duplicate(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogError {
+    BadHerdName(String),
+    BadWriteId(String),
+    UnknownHerd(String),
+    CursorAhead { cursor: u64, head: u64 },
+    WriteIdReused(String),
+}
+
+impl LogError {
+    /// The error's `code` on the wire.
+    pub fn code(&self) -> &'static str {
+        match self {
+            LogError::BadHerdName(_) => "bad_herd_name",
+            LogError::BadWriteId(_) => "bad_write_id",
+            LogError::UnknownHerd(_) => "unknown_herd",
+            LogError::CursorAhead { .. } => "cursor_ahead",
+            LogError::WriteIdReused(_) => "write_id_reused",
+        }
+    }
+}
+
+impl std::fmt::Display for LogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            LogError::BadHerdName(herd) => write!(f, "{herd:?} is not a herd name"),
+            LogError::BadWriteId(id) => write!(
+                f,
+                "{id:?} is not a write ID: 1 to {MAX_WRITE_ID} printable ASCII characters, no spaces"
+            ),
+            LogError::UnknownHerd(herd) => write!(f, "no herd {herd:?} on this authority"),
+            LogError::CursorAhead { cursor, head } => {
+                write!(f, "cursor {cursor} is past the log's last event, {head}")
+            }
+            LogError::WriteIdReused(id) => {
+                write!(
+                    f,
+                    "write ID {id:?} was already applied with a different body"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for LogError {}
+
+/// Each herd's log on one authority. A herd's log exists from its first append.
+pub trait HerdLog: Send + Sync {
+    /// Appends `body` as `herd`'s next event, unless `write_id` was applied
+    /// to `herd` before: then the same body is a [`Appended::Duplicate`] and
+    /// a different one is [`LogError::WriteIdReused`].
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError>;
+    /// `herd`'s events after `cursor`, in order; cursor 0 reads from the start.
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError>;
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError>;
+}
+
+/// A log held in this process's memory.
+pub struct InProcessLog {
+    fold: Fold,
+    herds: Mutex<BTreeMap<String, Herd>>,
+}
+
+struct Herd {
+    events: Vec<Event>,
+    applied: HashMap<String, u64>,
+    state: Value,
+}
+
+impl InProcessLog {
+    pub fn new(fold: Fold) -> Self {
+        InProcessLog {
+            fold,
+            herds: Mutex::default(),
+        }
+    }
+}
+
+impl HerdLog for InProcessLog {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        check_herd(herd)?;
+        check_write_id(write_id)?;
+        let mut herds = self.herds.lock().unwrap();
+        let log = herds.entry(herd.to_string()).or_insert_with(|| Herd {
+            events: vec![],
+            applied: HashMap::new(),
+            state: Value::Null,
+        });
+        if let Some(&seq) = log.applied.get(write_id) {
+            return match log.events[seq as usize - 1].body == body {
+                true => Ok(Appended::Duplicate(seq)),
+                false => Err(LogError::WriteIdReused(write_id.into())),
+            };
+        }
+        let seq = log.events.len() as u64 + 1;
+        let event = Event {
+            seq,
+            write_id: write_id.into(),
+            body,
+        };
+        (self.fold)(&mut log.state, &event);
+        log.applied.insert(write_id.into(), seq);
+        log.events.push(event);
+        Ok(Appended::New(seq))
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        check_herd(herd)?;
+        let herds = self.herds.lock().unwrap();
+        let log = herds
+            .get(herd)
+            .ok_or_else(|| LogError::UnknownHerd(herd.into()))?;
+        let head = log.events.len() as u64;
+        if cursor > head {
+            return Err(LogError::CursorAhead { cursor, head });
+        }
+        Ok(log.events[cursor as usize..].to_vec())
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        check_herd(herd)?;
+        let herds = self.herds.lock().unwrap();
+        let log = herds
+            .get(herd)
+            .ok_or_else(|| LogError::UnknownHerd(herd.into()))?;
+        Ok(Snapshot {
+            cursor: log.events.len() as u64,
+            state: log.state.clone(),
+        })
+    }
+}
+
+fn check_herd(herd: &str) -> Result<(), LogError> {
+    match crate::herd::is_name(herd) {
+        true => Ok(()),
+        false => Err(LogError::BadHerdName(herd.into())),
+    }
+}
+
+fn check_write_id(id: &str) -> Result<(), LogError> {
+    let printable = id.bytes().all(|b| b.is_ascii_graphic());
+    match !id.is_empty() && id.len() <= MAX_WRITE_ID && printable {
+        true => Ok(()),
+        false => Err(LogError::BadWriteId(id.into())),
+    }
+}
+
+/// The checks every [`HerdLog`] passes, whatever holds it. Run them all with
+/// [`herd_log_conformance!`], giving it a way to build a fresh, empty log of
+/// its own for each check that folds with the suite's [`Fold`].
+#[cfg(test)]
+pub mod conformance {
+    use serde_json::{Value, json};
+
+    use super::{Appended, Event, Fold, HerdLog, LogError, MAX_WRITE_ID};
+
+    pub type Make<'a> = &'a dyn Fn(Fold) -> Box<dyn HerdLog>;
+
+    /// The suite's state: every body so far, in order.
+    pub fn collect(state: &mut Value, event: &Event) {
+        match state {
+            Value::Array(bodies) => bodies.push(event.body.clone()),
+            _ => *state = json!([event.body]),
+        }
+    }
+
+    fn new(make: Make) -> Box<dyn HerdLog> {
+        make(collect)
+    }
+
+    fn append(log: &dyn HerdLog, herd: &str, write_id: &str, body: Value) -> u64 {
+        match log.append(herd, write_id, body) {
+            Ok(Appended::New(seq)) => seq,
+            other => panic!("append {herd} {write_id}: {other:?}"),
+        }
+    }
+
+    fn seqs(events: &[Event]) -> Vec<u64> {
+        events.iter().map(|e| e.seq).collect()
+    }
+
+    pub fn each_herd_numbers_its_events_from_1_with_no_gaps(make: Make) {
+        let log = new(make);
+        assert_eq!(append(&*log, "alpha", "a1", json!(1)), 1);
+        assert_eq!(append(&*log, "alpha", "a2", json!(2)), 2);
+        assert_eq!(append(&*log, "beta", "b1", json!(3)), 1);
+        assert_eq!(append(&*log, "alpha", "a3", json!(4)), 3);
+        let read = log.read_after("alpha", 0).unwrap();
+        assert_eq!(seqs(&read), [1, 2, 3]);
+        let bodies: Vec<_> = read.iter().map(|e| e.body.clone()).collect();
+        assert_eq!(bodies, [json!(1), json!(2), json!(4)]);
+        assert_eq!(read[1].write_id, "a2");
+    }
+
+    pub fn a_read_resumes_after_its_cursor(make: Make) {
+        let log = new(make);
+        for n in 1..=5 {
+            append(&*log, "alpha", &format!("w{n}"), json!(n));
+        }
+        assert_eq!(seqs(&log.read_after("alpha", 2).unwrap()), [3, 4, 5]);
+        assert_eq!(log.read_after("alpha", 5).unwrap(), []);
+    }
+
+    pub fn a_cursor_past_the_last_event_is_refused(make: Make) {
+        let log = new(make);
+        append(&*log, "alpha", "w1", json!(1));
+        let err = log.read_after("alpha", 2).unwrap_err();
+        assert_eq!(err, LogError::CursorAhead { cursor: 2, head: 1 });
+        assert_eq!(err.code(), "cursor_ahead");
+    }
+
+    pub fn a_repeated_write_id_applies_once(make: Make) {
+        let log = new(make);
+        append(&*log, "alpha", "w1", json!({"say": "hi"}));
+        append(&*log, "alpha", "w2", json!(2));
+        let again = log.append("alpha", "w1", json!({"say": "hi"}));
+        assert_eq!(again, Ok(Appended::Duplicate(1)));
+        assert_eq!(seqs(&log.read_after("alpha", 0).unwrap()), [1, 2]);
+        let snapshot = log.snapshot("alpha").unwrap();
+        assert_eq!(snapshot.cursor, 2);
+        assert_eq!(snapshot.state, json!([{"say": "hi"}, 2]));
+    }
+
+    pub fn racing_retries_of_one_write_apply_once(make: Make) {
+        let log = new(make);
+        let outcomes: Vec<_> = std::thread::scope(|scope| {
+            let tries: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| log.append("alpha", "w1", json!("once"))))
+                .collect();
+            tries.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let new = outcomes.iter().filter(|o| **o == Ok(Appended::New(1)));
+        assert_eq!(new.count(), 1, "{outcomes:?}");
+        let duplicate = Ok(Appended::Duplicate(1));
+        assert_eq!(outcomes.iter().filter(|o| **o == duplicate).count(), 7);
+        assert_eq!(log.snapshot("alpha").unwrap().state, json!(["once"]));
+    }
+
+    pub fn a_write_id_reused_with_another_body_is_refused(make: Make) {
+        let log = new(make);
+        append(&*log, "alpha", "w1", json!(1));
+        let err = log.append("alpha", "w1", json!(2)).unwrap_err();
+        assert_eq!(err, LogError::WriteIdReused("w1".into()));
+        assert_eq!(err.code(), "write_id_reused");
+        assert_eq!(seqs(&log.read_after("alpha", 0).unwrap()), [1]);
+        assert_eq!(log.snapshot("alpha").unwrap().state, json!([1]));
+    }
+
+    pub fn write_ids_are_per_herd(make: Make) {
+        let log = new(make);
+        append(&*log, "alpha", "w1", json!(1));
+        assert_eq!(log.append("beta", "w1", json!(2)), Ok(Appended::New(1)));
+    }
+
+    pub fn a_snapshot_is_the_fold_of_every_event_up_to_its_cursor(make: Make) {
+        let log = new(make);
+        append(&*log, "alpha", "w1", json!("one"));
+        append(&*log, "alpha", "w2", json!("two"));
+        append(&*log, "beta", "w1", json!("other herd"));
+        let snapshot = log.snapshot("alpha").unwrap();
+        assert_eq!(snapshot.cursor, 2);
+        assert_eq!(snapshot.state, json!(["one", "two"]));
+    }
+
+    pub fn following_a_snapshot_misses_and_repeats_nothing(make: Make) {
+        let log = new(make);
+        append(&*log, "alpha", "w1", json!(1));
+        append(&*log, "alpha", "w2", json!(2));
+        let snapshot = log.snapshot("alpha").unwrap();
+        append(&*log, "alpha", "w3", json!(3));
+        append(&*log, "alpha", "w4", json!(4));
+        let follow = log.read_after("alpha", snapshot.cursor).unwrap();
+        assert_eq!(seqs(&follow), [3, 4]);
+        let mut state = snapshot.state;
+        follow.iter().for_each(|e| collect(&mut state, e));
+        assert_eq!(state, log.snapshot("alpha").unwrap().state);
+    }
+
+    pub fn a_snapshot_taken_during_writes_matches_its_cursor(make: Make) {
+        let log = new(make);
+        append(&*log, "alpha", "w0", json!(0));
+        let log = &*log;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1..=200 {
+                    append(log, "alpha", &format!("w{n}"), json!(n));
+                }
+            });
+            for _ in 0..200 {
+                let snapshot = log.snapshot("alpha").unwrap();
+                let held = snapshot.state.as_array().map_or(0, Vec::len);
+                assert_eq!(held as u64, snapshot.cursor, "{snapshot:?}");
+            }
+        });
+    }
+
+    pub fn a_herd_never_written_is_unknown(make: Make) {
+        let log = new(make);
+        append(&*log, "alpha", "w1", json!(1));
+        let unknown = LogError::UnknownHerd("beta".into());
+        assert_eq!(log.read_after("beta", 0), Err(unknown.clone()));
+        assert_eq!(log.snapshot("beta"), Err(unknown.clone()));
+        assert_eq!(unknown.code(), "unknown_herd");
+    }
+
+    pub fn a_bad_herd_name_or_write_id_is_refused_and_appends_nothing(make: Make) {
+        let log = new(make);
+        for herd in ["", ".hidden", "a/b"] {
+            let err = log.append(herd, "w1", json!(1)).unwrap_err();
+            assert_eq!(err.code(), "bad_herd_name", "{herd:?}");
+            assert_eq!(log.read_after(herd, 0).unwrap_err().code(), "bad_herd_name");
+            assert_eq!(log.snapshot(herd).unwrap_err().code(), "bad_herd_name");
+        }
+        let too_long = "w".repeat(MAX_WRITE_ID + 1);
+        for id in ["", "has space", "tab\t", too_long.as_str()] {
+            let err = log.append("alpha", id, json!(1)).unwrap_err();
+            assert_eq!(err.code(), "bad_write_id", "{id:?}");
+        }
+        assert_eq!(log.snapshot("alpha").unwrap_err().code(), "unknown_herd");
+        let longest = "w".repeat(MAX_WRITE_ID);
+        assert_eq!(
+            log.append("alpha", &longest, json!(1)),
+            Ok(Appended::New(1))
+        );
+    }
+
+    pub fn concurrent_writers_get_one_total_order(make: Make) {
+        let log = new(make);
+        let (writers, each) = (4, 25);
+        std::thread::scope(|scope| {
+            for w in 0..writers {
+                let log = &*log;
+                scope.spawn(move || {
+                    for n in 0..each {
+                        append(log, "alpha", &format!("{w}-{n}"), json!([w, n]));
+                    }
+                });
+            }
+        });
+        let events = log.read_after("alpha", 0).unwrap();
+        assert_eq!(seqs(&events), (1..=writers * each).collect::<Vec<_>>());
+        for w in 0..writers {
+            let own: Vec<_> = events.iter().filter(|e| e.body[0] == json!(w)).collect();
+            let order: Vec<_> = own.iter().map(|e| e.body[1].clone()).collect();
+            assert_eq!(order, (0..each).map(|n| json!(n)).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// One `#[test]` per [`conformance`] check, each building a fresh log with
+/// `$make`, a `Fn(Fold) -> Box<dyn HerdLog>`.
+#[cfg(test)]
+macro_rules! herd_log_conformance {
+    ($make:expr) => {
+        $crate::herd_log::herd_log_conformance!(
+            $make;
+            each_herd_numbers_its_events_from_1_with_no_gaps,
+            a_read_resumes_after_its_cursor,
+            a_cursor_past_the_last_event_is_refused,
+            a_repeated_write_id_applies_once,
+            a_write_id_reused_with_another_body_is_refused,
+            racing_retries_of_one_write_apply_once,
+            write_ids_are_per_herd,
+            a_snapshot_is_the_fold_of_every_event_up_to_its_cursor,
+            following_a_snapshot_misses_and_repeats_nothing,
+            a_snapshot_taken_during_writes_matches_its_cursor,
+            a_herd_never_written_is_unknown,
+            a_bad_herd_name_or_write_id_is_refused_and_appends_nothing,
+            concurrent_writers_get_one_total_order,
+        );
+    };
+    ($make:expr; $($check:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $check() {
+                $crate::herd_log::conformance::$check(&$make);
+            }
+        )+
+    };
+}
+
+#[cfg(test)]
+pub(crate) use herd_log_conformance;
+
+#[cfg(test)]
+mod tests {
+    use super::{HerdLog, InProcessLog};
+
+    super::herd_log_conformance!(|fold| Box::new(InProcessLog::new(fold)) as Box<dyn HerdLog>);
+}
