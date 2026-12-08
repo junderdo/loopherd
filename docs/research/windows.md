@@ -30,8 +30,8 @@ below comes from docs or source, and the ones never exercised are listed in
   D105, D107, D131) assumes that sandbox exists.
 - **loopherd has no Windows code path.** `src/` has no `cfg(windows)` path;
   its only gates are Linux/macOS splits (`cfg(target_os = ...)`, as in
-  `src/lock.rs` and `src/broker.rs`) and four `cfg(unix)` symlink tests
-  (`src/config.rs:669`, `:687`, `:706`, `:1057`). `std::os::unix` is used in
+  `src/lock.rs` and `src/broker.rs`) and four `cfg(unix)` tests, three
+  symlink and one file mode (`src/config.rs:669`, `:687`, `:706`, `:1057`). `std::os::unix` is used in
   34 files, and `libc` supplies
   `flock`, `fork`, `setsid`, `kill`, `killpg`, `sigaction`, `poll`, `fcntl`,
   `openat` and the rest. It would not compile for MSVC. CI builds only Linux
@@ -272,7 +272,7 @@ design question.
 | `sh -c` for templates, `gate`, `after_merge`, the feed source and doctor's `queue.*` tracker check | Run Git Bash's `bash.exe -c` by absolute path. Find it from `CLAUDE_CODE_GIT_BASH_PATH`, then `HKLM`/`HKCU\Software\GitForWindows\InstallPath`, then `git` on PATH, then `C:\Program Files\Git\bin\bash.exe`. **Never** use bare `bash`, which may be WSL's `System32\bash.exe`. Alternatively, make the shell per-herd configurable (`pwsh -c`). Existing herd files are sh. | M (L if a second shell dialect is supported) |
 | `0o600`/`0o700` secret modes, uid checks | Files under `%USERPROFILE%` inherit a user-only DACL (secondary sources only). For anything outside the profile, set a protected DACL with `SetNamedSecurityInfoW` (SDDL `D:P(A;;GA;;;SY)(A;;GA;;;OW)`, as herdr's pipe does). The uid check becomes an owner-SID check. | M |
 | `openat`/`fstatat`/`O_NOFOLLOW` (broker request dir) | There is no dirfd API in std. Use `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` and check the attribute for reparse points, or drop the TOCTOU guard where the directory is user-only. | M |
-| `MetadataExt` `dev`/`ino` (`notify.rs` `mark_id`) | `std::os::windows::fs::MetadataExt` lacks a stable file index; use `GetFileInformationByHandle` (volume serial plus file index), or drop identity for mtime plus size. | S |
+| `MetadataExt` `ino` (`notify.rs` `mark_id`) | `std::os::windows::fs::MetadataExt` lacks a stable file index; use `GetFileInformationByHandle` (volume serial plus file index), or drop identity for mtime plus size. | S |
 | `OsStrExt`/`OsStringExt` byte views (`init.rs`, `ledger.rs`, `process.rs`, `credentials.rs`) | `to_str` where UTF-8 is enough, `encode_wide` for Win32 calls. `access(W_OK)` becomes a test open or a DACL check; `drvfs_mounts` and the macOS args don't apply. | S |
 | `/proc` refusal file hook (`file_hook.rs`, D131) | None needed for `/proc`. Whether Windows has another place a member could read other processes' tokens from is part of the containment decision. | open |
 | `symlink` (skill install) | `symlink_dir` needs Developer Mode or privilege. A **junction** (`junction` crate) needs none and is directory-only. A copy also works. | S |
