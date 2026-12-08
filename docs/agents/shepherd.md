@@ -205,15 +205,26 @@ points at it. A restart re-renders the prompt file, so then have the lead
 restart onto it:
 
 ```bash
-loopherd tell lead-loopherd-cards "Your prompt file changed: start no new gate or reviewer from now on; at your next wake with none running, stop every background shell and Monitor you started, write your handoff, report --kind handoff, then run loopherd restart --self."
+loopherd tell lead-loopherd-cards "Your prompt file changed: start no new gate or reviewer from now on; at your next wake with none running, stop every background shell and Monitor you started, write your handoff with each gate or review you held listed in its Next steps, report --kind handoff, then run loopherd restart --self."
 ```
 
 Without the hold, a lead with staggered workers starts the next gate or
 review on each wake, never reaches one with none running, and keeps the old
-prompt until its context limit. The tell lives only in the lead's context,
-which an auto-compaction can drop, so expect a `lead-loopherd-cards handoff
-…` line on your watch after it; if none comes within about an hour, send the
-tell again.
+prompt until its context limit. The held list matters because a worker's
+`done` that lands during the hold is printed and marked read by the old
+lead's watch; the restarted lead's watch never prints it again, so only the
+handoff carries that PR to its gate.
+
+Note the time you sent the tell. It lives only in the lead's context, which
+an auto-compaction can drop, so expect a `lead-loopherd-cards handoff …`
+line on your watch after it. If none comes within about an hour, check
+before sending it again: in a quiet herd the lead's next wake may be its own
+hourly heartbeat while a gate still runs, so it may be handing off right
+then. Run `loopherd reports --all lead-loopherd-cards --since '<the tell's
+time>'`; send the tell again only when it shows neither a `handoff` report
+nor a `start` (a restart records one). Either means the tell already took,
+and a second one would make the fresh lead hold gates and restart for
+nothing.
 
 For an unled herd, close out either way below; feed's `after_merge` and
 the reap (once the card is in Done) then close the grill's pane, worktree and
