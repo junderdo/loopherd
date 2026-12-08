@@ -384,8 +384,9 @@ fn resume_from_moved_handoff(state: &Path, written: SystemTime) -> Result<String
         "You are the loopherd shepherd, resuming after your handoff. Run `loopherd --skill`, \
          read your handoff at {} (written {}), run `loopherd status` and \
          `loopherd reports --all --tail 40` (for a fuller history, `--since <time>` or plain \
-         `--all`), re-arm your watch, read this project's shepherd runbook, \
-         if it has one (`docs/agents/shepherd.md` unless its AGENTS.md says otherwise), and \
+         `--all`), re-arm your watch, read the shepherd runbook of each repo your herds sit in \
+         (the herd file's `repo =`), where it has one (`docs/agents/shepherd.md` unless \
+         that repo's AGENTS.md says otherwise), and \
          continue from the handoff's next steps, following the runbook's procedure where it \
          has one and the handoff's method otherwise; where they disagree, the runbook wins.{warning}",
         read.display(),
