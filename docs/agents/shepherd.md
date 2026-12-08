@@ -221,10 +221,11 @@ line on your watch after it. If none comes within about an hour, check
 before sending it again: in a quiet herd the lead's next wake may be its own
 hourly heartbeat while a gate still runs, so it may be handing off right
 then. Run `loopherd reports --all lead-loopherd-cards --since '<the tell's
-time>'`; send the tell again only when it shows neither a `handoff` report
-nor a `start` (a restart records one). Either means the tell already took,
-and a second one would make the fresh lead hold gates and restart for
-nothing.
+time>'`; send the tell again only when it shows no `handoff` report. A
+handoff means the tell already took (`restart --self` always follows one),
+and a second tell would make the fresh lead hold gates and restart for
+nothing. A bare `start` doesn't count: a revive records one too and resumes
+the old prompt.
 
 For an unled herd, close out either way below; feed's `after_merge` and
 the reap (once the card is in Done) then close the grill's pane, worktree and
