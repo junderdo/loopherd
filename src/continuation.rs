@@ -2,9 +2,12 @@
 //! SessionStart hook; the old transcript then holds a `continued-in` record
 //! naming the new session (D33).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use anyhow::Result;
 use serde_json::Value;
@@ -121,11 +124,72 @@ pub fn session_in(transcript: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// A transcript as read when it had `len` bytes and was modified at
+/// `modified`: `last` covers its complete lines, the first `scanned` bytes.
+struct Seen {
+    len: u64,
+    modified: SystemTime,
+    scanned: u64,
+    last: Option<Next>,
+    next: Next,
+}
+
+/// The last `continued-in`, `user` or `assistant` record: the session it
+/// continued in, or none for a turn or an unusable record.
+type Next = Option<String>;
+
+/// Transcripts already read. Claude only appends to them, so a watch tick
+/// reads just what was added since the last one.
+static SEEN: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
+
 /// The session the last `continued-in` record names, when it is a plain file
 /// name and no turn follows it: a resumed session goes on in its own transcript.
 fn continued_in(transcript: &Path) -> Option<String> {
-    let bytes = fs::read(transcript).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
+    let seen = || SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(meta) = fs::metadata(transcript) else {
+        seen().remove(transcript);
+        return None;
+    };
+    let len = meta.len();
+    let Ok(modified) = meta.modified() else {
+        return last_record(&read_from(transcript, 0)?).flatten();
+    };
+    let (from, earlier) = match seen().get(transcript) {
+        Some(s) if (s.len, s.modified) == (len, modified) => return s.next.clone(),
+        Some(s) if s.len < len => (s.scanned, s.last.clone()),
+        _ => (0, None),
+    };
+    let bytes = read_from(transcript, from)?;
+    let (complete, partial) = match bytes.iter().rposition(|b| *b == b'\n') {
+        Some(end) => bytes.split_at(end + 1),
+        None => (&[][..], &bytes[..]),
+    };
+    let last = last_record(complete).or(earlier);
+    let next = last_record(partial).or(last.clone()).flatten();
+    let scanned = from + complete.len() as u64;
+    seen().insert(
+        transcript.to_path_buf(),
+        Seen {
+            len,
+            modified,
+            scanned,
+            last,
+            next: next.clone(),
+        },
+    );
+    next
+}
+
+fn read_from(path: &Path, offset: u64) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn last_record(bytes: &[u8]) -> Option<Next> {
+    let text = String::from_utf8_lossy(bytes);
     let last = text
         .lines()
         .rev()
@@ -136,10 +200,13 @@ fn continued_in(transcript: &Path) -> Option<String> {
                 Some("continued-in" | "user" | "assistant")
             )
         })?;
-    (last["type"] == "continued-in")
-        .then(|| last["continuedInSessionId"].as_str())?
-        .filter(|s| is_plain_name(s))
-        .map(str::to_string)
+    Some(
+        (last["type"] == "continued-in")
+            .then(|| last["continuedInSessionId"].as_str())
+            .flatten()
+            .filter(|s| is_plain_name(s))
+            .map(str::to_string),
+    )
 }
 
 pub fn is_plain_name(session: &str) -> bool {
@@ -298,6 +365,90 @@ mod tests {
         text.push('\n');
         std::fs::write(&a, text).unwrap();
         assert_eq!(live_session(c.dir(), "a"), "a");
+    }
+
+    #[test]
+    fn an_unchanged_transcript_is_not_read_again() {
+        let c = Claude::new();
+        let a = c.transcript("a", Some("b"));
+        c.transcript("b", None);
+        c.transcript("c", None);
+        assert_eq!(live_session(c.dir(), "a"), "b");
+
+        let text = std::fs::read_to_string(&a).unwrap();
+        rewrite_keeping_mtime(&a, &text.replace(r#":"b""#, r#":"c""#));
+
+        assert_eq!(live_session(c.dir(), "a"), "b");
+    }
+
+    fn rewrite_keeping_mtime(path: &Path, text: &str) {
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        std::fs::write(path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn a_transcript_rewritten_to_the_same_length_is_read_again() {
+        let c = Claude::new();
+        let a = c.transcript("a", Some("b"));
+        c.transcript("b", None);
+        c.transcript("c", None);
+        assert_eq!(live_session(c.dir(), "a"), "b");
+
+        let text = std::fs::read_to_string(&a).unwrap();
+        std::fs::write(&a, text.replace(r#":"b""#, r#":"c""#)).unwrap();
+        let file = std::fs::File::options().write(true).open(&a).unwrap();
+        file.set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+
+        assert_eq!(live_session(c.dir(), "a"), "c");
+    }
+
+    #[test]
+    fn a_transcript_that_grew_is_read_only_past_what_was_read() {
+        let c = Claude::new();
+        let a = c.transcript("a", Some("b"));
+        c.transcript("b", None);
+        c.transcript("c", None);
+        assert_eq!(live_session(c.dir(), "a"), "b");
+
+        let text = std::fs::read_to_string(&a).unwrap();
+        let text = text.replace(r#":"b""#, r#":"c""#) + r#"{"type":"cost-state"}"# + "\n";
+        rewrite_keeping_mtime(&a, &text);
+
+        assert_eq!(live_session(c.dir(), "a"), "b");
+    }
+
+    #[test]
+    fn a_turn_appended_after_a_continued_in_record_is_read() {
+        let c = Claude::new();
+        let a = c.transcript("a", Some("b"));
+        c.transcript("b", None);
+        assert_eq!(live_session(c.dir(), "a"), "b");
+
+        let text =
+            std::fs::read_to_string(&a).unwrap() + r#"{"type":"user","sessionId":"a"}"# + "\n";
+        rewrite_keeping_mtime(&a, &text);
+
+        assert_eq!(live_session(c.dir(), "a"), "a");
+    }
+
+    #[test]
+    fn a_last_line_still_being_written_is_read_again_once_it_ends() {
+        let c = Claude::new();
+        let a = c.transcript("a", None);
+        c.transcript("b", None);
+        assert_eq!(live_session(c.dir(), "a"), "a");
+
+        let text = std::fs::read_to_string(&a).unwrap()
+            + r#"{"type":"continued-in","continuedInSessionId":"b"}"#;
+        std::fs::write(&a, &text).unwrap();
+        assert_eq!(live_session(c.dir(), "a"), "b");
+        assert_eq!(live_session(c.dir(), "a"), "b");
+
+        std::fs::write(&a, text + "\n" + r#"{"type":"cost-state"}"# + "\n").unwrap();
+        assert_eq!(live_session(c.dir(), "a"), "b");
     }
 
     #[test]
