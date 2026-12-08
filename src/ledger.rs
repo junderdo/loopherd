@@ -194,6 +194,26 @@ impl AgentRecord {
     pub fn may_be_lead(&self) -> bool {
         matches!(self.role, Some(Role::Lead | Role::Unknown(_)))
     }
+
+    /// Whether it runs on the herdr whose socket is `here`. A record without a
+    /// socket runs on any; one with a socket runs on no herdr whose socket is
+    /// unknown. Two spellings of one file, as through a symlink, are one socket.
+    pub fn on_herdr(&self, here: Option<&Path>) -> bool {
+        let Some(there) = &self.socket else {
+            return true;
+        };
+        here.is_some_and(|here| resolved(here) == resolved(there))
+    }
+}
+
+/// `path` with its directory's symlinks resolved; a stopped herdr may have
+/// removed its socket file, so the file itself needn't exist.
+fn resolved(path: &Path) -> PathBuf {
+    let dir = path.parent().and_then(|dir| dir.canonicalize().ok());
+    match (dir, path.file_name()) {
+        (Some(dir), Some(file)) => dir.join(file),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// A process by PID and start time, so a reused PID isn't mistaken for it.
