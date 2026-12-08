@@ -147,7 +147,10 @@ with `unknown_herd`, and the socket closes.
 An error is one JSON object with a stable `code` and a human `message`.
 Before the upgrade it is the HTTP response body. On the socket it is a frame
 `{"type": "error", "code": "…", "message": "…"}`, carrying `write_id` when it
-answers a write.
+answers a write. A `cursor_ahead` error also carries the refused `cursor`
+and the log's last `seq` as `head`:
+`{"type": "error", "code": "cursor_ahead", "message": "…", "cursor": 2, "head": 1}`.
+Clients act on `code` and these fields, never on `message`.
 
 | `code` | HTTP | On the socket | When |
 |---|---|---|---|
@@ -156,7 +159,7 @@ answers a write.
 | `device_exists` | 409 | | Pairing with a device name already in use |
 | `bad_herd_name` | 400 | | The path's herd isn't a herd name |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
-| `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event |
+| `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long or not printable ASCII |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
