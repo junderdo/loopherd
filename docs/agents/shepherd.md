@@ -272,7 +272,7 @@ the `[lead]` table and prompt for `loopherd-cards`. Its merge line, for the
 human to paste:
 
 ```
-! GH_TOKEN=$(gh auth token --user junderdo) gh pr merge <n> --merge --match-head-commit <full sha>
+! GH_TOKEN=$(gh auth token --user junderdo) gh pr merge <n> --squash --match-head-commit <full sha>
 ```
 
 A switch its `[lead]` leaves unset comes from `[lead_defaults]` in

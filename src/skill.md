@@ -1069,8 +1069,10 @@ Shepherd section has the detail):
    branch, sockets and all. For a PR into another branch (a stacked PR's
    parent, a release branch), add `--base <branch>` from `gh pr view <n>
    --json baseRefName`; the gate otherwise checks it against the default
-   branch, not its real base. It prints `gate <sha> merged with origin/<base>
-   <base sha>: pass`, or `failed:` with the command and its output's tail
+   branch, not its real base. Once a stacked PR's parent is squash-merged,
+   `loopherd tell` the member to merge `origin/<default>` into the child and
+   push, never force-push, before the child's gate and merge. It prints
+   `gate <sha> merged with origin/<base> <base sha>: pass`, or `failed:` with the command and its output's tail
    (exit 1), which goes back to the member. It refuses a sha not on one of
    origin's branches, and without a `gate` ask the human to add one. It can
    take many minutes, so run it as a background task and act on its
@@ -1254,7 +1256,7 @@ What differs from the shepherd:
   and approve work. Then end your turn.
 - **Asking to merge.** With `merge` off, the question carries the PR link
   and a ready-to-paste line pinned to the full head SHA your reviewer
-  verified, `! gh pr merge <n> --merge --match-head-commit <full sha>`, in
+  verified, `! gh pr merge <n> --squash --match-head-commit <full sha>`, in
   the account form your prompt gives. Leave out `--delete-branch`. If
   another PR must merge first, name it in the question. Single-quote the
   report, `loopherd report --kind question '<question with the merge

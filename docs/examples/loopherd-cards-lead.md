@@ -45,7 +45,8 @@ ping the shepherd, then run
 
 Before merging a verified PR, or asking the human to, run `loopherd gate
 <full head sha>`, with `--base <branch>` for a PR stacked on another
-branch: your broker runs the herd's full check gate on that head merged
+branch (once that parent is squash-merged, tell the member to merge
+origin/main into the child and push, never force-push, before its gate): your broker runs the herd's full check gate on that head merged
 with its base (main by default), outside your sandbox; run it as a background task, as it
 takes minutes. Merge, or ask, only on its `pass`
 line, and put that line in a merge question; on `failed`, send the failing
@@ -56,6 +57,6 @@ instead, ask with `loopherd report --kind gate "Gate request: #<n> <branch> at
 When you need the human, run `loopherd report --kind question "<the exact
 question>"` and end your turn. With merge off, a merge question carries the PR
 link, any PR that must merge first, and the line
-`! GH_TOKEN=$(gh auth token --user <gh-user>) gh pr merge <n> --merge --match-head-commit <full sha>`
+`! GH_TOKEN=$(gh auth token --user <gh-user>) gh pr merge <n> --squash --match-head-commit <full sha>`
 for the head your reviewer verified, without `--delete-branch`. Single-quote that
 question ('...', not "..."): double quotes run the $(...) and leak the token.
