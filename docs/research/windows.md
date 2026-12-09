@@ -175,8 +175,10 @@ noted only where tests are the main use.
   (clap exits 2 on an unknown subcommand) never blocks a stop, tool call or
   prompt (`:110-113`). The hooks it registers (`:20-75`) are `Stop` and
   `StopFailure` (`stop-hook`), `SessionStart`, `PreToolUse` (Bash matcher),
-  `UserPromptSubmit`, and `SubagentStart` and `SubagentStop`; only
-  `PreToolUse` has a matcher.
+  `UserPromptSubmit`, and `SubagentStart` and `SubagentStop`. LH-740
+  (`bccc6539`) added `PermissionRequest` (`permission-hook`) after the
+  snapshot; at `a89d0915` the list is `:22-83`, with the new hook at
+  `:76-82`. Only `PreToolUse` has a matcher.
 - **init output:** `src/init.rs:185` (`LOCAL_STATUS_AWK`) and `:1194` emit sh
   and awk text that goes into generated herd files.
 - **Browser opener:** `src/main.rs:1644-1649` picks `open` or `xdg-open`.
@@ -277,7 +279,7 @@ design question.
 | `/proc` refusal file hook (`file_hook.rs`, D131) | None needed for `/proc`. Whether Windows has another place a member could read other processes' tokens from is part of the containment decision. | open |
 | `symlink` (skill install) | `symlink_dir` needs Developer Mode or privilege. A **junction** (`junction` crate) needs none and is directory-only. A copy also works. | S |
 | XDG and `HOME` dirs | Keep `XDG_*` as overrides, as herdr does, then fall back to `%APPDATA%\loopherd` for config and `%LOCALAPPDATA%\loopherd` for state. `dirs::state_dir()` is `None` on Windows, so a hand-rolled resolver is needed. `claude_dir` already honours `CLAUDE_CONFIG_DIR`; its `HOME` fallback becomes `%USERPROFILE%`. | S |
-| Hook command string (`install_hook.rs:115`) | Exec form (`{"command": "C:\\...\\loopherd.exe", "args": ["stop-hook"]}`) needs no shell but **loses the `\|\| true` guarantee**: exit 2 is a blocking verdict, not a failure, so `onFailure` doesn't apply, and it has no effect on `Stop`/`SubagentStop` anyway (hooks.md, `onFailure`). An old `loopherd.exe` without the subcommand exits 2 from clap and blocks every stop, prompt or Bash call; an always-exit-0 subcommand doesn't help, since the old binary lacks it. Options, open for the grill: keep shell form under Git Bash (`'<exe>' <sub> \|\| true` as today); `"shell": "powershell"` with an explicit exit-0 wrapper (`& '<exe>' <sub>; exit 0`); or exec form, accepting the risk. | open |
+| Hook command string (`install_hook.rs:115`) | Exec form (`{"command": "C:\\...\\loopherd.exe", "args": ["stop-hook"]}`) needs no shell but **loses the `\|\| true` guarantee**: exit 2 is a blocking verdict, not a failure, so `onFailure` doesn't apply, and it has no effect on `Stop`/`SubagentStop` anyway (hooks.md, `onFailure`). An old `loopherd.exe` without the subcommand exits 2 from clap and blocks every stop, prompt or Bash call, and denies every permission request; an always-exit-0 subcommand doesn't help, since the old binary lacks it. Options, open for the grill: keep shell form under Git Bash (`'<exe>' <sub> \|\| true` as today); `"shell": "powershell"` with an explicit exit-0 wrapper (`& '<exe>' <sub>; exit 0`); or exec form, accepting the risk. | open |
 | Claude Code sandbox and its probes (bwrap, seccomp, socat, `/proc/mounts`) | No supported equivalent. Claude Code is unsandboxed on native Windows, and sandbox-runtime's Windows support is alpha and not wired into Claude Code. The probes are skipped and replaced by a doctor fact. The containment model needs a decision. | L (decision) |
 | PATH `:` split, world-writable check (D123) | Use `std::env::split_paths`. "World-writable" becomes a DACL check for write by `Users` or `Authenticated Users`. | S |
 | `/tmp` and `/dev/null` | `std::env::temp_dir()`, and `NUL` (`core.hooksPath=NUL`, unconfirmed with git) or an empty dir. | S |
