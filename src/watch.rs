@@ -273,7 +273,7 @@ pub fn watch(
             );
         }
         let before = last.clone();
-        let marks = notify::BlockMarks::read(dir)?;
+        let marks = notify::BlockMarks::read(mailboxes)?;
         let read = status::read_statuses(
             herdr,
             ledger,
@@ -438,7 +438,7 @@ pub fn watch(
                 &mut unled.fired,
                 &mut broker_down,
                 unled.paths,
-                dir,
+                mailboxes,
                 ledger,
                 req.herds,
                 here.as_deref(),
@@ -518,7 +518,7 @@ pub fn watch(
                     });
                 } else if !down {
                     own_no_broker = false;
-                    notify::broker_running(dir, &own.name)?;
+                    notify::broker_running(mailboxes, &own.name)?;
                 }
             }
             if !events.is_empty() {
@@ -530,7 +530,7 @@ pub fn watch(
             if !matches!(member.status, AgentStatus::Blocked | AgentStatus::Unknown)
                 && !crate::pane_event::dialog_pending(mailboxes, &member.name, SystemTime::now())
             {
-                marks.unblocked(dir, &member.name)?;
+                marks.unblocked(mailboxes, &member.name)?;
             }
         }
         if lines.is_empty() {
@@ -1157,7 +1157,7 @@ fn no_broker(
     fired: &mut Fired,
     down: &mut HashSet<String>,
     paths: &Paths,
-    mailboxes: &Path,
+    mailboxes: &Mailboxes,
     ledger: &dyn Ledger,
     herds: &[String],
     here: Option<&Path>,
@@ -2980,7 +2980,7 @@ mod tests {
         }
 
         fn send(&self, events: &[Waiting]) {
-            notify::send(&self.config, &self.dir, events, &mut |l| {
+            notify::send(&self.config, &Mailboxes::at(&self.dir), events, &mut |l| {
                 self.sent.borrow_mut().push(l.args);
                 Ok(())
             })
@@ -3405,7 +3405,7 @@ mod tests {
             SystemTime::now(),
         )
         .unwrap();
-        crate::notify::forget_block(dir.path(), "lh-1").unwrap();
+        crate::notify::forget_block(&Mailboxes::at(dir.path()), "lh-1").unwrap();
         blocked_hook(&ledger, dir.path(), "w9:p1");
 
         let wake = run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
@@ -6431,7 +6431,7 @@ mod tests {
                 &mut fired,
                 &mut down,
                 &world.paths,
-                &reports,
+                &Mailboxes::at(&reports),
                 &world.ledger,
                 &[],
                 None,
@@ -6457,7 +6457,7 @@ mod tests {
                 &mut fired,
                 &mut down,
                 &world.paths,
-                &reports,
+                &Mailboxes::at(&reports),
                 &world.ledger,
                 &[],
                 None,
