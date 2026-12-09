@@ -83,10 +83,9 @@ pub fn remove(
         own.push(file);
     }
     let mailboxes = !how.keep_history;
-    let gates = match mailboxes {
-        true => records.gates.stored(herd)?,
-        false => vec![],
-    };
+    if mailboxes {
+        records.gates.stored(herd)?;
+    }
     let names = match mailboxes {
         true => runs.gone,
         false => members
@@ -157,6 +156,11 @@ pub fn remove(
         out.extend(trimmed.iter().map(kept));
     }
     let pause = records.paused.stored(herd)?.map(Doomed::Pause);
+    // Again, as a record or rotation since the check may have changed them.
+    let gates = match mailboxes {
+        true => records.gates.stored(herd)?,
+        false => vec![],
+    };
     let own: Vec<Doomed> = pause
         .into_iter()
         .chain(own.into_iter().map(Doomed::File))
