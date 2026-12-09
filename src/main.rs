@@ -1212,6 +1212,7 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
             let state = authority.local_paths().to_path_buf();
             let stores = authority.clone();
             let records = herd::Records {
+                herds: stores.herds(),
                 reports: &report::local::dir(&state),
                 handoffs: stores.handoffs(),
                 paused: stores.paused(),
@@ -1223,7 +1224,15 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
                 keep_history,
             };
             let mut out = vec![];
-            let result = herd::remove(&paths, &CliHerdr, ledger, &records, &herd, how, &mut out);
+            let result = herd::remove(
+                &paths.home,
+                &CliHerdr,
+                ledger,
+                &records,
+                &herd,
+                how,
+                &mut out,
+            );
             for line in out {
                 println!("{line}");
             }
