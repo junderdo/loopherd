@@ -127,6 +127,7 @@ pub fn revive(
                 .ok()
                 .flatten()
                 .and_then(|lead| lead.path)
+                .filter(|path| !path.is_empty())
         };
         let path_before = kept_path();
         let mut outcome = revive_one(

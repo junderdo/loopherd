@@ -1337,8 +1337,11 @@ pub fn lead_env(paths: &Paths, lead: &str) -> Result<Vec<(String, String)>> {
     let Some(kept) = sandbox::Lead::kept(paths, lead)? else {
         return Ok(vec![]);
     };
-    let mut env: Vec<(String, String)> =
-        kept.path.map(|p| ("PATH".into(), p)).into_iter().collect();
+    // An empty PATH would have children search the cwd, which the lead can write.
+    let mut env: Vec<(String, String)> = (kept.path.into_iter())
+        .filter(|p| !p.is_empty())
+        .map(|p| ("PATH".into(), p))
+        .collect();
     let herd = &kept.herd;
     let guard = crate::herd::merge_guard(paths, herd)
         .with_context(|| format!("whether herd {herd} guards merges by credentials is unknown"))?;
@@ -6903,6 +6906,15 @@ mod tests {
 
         assert_eq!(lead_env(&world.paths, "lead-h").unwrap(), []);
         assert_eq!(lead_env(&world.paths, "lead-x").unwrap(), []);
+    }
+
+    #[test]
+    fn a_record_whose_path_kept_no_entry_keeps_its_starters_path_rather_than_searching_the_cwd() {
+        let world = World::new();
+        let file = world.paths.config_dir().join("sandbox/lead-h.lead.json");
+        std::fs::write(&file, r#"{"herd": "h", "args": [], "path": ""}"#).unwrap();
+
+        assert_eq!(lead_env(&world.paths, "lead-h").unwrap(), []);
     }
 
     #[test]
