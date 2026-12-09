@@ -1908,6 +1908,25 @@ mod tests {
         assert_eq!(ledger.0["lh-1"].unsandboxed, None);
     }
 
+    #[test]
+    fn a_leads_restart_leaves_its_launch_record_and_its_path_as_they_were() {
+        let w = World::new();
+        w.handed_off();
+        w.prepared();
+        let record = w.paths().config_dir().join("sandbox/lh-1.lead.json");
+        let kept = r#"{"herd": "h", "args": [], "path": "/recorded/bin"}"#;
+        fs::write(&record, kept).unwrap();
+
+        let (result, _) = w.restart_as(false, true, None, &as_lead);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            w.herdr.prompts().first().map(|p| p.1.as_str()),
+            Some("/clear")
+        );
+        assert_eq!(fs::read_to_string(&record).unwrap(), kept);
+    }
+
     /// Plants the zero-byte, read-only files Claude's sandbox leaves in a
     /// lead worktree's `.claude/` for protected paths that didn't exist.
     fn plant_sandbox_placeholders(worktree: &Path) -> Vec<PathBuf> {
