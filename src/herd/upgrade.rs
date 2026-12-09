@@ -12,7 +12,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 
 use super::edit::{edit, replace};
 use super::{Paths, SwitchValues, expand_home, file_of, lead_defaults, load};
-use prompt::{Anchored, Place, Placed};
+use prompt::{Anchored, Place, Placed, PromptEdit};
 
 mod prompt;
 
@@ -91,7 +91,7 @@ enum Change {
     /// Worked out again on the file as it reads at each use.
     Prompt {
         path: PathBuf,
-        anchored: &'static Anchored,
+        edit: &'static dyn PromptEdit,
     },
 }
 
@@ -338,21 +338,25 @@ const DRAINED: Anchored = Anchored {
     text: "re-arm after every exit but `{herd} drained`: on that, report done and\n   stop.",
 };
 
-/// `anchored` placed in the lead's prompt, inline or in its prompt file.
-fn lead_prompt(herd: &Herd, anchored: &'static Anchored) -> State {
+/// `edit` made in the lead's prompt, inline or in its prompt file.
+fn lead_prompt(herd: &Herd, edit: &'static dyn PromptEdit) -> State {
     let Some(lead) = herd.doc.get("lead").and_then(Item::as_table_like) else {
         return State::Current;
     };
     // How often the anchor appears; none when the quoting can't hold the change.
-    let (matches, source) = match (lead.get("prompt"), lead.get("prompt_file")) {
-        (Some(inline), _) => match inline.as_value().and_then(|v| anchored.place_in_toml(v)) {
-            None | Some(Placed::Has) => return State::Current,
-            Some(Placed::Edited(_)) => {
-                return State::Pending(Change::Herd(Box::new(|doc| place_inline(doc, anchored))));
+    let (matches, source, prompt) = match (lead.get("prompt"), lead.get("prompt_file")) {
+        (Some(inline), _) => {
+            let prompt = inline.as_str().unwrap_or_default().to_string();
+            let source = "[lead]'s prompt".to_string();
+            match inline.as_value().and_then(|v| edit.place_in_toml(v)) {
+                None | Some(Placed::Has) => return State::Current,
+                Some(Placed::Edited(_)) => {
+                    return State::Pending(Change::Herd(Box::new(|doc| place_inline(doc, edit))));
+                }
+                Some(Placed::Unplaced { matches }) => (Some(matches), source, prompt),
+                Some(Placed::Unquotable) => (None, source, prompt),
             }
-            Some(Placed::Unplaced { matches }) => (Some(matches), "[lead]'s prompt".to_string()),
-            Some(Placed::Unquotable) => (None, "[lead]'s prompt".to_string()),
-        },
+        }
         (None, Some(file)) => {
             let Some(file) = file.as_str() else {
                 return State::Current;
@@ -363,38 +367,37 @@ fn lead_prompt(herd: &Herd, anchored: &'static Anchored) -> State {
             let Ok(text) = herd.paths.definitions.read_prompt(&file) else {
                 return State::Current;
             };
-            match anchored.place(&text) {
+            let source = path.display().to_string();
+            match edit.place(&text) {
                 Placed::Has => return State::Current,
-                Placed::Edited(_) => return State::Pending(Change::Prompt { path, anchored }),
-                Placed::Unplaced { matches } => (Some(matches), path.display().to_string()),
-                Placed::Unquotable => (None, path.display().to_string()),
+                Placed::Edited(_) => return State::Pending(Change::Prompt { path, edit }),
+                Placed::Unplaced { matches } => (Some(matches), source, text),
+                Placed::Unquotable => (None, source, text),
             }
         }
         (None, None) => return State::Current,
     };
-    let anchor = anchored.anchor;
     let reason = match matches {
-        Some(0) => format!("{anchor:?} is not in {source}"),
-        Some(n) => format!("{anchor:?} appears {n} times in {source}"),
+        Some(n) => format!("{} in {source}", edit.unplaced(n)),
         None => format!("{source}'s quoting can't hold it as written"),
     };
     State::Tailored {
         reason,
-        place: format!("{source}, {}", anchored.place_name()),
-        snippet: anchored.text.to_string(),
+        place: format!("{source}, {}", edit.place_name()),
+        snippet: edit.snippet(&prompt),
     }
 }
 
-/// Places `anchored` in the inline prompt as it reads now, so a hand edit
-/// made while the offer waited is kept.
-fn place_inline(doc: &mut DocumentMut, anchored: &Anchored) {
+/// Makes `edit` in the inline prompt as it reads now, so a hand edit made
+/// while the offer waited is kept.
+fn place_inline(doc: &mut DocumentMut, edit: &dyn PromptEdit) {
     let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) else {
         return;
     };
     let placed = lead
         .get("prompt")
         .and_then(Item::as_value)
-        .and_then(|v| anchored.place_in_toml(v));
+        .and_then(|v| edit.place_in_toml(v));
     if let Some(Placed::Edited(new)) = placed {
         lead.insert("prompt", Item::Value(new));
     }
@@ -411,10 +414,10 @@ fn not_applied(out: &mut dyn Write, file: &Path, has: bool) -> Result<()> {
     Ok(())
 }
 
-/// `path` as it reads now and with `anchored` placed; none when it can't be.
-fn placed_in_file(path: &Path, anchored: &Anchored) -> Result<Option<(String, String)>> {
+/// `path` as it reads now and with `edit` made; none when it can't be.
+fn placed_in_file(path: &Path, edit: &dyn PromptEdit) -> Result<Option<(String, String)>> {
     let was = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    Ok(match anchored.place(&was) {
+    Ok(match edit.place(&was) {
         Placed::Edited(now) => Some((was, now)),
         _ => None,
     })
@@ -607,7 +610,7 @@ fn upgrade_herd(
                         change(&mut after);
                         (&file, doc.to_string(), after.to_string())
                     }
-                    Change::Prompt { path, anchored } => match placed_in_file(path, anchored)? {
+                    Change::Prompt { path, edit } => match placed_in_file(path, *edit)? {
                         Some((was, now)) => (path, was, now),
                         None => continue,
                     },
@@ -637,10 +640,10 @@ fn upgrade_herd(
                                 not_applied(out, &file, has)?;
                             }
                         }
-                        Change::Prompt { path, anchored } => {
+                        Change::Prompt { path, edit } => {
                             let was = fs::read_to_string(&path)
                                 .with_context(|| format!("read {}", path.display()))?;
-                            match anchored.place(&was) {
+                            match edit.place(&was) {
                                 Placed::Edited(now) => {
                                     backups.take(&path)?;
                                     replace(&path, &now)?;
@@ -2318,4 +2321,5 @@ merge = false # the human merges
             .collect();
         assert_eq!(names, ["h.toml"]);
     }
+
 }
