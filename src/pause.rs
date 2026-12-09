@@ -346,7 +346,7 @@ pub fn resume(
             Some(lead) => {
                 let name = &lead.name;
                 let forgot = crate::watch::forget_claimable(mailboxes, name);
-                let step = match crate::watch::lead_watch_running(mailboxes.reports_dir(), name) {
+                let step = match mailboxes.watch_locks().running(name) {
                     Ok(true) => {
                         format!("resumed {herd}; {name}'s watch sees claimable tasks within 60s")
                     }
