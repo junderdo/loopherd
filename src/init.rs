@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -626,7 +625,7 @@ fn settle(
             req.lead,
             recorded.as_ref().is_none_or(|r| r.lead),
         )?;
-        if !lead || mode == Mode::Diff || fs::symlink_metadata(&lead_file).is_err() {
+        if !lead || mode == Mode::Diff || !paths.definitions.has_prompt(prompt_file(&lead_file)) {
             break lead;
         }
         let refusal = format!(
@@ -2054,13 +2053,18 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
         )?,
         _ => vec![],
     };
-    let mut written = Written::default();
-    for (path, text) in herd_files {
-        if let Err(e) = written.new_file(&path, &text) {
-            written.undo();
-            return Err(e);
-        }
-    }
+    let prompts: Vec<(&Path, &str)> = herd_files
+        .iter()
+        .filter(|(path, _)| *path != herd_file)
+        .map(|(path, text)| (prompt_file(path), text.as_str()))
+        .collect();
+    let definition = herd_files
+        .iter()
+        .find(|(path, _)| *path == herd_file)
+        .map(|(_, text)| text.as_str())
+        .context("init renders no herd file")?;
+    let created = paths.definitions.create(name, definition, &prompts)?;
+    let mut written = herd::NewFiles::default();
     for doc in &herd.docs {
         let done = match doc.append {
             true => doc.append_to(repo),
@@ -2068,6 +2072,7 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
         };
         if let Err(e) = done {
             written.undo();
+            created.undo();
             return Err(e);
         }
     }
@@ -2202,37 +2207,9 @@ fn refuse_unwritable(new_files: impl IntoIterator<Item = PathBuf>) -> Result<()>
     Ok(())
 }
 
-/// The files and directories init created, to undo when a later write fails.
-#[derive(Default)]
-struct Written {
-    files: Vec<PathBuf>,
-    dirs: Vec<PathBuf>,
-}
-
-impl Written {
-    fn new_file(&mut self, path: &Path, text: &str) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            let missing: Vec<&Path> = dir
-                .ancestors()
-                .take_while(|dir| fs::symlink_metadata(dir).is_err())
-                .collect();
-            fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-            self.dirs
-                .extend(missing.into_iter().rev().map(Path::to_path_buf));
-        }
-        write_new(path, text)?;
-        self.files.push(path.to_path_buf());
-        Ok(())
-    }
-
-    fn undo(&self) {
-        for file in &self.files {
-            let _ = fs::remove_file(file);
-        }
-        for dir in self.dirs.iter().rev() {
-            let _ = fs::remove_dir(dir);
-        }
-    }
+/// A herd prompt file's name, as the herds store takes it, from its rendered path.
+fn prompt_file(path: &Path) -> &Path {
+    path.file_name().map_or(path, Path::new)
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -2253,7 +2230,7 @@ fn refuse_taken_name(paths: &Paths, herd: &str, repo: &Path) -> Result<()> {
         );
     }
     let grill_file = grill_file(paths, herd);
-    if fs::symlink_metadata(&grill_file).is_ok() {
+    if paths.definitions.has_prompt(prompt_file(&grill_file)) {
         bail!(
             "{} already exists; init never replaces a grill prompt",
             grill_file.display()
@@ -2739,19 +2716,4 @@ fn fill(text: &str, values: &[(&str, &str)]) -> String {
 
 fn toml_string(value: &str) -> String {
     toml_edit::Value::from(value).to_string().trim().to_string()
-}
-
-/// Writes `text` to a new file at `path`, leaving no file behind on failure.
-fn write_new(path: &Path, text: &str) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("write {}", path.display()))?;
-    if let Err(e) = file.write_all(text.as_bytes()) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(e).with_context(|| format!("write {}", path.display()));
-    }
-    Ok(())
 }

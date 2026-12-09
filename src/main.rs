@@ -3432,11 +3432,19 @@ mod tests {
                 let mut children = vec![];
                 while spawning.load(Ordering::SeqCst) && children.len() < 400 {
                     children.push(
-                        std::process::Command::new("sleep")
-                            .arg("5")
+                        std::process::Command::new("sh")
+                            .args(["-c", "echo started; exec sleep 5"])
+                            .stdout(std::process::Stdio::piped())
                             .spawn()
                             .unwrap(),
                     );
+                }
+                // spawn returns once exec replaces the child's memory, before the
+                // kernel closes its close-on-exec descriptors; a line means that's done.
+                for child in &mut children {
+                    let mut started = [0];
+                    std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut started)
+                        .unwrap();
                 }
                 children
             });

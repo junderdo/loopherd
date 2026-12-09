@@ -21,6 +21,11 @@ struct World {
 impl World {
     /// lead-k leads herd k from w1:p1 with lh-1 in w1:p2; lh-9 works in herd g.
     fn new() -> World {
+        World::with_herdr_on(Started::Path)
+    }
+
+    /// As [`World::new`], with the stub herdr's dir on the broker's PATH where `on` says.
+    fn with_herdr_on(on: Started) -> World {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state/loopherd");
         fs::create_dir_all(&state).unwrap();
@@ -65,8 +70,18 @@ impl World {
             ),
         );
         let mut loopherd = Command::new(env!("CARGO_BIN_EXE_loopherd"));
-        set_env(&mut loopherd, root.path(), Some(&bin));
-        let broker = Broker::start(loopherd, &root.path().join("config"), "lead-k", "k");
+        let config = root.path().join("config");
+        let broker = match on {
+            Started::Path => {
+                set_env(&mut loopherd, root.path(), Some(&bin));
+                Broker::start(loopherd, &config, "lead-k", "k")
+            }
+            Started::RecordedPath => {
+                set_env(&mut loopherd, root.path(), None);
+                let recorded = format!("{}:/usr/bin:/bin", bin.display());
+                Broker::start_with_path(loopherd, &config, "lead-k", "k", &recorded)
+            }
+        };
         World {
             root,
             _broker: broker,
@@ -95,6 +110,13 @@ impl World {
     fn calls(&self) -> String {
         fs::read_to_string(self.root.path().join("calls")).unwrap_or_default()
     }
+}
+
+/// Where the broker finds the stub herdr: the PATH it starts with, or only
+/// the PATH its lead's launch recorded.
+enum Started {
+    Path,
+    RecordedPath,
 }
 
 fn set_env(cmd: &mut Command, root: &Path, herdr_bin: Option<&PathBuf>) {
@@ -144,6 +166,19 @@ fn a_leads_read_goes_through_its_broker_for_its_own_herds_workers_alone() {
         String::from_utf8_lossy(&outside.stderr),
         "loopherd read: lead-k's broker refused read: lh-9 is in herd g; \
          lead-k reaches only herd k's workers\n"
+    );
+}
+
+#[test]
+fn a_leads_broker_runs_herdr_from_its_recorded_path_not_the_one_it_started_with() {
+    let world = World::with_herdr_on(Started::RecordedPath);
+
+    let read = world.run(Some("w1:p1"), &["read", "lh-1"]);
+
+    assert_eq!(stdout(&read), "one\ntwo\n");
+    assert_eq!(
+        world.calls(),
+        "agent list\nagent read w1:p2 --source recent-unwrapped --lines 40 --format text\n"
     );
 }
 

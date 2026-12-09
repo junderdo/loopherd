@@ -13,7 +13,7 @@ use toml_edit::{DocumentMut, Item, value};
 use super::{
     GitHub, Herd, Limit, MergeGuard, MergeMethod, Paths, Recorded, Request, account, ask,
     ask_context_limit, ask_max, checks, explain, gh, herd, lead_defaults, merge_guard,
-    merge_method, parse_branch, rendered, switch_lines, tracker, write_new,
+    merge_method, parse_branch, prompt_file, rendered, switch_lines, tracker,
 };
 use crate::line_ending::LineEnding;
 
@@ -276,7 +276,7 @@ impl Rerun<'_> {
             }
             return Ok(());
         }
-        if fs::symlink_metadata(lead_file).is_ok() {
+        if self.paths.definitions.has_prompt(prompt_file(lead_file)) {
             eprintln!(
                 "lead: not added, as {} already exists and init never replaces a lead prompt",
                 lead_file.display()
@@ -584,16 +584,17 @@ impl Rerun<'_> {
             .partition(|edit| edit.was.is_empty() && edit.path != self.herd_file);
         let mut written: Vec<&Path> = vec![];
         let undo = |written: &[&Path]| {
-            for path in written {
-                let _ = fs::remove_file(path);
+            for file in written {
+                let _ = self.paths.definitions.remove_prompt(file);
             }
         };
         for edit in &new {
-            if let Err(e) = write_new(&edit.path, &edit.now) {
+            let file = prompt_file(&edit.path);
+            if let Err(e) = self.paths.definitions.create_prompt(file, &edit.now) {
                 undo(&written);
                 return Err(e);
             }
-            written.push(&edit.path);
+            written.push(file);
         }
         let (herd_edits, prompts): (Vec<_>, Vec<_>) = changed
             .into_iter()
@@ -605,13 +606,16 @@ impl Rerun<'_> {
             }
         }
         for edit in prompts {
-            if fs::read_to_string(&edit.path)? != edit.was {
-                bail!(
-                    "{} changed while init asked; run it again",
-                    edit.path.display()
-                );
-            }
-            herd::replace(&edit.path, &edit.now)?;
+            let Edit { path, was, now } = edit;
+            self.paths.definitions.update_prompt(
+                prompt_file(&path),
+                Box::new(move |original, path| {
+                    if original != was {
+                        bail!("{} changed while init asked; run it again", path.display());
+                    }
+                    Ok(Some(now))
+                }),
+            )?;
         }
         Ok(true)
     }
