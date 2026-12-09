@@ -305,7 +305,11 @@ pub struct Paths {
     /// The authority's herd definitions.
     pub definitions: std::sync::Arc<dyn crate::authority::Herds>,
     pub home: PathBuf,
+    /// The state dir from [`EmbeddedAuthority::local_paths`](crate::authority::EmbeddedAuthority::local_paths),
+    /// for what is handed to another process or kept on this host: the
+    /// sandbox rules, the broker's request dirs and restart claims.
     pub state: PathBuf,
+    /// The pauses' dir under `state`, which doctor's fix hint prints.
     pub paused: PathBuf,
 }
 
@@ -326,11 +330,6 @@ impl Paths {
         self.herds.parent().unwrap_or(&self.herds)
     }
 
-    /// loopherd's state dir, holding the ledger.
-    pub fn state_dir(&self) -> &Path {
-        &self.state
-    }
-
     /// The brief locks' dir, which a sandboxed lead can't read, so it
     /// can't take a lock there and wedge the process that waits on it.
     pub fn locks_dir(&self) -> PathBuf {
@@ -341,14 +340,16 @@ impl Paths {
     /// defaulting to `~/.config/loopherd/herds`.
     pub fn from_env() -> Result<Paths> {
         let home = PathBuf::from(env_var("HOME").context("HOME is not set")?);
+        let authority = crate::authority::EmbeddedAuthority::from_env()?;
+        let state = authority.local_paths().to_path_buf();
         Ok(Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
             herds: herds_dir().context("HOME is not set")?,
-            definitions: crate::authority::EmbeddedAuthority::from_env()?.shared_herds(),
+            definitions: authority.shared_herds(),
             home,
-            state: crate::authority::state_dir_from_env()?,
-            paused: crate::pause::dir()?,
+            paused: crate::pause::dir_in(&state),
+            state,
         })
     }
 }
@@ -364,8 +365,13 @@ impl Paths {
             definitions: crate::authority::EmbeddedAuthority::at(root).shared_herds(),
             home: PathBuf::from("/home/me"),
             state: root.to_path_buf(),
-            paused: root.join("paused"),
+            paused: crate::pause::dir_in(root),
         }
+    }
+
+    /// loopherd's state dir, holding the ledger.
+    pub fn state_dir(&self) -> &Path {
+        &self.state
     }
 
     /// Herd definitions in a test's herds dir `herds`.

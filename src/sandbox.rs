@@ -642,7 +642,7 @@ impl Guard {
         let writable = leads
             .iter()
             .map(|(_, worktree)| worktree.as_path())
-            .chain([self.paths.state_dir()]);
+            .chain([self.paths.state.as_path()]);
         let inside = |path: &Path, dir: &Path| {
             let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
             real(path).starts_with(real(dir))
@@ -981,7 +981,7 @@ fn start(
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         let worktree = worktree_path(&herd::repo(paths, &lead.herd)?, name);
         let kept = Lead {
-            path: recorded_path(path, &[worktree.as_path(), paths.state_dir()]),
+            path: recorded_path(path, &[worktree.as_path(), paths.state.as_path()]),
             ..lead.clone()
         };
         let file = lead_file(paths, name);
@@ -1040,7 +1040,7 @@ fn start(
     }
     let repo = herd::repo(paths, &lead.herd)?;
     let worktree = worktree_path(&repo, name);
-    let writable = [worktree.as_path(), paths.state_dir()];
+    let writable = [worktree.as_path(), paths.state.as_path()];
     if let Some(entry) = plantable_path_entry(path, &writable) {
         bail!(
             "{name} can't start: PATH has {entry}, where it could plant the loopherd its \
@@ -2093,7 +2093,7 @@ const KEPT_FROM_FILE_TOOLS: [(&str, bool); 6] = [
 /// entry for a missing path has no effect on Linux, and a deny on a missing
 /// path gets a placeholder that would sit in the way of the first real write.
 pub fn create_state(paths: &Paths, name: &str) -> Result<()> {
-    let state = paths.state_dir();
+    let state = paths.state.as_path();
     let requests = crate::broker::requests_dir(paths, name);
     // Every herd's lead and the shepherd, so one started later sits in a folder a literal deny names.
     let leads: Vec<String> = paths
@@ -2169,7 +2169,7 @@ fn settings_on(
     let config = paths.config_dir();
     let claude = paths.home.join(".claude");
     let worktree = worktree_path(&repo, name);
-    let state = paths.state_dir();
+    let state = paths.state.as_path();
     // Only its own: a broker takes every request in its folder as its lead's.
     let mut allow_write = vec![
         worktree.clone(),
@@ -2364,7 +2364,7 @@ fn proc_guard() -> Result<Value> {
 /// beats `allowWrite`, so one on all of `broker/` would close `requests/`.
 /// Not on Linux, where a glob deny covers the rest.
 fn others_in_broker(paths: &Paths, name: &str) -> Result<Vec<(PathBuf, bool)>> {
-    let broker = paths.state_dir().join("broker");
+    let broker = paths.state.as_path().join("broker");
     let mut found = entries_but(&broker, name)?;
     found.extend(entries_but(&broker.join(name), "requests")?);
     found.sort();
@@ -2374,7 +2374,7 @@ fn others_in_broker(paths: &Paths, name: &str) -> Result<Vec<(PathBuf, bool)>> {
 /// What in `<state>/handoffs/` isn't lead `name`'s own directory, each
 /// named, as [`others_in_broker`] does for `broker/`.
 fn others_in_handoffs(paths: &Paths, name: &str) -> Result<Vec<(PathBuf, bool)>> {
-    entries_but(&paths.state_dir().join("handoffs"), name)
+    entries_but(&paths.state.as_path().join("handoffs"), name)
 }
 
 /// The entries of `dir` but `skip`, sorted, each marked `true` when a directory.
@@ -2404,7 +2404,7 @@ pub fn entries_but(dir: &Path, skip: &str) -> Result<Vec<(PathBuf, bool)>> {
 /// it runs; neither changes with the switches.
 fn switch_settings(settings: &Value, paths: &Paths) -> Value {
     let dirs = ["broker", "handoffs"]
-        .map(|dir| format!("Edit(/{}/", paths.state_dir().join(dir).display()));
+        .map(|dir| format!("Edit(/{}/", paths.state.as_path().join(dir).display()));
     let named = |rule: &str| {
         dirs.iter().any(|dir| {
             rule.strip_prefix(dir.as_str())

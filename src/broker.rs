@@ -285,7 +285,7 @@ impl Op {
             Op::Restart { name, force } => restart(ctx, name, *force, sink),
             Op::RestartSelf => {
                 let caller = &ctx.caller;
-                let state = ctx.paths.state_dir();
+                let state = ctx.paths.state.as_path();
                 let scheduled = match &caller.lead {
                     Some(lead) => crate::restart::schedule_member(
                         &own_record(ctx.herdr, &*ctx.ledger, &lead.name)?,
@@ -692,7 +692,7 @@ fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Resul
         own_pane: caller.pane.as_deref(),
         own_lineage: &caller.lineage,
         pane_shell: &pane_shell,
-        state: ctx.paths.state_dir(),
+        state: ctx.paths.state.as_path(),
         mailboxes: ctx.mailboxes,
         handoffs: ctx.handoffs,
         paths: ctx.paths,
@@ -1040,7 +1040,7 @@ pub fn serve<A: Authority + Clone + Send>(
 ) -> Result<Served> {
     validate_name(lead)?;
     // Before the lock: a client writes as soon as it sees the lock held.
-    let _ = Dir::open(paths.state_dir(), &["broker", lead, "requests"]);
+    let _ = Dir::open(paths.state.as_path(), &["broker", lead, "requests"]);
     let replies = replies_dir(paths, lead);
     std::fs::create_dir_all(&replies).with_context(|| format!("create {}", replies.display()))?;
     let lock = match inherited.and_then(|file| adopt_lock(paths, lead, file)) {
@@ -1141,7 +1141,9 @@ pub fn serve<A: Authority + Clone + Send>(
                     record.write();
                     continue;
                 }
-                if let Ok(requests) = Dir::open(paths.state_dir(), &["broker", lead, "requests"]) {
+                if let Ok(requests) =
+                    Dir::open(paths.state.as_path(), &["broker", lead, "requests"])
+                {
                     let requests = Arc::new(requests);
                     // A request a relaunch let through is left for the relaunch's broker.
                     let retired = || unleashed || retirement(ledger, lead).unwrap_or(true);
@@ -1177,7 +1179,7 @@ pub fn serve<A: Authority + Clone + Send>(
                 record.failed(failed);
             }
             // Reopened each round: the lead can replace any folder on the way.
-            if let Ok(requests) = Dir::open(paths.state_dir(), &["broker", lead, "requests"]) {
+            if let Ok(requests) = Dir::open(paths.state.as_path(), &["broker", lead, "requests"]) {
                 let requests = Arc::new(requests);
                 // Read per request, after listing: a retire or relaunch just before it was written decides it.
                 // A failed reread keeps the round's read rather than undo a retirement it saw.
@@ -3135,7 +3137,12 @@ const GATE_REPLY: &str = r#"{"done":{"out":"gate "#;
 /// Where lead `lead` hands its broker requests, the one folder of the
 /// broker's that the lead's sandbox lets it write.
 pub fn requests_dir(paths: &Paths, lead: &str) -> PathBuf {
-    paths.state_dir().join("broker").join(lead).join("requests")
+    paths
+        .state
+        .as_path()
+        .join("broker")
+        .join(lead)
+        .join("requests")
 }
 
 fn replies_dir(paths: &Paths, lead: &str) -> PathBuf {
