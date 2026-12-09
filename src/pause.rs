@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::authority::{self, NoConfigDir, Paused, Stored};
 use crate::herd::{self, Paths};
 use crate::ledger::Ledger;
+use crate::report::Mailboxes;
 
 /// A herd's pause as shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -308,12 +309,12 @@ pub fn pause(
 /// nobody. A named herd's pause file goes even when its herd file is gone.
 /// A herd that fails doesn't stop the rest.
 /// Each led herd resumed has its lead's watch announce its claimable tasks
-/// again, `reports` holding the watch's fired keys and locks.
+/// again, through its fired keys in `mailboxes`.
 pub fn resume(
     paths: &Paths,
     paused: &dyn Paused,
     ledger: &dyn Ledger,
-    reports: &Path,
+    mailboxes: &Mailboxes,
     herds: Herds,
 ) -> Result<Done> {
     let entries = ledger.entries().context("ledger")?;
@@ -334,8 +335,8 @@ pub fn resume(
         Ok(match lead {
             Some(lead) => {
                 let name = &lead.name;
-                let forgot = crate::watch::forget_claimable(reports, name);
-                let step = match crate::watch::lead_watch_running(reports, name) {
+                let forgot = crate::watch::forget_claimable(mailboxes, name);
+                let step = match crate::watch::lead_watch_running(mailboxes.reports_dir(), name) {
                     Ok(true) => {
                         format!("resumed {herd}; {name}'s watch sees claimable tasks within 60s")
                     }
@@ -471,7 +472,7 @@ mod tests {
             paths,
             &FilePaused::new(&paths.paused),
             ledger,
-            reports,
+            &Mailboxes::at(reports),
             herds,
         )
     }

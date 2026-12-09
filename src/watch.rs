@@ -190,12 +190,11 @@ pub fn watch(
     clock: &mut dyn Clock,
     warn: &mut dyn FnMut(&str),
 ) -> Result<Option<Wake>> {
-    let dir = mailboxes.reports_dir();
     let reader = reader(ledger, req, warn)?;
     if let (Reader::Lead { name, .. }, Some(as_lead)) = (&reader, req.as_lead) {
         as_lead(name)?;
     }
-    let only = only_watch(dir, &reader)?;
+    let only = only_watch(mailboxes.reports_dir(), &reader)?;
     // A Claude killed outright leaves its background watch running and holding the lock.
     let own_claude = match &reader {
         Reader::Lead { name, .. } => {
@@ -219,7 +218,7 @@ pub fn watch(
             locks: req.locks,
             procs: req.procs,
             timeout: (req.check_timeout)()?,
-            fired: Fired::load(dir, name, created)?,
+            fired: Fired::load(mailboxes, name, created)?,
             next: Duration::ZERO,
             merges_due: false,
             problem: None,
@@ -232,10 +231,10 @@ pub fn watch(
         (Reader::Shepherd, Some(paths)) => Some(Unled {
             paths,
             paused: req.paused,
-            dir,
+            mailboxes,
             herds: req.herds,
             check_timeout: req.check_timeout,
-            fired: Fired::shepherds(dir)?,
+            fired: Fired::shepherds(mailboxes)?,
             next: Duration::ZERO,
             bad_timeout: None,
             failing: HashSet::new(),
@@ -583,7 +582,7 @@ pub fn watch(
                 (req.pane_label, &reader, req.own_pane, waiting.first())
                 && member_of_own_pane(&ledger.entries()?, pane, req.own_lineage, req.own_socket)
                     .is_none()
-                && let Err(e) = crate::pane_label::set(herdr, dir, pane, first)
+                && let Err(e) = crate::pane_label::set(herdr, mailboxes, pane, first)
             {
                 warn(&format!("warning: label pane {pane}: {e:#}"));
             }
@@ -966,8 +965,8 @@ const NO_WORKERS: &str = "no workers open";
 struct Unled<'a> {
     paths: &'a Paths,
     paused: &'a dyn Paused,
-    /// Where the leads' fired files are.
-    dir: &'a Path,
+    /// Where the leads' fired marks are.
+    mailboxes: &'a Mailboxes,
     /// Only these herds; empty is every herd.
     herds: &'a [String],
     check_timeout: fn() -> Result<Duration>,
@@ -1090,7 +1089,7 @@ impl Unled<'_> {
             for lead in
                 (entries.values()).filter(|e| e.is_lead() && e.herd.as_deref() == Some(&herd))
             {
-                said |= Fired::lead_holds(self.dir, lead, &event.key)?;
+                said |= Fired::lead_holds(self.mailboxes, lead, &event.key)?;
             }
             if !said {
                 events.push(event);
@@ -1322,7 +1321,9 @@ fn run_member_check(
 /// forgets its `failing` one, so the next failure is announced again. A
 /// `<key> ended` line forgets the `running low` or `out of work` streak keyed `<key>`.
 struct Fired {
-    path: PathBuf,
+    mailboxes: Mailboxes,
+    /// `watch-<lead>` or the shepherd's `watch`.
+    member: String,
     header: String,
     keys: HashSet<String>,
     new: Vec<String>,
@@ -1330,18 +1331,19 @@ struct Fired {
 
 impl Fired {
     /// Called holding the lead's watch lock, so no other watch writes meanwhile.
-    fn load(dir: &Path, lead: &str, created: &str) -> Result<Fired> {
-        Fired::open(fired_path(dir, lead), format!("lead {created}"))
+    fn load(mailboxes: &Mailboxes, lead: &str, created: &str) -> Result<Fired> {
+        Fired::open(mailboxes, lead_member(lead), format!("lead {created}"))
     }
 
     /// The shepherd's, called holding its watch lock.
-    fn shepherds(dir: &Path) -> Result<Fired> {
-        Fired::open(dir.join("watch.fired"), "shepherd".into())
+    fn shepherds(mailboxes: &Mailboxes) -> Result<Fired> {
+        Fired::open(mailboxes, "watch".into(), "shepherd".into())
     }
 
-    fn open(path: PathBuf, header: String) -> Result<Fired> {
+    fn open(mailboxes: &Mailboxes, member: String, header: String) -> Result<Fired> {
         let mut fired = Fired {
-            path,
+            mailboxes: mailboxes.clone(),
+            member,
             header,
             keys: HashSet::new(),
             new: vec![],
@@ -1352,30 +1354,23 @@ impl Fired {
 
     /// Re-reads the keys, so a resume since the last read counts.
     fn reload(&mut self) -> Result<()> {
-        let path = &self.path;
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-        };
+        let marks = self.mailboxes.marks();
+        let text = marks.read(&self.member, FIRED)?.unwrap_or_default();
         match keys_under(&text, &self.header) {
             Some(keys) => self.keys = keys,
             None => {
                 self.keys.clear();
-                fs::write(path, format!("{}\n", self.header))
-                    .with_context(|| format!("write {}", path.display()))?;
+                marks.write(&self.member, FIRED, &format!("{}\n", self.header))?;
             }
         }
         Ok(())
     }
 
     /// Whether the retired lead `lead`'s fired file holds `key`.
-    fn lead_holds(dir: &Path, lead: &AgentRecord, key: &str) -> Result<bool> {
-        let path = fired_path(dir, &lead.name);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    fn lead_holds(mailboxes: &Mailboxes, lead: &AgentRecord, key: &str) -> Result<bool> {
+        let marks = mailboxes.marks();
+        let Some(text) = marks.read(&lead_member(&lead.name), FIRED)? else {
+            return Ok(false);
         };
         let header = format!("lead {}", lead.created);
         Ok(keys_under(&text, &header).is_some_and(|keys| keys.contains(key)))
@@ -1384,7 +1379,8 @@ impl Fired {
     /// The keys to append once `events` print.
     fn with(&self, events: &[Event]) -> Fired {
         Fired {
-            path: self.path.clone(),
+            mailboxes: self.mailboxes.clone(),
+            member: self.member.clone(),
             header: self.header.clone(),
             keys: HashSet::new(),
             new: (events.iter())
@@ -1421,7 +1417,7 @@ impl Fired {
 
     fn end(&mut self, key: &str) -> Result<()> {
         if self.keys.remove(key) {
-            append(&self.path, &format!("{key}{ENDED}\n"))?;
+            self.append(&format!("{key}{ENDED}\n"))?;
         }
         Ok(())
     }
@@ -1465,7 +1461,11 @@ impl Fired {
     /// Appends, so keys another watch saved meanwhile survive.
     fn save(self) -> Result<()> {
         let text: String = self.new.iter().map(|k| format!("{k}\n")).collect();
-        append(&self.path, &text)
+        self.append(&text)
+    }
+
+    fn append(&self, text: &str) -> Result<()> {
+        self.mailboxes.marks().append(&self.member, FIRED, text)
     }
 }
 
@@ -1480,8 +1480,11 @@ fn stall_prefix(name: &str) -> String {
     format!("{name} {} since ", line::STALLED)
 }
 
-fn fired_path(dir: &Path, lead: &str) -> PathBuf {
-    dir.join(format!("watch-{lead}.fired"))
+/// The mark a watch keeps its fired keys in.
+const FIRED: &str = "fired";
+
+fn lead_member(lead: &str) -> String {
+    format!("watch-{lead}")
 }
 
 /// The keys a fired file's `text` holds, or `None` when it isn't headed `header`.
@@ -1520,14 +1523,17 @@ fn since_newest_member(base: &str, herd: &str, entries: &BTreeMap<String, AgentR
 
 /// Makes `lead`'s watch announce its herd's claimable tasks again, as the
 /// herd was resumed. A lead whose watch never fired has nothing to forget.
-pub fn forget_claimable(dir: &Path, lead: &str) -> Result<()> {
-    let path = fired_path(dir, lead);
-    match OpenOptions::new().append(true).open(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        file => file
-            .and_then(|mut file| file.write_all(format!("{RESUMED}\n").as_bytes()))
-            .with_context(|| format!("write {}", path.display())),
+pub fn forget_claimable(mailboxes: &Mailboxes, lead: &str) -> Result<()> {
+    append_if_fired(mailboxes, lead, &format!("{RESUMED}\n"))
+}
+
+fn append_if_fired(mailboxes: &Mailboxes, lead: &str, text: &str) -> Result<()> {
+    let marks = mailboxes.marks();
+    let member = lead_member(lead);
+    if !marks.exists(&member, FIRED) {
+        return Ok(());
     }
+    marks.append(&member, FIRED, text)
 }
 
 /// Starts the line `release` appends to `watch-<lead>.fired`, before the
@@ -1537,14 +1543,8 @@ const RELEASED: &str = "released: ";
 /// Makes `lead`'s watch forget every event it printed about the released
 /// member `name`, whose name feed may now spawn again. A lead whose watch
 /// never fired has nothing to forget.
-pub fn forget_member(dir: &Path, lead: &str, name: &str) -> Result<()> {
-    let path = fired_path(dir, lead);
-    match OpenOptions::new().append(true).open(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        file => file
-            .and_then(|mut file| file.write_all(format!("{RELEASED}{name}\n").as_bytes()))
-            .with_context(|| format!("write {}", path.display())),
-    }
+pub fn forget_member(mailboxes: &Mailboxes, lead: &str, name: &str) -> Result<()> {
+    append_if_fired(mailboxes, lead, &format!("{RELEASED}{name}\n"))
 }
 
 /// Whether `key` is an event about the member `name`: its own line, or its
@@ -1574,15 +1574,6 @@ fn failing_key(key: &str) -> Option<String> {
 fn is_claimable(key: &str) -> bool {
     key.strip_suffix(line::CLAIMABLE)
         .is_some_and(|name| name.ends_with(' '))
-}
-
-fn append(path: &Path, text: &str) -> Result<()> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .with_context(|| format!("write {}", path.display()))
 }
 
 /// When a member herdr no longer matches counts as gone. herdr resumes
@@ -5555,8 +5546,8 @@ mod tests {
     #[test]
     fn fired_keys_saved_by_overlapping_watches_are_all_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let first = Fired::load(dir.path(), "lead-cards", "t0").unwrap();
-        let second = Fired::load(dir.path(), "lead-cards", "t0").unwrap();
+        let first = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0").unwrap();
+        let second = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0").unwrap();
         first
             .with(&[Event::new("lh-1 merged".into())])
             .save()
@@ -5565,7 +5556,9 @@ mod tests {
             .with(&[Event::new("lh-2 claimable".into())])
             .save()
             .unwrap();
-        let keys = Fired::load(dir.path(), "lead-cards", "t0").unwrap().keys;
+        let keys = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0")
+            .unwrap()
+            .keys;
         assert_eq!(
             keys,
             HashSet::from(["lh-1 merged".to_string(), "lh-2 claimable".to_string()])
@@ -5645,7 +5638,7 @@ mod tests {
                 &self.paths,
                 &crate::pause::FilePaused::new(&self.paths.paused),
                 &self.ledger,
-                &reports,
+                &Mailboxes::at(&reports),
                 herds,
             )
             .unwrap();
@@ -5798,7 +5791,7 @@ mod tests {
         assert_eq!(world.once("w9:p0").unwrap(), ["lh-2 claimable"]);
         let dir = world.config.path().join("reports");
 
-        forget_member(&dir, "lead-cards", "lh-2").unwrap();
+        forget_member(&Mailboxes::at(&dir), "lead-cards", "lh-2").unwrap();
 
         assert_eq!(world.once("w9:p0").unwrap(), ["lh-2 claimable"]);
     }
@@ -5806,7 +5799,7 @@ mod tests {
     #[test]
     fn a_release_forgets_only_its_members_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let path = fired_path(dir.path(), "lead-cards");
+        let path = dir.path().join("watch-lead-cards.fired");
         let keys = [
             "lh-2 claimable",
             "lh-2 merged",
@@ -5817,9 +5810,9 @@ mod tests {
         ];
         fs::write(&path, format!("lead t\n{}\n", keys.join("\n"))).unwrap();
 
-        forget_member(dir.path(), "lead-cards", "lh-2").unwrap();
+        forget_member(&Mailboxes::at(dir.path()), "lead-cards", "lh-2").unwrap();
 
-        let fired = Fired::load(dir.path(), "lead-cards", "t").unwrap();
+        let fired = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t").unwrap();
         let mut kept: Vec<&str> = fired.keys.iter().map(String::as_str).collect();
         kept.sort();
         assert_eq!(
@@ -5835,8 +5828,8 @@ mod tests {
     #[test]
     fn resume_leaves_a_lead_with_no_fired_file_without_one() {
         let dir = tempfile::tempdir().unwrap();
-        forget_claimable(dir.path(), "lead-cards").unwrap();
-        assert!(!fired_path(dir.path(), "lead-cards").exists());
+        forget_claimable(&Mailboxes::at(dir.path()), "lead-cards").unwrap();
+        assert!(!dir.path().join("watch-lead-cards.fired").exists());
     }
 
     #[test]
@@ -6526,7 +6519,7 @@ mod tests {
         let (mut world, _, _) = guarded("", vec![]);
         world.broker = None;
         let reports = world.reports();
-        let mut fired = Fired::shepherds(&reports).unwrap();
+        let mut fired = Fired::shepherds(&Mailboxes::at(&reports)).unwrap();
         let mut down = HashSet::new();
         let mut poll = |world: &Checked| {
             let events = no_broker(
@@ -6552,7 +6545,7 @@ mod tests {
         let (mut world, _, _) = guarded("", vec![]);
         world.broker = None;
         let reports = world.reports();
-        let mut fired = Fired::shepherds(&reports).unwrap();
+        let mut fired = Fired::shepherds(&Mailboxes::at(&reports)).unwrap();
         let mut down = HashSet::new();
         let mut poll = |world: &Checked| {
             let events = no_broker(
@@ -7355,7 +7348,7 @@ mod tests {
                 crate::pane_label::lead_asked(
                     &herdr,
                     &ledger,
-                    dir.path(),
+                    &Mailboxes::at(dir.path()),
                     "w9:p0",
                     "lead-cards",
                     asked,

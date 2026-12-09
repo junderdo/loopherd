@@ -198,7 +198,7 @@ fn mark_released(
         .values()
         .find(|r| r.is_lead() && !r.retired && r.herd.is_some() && r.herd == record.herd);
     if let Some(lead) = lead
-        && let Err(e) = forget_member(mailboxes.reports_dir(), &lead.name, name)
+        && let Err(e) = forget_member(mailboxes, &lead.name, name)
     {
         out.push(format!(
             "warning: {}'s watch won't announce {name} claimable: {e:#}; rerun to retry",
