@@ -3834,6 +3834,7 @@ mod tests {
             handoffs: &crate::handoff::FileHandoffs::new(paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&paths.paused),
             locks: &paths.locks(),
+            gates: &crate::authority::MemGates::default(),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {

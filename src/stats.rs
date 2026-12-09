@@ -20,8 +20,8 @@ pub struct Query<'a> {
     pub now: SystemTime,
     /// Where Claude keeps transcripts; `None` reads none.
     pub claude_dir: Option<&'a Path>,
-    /// The state dir whose `gates/` records each herd's gate runs; `None` reads none.
-    pub state_dir: Option<&'a Path>,
+    /// Each herd's gate runs; `None` reads none.
+    pub gates: Option<&'a dyn crate::authority::Gates>,
 }
 
 #[derive(Debug, Serialize)]
@@ -151,8 +151,8 @@ pub fn stats(
     let mut herds = vec![];
     for (herd, mut records) in by_herd {
         let records_were_empty = records.is_empty();
-        let gates = query.state_dir.map(|dir| {
-            let (runs, bad) = crate::gate_runs::read(dir, &herd);
+        let gates = query.gates.map(|gates| {
+            let (runs, bad) = gates.read(&herd);
             warnings.extend(bad);
             runs
         });
