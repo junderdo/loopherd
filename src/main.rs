@@ -1215,6 +1215,7 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
                 reports: &report::local::dir(&state),
                 handoffs: stores.handoffs(),
                 paused: stores.paused(),
+                gates: stores.gates(),
             };
             let ledger = authority.ledger_mut();
             let how = herd::Removal {
@@ -1534,7 +1535,7 @@ fn run_stats(
         window,
         now: SystemTime::now(),
         claude_dir: claude_dir.as_deref(),
-        state_dir: Some(authority.state_dir()),
+        gates: Some(authority.gates()),
     };
     require_known(ledger, herd.as_deref())?;
     let (herds, warnings) = stats::stats(ledger, authority.mailboxes(), &query)?;
@@ -1809,6 +1810,7 @@ fn run_op(
         handoffs: shepherd.handoffs(),
         paused: shepherd.paused(),
         locks: shepherd.locks(),
+        gates: shepherd.gates(),
         paths: &paths,
         procs: &process::ProcFs,
         claude_dir: install_hook::claude_dir().ok(),
@@ -2007,6 +2009,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         handoffs: authority.handoffs(),
         paused: authority.paused(),
         locks: authority.locks(),
+        gates: authority.gates(),
         follow: Some(broker::Follow {
             installed: &|| installed_as(&origin.as_ref()?.path),
             reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
