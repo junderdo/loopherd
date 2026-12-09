@@ -655,7 +655,7 @@ enum HerdAction {
     /// Delete a finished herd: its herd file, its pause, its `[lead]`
     /// `prompt_file` when that lies in the herds dir and no other herd file
     /// names it, and every run of the herd in the ledger, archived ones
-    /// included. A member's mailbox and handoffs go with its entry, unless the
+    /// included, and its recorded gate runs. A member's mailbox and handoffs go with its entry, unless the
     /// entry still holds another herd's run: then the newest such run becomes
     /// the entry and the name keeps its files.
     /// Refuses, changing nothing, while any member (lead included) is not
@@ -667,7 +667,7 @@ enum HerdAction {
         /// Print every path and ledger entry it would remove; change nothing.
         #[arg(long)]
         dry_run: bool,
-        /// Keep the ledger entries and mailboxes, so `stats` still counts them.
+        /// Keep the ledger entries, mailboxes and gate runs, so `stats` still counts them.
         #[arg(long)]
         keep_history: bool,
     },

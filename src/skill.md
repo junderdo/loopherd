@@ -838,7 +838,8 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   human says so: it deletes the herd file, its pause, its `[lead]`
   `prompt_file` (when that lies in the herds dir and no other herd file
   names it), and every run of the herd in the ledger, archived ones
-  included, with each member's mailbox and handoffs, so the herd leaves
+  included, with each member's mailbox and handoffs, and its recorded gate
+  runs, so the herd leaves
   `herds`, `status --all` and `stats`. A name that still holds another
   herd's run keeps that run as its entry, and its mailbox and handoffs. It refuses while any
   member, lead included, isn't retired, ran on another herdr session, or
@@ -848,7 +849,8 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   report since its start),
   which also cleans up tabs, worktrees and branches that `herd remove`
   never touches. `--dry-run` lists what would go;
-  `--keep-history` keeps the ledger entries and mailboxes for `stats`.
+  `--keep-history` keeps the ledger entries, mailboxes and gate runs for
+  `stats`.
 - **Lead defaults** are `[lead_defaults]` in
   `$LOOPHERD_CONFIG_DIR/config.toml`: each lead's switches wherever its herd
   file's `[lead]` doesn't set one. `loopherd setup`, which

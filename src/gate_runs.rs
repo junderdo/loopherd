@@ -115,6 +115,15 @@ pub fn read(state_dir: &Path, herd: &str) -> (Vec<GateRun>, Vec<String>) {
     (runs, warnings)
 }
 
+/// Every file `herd`'s record keeps, for `herd remove` to delete.
+pub fn files(state_dir: &Path, herd: &str) -> [PathBuf; 3] {
+    [
+        rotated(state_dir, herd),
+        live(state_dir, herd),
+        lock(state_dir, herd),
+    ]
+}
+
 fn live(state_dir: &Path, herd: &str) -> PathBuf {
     state_dir.join("gates").join(format!("{herd}.jsonl"))
 }
