@@ -65,7 +65,8 @@ branch = "{type}/{number}-{slug}"
 # Exits 0 once the member's task is finished, so feed retires it and frees
 # its slot. Placeholder values arrive shell-quoted.
 done = "gh issue view {number} --repo my-org/my-app --json state --jq .state | grep -qx CLOSED"
-# Exits 0 once its work is merged; the lead's watch wakes on it.
+# Exits 0 once its work is merged; the lead's watch wakes on it. A
+# `git merge-base --is-ancestor` check misses squash merges; this form catches them.
 merged = "gh pr list --repo my-org/my-app --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 # The member's first message. Besides params it takes {name}, {branch},
 # {worktree} and {pane}. `prompt_file = "<file>"`, beside the herd file,
@@ -173,6 +174,8 @@ Before merging a verified PR, or asking the human to, run `loopherd gate
 When you need the human, run `loopherd report --kind question "<the exact
 question>"` and end your turn. With merge off, a merge question carries the
 PR link and the line
-`! gh pr merge <n> --merge --match-head-commit <full sha>` for the head your
-reviewer verified.
+`! gh pr merge <n> --squash --match-head-commit <full sha>` for the head your
+reviewer verified. Once a stacked PR's parent is squash-merged, tell its
+member to merge origin/main into the child and push, never force-push,
+before the child's gate and merge.
 ```
