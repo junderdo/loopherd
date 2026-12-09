@@ -158,6 +158,7 @@ pub fn install(layout: &Layout) -> Result<Outcome> {
     let _lock = fs::File::open(link)
         .and_then(|dir| crate::lock::Lock::wait(dir, crate::lock::BRIEF))
         .with_context(|| format!("lock {}", link.display()))?;
+    sweep_leftovers(link);
     let mut outcome = direct(write(real)?);
     match link_state(real, link) {
         Link::Ours => {}
@@ -188,25 +189,112 @@ fn place_link(real: &Path, link: &Path, state: Link) -> Result<bool> {
     }
 }
 
-/// Makes the link under a temp name and renames it over the old copy, moved
-/// aside first so a failed rename can put it back.
+/// Makes the link under a temp name and swaps it for the old copy, so on Linux
+/// `at` exists throughout; elsewhere the copy is moved aside first.
 fn replace_old_copy(target: &Path, at: &Path) -> Result<()> {
     let tmp = at.with_file_name(format!(".{NAME}.{}.tmp", unique()));
     std::os::unix::fs::symlink(target, &tmp).with_context(|| format!("link {}", tmp.display()))?;
+    #[cfg(target_os = "linux")]
+    match exchange(&tmp, at) {
+        Ok(()) => {
+            remove_old_copy(&tmp);
+            return Ok(());
+        }
+        // Filesystems without RENAME_EXCHANGE take the two renames.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {}
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("link {}", at.display()));
+        }
+    }
     let aside = at.with_file_name(format!(".{NAME}.{}.old", unique()));
-    let swapped = fs::rename(at, &aside)
-        .with_context(|| format!("move {} aside", at.display()))
-        .and_then(|()| {
-            fs::rename(&tmp, at).or_else(|e| {
-                let _ = fs::rename(&aside, at);
-                Err(e).with_context(|| format!("link {}", at.display()))
-            })
-        });
+    let swapped = swap_by_renames(&tmp, at, &aside, |from, to| fs::rename(from, to));
     let _ = fs::remove_file(&tmp);
     swapped?;
-    let _ = fs::remove_file(aside.join("SKILL.md"));
-    let _ = fs::remove_dir(&aside);
+    remove_old_copy(&aside);
     Ok(())
+}
+
+/// Atomically swaps the entries at `a` and `b`.
+#[cfg(target_os = "linux")]
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c =
+        |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
+    let (a, b) = (c(a)?, c(b)?);
+    // The raw syscall, because the musl Rust bundles has no renameat2 wrapper.
+    let done = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    match done {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Moves `at` to `aside`, then `tmp` to `at`, putting `at` back if that fails.
+fn swap_by_renames(
+    tmp: &Path,
+    at: &Path,
+    aside: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    rename(at, aside).with_context(|| format!("move {} aside", at.display()))?;
+    let Err(e) = rename(tmp, at) else {
+        return Ok(());
+    };
+    match rename(aside, at) {
+        Ok(()) => Err(e).with_context(|| format!("link {}", at.display())),
+        Err(back) => Err(e).with_context(|| {
+            format!(
+                "link {}, and putting the old copy back failed ({back}), so it is left at {}",
+                at.display(),
+                aside.display()
+            )
+        }),
+    }
+}
+
+fn remove_old_copy(dir: &Path) {
+    let _ = fs::remove_file(dir.join("SKILL.md"));
+    let _ = fs::remove_dir(dir);
+}
+
+/// Removes what a crashed `replace_old_copy` left in `link`: its temp links,
+/// and old copies, under either name, holding at most loopherd's SKILL.md.
+/// Call it under the lock.
+fn sweep_leftovers(link: &Path) {
+    let Ok(entries) = fs::read_dir(link) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(&format!(".{NAME}.")))
+        else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if rest.ends_with(".tmp") && meta.is_symlink() {
+            let _ = fs::remove_file(&path);
+        } else if (rest.ends_with(".old") || rest.ends_with(".tmp")) && meta.is_dir() {
+            if holds_only_our_skill(&path) {
+                let _ = fs::remove_file(path.join("SKILL.md"));
+            }
+            let _ = fs::remove_dir(&path);
+        }
+    }
 }
 
 pub fn uninstall(layout: &Layout) -> Result<Outcome> {
@@ -1120,6 +1208,109 @@ mod tests {
                 assert_eq!(references.count(), crate::references::ALL.len());
             }
         }
+    }
+
+    #[test]
+    fn install_sweeps_leftover_swap_entries_and_leaves_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join(".claude/skills");
+        let stranded = link.join(".loopherd.123-0.old");
+        fs::create_dir_all(&stranded).unwrap();
+        fs::write(stranded.join("SKILL.md"), "---\nname: loopherd\n---\nold\n").unwrap();
+        fs::create_dir_all(link.join(".loopherd.123-1.old")).unwrap();
+        let exchanged = link.join(".loopherd.9-0.tmp");
+        fs::create_dir_all(&exchanged).unwrap();
+        fs::write(
+            exchanged.join("SKILL.md"),
+            "---\nname: loopherd\n---\nold\n",
+        )
+        .unwrap();
+        let mine_tmp = link.join(".loopherd.mine.tmp");
+        fs::create_dir_all(&mine_tmp).unwrap();
+        fs::write(mine_tmp.join("notes.md"), "mine").unwrap();
+        std::os::unix::fs::symlink(
+            "../../.agents/skills/loopherd",
+            link.join(".loopherd.123-0.tmp"),
+        )
+        .unwrap();
+        let mine = link.join(".loopherd.mine.old");
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("notes.md"), "mine").unwrap();
+
+        install(&linked(dir.path())).unwrap();
+
+        let mut names: Vec<_> = fs::read_dir(&link)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [".loopherd.mine.old", ".loopherd.mine.tmp", "loopherd"]
+        );
+        assert_eq!(fs::read_to_string(mine.join("notes.md")).unwrap(), "mine");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exchange_swaps_a_directory_and_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir(&a).unwrap();
+        std::os::unix::fs::symlink("target", &b).unwrap();
+
+        exchange(&a, &b).unwrap();
+
+        assert_eq!(fs::read_link(&a).unwrap(), Path::new("target"));
+        assert!(fs::symlink_metadata(&b).unwrap().is_dir());
+    }
+
+    #[test]
+    fn a_failed_put_back_names_where_the_old_copy_was_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, at, aside) = (
+            dir.path().join(".loopherd.1-0.tmp"),
+            dir.path().join("loopherd"),
+            dir.path().join(".loopherd.1-1.old"),
+        );
+        fs::create_dir(&at).unwrap();
+        std::os::unix::fs::symlink("target", &tmp).unwrap();
+        let rename = |from: &Path, to: &Path| match from == at {
+            true => fs::rename(from, to),
+            false => Err(std::io::Error::other("refused")),
+        };
+
+        let err = format!(
+            "{:#}",
+            swap_by_renames(&tmp, &at, &aside, rename).unwrap_err()
+        );
+
+        assert!(err.contains(&aside.display().to_string()), "{err}");
+        assert!(fs::symlink_metadata(&aside).unwrap().is_dir());
+    }
+
+    #[test]
+    fn a_failed_link_with_the_old_copy_put_back_says_only_the_link_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, at, aside) = (
+            dir.path().join(".loopherd.1-0.tmp"),
+            dir.path().join("loopherd"),
+            dir.path().join(".loopherd.1-1.old"),
+        );
+        fs::create_dir(&at).unwrap();
+        std::os::unix::fs::symlink("target", &tmp).unwrap();
+        let rename = |from: &Path, to: &Path| match from == tmp {
+            true => Err(std::io::Error::other("refused")),
+            false => fs::rename(from, to),
+        };
+
+        let err = format!(
+            "{:#}",
+            swap_by_renames(&tmp, &at, &aside, rename).unwrap_err()
+        );
+
+        assert!(!err.contains(&aside.display().to_string()), "{err}");
+        assert!(fs::symlink_metadata(&at).unwrap().is_dir());
     }
 
     #[test]
