@@ -15,7 +15,8 @@ use tempfile::TempDir;
 /// GH_TOKEN. An `auth-plain.out` or `.err` file makes it a gh without
 /// `auth status --json`, printing that file on stdout or stderr instead, and
 /// exiting with the code in `auth-plain.status`, if any. A `methods-fail` file
-/// fails the repo's merge-methods read with its text.
+/// fails the repo's merge-methods read with its text, and a `token-fails`
+/// file fails `auth token` with its text.
 const FAKE_GH: &str = r#"#!/bin/sh
 ulimit -S -f unlimited
 dir=$(dirname "$0")
@@ -27,7 +28,9 @@ for arg in "$@"; do
   prev=$arg
 done
 case "$1 $2" in
-  "auth token") echo "tok-$4"; exit 0 ;;
+  "auth token")
+    if [ -f "$dir/token-fails" ]; then cat "$dir/token-fails" >&2; exit 1; fi
+    echo "tok-$4"; exit 0 ;;
   "label create") exit 0 ;;
   "auth status")
     if [ -f "$dir/auth-fails" ]; then cat "$dir/auth-fails" >&2; exit 1; fi
@@ -9341,6 +9344,65 @@ fn on_a_terminal_a_rerun_adding_a_lead_asks_for_the_merge_method_as_init_does() 
     assert_ok(&out);
     let shown = text(&out.stdout);
     assert!(shown.contains("allows squash and merge commits"), "{shown}");
+    let line = lead_merge_line(&fixture);
+    assert!(
+        line.contains("acme/widgets --merge --match-head-commit"),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_rerun_switches_the_guard_and_account_of_a_lead_whose_merge_line_says_merge() {
+    let fixture = Fixture::new(&["acme", "other"]);
+    fixture.allow_merges(false, true);
+    assert_ok(&fixture.init(&["--gh-account", "acme"]));
+    assert!(lead_merge_line(&fixture).contains(" --merge --match-head-commit"));
+
+    let guard = fixture.loopherd(&["init", "--merge-guard", "credentials"]);
+    let account = fixture.loopherd(&["init", "--gh-account", "other"]);
+
+    assert_ok(&guard);
+    assert_ok(&account);
+    assert_eq!(
+        herd_toml(&fixture)["lead"]["merge_guard"].as_str(),
+        Some("credentials")
+    );
+    let line = lead_merge_line(&fixture);
+    assert!(
+        line.contains(" --merge --admin --match-head-commit"),
+        "{line}"
+    );
+    let herd = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+    assert!(herd.contains("gh auth token --user other)"), "{herd}");
+}
+
+#[test]
+fn on_a_terminal_a_rerun_adding_a_lead_asks_for_the_merge_method_when_gh_has_no_token() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--no-lead"]));
+    fixture.gh_json("token-fails", "no oauth token found for acme");
+    let typed = [
+        "",      // repo
+        "",      // checks
+        "",      // max
+        "y",     // lead
+        "",      // merge_guard
+        "merge", // merge method
+        "y",     // apply
+        "",      // limit
+        "",      // account
+        "",      // branch
+        "n",     // groom
+        "n",     // wayfinding
+        "n",     // grill-batch
+        "",
+    ];
+
+    let out = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(shown.contains("can't read which merge methods"), "{shown}");
     let line = lead_merge_line(&fixture);
     assert!(
         line.contains("acme/widgets --merge --match-head-commit"),

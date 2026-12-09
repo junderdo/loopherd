@@ -100,6 +100,20 @@ fn refuse_fixed_flags(req: &Request) -> Result<()> {
     Ok(())
 }
 
+/// The method the lead prompt's `gh pr merge` line names: squash unless it says
+/// `--merge`, as for a herd without a lead, whose prompt names none.
+fn written_merge_method(lead_file: &Path) -> MergeMethod {
+    let says_merge = fs::read_to_string(lead_file).is_ok_and(|lead| {
+        lead.lines()
+            .filter(|line| line.contains("gh pr merge"))
+            .any(|line| line.split_whitespace().any(|word| word == "--merge"))
+    });
+    match says_merge {
+        true => MergeMethod::Merge,
+        false => MergeMethod::Squash,
+    }
+}
+
 /// The herd as today's init would settle it from what its herd file records.
 fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<Herd> {
     let doc = tracker::read(&repo.join(tracker::TRACKER_DOC)).ok()?;
@@ -120,8 +134,7 @@ fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<H
         lead: recorded.lead,
         switches: switch_lines(&defaults),
         merge_guard: herd::merge_guard(paths, name).ok().flatten(),
-        // Only a lead prompt names it, and a re-run adding one reads it then.
-        merge_method: MergeMethod::Squash,
+        merge_method: written_merge_method(&paths.herds.join(format!("{name}-lead.md"))),
         context_limit: recorded.context_limit,
         config_limit: String::new(),
         docs: vec![],
@@ -286,12 +299,8 @@ impl Rerun<'_> {
         }
         let merge_method = match &base.github {
             Some(github) => {
-                let token = gh(None, &["auth", "token", "--user", &github.account])?;
-                let github = GitHub {
-                    token: token.trim().to_string(),
-                    ..github.clone()
-                };
-                merge_method(&github, self.ask)?
+                let token = gh(None, &["auth", "token", "--user", &github.account]).ok();
+                merge_method(&github.slug, token.as_deref().map(str::trim), self.ask)?
             }
             None => MergeMethod::Squash,
         };
