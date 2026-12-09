@@ -381,13 +381,13 @@ The plan, in order.
 What would bite whoever picks this up.
 ```
 
-A shepherd's next step names the work and, where the runbook has a
-procedure for it, points to that instead of a skill or method of its own
-("grill <task> per the runbook's Grilling section"); where it has none,
-the step names the method. Where a handoff and the runbook disagree, the
-runbook wins. A lead's procedures live in its prompt file, so a lead's next
-step points there the same way, never to a runbook: its successor is never
-sent to one.
+A shepherd's next step names the work and, where the runbook of the work's
+repo has a procedure for it, points to that instead of a skill or method of
+its own ("grill <task> per <repo>'s runbook, Grilling section"); where it
+has none, the step names the method. Where a handoff and that repo's runbook
+disagree, the runbook wins. A lead's procedures live in its prompt file, so
+a lead's next step points there the same way, never to a runbook: its
+successor is never sent to one.
 
 **Restart** whoever's `handoff` line you read: a lead restarts its own
 workers, and the shepherd restarts workers of unled herds and members in no
@@ -542,10 +542,11 @@ pasted line, run `loopherd --skill`, read the handoff at the path it names
 (or `prev.md` beside it, if a resume already moved it there),
 `loopherd status` and `loopherd reports --all --tail 40` (for a fuller
 history, `--since <time>` or plain `--all`), then re-arm your watch,
-read the shepherd runbook of each repo your herds sit in (the herd file's
-`repo =`), where it has one (`docs/agents/shepherd.md` unless that repo's
-AGENTS.md says otherwise), and carry on from its next steps, each by the runbook's procedure where it has one
-and by the handoff's method otherwise: where they disagree, the runbook
+read the shepherd runbook of the repo you run in and of each repo your herds
+sit in (the herd file's `repo =`), where each has one (`docs/agents/shepherd.md`
+unless that repo's AGENTS.md says otherwise), and carry on from its next
+steps, each by the procedure in the runbook of the step's repo where it has
+one and by the handoff's method otherwise: where they disagree, that runbook
 wins.
 
 ### Notifying the human

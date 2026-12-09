@@ -397,11 +397,12 @@ fn resume_from_moved_handoff(
         "You are the loopherd shepherd, resuming after your handoff. Run `loopherd --skill`, \
          read your handoff at {} (written {}), run `loopherd status` and \
          `loopherd reports --all --tail 40` (for a fuller history, `--since <time>` or plain \
-         `--all`), re-arm your watch, read the shepherd runbook of each repo your herds sit in \
-         (the herd file's `repo =`), where it has one (`docs/agents/shepherd.md` unless \
-         that repo's AGENTS.md says otherwise), and \
-         continue from the handoff's next steps, following the runbook's procedure where it \
-         has one and the handoff's method otherwise; where they disagree, the runbook wins.{warning}",
+         `--all`), re-arm your watch, read the shepherd runbook of the repo you run in and of \
+         each repo your herds sit in (the herd file's `repo =`), where each has one \
+         (`docs/agents/shepherd.md` unless that repo's AGENTS.md says otherwise), and \
+         continue from the handoff's next steps, following the procedure in the runbook of \
+         the step's repo where it has one and the handoff's method otherwise; where they \
+         disagree, that runbook wins.{warning}",
         read.display(),
         humantime::format_rfc3339_seconds(written),
     );
