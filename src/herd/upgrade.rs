@@ -10,7 +10,8 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 
-use super::edit::{edit, replace};
+use super::edit::edit;
+use super::files::replace;
 use super::{Paths, SwitchValues, expand_home, file_of, lead_defaults, load};
 use prompt::{Anchored, Place, Placed};
 

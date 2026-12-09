@@ -1,16 +1,13 @@
 //! `loopherd herd get|set|unset`: read and edit one value in a herd file,
 //! keeping its comments and layout.
 
-use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Key, Table, TableLike, Value};
 
-use super::{Fix, Paths, check, file_of};
+use super::{Fix, Paths, check};
 use crate::line_ending::LineEnding;
-use crate::lock::Lock;
 
 /// The value at dotted `key` in `herd`'s file, as TOML; an error when unset.
 pub fn get(paths: &Paths, herd: &str, key: &str) -> Result<String> {
@@ -87,40 +84,41 @@ pub fn unset(paths: &Paths, herd: &str, key: &str) -> Result<bool> {
 /// ending, once that passes the checks `loopherd herds` makes; refuses a file
 /// changed since it read `was`.
 pub fn rewrite(paths: &Paths, herd: &str, was: &str, now: &str) -> Result<()> {
-    let file = file_of(&paths.herds, herd)?;
-    let file = fs::canonicalize(&file).with_context(|| format!("read {}", file.display()))?;
-    let _lock = lock(&file)?;
-    let original = read_text(&file)?;
-    if original != was {
-        bail!("{} changed while init asked; run it again", file.display());
-    }
-    write_checked(paths, herd, &file, &original, now)
+    paths.definitions.update(
+        herd,
+        Box::new(|original, file| {
+            if original != was {
+                bail!("{} changed while init asked; run it again", file.display());
+            }
+            checked(paths, herd, file, original, now).map(Some)
+        }),
+    )?;
+    Ok(())
 }
 
-/// Applies `change` to `herd`'s file under the file's lock and, when it
-/// returns true, replaces the file with the result through a temp file and a
-/// rename, once that passes the checks `loopherd herds` makes.
+/// Applies `change` to `herd`'s definition under its lock and, when it
+/// returns true, replaces the definition with the result, once that passes
+/// the checks `loopherd herds` makes.
 pub(super) fn edit(
     paths: &Paths,
     herd: &str,
     change: impl FnOnce(&mut DocumentMut) -> Result<bool>,
 ) -> Result<bool> {
-    let file = file_of(&paths.herds, herd)?;
-    // Renaming over a symlink would replace it, so edit its target.
-    let file = fs::canonicalize(&file).with_context(|| format!("read {}", file.display()))?;
-    let _lock = lock(&file)?;
-    let original = read_text(&file)?;
-    let mut doc = parse(&original, &file)?;
-    if !change(&mut doc)? {
-        return Ok(false);
-    }
-    write_checked(paths, herd, &file, &original, &doc.to_string())?;
-    Ok(true)
+    paths.definitions.update(
+        herd,
+        Box::new(|original, file| {
+            let mut doc = parse(original, file)?;
+            if !change(&mut doc)? {
+                return Ok(None);
+            }
+            checked(paths, herd, file, original, &doc.to_string()).map(Some)
+        }),
+    )
 }
 
-/// Replaces `file`, which read `original`, with `text` in its line ending,
-/// once that passes the checks `loopherd herds` makes.
-fn write_checked(paths: &Paths, herd: &str, file: &Path, original: &str, text: &str) -> Result<()> {
+/// `text` in the line ending of `original`, which `file` held, once it
+/// passes the checks `loopherd herds` makes.
+fn checked(paths: &Paths, herd: &str, file: &Path, original: &str, text: &str) -> Result<String> {
     let text = LineEnding::of(original).apply(text);
     // A file that was already invalid needs its own fix, whatever the edit.
     let fix = match check(herd, original, paths, Fix::Commands) {
@@ -129,41 +127,7 @@ fn write_checked(paths: &Paths, herd: &str, file: &Path, original: &str, text: &
     };
     check(herd, &text, paths, fix)
         .with_context(|| format!("refused, {} is unchanged", file.display()))?;
-    replace(file, &text)
-}
-
-/// Replaces `file`, or a symlink's target, with `text` through a temp file
-/// and a rename, keeping its permissions.
-pub fn replace(file: &Path, text: &str) -> Result<()> {
-    // Renaming over a symlink would replace it, so write its target.
-    let file = fs::canonicalize(file).with_context(|| format!("read {}", file.display()))?;
-    let written = || format!("write {}", file.display());
-    let dir = file.parent().context("file has no directory")?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir).with_context(written)?;
-    temp.write_all(text.as_bytes()).with_context(written)?;
-    let permissions = fs::metadata(&file).with_context(written)?.permissions();
-    temp.as_file()
-        .set_permissions(permissions)
-        .with_context(written)?;
-    temp.persist(&file).with_context(written)?;
-    Ok(())
-}
-
-/// Waits for the lock on `file`'s hidden `.<name>.lock` beside it.
-fn lock(file: &Path) -> Result<Lock> {
-    let name = file.file_name().context("herd file has no name")?;
-    let path = file.with_file_name(format!(".{}.lock", name.to_string_lossy()));
-    let opened = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    Lock::wait(opened, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
-}
-
-fn read_text(file: &Path) -> Result<String> {
-    fs::read_to_string(file).with_context(|| format!("read {}", file.display()))
+    Ok(text)
 }
 
 fn parse(text: &str, file: &Path) -> Result<DocumentMut> {
@@ -179,6 +143,8 @@ fn parse_key(key: &str) -> Result<Vec<Key>> {
 mod tests {
     use super::*;
     use crate::herd::Paths;
+    use std::fs;
+    use std::path::PathBuf;
 
     const HERD: &str = r#"# the routed herd
 repo = "/src/repo"
@@ -425,6 +391,20 @@ sandbox = "require"
             assert!(!err.contains("make the edit"), "{err}");
             assert_eq!(text(&paths), file);
         }
+    }
+
+    #[test]
+    fn set_and_unset_write_through_the_herd_definitions() {
+        let (_dir, mut paths) = herds(HERD);
+        let file = paths.herds.join("h.toml");
+        paths.herds = PathBuf::from("/nonexistent/herds");
+        set(&paths, "h", "queue.max", "3").unwrap();
+        assert!(unset(&paths, "h", "lead.merge").unwrap());
+        assert_eq!(
+            fs::read_to_string(file).unwrap(),
+            HERD.replace("max = 2 # slots", "max = 3 # slots")
+                .replace("merge = false\n", "")
+        );
     }
 
     #[test]

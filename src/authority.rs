@@ -80,7 +80,14 @@ pub trait Herds: Send + Sync {
     /// The prompt file a definition names as `file`, relative to the
     /// definitions unless absolute; the bare error, for the caller to name.
     fn read_prompt(&self, file: &Path) -> std::io::Result<String>;
+    /// Applies `change` to `herd`'s definition under its lock, writing the
+    /// new text whole or not at all; returns whether it wrote.
+    fn update(&self, herd: &str, change: Change<'_>) -> Result<bool>;
 }
+
+/// A rewrite of one herd definition: given its text and where it is, as
+/// messages name it, the new text, or `None` to leave it.
+pub type Change<'a> = Box<dyn FnOnce(&str, &Path) -> Result<Option<String>> + 'a>;
 
 /// A [`Herds`] read when the environment names no config dir.
 #[derive(Debug)]
@@ -465,6 +472,10 @@ impl Herds for NoHerds {
             std::io::ErrorKind::NotFound,
             format!("no prompt file {}", file.display()),
         ))
+    }
+
+    fn update(&self, herd: &str, _: Change<'_>) -> Result<bool> {
+        self.read(herd).map(|_| false)
     }
 }
 
