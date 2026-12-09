@@ -1,6 +1,7 @@
 //! `loopherd permission-hook`: Claude's PermissionRequest hook. A member's
-//! Claude about to ask for a tool's permission is blocked on that dialog, so
-//! its mailbox gets a `blocked` entry naming the tool and what it would run.
+//! Claude about to ask for a tool's permission is about to block on that
+//! dialog, so the block herdr then sees is recorded naming the tool and what
+//! it would run.
 
 use std::time::SystemTime;
 
@@ -9,12 +10,12 @@ use serde_json::Value;
 
 use crate::ledger::Ledger;
 use crate::notify;
-use crate::pane_event::record_block_reason;
+use crate::pane_event::note_block_reason;
 use crate::report::{Mailboxes, member_of_own_pane};
 use crate::subagent_hook::Pane;
 
-/// Records the permission request `input` describes as the block of the
-/// member in `pane`; returns the member's name if it did.
+/// Notes the permission request `input` describes as the reason for the next
+/// block of the member in `pane`; returns the member's name if it did.
 pub fn permission_hook(
     ledger: &dyn Ledger,
     mailboxes: &Mailboxes,
@@ -29,7 +30,7 @@ pub fn permission_hook(
     let Some(member) = member_of_own_pane(&entries, pane.id, pane.lineage, pane.socket) else {
         return Ok(None);
     };
-    record_block_reason(mailboxes, &member.name, &reason, now)?;
+    note_block_reason(mailboxes, &member.name, &reason, now)?;
     Ok(Some(member.name.clone()))
 }
 
@@ -112,8 +113,12 @@ mod tests {
             .collect()
     }
 
+    fn sighted(dir: &Path) -> bool {
+        crate::pane_event::record_blocked(&Mailboxes::at(dir), "lh-1", at(1)).unwrap()
+    }
+
     #[test]
-    fn a_bash_permission_request_records_the_members_block_with_its_command() {
+    fn a_bash_permission_request_gives_the_block_herdr_sees_next_its_command() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = ledger("lh-1", "w1:p1");
         let input = request(
@@ -125,6 +130,7 @@ mod tests {
             run(&ledger, dir.path(), "w1:p1", &input).as_deref(),
             Some("lh-1")
         );
+        assert!(sighted(dir.path()));
 
         assert_eq!(
             reasons(dir.path(), "lh-1"),
@@ -135,7 +141,18 @@ mod tests {
     }
 
     #[test]
-    fn the_reason_is_one_redacted_line_and_herdrs_later_sighting_adds_nothing_after_it() {
+    fn a_permission_request_herdr_never_sees_block_records_no_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger("lh-1", "w1:p1");
+        let input = request("Bash", serde_json::json!({"command": "ls"}));
+
+        run(&ledger, dir.path(), "w1:p1", &input);
+
+        assert!(reasons(dir.path(), "lh-1").is_empty());
+    }
+
+    #[test]
+    fn the_reason_is_one_redacted_line() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = ledger("lh-1", "w1:p1");
         let input = request(
@@ -144,10 +161,8 @@ mod tests {
         );
 
         run(&ledger, dir.path(), "w1:p1", &input);
-        let recorded =
-            crate::pane_event::record_blocked(&Mailboxes::at(dir.path()), "lh-1", at(1)).unwrap();
+        sighted(dir.path());
 
-        assert!(!recorded);
         let reasons = reasons(dir.path(), "lh-1");
         assert_eq!(reasons.len(), 1);
         let reason = reasons[0].as_deref().unwrap();
