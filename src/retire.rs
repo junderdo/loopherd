@@ -1417,12 +1417,12 @@ mod tests {
         let (herdr, mut ledger, _repo) = spawned_in_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         move_origin_default(root.path(), "staging");
-        commit(&wt, "work");
+        commit_file(&wt, "f", "work");
         push_head(&wt, "main");
 
         let out = close(&herdr, &mut ledger);
 
-        kept_line(&out, &wt, "feat/new is not merged into origin/staging");
+        kept_line(&out, &wt, "feat/new's changes aren't all in origin/staging");
     }
 
     fn kept_line(out: &[String], wt: &Path, reason: &str) {
@@ -1438,11 +1438,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
-        commit(&wt, "unpushed");
+        commit_file(&wt, "f", "unpushed");
 
         let out = close(&herdr, &mut ledger);
 
-        kept_line(&out, &wt, "feat/new is not merged into origin/main");
+        kept_line(&out, &wt, "feat/new's changes aren't all in origin/main");
         assert!(has_branch(&repo, "feat/new"));
         assert!(herdr.tabs().is_empty());
     }
@@ -2792,7 +2792,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
-        commit(&wt, "unpushed");
+        commit_file(&wt, "f", "unpushed");
         std::fs::remove_dir_all(&wt).unwrap();
 
         let out = close(&herdr, &mut ledger);
@@ -2801,7 +2801,7 @@ mod tests {
             out[2..],
             [
                 format!("removed {} (already gone)", wt.display()),
-                "kept branch feat/new: feat/new is not merged into origin/main".into(),
+                "kept branch feat/new: feat/new's changes aren't all in origin/main".into(),
             ]
         );
         assert!(!worktree_list(&repo).contains("feat-new"));

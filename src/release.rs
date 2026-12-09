@@ -228,7 +228,7 @@ fn report_unchanged(plan: Plan, remote: &str, out: &mut Vec<String>) -> Result<(
             }
         }),
         Plan::Ahead { count, base } => bail!(
-            "refused: its worktree, branch{} hold {count} commit{} not on {base}; pass \
+            "refused: its worktree, branch{} hold {count} commit{} not on {base}, and their changes aren't all in it; pass \
              --keep-branch to start the new member from them, or --drop-branch to delete them",
             if remote.is_empty() {
                 String::new()
@@ -262,7 +262,8 @@ mod tests {
     use crate::report::Mailboxes;
     use crate::worktree::ensure_worktree;
     use crate::worktree::testing::{
-        commit, git_in, has_branch, head, head_of, push_head, repo_with_origin,
+        commit, commit_file, git_in, has_branch, head, head_of, land_on_origin, push_head,
+        repo_with_origin,
     };
 
     fn record(name: &str, repo: PathBuf, retired: bool) -> AgentRecord {
@@ -625,7 +626,7 @@ mod tests {
     fn a_rerun_with_another_fate_clears_what_the_first_kept() {
         let mut s = Setup::new();
         let wt = s.retired_on("zpr-1", "feat/zpr-1");
-        commit(&wt, "unpushed");
+        commit_file(&wt, "f", "unpushed");
         s.release("zpr-1", Fate::Keep).unwrap();
 
         let out = s.release("zpr-1", Fate::Drop).unwrap();
@@ -782,17 +783,37 @@ mod tests {
     fn refuses_a_branch_with_unpushed_commits_unless_told_to_keep_or_drop_them() {
         let mut s = Setup::new();
         let wt = s.retired_on("zpr-1", "feat/zpr-1");
-        commit(&wt, "unpushed");
+        commit_file(&wt, "f", "unpushed");
 
         let err = s.release("zpr-1", Fate::Clear).unwrap_err();
 
         assert_eq!(
             format!("{err:#}"),
-            "refused: its worktree, branch or origin/feat/zpr-1 hold 1 commit not on origin/main; pass \
+            "refused: its worktree, branch or origin/feat/zpr-1 hold 1 commit not on origin/main, and their changes aren't all in it; pass \
              --keep-branch to start the new member from them, or --drop-branch to delete them"
         );
         assert!(has_branch(&s.repo, "feat/zpr-1"));
         assert_eq!(s.ledger.0["zpr-1"].released_at, None);
+    }
+
+    #[test]
+    fn clears_a_squash_merged_member_without_drop_branch() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        commit_file(&wt, "f", "work\n");
+        push_head(&wt, "feat/zpr-1");
+        land_on_origin(s.root.path(), "feat/zpr-1", "--squash");
+
+        let out = s.release("zpr-1", Fate::Clear).unwrap();
+
+        assert_eq!(
+            out.last().unwrap(),
+            "released zpr-1: feed may spawn it again"
+        );
+        assert!(!out.iter().any(|l| l.starts_with("dropped")), "{out:?}");
+        assert!(!wt.exists());
+        assert!(!has_branch(&s.repo, "feat/zpr-1"));
+        assert!(!has_branch(&s.root.path().join("origin.git"), "feat/zpr-1"));
     }
 
     #[test]
@@ -818,7 +839,7 @@ mod tests {
     fn drop_branch_deletes_unpushed_commits_and_says_which_head_they_were_at() {
         let mut s = Setup::new();
         let wt = s.retired_on("zpr-1", "feat/zpr-1");
-        commit(&wt, "unpushed");
+        commit_file(&wt, "f", "unpushed");
         let unpushed = head(&wt);
 
         let out = s.release("zpr-1", Fate::Drop).unwrap();
@@ -869,7 +890,7 @@ mod tests {
     fn drop_branch_deletes_the_branch_on_origin_too_and_says_where_it_was() {
         let mut s = Setup::new();
         let wt = s.retired_on("zpr-1", "feat/zpr-1");
-        commit(&wt, "pushed");
+        commit_file(&wt, "f", "pushed");
         push_head(&wt, "feat/zpr-1");
         let pushed = head(&wt);
 
@@ -1161,7 +1182,7 @@ mod tests {
     /// Returns the dropped commit.
     fn refused_drop(s: &mut Setup) -> String {
         let wt = s.retired_on("zpr-1", "feat/zpr-1");
-        commit(&wt, "to be dropped");
+        commit_file(&wt, "f", "to be dropped");
         push_head(&wt, "feat/zpr-1");
         let dropped = head(&wt);
         pre_push_hook(s, "no deletes on fridays", 1);
