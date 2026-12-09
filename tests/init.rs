@@ -9336,7 +9336,7 @@ fn on_a_terminal_a_rerun_adding_a_lead_asks_for_the_merge_method_as_init_does() 
         "n",     // groom
         "n",     // wayfinding
         "n",     // grill-batch
-        "",
+        "n",     // squash-merge
     ];
 
     let out = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));
@@ -9395,7 +9395,7 @@ fn on_a_terminal_a_rerun_adding_a_lead_asks_for_the_merge_method_when_gh_has_no_
         "n",     // groom
         "n",     // wayfinding
         "n",     // grill-batch
-        "",
+        "n",     // squash-merge
     ];
 
     let out = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));

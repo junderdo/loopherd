@@ -1,6 +1,6 @@
-//! Anchored prompt edits: insert before, insert after, or replace one
-//! fragment of a lead prompt, only where that fragment appears exactly once
-//! (D157).
+//! Lead prompt edits, made only where each fragment they replace appears
+//! exactly once (D157). Anchored ones insert before, insert after, or replace
+//! one fragment.
 
 use toml_edit::Value;
 
@@ -35,46 +35,40 @@ pub enum Placed<T = String> {
     Unquotable,
 }
 
-impl Anchored {
-    /// `prompt` with the change made, its added line breaks in the prompt's
-    /// own line ending.
-    pub fn place(&self, prompt: &str) -> Placed {
-        if prompt.contains(self.has) {
-            return Placed::Has;
-        }
-        let matches = prompt.matches(self.anchor).count();
-        if matches != 1 {
-            return Placed::Unplaced { matches };
-        }
-        let text = LineEnding::of(prompt).apply(self.text);
-        Placed::Edited(prompt.replacen(self.anchor, &self.placed(&text), 1))
-    }
+/// One change to a lead prompt, made by replacing fragments that each appear
+/// once in it.
+pub trait PromptEdit: Sync {
+    /// Each fragment of `prompt` to replace and its replacement, added line
+    /// breaks in the prompt's own line ending.
+    fn replacements(&self, prompt: &str) -> Placed<Vec<(String, String)>>;
+
+    /// Why it was not placed, for `Unplaced { matches }`, ahead of "in <prompt>".
+    fn unplaced(&self, matches: usize) -> String;
 
     /// Where it goes, as a person reads it.
-    pub fn place_name(&self) -> String {
-        let anchor = self.anchor;
-        match self.place {
-            Place::Before => format!("before {anchor:?}"),
-            Place::After => format!("after {anchor:?}"),
-            Place::Replace => format!("in place of {anchor:?}"),
-        }
-    }
+    fn place_name(&self) -> String;
 
-    fn placed(&self, text: &str) -> String {
-        match self.place {
-            Place::Before => format!("{text}{}", self.anchor),
-            Place::After => format!("{}{text}", self.anchor),
-            Place::Replace => text.to_string(),
+    /// What to write there by hand.
+    fn snippet(&self, prompt: &str) -> String;
+
+    /// `prompt` with the change made.
+    fn place(&self, prompt: &str) -> Placed {
+        match self.replacements(prompt) {
+            Placed::Edited(replacements) => Placed::Edited(replaced(prompt, &replacements)),
+            Placed::Has => Placed::Has,
+            Placed::Unplaced { matches } => Placed::Unplaced { matches },
+            Placed::Unquotable => Placed::Unquotable,
         }
     }
 
     /// `old`, an inline TOML prompt, with the change made in its own quoting
     /// and layout where the change can be written in them.
-    pub fn place_in_toml(&self, old: &Value) -> Option<Placed<Value>> {
+    fn place_in_toml(&self, old: &Value) -> Option<Placed<Value>> {
         let prompt = old.as_str()?;
-        Some(match self.place(prompt) {
-            Placed::Edited(edited) => {
-                let Some(mut new) = self.reencoded(old, prompt, &edited) else {
+        Some(match self.replacements(prompt) {
+            Placed::Edited(replacements) => {
+                let edited = replaced(prompt, &replacements);
+                let Some(mut new) = reencoded(old, &replacements, &edited) else {
                     return Some(Placed::Unquotable);
                 };
                 *new.decor_mut() = old.decor().clone();
@@ -85,22 +79,71 @@ impl Anchored {
             Placed::Unquotable => Placed::Unquotable,
         })
     }
+}
 
-    /// The edit made on `old`'s raw text, when that decodes to `edited`.
-    fn reencoded(&self, old: &Value, prompt: &str, edited: &str) -> Option<Value> {
-        let Value::String(formatted) = old else {
-            return None;
-        };
-        let raw = formatted.as_repr()?.as_raw().as_str()?;
-        let style = Style::of(raw)?;
-        let anchor = style.encode(self.anchor)?;
-        if raw.matches(&anchor).count() != 1 {
+fn replaced(prompt: &str, replacements: &[(String, String)]) -> String {
+    replacements
+        .iter()
+        .fold(prompt.to_string(), |text, (old, new)| {
+            text.replacen(old, new, 1)
+        })
+}
+
+/// The replacements made on `old`'s raw text, when that decodes to `edited`.
+fn reencoded(old: &Value, replacements: &[(String, String)], edited: &str) -> Option<Value> {
+    let Value::String(formatted) = old else {
+        return None;
+    };
+    let mut raw = formatted.as_repr()?.as_raw().as_str()?.to_string();
+    let style = Style::of(&raw)?;
+    for (from, to) in replacements {
+        let from = style.encode(from)?;
+        if raw.matches(&from).count() != 1 {
             return None;
         }
+        raw = raw.replacen(&from, &style.encode(to)?, 1);
+    }
+    let new: Value = raw.parse().ok()?;
+    (new.as_str() == Some(edited)).then_some(new)
+}
+
+impl PromptEdit for Anchored {
+    fn replacements(&self, prompt: &str) -> Placed<Vec<(String, String)>> {
+        if prompt.contains(self.has) {
+            return Placed::Has;
+        }
+        let matches = prompt.matches(self.anchor).count();
+        if matches != 1 {
+            return Placed::Unplaced { matches };
+        }
         let text = LineEnding::of(prompt).apply(self.text);
-        let placed = style.encode(&self.placed(&text))?;
-        let new: Value = raw.replacen(&anchor, &placed, 1).parse().ok()?;
-        (new.as_str() == Some(edited)).then_some(new)
+        let placed = match self.place {
+            Place::Before => format!("{text}{}", self.anchor),
+            Place::After => format!("{}{text}", self.anchor),
+            Place::Replace => text,
+        };
+        Placed::Edited(vec![(self.anchor.to_string(), placed)])
+    }
+
+    fn unplaced(&self, matches: usize) -> String {
+        let anchor = self.anchor;
+        match matches {
+            0 => format!("{anchor:?} is not"),
+            n => format!("{anchor:?} appears {n} times"),
+        }
+    }
+
+    fn place_name(&self) -> String {
+        let anchor = self.anchor;
+        match self.place {
+            Place::Before => format!("before {anchor:?}"),
+            Place::After => format!("after {anchor:?}"),
+            Place::Replace => format!("in place of {anchor:?}"),
+        }
+    }
+
+    fn snippet(&self, _prompt: &str) -> String {
+        self.text.to_string()
     }
 }
 
