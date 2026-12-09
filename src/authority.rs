@@ -96,11 +96,19 @@ impl std::error::Error for NoConfigDir {}
 
 /// Each agent's handoff. The agent writes it itself, to the path
 /// `handoff::path` gives under [`EmbeddedAuthority::local_paths`].
+///
+/// The paths [`find`](Handoffs::find) and [`set_aside`](Handoffs::set_aside)
+/// give are on this machine, like `local_paths`', so they may be handed to an agent.
 pub trait Handoffs: Sync {
     /// `name`'s handoff waiting to be read, if any.
     fn find(&self, name: &str) -> Option<PathBuf>;
+    /// When `handoff`, as [`find`](Handoffs::find) gave it, was written; `None` once it's gone.
+    fn written_at(&self, handoff: &Path) -> Result<Option<SystemTime>>;
     /// Why [`find`](Handoffs::find) gave nothing for `name`, and what to do about it.
     fn missing(&self, name: &str) -> String;
+    /// Why [`find`](Handoffs::find) gives nothing for `name` when it skips a
+    /// handoff as already read, and what to do about it.
+    fn skipped(&self, name: &str) -> Option<String>;
     /// Moves `handoff`, as [`find`](Handoffs::find) gave it, to where a read
     /// handoff goes, so no later restart reuses it.
     fn set_aside(&self, name: &str, handoff: &Path) -> Result<SetAside>;
@@ -129,8 +137,16 @@ impl Stored {
         }
     }
 
-    /// Deletes the file, as a file store's [`Handoffs::delete`] or [`Paused::delete`] does.
-    pub fn delete_file(&self) -> Result<()> {
+    /// Deletes the file, as a file store's [`Handoffs::delete`] or
+    /// [`Paused::delete`] does; refuses one that isn't under `root`.
+    pub fn delete_file(&self, root: &Path) -> Result<()> {
+        let inside = self.0.strip_prefix(root).is_ok_and(|rest| {
+            rest.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        });
+        if !inside {
+            anyhow::bail!("refused: {self} isn't under {}", root.display());
+        }
         std::fs::remove_file(&self.0).with_context(|| format!("remove {self}"))
     }
 }
@@ -517,8 +533,16 @@ impl Handoffs for NoHandoffs {
         None
     }
 
+    fn written_at(&self, _: &Path) -> Result<Option<SystemTime>> {
+        Ok(None)
+    }
+
     fn missing(&self, name: &str) -> String {
         format!("{name} has no handoff")
+    }
+
+    fn skipped(&self, _: &str) -> Option<String> {
+        None
     }
 
     fn set_aside(&self, name: &str, _: &Path) -> Result<SetAside> {
@@ -615,6 +639,7 @@ impl Paused for MemPaused {
     }
 
     fn write(&self, herd: &str, since: &str, reason: Option<&str>) -> Result<()> {
+        crate::pause::refuse_non_herd(herd)?;
         let pause = crate::pause::Pause {
             since: Some(since.into()),
             reason: reason.map(String::from),
@@ -624,6 +649,7 @@ impl Paused for MemPaused {
     }
 
     fn remove(&self, herd: &str) -> Result<bool> {
+        crate::pause::refuse_non_herd(herd)?;
         Ok(self.0.lock().unwrap().remove(herd).is_some())
     }
 
@@ -976,6 +1002,65 @@ mod tests {
         assert!(paused.remove("prs").unwrap());
         assert!(!file.exists());
         assert!(!paused.remove("prs").unwrap());
+    }
+
+    #[test]
+    fn a_pause_store_refuses_a_name_no_herd_can_have() {
+        let state = tempfile::tempdir().unwrap();
+        let ledger = state.path().join("ledger.json");
+        fs::write(&ledger, "{}").unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let mem = MemPaused::default();
+        let stores: [&dyn Paused; 2] = [authority.paused(), &mem];
+
+        for paused in stores {
+            for name in ["../ledger.json", ".hidden", ""] {
+                let wrote = paused.write(name, "2026-12-05T10:00:00Z", None);
+                assert!(wrote.is_err(), "write {name:?}");
+                assert!(paused.remove(name).is_err(), "remove {name:?}");
+            }
+        }
+        assert!(ledger.exists());
+    }
+
+    #[test]
+    fn a_store_deletes_only_what_sits_under_its_own_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let outside = state.path().join("ledger.json");
+        fs::write(&outside, "{}").unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let escaping = state.path().join("handoffs/lh-1/../../ledger.json");
+        fs::create_dir_all(state.path().join("handoffs/lh-1")).unwrap();
+        fs::create_dir_all(state.path().join("paused")).unwrap();
+
+        for stored in [&outside, &escaping] {
+            let stored = Stored::at(stored).unwrap().unwrap();
+            assert!(authority.handoffs().delete(&stored).is_err(), "{stored}");
+            assert!(authority.paused().delete(&stored).is_err(), "{stored}");
+        }
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn a_handoff_s_written_time_is_its_file_s_modified_time() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let handoffs = authority.handoffs();
+        let written = state.path().join("handoffs/lh-1/handoff.md");
+        fs::create_dir_all(written.parent().unwrap()).unwrap();
+        fs::write(&written, "## State\n").unwrap();
+        let at = humantime::parse_rfc3339("2026-12-05T10:00:00Z").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&written)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+
+        let found = handoffs.find("lh-1").unwrap();
+        assert_eq!(handoffs.written_at(&found).unwrap(), Some(at));
+        fs::remove_file(&written).unwrap();
+        assert_eq!(handoffs.written_at(&found).unwrap(), None);
     }
 
     #[test]

@@ -185,6 +185,7 @@ impl Paused for FilePaused {
     }
 
     fn write(&self, herd: &str, since: &str, reason: Option<&str>) -> Result<()> {
+        refuse_non_herd(herd)?;
         let record = Record {
             since: since.into(),
             reason: reason.map(String::from),
@@ -193,6 +194,7 @@ impl Paused for FilePaused {
     }
 
     fn remove(&self, herd: &str) -> Result<bool> {
+        refuse_non_herd(herd)?;
         let file = self.dir.join(herd);
         match std::fs::remove_file(&file) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -210,7 +212,15 @@ impl Paused for FilePaused {
     }
 
     fn delete(&self, stored: &Stored) -> Result<()> {
-        stored.delete_file()
+        stored.delete_file(&self.dir)
+    }
+}
+
+/// Refuses `herd` when no herd could have that name, so it can't name a file outside the store.
+pub fn refuse_non_herd(herd: &str) -> Result<()> {
+    match herd::is_name(herd) {
+        true => Ok(()),
+        false => anyhow::bail!("refused: {herd:?} can't be a herd's name"),
     }
 }
 
