@@ -17,9 +17,10 @@ the child's gate and merge.";
 /// A fragment of the stack step, so a prompt holding it isn't given it twice.
 const HAS_STACK_STEP: &str = "squash-merged";
 
-/// Where `--merge` stands as a word of `line`.
+/// Where `--merge` stands as a word of `line`, punctuation such as a closing
+/// backtick ending it.
 fn merge_flags(line: &str) -> Vec<usize> {
-    let word_edge = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    let word_edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '-');
     line.match_indices("--merge")
         .map(|(at, _)| at)
         .filter(|&at| {
@@ -86,7 +87,7 @@ impl PromptEdit for SquashMerge {
     }
 
     fn place_name(&self) -> String {
-        "each `gh pr merge` line with --merge, and a paragraph after the first one's".into()
+        "in place of each `gh pr merge` line with --merge, then the stack step".into()
     }
 
     fn snippet(&self, prompt: &str) -> String {
@@ -95,7 +96,10 @@ impl PromptEdit for SquashMerge {
             .filter(|line| is_merge_line(line))
             .map(squashed)
             .collect();
-        format!("{}\n\n{STACK_STEP}", lines.join("\n"))
+        match prompt.contains(HAS_STACK_STEP) {
+            true => lines.join("\n"),
+            false => format!("{}\n\n{STACK_STEP}", lines.join("\n")),
+        }
     }
 }
 
@@ -109,7 +113,12 @@ mod tests {
             squashed("`gh pr merge 7 --merge --admin` --merged --merge"),
             "`gh pr merge 7 --squash --admin` --merged --squash"
         );
+        assert_eq!(
+            squashed("Merge with `gh pr merge 7 --merge`."),
+            "Merge with `gh pr merge 7 --squash`."
+        );
         assert!(!is_merge_line("gh pr merge 7 --merged"));
+        assert!(!is_merge_line("gh pr merge 7 ---merge"));
         assert!(!is_merge_line("git merge --merge"));
     }
 
