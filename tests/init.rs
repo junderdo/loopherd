@@ -8877,11 +8877,13 @@ impl Fixture {
     }
 
     /// The exit code of the grill-batch done check for `path` on `branch`.
+    /// Fills `{path}` and `{branch}` shell-quoted, as feed does.
     fn local_batch_done(&self, env: &[(String, String)], path: &str, branch: &str) -> Option<i32> {
+        let quote = |value: &str| format!("'{}'", value.replace('\'', r"'\''"));
         let done = self
             .herd_get("template.grill-batch.done")
-            .replace("{path}", path)
-            .replace("{branch}", branch)
+            .replace("{path}", &quote(path))
+            .replace("{branch}", &quote(branch))
             .replace("{{", "{")
             .replace("}}", "}");
         self.run(

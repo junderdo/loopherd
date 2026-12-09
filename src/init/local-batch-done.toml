@@ -4,9 +4,10 @@
 # doubled, as loopherd fills {placeholders} in checks.
 done = '''
 git fetch -q origin @BRANCH@ 2>/dev/null || git fetch -q origin @BRANCH@ || exit 1
+path={path}
 status() {{
-  git cat-file -e "$1:{path}" 2>/dev/null || return 1
-  git show "$1:{path}" | awk -v want="$2" '
+  git cat-file -e "$1:$path" 2>/dev/null || return 1
+  git show "$1:$path" | awk -v want="$2" '
     {{ sub(/\r$/, "") }}
     tolower($0) ~ /^#+[ \t]*comments[ \t]*$/ {{ exit }}
     tolower($0) ~ /^[ \t*_]*status[ \t*_]*:/ {{
