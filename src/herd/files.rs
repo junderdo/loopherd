@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::authority::{Change, Herds, NoConfigDir};
+use crate::authority::{Backed, Backups, Change, Herds, NoConfigDir};
 use crate::lock::Lock;
 
 /// `None` when the environment names no config dir, so every read fails with [`NoConfigDir`].
@@ -88,6 +88,86 @@ impl Herds for FileHerds {
             Some(text) => replace(&file, &text).map(|()| true),
             None => Ok(false),
         }
+    }
+
+    fn update_prompt(&self, file: &Path, change: Change<'_>) -> Result<bool> {
+        let path = self.prompt_location(file);
+        let original = self
+            .read_prompt(file)
+            .with_context(|| format!("read {}", path.display()))?;
+        match change(&original, &path)? {
+            Some(text) => replace(&path, &text).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    fn create_prompt(&self, file: &Path, text: &str) -> Result<()> {
+        let path = self.prompt_location(file);
+        let mut created = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("write {}", path.display()))?;
+        if let Err(e) = created.write_all(text.as_bytes()) {
+            drop(created);
+            let _ = fs::remove_file(&path);
+            return Err(e).with_context(|| format!("write {}", path.display()));
+        }
+        Ok(())
+    }
+
+    fn remove_prompt(&self, file: &Path) -> std::io::Result<()> {
+        fs::remove_file(self.prompt_location(file))
+    }
+
+    fn has_prompt(&self, file: &Path) -> bool {
+        fs::symlink_metadata(self.prompt_location(file)).is_ok()
+    }
+
+    fn same_prompt(&self, a: &Path, b: &Path) -> bool {
+        let (a, b) = (self.prompt_location(a), self.prompt_location(b));
+        a == b || fs::canonicalize(&a).is_ok_and(|a| Some(a) == b.canonicalize().ok())
+    }
+
+    fn back_up(&self, file: Backed<'_>, backups: &mut Backups) -> Result<()> {
+        let file = match file {
+            Backed::Definition(herd) => self.location(herd)?,
+            Backed::Prompt(file) => self.prompt_location(file),
+        };
+        // Writes go to a symlink's target, so that is what is kept.
+        let file = fs::canonicalize(&file).with_context(|| format!("read {}", file.display()))?;
+        if backups.taken.contains(&file) {
+            return Ok(());
+        }
+        let backed_up = || format!("back up {}", file.display());
+        let stamp = humantime::format_rfc3339_seconds(backups.now);
+        // A run in the same second as another adds a suffix, never overwriting its backup.
+        for n in 0.. {
+            let mut name = file.as_os_str().to_owned();
+            name.push(format!(".bak-{stamp}"));
+            if n > 0 {
+                name.push(format!("-{n}"));
+            }
+            let backup = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&name);
+            match backup {
+                Ok(mut backup) => {
+                    let mut original = fs::File::open(&file).with_context(backed_up)?;
+                    std::io::copy(&mut original, &mut backup).with_context(backed_up)?;
+                    let permissions = original.metadata().with_context(backed_up)?.permissions();
+                    backup
+                        .set_permissions(permissions)
+                        .with_context(backed_up)?;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(backed_up),
+            }
+        }
+        backups.taken.insert(file);
+        Ok(())
     }
 }
 

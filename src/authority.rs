@@ -83,6 +83,42 @@ pub trait Herds: Send + Sync {
     /// Applies `change` to `herd`'s definition under its lock, writing the
     /// new text whole or not at all; returns whether it wrote.
     fn update(&self, herd: &str, change: Change<'_>) -> Result<bool>;
+    /// Applies `change` to the prompt file a definition names as `file`,
+    /// writing the new text whole or not at all; returns whether it wrote.
+    fn update_prompt(&self, file: &Path, change: Change<'_>) -> Result<bool>;
+    /// Writes `text` as a new prompt file `file`, refusing one that exists.
+    fn create_prompt(&self, file: &Path, text: &str) -> Result<()>;
+    /// Removes the prompt file `file`.
+    fn remove_prompt(&self, file: &Path) -> std::io::Result<()>;
+    /// Whether anything, even a dangling symlink, is at prompt file `file`.
+    fn has_prompt(&self, file: &Path) -> bool;
+    /// Whether prompt files `a` and `b` are one file.
+    fn same_prompt(&self, a: &Path, b: &Path) -> bool;
+    /// Copies a definition or prompt file aside, once per `backups`, before
+    /// its first write.
+    fn back_up(&self, file: Backed<'_>, backups: &mut Backups) -> Result<()>;
+}
+
+/// A file [`Herds::back_up`] copies.
+pub enum Backed<'a> {
+    Definition(&'a str),
+    Prompt(&'a Path),
+}
+
+/// The copies one run has taken, each stamped with its `now`.
+pub struct Backups {
+    pub now: SystemTime,
+    /// The files already copied, as the store tells them apart.
+    pub taken: std::collections::BTreeSet<PathBuf>,
+}
+
+impl Backups {
+    pub fn new(now: SystemTime) -> Self {
+        Backups {
+            now,
+            taken: Default::default(),
+        }
+    }
 }
 
 /// A rewrite of one herd definition: given its text and where it is, as
@@ -492,6 +528,33 @@ impl Herds for NoHerds {
 
     fn update(&self, herd: &str, _: Change<'_>) -> Result<bool> {
         self.read(herd).map(|_| false)
+    }
+
+    fn update_prompt(&self, file: &Path, _: Change<'_>) -> Result<bool> {
+        Err(self.read_prompt(file).unwrap_err().into())
+    }
+
+    fn create_prompt(&self, file: &Path, _: &str) -> Result<()> {
+        anyhow::bail!("no herds to write {}", file.display())
+    }
+
+    fn remove_prompt(&self, file: &Path) -> std::io::Result<()> {
+        self.read_prompt(file).map(drop)
+    }
+
+    fn has_prompt(&self, _: &Path) -> bool {
+        false
+    }
+
+    fn same_prompt(&self, a: &Path, b: &Path) -> bool {
+        a == b
+    }
+
+    fn back_up(&self, file: Backed<'_>, _: &mut Backups) -> Result<()> {
+        match file {
+            Backed::Definition(herd) => self.read(herd).map(drop),
+            Backed::Prompt(file) => Err(self.read_prompt(file).unwrap_err().into()),
+        }
     }
 }
 
