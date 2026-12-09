@@ -40,6 +40,11 @@ depends on the answer: a served authority speaks this log either way.
 - `loopherd authority pair` on the server prints a one-time code (and a
   terminal QR of it). The code is good for one pairing and expires after
   10 minutes.
+- The code is 16 random characters of Crockford base32 (80 bits), printed
+  in groups of four, such as `7K2M-QX9D-4RTW-H0BZ`. The server reads it as
+  Crockford decoding does: case and hyphens are ignored, `I` and `L` read as
+  `1`, and `O` as `0`. At 80 bits no attempt cap is needed; a cap would only
+  let any host on the network burn the code with wrong guesses.
 - The client sends `POST /v1/pair` with
   `{"code": "<code>", "device": "<device name>"}`. The server answers
   `{"device": "<device name>", "token": "<token>"}`. The token is 32 random
@@ -63,14 +68,16 @@ An event is one JSON object:
 - `seq` is assigned by the authority: 1 for a herd's first event, then one
   more for each event, with no gaps. Sequence numbers are per herd; two herds'
   numbers say nothing about each other's order.
-- `write_id` comes from the client that wrote the event (below).
+- `write_id` comes from the client that wrote the event, or from the
+  authority for events it wrote itself (below).
 - `body` is the change itself, any JSON value. The log orders and stores
   bodies without reading them. The stores that write them (ledger, mailboxes,
   handoffs, paused, locks, shepherd record, herd definitions) will use
   objects with a `kind`, specified with those stores' move onto the wire
   (LH-810).
 - A herd's log exists from its first event. A served herd's first events
-  hold the state the server adopted from its files.
+  hold the state the server adopted from its files, with authority write
+  IDs (below).
 - v1 keeps all history. Compaction comes later.
 
 ### Cursors
@@ -93,7 +100,7 @@ same fold.
 ### Write IDs
 
 Every write carries a `write_id` the client makes: 1 to 128 printable ASCII
-characters with no spaces. The client's device name, a random part and a
+characters with no spaces, not starting with `authority:` (below). The client's device name, a random part and a
 counter keep IDs unique, for example `laptop-7f3c9a1e-0005`. A client that
 doesn't know whether a write landed (a dropped socket, an outbox replay)
 sends it again with the same ID. Within a herd, an ID is applied at most
@@ -103,6 +110,23 @@ once:
   `seq` and `"duplicate": true`. Nothing is appended.
 - The same ID with a different body is refused with `write_id_reused`.
 - IDs are scoped to their herd; the same ID in another herd is unrelated.
+
+**Same body** means equal JSON values: objects with the same keys holding
+equal values, in any key order; arrays with equal elements in the same
+order; equal strings, booleans and nulls. An authority compares parsed
+values, never raw bytes, so an outbox that re-serializes a body with its
+keys reordered still gets a duplicate. Numbers spelled alike are equal;
+placements may differ on whether `1` and `1.0` are, so a retry spells each
+number as the first try did.
+
+**Authority write IDs.** IDs starting with `authority:` belong to the
+authority, for events no client wrote, such as the state a served herd
+adopts from its files (`authority:adopt-1`, `authority:adopt-2`, …). A
+client write whose ID starts with `authority:` is refused with
+`bad_write_id`, so a client's ID never meets one of the authority's. The
+server's socket write path refuses it before the write reaches the log;
+`HerdLog::append` takes any valid ID, because the authority's own events go
+through it too.
 
 ## The log socket
 
@@ -161,7 +185,7 @@ Clients act on `code` and these fields, never on `message`.
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice |
-| `bad_write_id` | | frame, socket stays open | Write ID empty, too long or not printable ASCII |
+| `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |
 
@@ -174,7 +198,8 @@ connection before sending its token.
 it: in process, behind `loopherd authority serve` through the client, or a
 future cloud authority. They cover numbering from 1 with no gaps, reading
 after a cursor, refusing a cursor ahead, applying a repeated write ID once,
-refusing a reused ID with a different body, per-herd write IDs, snapshots
+refusing a reused ID with a different body, a retry with its object keys
+reordered as a duplicate, per-herd write IDs, snapshots
 as the fold up to their cursor, following a snapshot without missing or
 repeating an event, unknown herds, bad names and IDs, and one total order
 under concurrent writers.
@@ -188,6 +213,15 @@ through the client, or a cloud authority's test build. A deployed authority,
 whose fold is fixed, isn't a target. The suite is test-only code in the
 binary crate, so it runs from the crate's own tests.
 
+The suite's fold (`conformance::collect`) makes a herd's state the JSON
+array of its event bodies in `seq` order: `[body1, body2, …]`. It holds
+bodies only, never `seq` or `write_id`. A herd's first event turns its
+state from nothing into `[body1]`; a herd with no events has no snapshot
+(`unknown_herd`). A cloud test build that can't take a Rust fold implements
+this one.
+
 The suite also races retries of one write ID and takes snapshots during
 writes, because a remote authority can get either wrong where the
-in-process log's single lock can't.
+in-process log's single lock can't. Each of 1000 race rounds starts its 8
+tries together at a barrier, with a fresh write ID per round, so a
+check-then-apply authority fails the check when run on more than one core.
