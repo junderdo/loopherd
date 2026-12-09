@@ -3914,6 +3914,43 @@ mod tests {
     }
 
     #[test]
+    fn a_squash_merged_branch_is_not_cleared_while_origin_holds_a_later_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = landed(root.path(), &repo, "--squash");
+        commit_file(&wt, "g", "after the squash\n");
+        push_head(&wt, "feat/x");
+        git_in(&wt, &["reset", "--quiet", "--hard", "HEAD~1"]);
+
+        assert_eq!(
+            clear(&repo, None, Fate::Clear),
+            Plan::Ahead {
+                count: 3,
+                base: "origin/main".into()
+            }
+        );
+        assert!(on_origin(root.path(), "feat/x"));
+    }
+
+    #[test]
+    fn a_squash_merged_origin_branch_is_not_cleared_while_the_worktree_holds_a_later_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = landed(root.path(), &repo, "--squash");
+        commit_file(&wt, "g", "after the squash\n");
+
+        assert_eq!(
+            clear(&repo, None, Fate::Clear),
+            Plan::Ahead {
+                count: 3,
+                base: "origin/main".into()
+            }
+        );
+        assert!(wt.exists());
+        assert!(has_branch(&repo, "feat/x"));
+    }
+
+    #[test]
     fn a_worktree_with_no_history_in_common_with_main_is_kept() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
