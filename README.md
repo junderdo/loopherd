@@ -30,7 +30,8 @@ for yourself. The herds run themselves in between.
 - **Revival and handoff**: a ledger of each member's task and Claude
   session, so a reboot or closed tab loses nothing, and a member near its
   context limit hands off to a fresh session.
-- **One view** of every member across repos, sorted by what needs you.
+- **One view** of every member across repos, sorted by what needs you,
+  with each member's PR, gates, subagents, and why it's blocked.
 
 ## New since 0.2.0
 
@@ -45,11 +46,20 @@ for yourself. The herds run themselves in between.
 - herdr's startup hook always starts alive leads' brokers; `setup` asks
   whether it should also revive members.
 - `loopherd gate <sha>` runs the herd's `[lead] gate` commands for its
-  sandboxed lead, outside the sandbox.
+  sandboxed lead, outside the sandbox. The view shows each member's queued
+  or running gate, and the lead's row sums its gate lane.
 - `watch` says when a member has stalled: idle after a paused stop for
   `stalled_after` minutes (30 by default).
 - `status` and the view show a worker that reported `done` and has stopped
-  as `in review`, not herdr's `done`.
+  as `in review`, not herdr's `done`. The view's `PR` column ties each
+  member to its PR, and a lead's reviewer to the member it's reviewing.
+- A member blocked on a permission prompt says why (`permission: <tool>
+  <target>`) in `watch`, its notification and the view, through the new
+  `PermissionRequest` hook that `install-hook` adds.
+- `loopherd stats` records each lead's gate runs and adds `gates`,
+  `re-gates`, `gate time` and `lead wait` to every retired run.
+- `loopherd herd upgrade` offers existing herds the `groom` template that
+  `init --with groom` writes.
 
 ## Requirements
 
