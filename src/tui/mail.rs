@@ -188,7 +188,7 @@ const TAIL_LINES: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Why {
-    /// What the permission hook recorded.
+    /// What the permission hook noted.
     Reason(String),
     /// The pane's last lines, for a block no hook saw.
     Tail(Vec<String>),

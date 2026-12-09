@@ -424,6 +424,28 @@ impl Marks<'_> {
     /// old text.
     pub fn write(&self, member: &str, kind: &str, text: &str) -> Result<()> {
         self.create_dir()?;
+        // Two writers of one mark share the temporary name below.
+        let _held = self.lock(member, kind)?;
+        let new = self.path(member, &format!("{kind}.new"));
+        let path = self.path(member, kind);
+        fs::write(&new, text).with_context(|| format!("write {}", new.display()))?;
+        fs::rename(&new, &path).with_context(|| format!("write {}", path.display()))
+    }
+
+    /// Removes the mark and returns its text, or `None` when there is none.
+    /// Under [`Marks::write`]'s lock, so a text written meanwhile isn't
+    /// removed unread.
+    pub fn take(&self, member: &str, kind: &str) -> Result<Option<String>> {
+        if !self.exists(member, kind) {
+            return Ok(None);
+        }
+        let _held = self.lock(member, kind)?;
+        let text = self.read(member, kind)?;
+        self.remove(member, kind)?;
+        Ok(text)
+    }
+
+    fn lock(&self, member: &str, kind: &str) -> Result<Lock> {
         let lock = self.path(member, &format!("{kind}.lock"));
         let file = OpenOptions::new()
             .create(true)
@@ -431,13 +453,7 @@ impl Marks<'_> {
             .write(true)
             .open(&lock)
             .with_context(|| format!("open {}", lock.display()))?;
-        // Two writers of one mark share the temporary name below.
-        let _held = Lock::wait(file, crate::lock::BRIEF)
-            .with_context(|| format!("lock {}", lock.display()))?;
-        let new = self.path(member, &format!("{kind}.new"));
-        let path = self.path(member, kind);
-        fs::write(&new, text).with_context(|| format!("write {}", new.display()))?;
-        fs::rename(&new, &path).with_context(|| format!("write {}", path.display()))
+        Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", lock.display()))
     }
 
     /// Appends each of `lines` the mark doesn't hold yet, under its lock, so
