@@ -2,7 +2,6 @@
 //! writes that it lacks, one at a time (D157).
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -11,8 +10,8 @@ use anyhow::{Context, Result, bail};
 use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 
 use super::edit::edit;
-use super::files::replace;
-use super::{Paths, SwitchValues, expand_home, file_of, lead_defaults, load};
+use super::{Paths, SwitchValues, expand_home, lead_defaults, load};
+use crate::authority::{Backed, Backups};
 use prompt::{Anchored, Place, Placed, PromptEdit};
 
 mod prompt;
@@ -90,9 +89,10 @@ enum State {
 
 enum Change {
     Herd(Box<dyn Fn(&mut DocumentMut)>),
-    /// Worked out again on the file as it reads at each use.
+    /// Prompt file `file`, as the definition names it; worked out again on
+    /// it as it reads at each use.
     Prompt {
-        path: PathBuf,
+        file: PathBuf,
         edit: &'static dyn PromptEdit,
     },
 }
@@ -379,7 +379,7 @@ fn lead_prompt(herd: &Herd, edit: &'static dyn PromptEdit) -> State {
             let source = path.display().to_string();
             match edit.place(&text) {
                 Placed::Has => return State::Current,
-                Placed::Edited(_) => return State::Pending(Change::Prompt { path, edit }),
+                Placed::Edited(_) => return State::Pending(Change::Prompt { file, edit }),
                 Placed::Unplaced { matches } => (Some(matches), source, text),
                 Placed::Unquotable => (None, source, text),
             }
@@ -423,9 +423,16 @@ fn not_applied(out: &mut dyn Write, file: &Path, has: bool) -> Result<()> {
     Ok(())
 }
 
-/// `path` as it reads now and with `edit` made; none when it can't be.
-fn placed_in_file(path: &Path, edit: &dyn PromptEdit) -> Result<Option<(String, String)>> {
-    let was = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+/// Prompt file `file` as it reads now and with `edit` made; none when it can't be.
+fn placed_in_file(
+    paths: &Paths,
+    file: &Path,
+    edit: &dyn PromptEdit,
+) -> Result<Option<(String, String)>> {
+    let was = paths
+        .definitions
+        .read_prompt(file)
+        .with_context(|| format!("read {}", paths.definitions.prompt_location(file).display()))?;
     Ok(match edit.place(&was) {
         Placed::Edited(now) => Some((was, now)),
         _ => None,
@@ -572,7 +579,7 @@ fn upgrade_herd(
     backups: &mut Backups,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let file = file_of(&paths.herds, herd)?;
+    let file = paths.definitions.location(herd)?;
     let defaults = lead_defaults(paths)?;
     let state = |migration: &Migration, doc: &DocumentMut| {
         (migration.state)(&Herd {
@@ -601,7 +608,11 @@ fn upgrade_herd(
     };
     for migration in pending {
         // Read again: an earlier answer may have written the file.
-        let doc = read(&file)?;
+        let doc: DocumentMut = paths
+            .definitions
+            .read(herd)?
+            .parse()
+            .with_context(|| file.display().to_string())?;
         let header = format!("{} — {}", migration.id, migration.explanation);
         let decline = match state(migration, &doc) {
             State::Current => continue,
@@ -617,10 +628,10 @@ fn upgrade_herd(
                     Change::Herd(change) => {
                         let mut after = doc.clone();
                         change(&mut after);
-                        (&file, doc.to_string(), after.to_string())
+                        (file.clone(), doc.to_string(), after.to_string())
                     }
-                    Change::Prompt { path, edit } => match placed_in_file(path, *edit)? {
-                        Some((was, now)) => (path, was, now),
+                    Change::Prompt { file, edit } => match placed_in_file(paths, file, *edit)? {
+                        Some((was, now)) => (paths.definitions.prompt_location(file), was, now),
                         None => continue,
                     },
                 };
@@ -635,7 +646,9 @@ fn upgrade_herd(
                             let mut has = false;
                             let applied = edit(paths, herd, |doc| match state(migration, doc) {
                                 State::Pending(Change::Herd(change)) => {
-                                    backups.take(&file)?;
+                                    paths
+                                        .definitions
+                                        .back_up(Backed::Definition(herd), backups)?;
                                     change(doc);
                                     Ok(true)
                                 }
@@ -649,15 +662,26 @@ fn upgrade_herd(
                                 not_applied(out, &file, has)?;
                             }
                         }
-                        Change::Prompt { path, edit } => {
-                            let was = fs::read_to_string(&path)
-                                .with_context(|| format!("read {}", path.display()))?;
-                            match edit.place(&was) {
-                                Placed::Edited(now) => {
-                                    backups.take(&path)?;
-                                    replace(&path, &now)?;
-                                }
-                                placed => not_applied(out, &path, placed == Placed::Has)?,
+                        Change::Prompt { file, edit } => {
+                            let mut has = false;
+                            let applied = paths.definitions.update_prompt(
+                                &file,
+                                Box::new(|was, _| match edit.place(was) {
+                                    Placed::Edited(now) => {
+                                        paths
+                                            .definitions
+                                            .back_up(Backed::Prompt(&file), backups)?;
+                                        Ok(Some(now))
+                                    }
+                                    placed => {
+                                        has = placed == Placed::Has;
+                                        Ok(None)
+                                    }
+                                }),
+                            )?;
+                            if !applied {
+                                let path = paths.definitions.prompt_location(&file);
+                                not_applied(out, &path, has)?;
                             }
                         }
                     }
@@ -683,7 +707,9 @@ fn upgrade_herd(
                     Err(e) => {
                         writeln!(out, "Not applied: can't render it: {e:#}")?;
                         if ask(input, out, "Stop offering this?", false)? {
-                            backups.take(&file)?;
+                            paths
+                                .definitions
+                                .back_up(Backed::Definition(herd), backups)?;
                             edit(paths, herd, |doc| {
                                 add_declined(doc, migration.id);
                                 Ok(true)
@@ -695,7 +721,7 @@ fn upgrade_herd(
                 let prompt = new
                     .prompt
                     .as_ref()
-                    .map(|(name, text)| (paths.herds.join(name), text));
+                    .map(|(name, text)| (Path::new(name), text));
                 let unrouted = new
                     .queue
                     .as_ref()
@@ -728,16 +754,16 @@ fn upgrade_herd(
                         }
                     }
                     match &prompt {
-                        Some((path, _)) if fs::symlink_metadata(path).is_ok() => writeln!(
+                        Some((prompt, _)) if paths.definitions.has_prompt(prompt) => writeln!(
                             out,
                             "The prompt it names, {}, exists and is kept.",
-                            path.display()
+                            paths.definitions.prompt_location(prompt).display()
                         )?,
-                        Some((path, text)) => {
+                        Some((prompt, text)) => {
                             writeln!(
                                 out,
                                 "And the prompt it names belongs in {}:",
-                                path.display()
+                                paths.definitions.prompt_location(prompt).display()
                             )?;
                             for line in text.lines() {
                                 match line {
@@ -750,10 +776,11 @@ fn upgrade_herd(
                     }
                     show_elsewhere(out, &new.elsewhere)?;
                     ask(input, out, "Stop offering this?", false)?
-                } else if let Some((path, _)) = prompt
+                } else if let Some((prompt, _)) = prompt
                     .as_ref()
-                    .filter(|(path, _)| fs::symlink_metadata(path).is_ok())
+                    .filter(|(prompt, _)| paths.definitions.has_prompt(prompt))
                 {
+                    let path = paths.definitions.prompt_location(prompt);
                     writeln!(
                         out,
                         "Not applied: {} already exists, and upgrade never replaces a prompt.",
@@ -775,21 +802,25 @@ fn upgrade_herd(
                     let shown = file.display().to_string();
                     let diff = similar::TextDiff::from_lines(&was, &now);
                     write!(out, "{}", diff.unified_diff().header(&shown, &shown))?;
-                    if let Some((path, text)) = &prompt {
+                    if let Some((prompt, text)) = &prompt {
                         let diff = similar::TextDiff::from_lines("", text.as_str());
-                        let shown = path.display().to_string();
+                        let shown = paths
+                            .definitions
+                            .prompt_location(prompt)
+                            .display()
+                            .to_string();
                         write!(out, "{}", diff.unified_diff().header("/dev/null", &shown))?;
                     }
                     show_elsewhere(out, &new.elsewhere)?;
                     if ask(input, out, "Apply?", true)? {
-                        if let Some((path, text)) = &prompt {
-                            write_new(path, text)?;
+                        if let Some((prompt, text)) = &prompt {
+                            paths.definitions.create_prompt(prompt, text)?;
                         }
                         let mut named = false;
                         let added = edit(paths, herd, |doc| {
                             named = prompt
                                 .as_ref()
-                                .is_some_and(|(path, _)| names_prompt(doc, paths, path));
+                                .is_some_and(|(prompt, _)| names_prompt(doc, paths, prompt));
                             // Added since it was read, by hand or another run.
                             if doc.get("template").and_then(|t| t.get(name)).is_some() {
                                 return Ok(false);
@@ -799,7 +830,9 @@ fn upgrade_herd(
                             {
                                 return Ok(false);
                             }
-                            backups.take(&file)?;
+                            paths
+                                .definitions
+                                .back_up(Backed::Definition(herd), backups)?;
                             if let Some(queue) = &new.queue {
                                 route(doc, queue)?;
                             }
@@ -808,9 +841,9 @@ fn upgrade_herd(
                         });
                         if !matches!(added, Ok(true))
                             && !named
-                            && let Some((path, _)) = &prompt
+                            && let Some((prompt, _)) = &prompt
                         {
-                            let _ = fs::remove_file(path);
+                            let _ = paths.definitions.remove_prompt(prompt);
                         }
                         if !added? {
                             writeln!(
@@ -839,7 +872,9 @@ fn upgrade_herd(
             }
         };
         if decline {
-            backups.take(&file)?;
+            paths
+                .definitions
+                .back_up(Backed::Definition(herd), backups)?;
             edit(paths, herd, |doc| {
                 add_declined(doc, migration.id);
                 Ok(true)
@@ -871,9 +906,9 @@ fn names_prompt(doc: &DocumentMut, paths: &Paths, prompt: &Path) -> bool {
         .chain(doc.get("lead"));
     tables
         .filter_map(|t| t.as_table_like()?.get("prompt_file")?.as_str())
-        .map(|f| paths.herds.join(expand_home(f, &paths.home)))
         .any(|f| {
-            f == prompt || fs::canonicalize(&f).is_ok_and(|f| Some(f) == prompt.canonicalize().ok())
+            let f = expand_home(f, &paths.home);
+            paths.definitions.same_prompt(&f, prompt)
         })
 }
 
@@ -909,78 +944,6 @@ fn ask(
             "n" | "no" => return Ok(false),
             _ => writeln!(out, "answer y or n")?,
         }
-    }
-}
-
-/// Writes `text` to a new file at `path`, refusing one that exists.
-fn write_new(path: &Path, text: &str) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("write {}", path.display()))?;
-    if let Err(e) = file.write_all(text.as_bytes()) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(e).with_context(|| format!("write {}", path.display()));
-    }
-    Ok(())
-}
-
-fn read(file: &Path) -> Result<DocumentMut> {
-    let text = fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
-    text.parse().with_context(|| file.display().to_string())
-}
-
-/// The copy of each file taken once per run, before its first write.
-struct Backups {
-    now: SystemTime,
-    taken: BTreeSet<PathBuf>,
-}
-
-impl Backups {
-    fn new(now: SystemTime) -> Self {
-        Backups {
-            now,
-            taken: BTreeSet::new(),
-        }
-    }
-
-    fn take(&mut self, file: &Path) -> Result<()> {
-        // Writes go to a symlink's target, so that is what is kept.
-        let file = fs::canonicalize(file).with_context(|| format!("read {}", file.display()))?;
-        if self.taken.contains(&file) {
-            return Ok(());
-        }
-        let backed_up = || format!("back up {}", file.display());
-        let stamp = humantime::format_rfc3339_seconds(self.now);
-        // A run in the same second as another adds a suffix, never overwriting its backup.
-        for n in 0.. {
-            let mut name = file.as_os_str().to_owned();
-            name.push(format!(".bak-{stamp}"));
-            if n > 0 {
-                name.push(format!("-{n}"));
-            }
-            let backup = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&name);
-            match backup {
-                Ok(mut backup) => {
-                    let mut original = fs::File::open(&file).with_context(backed_up)?;
-                    std::io::copy(&mut original, &mut backup).with_context(backed_up)?;
-                    let permissions = original.metadata().with_context(backed_up)?.permissions();
-                    backup
-                        .set_permissions(permissions)
-                        .with_context(backed_up)?;
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e).with_context(backed_up),
-            }
-        }
-        self.taken.insert(file);
-        Ok(())
     }
 }
 
@@ -2329,6 +2292,55 @@ merge = false # the human merges
             .filter(|n| !n.starts_with('.'))
             .collect();
         assert_eq!(names, ["h.toml"]);
+    }
+
+    /// `paths` with only its definitions able to reach the herds dir.
+    fn through_definitions(paths: Paths) -> (Paths, PathBuf) {
+        let dir = paths.herds.clone();
+        let paths = Paths {
+            herds: PathBuf::from("/nonexistent/herds"),
+            ..paths
+        };
+        (paths, dir)
+    }
+
+    #[test]
+    fn upgrade_reads_and_writes_herd_files_through_the_herd_definitions() {
+        let (_herd_dir, paths) = herds(&LED.replace(
+            "done = \"exit 0\"\n",
+            &format!("done = \"exit 0\"\n{MERGED_BY_HAND}"),
+        ));
+        let before = text(&paths);
+        let (paths, dir) = through_definitions(paths);
+        answered(&paths, Some("h"), "y\ny\n", &[]);
+        let edited = fs::read_to_string(dir.join("h.toml")).unwrap();
+        assert!(edited.contains("follow_ups_ready = false"), "{edited}");
+        assert!(edited.contains("declined = [\"merged-repo\"]"), "{edited}");
+        let backup = dir.join("h.toml.bak-2026-11-24T10:00:00Z");
+        assert_eq!(fs::read_to_string(backup).unwrap(), before);
+
+        let (_prompt_dir, paths) = led_by_file(&old_lead_prompt());
+        let (paths, dir) = through_definitions(paths);
+        answered(&paths, Some("h"), "y\nn\n", &[]);
+        let backup = dir.join("h-lead.md.bak-2026-11-24T10:00:00Z");
+        assert_eq!(fs::read_to_string(backup).unwrap(), old_lead_prompt());
+        assert_ne!(
+            fs::read_to_string(dir.join("h-lead.md")).unwrap(),
+            old_lead_prompt()
+        );
+
+        let (_grill_dir, paths) = herds(GRILLLESS);
+        let (paths, dir) = through_definitions(paths);
+        answered(&paths, Some("h"), "\n", &[]);
+        assert!(
+            fs::read_to_string(dir.join("h.toml"))
+                .unwrap()
+                .contains("prompt_file = \"h-grill.md\"")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("h-grill.md")).unwrap(),
+            "grill {number}\n"
+        );
     }
 
     /// The merge question init wrote before squash, for a lead whose token merges.
