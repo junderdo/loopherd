@@ -24,12 +24,12 @@ pub struct Records<'a> {
 pub struct Removal {
     /// Print what would go and change nothing.
     pub dry_run: bool,
-    /// Keep the ledger entries and mailboxes, so `stats` still counts them.
+    /// Keep the ledger entries, mailboxes and gate runs, so `stats` still counts them.
     pub keep_history: bool,
 }
 
-/// Removes `herd`'s file, its lead's and templates' prompts, its pause,
-/// every run of it in the ledger, archived ones included, and the mailboxes
+/// Removes `herd`'s file, its lead's and templates' prompts, its pause, its
+/// gate runs unless keeping history, every run of it in the ledger, archived ones included, and the mailboxes
 /// and handoffs of names left with no run, from `records`, pushing
 /// a line per thing removed or kept to `out`, including before an error. Refuses,
 /// changing nothing, while any member is not retired, ran on another herdr
@@ -82,6 +82,9 @@ pub fn remove(
         own.push(file);
     }
     let mailboxes = !how.keep_history;
+    if mailboxes {
+        own.extend(crate::gate_runs::files(paths.state_dir(), herd));
+    }
     let names = match mailboxes {
         true => runs.gone,
         false => members
@@ -613,6 +616,33 @@ mod tests {
                  removed {root}/herds/old-lead.md\n\
                  removed {root}/herds/old.toml\n"
             )
+        );
+    }
+
+    #[test]
+    fn removes_the_herd_s_gate_runs_unless_keeping_history() {
+        let gates = ["gates/old.1.jsonl", "gates/old.jsonl", "gates/old.lock"];
+        let mut s = Setup::new();
+        s.write("herds/old.toml", "repo = \"/r\"\n");
+        for rel in gates.iter().chain(&["gates/live.jsonl"]) {
+            s.write(rel, "{}\n");
+        }
+        let keep = Removal {
+            keep_history: true,
+            ..Removal::default()
+        };
+
+        let kept = s.remove("old", keep).unwrap();
+        assert_eq!(exists(&s, &gates), [true; 3], "{kept}");
+        s.write("herds/old.toml", "repo = \"/r\"\n");
+        let out = s.remove("old", Removal::default()).unwrap();
+
+        assert_eq!(exists(&s, &gates), [false; 3], "{out}");
+        assert!(s.path("gates/live.jsonl").exists());
+        let root = s.dir.path().display();
+        assert!(
+            out.contains(&format!("removed {root}/gates/old.jsonl\n")),
+            "{out}"
         );
     }
 
