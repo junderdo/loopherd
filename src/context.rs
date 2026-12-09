@@ -471,7 +471,7 @@ fn ask(
     }
     // Rotate before marking, so a failed rotation leaves the ask for the next stop.
     let moved = match handoffs.find(&member.name) {
-        Some(last) if !written_this_run(&last, mailboxes, &member.name)? => {
+        Some(last) if !written_this_run(handoffs, &last, mailboxes, &member.name)? => {
             let aside = handoffs.set_aside(&member.name, &last)?;
             if let Some(warning) = aside.warning
                 && let Err(e) = note(format!("my Stop hook {warning}"))
@@ -507,7 +507,12 @@ fn ask(
 /// Whether `handoff` was written after `name`'s last context boundary in its
 /// mailbox: a `start` with a fresh context (not a revive's) or a `handoff`
 /// report, which consumed the file before it. Without one, it is last time's.
-fn written_this_run(handoff: &Path, mailboxes: &Mailboxes, name: &str) -> Result<bool> {
+fn written_this_run(
+    handoffs: &dyn Handoffs,
+    handoff: &Path,
+    mailboxes: &Mailboxes,
+    name: &str,
+) -> Result<bool> {
     let (entries, _) = mailboxes.history(name)?;
     let boundary = entries
         .iter()
@@ -522,9 +527,9 @@ fn written_this_run(handoff: &Path, mailboxes: &Mailboxes, name: &str) -> Result
     let Some(boundary) = boundary else {
         return Ok(false);
     };
-    let written = fs::metadata(handoff)
-        .and_then(|m| m.modified())
-        .with_context(|| format!("read {}'s modified time", handoff.display()))?;
+    let Some(written) = handoffs.written_at(handoff)? else {
+        anyhow::bail!("{} is gone", handoff.display());
+    };
     // A tie counts as last time's: restart then refuses rather than resuming a stale file.
     Ok(written > boundary)
 }

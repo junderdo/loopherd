@@ -29,8 +29,20 @@ impl Handoffs for FileHandoffs {
         find(&self.state, name)
     }
 
+    fn written_at(&self, handoff: &Path) -> Result<Option<SystemTime>> {
+        match fs::metadata(handoff).and_then(|m| m.modified()) {
+            Ok(written) => Ok(Some(written)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("read {}'s modified time", handoff.display())),
+        }
+    }
+
     fn missing(&self, name: &str) -> String {
         missing(&self.state, name)
+    }
+
+    fn skipped(&self, name: &str) -> Option<String> {
+        skipped(&self.state, name)
     }
 
     fn set_aside(&self, name: &str, handoff: &Path) -> Result<SetAside> {
@@ -46,7 +58,7 @@ impl Handoffs for FileHandoffs {
     }
 
     fn delete(&self, stored: &Stored) -> Result<()> {
-        stored.delete_file()
+        stored.delete_file(&root(&self.state))
     }
 
     fn refuse_links(&self, names: &[String]) -> Result<()> {
