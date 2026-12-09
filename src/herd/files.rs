@@ -1,11 +1,14 @@
 //! The embedded authority's herd definitions: `<herd>.toml` files, and the
 //! prompt files they name, in the config dir's `herds/` (D7).
 
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::authority::{Herds, NoConfigDir};
+use crate::authority::{Change, Herds, NoConfigDir};
+use crate::lock::Lock;
 
 /// `None` when the environment names no config dir, so every read fails with [`NoConfigDir`].
 pub struct FileHerds {
@@ -73,6 +76,49 @@ impl Herds for FileHerds {
     fn read_prompt(&self, file: &Path) -> std::io::Result<String> {
         std::fs::read_to_string(self.prompt_location(file))
     }
+
+    fn update(&self, herd: &str, change: Change<'_>) -> Result<bool> {
+        let file = self.location(herd)?;
+        // Renaming over a symlink would replace it, so edit its target.
+        let file = fs::canonicalize(&file).with_context(|| format!("read {}", file.display()))?;
+        let _lock = lock(&file)?;
+        let original =
+            fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+        match change(&original, &file)? {
+            Some(text) => replace(&file, &text).map(|()| true),
+            None => Ok(false),
+        }
+    }
+}
+
+/// Replaces `file`, or a symlink's target, with `text` through a temp file
+/// and a rename, keeping its permissions.
+pub fn replace(file: &Path, text: &str) -> Result<()> {
+    // Renaming over a symlink would replace it, so write its target.
+    let file = fs::canonicalize(file).with_context(|| format!("read {}", file.display()))?;
+    let written = || format!("write {}", file.display());
+    let dir = file.parent().context("file has no directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir).with_context(written)?;
+    temp.write_all(text.as_bytes()).with_context(written)?;
+    let permissions = fs::metadata(&file).with_context(written)?.permissions();
+    temp.as_file()
+        .set_permissions(permissions)
+        .with_context(written)?;
+    temp.persist(&file).with_context(written)?;
+    Ok(())
+}
+
+/// Waits for the lock on `file`'s hidden `.<name>.lock` beside it.
+fn lock(file: &Path) -> Result<Lock> {
+    let name = file.file_name().context("herd file has no name")?;
+    let path = file.with_file_name(format!(".{}.lock", name.to_string_lossy()));
+    let opened = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    Lock::wait(opened, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
 }
 
 /// `herd`'s file in `dir`; fails for a name that can't be a herd's.
