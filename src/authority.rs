@@ -103,6 +103,9 @@ pub trait Herds: Send + Sync {
     /// Applies `change` to the prompt file a definition names as `file`,
     /// writing the new text whole or not at all; returns whether it wrote.
     fn update_prompt(&self, file: &Path, change: Change<'_>) -> Result<bool>;
+    /// Writes a new herd: each prompt file, then `definition` as `herd`'s,
+    /// making any missing folder; refuses a file that exists, writing none.
+    fn create(&self, herd: &str, definition: &str, prompts: &[(&Path, &str)]) -> Result<Created>;
     /// Writes `text` as a new prompt file `file`, refusing one that exists.
     fn create_prompt(&self, file: &Path, text: &str) -> Result<()>;
     /// Removes the prompt file `file`.
@@ -114,6 +117,19 @@ pub trait Herds: Send + Sync {
     /// Copies a definition or prompt file aside, once per `backups`, before
     /// its first write.
     fn back_up(&self, file: Backed<'_>, backups: &mut Backups) -> Result<()>;
+}
+
+/// What a [`Herds::create`] wrote, files and folders, which [`Created::undo`] takes away.
+pub struct Created(Box<dyn FnOnce() + Send>);
+
+impl Created {
+    pub fn new(undo: impl FnOnce() + Send + 'static) -> Self {
+        Created(Box::new(undo))
+    }
+
+    pub fn undo(self) {
+        (self.0)()
+    }
 }
 
 /// A file [`Herds::back_up`] copies.
@@ -591,6 +607,10 @@ impl Herds for NoHerds {
         Err(self.read_prompt(file).unwrap_err().into())
     }
 
+    fn create(&self, herd: &str, _: &str, _: &[(&Path, &str)]) -> Result<Created> {
+        anyhow::bail!("no herds to write {herd}")
+    }
+
     fn create_prompt(&self, file: &Path, _: &str) -> Result<()> {
         anyhow::bail!("no herds to write {}", file.display())
     }
@@ -934,6 +954,49 @@ mod tests {
         let saved: BTreeMap<String, AgentRecord> =
             serde_json::from_slice(&fs::read(state.path().join("ledger.json")).unwrap()).unwrap();
         assert_eq!(saved.keys().collect::<Vec<_>>(), ["lh-1", "lh-2"]);
+    }
+
+    #[test]
+    fn a_new_herd_is_written_whole_into_the_config_dir_and_undone_whole() {
+        let (state, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let config = config.path().join("loopherd");
+        let authority = EmbeddedAuthority::new(state.path(), Some(&config));
+
+        let created = authority
+            .herds()
+            .create("h", "[queue]\n", &[(Path::new("h-lead.md"), "lead\n")])
+            .unwrap();
+
+        let herds = config.join("herds");
+        assert_eq!(
+            fs::read_to_string(herds.join("h.toml")).unwrap(),
+            "[queue]\n"
+        );
+        assert_eq!(
+            fs::read_to_string(herds.join("h-lead.md")).unwrap(),
+            "lead\n"
+        );
+        created.undo();
+        assert!(!config.exists());
+    }
+
+    #[test]
+    fn a_new_herd_whose_file_exists_is_refused_leaving_nothing_new() {
+        let (state, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let herds = config.path().join("herds");
+        fs::create_dir(&herds).unwrap();
+        fs::write(herds.join("h.toml"), "mine\n").unwrap();
+        let authority = EmbeddedAuthority::new(state.path(), Some(config.path()));
+
+        let refused =
+            authority
+                .herds()
+                .create("h", "[queue]\n", &[(Path::new("h-lead.md"), "lead\n")]);
+
+        let message = refused.err().unwrap().to_string();
+        assert_eq!(message, format!("write {}", herds.join("h.toml").display()));
+        assert_eq!(fs::read_to_string(herds.join("h.toml")).unwrap(), "mine\n");
+        assert!(!herds.join("h-lead.md").exists());
     }
 
     #[test]

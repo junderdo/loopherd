@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::authority::{Backed, Backups, Change, Herds, NoConfigDir};
+use crate::authority::{Backed, Backups, Change, Created, Herds, NoConfigDir};
 use crate::lock::Lock;
 
 /// `None` when the environment names no config dir, so every read fails with [`NoConfigDir`].
@@ -101,19 +101,24 @@ impl Herds for FileHerds {
         }
     }
 
-    fn create_prompt(&self, file: &Path, text: &str) -> Result<()> {
-        let path = self.prompt_location(file);
-        let mut created = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .with_context(|| format!("write {}", path.display()))?;
-        if let Err(e) = created.write_all(text.as_bytes()) {
-            drop(created);
-            let _ = fs::remove_file(&path);
-            return Err(e).with_context(|| format!("write {}", path.display()));
+    fn create(&self, herd: &str, definition: &str, prompts: &[(&Path, &str)]) -> Result<Created> {
+        let definition_file = self.location(herd)?;
+        let mut written = NewFiles::default();
+        let prompts = prompts
+            .iter()
+            .map(|(file, text)| Ok((self.prompt_location(file), *text)));
+        let files = prompts.chain([Ok((definition_file, definition))]);
+        for file in files {
+            if let Err(e) = file.and_then(|(path, text)| written.new_file(&path, text)) {
+                written.undo();
+                return Err(e);
+            }
         }
-        Ok(())
+        Ok(Created::new(move || written.undo()))
+    }
+
+    fn create_prompt(&self, file: &Path, text: &str) -> Result<()> {
+        write_new(&self.prompt_location(file), text)
     }
 
     fn remove_prompt(&self, file: &Path) -> std::io::Result<()> {
@@ -171,9 +176,58 @@ impl Herds for FileHerds {
     }
 }
 
+/// The files and folders written new, to undo when a later write fails.
+#[derive(Default)]
+pub struct NewFiles {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl NewFiles {
+    /// Writes `text` as a new file at `path`, making any missing folder.
+    pub fn new_file(&mut self, path: &Path, text: &str) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            let missing: Vec<&Path> = dir
+                .ancestors()
+                .take_while(|dir| fs::symlink_metadata(dir).is_err())
+                .collect();
+            fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+            self.dirs
+                .extend(missing.into_iter().rev().map(Path::to_path_buf));
+        }
+        write_new(path, text)?;
+        self.files.push(path.to_path_buf());
+        Ok(())
+    }
+
+    pub fn undo(&self) {
+        for file in &self.files {
+            let _ = fs::remove_file(file);
+        }
+        for dir in self.dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Writes `text` to a new file at `path`, leaving no file behind on failure.
+fn write_new(path: &Path, text: &str) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("write {}", path.display()))?;
+    if let Err(e) = file.write_all(text.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(e).with_context(|| format!("write {}", path.display()));
+    }
+    Ok(())
+}
+
 /// Replaces `file`, or a symlink's target, with `text` through a temp file
 /// and a rename, keeping its permissions.
-pub fn replace(file: &Path, text: &str) -> Result<()> {
+fn replace(file: &Path, text: &str) -> Result<()> {
     // Renaming over a symlink would replace it, so write its target.
     let file = fs::canonicalize(file).with_context(|| format!("read {}", file.display()))?;
     let written = || format!("write {}", file.display());

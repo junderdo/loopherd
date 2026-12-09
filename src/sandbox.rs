@@ -437,33 +437,79 @@ fn plantable_path_entry(path: Option<&std::ffi::OsStr>, writable: &[&Path]) -> O
 
 /// `path` less every entry a lead could plant a binary in: those
 /// [`plantable_path_entry`] names, and any in the temp dir or under a
-/// world-writable dir, such as its sandbox's temp dir. `None` when unset or not UTF-8.
+/// world-writable dir, such as its sandbox's temp dir, judged as written, where
+/// it resolves and at each link on the way; and any not UTF-8. `None` when unset or
+/// when no entry is left, since an empty `PATH` searches the cwd.
 fn recorded_path(path: Option<&std::ffi::OsStr>, writable: &[&Path]) -> Option<String> {
     let temp = std::env::temp_dir();
-    let kept: Vec<&str> = path?
-        .to_str()?
-        .split(':')
-        .filter(|entry| {
-            let dir = Path::new(entry);
-            plantable_path_entry(Some(dir.as_os_str()), writable).is_none()
-                && !dir.starts_with(&temp)
-                && !under_world_writable(dir)
-        })
+    let off_limits: Vec<PathBuf> = writable
+        .iter()
+        .copied()
+        .chain([temp.as_path()])
+        .flat_map(|dir| [dir.to_path_buf(), real_path(dir)])
         .collect();
-    Some(kept.join(":"))
+    let kept: Vec<String> = std::env::split_paths(path?)
+        .filter(|dir| plantable_path_entry(Some(dir.as_os_str()), writable).is_none())
+        .filter(|dir| {
+            path_walk(dir).is_some_and(|points| {
+                std::iter::once(dir.as_path())
+                    .chain(points.iter().map(PathBuf::as_path))
+                    .all(|at| {
+                        !off_limits.iter().any(|w| at.starts_with(w)) && !under_world_writable(at)
+                    })
+            })
+        })
+        .filter_map(|dir| dir.into_os_string().into_string().ok())
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(":"))
 }
 
-/// Whether `dir`, or where it resolves to, sits in a dir anyone may write.
+/// Every place entry `dir` passes through: where it lands, with its symlinks
+/// resolved one component at a time, and where each link it follows sits,
+/// since whoever can write there can repoint it. `None` past a link loop or
+/// a `..` out of a dir that doesn't exist.
+fn path_walk(dir: &Path) -> Option<Vec<PathBuf>> {
+    fn walk(dir: &Path, links: &mut Vec<PathBuf>) -> Option<PathBuf> {
+        use std::path::Component;
+        let mut at = PathBuf::from("/");
+        for component in dir.components() {
+            match component {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir if at.exists() => {
+                    at.pop();
+                }
+                Component::Normal(name) => {
+                    let next = at.join(name);
+                    let is_link = next
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_symlink());
+                    if !is_link {
+                        at = next;
+                        continue;
+                    }
+                    if links.len() >= 40 {
+                        return None;
+                    }
+                    links.push(next.clone());
+                    at = walk(&at.join(std::fs::read_link(&next).ok()?), links)?;
+                }
+                Component::ParentDir | Component::Prefix(_) => return None,
+            }
+        }
+        Some(at)
+    }
+    let mut points = vec![];
+    let end = walk(dir, &mut points)?;
+    points.push(end);
+    Some(points)
+}
+
+/// Whether a dir anyone may write holds `dir`.
 fn under_world_writable(dir: &Path) -> bool {
-    let resolved = dir.canonicalize().ok();
-    [Some(dir), resolved.as_deref()]
-        .into_iter()
-        .flatten()
-        .flat_map(Path::ancestors)
-        .any(|d| {
-            d.metadata()
-                .is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
-        })
+    dir.ancestors().any(|d| {
+        d.metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
+    })
 }
 
 /// The sandbox dir and lead name a lead's settings file `file` names.
@@ -2857,6 +2903,87 @@ mod tests {
 
         let kept = Lead::kept(&paths, "lead-h").unwrap().unwrap();
         assert_eq!(kept.path.as_deref(), Some("/usr/bin:/bin"));
+    }
+
+    #[test]
+    fn a_path_a_lead_could_plant_in_throughout_is_kept_as_none_not_empty() {
+        let temp = std::env::temp_dir().join("bin");
+        let given = ["", "bin", "/dev/shm/bin", temp.to_str().unwrap()].join(":");
+
+        assert_eq!(recorded_path(Some(given.as_ref()), &[]), None);
+        assert_eq!(recorded_path(None, &[]), None);
+    }
+
+    #[test]
+    fn a_path_entry_that_isnt_utf8_is_dropped_alone() {
+        use std::os::unix::ffi::OsStrExt;
+        let given = std::ffi::OsStr::from_bytes(b"/usr/bin:/opt/\xff/bin:/bin");
+
+        assert_eq!(
+            recorded_path(Some(given), &[]).as_deref(),
+            Some("/usr/bin:/bin")
+        );
+    }
+
+    /// A dir no world-writable dir holds, unlike the temp dir.
+    fn private_dir() -> Option<tempfile::TempDir> {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        match under_world_writable(dir.path()) || under_world_writable(&real) {
+            true => {
+                eprintln!(
+                    "skipped: {} is under a world-writable dir",
+                    target.display()
+                );
+                None
+            }
+            false => Some(dir),
+        }
+    }
+
+    #[test]
+    fn symlinked_and_missing_path_entries_are_judged_where_they_resolve() {
+        use std::os::unix::fs::symlink;
+        let Some(root) = private_dir() else { return };
+        let root = root.path();
+        let worktree = root.join("worktree");
+        let state = root.join("state");
+        for dir in [&worktree, &state, &root.join("real/bin")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&worktree, root.join("to-worktree")).unwrap();
+        symlink(&state, root.join("to-state")).unwrap();
+        symlink(std::env::temp_dir(), root.join("to-temp")).unwrap();
+        let gone = std::env::temp_dir().join(format!("gone-{}", std::process::id()));
+        symlink(&gone, root.join("dangling")).unwrap();
+        symlink(root.join("real"), root.join("to-real")).unwrap();
+        symlink(root.join("real"), worktree.join("link")).unwrap();
+        symlink(worktree.join("link"), root.join("via-worktree")).unwrap();
+        let entry = |rel: &str| root.join(rel).display().to_string();
+        let given = [
+            entry("to-worktree/bin"),
+            entry("to-state"),
+            entry("to-temp/not-yet/bin"),
+            entry("dangling/bin"),
+            entry("missing/../to-worktree"),
+            entry("via-worktree/bin"),
+            entry("via-worktree/bin/"),
+            entry("real/bin"),
+            entry("to-real/bin"),
+            entry("not-yet/bin"),
+        ]
+        .join(":");
+
+        let kept = recorded_path(Some(given.as_ref()), &[&worktree, &state]);
+
+        let expected = [
+            entry("real/bin"),
+            entry("to-real/bin"),
+            entry("not-yet/bin"),
+        ];
+        assert_eq!(kept, Some(expected.join(":")));
     }
 
     #[test]

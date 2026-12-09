@@ -19,7 +19,31 @@ impl Broker {
     /// Runs `loopherd`, which carries the test's environment, as lead
     /// `lead`'s broker for herd `herd`, and waits until it serves. Leashed
     /// to this test unless `loopherd` already sets or removes the leash.
-    pub fn start(mut loopherd: Command, config: &Path, lead: &str, herd: &str) -> Broker {
+    pub fn start(loopherd: Command, config: &Path, lead: &str, herd: &str) -> Broker {
+        let record = serde_json::json!({"herd": herd, "args": []});
+        Broker::start_recorded(loopherd, config, lead, herd, record)
+    }
+
+    /// As [`Broker::start`], with `path` kept as the PATH the lead's launch recorded.
+    #[allow(dead_code)] // Not every test file that starts a broker records a PATH.
+    pub fn start_with_path(
+        loopherd: Command,
+        config: &Path,
+        lead: &str,
+        herd: &str,
+        path: &str,
+    ) -> Broker {
+        let record = serde_json::json!({"herd": herd, "args": [], "path": path});
+        Broker::start_recorded(loopherd, config, lead, herd, record)
+    }
+
+    fn start_recorded(
+        mut loopherd: Command,
+        config: &Path,
+        lead: &str,
+        herd: &str,
+        record: serde_json::Value,
+    ) -> Broker {
         if !loopherd.get_envs().any(|(name, _)| name == LEASH_ENV) {
             leashed(&mut loopherd);
         }
@@ -27,7 +51,7 @@ impl Broker {
         fs::create_dir_all(&sandbox).unwrap();
         fs::write(
             sandbox.join(format!("{lead}.lead.json")),
-            format!(r#"{{"herd": "{herd}", "args": []}}"#),
+            record.to_string(),
         )
         .unwrap();
         // A broker reads its herd file at start, for whether it guards merges by credentials.

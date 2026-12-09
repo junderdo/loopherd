@@ -352,14 +352,19 @@ fn lead_named_member_files(
 /// under whatever `PATH` they inherit.
 fn lead_path_check(paths: &Paths, lead: &str) -> Option<Check> {
     let kept = crate::sandbox::Lead::kept(paths, lead).ok()??;
-    kept.path.is_none().then(|| {
+    kept.path.is_none_or(|path| path.is_empty()).then(|| {
         warning(
             &format!("lead {lead}"),
             format!(
                 "{lead}'s launch record keeps no PATH, so its watch and broker run gh, git \
-                 and its herd's checks from whatever PATH they inherit"
+                 and its herd's checks from whatever PATH they inherit; a launch records \
+                 none when its PATH is unset or holds only dirs a lead could write"
             ),
-            format!("quit its Claude and run loopherd revive --name {lead}"),
+            format!(
+                "quit its Claude and run loopherd revive --name {lead} from a shell whose PATH \
+                 holds a dir outside the temp dir, world-writable dirs, the lead's worktree \
+                 and the state dir"
+            ),
         )
     })
 }
@@ -3151,6 +3156,7 @@ mod tests {
         let mut leads = vec![];
         for (name, record) in [
             ("lead-old", r#"{"herd": "h", "args": []}"#),
+            ("lead-empty", r#"{"herd": "h", "args": [], "path": ""}"#),
             (
                 "lead-new",
                 r#"{"herd": "h", "args": [], "path": "/usr/bin:/bin"}"#,
@@ -3171,9 +3177,18 @@ mod tests {
         assert_eq!(
             found,
             [
+                "warning lead lead-empty: lead-empty's launch record keeps no PATH, so its watch \
+              and broker run gh, git and its herd's checks from whatever PATH they inherit; a \
+              launch records none when its PATH is unset or holds only dirs a lead could \
+              write; fix: quit its Claude and run loopherd revive --name lead-empty from a \
+              shell whose PATH holds a dir outside the temp dir, world-writable dirs, the \
+              lead's worktree and the state dir",
                 "warning lead lead-old: lead-old's launch record keeps no PATH, so its watch and \
-              broker run gh, git and its herd's checks from whatever PATH they inherit; fix: \
-              quit its Claude and run loopherd revive --name lead-old"
+              broker run gh, git and its herd's checks from whatever PATH they inherit; a \
+              launch records none when its PATH is unset or holds only dirs a lead could \
+              write; fix: quit its Claude and run loopherd revive --name lead-old from a shell \
+              whose PATH holds a dir outside the temp dir, world-writable dirs, the lead's \
+              worktree and the state dir"
             ]
         );
     }
