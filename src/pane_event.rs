@@ -269,16 +269,11 @@ fn fresh(entry: &Entry, now: SystemTime) -> bool {
         .is_ok_and(|at| now.duration_since(at).unwrap_or_default() < DIALOG_GRACE)
 }
 
-/// Whether `name` has a reason noted under [`DIALOG_GRACE`] before `now`:
-/// a dialog that just showed, even to a watch's first poll.
-pub fn block_noted(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> bool {
-    let path = mailboxes
-        .reports_dir()
-        .join(format!("{name}.{BLOCK_REASON}"));
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|note| serde_json::from_str::<Entry>(&note).ok())
-        .is_some_and(|note| fresh(&note, now))
+/// Whether `name` has a reason noted and not yet taken, however old: its
+/// dialog may have shown while no watch ran.
+pub fn block_noted(mailboxes: &Mailboxes, name: &str) -> bool {
+    let dir = mailboxes.reports_dir();
+    dir.join(format!("{name}.{BLOCK_REASON}")).exists()
 }
 
 /// Removes `name`'s noted reason, returning it if it is under

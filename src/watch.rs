@@ -342,13 +342,12 @@ pub fn watch(
                 seen_live.insert(member.name.clone());
             }
             let was = last.get(&member.name).copied();
-            // On change, or with a dialog just noted: one blocked at start
-            // would re-wake every re-armed watch.
+            // On change, or with a dialog noted at any age: one blocked at
+            // start would re-wake every re-armed watch.
             let now = SystemTime::now();
             if member.status == AgentStatus::Blocked
                 && (was.is_some_and(|w| w != AgentStatus::Blocked)
-                    || was.is_none()
-                        && crate::pane_event::block_noted(mailboxes, &member.name, now))
+                    || was.is_none() && crate::pane_event::block_noted(mailboxes, &member.name))
                 && let Err(e) = record_blocked(mailboxes, &member.name, now)
             {
                 let warning = format!("warning: record {} blocked: {e:#}", member.name);
@@ -3429,6 +3428,30 @@ mod tests {
         let wake = run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
 
         assert_eq!(wake.unwrap(), ["lh-1 blocked  permission: Bash rm x"]);
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_dialog_noted_longer_ago_than_the_grace_still_wakes_the_next_watch_without_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        let noted = SystemTime::now() - Duration::from_secs(20);
+        crate::pane_event::note_block_reason(
+            &Mailboxes::at(dir.path()),
+            "lh-1",
+            "permission: Bash rm x",
+            noted,
+        )
+        .unwrap();
+
+        let wake = run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
+
+        assert_eq!(wake.unwrap(), ["lh-1 blocked"]);
         assert_eq!(
             run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})),
             None
