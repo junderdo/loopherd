@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::pane_event::BLOCK_RECORDED;
+use crate::pane_event::{BLOCK_REASON, BLOCK_RECORDED};
 use crate::report::{Body, Entry, Mailboxes, Stamp};
 use crate::shell;
 use crate::template::Template;
@@ -393,6 +393,8 @@ pub fn forget_marks(mailboxes: &Mailboxes, member: &str) -> Vec<String> {
         "blocked",
         NO_BROKER,
         BLOCK_RECORDED,
+        BLOCK_REASON,
+        "block-reason.lock",
         "merges",
         "merges.lock",
     ]

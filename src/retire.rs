@@ -2280,6 +2280,7 @@ mod tests {
         .unwrap();
         std::fs::write(mailboxes.join(format!("{member}.blocked")), "").unwrap();
         std::fs::write(mailboxes.join(format!("{member}.block-recorded")), "").unwrap();
+        std::fs::write(mailboxes.join(format!("{member}.block-reason")), "{}").unwrap();
         std::fs::write(mailboxes.join(format!("{member}.merges")), "{}").unwrap();
         std::fs::write(mailboxes.join(format!("{member}.merges.lock")), "").unwrap();
     }
@@ -2315,6 +2316,7 @@ mod tests {
             files_in(&mailboxes),
             [
                 "a.jsonl",
+                "b.block-reason",
                 "b.block-recorded",
                 "b.blocked",
                 "b.merges",

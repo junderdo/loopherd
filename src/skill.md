@@ -104,9 +104,9 @@ Init never launches an agent.
    UserPromptSubmit, SubagentStart, SubagentStop and PermissionRequest hooks to Claude's user
    settings (backed up first; re-running changes nothing) and installs this skill in
    `~/.agents/skills/loopherd`, linked from `~/.claude/skills/loopherd`. `watch` needs the
-   first three, not the last five. The PermissionRequest hook records why a member is
+   first three, not the last five. The PermissionRequest hook notes why a member is
    blocked (`permission: <tool> <command or path>`), which `view`, the `blocked` watch line
-   and notification show. Running Claude sessions pick up a newly added hook without
+   and notification show once herdr's plugin or a watch records the block. Running Claude sessions pick up a newly added hook without
    a restart. Then `loopherd feed <herd> --dry-run` and, if it reads right,
    `loopherd feed <herd>`. The herd file (`<herd>.toml` in
    `$LOOPHERD_CONFIG_DIR/herds`, else `${XDG_CONFIG_HOME:-~/.config}/loopherd/herds`) turns each task its
@@ -571,7 +571,7 @@ of arguments for spaces), each placeholder (`{herd}`, `{member}`, `{kind}`,
 `{text}`) filled within its own argument, never through a shell. `{text}`
 is the question's first non-blank line, cut to 200 characters with token-like words
 and URL passwords `[redacted]` (best-effort: a secret in an unknown shape
-gets through), `blocked` (`blocked: <reason>` when the permission hook recorded one), `no broker`, or a merge alert's PR. Each send runs detached
+gets through), `blocked` (`blocked: <reason>` when the permission hook noted one), `no broker`, or a merge alert's PR. Each send runs detached
 within 30s; a failing one leaves a `note` in the member's mailbox, once until it next succeeds.
 `loopherd herds` reports a broken table, which sends nothing, and warns of
 an enabled one with `herdr = false`, no `command` and no `pane_label`.
