@@ -2492,7 +2492,7 @@ mod tests {
 
         assert!(ledger.0["zpr-1"].retired, "{:?}", fed.lines);
         let mailbox =
-            fs::read_to_string(req.mailboxes.reports_dir().join("zpr-1/mailbox.jsonl")).unwrap();
+            fs::read_to_string(setup.config.path().join("reports/zpr-1/mailbox.jsonl")).unwrap();
         let entry: serde_json::Value = serde_json::from_str(mailbox.trim_end()).unwrap();
         assert_eq!(entry["kind"], "usage");
         assert_eq!(

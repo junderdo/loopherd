@@ -1404,6 +1404,7 @@ fn run_revive(
         start_timeout: Duration::from_secs(60),
         mailboxes: authority.mailboxes().clone(),
         lock_timeout: Duration::from_secs(600),
+        locks: authority.shared_locks(),
         server: startup.is_some().then(std::os::unix::process::parent_id),
         startup,
         paths: Paths::from_env()?,

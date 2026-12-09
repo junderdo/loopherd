@@ -52,6 +52,9 @@ pub trait Locks: Sync {
     /// The lock that runs one feed's after_merge commands at a time, waited
     /// for up to `bound`; fails naming the lock and its holder past that.
     fn after_merge(&self, bound: Duration) -> Result<Held>;
+    /// The lock that runs one revive at a time, waited for up to `bound`
+    /// with a line on stderr while it waits; fails past that.
+    fn revive(&self, bound: Duration) -> Result<Held>;
 }
 
 /// A [`Locks`] lock, released when dropped.
@@ -293,7 +296,7 @@ pub struct EmbeddedAuthority {
     handoffs: FileHandoffs,
     paused: FilePaused,
     herds: Arc<FileHerds>,
-    locks: FileLocks,
+    locks: Arc<FileLocks>,
     gates: FileGates,
 }
 
@@ -316,7 +319,7 @@ impl EmbeddedAuthority {
                 Some(config) => FileHerds::new(config),
                 None => FileHerds::unplaced(),
             }),
-            locks: FileLocks::new(state),
+            locks: Arc::new(FileLocks::new(state)),
             gates: FileGates::new(state),
         }
     }
@@ -330,6 +333,11 @@ impl EmbeddedAuthority {
     /// The herd definitions, for a [`crate::herd::Paths`] to carry.
     pub fn shared_herds(&self) -> Arc<dyn Herds> {
         self.herds.clone()
+    }
+
+    /// The brief locks, for a request that owns what it runs with.
+    pub fn shared_locks(&self) -> Arc<dyn Locks + Send> {
+        self.locks.clone()
     }
 
     /// For state not yet behind the authority, which still names its files.
@@ -374,7 +382,7 @@ impl Authority for EmbeddedAuthority {
     }
 
     fn locks(&self) -> &dyn Locks {
-        &self.locks
+        &*self.locks
     }
 
     fn gates(&self) -> &dyn Gates {
@@ -643,6 +651,15 @@ impl Locks for MemLocks {
             )
         })
     }
+
+    fn revive(&self, bound: Duration) -> Result<Held> {
+        self.take("revive", bound).with_context(|| {
+            format!(
+                "another revive is still running after {}; retry once it ends",
+                humantime::format_duration(bound)
+            )
+        })
+    }
 }
 
 #[cfg(test)]
@@ -733,6 +750,10 @@ impl Locks for FreeLocks {
     }
 
     fn after_merge(&self, _: Duration) -> Result<Held> {
+        Ok(Held::new(()))
+    }
+
+    fn revive(&self, _: Duration) -> Result<Held> {
         Ok(Held::new(()))
     }
 }
@@ -1418,6 +1439,22 @@ mod tests {
             gates.delete(stored).unwrap();
         }
         assert_eq!(gates.read("prs"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn the_revive_lock_is_a_flock_on_reports_revive_lock_that_a_second_revive_waits_out() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+
+        let _revive = authority.locks().revive(Duration::ZERO).unwrap();
+
+        let file = fs::File::open(state.path().join("reports/revive.lock")).unwrap();
+        assert!(crate::lock::Lock::try_take(file).unwrap().is_none());
+        let refused = authority.locks().revive(Duration::ZERO).unwrap_err();
+        assert!(
+            format!("{refused:#}").starts_with("another revive is still running after 0s"),
+            "{refused:#}"
+        );
     }
 
     #[test]

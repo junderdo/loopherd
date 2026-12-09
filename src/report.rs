@@ -274,9 +274,9 @@ impl Mailboxes {
         }
     }
 
-    /// The directory, for the host-local locks kept beside the mailboxes.
-    pub fn reports_dir(&self) -> &Path {
-        &self.dir
+    /// The watches' liveness locks, kept beside the mailboxes on this host.
+    pub fn watch_locks(&self) -> crate::watch::WatchLocks {
+        crate::watch::WatchLocks::in_dir(&self.dir)
     }
 
     /// Whether `name` has a mailbox in either layout.
