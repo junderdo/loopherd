@@ -1658,8 +1658,8 @@ impl HerdFile {
 pub fn stalled_after(paths: &Paths, herd: &str) -> (Duration, Option<String>) {
     let read = || -> Result<Option<Duration>> {
         paths.definitions.location(herd)?;
-        if paths.definitions.present(herd).is_err() {
-            return Ok(None);
+        if let Err(e) = paths.definitions.present(herd) {
+            return if is_not_found(&e) { Ok(None) } else { Err(e) };
         }
         let file = load_unchecked(paths, herd)?;
         file.check_stalled_after()?;
@@ -1676,6 +1676,11 @@ pub fn stalled_after(paths: &Paths, herd: &str) -> (Duration, Option<String>) {
             (default, Some(why))
         }
     }
+}
+
+fn is_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 impl QueueFile {
@@ -3367,6 +3372,31 @@ args = ["--model", "opus"]
         assert_eq!(
             stalled_after(&config.paths(), "gone"),
             (crate::stall::DEFAULT_AFTER, None)
+        );
+    }
+
+    #[test]
+    fn stalled_after_warns_on_a_herd_file_it_cannot_reach() {
+        use std::os::unix::fs::PermissionsExt;
+        let config = Config::with(&[]);
+        let herds = config.path().join("herds");
+        std::os::unix::fs::symlink(herds.join("nowhere.toml"), herds.join("dangling.toml"))
+            .unwrap();
+        let (after, why) = stalled_after(&config.paths(), "dangling");
+        assert_eq!(after, crate::stall::DEFAULT_AFTER);
+        let why = why.expect("a dangling herd file warns");
+        assert!(
+            why.starts_with("warning: dangling's stalled_after is unreadable"),
+            "{why}"
+        );
+
+        fs::set_permissions(&herds, fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = stalled_after(&config.paths(), "locked");
+        fs::set_permissions(&herds, fs::Permissions::from_mode(0o755)).unwrap();
+        let why = locked.1.expect("an unsearchable herds dir warns");
+        assert!(
+            why.starts_with("warning: locked's stalled_after is unreadable"),
+            "{why}"
         );
     }
 
