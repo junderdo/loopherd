@@ -2805,7 +2805,7 @@ mod tests {
             &setup.paths(),
             &crate::pause::FilePaused::new(&setup.paths().paused),
             &ledger,
-            &reports,
+            &crate::report::Mailboxes::at(&reports),
             herds,
         )
         .unwrap();

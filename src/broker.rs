@@ -392,7 +392,7 @@ fn report(ctx: &mut Ctx, kind: Kind, text: &str, sink: &mut dyn Sink) -> Result<
         .context("only a lead's broker writes its report")?;
     let entry = crate::report::Entry::new(SystemTime::now(), Body::report(kind, text));
     ctx.mailboxes.append(&lead.name, &entry)?;
-    let mailboxes = ctx.mailboxes.reports_dir();
+    let mailboxes = &ctx.mailboxes;
     if matches!(kind, Kind::Question | Kind::Gate)
         && let Err(e) = mark_awaiting(&*ctx.ledger, mailboxes, &lead.name)
     {
@@ -422,7 +422,7 @@ fn report(ctx: &mut Ctx, kind: Kind, text: &str, sink: &mut dyn Sink) -> Result<
     Ok(0)
 }
 
-fn mark_awaiting(ledger: &dyn Ledger, mailboxes: &Path, lead: &str) -> Result<()> {
+fn mark_awaiting(ledger: &dyn Ledger, mailboxes: &Mailboxes, lead: &str) -> Result<()> {
     let record = ledger
         .entries()?
         .remove(lead)

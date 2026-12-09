@@ -78,6 +78,11 @@ fn try_flock(file: &File) -> io::Result<bool> {
 #[cfg(target_os = "linux")]
 const PROC_LOCKS_READS: usize = 5;
 
+/// `; held by …` naming the process holding `file`'s lock, where the system lists it.
+pub fn holder(file: &File) -> String {
+    held_by(file, read_proc_locks)
+}
+
 fn read_proc_locks() -> io::Result<String> {
     read_listing(File::open("/proc/locks")?)
 }

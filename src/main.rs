@@ -1321,8 +1321,8 @@ fn run_pause(authority: &EmbeddedAuthority, herds: &HerdsArg, reason: Option<&st
 fn run_resume(authority: &EmbeddedAuthority, herds: &HerdsArg) -> Result<i32> {
     let paths = Paths::from_env().context("herd")?;
     let ledger = authority.ledger();
-    let reports = authority.reports_dir();
-    let done = pause::resume(&paths, authority.paused(), ledger, reports, herds.herds())?;
+    let mailboxes = authority.mailboxes();
+    let done = pause::resume(&paths, authority.paused(), ledger, mailboxes, herds.herds())?;
     done.lines.iter().for_each(|line| println!("{line}"));
     Ok(done.code)
 }
@@ -2143,7 +2143,7 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> R
         // A restart with no resume pastes the handoff's path to the shepherd.
         local: authority.local_paths(),
         shepherd: authority.shepherd(),
-        mailboxes: authority.reports_dir(),
+        mailboxes: authority.mailboxes(),
         place: &place,
         alive: &alive,
         enabled: &enabled,
@@ -2229,14 +2229,8 @@ fn run_report(
         return Ok(0);
     }
     if let Some(pane) = &own_pane
-        && let Err(e) = pane_label::lead_asked(
-            &CliHerdr,
-            ledger,
-            authority.reports_dir(),
-            pane,
-            &name,
-            text,
-        )
+        && let Err(e) =
+            pane_label::lead_asked(&CliHerdr, ledger, authority.mailboxes(), pane, &name, text)
     {
         eprintln!("loopherd report: warning: label pane {pane}: {e:#}");
     }
@@ -2640,8 +2634,7 @@ fn run_session_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         ),
         Err(e) => eprintln!("loopherd session-hook: warning: shepherd resume: {e:#}"),
     }
-    if let Err(e) = pane_label::session_started(&CliHerdr, authority.reports_dir(), pane.id, &input)
-    {
+    if let Err(e) = pane_label::session_started(&CliHerdr, authority.mailboxes(), pane.id, &input) {
         eprintln!(
             "loopherd session-hook: warning: clear pane {}'s label: {e:#}",
             pane.id
@@ -2787,7 +2780,7 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     ) {
         eprintln!("loopherd prompt-hook: warning: answer the lead's wait: {e:#}");
     }
-    pane_label::prompted(&CliHerdr, authority.reports_dir(), &pane, &input)?;
+    pane_label::prompted(&CliHerdr, authority.mailboxes(), &pane, &input)?;
     Ok(0)
 }
 

@@ -230,7 +230,7 @@ pub fn retire_and_close(
     };
     out.extend(forget_marks(mailboxes, name));
     for pane in record.env_pane_id.iter().chain([&record.pane_id]) {
-        out.extend(crate::awaiting::unmark(mailboxes.reports_dir(), pane, name));
+        out.extend(crate::awaiting::unmark(mailboxes, pane, name));
     }
     let tab_open = match agent_tab(herdr, &record, &others, own_pane)? {
         TabFate::Gone => {

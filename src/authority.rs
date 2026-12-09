@@ -262,12 +262,6 @@ impl EmbeddedAuthority {
         self.shepherd.state()
     }
 
-    /// The sidecar marks and locks beside the mailboxes, not yet behind
-    /// the authority.
-    pub fn reports_dir(&self) -> &Path {
-        self.mailboxes.reports_dir()
-    }
-
     /// The state dir, for a path printed, deleted or handed to another
     /// process, such as a written handoff or the view's split pane. A test caps its callers.
     pub fn local_paths(&self) -> &Path {
@@ -886,9 +880,99 @@ mod tests {
         assert_eq!(marks.stamp("lh-1", "blocked").unwrap(), None);
     }
 
+    #[test]
+    fn a_held_mark_is_written_read_touched_and_removed_under_its_lock() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let marks = authority.mailboxes().marks();
+        let reports = state.path().join("reports");
+
+        let held = marks.hold("", "awaiting-w1:p1", Duration::from_secs(2));
+        let held = held.unwrap();
+        held.write("a-much-longer-lead").unwrap();
+        held.write("lead-h").unwrap();
+        assert_eq!(held.read().unwrap().as_deref(), Some("lead-h"));
+        held.touch().unwrap();
+        assert_eq!(held.read().unwrap().as_deref(), Some("lead-h"));
+        assert!(reports.join(".awaiting-w1:p1.lock").is_file());
+        assert!(!reports.join(".awaiting-w1:p1.new").exists());
+
+        let again = marks.hold("", "awaiting-w1:p1", Duration::from_millis(50));
+        let err = format!("{:#}", again.err().unwrap());
+        assert!(err.contains("stayed locked"), "{err}");
+
+        held.remove().unwrap();
+        held.remove().unwrap();
+        assert_eq!(held.read().unwrap(), None);
+        drop(held);
+        let touched = marks.hold("", "pane-label-w1:p1", Duration::from_secs(2));
+        touched.unwrap().touch().unwrap();
+        assert!(reports.join(".pane-label-w1:p1").is_file());
+    }
+
+    #[test]
+    fn a_held_mark_refuses_a_link_planted_at_the_mark_or_its_lock() {
+        for planted in [
+            ".pane-label-p0",
+            ".pane-label-p0.lock",
+            ".pane-label-p0.new",
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            let authority = EmbeddedAuthority::at(state.path());
+            let reports = state.path().join("reports");
+            fs::create_dir_all(&reports).unwrap();
+            let target = state.path().join("settings.json");
+            fs::write(&target, "the human's settings").unwrap();
+            std::os::unix::fs::symlink(&target, reports.join(planted)).unwrap();
+            let marks = authority.mailboxes().marks();
+
+            let touched = (marks.hold("", "pane-label-p0", Duration::from_secs(2)))
+                .and_then(|held| held.touch().and_then(|()| held.write("x")));
+
+            assert!(touched.is_err(), "{planted}");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
+        }
+    }
+
+    #[test]
+    fn store_marks_list_by_prefix_skipping_their_working_files() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let marks = authority.mailboxes().marks();
+        let held = marks.hold("", "awaiting-w1:p1", Duration::from_secs(2));
+        held.unwrap().write("lead-h").unwrap();
+        marks.create_new("", "awaiting-w1:p2").unwrap();
+        marks.create_new("lh-1", "awaiting-w1:p3").unwrap();
+        marks.create_new("", "pane-label-w1:p4").unwrap();
+
+        let mut named = marks.named("awaiting-").unwrap();
+        named.sort();
+
+        assert_eq!(named, ["w1:p1", "w1:p2"]);
+    }
+
+    #[test]
+    fn appended_text_lands_at_a_mark_s_end() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let marks = authority.mailboxes().marks();
+
+        marks.append("watch-lead", "fired", "lead t0\n").unwrap();
+        marks.append("watch-lead", "fired", "a key\n").unwrap();
+
+        let fired = state.path().join("reports/watch-lead.fired");
+        assert_eq!(fs::read_to_string(fired).unwrap(), "lead t0\na key\n");
+    }
+
     /// Modules whose marks go through `Mailboxes::marks`, and text that would
     /// reach those files another way.
-    const MARK_MODULES: &[&str] = &["notify.rs", "pane_event.rs", "merge_alert.rs"];
+    const MARK_MODULES: &[&str] = &[
+        "notify.rs",
+        "pane_event.rs",
+        "merge_alert.rs",
+        "awaiting.rs",
+        "pane_label.rs",
+    ];
     const MARK_PATHS: &[&str] = &[
         "reports_dir()",
         ".join(format!(",
@@ -897,13 +981,13 @@ mod tests {
     ];
 
     #[test]
-    fn notify_pane_event_and_merge_alert_reach_marks_only_through_the_store() {
+    fn modules_with_marks_reach_them_only_through_the_store() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut strays = vec![];
         for file in MARK_MODULES {
             let text = fs::read_to_string(src.join(file)).unwrap();
             for line in text.lines() {
-                if line.trim_start() == "mod tests {" {
+                if line.trim_start().ends_with("mod tests {") {
                     break;
                 }
                 if !line.trim_start().starts_with("//")
@@ -916,12 +1000,15 @@ mod tests {
         assert_eq!(strays, Vec::<String>::new());
     }
 
-    /// Text naming a mailbox's or its cursors' files, or building the store
-    /// from a path, which only the embedded modules may hold.
+    /// Text naming a mailbox's, its cursors' or its marks' files, or
+    /// building the store from a path, which only the embedded modules may hold.
     const MAILBOX_FILES: &[&str] = &[
         "mailbox.jsonl",
         "\".cursor",
         ".watch-cursor",
+        ".awaiting-",
+        ".pane-label-",
+        ".fired\"",
         "Mailboxes::at(",
         "Mailboxes::in_state(",
     ];
@@ -941,7 +1028,7 @@ mod tests {
             }
             let text = fs::read_to_string(&path).unwrap();
             for line in text.lines() {
-                if line.trim_start() == "mod tests {" {
+                if line.trim_start().ends_with("mod tests {") {
                     break;
                 }
                 if !line.trim_start().starts_with("//")
@@ -1147,7 +1234,7 @@ mod tests {
         let mut strays = vec![];
         let mut function = "";
         for line in text.lines() {
-            if line.trim_start() == "mod tests {" {
+            if line.trim_start().ends_with("mod tests {") {
                 break;
             }
             let code = line.split_once("//").map_or(line, |(code, _)| code);

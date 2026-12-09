@@ -1,17 +1,13 @@
 //! A lead's question or gate request waits for the next prompt in its pane.
-//! An `.awaiting-<pane>` mark in the mailboxes directory names the lead, so
+//! An `awaiting-<pane>` mark in the mailboxes store names the lead, so
 //! a prompt in an unmarked pane costs one file check.
 
-use std::fs;
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
 use crate::ledger::{Ledger, Process};
-use crate::lock::Lock;
-use crate::report::{Body, Entry, Kind, Mailboxes};
+use crate::report::{Body, Entry, Held, Kind, Mailboxes};
 
 /// What a lead has waited on since its last `answered` or `start`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,17 +18,8 @@ pub struct Wait {
 }
 
 /// Marks `pane` as the lead `lead` waiting for an answer there.
-pub fn mark(dir: &Path, pane: &str, lead: &str) -> Result<()> {
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let _lock = lock(dir, pane)?;
-    let path = mark_path(dir, pane);
-    // Written whole then renamed in, so a reader never sees a half-written mark.
-    let staged = dir.join(format!(".awaiting-{pane}{STAGED}"));
-    let mut file = crate::pane_label::open_regular(&staged)?;
-    file.set_len(0)
-        .and_then(|()| file.write_all(lead.as_bytes()))
-        .with_context(|| format!("write {}", staged.display()))?;
-    fs::rename(&staged, &path).with_context(|| format!("write {}", path.display()))
+pub fn mark(mailboxes: &Mailboxes, pane: &str, lead: &str) -> Result<()> {
+    hold(mailboxes, pane)?.write(lead)
 }
 
 /// Answers the lead marked on `pane` for the prompt in a UserPromptSubmit
@@ -47,8 +34,7 @@ pub fn prompted(
     input: &[u8],
     now: SystemTime,
 ) -> Result<()> {
-    let dir = mailboxes.reports_dir();
-    if !mark_path(dir, pane).exists() {
+    if !mailboxes.marks().exists("", &kind(pane)) {
         return Ok(());
     }
     let input: Option<serde_json::Value> = serde_json::from_slice(input).ok();
@@ -56,13 +42,12 @@ pub fn prompted(
     if prompt.is_some_and(crate::pane_label::is_background_event) {
         return Ok(());
     }
-    let _lock = lock(dir, pane)?;
-    let path = mark_path(dir, pane);
-    let Some(lead) = read_mark(&path)? else {
+    let held = hold(mailboxes, pane)?;
+    let Some(lead) = held.read()? else {
         return Ok(());
     };
     // The lead can write this directory, so its mark mustn't reach another path.
-    crate::spawn::validate_name(&lead).with_context(|| format!("{}", path.display()))?;
+    crate::spawn::validate_name(&lead).with_context(|| format!("the mark on {pane}"))?;
     let own = ledger
         .entries()?
         .remove(&lead)
@@ -71,29 +56,29 @@ pub fn prompted(
         return Ok(());
     }
     mailboxes.append(&lead, &Entry::new(now, Body::Answered {}))?;
-    forget(&path)
+    held.remove()
 }
 
 /// Removes `pane`'s mark when it names `lead`; a warning line if that fails.
-pub fn unmark(dir: &Path, pane: &str, lead: &str) -> Option<String> {
-    if !mark_path(dir, pane).exists() {
+pub fn unmark(mailboxes: &Mailboxes, pane: &str, lead: &str) -> Option<String> {
+    if !mailboxes.marks().exists("", &kind(pane)) {
         return None;
     }
-    unmark_locked(dir, pane, lead)
+    unmark_held(mailboxes, pane, lead)
         .err()
         .map(|e| format!("warning: {e:#}"))
 }
 
 /// Removes every mark naming `lead`, whose new session waits on nothing;
 /// a warning naming any it couldn't remove.
-pub fn started(dir: &Path, lead: &str) -> Option<String> {
-    let panes = match marked_panes(dir, lead) {
+pub fn started(mailboxes: &Mailboxes, lead: &str) -> Option<String> {
+    let panes = match marked_panes(mailboxes, lead) {
         Ok(panes) => panes,
         Err(e) => return Some(format!("{e:#}")),
     };
     let failed: Vec<String> = panes
         .iter()
-        .filter_map(|pane| unmark_locked(dir, pane, lead).err())
+        .filter_map(|pane| unmark_held(mailboxes, pane, lead).err())
         .map(|e| format!("{e:#}"))
         .collect();
     (!failed.is_empty()).then(|| failed.join("; "))
@@ -113,83 +98,59 @@ pub fn wait(mailboxes: &Mailboxes, lead: &str) -> Option<Wait> {
     }
     let (kind, _) = oldest?.report()?;
     let since = humantime::parse_rfc3339_weak(&oldest?.at).ok()?;
-    if marked_panes(mailboxes.reports_dir(), lead).ok()?.is_empty() {
+    if marked_panes(mailboxes, lead).ok()?.is_empty() {
         return None;
     }
     Some(Wait { kind, since })
 }
 
-fn unmark_locked(dir: &Path, pane: &str, lead: &str) -> Result<()> {
-    let _lock = lock(dir, pane)?;
-    let path = mark_path(dir, pane);
-    match read_mark(&path)? {
-        Some(marked) if marked == lead => forget(&path),
+fn unmark_held(mailboxes: &Mailboxes, pane: &str, lead: &str) -> Result<()> {
+    let held = hold(mailboxes, pane)?;
+    match held.read()? {
+        Some(marked) if marked == lead => held.remove(),
         _ => Ok(()),
     }
 }
 
 /// The panes whose marks name `lead`, skipping marks that can't be read, as
 /// junk the lead wrote into this directory.
-fn marked_panes(dir: &Path, lead: &str) -> Result<Vec<String>> {
-    let read = match fs::read_dir(dir) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
-        read => read.with_context(|| format!("read {}", dir.display()))?,
-    };
-    let mut panes = vec![];
-    for entry in read {
-        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
-        let name = entry.file_name();
-        let Some(pane) = name
-            .to_str()
-            .and_then(|n| n.strip_prefix(".awaiting-"))
-            .filter(|p| !p.ends_with(LOCK) && !p.ends_with(STAGED))
-        else {
-            continue;
-        };
-        if read_mark(&entry.path()).ok().flatten().as_deref() == Some(lead) {
-            panes.push(pane.to_string());
-        }
-    }
+fn marked_panes(mailboxes: &Mailboxes, lead: &str) -> Result<Vec<String>> {
+    let marks = mailboxes.marks();
+    let mut panes = marks.named(AWAITING)?;
+    // Staged marks, left by a writer killed before it renamed them into place.
+    panes.retain(|pane| !pane.ends_with(".staged"));
+    panes.retain(|pane| marks.read("", &kind(pane)).ok().flatten().as_deref() == Some(lead));
     Ok(panes)
 }
 
-fn read_mark(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        read => read
-            .map(Some)
-            .with_context(|| format!("read {}", path.display())),
-    }
-}
+const AWAITING: &str = "awaiting-";
 
-fn forget(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        removed => removed.with_context(|| format!("remove {}", path.display())),
-    }
+fn kind(pane: &str) -> String {
+    format!("{AWAITING}{pane}")
 }
-
-fn mark_path(dir: &Path, pane: &str) -> PathBuf {
-    dir.join(format!(".awaiting-{pane}"))
-}
-
-const LOCK: &str = ".lock";
-const STAGED: &str = ".staged";
 
 /// The lead can write this directory, so a lock it holds must not stall its broker for long.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn lock(dir: &Path, pane: &str) -> Result<Lock> {
-    let path = dir.join(format!(".awaiting-{pane}{LOCK}"));
-    let file = crate::pane_label::open_regular(&path)?;
-    Lock::wait(file, LOCK_TIMEOUT).with_context(|| format!("lock {}", path.display()))
+fn hold(mailboxes: &Mailboxes, pane: &str) -> Result<Held> {
+    mailboxes.marks().hold("", &kind(pane), LOCK_TIMEOUT)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
     use crate::ledger::{AgentRecord, MemLedger, Role};
     use crate::report::{Body, Entry};
+
+    fn mark_path(dir: &Path, pane: &str) -> PathBuf {
+        dir.join(format!(".awaiting-{pane}"))
+    }
+
+    fn lock(dir: &Path, pane: &str) -> Result<Held> {
+        hold(&Mailboxes::at(dir), pane)
+    }
 
     fn lead(name: &str, pane: &str) -> AgentRecord {
         AgentRecord {
@@ -243,7 +204,7 @@ mod tests {
         Mailboxes::at(dir)
             .append("lead-h", &Entry::new(at(when), Body::report(kind, text)))
             .unwrap();
-        mark(dir, "p-lead", "lead-h").unwrap();
+        mark(&Mailboxes::at(dir), "p-lead", "lead-h").unwrap();
     }
 
     fn prompt(dir: &Path, text: &str, when: &str) {
@@ -528,11 +489,11 @@ mod tests {
     #[test]
     fn a_session_start_clears_every_mark_naming_the_lead_and_only_those() {
         let dir = tempfile::tempdir().unwrap();
-        mark(dir.path(), "p-old", "lead-h").unwrap();
-        mark(dir.path(), "p-lead", "lead-h").unwrap();
-        mark(dir.path(), "p-other", "lead-o").unwrap();
+        mark(&Mailboxes::at(dir.path()), "p-old", "lead-h").unwrap();
+        mark(&Mailboxes::at(dir.path()), "p-lead", "lead-h").unwrap();
+        mark(&Mailboxes::at(dir.path()), "p-other", "lead-o").unwrap();
 
-        assert_eq!(started(dir.path(), "lead-h"), None);
+        assert_eq!(started(&Mailboxes::at(dir.path()), "lead-h"), None);
 
         assert!(!mark_path(dir.path(), "p-old").exists());
         assert!(!mark_path(dir.path(), "p-lead").exists());
@@ -557,7 +518,7 @@ mod tests {
 
         assert_eq!(wait(&Mailboxes::at(dir.path()), "lead-h"), None);
 
-        mark(dir.path(), "p-lead", "lead-h").unwrap();
+        mark(&Mailboxes::at(dir.path()), "p-lead", "lead-h").unwrap();
         assert_eq!(
             wait(&Mailboxes::at(dir.path()), "lead-h").map(|w| w.kind),
             Some(Kind::Gate)
@@ -567,25 +528,31 @@ mod tests {
     #[test]
     fn a_mark_rewrites_whole_leaving_no_staged_file() {
         let dir = tempfile::tempdir().unwrap();
-        mark(dir.path(), "p-lead", "a-much-longer-lead-name").unwrap();
+        mark(
+            &Mailboxes::at(dir.path()),
+            "p-lead",
+            "a-much-longer-lead-name",
+        )
+        .unwrap();
 
-        mark(dir.path(), "p-lead", "lead-h").unwrap();
+        mark(&Mailboxes::at(dir.path()), "p-lead", "lead-h").unwrap();
 
         assert_eq!(
             std::fs::read_to_string(mark_path(dir.path(), "p-lead")).unwrap(),
             "lead-h"
         );
         assert!(!dir.path().join(".awaiting-p-lead.staged").exists());
+        assert!(!dir.path().join(".awaiting-p-lead.new").exists());
     }
 
     #[test]
     fn a_mark_waits_for_the_pane_s_lock() {
         let dir = tempfile::tempdir().unwrap();
-        mark(dir.path(), "p-lead", "lead-h").unwrap();
+        mark(&Mailboxes::at(dir.path()), "p-lead", "lead-h").unwrap();
         let held = lock(dir.path(), "p-lead").unwrap();
         let marking = {
             let dir = dir.path().to_path_buf();
-            std::thread::spawn(move || mark(&dir, "p-lead", "lead-o"))
+            std::thread::spawn(move || mark(&Mailboxes::at(&dir), "p-lead", "lead-o"))
         };
         std::thread::sleep(Duration::from_millis(100));
 
@@ -622,13 +589,13 @@ mod tests {
     #[test]
     fn a_start_clears_every_readable_mark_and_warns_of_one_it_can_t_clear() {
         let dir = tempfile::tempdir().unwrap();
-        mark(dir.path(), "p-stuck", "lead-h").unwrap();
-        mark(dir.path(), "p-lead", "lead-h").unwrap();
+        mark(&Mailboxes::at(dir.path()), "p-stuck", "lead-h").unwrap();
+        mark(&Mailboxes::at(dir.path()), "p-lead", "lead-h").unwrap();
         std::fs::create_dir(mark_path(dir.path(), "p-dir")).unwrap();
         std::fs::remove_file(dir.path().join(".awaiting-p-stuck.lock")).unwrap();
         std::fs::create_dir(dir.path().join(".awaiting-p-stuck.lock")).unwrap();
 
-        let warning = started(dir.path(), "lead-h").unwrap();
+        let warning = started(&Mailboxes::at(dir.path()), "lead-h").unwrap();
 
         assert!(warning.contains(".awaiting-p-stuck.lock"), "{warning}");
         assert!(mark_path(dir.path(), "p-stuck").exists());

@@ -2116,7 +2116,7 @@ mod tests {
         let mut ledger = crate::ledger::FileLedger::new(state.path().join("ledger.json"));
         ledger.record(record("a", cwd.path())).unwrap();
         let reports = state.path().join("reports");
-        crate::awaiting::mark(&reports, "w1:p7", "a").unwrap();
+        crate::awaiting::mark(&Mailboxes::at(&reports), "w1:p7", "a").unwrap();
         fs::remove_file(reports.join(".awaiting-w1:p7.lock")).unwrap();
         fs::create_dir(reports.join(".awaiting-w1:p7.lock")).unwrap();
 
