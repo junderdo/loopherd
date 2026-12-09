@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::lock::Lock;
-use crate::pane_event::BLOCK_RECORDED;
+use crate::pane_event::{BLOCK_REASON, BLOCK_RECORDED};
 use crate::report::{Body, Entry, Mailboxes};
 use crate::shell;
 use crate::template::Template;
@@ -451,6 +451,7 @@ pub fn forget_marks(mailboxes: &Path, member: &str) -> Vec<String> {
         "blocked",
         NO_BROKER,
         BLOCK_RECORDED,
+        BLOCK_REASON,
         "merges",
         "merges.lock",
     ]

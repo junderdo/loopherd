@@ -2489,19 +2489,34 @@ max = 3
         let mail = quiet_mail(&ledger);
         herdr.set_screen("w1:pb", "Do you want to proceed?\n");
         let reason = "permission: Bash rm wt/.claude/settings.local.json";
-        crate::pane_event::record_block_reason(
-            &Mailboxes::at(mail.path()),
-            "b",
-            reason,
-            SystemTime::now(),
-        )
-        .unwrap();
+        record_block(mail.path(), "b", reason);
 
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
         let shown = pane_text(&render_at(&app, now, 120, 24), "b");
 
         assert_eq!(shown[1], reason, "{shown:#?}");
         assert!(!shown.iter().any(|l| l.contains("proceed")), "{shown:#?}");
+    }
+
+    fn record_block(mail: &std::path::Path, name: &str, reason: &str) {
+        let mailboxes = Mailboxes::at(mail);
+        crate::pane_event::note_block_reason(&mailboxes, name, reason, SystemTime::now()).unwrap();
+        crate::pane_event::record_blocked(&mailboxes, name, SystemTime::now()).unwrap();
+    }
+
+    #[test]
+    fn a_working_members_detail_shows_no_reason_its_block_left_recorded() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        let reason = "permission: Bash rm wt/.claude/settings.local.json";
+        record_block(mail.path(), "a", reason);
+
+        let mut app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        app.press(KeyCode::Down, now);
+        let shown = pane_text(&render_at(&app, now, 120, 24), "a");
+
+        assert_eq!(shown[0], "working", "{shown:#?}");
+        assert!(!shown.iter().any(|l| l.contains(reason)), "{shown:#?}");
     }
 
     #[test]

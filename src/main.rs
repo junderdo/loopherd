@@ -487,10 +487,10 @@ enum Command {
     /// in its mailbox, for `view` and `status`. Neither wakes a watch. Outside a
     /// member's pane it records nothing. Set up by install-hook.
     SubagentHook,
-    /// Claude's PermissionRequest hook: records the member in this pane as
-    /// blocked on the tool's permission dialog, naming the tool and what it
-    /// would run, for `view`, `watch` and notifications. Outside a member's
-    /// pane it records nothing. Set up by install-hook.
+    /// Claude's PermissionRequest hook: notes the tool and what it would run
+    /// as the reason for the block herdr's plugin or a watch next records for
+    /// the member in this pane, for `view`, `watch` and notifications. Outside
+    /// a member's pane it notes nothing. Set up by install-hook.
     PermissionHook,
     /// Claude's PreToolUse hook on Bash: in a lead's pane, denies a merge, install,
     /// rebase or force-push its switches leave to the human, and any

@@ -188,7 +188,8 @@ fn pane_event(
 }
 
 /// Appends a `blocked` entry to `name`'s mailbox unless its current block
-/// already has one. Returns whether it appended.
+/// already has one, carrying the reason [`note_block_reason`] left for it
+/// if that is fresh. Returns whether it appended.
 pub fn record_blocked(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Result<bool> {
     let dir = mailboxes.reports_dir();
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -198,7 +199,8 @@ pub fn record_blocked(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Res
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("create {}", mark.display())),
     }
-    if let Err(e) = mailboxes.append(name, &Entry::new(now, Body::Blocked { reason: None })) {
+    let reason = take_block_reason(dir, name, now);
+    if let Err(e) = mailboxes.append(name, &Entry::new(now, Body::Blocked { reason })) {
         // Unmarked, the next blocked event or poll records it again.
         let _ = fs::remove_file(&mark);
         return Err(e);
@@ -206,10 +208,18 @@ pub fn record_blocked(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Res
     Ok(true)
 }
 
-/// Appends a `blocked` entry with `reason` to `name`'s mailbox, even when its
-/// current block already has one, and marks the block recorded so herdr's
-/// sighting of it adds no bare entry after the reason.
-pub fn record_block_reason(
+/// The suffix of `<member>.block-reason`, the reason the permission hook
+/// left for the block herdr has yet to see.
+pub const BLOCK_REASON: &str = "block-reason";
+
+/// How long a noted reason waits for herdr to see its block: the hook runs
+/// before the dialog shows, and a request no dialog follows leaves one.
+const DIALOG_GRACE: Duration = Duration::from_secs(15);
+
+/// Leaves `reason` for `name`'s next recorded block, replacing any earlier
+/// one, without waking a watch: the request may never show a dialog. A block
+/// herdr saw first, recorded bare within the grace, gets the reason appended.
+pub fn note_block_reason(
     mailboxes: &Mailboxes,
     name: &str,
     reason: &str,
@@ -217,20 +227,80 @@ pub fn record_block_reason(
 ) -> Result<()> {
     let dir = mailboxes.reports_dir();
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let mark = dir.join(format!("{name}.{BLOCK_RECORDED}"));
-    let marked = match OpenOptions::new().write(true).create_new(true).open(&mark) {
-        Ok(_) => true,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
-        Err(e) => return Err(e).with_context(|| format!("create {}", mark.display())),
-    };
-    let reason = Some(reason.to_string());
-    if let Err(e) = mailboxes.append(name, &Entry::new(now, Body::Blocked { reason })) {
-        if marked {
-            let _ = fs::remove_file(&mark);
-        }
-        return Err(e);
+    let entry = Entry::new(
+        now,
+        Body::Blocked {
+            reason: Some(reason.to_string()),
+        },
+    );
+    if just_recorded_bare(mailboxes, name, now) {
+        return mailboxes.append(name, &entry);
     }
-    Ok(())
+    let path = dir.join(format!("{name}.{BLOCK_REASON}"));
+    // Renamed into place, so a block recorded meanwhile never reads half a note.
+    let tmp = dir.join(format!("{name}.{BLOCK_REASON}.{}", std::process::id()));
+    fs::write(&tmp, serde_json::to_string(&entry)?)
+        .with_context(|| format!("write {}", tmp.display()))?;
+    fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))
+}
+
+/// Whether `name`'s marked block has a `blocked` entry with no reason, made
+/// under [`DIALOG_GRACE`] before `now`.
+fn just_recorded_bare(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> bool {
+    if !mailboxes
+        .reports_dir()
+        .join(format!("{name}.{BLOCK_RECORDED}"))
+        .exists()
+    {
+        return false;
+    }
+    let Ok((entries, _)) = mailboxes.history(name) else {
+        return false;
+    };
+    entries.iter().rev().find_map(|e| match &e.body {
+        Body::Blocked { reason: None } => Some(fresh(e, now)),
+        Body::Blocked { .. } => Some(false),
+        _ => None,
+    }) == Some(true)
+}
+
+fn fresh(entry: &Entry, now: SystemTime) -> bool {
+    humantime::parse_rfc3339(&entry.at)
+        .is_ok_and(|at| now.duration_since(at).unwrap_or_default() < DIALOG_GRACE)
+}
+
+/// Whether `name` has a reason noted under [`DIALOG_GRACE`] before `now`:
+/// a dialog that just showed, even to a watch's first poll.
+pub fn block_noted(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> bool {
+    let path = mailboxes
+        .reports_dir()
+        .join(format!("{name}.{BLOCK_REASON}"));
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|note| serde_json::from_str::<Entry>(&note).ok())
+        .is_some_and(|note| fresh(&note, now))
+}
+
+/// Removes `name`'s noted reason, returning it if it is under
+/// [`DIALOG_GRACE`] old at `now`.
+fn take_block_reason(dir: &Path, name: &str, now: SystemTime) -> Option<String> {
+    let path = dir.join(format!("{name}.{BLOCK_REASON}"));
+    // Moved aside before reading, so a note renamed in meanwhile isn't deleted unread.
+    let taken = dir.join(format!(
+        "{name}.{BLOCK_REASON}.taken.{}",
+        std::process::id()
+    ));
+    fs::rename(&path, &taken).ok()?;
+    let note = fs::read_to_string(&taken);
+    let _ = fs::remove_file(&taken);
+    let note: Entry = serde_json::from_str(&note.ok()?).ok()?;
+    if !fresh(&note, now) {
+        return None;
+    }
+    match note.body {
+        Body::Blocked { reason } => reason,
+        _ => None,
+    }
 }
 
 /// The reason `name` is blocked, as `entries` (its mailbox) last recorded it
@@ -248,25 +318,6 @@ pub fn block_reason<'a>(
         Body::Blocked { reason } => Some(reason.as_deref()),
         _ => None,
     })?
-}
-
-/// How long after the permission hook records a reason a watch that reads
-/// the member not blocked keeps its block marks: the hook runs before the
-/// dialog shows, so herdr can still read it working.
-const DIALOG_GRACE: Duration = Duration::from_secs(15);
-
-/// Whether `name`'s block was just recorded with a reason, so herdr may not
-/// show it blocked yet.
-pub fn dialog_pending(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> bool {
-    let dir = mailboxes.reports_dir();
-    let mark = dir.join(format!("{name}.{BLOCK_RECORDED}"));
-    let fresh = fs::metadata(&mark)
-        .and_then(|m| m.modified())
-        .is_ok_and(|at| now.duration_since(at).unwrap_or_default() < DIALOG_GRACE);
-    fresh
-        && mailboxes
-            .history(name)
-            .is_ok_and(|(entries, _)| block_reason(mailboxes, name, &entries).is_some())
 }
 
 /// Appends a `gone` entry to `name`'s mailbox, holding `closed` when its
@@ -646,7 +697,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = lh_1_in("w1:t1");
 
-        record_block_reason(
+        note_block_reason(
             &Mailboxes::at(dir.path()),
             "lh-1",
             "permission: Bash rm x",
@@ -664,5 +715,87 @@ mod tests {
 
         status_changed(&mut ledger, dir.path(), "blocked");
         assert_eq!(reason_now(dir.path()), None);
+    }
+
+    #[test]
+    fn a_noted_reason_records_nothing_until_herdr_sees_the_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = lh_1_in("w1:t1");
+
+        note_block_reason(
+            &Mailboxes::at(dir.path()),
+            "lh-1",
+            "permission: Bash rm x",
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert!(kinds(dir.path()).is_empty());
+
+        status_changed(&mut ledger, dir.path(), "blocked");
+        assert_eq!(kinds(dir.path()), [r#""blocked""#]);
+        assert_eq!(
+            reason_now(dir.path()).as_deref(),
+            Some("permission: Bash rm x")
+        );
+    }
+
+    #[test]
+    fn a_second_block_takes_its_own_reason_or_none_not_the_firsts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = lh_1_in("w1:t1");
+        let note = |reason| {
+            note_block_reason(
+                &Mailboxes::at(dir.path()),
+                "lh-1",
+                reason,
+                SystemTime::now(),
+            )
+            .unwrap()
+        };
+
+        note("permission: A");
+        status_changed(&mut ledger, dir.path(), "blocked");
+        status_changed(&mut ledger, dir.path(), "working");
+        status_changed(&mut ledger, dir.path(), "blocked");
+        assert_eq!(reason_now(dir.path()), None);
+
+        status_changed(&mut ledger, dir.path(), "working");
+        note("permission: B");
+        status_changed(&mut ledger, dir.path(), "blocked");
+        assert_eq!(reason_now(dir.path()).as_deref(), Some("permission: B"));
+    }
+
+    #[test]
+    fn a_reason_noted_longer_ago_than_the_grace_is_not_the_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let then = SystemTime::now();
+
+        note_block_reason(&mailboxes, "lh-1", "permission: Bash ls", then).unwrap();
+        record_blocked(&mailboxes, "lh-1", then + DIALOG_GRACE).unwrap();
+
+        assert_eq!(kinds(dir.path()), [r#""blocked""#]);
+        assert_eq!(reason_now(dir.path()), None);
+    }
+
+    #[test]
+    fn a_reason_noted_just_after_herdr_saw_the_block_is_appended_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = lh_1_in("w1:t1");
+
+        status_changed(&mut ledger, dir.path(), "blocked");
+        note_block_reason(
+            &Mailboxes::at(dir.path()),
+            "lh-1",
+            "permission: Bash rm x",
+            SystemTime::now(),
+        )
+        .unwrap();
+
+        assert_eq!(kinds(dir.path()), [r#""blocked""#, r#""blocked""#]);
+        assert_eq!(
+            reason_now(dir.path()).as_deref(),
+            Some("permission: Bash rm x")
+        );
     }
 }

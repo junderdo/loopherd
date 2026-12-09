@@ -342,10 +342,14 @@ pub fn watch(
                 seen_live.insert(member.name.clone());
             }
             let was = last.get(&member.name).copied();
-            // Only on change: one blocked at start would re-wake every re-armed watch.
+            // On change, or with a dialog just noted: one blocked at start
+            // would re-wake every re-armed watch.
+            let now = SystemTime::now();
             if member.status == AgentStatus::Blocked
-                && was.is_some_and(|w| w != AgentStatus::Blocked)
-                && let Err(e) = record_blocked(mailboxes, &member.name, SystemTime::now())
+                && (was.is_some_and(|w| w != AgentStatus::Blocked)
+                    || was.is_none()
+                        && crate::pane_event::block_noted(mailboxes, &member.name, now))
+                && let Err(e) = record_blocked(mailboxes, &member.name, now)
             {
                 let warning = format!("warning: record {} blocked: {e:#}", member.name);
                 if unrecorded.insert(warning.clone()) {
@@ -492,6 +496,9 @@ pub fn watch(
             let was = last.get(&own.name).copied();
             if own.status == AgentStatus::Blocked && was.is_some_and(|w| w != AgentStatus::Blocked)
             {
+                if let Err(e) = record_blocked(mailboxes, &own.name, SystemTime::now()) {
+                    warn(&format!("warning: record {} blocked: {e:#}", own.name));
+                }
                 let (entries, _) = mailboxes.history(&own.name).unwrap_or_default();
                 let reason = crate::pane_event::block_reason(mailboxes, &own.name, &entries);
                 events.push(Waiting {
@@ -527,9 +534,7 @@ pub fn watch(
             }
         }
         for member in members.iter().chain(&own) {
-            if !matches!(member.status, AgentStatus::Blocked | AgentStatus::Unknown)
-                && !crate::pane_event::dialog_pending(mailboxes, &member.name, SystemTime::now())
-            {
+            if !matches!(member.status, AgentStatus::Blocked | AgentStatus::Unknown) {
                 marks.unblocked(dir, &member.name)?;
             }
         }
@@ -2994,6 +2999,16 @@ mod tests {
             ledger: &dyn Ledger,
             clock: &mut dyn Clock,
         ) -> Vec<String> {
+            self.shepherd_until_timeout(herdr, ledger, clock)
+                .expect("the shepherd's watch woke")
+        }
+
+        fn shepherd_until_timeout(
+            &self,
+            herdr: &FakeHerdr,
+            ledger: &dyn Ledger,
+            clock: &mut dyn Clock,
+        ) -> Option<Vec<String>> {
             let req = Request {
                 timeout: Some(Duration::from_secs(4)),
                 ..EVERY
@@ -3006,10 +3021,9 @@ mod tests {
                 clock,
                 &mut |_| {},
             )
-            .unwrap()
-            .expect("the shepherd's watch woke");
+            .unwrap()?;
             self.send(&wake.waiting);
-            printed(wake)
+            Some(printed(wake))
         }
 
         /// The lead's watch, sending its own events through `notify_own`.
@@ -3141,7 +3155,7 @@ mod tests {
         let reason = "permission: Bash git push";
         let blocks = |poll| {
             if poll == 1 {
-                crate::pane_event::record_block_reason(
+                crate::pane_event::note_block_reason(
                     &Mailboxes::at(dir.path()),
                     "lead-cards",
                     reason,
@@ -3335,7 +3349,7 @@ mod tests {
         herdr.set_status("lh-1", AgentStatus::Blocked);
         let reason = "permission: Bash rm x";
 
-        crate::pane_event::record_block_reason(
+        crate::pane_event::note_block_reason(
             &Mailboxes::at(dir.path()),
             "lh-1",
             reason,
@@ -3361,34 +3375,103 @@ mod tests {
         assert_eq!(printed(wake), ["lh-1 blocked  permission: Bash rm x"]);
     }
 
+    fn note(dir: &Path, reason: &str) {
+        let mailboxes = Mailboxes::at(dir);
+        crate::pane_event::note_block_reason(&mailboxes, "lh-1", reason, SystemTime::now())
+            .unwrap();
+    }
+
     #[test]
-    fn a_reason_recorded_before_herdr_sees_the_block_survives_a_poll_that_reads_it_working() {
+    fn a_permission_request_no_dialog_follows_neither_wakes_nor_notifies() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
         let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
         herdr.set_status("lh-1", AgentStatus::Working);
-        let reason = "permission: Bash rm x";
-        crate::pane_event::record_block_reason(
-            &Mailboxes::at(dir.path()),
-            "lh-1",
-            reason,
-            SystemTime::now(),
-        )
-        .unwrap();
+        let notifier = Notifier::new(dir.path());
 
-        let first = run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
-        herdr.set_status("lh-1", AgentStatus::Blocked);
+        note(dir.path(), "permission: Bash rm x");
+        let wake = notifier.shepherd_until_timeout(&herdr, &ledger, &mut steps(|_| {}));
+
+        assert_eq!(wake, None);
+        assert!(notifier.sent().is_empty());
+    }
+
+    #[test]
+    fn a_reason_noted_before_a_poll_reads_the_member_working_wakes_once_it_reads_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Working);
+
+        note(dir.path(), "permission: Bash rm x");
+        let dialog_shows = steps(|poll| match poll {
+            1 => herdr.set_status("lh-1", AgentStatus::Blocked),
+            _ => panic!("slept past the wake"),
+        });
+        let wake = run(&herdr, &ledger, dir.path(), &EVERY, &mut { dialog_shows });
         blocked_hook(&ledger, dir.path(), "w9:p1");
 
-        assert_eq!(first.unwrap(), ["lh-1 blocked  permission: Bash rm x"]);
-        let (entries, _) = Mailboxes::at(dir.path()).history("lh-1").unwrap();
-        assert_eq!(
-            crate::pane_event::block_reason(&Mailboxes::at(dir.path()), "lh-1", &entries),
-            Some(reason)
-        );
+        assert_eq!(wake.unwrap(), ["lh-1 blocked  permission: Bash rm x"]);
         assert_eq!(
             run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})),
             None
+        );
+    }
+
+    #[test]
+    fn a_dialog_already_showing_at_a_watchs_first_poll_wakes_it_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+
+        note(dir.path(), "permission: Bash rm x");
+        let wake = run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
+
+        assert_eq!(wake.unwrap(), ["lh-1 blocked  permission: Bash rm x"]);
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_second_block_soon_after_the_first_is_notified_with_its_own_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        let notifier = Notifier::with_command(dir.path(), "['n', '{member}', '{text}']");
+        // A watch's first poll reads the member working, as after the human
+        // answered the dialog before; its next reads it blocked again.
+        let block = |reason: Option<&str>| {
+            herdr.set_status("lh-1", AgentStatus::Working);
+            let dialog = steps(|poll| match poll {
+                1 => {
+                    if let Some(reason) = reason {
+                        note(dir.path(), reason);
+                    }
+                    herdr.set_status("lh-1", AgentStatus::Blocked);
+                }
+                _ => panic!("slept past the wake"),
+            });
+            notifier.shepherd(&herdr, &ledger, &mut { dialog })
+        };
+
+        let first = block(Some("permission: Bash rm a"));
+        let second = block(Some("permission: Bash rm b"));
+        let unhooked = block(None);
+
+        assert_eq!(first, ["lh-1 blocked  permission: Bash rm a"]);
+        assert_eq!(second, ["lh-1 blocked  permission: Bash rm b"]);
+        assert_eq!(unhooked, ["lh-1 blocked"]);
+        let sent = |text: &str| ["n", "lh-1", text].map(String::from).to_vec();
+        assert_eq!(
+            notifier.sent(),
+            [
+                sent("blocked: permission: Bash rm a"),
+                sent("blocked: permission: Bash rm b"),
+                sent("blocked"),
+            ]
         );
     }
 
@@ -3398,13 +3481,9 @@ mod tests {
         let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
         let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
         herdr.set_status("lh-1", AgentStatus::Blocked);
-        crate::pane_event::record_block_reason(
-            &Mailboxes::at(dir.path()),
-            "lh-1",
-            "permission: A",
-            SystemTime::now(),
-        )
-        .unwrap();
+        note(dir.path(), "permission: A");
+        blocked_hook(&ledger, dir.path(), "w9:p1");
+        run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
         crate::notify::forget_block(dir.path(), "lh-1").unwrap();
         blocked_hook(&ledger, dir.path(), "w9:p1");
 
