@@ -1,6 +1,6 @@
 //! The one place a herd's state is read and written (D211, D221). Outside
 //! this module the ledger, the shepherd record, handoffs, pauses, brief
-//! locks and herd definitions go through an [`Authority`], never their files.
+//! locks, herd definitions and gate runs go through an [`Authority`], never their files.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result};
 
 use crate::brief_lock::FileLocks;
+use crate::gate_runs::{FileGates, GateRun};
 use crate::handoff::{FileHandoffs, SetAside};
 use crate::herd::FileHerds;
 use crate::ledger::{FileLedger, Ledger, Process};
@@ -25,6 +26,19 @@ pub trait Authority {
     fn paused(&self) -> &dyn Paused;
     fn herds(&self) -> &dyn Herds;
     fn locks(&self) -> &dyn Locks;
+    fn gates(&self) -> &dyn Gates;
+}
+
+/// Each herd's gate runs, which a lead's broker records and `stats` reads.
+pub trait Gates: Sync {
+    fn record(&self, herd: &str, run: &GateRun) -> Result<()>;
+    /// `herd`'s runs, oldest first, and a warning for each one that couldn't
+    /// be read. A herd that never gated has none.
+    fn read(&self, herd: &str) -> (Vec<GateRun>, Vec<String>);
+    /// `herd`'s gate files there are, for a sweep; fails when one can't be checked.
+    fn stored(&self, herd: &str) -> Result<Vec<Stored>>;
+    /// Deletes one of [`stored`](Gates::stored)'s files.
+    fn delete(&self, stored: &Stored) -> Result<()>;
 }
 
 /// Locks held only briefly, for mutual exclusion (D221). Liveness locks,
@@ -280,6 +294,7 @@ pub struct EmbeddedAuthority {
     paused: FilePaused,
     herds: Arc<FileHerds>,
     locks: FileLocks,
+    gates: FileGates,
 }
 
 impl EmbeddedAuthority {
@@ -302,6 +317,7 @@ impl EmbeddedAuthority {
                 None => FileHerds::unplaced(),
             }),
             locks: FileLocks::new(state),
+            gates: FileGates::new(state),
         }
     }
 
@@ -360,12 +376,16 @@ impl Authority for EmbeddedAuthority {
     fn locks(&self) -> &dyn Locks {
         &self.locks
     }
+
+    fn gates(&self) -> &dyn Gates {
+        &self.gates
+    }
 }
 
 /// A test's ledger, the in-memory one by default, an in-memory shepherd
 /// record and handoffs that never see a handoff, so nothing resumes, pauses,
 /// in memory unless a test gives a temp dir's, mailboxes in a temp dir of its
-/// own, and no herds.
+/// own, no herds, and gate runs in memory.
 #[cfg(test)]
 #[derive(Clone)]
 pub struct MemAuthority<L = crate::ledger::MemLedger> {
@@ -376,6 +396,7 @@ pub struct MemAuthority<L = crate::ledger::MemLedger> {
     pub paused: std::sync::Arc<dyn Paused + Send>,
     pub herds: Arc<dyn Herds>,
     pub locks: std::sync::Arc<MemLocks>,
+    pub gates: std::sync::Arc<MemGates>,
 }
 
 #[cfg(test)]
@@ -390,6 +411,7 @@ impl<L: Ledger> MemAuthority<L> {
             paused: std::sync::Arc::new(MemPaused::default()),
             herds: Arc::new(NoHerds),
             locks: Default::default(),
+            gates: Default::default(),
         }
     }
 
@@ -458,6 +480,37 @@ impl<L: Ledger> Authority for MemAuthority<L> {
 
     fn locks(&self) -> &dyn Locks {
         &*self.locks
+    }
+
+    fn gates(&self) -> &dyn Gates {
+        &*self.gates
+    }
+}
+
+/// Gate runs by herd, in memory, with no files to sweep.
+#[cfg(test)]
+#[derive(Default)]
+pub struct MemGates(std::sync::Mutex<std::collections::BTreeMap<String, Vec<GateRun>>>);
+
+#[cfg(test)]
+impl Gates for MemGates {
+    fn record(&self, herd: &str, run: &GateRun) -> Result<()> {
+        let mut runs = self.0.lock().unwrap();
+        runs.entry(herd.to_string()).or_default().push(run.clone());
+        Ok(())
+    }
+
+    fn read(&self, herd: &str) -> (Vec<GateRun>, Vec<String>) {
+        let runs = self.0.lock().unwrap().get(herd).cloned();
+        (runs.unwrap_or_default(), vec![])
+    }
+
+    fn stored(&self, _: &str) -> Result<Vec<Stored>> {
+        Ok(vec![])
+    }
+
+    fn delete(&self, stored: &Stored) -> Result<()> {
+        anyhow::bail!("no gate file {stored} to delete")
     }
 }
 
@@ -1332,6 +1385,39 @@ mod tests {
                 "{held}"
             );
         }
+    }
+
+    #[test]
+    fn gate_runs_are_a_file_per_herd_in_the_state_dir_s_gates_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let gates = authority.gates();
+        let run: GateRun = serde_json::from_value(serde_json::json!({
+            "head": "a1",
+            "base": "origin/main",
+            "base_sha": "b2",
+            "started": "2026-12-09T10:00:00Z",
+            "ended": "2026-12-09T10:05:00Z",
+            "outcome": "pass",
+        }))
+        .unwrap();
+
+        gates.record("prs", &run).unwrap();
+
+        let file = state.path().join("gates/prs.jsonl");
+        assert!(file.exists());
+        assert_eq!(gates.read("prs"), (vec![run], vec![]));
+        let stored = gates.stored("prs").unwrap();
+        let shown: Vec<String> = stored.iter().map(ToString::to_string).collect();
+        let lock = state.path().join("gates/prs.lock");
+        assert_eq!(
+            shown,
+            [file.display().to_string(), lock.display().to_string()]
+        );
+        for stored in &stored {
+            gates.delete(stored).unwrap();
+        }
+        assert_eq!(gates.read("prs"), (vec![], vec![]));
     }
 
     #[test]

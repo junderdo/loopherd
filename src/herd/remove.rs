@@ -6,18 +6,19 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::{Paths, expand_home, file_of, herd_files};
-use crate::authority::{Emptied, Handoffs, Paused, Stored};
+use crate::authority::{Emptied, Gates, Handoffs, Paused, Stored};
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Ledger, herd_runs};
 use crate::report;
 use crate::retire::open_tab;
 
 /// Where a removed herd's members' records are: their mailboxes, under
-/// `reports`, and their handoffs and the herd's pause, in their stores.
+/// `reports`, and their handoffs and the herd's pause and gate runs, in their stores.
 pub struct Records<'a> {
     pub reports: &'a Path,
     pub handoffs: &'a dyn Handoffs,
     pub paused: &'a dyn Paused,
+    pub gates: &'a dyn Gates,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -82,9 +83,10 @@ pub fn remove(
         own.push(file);
     }
     let mailboxes = !how.keep_history;
-    if mailboxes {
-        own.extend(crate::gate_runs::files(paths.state_dir(), herd));
-    }
+    let gates = match mailboxes {
+        true => records.gates.stored(herd)?,
+        false => vec![],
+    };
     let names = match mailboxes {
         true => runs.gone,
         false => members
@@ -158,6 +160,7 @@ pub fn remove(
     let own: Vec<Doomed> = pause
         .into_iter()
         .chain(own.into_iter().map(Doomed::File))
+        .chain(gates.into_iter().map(Doomed::Gate))
         .collect();
     delete_all(&own, records, verb, how, out)
 }
@@ -230,18 +233,21 @@ fn open_tab_of(
 }
 
 /// A file a removal deletes: a mailbox, prompt or herd file by its path,
-/// or a handoff or pause through its store.
+/// or a handoff, pause or gate file through its store.
 enum Doomed {
     File(PathBuf),
     Handoff(Stored),
     Pause(Stored),
+    Gate(Stored),
 }
 
 impl std::fmt::Display for Doomed {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Doomed::File(path) => write!(f, "{}", path.display()),
-            Doomed::Handoff(stored) | Doomed::Pause(stored) => write!(f, "{stored}"),
+            Doomed::Handoff(stored) | Doomed::Pause(stored) | Doomed::Gate(stored) => {
+                write!(f, "{stored}")
+            }
         }
     }
 }
@@ -323,7 +329,7 @@ fn delete_all(
     for doomed in doomed {
         let there = match doomed {
             Doomed::File(path) => present(path)?,
-            Doomed::Handoff(_) | Doomed::Pause(_) => true,
+            Doomed::Handoff(_) | Doomed::Pause(_) | Doomed::Gate(_) => true,
         };
         if there {
             found.push(doomed);
@@ -336,6 +342,7 @@ fn delete_all(
                     .with_context(|| format!("remove {}", path.display()))?,
                 Doomed::Handoff(stored) => records.handoffs.delete(stored)?,
                 Doomed::Pause(stored) => records.paused.delete(stored)?,
+                Doomed::Gate(stored) => records.gates.delete(stored)?,
             }
         }
         out.push(format!("{verb} {doomed}"));
@@ -503,7 +510,8 @@ mod tests {
             (out.iter().map(|l| format!("{l}\n")).collect(), result)
         }
 
-        /// Mailboxes and handoffs under `state/`, pauses under `paused/`.
+        /// Mailboxes and handoffs under `state/`, pauses under `paused/`,
+        /// gate runs under `gates/`.
         fn records(&self) -> Records<'static> {
             let state = self.path("state");
             Records {
@@ -512,6 +520,7 @@ mod tests {
                 paused: Box::leak(Box::new(crate::pause::FilePaused::new(
                     &self.path("paused"),
                 ))),
+                gates: Box::leak(Box::new(crate::gate_runs::FileGates::new(self.dir.path()))),
             }
         }
 
@@ -839,7 +848,7 @@ mod tests {
     fn herds_in_stats(s: &Setup) -> Vec<(String, Vec<String>)> {
         let query = crate::stats::Query {
             herd: None,
-            state_dir: None,
+            gates: None,
             window: crate::usage::Window::default(),
             now: std::time::SystemTime::now(),
             claude_dir: None,

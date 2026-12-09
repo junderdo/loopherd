@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{Authority, Handoffs, Locks, Paused, ShepherdRecord};
+use crate::authority::{Authority, Gates, Handoffs, Locks, Paused, ShepherdRecord};
 use crate::context::SHEPHERD;
 use crate::feed::{FeedRequest, ForLead, run_after_merge};
 use crate::github::PullRequests;
@@ -130,6 +130,7 @@ pub struct Ctx<'a> {
     pub handoffs: &'a dyn Handoffs,
     pub paused: &'a dyn Paused,
     pub locks: &'a dyn Locks,
+    pub gates: &'a dyn Gates,
     pub paths: &'a Paths,
     pub procs: &'a dyn Procs,
     pub claude_dir: Option<PathBuf>,
@@ -493,7 +494,7 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
         },
     };
     // Only `stats` reads the record, so failing to write it doesn't fail the gate.
-    let _ = crate::gate_runs::record(ctx.paths.state_dir(), &lead.herd, &run);
+    let _ = ctx.gates.record(&lead.herd, &run);
     match failure {
         None => {
             sink.out(&format!("{checked}: pass"));
@@ -991,6 +992,7 @@ pub struct Host<'a> {
     pub handoffs: &'a dyn Handoffs,
     pub paused: &'a dyn Paused,
     pub locks: &'a dyn Locks,
+    pub gates: &'a dyn Gates,
     /// Moves the broker onto a reinstalled loopherd; `None` keeps it on its own.
     pub follow: Option<Follow<'a>>,
     /// A process whose exit stops the broker as its lead's retirement does.
@@ -1566,6 +1568,7 @@ impl Broker<'_> {
             handoffs: self.host.handoffs,
             paused: self.host.paused,
             locks: self.host.locks,
+            gates: self.host.gates,
             paths: self.paths,
             procs: self.host.procs,
             claude_dir: self.host.claude_dir.clone(),
@@ -3287,10 +3290,12 @@ mod tests {
                 let mailboxes = crate::report::local::dir(paths.state_dir());
                 let handoffs = crate::handoff::FileHandoffs::new(paths.state_dir());
                 let paused = crate::pause::FilePaused::new(&paths.paused);
+                let gates = crate::gate_runs::FileGates::new(paths.state_dir());
                 let served = serve(
                     &Host {
                         handoffs: &handoffs,
                         paused: &paused,
+                        gates: &gates,
                         ..host(&herdr)
                     },
                     &MemAuthority::new(ledger).with_mailboxes(&mailboxes),
@@ -3381,6 +3386,7 @@ mod tests {
             handoffs: &crate::authority::NoHandoffs,
             paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
             locks: Box::leak(Box::new(crate::authority::MemLocks::default())),
+            gates: Box::leak(Box::new(crate::authority::MemGates::default())),
             herdr,
             procs: &crate::process::ProcFs,
             claude_dir: None,
@@ -3427,6 +3433,7 @@ mod tests {
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
+            gates: &crate::gate_runs::FileGates::new(world.paths.state_dir()),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3839,6 +3846,7 @@ mod tests {
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
+            gates: &crate::gate_runs::FileGates::new(world.paths.state_dir()),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3880,6 +3888,7 @@ mod tests {
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
+            gates: &crate::gate_runs::FileGates::new(world.paths.state_dir()),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3931,6 +3940,7 @@ mod tests {
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
+            gates: &crate::gate_runs::FileGates::new(world.paths.state_dir()),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -3989,6 +3999,7 @@ mod tests {
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
+            gates: &crate::gate_runs::FileGates::new(world.paths.state_dir()),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -4046,6 +4057,7 @@ mod tests {
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
+            gates: &crate::gate_runs::FileGates::new(world.paths.state_dir()),
             procs: &crate::process::ProcFs,
             claude_dir: Some(claude_dir),
             caller: Caller {
@@ -6778,6 +6790,7 @@ mod tests {
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
+            gates: &crate::gate_runs::FileGates::new(world.paths.state_dir()),
             procs: &crate::process::ProcFs,
             claude_dir: None,
             caller: Caller {
@@ -7895,7 +7908,8 @@ mod tests {
 
     #[test]
     fn each_gate_run_is_recorded_for_the_herd_with_its_member_times_and_outcome() {
-        use crate::gate_runs::{self, Outcome};
+        use crate::authority::Gates;
+        use crate::gate_runs::{FileGates, Outcome};
         let (world, _) = gating_world(&["test -f from-main"]);
         let mut worker = member("lh-1", Some("h"));
         worker.branch = Some("feat/x".into());
@@ -7908,7 +7922,7 @@ mod tests {
         let base = push_file(&world, "main", "from-main");
         world.client().call(&gate(&failing)).unwrap();
 
-        let (runs, warnings) = gate_runs::read(world.paths.state_dir(), "h");
+        let (runs, warnings) = FileGates::new(world.paths.state_dir()).read("h");
         assert_eq!(warnings, Vec::<String>::new());
         let read: Vec<_> = runs
             .iter()
@@ -7940,7 +7954,8 @@ mod tests {
 
     #[test]
     fn a_gate_is_recorded_for_the_member_that_pushed_past_its_head_and_a_conflict_as_a_fail() {
-        use crate::gate_runs::Outcome;
+        use crate::authority::Gates;
+        use crate::gate_runs::{FileGates, Outcome};
         let (world, _) = gating_world(&["true"]);
         let mut worker = member("lh-1", Some("h"));
         worker.branch = Some("feat/x".into());
@@ -7964,7 +7979,7 @@ mod tests {
 
         world.client().call(&gate(&gated)).unwrap();
 
-        let (runs, _) = crate::gate_runs::read(world.paths.state_dir(), "h");
+        let (runs, _) = FileGates::new(world.paths.state_dir()).read("h");
         assert_eq!(
             runs.iter()
                 .map(|r| (r.member.clone(), r.outcome.clone()))
@@ -7974,7 +7989,7 @@ mod tests {
         );
         world.retire("lh-2");
         world.client().call(&gate(&gated)).unwrap();
-        let (runs, _) = crate::gate_runs::read(world.paths.state_dir(), "h");
+        let (runs, _) = FileGates::new(world.paths.state_dir()).read("h");
         assert_eq!(runs[1].member.as_deref(), Some("lh-1"));
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
@@ -7982,13 +7997,14 @@ mod tests {
 
     #[test]
     fn a_gate_of_a_head_no_member_s_branch_points_at_is_recorded_without_one() {
+        use crate::authority::Gates;
         let (world, _) = gating_world(&["true"]);
         let pr = push_file(&world, "feat/stray", "from-pr");
         let serving = world.serve(FakeHerdr::new(&[]));
 
         world.client().call(&gate(&pr)).unwrap();
 
-        let (runs, _) = crate::gate_runs::read(world.paths.state_dir(), "h");
+        let (runs, _) = crate::gate_runs::FileGates::new(world.paths.state_dir()).read("h");
         assert_eq!(
             runs.iter()
                 .map(|r| (r.member.clone(), r.head.clone()))
