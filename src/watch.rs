@@ -195,6 +195,7 @@ pub fn watch(
         as_lead(name)?;
     }
     let only = mailboxes.watch_locks().take(&reader)?;
+    let lead_watching = |lead: &str| mailboxes.watch_locks().running(lead).unwrap_or(false);
     // A Claude killed outright leaves its background watch running and holding the lock.
     let own_claude = match &reader {
         Reader::Lead { name, .. } => {
@@ -416,6 +417,7 @@ pub fn watch(
                 mailboxes,
                 busy_at: &busy_at,
                 now: clock.now(),
+                watching: &lead_watching,
             }
             .events(&mut checks.fired, ledger, &members, &after)?;
             events.extend(
@@ -469,6 +471,7 @@ pub fn watch(
                     mailboxes,
                     busy_at: &busy_at,
                     now: clock.now(),
+                    watching: &lead_watching,
                 }
                 .events(&mut unled.fired, ledger, &members, &after)?;
                 for (herd, (_, problem)) in read.into_inner() {
@@ -696,6 +699,8 @@ struct Stalls<'a> {
     mailboxes: &'a Mailboxes,
     busy_at: &'a HashMap<String, SystemTime>,
     now: SystemTime,
+    /// Whether a lead's watch runs; costly, so asked only past its threshold.
+    watching: &'a dyn Fn(&str) -> bool,
 }
 
 impl Stalls<'_> {
@@ -723,8 +728,7 @@ impl Stalls<'_> {
             else {
                 continue;
             };
-            let watching = || self.mailboxes.watch_locks().running(name).unwrap_or(false);
-            let parked = stall::stalled(parked, after(herd), member.lead, watching);
+            let parked = stall::stalled(parked, after(herd), member.lead, || (self.watching)(name));
             let prefix = stall_prefix(name);
             let event = parked.map(|p| Event {
                 key: format!("{prefix}{}", p.stop_at),
@@ -7650,6 +7654,50 @@ mod tests {
             ["lead-cards stalled  paused 45m: 1 cron"]
         );
         assert_eq!(shepherd("2026-11-01T09:50:00Z"), None);
+    }
+
+    #[test]
+    fn a_watch_probes_a_leads_watch_lock_only_once_it_is_past_its_threshold() {
+        let world = parked();
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        let reports = world.reports();
+        put(&reports, "lead-cards", Body::Start { resumed: false });
+        put(&reports, "lead-cards", stop(0, 1));
+        let mailboxes = Mailboxes::at(&reports);
+        let view = status::read_statuses(&world.herdr, &world.ledger, Options::default())
+            .unwrap()
+            .view;
+        let members: Vec<Member> = view.herds.into_iter().flat_map(|h| h.members).collect();
+        let probes = std::cell::Cell::new(0);
+        let watching = |_: &str| {
+            probes.set(probes.get() + 1);
+            false
+        };
+        let stalls_at = |at: &str| {
+            Stalls {
+                mailboxes: &mailboxes,
+                busy_at: &HashMap::new(),
+                now: humantime::parse_rfc3339(at).unwrap(),
+                watching: &watching,
+            }
+            .events(
+                &mut Fired::shepherds(&mailboxes).unwrap(),
+                &world.ledger,
+                &members,
+                &|_| Duration::from_secs(30 * 60),
+            )
+            .unwrap()
+        };
+
+        assert!(stalls_at("2026-11-01T09:10:00Z").is_empty());
+        assert_eq!(probes.get(), 0);
+        let stalled = stalls_at("2026-11-01T09:45:00Z");
+        assert!(
+            stalled
+                .iter()
+                .any(|e| e.line.starts_with("lead-cards stalled"))
+        );
+        assert_eq!(probes.get(), 1);
     }
 
     #[test]
