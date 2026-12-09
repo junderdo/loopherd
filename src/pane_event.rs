@@ -3,8 +3,6 @@
 //! first; a watch prints them only from the mailbox, so each prints once.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -174,7 +172,7 @@ fn pane_event(
             record_blocked(mailboxes, &member.name, now)?;
         }
         ("pane.agent_status_changed", Some("working" | "idle" | "done")) => {
-            notify::forget_block(mailboxes.reports_dir(), &member.name)?;
+            notify::forget_block(mailboxes, &member.name)?;
         }
         ("pane.exited", _) => {
             record_gone(mailboxes, &member.name, None, now)?;
@@ -191,18 +189,14 @@ fn pane_event(
 /// already has one, carrying the reason [`note_block_reason`] left for it
 /// if that is fresh. Returns whether it appended.
 pub fn record_blocked(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Result<bool> {
-    let dir = mailboxes.reports_dir();
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let mark = dir.join(format!("{name}.{BLOCK_RECORDED}"));
-    match OpenOptions::new().write(true).create_new(true).open(&mark) {
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("create {}", mark.display())),
+    let marks = mailboxes.marks();
+    if !marks.create_new(name, BLOCK_RECORDED)? {
+        return Ok(false);
     }
-    let reason = take_block_reason(dir, name, now);
+    let reason = take_block_reason(mailboxes, name, now);
     if let Err(e) = mailboxes.append(name, &Entry::new(now, Body::Blocked { reason })) {
         // Unmarked, the next blocked event or poll records it again.
-        let _ = fs::remove_file(&mark);
+        let _ = marks.remove(name, BLOCK_RECORDED);
         return Err(e);
     }
     Ok(true)
@@ -225,8 +219,6 @@ pub fn note_block_reason(
     reason: &str,
     now: SystemTime,
 ) -> Result<()> {
-    let dir = mailboxes.reports_dir();
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let entry = Entry::new(
         now,
         Body::Blocked {
@@ -236,22 +228,14 @@ pub fn note_block_reason(
     if just_recorded_bare(mailboxes, name, now) {
         return mailboxes.append(name, &entry);
     }
-    let path = dir.join(format!("{name}.{BLOCK_REASON}"));
-    // Renamed into place, so a block recorded meanwhile never reads half a note.
-    let tmp = dir.join(format!("{name}.{BLOCK_REASON}.{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_string(&entry)?)
-        .with_context(|| format!("write {}", tmp.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))
+    let note = serde_json::to_string(&entry)?;
+    mailboxes.marks().write(name, BLOCK_REASON, &note)
 }
 
 /// Whether `name`'s marked block has a `blocked` entry with no reason, made
 /// under [`DIALOG_GRACE`] before `now`.
 fn just_recorded_bare(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> bool {
-    if !mailboxes
-        .reports_dir()
-        .join(format!("{name}.{BLOCK_RECORDED}"))
-        .exists()
-    {
+    if !mailboxes.marks().exists(name, BLOCK_RECORDED) {
         return false;
     }
     let Ok((entries, _)) = mailboxes.history(name) else {
@@ -272,23 +256,14 @@ fn fresh(entry: &Entry, now: SystemTime) -> bool {
 /// Whether `name` has a reason noted and not yet taken, however old: its
 /// dialog may have shown while no watch ran.
 pub fn block_noted(mailboxes: &Mailboxes, name: &str) -> bool {
-    let dir = mailboxes.reports_dir();
-    dir.join(format!("{name}.{BLOCK_REASON}")).exists()
+    mailboxes.marks().exists(name, BLOCK_REASON)
 }
 
 /// Removes `name`'s noted reason, returning it if it is under
 /// [`DIALOG_GRACE`] old at `now`.
-fn take_block_reason(dir: &Path, name: &str, now: SystemTime) -> Option<String> {
-    let path = dir.join(format!("{name}.{BLOCK_REASON}"));
-    // Moved aside before reading, so a note renamed in meanwhile isn't deleted unread.
-    let taken = dir.join(format!(
-        "{name}.{BLOCK_REASON}.taken.{}",
-        std::process::id()
-    ));
-    fs::rename(&path, &taken).ok()?;
-    let note = fs::read_to_string(&taken);
-    let _ = fs::remove_file(&taken);
-    let note: Entry = serde_json::from_str(&note.ok()?).ok()?;
+fn take_block_reason(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Option<String> {
+    let note = mailboxes.marks().take(name, BLOCK_REASON).ok()??;
+    let note: Entry = serde_json::from_str(&note).ok()?;
     if !fresh(&note, now) {
         return None;
     }
@@ -305,8 +280,7 @@ pub fn block_reason<'a>(
     name: &str,
     entries: &'a [Entry],
 ) -> Option<&'a str> {
-    let dir = mailboxes.reports_dir();
-    if !dir.join(format!("{name}.{BLOCK_RECORDED}")).exists() {
+    if !mailboxes.marks().exists(name, BLOCK_RECORDED) {
         return None;
     }
     entries.iter().rev().find_map(|e| match &e.body {
@@ -445,6 +419,7 @@ pub fn record_gone_after(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::fs;
     use std::time::Duration;
 
     use super::*;

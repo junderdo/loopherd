@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Read as _, Write};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -329,6 +329,177 @@ impl Mailboxes {
     /// which `reports` never moves.
     pub fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
         unread_wakes(&self.dir, names)
+    }
+
+    /// The small per-member files kept beside the mailboxes.
+    pub fn marks(&self) -> Marks<'_> {
+        Marks { dir: &self.dir }
+    }
+}
+
+/// Per-member marks beside the mailboxes: each `<member>.<kind>` is one
+/// file. An empty `member` names a mark of the whole store, `.<kind>`.
+pub struct Marks<'a> {
+    dir: &'a Path,
+}
+
+/// When a mark was made, told apart from one removed and made again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    inode: u64,
+    pub modified: SystemTime,
+}
+
+impl Marks<'_> {
+    fn path(&self, member: &str, kind: &str) -> PathBuf {
+        self.dir.join(format!("{member}.{kind}"))
+    }
+
+    fn create_dir(&self) -> Result<()> {
+        fs::create_dir_all(self.dir).with_context(|| format!("create {}", self.dir.display()))
+    }
+
+    /// Makes the mark unless it exists. Returns whether this call made it.
+    pub fn create_new(&self, member: &str, kind: &str) -> Result<bool> {
+        self.create_dir()?;
+        let path = self.path(member, kind);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
+        }
+    }
+
+    pub fn exists(&self, member: &str, kind: &str) -> bool {
+        self.path(member, kind).exists()
+    }
+
+    /// The mark's stamp, or `None` when there is no mark.
+    pub fn stamp(&self, member: &str, kind: &str) -> Result<Option<Stamp>> {
+        stamp(&self.path(member, kind))
+    }
+
+    /// Removes the mark; one that isn't there is already removed.
+    pub fn remove(&self, member: &str, kind: &str) -> Result<()> {
+        let path = self.path(member, kind);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Every member with a `kind` mark, and its stamp.
+    pub fn list(&self, kind: &str) -> Result<Vec<(String, Stamp)>> {
+        let entries = match fs::read_dir(self.dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+            entries => entries.with_context(|| format!("read {}", self.dir.display()))?,
+        };
+        let mut marks = vec![];
+        for entry in entries {
+            let entry = entry.with_context(|| format!("read {}", self.dir.display()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(member) = name.strip_suffix(kind).and_then(|n| n.strip_suffix('.')) else {
+                continue;
+            };
+            if let Some(stamp) = stamp(&entry.path())? {
+                marks.push((member.to_string(), stamp));
+            }
+        }
+        Ok(marks)
+    }
+
+    /// The mark's text, or `None` when there is no mark.
+    pub fn read(&self, member: &str, kind: &str) -> Result<Option<String>> {
+        let path = self.path(member, kind);
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    /// Replaces the mark's text whole, so a writer killed midway leaves the
+    /// old text.
+    pub fn write(&self, member: &str, kind: &str, text: &str) -> Result<()> {
+        self.create_dir()?;
+        // Two writers of one mark share the temporary name below.
+        let _held = self.lock(member, kind)?;
+        let new = self.path(member, &format!("{kind}.new"));
+        let path = self.path(member, kind);
+        fs::write(&new, text).with_context(|| format!("write {}", new.display()))?;
+        fs::rename(&new, &path).with_context(|| format!("write {}", path.display()))
+    }
+
+    /// Removes the mark and returns its text, or `None` when there is none.
+    /// Under [`Marks::write`]'s lock, so a text written meanwhile isn't
+    /// removed unread.
+    pub fn take(&self, member: &str, kind: &str) -> Result<Option<String>> {
+        if !self.exists(member, kind) {
+            return Ok(None);
+        }
+        let _held = self.lock(member, kind)?;
+        let text = self.read(member, kind)?;
+        self.remove(member, kind)?;
+        Ok(text)
+    }
+
+    fn lock(&self, member: &str, kind: &str) -> Result<Lock> {
+        let lock = self.path(member, &format!("{kind}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock)
+            .with_context(|| format!("open {}", lock.display()))?;
+        Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", lock.display()))
+    }
+
+    /// Appends each of `lines` the mark doesn't hold yet, under its lock, so
+    /// two calls never split a set of lines between them. Returns how many
+    /// it appended.
+    pub fn add_lines(&self, member: &str, kind: &str, lines: &[String]) -> Result<usize> {
+        self.create_dir()?;
+        let path = self.path(member, kind);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        let mut held = Lock::wait(file, crate::lock::BRIEF)
+            .with_context(|| format!("lock {}", path.display()))?;
+        let mut text = String::new();
+        held.read_to_string(&mut text)
+            .with_context(|| format!("read {}", path.display()))?;
+        let mut new: Vec<&str> = vec![];
+        for line in lines {
+            if !text.lines().any(|l| l == line) && !new.contains(&line.as_str()) {
+                new.push(line);
+            }
+        }
+        if !new.is_empty() {
+            // One write, so a failure usually leaves none of them added.
+            let text = new.join("\n") + "\n";
+            held.write_all(text.as_bytes())
+                .with_context(|| format!("write {}", path.display()))?;
+        }
+        Ok(new.len())
+    }
+}
+
+fn stamp(path: &Path) -> Result<Option<Stamp>> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(Stamp {
+            inode: meta.ino(),
+            modified: meta
+                .modified()
+                .with_context(|| format!("read {}'s mtime", path.display()))?,
+        })),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
     }
 }
 

@@ -743,7 +743,7 @@ fn retire(ctx: &mut Ctx, name: &str, close: bool, force: bool, sink: &mut dyn Si
         for line in ctx.guard().forget_launch(&record, false) {
             sink.out(&line);
         }
-        let warnings = crate::notify::forget_marks(mailboxes.reports_dir(), name)
+        let warnings = crate::notify::forget_marks(mailboxes, name)
             .into_iter()
             .chain(crate::usage::record_at_retire(
                 mailboxes,

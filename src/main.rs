@@ -2441,7 +2441,7 @@ fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &report
         }
     };
     let exe = broker::runnable_exe().unwrap_or_else(|_| PathBuf::from("loopherd"));
-    let sent = notify::send(&config, mailboxes.reports_dir(), waiting, &mut |launch| {
+    let sent = notify::send(&config, mailboxes, waiting, &mut |launch| {
         let sender = match launch.sender {
             notify::Sender::Herdr => "herdr",
             notify::Sender::Command => "command",
