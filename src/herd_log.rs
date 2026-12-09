@@ -85,8 +85,9 @@ impl std::error::Error for LogError {}
 /// Each herd's log on one authority. A herd's log exists from its first append.
 pub trait HerdLog: Send + Sync {
     /// Appends `body` as `herd`'s next event, unless `write_id` was applied
-    /// to `herd` before: then the same body is a [`Appended::Duplicate`] and
-    /// a different one is [`LogError::WriteIdReused`].
+    /// to `herd` before: then the same body (equal JSON values, any key
+    /// order) is a [`Appended::Duplicate`] and a different one is
+    /// [`LogError::WriteIdReused`].
     fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError>;
     /// `herd`'s events after `cursor`, in order; cursor 0 reads from the start.
     fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError>;
@@ -260,18 +261,49 @@ pub mod conformance {
     }
 
     pub fn racing_retries_of_one_write_apply_once(make: Make) {
+        let (rounds, tries) = (1000, 8);
         let log = new(make);
-        let outcomes: Vec<_> = std::thread::scope(|scope| {
-            let tries: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| log.append("alpha", "w1", json!("once"))))
+        let start = std::sync::Barrier::new(tries);
+        let outcomes: Vec<Vec<_>> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..tries)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (1..=rounds)
+                            .map(|round| {
+                                start.wait();
+                                log.append("alpha", &format!("w{round}"), json!(round))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
                 .collect();
-            tries.into_iter().map(|t| t.join().unwrap()).collect()
+            racers.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        let new = outcomes.iter().filter(|o| **o == Ok(Appended::New(1)));
-        assert_eq!(new.count(), 1, "{outcomes:?}");
-        let duplicate = Ok(Appended::Duplicate(1));
-        assert_eq!(outcomes.iter().filter(|o| **o == duplicate).count(), 7);
-        assert_eq!(log.snapshot("alpha").unwrap().state, json!(["once"]));
+        for round in 1..=rounds {
+            let seq = round as u64;
+            let of_round: Vec<_> = outcomes.iter().map(|o| &o[round - 1]).collect();
+            let new = of_round.iter().filter(|o| ***o == Ok(Appended::New(seq)));
+            assert_eq!(new.count(), 1, "w{round}: {of_round:?}");
+            let duplicate = Ok(Appended::Duplicate(seq));
+            let duplicates = of_round.iter().filter(|o| ***o == duplicate).count();
+            assert_eq!(duplicates, tries - 1, "w{round}: {of_round:?}");
+        }
+        let state = log.snapshot("alpha").unwrap().state;
+        assert_eq!(state, json!((1..=rounds).collect::<Vec<_>>()));
+    }
+
+    pub fn a_retry_with_its_object_keys_reordered_is_a_duplicate(make: Make) {
+        let log = new(make);
+        let body: Value = serde_json::from_str(r#"{"kind": "say", "to": "lh-1"}"#).unwrap();
+        append(&*log, "alpha", "w1", body);
+        let reordered: Value = serde_json::from_str(r#"{"to": "lh-1", "kind": "say"}"#).unwrap();
+        assert_eq!(
+            log.append("alpha", "w1", reordered),
+            Ok(Appended::Duplicate(1))
+        );
+        assert_eq!(seqs(&log.read_after("alpha", 0).unwrap()), [1]);
+        let state = log.snapshot("alpha").unwrap().state;
+        assert_eq!(state, json!([{"kind": "say", "to": "lh-1"}]));
     }
 
     pub fn a_write_id_reused_with_another_body_is_refused(make: Make) {
@@ -398,6 +430,7 @@ macro_rules! herd_log_conformance {
             a_repeated_write_id_applies_once,
             a_write_id_reused_with_another_body_is_refused,
             racing_retries_of_one_write_apply_once,
+            a_retry_with_its_object_keys_reordered_is_a_duplicate,
             write_ids_are_per_herd,
             a_snapshot_is_the_fold_of_every_event_up_to_its_cursor,
             following_a_snapshot_misses_and_repeats_nothing,

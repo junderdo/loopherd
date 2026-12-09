@@ -232,6 +232,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D223](decisions/D223.md) | The authority wire contract is `docs/protocol.md`, pinned by a `HerdLog` trait beside `Authority` (append with a per-herd write ID applied at most once, read after a cursor, snapshot by an injected fold over opaque bodies) and a conformance macro every placement runs; whether the log is also embedded's source of truth is open (LH-729). |
 | [D224](decisions/D224.md) | The permission hook notes its reason in `<member>.block-reason` instead of appending `blocked`; the entry herdr's sighting records (a watch also records a member blocked at its first poll with a note of any age) takes a note under 15s old, a note after a bare sighting is appended, so a request no dialog follows wakes and notifies nothing, the marks lose D218's grace, and a second block is notified with its own reason. Amends D218 (LH-790). |
 | [D225](decisions/D225.md) | Amends D222. A shepherd `s` started whose prompt is refused keeps its pane unprompted, with or without a dialog first; an unprompted start that was resuming tells the human to paste `continue as the loopherd shepherd from <handoff path>`, not to run `loopherd --skill` (LH-799). |
+| [D226](decisions/D226.md) | Amends D223. Pairing codes are 16 Crockford base32 characters (80 bits), no attempt cap; write IDs starting with `authority:` are the authority's own; "same body" is JSON value equality with key order ignored (LH-815). |
 
 ## Emerging model
 
