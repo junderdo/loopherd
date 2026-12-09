@@ -324,13 +324,15 @@ fn session_started(
 /// [`NewResume::undo`] gives back when the start fails.
 pub struct NewResume {
     pub prompt: String,
+    /// Where [`NewResume::undo`] puts the handoff back.
+    pub handoff: PathBuf,
 }
 
 impl NewResume {
     /// Moves the handoff back from `shepherd.prev.md` and unmarks the record.
     fn undo(self, state: &Path) -> Result<()> {
         let _lock = lock(state)?;
-        let handoff = handoff_path(state);
+        let handoff = self.handoff;
         let read = handoff::prev(state, context::SHEPHERD);
         fs::rename(&read, &handoff)
             .with_context(|| format!("move {} to {}", read.display(), handoff.display()))?;
@@ -368,7 +370,10 @@ fn new_shepherd_resume(state: &Path, socket: Option<&Path>) -> Result<Option<New
     record.used = true;
     write(state, &record)?;
     let prompt = resume_from_moved_handoff(state, written)?;
-    Ok(Some(NewResume { prompt }))
+    Ok(Some(NewResume {
+        prompt,
+        handoff: handoff_path(state),
+    }))
 }
 
 /// Moves the handoff to `shepherd.prev.md` and returns the context that
