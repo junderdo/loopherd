@@ -55,6 +55,10 @@ pub const DEFAULT_BRANCH: &str = "\
 The branch workers cut their branches from and open pull requests against.
 Change it only when origin's default isn't where work merges.";
 
+pub const MERGE_METHOD: &str = "\
+How the lead's merge line merges a PR: squash makes one commit on the default
+branch per PR, merge keeps the PR's commits under a merge commit.";
+
 pub const GROOM: &str = "\
 A groomer triages unready tasks when the herd runs low, for you to approve.
 Say no if you keep the backlog ready yourself.";
@@ -102,6 +106,7 @@ mod tests {
             CONTEXT_LIMIT,
             GH_ACCOUNT,
             DEFAULT_BRANCH,
+            MERGE_METHOD,
             GROOM,
             WAYFINDING,
             GRILL_BATCH,

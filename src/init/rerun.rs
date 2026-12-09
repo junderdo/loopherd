@@ -11,9 +11,9 @@ use anyhow::{Result, bail};
 use toml_edit::{DocumentMut, Item, value};
 
 use super::{
-    GitHub, Herd, Limit, MergeGuard, Paths, Recorded, Request, account, ask, ask_context_limit,
-    ask_max, checks, explain, herd, lead_defaults, merge_guard, parse_branch, rendered,
-    switch_lines, tracker, write_new,
+    GitHub, Herd, Limit, MergeGuard, MergeMethod, Paths, Recorded, Request, account, ask,
+    ask_context_limit, ask_max, checks, explain, gh, herd, lead_defaults, merge_guard,
+    merge_method, parse_branch, rendered, switch_lines, tracker, write_new,
 };
 use crate::line_ending::LineEnding;
 
@@ -120,6 +120,8 @@ fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<H
         lead: recorded.lead,
         switches: switch_lines(&defaults),
         merge_guard: herd::merge_guard(paths, name).ok().flatten(),
+        // Only a lead prompt names it, and a re-run adding one reads it then.
+        merge_method: MergeMethod::Squash,
         context_limit: recorded.context_limit,
         config_limit: String::new(),
         docs: vec![],
@@ -282,11 +284,23 @@ impl Rerun<'_> {
                  and its merged check names none"
             );
         }
+        let merge_method = match &base.github {
+            Some(github) => {
+                let token = gh(None, &["auth", "token", "--user", &github.account])?;
+                let github = GitHub {
+                    token: token.trim().to_string(),
+                    ..github.clone()
+                };
+                merge_method(&github, self.ask)?
+            }
+            None => MergeMethod::Squash,
+        };
         // Added with hook, whose [lead] table is the only text it adds;
         // credentials is then its own change.
         let led = Herd {
             lead: true,
             merge_guard: guard.map(|_| MergeGuard::Hook),
+            merge_method,
             ..base.clone()
         };
         let (with_lead, without_lead) = (
