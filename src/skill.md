@@ -736,7 +736,8 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   since its start). It
   removes the member's worktree, any leftover at the path the new member
   spawns into, its local branch and its branch on origin, so the new member
-  starts afresh; when they hold commits not on the base (pushed or not) it
+  starts afresh; when they hold changes not all in the base (pushed or not,
+  a squash merge counts as in) it
   refuses until you pass `--keep-branch` (the new member continues from
   them) or `--drop-branch` (deleted; the lines printed name each head sha).
   It never removes uncommitted changes, a locked worktree, the main

@@ -202,11 +202,11 @@ pub fn remove_if_gone(repo: &Path, path: &Path) -> Result<Option<Gone>> {
 /// What [`plan_clear`] does with a branch, and worktrees, a member leaves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fate {
-    /// Remove them, unless they hold commits not on the base.
+    /// Remove them, unless they hold changes not all in the base.
     Clear,
     /// Leave them for the next member to start from.
     Keep,
-    /// Remove them even with commits not on the base.
+    /// Remove them even with changes not all in the base.
     Drop,
 }
 
@@ -446,7 +446,7 @@ pub fn plan_clear(
             .parse()
             .context("git rev-list --count")
     };
-    let ahead = if heads.is_empty() {
+    let ahead = if all_in(repo, &heads, &base)? {
         0
     } else {
         count(&[&base])?
@@ -495,11 +495,107 @@ fn remote_branch_head(repo: &Path, branch: &str) -> Result<Option<String>> {
     ))
 }
 
-/// Why `branch` at `head` isn't merged into origin's default branch, if it isn't.
+/// Why `branch` at `head` isn't merged into origin's default branch, by merge or
+/// squash, if it isn't.
 fn unmerged(repo: &Path, branch: &str, head: &str) -> Result<Option<String>> {
     fetch(repo)?;
     let base = default_branch(repo)?;
-    Ok((!is_ancestor(repo, head, &base)?).then(|| format!("{branch} is not merged into {base}")))
+    Ok(
+        (!all_in(repo, &[head], &base)?)
+            .then(|| format!("{branch}'s changes aren't all in {base}")),
+    )
+}
+
+/// Whether every change each of `heads` makes is already in `base`: the head
+/// is an ancestor of it, or merging it into `base` leaves `base`'s tree, as
+/// after a squash merge.
+fn all_in(repo: &Path, heads: &[&str], base: &str) -> Result<bool> {
+    let base_tree = git(repo, &["rev-parse", &format!("{base}^{{tree}}")])?;
+    for head in heads {
+        if is_ancestor(repo, head, base)? {
+            continue;
+        }
+        let Some(fork) = merge_base(repo, base, head)? else {
+            return Ok(false);
+        };
+        let out = git_command(repo, repo)?
+            .args([
+                "-c",
+                "merge.renormalize=false",
+                "merge-tree",
+                "--write-tree",
+            ])
+            .args([base, head])
+            .output()
+            .context("run git")?;
+        let merged_tree = String::from_utf8_lossy(&out.stdout);
+        match out.status.code() {
+            Some(0) if merged_tree.lines().next() == base_tree.lines().next() => {}
+            Some(0 | 1) => return Ok(false),
+            _ => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let old_git = if stderr.contains("write-tree") {
+                    " (needs git 2.38 or later)"
+                } else {
+                    ""
+                };
+                bail!(
+                    "git merge-tree --write-tree {base} {head}{old_git}: {}",
+                    stderr.trim()
+                )
+            }
+        }
+        if !driven_paths_match(repo, &fork, base, head)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
+    let out = git_command(repo, repo)?
+        .args(["merge-base", a, b])
+        .output()
+        .context("run git")?;
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().into())),
+        Some(1) => Ok(None),
+        _ => bail!(
+            "git merge-base {a} {b}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// Whether each path `head` changed since `fork` that has a `merge` attribute
+/// is the same in `base`: a merge driver such as "keep ours" can drop the
+/// head's side and still yield `base`'s tree.
+fn driven_paths_match(repo: &Path, fork: &str, base: &str, head: &str) -> Result<bool> {
+    let changed = git(
+        repo,
+        &["diff", "--name-only", "-z", "--no-renames", fork, head],
+    )?;
+    let paths: Vec<&str> = changed.split('\0').filter(|p| !p.is_empty()).collect();
+    if paths.is_empty() {
+        return Ok(true);
+    }
+    let mut args = vec!["check-attr", "-z", "merge", "--"];
+    args.extend(&paths);
+    let attrs = git(repo, &args)?;
+    let fields: Vec<&str> = attrs.split('\0').collect();
+    let driven: Vec<&str> = fields
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|[_, _, value]| *value != "unspecified")
+        .map(|[path, _, _]| *path)
+        .collect();
+    if driven.is_empty() {
+        return Ok(true);
+    }
+    let mut args = vec!["--literal-pathspecs", "diff", "--quiet", base, head, "--"];
+    args.extend(&driven);
+    Ok(git(repo, &args).is_ok())
 }
 
 fn delete_branch(repo: &Path, branch: &str, head: &str) -> Result<()> {
@@ -1719,6 +1815,39 @@ pub mod testing {
         run(&other, &["push", "--quiet", "origin", &refspec]);
     }
 
+    /// Merges origin's `branch` into its `main` from a separate clone, as a
+    /// forge's `--squash` or `--no-ff` merge would.
+    pub fn land_on_origin(root: &Path, branch: &str, how: &str) {
+        let other = root.join("landing-clone");
+        if !other.exists() {
+            let origin = root.join("origin.git");
+            run(root, &["clone", "--quiet", path(&origin), path(&other)]);
+        }
+        run(&other, &["fetch", "--quiet", "origin"]);
+        run(
+            &other,
+            &["checkout", "--quiet", "-B", "main", "origin/main"],
+        );
+        let theirs = format!("origin/{branch}");
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let merge = [&id[..], &["merge", "--quiet", how, &theirs]].concat();
+        run(&other, &merge);
+        if how == "--squash" {
+            run(
+                &other,
+                &[&id[..], &["commit", "--quiet", "-m", "squash"]].concat(),
+            );
+        }
+        run(&other, &["push", "--quiet", "origin", "main"]);
+    }
+
+    /// Writes `content` to `file` in `dir` and commits it.
+    pub fn commit_file(dir: &Path, file: &str, content: &str) {
+        std::fs::write(dir.join(file), content).unwrap();
+        run(dir, &["add", file]);
+        commit(dir, &format!("write {file}"));
+    }
+
     pub fn has_branch(repo: &Path, branch: &str) -> bool {
         let name = format!("refs/heads/{branch}");
         git(repo, &["show-ref", "--verify", "--quiet", &name]).is_ok()
@@ -1858,7 +1987,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
-        commit(&wt, "unpushed");
+        commit_file(&wt, "f", "unpushed");
 
         let kept = clear(&repo, None, Fate::Clear);
 
@@ -2311,7 +2440,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
         let wt = ensure_detached_worktree(&repo, "lead-x").unwrap();
-        commit(&wt, "detached work");
+        commit_file(&wt, "f", "detached work");
 
         let cleared = plan_clear(&repo, Some(&wt), None, Fate::Clear, &nobody).unwrap();
 
@@ -2348,7 +2477,7 @@ mod tests {
     /// A `feat/x` pushed with one commit not on the base, then removed locally.
     fn pushed_only(root: &Path, repo: &Path) -> String {
         let wt = ensure_worktree(repo, "feat/x").unwrap();
-        commit(&wt, "pushed");
+        commit_file(&wt, "f", "pushed");
         push_head(&wt, "feat/x");
         let pushed = head(&wt);
         git_in(repo, &["worktree", "remove", path_str(&wt)]);
@@ -2472,9 +2601,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
-        commit(&wt, "saved elsewhere");
+        commit_file(&wt, "f", "saved elsewhere");
         push_head(&wt, "backup");
-        commit(&wt, "only here");
+        commit_file(&wt, "g", "only here");
 
         let cleared = clear(&repo, None, Fate::Drop);
 
@@ -3664,6 +3793,149 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ensure_worktree(&repo, "feat/x").unwrap(), elsewhere);
+    }
+
+    /// A worktree on `feat/x` with two commits to `f`, pushed and landed on
+    /// origin's `main` by `how`.
+    fn landed(root: &Path, repo: &Path, how: &str) -> PathBuf {
+        let wt = ensure_worktree(repo, "feat/x").unwrap();
+        commit_file(&wt, "f", "one\n");
+        commit_file(&wt, "f", "one\ntwo\n");
+        push_head(&wt, "feat/x");
+        land_on_origin(root, "feat/x", how);
+        wt
+    }
+
+    #[test]
+    fn a_squash_merged_or_merge_committed_worktree_is_removed_with_its_branch() {
+        for how in ["--squash", "--no-ff"] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = landed(root.path(), &repo, how);
+
+            assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+            assert!(!wt.exists(), "{how}");
+            assert!(!has_branch(&repo, "feat/x"), "{how}");
+        }
+    }
+
+    #[test]
+    fn a_squash_merged_worktree_with_a_later_commit_is_kept_as_not_all_in_main() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = landed(root.path(), &repo, "--squash");
+        commit_file(&wt, "g", "after the squash\n");
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
+        );
+        assert!(has_branch(&repo, "feat/x"));
+    }
+
+    #[test]
+    fn a_squash_merged_worktree_whose_lines_main_changed_since_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = landed(root.path(), &repo, "--squash");
+        let next = ensure_worktree(&repo, "feat/next").unwrap();
+        commit_file(&next, "f", "one\nchanged\n");
+        push_head(&next, "feat/next");
+        merge_on_origin(root.path(), "feat/next");
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
+        );
+        assert!(has_branch(&repo, "feat/x"));
+    }
+
+    #[test]
+    fn a_worktree_whose_change_a_keep_ours_merge_driver_would_discard_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = landed(root.path(), &repo, "--squash");
+        commit_file(&wt, "f", "one\ntwo\nmine\n");
+        std::fs::write(repo.join(".git/info/attributes"), "f merge=ours\n").unwrap();
+        git_in(&repo, &["config", "merge.ours.driver", "true"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
+        );
+        assert!(has_branch(&repo, "feat/x"));
+    }
+
+    #[test]
+    fn a_worktree_with_no_history_in_common_with_main_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        git_in(&wt, &["checkout", "--quiet", "--orphan", "feat/x2"]);
+        commit_file(&wt, "f", "unrelated\n");
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x2's changes aren't all in origin/main".into())
+        );
+        assert!(has_branch(&repo, "feat/x2"));
+    }
+
+    #[test]
+    fn a_squash_merged_worktree_whose_dir_is_gone_has_its_branch_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = landed(root.path(), &repo, "--squash");
+        std::fs::remove_dir_all(&wt).unwrap();
+
+        assert_eq!(
+            remove_if_gone(&repo, &wt).unwrap(),
+            Some(Gone::Removed { kept_branch: None })
+        );
+        assert!(!has_branch(&repo, "feat/x"));
+    }
+
+    #[test]
+    fn a_squash_merged_branch_is_cleared_locally_and_on_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = landed(root.path(), &repo, "--squash");
+
+        let cleared = clear(&repo, None, Fate::Clear);
+
+        assert!(
+            matches!(
+                &cleared,
+                Plan::Clear(Clearing {
+                    remote: Some(_),
+                    dropped: 0,
+                    ..
+                })
+            ),
+            "{cleared:?}"
+        );
+        assert!(!wt.exists());
+        assert!(!has_branch(&repo, "feat/x"));
+        assert!(!on_origin(root.path(), "feat/x"));
+    }
+
+    #[test]
+    fn a_squash_merged_branch_pushed_on_after_the_squash_is_not_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = landed(root.path(), &repo, "--squash");
+        commit_file(&wt, "g", "after the squash\n");
+        push_head(&wt, "feat/x");
+
+        assert_eq!(
+            clear(&repo, None, Fate::Clear),
+            Plan::Ahead {
+                count: 3,
+                base: "origin/main".into()
+            }
+        );
+        assert!(wt.exists());
+        assert!(on_origin(root.path(), "feat/x"));
     }
 
     /// Installs a hook that moves `branch` one commit on when a fetch updates
