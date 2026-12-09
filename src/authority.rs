@@ -52,6 +52,9 @@ pub trait Locks: Sync {
     /// The lock that runs one feed's after_merge commands at a time, waited
     /// for up to `bound`; fails naming the lock and its holder past that.
     fn after_merge(&self, bound: Duration) -> Result<Held>;
+    /// The lock that runs one revive at a time, waited for up to `bound`
+    /// with a line on stderr while it waits; fails past that.
+    fn revive(&self, bound: Duration) -> Result<Held>;
 }
 
 /// A [`Locks`] lock, released when dropped.
@@ -309,7 +312,7 @@ pub struct EmbeddedAuthority {
     handoffs: FileHandoffs,
     paused: FilePaused,
     herds: Arc<FileHerds>,
-    locks: FileLocks,
+    locks: Arc<FileLocks>,
     gates: FileGates,
 }
 
@@ -332,7 +335,7 @@ impl EmbeddedAuthority {
                 Some(config) => FileHerds::new(config),
                 None => FileHerds::unplaced(),
             }),
-            locks: FileLocks::new(state),
+            locks: Arc::new(FileLocks::new(state)),
             gates: FileGates::new(state),
         }
     }
@@ -348,13 +351,14 @@ impl EmbeddedAuthority {
         self.herds.clone()
     }
 
-    /// For state not yet behind the authority, which still names its files.
-    pub fn state_dir(&self) -> &Path {
-        self.shepherd.state()
+    /// The brief locks, for a request that owns what it runs with.
+    pub fn shared_locks(&self) -> Arc<dyn Locks + Send> {
+        self.locks.clone()
     }
 
     /// The state dir, for a path printed, deleted or handed to another
-    /// process, such as a written handoff or the view's split pane. A test caps its callers.
+    /// process, such as a written handoff or the view's split pane, or kept
+    /// on this host, such as a liveness lock. A test caps its callers.
     pub fn local_paths(&self) -> &Path {
         self.shepherd.state()
     }
@@ -390,7 +394,7 @@ impl Authority for EmbeddedAuthority {
     }
 
     fn locks(&self) -> &dyn Locks {
-        &self.locks
+        &*self.locks
     }
 
     fn gates(&self) -> &dyn Gates {
@@ -663,6 +667,15 @@ impl Locks for MemLocks {
             )
         })
     }
+
+    fn revive(&self, bound: Duration) -> Result<Held> {
+        self.take("revive", bound).with_context(|| {
+            format!(
+                "another revive is still running after {}; retry once it ends",
+                humantime::format_duration(bound)
+            )
+        })
+    }
 }
 
 #[cfg(test)]
@@ -753,6 +766,10 @@ impl Locks for FreeLocks {
     }
 
     fn after_merge(&self, _: Duration) -> Result<Held> {
+        Ok(Held::new(()))
+    }
+
+    fn revive(&self, _: Duration) -> Result<Held> {
         Ok(Held::new(()))
     }
 }
@@ -875,7 +892,7 @@ impl ShepherdRecord for MemShepherd {
 }
 
 /// `$XDG_STATE_HOME/loopherd`, defaulting to `~/.local/state/loopherd`.
-pub fn state_dir_from_env() -> Result<PathBuf> {
+fn state_dir_from_env() -> Result<PathBuf> {
     let state = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => {
@@ -1484,6 +1501,22 @@ mod tests {
     }
 
     #[test]
+    fn the_revive_lock_is_a_flock_on_reports_revive_lock_that_a_second_revive_waits_out() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+
+        let _revive = authority.locks().revive(Duration::ZERO).unwrap();
+
+        let file = fs::File::open(state.path().join("reports/revive.lock")).unwrap();
+        assert!(crate::lock::Lock::try_take(file).unwrap().is_none());
+        let refused = authority.locks().revive(Duration::ZERO).unwrap_err();
+        assert!(
+            format!("{refused:#}").starts_with("another revive is still running after 0s"),
+            "{refused:#}"
+        );
+    }
+
+    #[test]
     fn a_test_s_brief_locks_are_held_in_memory_until_dropped() {
         let authority = MemAuthority::<crate::ledger::MemLedger>::default();
         let locks = authority.locks();
@@ -1515,6 +1548,17 @@ mod tests {
         ("doctor.rs", "state_checks"),
         // The mailbox and handoff files herd remove deletes and prints.
         ("main.rs", "run_herd"),
+        // The view panes revive reopens, each pinned to this state dir.
+        ("main.rs", "run_revive"),
+        // Restart claims, liveness locks kept on this host.
+        ("main.rs", "arm_shepherd"),
+        ("main.rs", "run_restart_wait"),
+        ("main.rs", "run_prompt_hook"),
+        // Which sessions were asked to hand off, noted on this host.
+        ("main.rs", "run_watch"),
+        // `Paths.state`: the sandbox rules, the broker's request dirs and
+        // the broker's restart claims.
+        ("herd.rs", "from_env"),
         // Its definition.
         ("authority.rs", "local_paths"),
     ];
@@ -1536,6 +1580,143 @@ mod tests {
             ));
         }
         assert_eq!(strays, Vec::<String>::new());
+    }
+
+    /// Text naming the state dir or a file in it.
+    const STATE_PATHS: &[&str] = &[
+        "state_dir",
+        "\"ledger.json\"",
+        "\"shepherd.json\"",
+        "\"reports/",
+        "join(\"reports\")",
+        "\"handoffs/",
+        "join(\"handoffs\")",
+        "\"paused/",
+        "join(\"paused\")",
+        "\"locks/",
+        "join(\"locks\")",
+        "\"gates/",
+        "join(\"gates\")",
+        "join(\"restarts\")",
+        "join(\"views\")",
+        "\"handoff-asked\"",
+        "\"limit-noted\"",
+        "\"window-noted\"",
+        "\"feed.lock\"",
+        // The stores' own path helpers and constructors.
+        "pause::dir_in(",
+        "brief_lock::dir_in(",
+        "local::dir(",
+        "handoff::dir(",
+        "FileLedger::new(",
+        "FileShepherd::new(",
+        "FileHandoffs::new(",
+        "FilePaused::new(",
+        "FileLocks::new(",
+        "FileGates::new(",
+        "Mailboxes::in_state(",
+        // `Paths.state`, filled from `local_paths()`.
+        "paths.state",
+    ];
+
+    /// Modules that may name state paths: the embedded authority's stores,
+    /// and the OS sandbox rules, which name the files under `Paths.state`
+    /// that a sandboxed process may or may not touch.
+    const STATE_PATH_MODULES: &[&str] = &[
+        "authority.rs",
+        "brief_lock.rs",
+        "gate_runs.rs",
+        "handoff.rs",
+        "ledger.rs",
+        "pause.rs",
+        "report.rs",
+        "shepherd_resume.rs",
+        "sandbox.rs",
+        "worker_sandbox.rs",
+    ];
+
+    /// Functions elsewhere that may, each for the reason given. Each takes
+    /// its state dir from a `local_paths()` caller.
+    const STATE_PATH_CALLERS: &[(&str, &str)] = &[
+        // A test's `Paths`, whose state dir is a temp dir.
+        ("herd.rs", "state_dir"),
+        // Restart claims, liveness locks kept on this host.
+        ("restart.rs", "adopt_claim"),
+        ("restart.rs", "take"),
+        // The view panes open on this host, for revive to reopen.
+        ("view_pane/restore.rs", "dir"),
+        // Which of this host's Claude sessions were asked to hand off or
+        // told of a limit, so each is told once.
+        ("context.rs", "ask"),
+        ("context.rs", "note_failed_limit"),
+        ("context.rs", "note_unknown_model"),
+        ("context.rs", "shepherd_handoff"),
+        // The mailbox paths that `local_paths()` callers print, delete or hand on.
+        ("doctor.rs", "state_checks"),
+        ("main.rs", "run_herd"),
+        ("main.rs", "run_view"),
+        // The broker's restart claims and the request dirs its lead's
+        // sandboxed process opens.
+        ("broker.rs", "carry_out"),
+        ("broker.rs", "restart"),
+        ("broker.rs", "serve"),
+        // `Paths` filling its dirs from `local_paths()`, and the locks dir a
+        // sandboxed lead is denied.
+        ("herd.rs", "from_env"),
+        ("herd.rs", "locks_dir"),
+        // A test's `Paths`, under a temp dir.
+        ("herd.rs", "under"),
+        ("herd.rs", "locks"),
+    ];
+
+    #[test]
+    fn only_the_embedded_stores_and_the_sandbox_rules_name_state_paths() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut strays = vec![];
+        for path in rust_files(&src) {
+            let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
+            if !STATE_PATH_MODULES.contains(&file) {
+                strays.extend(state_path_strays(file, &fs::read_to_string(&path).unwrap()));
+            }
+        }
+        assert_eq!(strays, Vec::<String>::new());
+    }
+
+    fn state_path_strays(file: &str, text: &str) -> Vec<String> {
+        let mut strays = vec![];
+        let mut function = "";
+        for line in text.lines() {
+            if line.trim_start().ends_with("mod tests {") {
+                break;
+            }
+            let code = line.split_once("//").map_or(line, |(code, _)| code);
+            if let Some(name) = function_named(code) {
+                function = name;
+            }
+            let allowed = STATE_PATH_CALLERS
+                .iter()
+                .any(|&(f, func)| f == file && func == function);
+            if !line.trim_start().starts_with("//")
+                && STATE_PATHS.iter().any(|name| line.contains(name))
+                && !allowed
+            {
+                strays.push(format!("{file}: {function}: {}", line.trim()));
+            }
+        }
+        strays
+    }
+
+    #[test]
+    fn the_state_path_check_catches_a_new_join_onto_the_state_dir() {
+        let text = "fn run_other(paths: &Paths) {\n    let ledger = paths.state.join(\"ledger.json\");\n    let pauses = paths.state.join(\"paused\");\n}\n";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            [
+                "main.rs: run_other: let ledger = paths.state.join(\"ledger.json\");",
+                "main.rs: run_other: let pauses = paths.state.join(\"paused\");",
+            ]
+        );
     }
 
     fn local_paths_strays(file: &str, text: &str) -> Vec<String> {

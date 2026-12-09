@@ -1394,7 +1394,7 @@ fn run_revive(
         }
     };
     if let Some(socket) = startup.as_deref().filter(|_| !dry_run) {
-        reopen_views(authority.state_dir(), socket);
+        reopen_views(authority.local_paths(), socket);
     }
     let req = ReviveRequest {
         name,
@@ -1404,6 +1404,7 @@ fn run_revive(
         start_timeout: Duration::from_secs(60),
         mailboxes: authority.mailboxes().clone(),
         lock_timeout: Duration::from_secs(600),
+        locks: authority.shared_locks(),
         server: startup.is_some().then(std::os::unix::process::parent_id),
         startup,
         paths: Paths::from_env()?,
@@ -1922,7 +1923,7 @@ fn arm_shepherd(
     let mailboxes = authority.mailboxes();
     let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
     shepherd_restart::arm(
-        authority.state_dir(),
+        authority.local_paths(),
         authority.shepherd(),
         place,
         &switches,
@@ -2082,7 +2083,8 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         .and_then(|v| v.parse::<i32>().ok())
         .context("restart-wait runs only from `loopherd restart --self`, which holds its claim")?;
     let mut authority = authority?;
-    let state = authority.state_dir().to_path_buf();
+    // Restart claims are liveness locks, kept on this host.
+    let state = authority.local_paths().to_path_buf();
     let mailboxes = authority.mailboxes().clone();
     // A second handle, since the ledger is borrowed mutably below.
     let handoffs = authority.clone();
@@ -2122,7 +2124,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
 }
 
 fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> Result<i32> {
-    let state = authority.state_dir();
+    let state = authority.local_paths();
     let mailboxes = authority.mailboxes();
     let config_file = Paths::from_env().map(|p| p.herds.with_file_name("config.toml"));
     let mut notify = |text: &str| match &config_file {
@@ -2378,7 +2380,8 @@ fn run_watch(
         merges: None,
         pane_label: false,
     };
-    let state = authority.state_dir().to_path_buf();
+    // Which sessions were asked to hand off is noted on this host.
+    let state = authority.local_paths().to_path_buf();
     let handoff = || shepherd_handoff(&herd_paths, &state);
     let config = herd_paths.herds.with_file_name("config.toml");
     let mailboxes = authority.mailboxes();
@@ -2536,9 +2539,9 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     };
     let mut authority = authority?;
     let mailboxes = authority.mailboxes().clone();
-    let state = authority.state_dir().to_path_buf();
     // The ask names where the member writes its handoff.
     let local = authority.local_paths().to_path_buf();
+    let state = local.clone();
     let handoffs = authority.clone();
     if let Some(place) = shepherd_here(authority.shepherd(), Some(pane.id))
         && let Err(e) =
@@ -2751,7 +2754,8 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         .context("read hook input")?;
     let authority = authority?;
     let ledger = authority.ledger();
-    let state = authority.state_dir().to_path_buf();
+    // The shepherd's restart claim is a liveness lock, kept on this host.
+    let state = authority.local_paths().to_path_buf();
     if let Some(place) = shepherd_here(authority.shepherd(), Some(&pane)) {
         let mailboxes = authority.mailboxes();
         let mut notify = |text: &str| match Paths::from_env() {

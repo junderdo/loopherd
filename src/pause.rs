@@ -151,11 +151,6 @@ impl Pauses<'static> {
     }
 }
 
-/// `$XDG_STATE_HOME/loopherd/paused`, beside the ledger.
-pub fn dir() -> Result<PathBuf> {
-    Ok(dir_in(&crate::authority::state_dir_from_env()?))
-}
-
 /// A state dir's `paused/`.
 pub fn dir_in(state: &Path) -> PathBuf {
     state.join("paused")
@@ -346,7 +341,7 @@ pub fn resume(
             Some(lead) => {
                 let name = &lead.name;
                 let forgot = crate::watch::forget_claimable(mailboxes, name);
-                let step = match crate::watch::lead_watch_running(mailboxes.reports_dir(), name) {
+                let step = match mailboxes.watch_locks().running(name) {
                     Ok(true) => {
                         format!("resumed {herd}; {name}'s watch sees claimable tasks within 60s")
                     }
