@@ -1675,7 +1675,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Body::report(Kind::Question, "which DB?"),
         );
         assert!(lead_row("2026-11-24T23:40:00Z").contains("  idle  "));
-        crate::awaiting::mark(m, "w1:plead-prs", "lead-prs").unwrap();
+        crate::awaiting::mark(&Mailboxes::at(m), "w1:plead-prs", "lead-prs").unwrap();
 
         let row = lead_row("2026-11-24T23:40:00Z");
         assert!(row.contains("  idle, gate waiting 18m  "), "{row}");
@@ -1690,7 +1690,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             "2026-11-24T23:50:00Z",
             Body::report(Kind::Question, "which DB?"),
         );
-        crate::awaiting::mark(m, "w1:plead-prs", "lead-prs").unwrap();
+        crate::awaiting::mark(&Mailboxes::at(m), "w1:plead-prs", "lead-prs").unwrap();
         assert!(lead_row("2026-11-25T00:02:00Z").contains("  idle, question waiting 12m  "));
         post(m, "lead-prs", "2026-11-25T00:03:00Z", Body::Answered {});
         assert!(lead_row("2026-11-25T00:10:00Z").contains("  idle  "));

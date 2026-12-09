@@ -10,7 +10,7 @@ use std::io::{ErrorKind, Read as _, Write};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -274,8 +274,7 @@ impl Mailboxes {
         }
     }
 
-    /// The directory, for the sidecar marks and locks kept beside the
-    /// mailboxes until they move behind this store.
+    /// The directory, for the host-local locks kept beside the mailboxes.
     pub fn reports_dir(&self) -> &Path {
         &self.dir
     }
@@ -423,13 +422,7 @@ impl Marks<'_> {
     /// Replaces the mark's text whole, so a writer killed midway leaves the
     /// old text.
     pub fn write(&self, member: &str, kind: &str, text: &str) -> Result<()> {
-        self.create_dir()?;
-        // Two writers of one mark share the temporary name below.
-        let _held = self.lock(member, kind)?;
-        let new = self.path(member, &format!("{kind}.new"));
-        let path = self.path(member, kind);
-        fs::write(&new, text).with_context(|| format!("write {}", new.display()))?;
-        fs::rename(&new, &path).with_context(|| format!("write {}", path.display()))
+        self.hold(member, kind, crate::lock::BRIEF)?.write(text)
     }
 
     /// Removes the mark and returns its text, or `None` when there is none.
@@ -439,21 +432,71 @@ impl Marks<'_> {
         if !self.exists(member, kind) {
             return Ok(None);
         }
-        let _held = self.lock(member, kind)?;
-        let text = self.read(member, kind)?;
-        self.remove(member, kind)?;
+        let held = self.hold(member, kind, crate::lock::BRIEF)?;
+        let text = held.read()?;
+        held.remove()?;
         Ok(text)
     }
 
-    fn lock(&self, member: &str, kind: &str) -> Result<Lock> {
+    /// Takes the mark's lock, `<member>.<kind>.lock`, within `wait`, for a
+    /// read and change that no other holder interleaves with.
+    pub fn hold(&self, member: &str, kind: &str, wait: Duration) -> Result<Held> {
+        self.create_dir()?;
         let lock = self.path(member, &format!("{kind}.lock"));
-        let file = OpenOptions::new()
+        let given_up = Instant::now() + wait;
+        let lock = loop {
+            let file = open_regular(&lock)?;
+            if let Some(held) =
+                Lock::try_take(file).with_context(|| format!("lock {}", lock.display()))?
+            {
+                break held;
+            }
+            if Instant::now() >= given_up {
+                let holder =
+                    open_regular(&lock).map_or_else(|_| String::new(), |f| crate::lock::holder(&f));
+                bail!(
+                    "{} stayed locked for {}{holder}",
+                    lock.display(),
+                    humantime::format_duration(wait)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        Ok(Held {
+            path: self.path(member, kind),
+            new: self.path(member, &format!("{kind}.new")),
+            _lock: lock,
+        })
+    }
+
+    /// The store marks named `.<prefix><name>`, as each `name`.
+    pub fn named(&self, prefix: &str) -> Result<Vec<String>> {
+        let entries = match fs::read_dir(self.dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+            entries => entries.with_context(|| format!("read {}", self.dir.display()))?,
+        };
+        let mut names = vec![];
+        for entry in entries {
+            let entry = entry.with_context(|| format!("read {}", self.dir.display()))?;
+            let file = entry.file_name();
+            let name = (file.to_str())
+                .and_then(|n| n.strip_prefix('.')?.strip_prefix(prefix))
+                .filter(|n| !n.ends_with(".lock") && !n.ends_with(".new"));
+            names.extend(name.map(str::to_string));
+        }
+        Ok(names)
+    }
+
+    /// Appends `text`, making the mark if there is none.
+    pub fn append(&self, member: &str, kind: &str, text: &str) -> Result<()> {
+        self.create_dir()?;
+        let path = self.path(member, kind);
+        OpenOptions::new()
             .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock)
-            .with_context(|| format!("open {}", lock.display()))?;
-        Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", lock.display()))
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .with_context(|| format!("write {}", path.display()))
     }
 
     /// Appends each of `lines` the mark doesn't hold yet, under its lock, so
@@ -487,6 +530,71 @@ impl Marks<'_> {
         }
         Ok(new.len())
     }
+}
+
+/// A mark whose lock is held until this drops. Its writes refuse a link or
+/// anything but a plain file planted in their path, as a lead that can write
+/// the mailboxes directory could plant for an unsandboxed broker to write through.
+pub struct Held {
+    path: PathBuf,
+    new: PathBuf,
+    _lock: Lock,
+}
+
+impl Held {
+    /// The mark's text, or `None` when there is no mark.
+    pub fn read(&self) -> Result<Option<String>> {
+        match fs::read_to_string(&self.path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("read {}", self.path.display())),
+        }
+    }
+
+    /// Replaces the text whole, so a writer killed midway leaves the old text.
+    pub fn write(&self, text: &str) -> Result<()> {
+        let mut file = open_regular(&self.new)?;
+        file.set_len(0)
+            .and_then(|()| file.write_all(text.as_bytes()))
+            .with_context(|| format!("write {}", self.new.display()))?;
+        fs::rename(&self.new, &self.path).with_context(|| format!("write {}", self.path.display()))
+    }
+
+    /// Makes the mark if there is none, leaving any text it holds.
+    pub fn touch(&self) -> Result<()> {
+        open_regular(&self.path).map(drop)
+    }
+
+    /// Removes the mark; one that isn't there is already removed.
+    pub fn remove(&self) -> Result<()> {
+        match fs::remove_file(&self.path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", self.path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Opens or creates `path` to write, refusing a symlink, a FIFO, a hard
+/// link or anything else but a plain file.
+fn open_regular(path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !meta.is_file() || meta.nlink() > 1 {
+        bail!("{} isn't a plain file", path.display());
+    }
+    Ok(file)
 }
 
 fn stamp(path: &Path) -> Result<Option<Stamp>> {

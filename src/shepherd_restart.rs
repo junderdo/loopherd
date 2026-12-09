@@ -16,6 +16,7 @@ use crate::herdr::{AgentStatus, Herdr};
 use crate::ledger::Process;
 use crate::lock::Lock;
 use crate::pane_label;
+use crate::report::Mailboxes;
 use crate::restart;
 use crate::shepherd_resume::{Attempt, AttemptState, Place, Recorded, StopAt};
 use crate::subagent_view::{TEXT_REACHES_SUBAGENT, input_box_empty, shows_subagent_view};
@@ -158,7 +159,7 @@ pub struct Waiter<'a> {
     pub local: &'a Path,
     pub shepherd: &'a dyn ShepherdRecord,
     /// Where pane labels are marked, so the human's next prompt clears one.
-    pub mailboxes: &'a Path,
+    pub mailboxes: &'a Mailboxes,
     pub place: &'a Place,
     pub alive: &'a dyn Fn(&Process) -> bool,
     /// Reads `[shepherd] self_restart` afresh, so turning it off stops the waiter.
@@ -684,7 +685,7 @@ mod tests {
                 }
                 Ok(self.enabled.get())
             };
-            let mailboxes = self.path().join("reports");
+            let mailboxes = Mailboxes::at(&self.path().join("reports"));
             let authority = EmbeddedAuthority::at(self.path());
             let waiter = Waiter {
                 herdr: &self.herdr,
@@ -1169,7 +1170,13 @@ mod tests {
         assert!(w.herdr.label(PANE).is_some());
 
         let input = br#"{"prompt":"ok, I'll do it"}"#;
-        pane_label::prompted(&w.herdr, &w.path().join("reports"), PANE, input).unwrap();
+        pane_label::prompted(
+            &w.herdr,
+            &Mailboxes::at(&w.path().join("reports")),
+            PANE,
+            input,
+        )
+        .unwrap();
 
         assert_eq!(w.herdr.label(PANE), None);
     }
