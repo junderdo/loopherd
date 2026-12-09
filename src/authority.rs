@@ -1040,6 +1040,8 @@ mod tests {
         ("doctor.rs", "state_checks"),
         // The mailbox and handoff files herd remove deletes and prints.
         ("main.rs", "run_herd"),
+        // Its definition.
+        ("authority.rs", "local_paths"),
     ];
 
     #[test]
@@ -1053,27 +1055,33 @@ mod tests {
                 .to_str()
                 .unwrap()
                 .to_string();
-            if file == "authority.rs" {
-                continue;
-            }
-            let text = fs::read_to_string(&path).unwrap();
-            let mut function = "";
-            for line in text.lines() {
-                if line.trim_start() == "mod tests {" {
-                    break;
-                }
-                if let Some(name) = function_named(line) {
-                    function = name;
-                }
-                let allowed = LOCAL_PATHS_CALLERS
-                    .iter()
-                    .any(|&(f, func)| f == file && func == function);
-                if line.contains("local_paths(") && !allowed {
-                    strays.push(format!("{file}: {function}"));
-                }
-            }
+            strays.extend(local_paths_strays(
+                &file,
+                &fs::read_to_string(&path).unwrap(),
+            ));
         }
         assert_eq!(strays, Vec::<String>::new());
+    }
+
+    fn local_paths_strays(file: &str, text: &str) -> Vec<String> {
+        let mut strays = vec![];
+        let mut function = "";
+        for line in text.lines() {
+            if line.trim_start() == "mod tests {" {
+                break;
+            }
+            let code = line.split_once("//").map_or(line, |(code, _)| code);
+            if let Some(name) = function_named(code) {
+                function = name;
+            }
+            let allowed = LOCAL_PATHS_CALLERS
+                .iter()
+                .any(|&(f, func)| f == file && func == function);
+            if code.contains("local_paths") && !allowed {
+                strays.push(format!("{file}: {function}"));
+            }
+        }
+        strays
     }
 
     fn rust_files(dir: &Path) -> Vec<PathBuf> {
@@ -1103,5 +1111,22 @@ mod tests {
         );
         assert_eq!(function_named("    pub fn at<T>(x: T) {"), Some("at"));
         assert_eq!(function_named("let x = y.local_paths();"), None);
+    }
+
+    #[test]
+    fn the_local_paths_check_catches_a_path_form_call() {
+        let text = "fn run_other() {\n    let dirs = authorities.iter().map(EmbeddedAuthority::local_paths);\n}\n";
+
+        assert_eq!(local_paths_strays("main.rs", text), ["main.rs: run_other"]);
+    }
+
+    #[test]
+    fn a_comment_naming_an_allowed_caller_does_not_allow_a_call() {
+        let text = "fn run_other() {\n    // as fn run_view does\n    let state = authority.local_paths();\n    let again = authority.local_paths(); // as fn run_view does\n}\n";
+
+        assert_eq!(
+            local_paths_strays("main.rs", text),
+            ["main.rs: run_other", "main.rs: run_other"]
+        );
     }
 }
