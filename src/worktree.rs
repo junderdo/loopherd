@@ -567,27 +567,33 @@ fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
     }
 }
 
-/// Whether each path `head` changed since `fork` that has a `merge` attribute
-/// is the same in `base`: a merge driver such as "keep ours" can drop the
-/// head's side and still yield `base`'s tree.
+/// Whether each path either side changed since `fork` that a merge driver may
+/// merge is the same in `base` and `head`: a driver such as "keep ours" can
+/// drop the head's side, even across a rename, and still yield `base`'s tree.
 fn driven_paths_match(repo: &Path, fork: &str, base: &str, head: &str) -> Result<bool> {
-    let changed = git(
-        repo,
-        &["diff", "--name-only", "-z", "--no-renames", fork, head],
-    )?;
-    let paths: Vec<&str> = changed.split('\0').filter(|p| !p.is_empty()).collect();
+    let mut changed = String::new();
+    for side in [head, base] {
+        changed += &git(
+            repo,
+            &["diff", "--name-only", "-z", "--no-renames", fork, side],
+        )?;
+    }
+    let paths: BTreeSet<&str> = changed.split('\0').filter(|p| !p.is_empty()).collect();
     if paths.is_empty() {
         return Ok(true);
     }
+    // merge.default names a driver for exactly the paths with no merge attribute.
     let mut args = vec!["check-attr", "-z", "merge", "--"];
     args.extend(&paths);
     let attrs = git(repo, &args)?;
     let fields: Vec<&str> = attrs.split('\0').collect();
+    // merge.default picks a driver for exactly the paths with no merge attribute.
+    let default_driver = git(repo, &["config", "--get", "merge.default"]).is_ok();
     let driven: Vec<&str> = fields
         .as_chunks::<3>()
         .0
         .iter()
-        .filter(|[_, _, value]| *value != "unspecified")
+        .filter(|[_, _, value]| default_driver || *value != "unspecified")
         .map(|[path, _, _]| *path)
         .collect();
     if driven.is_empty() {
@@ -3858,6 +3864,47 @@ mod tests {
         commit_file(&wt, "f", "one\ntwo\nmine\n");
         std::fs::write(repo.join(".git/info/attributes"), "f merge=ours\n").unwrap();
         git_in(&repo, &["config", "merge.ours.driver", "true"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
+        );
+        assert!(has_branch(&repo, "feat/x"));
+    }
+
+    #[test]
+    fn a_worktree_whose_change_a_default_keep_ours_merge_driver_would_discard_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = landed(root.path(), &repo, "--squash");
+        commit_file(&wt, "f", "one\ntwo\nmine\n");
+        git_in(&repo, &["config", "merge.keep.driver", "true"]);
+        git_in(&repo, &["config", "merge.default", "keep"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
+        );
+        assert!(has_branch(&repo, "feat/x"));
+    }
+
+    #[test]
+    fn a_worktree_whose_change_main_renamed_into_a_keep_ours_path_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let seed = ensure_worktree(&repo, "feat/p").unwrap();
+        commit_file(&seed, "p", "1\n2\n3\n4\n5\n6\n7\n8\n");
+        push_head(&seed, "feat/p");
+        land_on_origin(root.path(), "feat/p", "--ff-only");
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        commit_file(&wt, "p", "1\n2\n3\n4\n5\n6\n7\n8\nheadwork\n");
+        let next = ensure_worktree(&repo, "feat/next").unwrap();
+        git_in(&next, &["mv", "p", "q"]);
+        commit_file(&next, "q", "renamed\n2\n3\n4\n5\n6\n7\n8\n");
+        push_head(&next, "feat/next");
+        land_on_origin(root.path(), "feat/next", "--ff-only");
+        std::fs::write(repo.join(".git/info/attributes"), "q merge=keep\n").unwrap();
+        git_in(&repo, &["config", "merge.keep.driver", "true"]);
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
