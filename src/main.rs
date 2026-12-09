@@ -299,7 +299,8 @@ enum Command {
     /// repeated per template within the herd; open members are listed apart,
     /// and a lead overhead line gives the lead's tokens within `--since` and
     /// `--until`; the lead gets no row. `gates`, `re-gates`, `gate time` and
-    /// `lead wait` (each `done` to the lead's next gate, PR review or merge)
+    /// `lead wait` (the first unanswered `done` to the lead's next gate, PR
+    /// review or merge)
     /// come from the gate runs the lead's broker records. To judge a template or prompt change,
     /// run it over the window before and the window after. Read-only, and
     /// marks no report read.

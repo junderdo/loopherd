@@ -700,8 +700,8 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   run retired before outcomes were recorded. The medians and maxima cover
   only `merged` runs; the summary counts the other outcomes apart, and each
   template's line does the same for its runs. `gates`, `re-gates` (a run
-  with a new head or base), `gate time` and `lead wait` (from each `done` to
-  the lead's next gate start, start of a subagent whose description names
+  with a new head or base), `gate time` and `lead wait` (from the first `done`
+  the lead hasn't acted on to its next gate start, start of a subagent whose description names
   the PR, or merge) separate lead time from worker time, from each herd's
   recorded gate runs; `-` for a run started before its herd's first (D219). `--herd`,
   `--since <date or time>` (started on or after), `--until <date or time>`
