@@ -280,7 +280,9 @@ fn status_of(
         code,
     } = read_with(herdr, ledger, Some(pauses), options, only, true, mailboxes)?;
     if let Some(mailboxes) = subagents {
-        let fallbacks = mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths));
+        let locks = mailboxes.mailboxes.watch_locks();
+        let watching = |lead: &str| locks.running(lead).unwrap_or(false);
+        let fallbacks = mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths), &watching);
         let lines = problem.into_iter().chain(fallbacks).collect::<Vec<_>>();
         problem = (!lines.is_empty()).then(|| lines.join("\n"));
         mark_waits(&mut view, mailboxes);
@@ -309,7 +311,13 @@ fn status_of(
 /// Marks each open herd member parked on a paused stop for at least its
 /// herd's `stalled_after`; the default without `paths`. Returns why each herd
 /// that has a file fell back to the default.
-fn mark_stalls(view: &mut View, mailboxes: &Subagents, paths: Option<&Paths>) -> Vec<String> {
+/// `watching` says whether a lead's watch runs; it is asked only past the threshold.
+fn mark_stalls(
+    view: &mut View,
+    mailboxes: &Subagents,
+    paths: Option<&Paths>,
+    watching: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
     let mut problems = vec![];
     for herd in &mut view.herds {
         let (after, problem) = paths.map_or((stall::DEFAULT_AFTER, None), |paths| {
@@ -326,8 +334,7 @@ fn mark_stalls(view: &mut View, mailboxes: &Subagents, paths: Option<&Paths>) ->
             else {
                 continue;
             };
-            let watching = || dir.watch_locks().running(&member.name).unwrap_or(false);
-            let stalled = stall::stalled(parked, after, member.lead, watching);
+            let stalled = stall::stalled(parked, after, member.lead, || watching(&member.name));
             member.stalled = stalled.map(|p| p.minutes());
         }
     }
@@ -2036,6 +2043,46 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         drop(watching);
         let row = lead_row();
         assert!(row.contains("  stalled 40m  "), "{row}");
+    }
+
+    #[test]
+    fn status_probes_a_leads_watch_lock_only_once_it_is_past_its_threshold() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        post(m, "lead-prs", "2026-11-21T09:00:00Z", stop_with(1));
+        let herdr =
+            herdr().with_raw_agent(agent(Some("lead-prs"), "w1:plead-prs", AgentStatus::Idle));
+        let mut ledger = ledger();
+        let mut lead = entry("lead-prs", Some("prs"), "lead-prs");
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        let store = Mailboxes::at(m);
+        let probes = std::cell::Cell::new(0);
+        let watching = |_: &str| {
+            probes.set(probes.get() + 1);
+            false
+        };
+        let lead_stalled_at = |at: &str| {
+            let mut view = read_statuses(&herdr, &ledger, Options::default())
+                .unwrap()
+                .view;
+            let subagents = Subagents {
+                mailboxes: &store,
+                now: humantime::parse_rfc3339(at).unwrap(),
+            };
+            mark_stalls(&mut view, &subagents, None, &watching);
+            let members = view.herds.into_iter().flat_map(|h| h.members);
+            members
+                .filter(|m| m.name == "lead-prs")
+                .map(|m| m.stalled)
+                .next()
+                .unwrap()
+        };
+
+        assert_eq!(lead_stalled_at("2026-11-21T09:10:00Z"), None);
+        assert_eq!(probes.get(), 0);
+        assert_eq!(lead_stalled_at("2026-11-21T09:40:00Z"), Some(40));
+        assert_eq!(probes.get(), 1);
     }
 
     #[test]

@@ -57,7 +57,12 @@ impl Herds for FileHerds {
 
     fn present(&self, herd: &str) -> Result<()> {
         let file = self.location(herd)?;
-        std::fs::metadata(&file).with_context(|| format!("read {}", file.display()))?;
+        match std::fs::metadata(&file) {
+            Err(e) if fs::symlink_metadata(&file).is_ok() => {
+                bail!("read {}: a symlink to nothing: {e}", file.display())
+            }
+            found => found.with_context(|| format!("read {}", file.display()))?,
+        };
         Ok(())
     }
 
