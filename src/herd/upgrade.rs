@@ -13,9 +13,10 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 use super::edit::edit;
 use super::files::replace;
 use super::{Paths, SwitchValues, expand_home, file_of, lead_defaults, load};
-use prompt::{Anchored, Place, Placed};
+use prompt::{Anchored, Place, Placed, PromptEdit};
 
 mod prompt;
+mod squash;
 
 /// How an upgrade runs.
 pub struct Upgrade<'a> {
@@ -92,11 +93,11 @@ enum Change {
     /// Worked out again on the file as it reads at each use.
     Prompt {
         path: PathBuf,
-        anchored: &'static Anchored,
+        edit: &'static dyn PromptEdit,
     },
 }
 
-static MIGRATIONS: [Migration; 8] = [
+static MIGRATIONS: [Migration; 9] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -152,6 +153,13 @@ static MIGRATIONS: [Migration; 8] = [
                       to it; its worker answers the grill itself and posts one batch for the human.",
         lead_reads_at_start: false,
         state: grill_batch,
+    },
+    Migration {
+        id: "squash-merge",
+        explanation: "Swaps --merge for --squash in the lead prompt's `gh pr merge` lines,\n\
+                      and adds the stack step for a squashed parent. Decline it where squash isn't allowed.",
+        lead_reads_at_start: true,
+        state: |herd| lead_prompt(herd, &squash::SquashMerge),
     },
 ];
 
@@ -339,21 +347,25 @@ const DRAINED: Anchored = Anchored {
     text: "re-arm after every exit but `{herd} drained`: on that, report done and\n   stop.",
 };
 
-/// `anchored` placed in the lead's prompt, inline or in its prompt file.
-fn lead_prompt(herd: &Herd, anchored: &'static Anchored) -> State {
+/// `edit` made in the lead's prompt, inline or in its prompt file.
+fn lead_prompt(herd: &Herd, edit: &'static dyn PromptEdit) -> State {
     let Some(lead) = herd.doc.get("lead").and_then(Item::as_table_like) else {
         return State::Current;
     };
     // How often the anchor appears; none when the quoting can't hold the change.
-    let (matches, source) = match (lead.get("prompt"), lead.get("prompt_file")) {
-        (Some(inline), _) => match inline.as_value().and_then(|v| anchored.place_in_toml(v)) {
-            None | Some(Placed::Has) => return State::Current,
-            Some(Placed::Edited(_)) => {
-                return State::Pending(Change::Herd(Box::new(|doc| place_inline(doc, anchored))));
+    let (matches, source, prompt) = match (lead.get("prompt"), lead.get("prompt_file")) {
+        (Some(inline), _) => {
+            let prompt = inline.as_str().unwrap_or_default().to_string();
+            let source = "[lead]'s prompt".to_string();
+            match inline.as_value().and_then(|v| edit.place_in_toml(v)) {
+                None | Some(Placed::Has) => return State::Current,
+                Some(Placed::Edited(_)) => {
+                    return State::Pending(Change::Herd(Box::new(|doc| place_inline(doc, edit))));
+                }
+                Some(Placed::Unplaced { matches }) => (Some(matches), source, prompt),
+                Some(Placed::Unquotable) => (None, source, prompt),
             }
-            Some(Placed::Unplaced { matches }) => (Some(matches), "[lead]'s prompt".to_string()),
-            Some(Placed::Unquotable) => (None, "[lead]'s prompt".to_string()),
-        },
+        }
         (None, Some(file)) => {
             let Some(file) = file.as_str() else {
                 return State::Current;
@@ -364,38 +376,37 @@ fn lead_prompt(herd: &Herd, anchored: &'static Anchored) -> State {
             let Ok(text) = herd.paths.definitions.read_prompt(&file) else {
                 return State::Current;
             };
-            match anchored.place(&text) {
+            let source = path.display().to_string();
+            match edit.place(&text) {
                 Placed::Has => return State::Current,
-                Placed::Edited(_) => return State::Pending(Change::Prompt { path, anchored }),
-                Placed::Unplaced { matches } => (Some(matches), path.display().to_string()),
-                Placed::Unquotable => (None, path.display().to_string()),
+                Placed::Edited(_) => return State::Pending(Change::Prompt { path, edit }),
+                Placed::Unplaced { matches } => (Some(matches), source, text),
+                Placed::Unquotable => (None, source, text),
             }
         }
         (None, None) => return State::Current,
     };
-    let anchor = anchored.anchor;
     let reason = match matches {
-        Some(0) => format!("{anchor:?} is not in {source}"),
-        Some(n) => format!("{anchor:?} appears {n} times in {source}"),
+        Some(n) => format!("{} in {source}", edit.unplaced(n)),
         None => format!("{source}'s quoting can't hold it as written"),
     };
     State::Tailored {
         reason,
-        place: format!("{source}, {}", anchored.place_name()),
-        snippet: anchored.text.to_string(),
+        place: format!("{source}, {}", edit.place_name()),
+        snippet: edit.snippet(&prompt),
     }
 }
 
-/// Places `anchored` in the inline prompt as it reads now, so a hand edit
-/// made while the offer waited is kept.
-fn place_inline(doc: &mut DocumentMut, anchored: &Anchored) {
+/// Makes `edit` in the inline prompt as it reads now, so a hand edit made
+/// while the offer waited is kept.
+fn place_inline(doc: &mut DocumentMut, edit: &dyn PromptEdit) {
     let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) else {
         return;
     };
     let placed = lead
         .get("prompt")
         .and_then(Item::as_value)
-        .and_then(|v| anchored.place_in_toml(v));
+        .and_then(|v| edit.place_in_toml(v));
     if let Some(Placed::Edited(new)) = placed {
         lead.insert("prompt", Item::Value(new));
     }
@@ -412,10 +423,10 @@ fn not_applied(out: &mut dyn Write, file: &Path, has: bool) -> Result<()> {
     Ok(())
 }
 
-/// `path` as it reads now and with `anchored` placed; none when it can't be.
-fn placed_in_file(path: &Path, anchored: &Anchored) -> Result<Option<(String, String)>> {
+/// `path` as it reads now and with `edit` made; none when it can't be.
+fn placed_in_file(path: &Path, edit: &dyn PromptEdit) -> Result<Option<(String, String)>> {
     let was = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    Ok(match anchored.place(&was) {
+    Ok(match edit.place(&was) {
         Placed::Edited(now) => Some((was, now)),
         _ => None,
     })
@@ -608,7 +619,7 @@ fn upgrade_herd(
                         change(&mut after);
                         (&file, doc.to_string(), after.to_string())
                     }
-                    Change::Prompt { path, anchored } => match placed_in_file(path, anchored)? {
+                    Change::Prompt { path, edit } => match placed_in_file(path, *edit)? {
                         Some((was, now)) => (path, was, now),
                         None => continue,
                     },
@@ -638,10 +649,10 @@ fn upgrade_herd(
                                 not_applied(out, &file, has)?;
                             }
                         }
-                        Change::Prompt { path, anchored } => {
+                        Change::Prompt { path, edit } => {
                             let was = fs::read_to_string(&path)
                                 .with_context(|| format!("read {}", path.display()))?;
-                            match anchored.place(&was) {
+                            match edit.place(&was) {
                                 Placed::Edited(now) => {
                                     backups.take(&path)?;
                                     replace(&path, &now)?;
@@ -2318,5 +2329,112 @@ merge = false # the human merges
             .filter(|n| !n.starts_with('.'))
             .collect();
         assert_eq!(names, ["h.toml"]);
+    }
+
+    /// The merge question init wrote before squash, for a lead whose token merges.
+    const MERGE_ASK: &str = "When you need the human, run `loopherd report --kind question \"<the exact\n\
+        question>\"` and end your turn. With merge off, a merge question carries the PR\n\
+        link, any PR that must merge first, and the line\n\
+        `! GH_TOKEN=$(gh auth token --user acme) gh pr merge <n> --repo acme/widgets --merge --match-head-commit <full sha>`\n\
+        for the head your reviewer verified. Single-quote that question ('...', not\n\
+        \"...\"): double quotes run the $(...) and leak the token.\n";
+    const STACK_STEP: &str = "Once a stacked PR's parent is squash-merged, `loopherd tell` the member to\n\
+        merge `origin/<default>` into the child and push, never force-push, before\n\
+        the child's gate and merge.";
+
+    /// A lead prompt opening that has every other prompt change.
+    const LEAD_OPENING: &str = "Lead {herd} to {herd} drained in {review_rounds} rounds.\n\n";
+
+    fn squashed(prompt: &str) -> String {
+        prompt.replace(" --merge ", " --squash ")
+    }
+
+    #[test]
+    fn a_yes_to_squash_merge_swaps_a_prompt_files_merge_line_and_adds_the_stack_step() {
+        let prompt = format!(
+            "{}\n{MERGE_ASK}",
+            init_lead_prompt().replace(" @MERGE_ASK@", "")
+        );
+        let (_dir, paths) = led_by_file(&prompt);
+        let printed = answered(&paths, Some("h"), "y\n", &[]);
+        assert!(
+            printed.starts_with(
+                "squash-merge — Swaps --merge for --squash in the lead prompt's `gh pr merge` lines,\n\
+                 and adds the stack step for a squashed parent. Decline it where squash isn't allowed.\n"
+            ),
+            "{printed}"
+        );
+        assert_eq!(
+            lead_prompt_text(&paths),
+            format!("{}\n{STACK_STEP}\n", squashed(&prompt))
+        );
+        assert_eq!(
+            answered(&paths, Some("h"), "", &[]),
+            "herd h is up to date\n"
+        );
+    }
+
+    #[test]
+    fn squash_merge_swaps_every_merge_line_keeping_the_rest_of_each() {
+        let admin = "the human merges from their own\nterminal: \
+                     `gh pr merge <n> --repo acme/widgets --merge --admin --match-head-commit <full sha>`.\n";
+        let prompt = format!("{LEAD_OPENING}{MERGE_ASK}\nOr {admin}");
+        let (_dir, paths) = led_by_file(&prompt);
+        answered(&paths, Some("h"), "y\n", &[]);
+        assert_eq!(
+            lead_prompt_text(&paths),
+            format!(
+                "{LEAD_OPENING}{}\n{STACK_STEP}\n\nOr {}",
+                squashed(MERGE_ASK),
+                squashed(admin)
+            )
+        );
+    }
+
+    #[test]
+    fn squash_merge_edits_an_inline_prompt_in_its_own_quoting() {
+        let line = "Ask with `gh pr merge <n> --repo acme/widgets --merge --admin --match-head-commit <sha>`.";
+        let herd = LED.replace(
+            "prompt = \"lead {herd} to {herd} drained in {review_rounds} rounds\"\n",
+            &format!(
+                "prompt = \"Lead {{herd}} to {{herd}} drained in {{review_rounds}}.\\n\\n{line}\\n\" # by hand\n\
+                 follow_ups_ready = false\n"
+            ),
+        );
+        let (_dir, paths) = herds(&herd);
+        answered(&paths, Some("h"), "y\n", &[]);
+        let step = STACK_STEP.replace('\n', "\\n");
+        assert_eq!(
+            text(&paths),
+            herd.replace(line, &format!("{}\\n\\n{step}", squashed(line)))
+        );
+    }
+
+    #[test]
+    fn a_no_to_squash_merge_declines_it_and_leaves_the_prompt() {
+        let prompt = format!("{LEAD_OPENING}{MERGE_ASK}");
+        let (_dir, paths) = led_by_file(&prompt);
+        answered(&paths, Some("h"), "n\n", &[]);
+        assert_eq!(lead_prompt_text(&paths), prompt);
+        assert!(text(&paths).contains("declined = [\"squash-merge\"]"));
+        assert_eq!(
+            answered(&paths, Some("h"), "", &[]),
+            "herd h is up to date\n"
+        );
+    }
+
+    #[test]
+    fn a_prompt_already_squashing_or_without_a_merge_line_is_up_to_date_for_squash_merge() {
+        for prompt in [
+            format!("{LEAD_OPENING}{}", squashed(MERGE_ASK)),
+            format!("{LEAD_OPENING}Run `git merge --merge` on a conflict.\n"),
+        ] {
+            let (_dir, paths) = led_by_file(&prompt);
+            assert_eq!(
+                answered(&paths, Some("h"), "", &[]),
+                "herd h is up to date\n",
+                "{prompt}"
+            );
+        }
     }
 }
