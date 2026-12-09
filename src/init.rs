@@ -86,22 +86,35 @@ const LOCAL_ROUTING_NOTE: &str = "
 # the issue to the wayfinding template, as type docs with the research,
 # domain-modeling or prototype skill; any other issue goes to issue.";
 const LOCAL_PRINT: &str = "      print id, type, skill, slug, f";
-const LOCAL_ROUTED_PRINT: &str = r#"      template = "issue"
-      if (has(f, "wayfinding:research")) { template = "wayfinding"; type = "docs"; skill = "research" }
-      else if (has(f, "wayfinding:domain")) { template = "wayfinding"; type = "docs"; skill = "domain-modeling" }
-      else if (has(f, "wayfinding:prototype")) { template = "wayfinding"; type = "docs"; skill = "prototype" }
-      # A wayfinding member name is "-research" longer, so its id is cut to fit 9 less.
-      if (template == "wayfinding") {
-        room -= 9
+const LOCAL_ROUTE_HEAD: &str = "      template = \"issue\"\n";
+const LOCAL_GRILL_BATCH_ROUTE: &str = r#"(has(f, "grilling") && has(f, "grill:batch")) { template = "grill-batch"; type = "docs"; skill = "grilling" }"#;
+const LOCAL_WAYFINDING_ROUTES: [&str; 3] = [
+    r#"(has(f, "wayfinding:research")) { template = "wayfinding"; type = "docs"; skill = "research" }"#,
+    r#"(has(f, "wayfinding:domain")) { template = "wayfinding"; type = "docs"; skill = "domain-modeling" }"#,
+    r#"(has(f, "wayfinding:prototype")) { template = "wayfinding"; type = "docs"; skill = "prototype" }"#,
+];
+const LOCAL_CUT: &str = r#"      # A @TEMPLATE@ member name is "-@SUFFIX@" longer, so its id is cut to fit @CUT@ less.
+      if (template == "@TEMPLATE@") {
+        room -= @CUT@
         id = id_of(f)
-        room += 9
-        if (length(id) + 1 + length(num[f]) > room - 9) {
-          print "skipped " f ": the herd name leaves no room for its research name" > "/dev/stderr"
+        room += @CUT@
+        if (length(id) + 1 + length(num[f]) > room - @CUT@) {
+          print "skipped " f ": the herd name leaves no room for its @SUFFIX@ name" > "/dev/stderr"
           continue
         }
         id = id "-" num[f]
       }
-      print template, id, type, skill, slug, f"#;
+"#;
+const LOCAL_ROUTED_TAIL: &str = "      print template, id, type, skill, slug, f";
+/// A grilling issue is claimable only with grill:batch, ready word or not.
+const LOCAL_GRILL_BATCH_CLAIMABLE: &str =
+    r#"(has(f, "grilling") ? has(f, "grill:batch") : has(f, "@READY_FOR_AGENT_LC@"))"#;
+const LOCAL_READY: &str = r#"has(f, "@READY_FOR_AGENT_LC@")"#;
+const LOCAL_GRILL_BATCH_NOTE: &str = "
+# A Status: line holding grilling and grill:batch routes the issue to the
+# grill-batch template, ready or not, as type docs with the grilling skill;
+# one holding grilling without grill:batch waits for a live grill, so it isn't
+# listed.";
 const OTHER_ROUTING_HEAD: &str = ": <template> is";
 const OTHER_WAYFINDING_NOTE: &str = "
 # wayfinding for a task marked wayfinding:research, wayfinding:domain or
@@ -120,6 +133,41 @@ const GITHUB_BATCH_POST: &str =
     "`@GH_TOKEN@ gh issue comment {number} --repo @OWNER_REPO@ --body-file <file>`.";
 const GITHUB_BATCH_WAIT: &str =
     "`@GH_TOKEN@ gh issue edit {number} --repo @OWNER_REPO@ --add-label @NEEDS_INFO@`.";
+/// Its fetch line differs from @FETCH@'s, so a re-run can place a branch change.
+const LOCAL_BATCH_DONE: &str = include_str!("init/local-batch-done.toml");
+const LOCAL_BATCH_POST: &str = "append it under {path}'s `## Comments` (adding the heading
+   if it's missing) and commit. Push nothing yet.";
+const LOCAL_BATCH_WAIT: &str = "set {path}'s `Status:` line to `@NEEDS_INFO@ grilling grill:batch`,
+   commit, and @BATCH_PUSH@";
+const LOCAL_BATCH_GH_PUSH: &str = "push the branch as @ACCOUNT@:
+   `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`,
+   opening no pull request (if it fails, report that instead).";
+const LOCAL_BATCH_GIT_PUSH: &str =
+    "push the branch with `git push -u origin HEAD`, opening no pull request
+   (if it fails, report that instead).";
+const BATCH_HOLD: &str = "Until the human has answered your batch, nothing is filed, marked ready,
+committed or pushed. Silence is never a yes.";
+const LOCAL_BATCH_HOLD: &str =
+    "Until the human has answered your batch, nothing reaches @BRANCH@ and
+nothing is filed or marked ready; {branch} is pushed only to post the batch.
+Silence is never a yes.";
+const BATCH_REPORT: &str = "#{number}: batch posted, waiting on your answer there";
+const LOCAL_BATCH_REPORT: &str = "{id}: batch posted in {path} on {branch}, waiting on your answer";
+const BATCH_RELEASE: &str = "Once the human answers, the shepherd drops @NEEDS_INFO@ and runs
+   `loopherd release {name}`, and the next feed starts a fresh member.";
+const LOCAL_BATCH_RELEASE: &str = "The human answers wherever they read the batch. The
+   shepherd or lead who relays that answer appends it under your batch in
+   {path} on {branch}, sets its `Status:` line back to `grilling grill:batch`,
+   commits and pushes it, then runs `loopherd release --keep-branch {name}`,
+   and the next feed starts a fresh member on that branch.";
+const BATCH_TABLE_RELEASE: &str =
+    "# so feed reaps it. Once the human answers, the shepherd drops @NEEDS_INFO@ and
+# runs `loopherd release <member>`, and feed starts a fresh one to finish.";
+const LOCAL_BATCH_TABLE_RELEASE: &str =
+    "# so feed reaps it. The shepherd or lead who relays the human's answer appends
+# it under the batch on the member's branch, sets that Status: line back to
+# `grilling grill:batch`, commits and pushes it, then runs
+# `loopherd release --keep-branch <member>`, and feed starts a fresh one to finish.";
 const OTHER_BATCH_POST: &str = "comment it on task {number}. (fill in)";
 const OTHER_BATCH_WAIT: &str = "mark task {number} @NEEDS_INFO@. (fill in)";
 const LEAD_GRILLING: &str = "Grilling is always the human's.";
@@ -129,6 +177,17 @@ grill:batch goes to a grill-batch member, which posts its batch, marks the
 task @NEEDS_INFO@ and stops, so feed reaps it. Once the human answers there,
 the shepherd drops @NEEDS_INFO@ and runs `loopherd release <member>`; your next
 feed starts a fresh member, which writes the decision.";
+
+const LOCAL_LEAD_GRILL_BATCH: &str =
+    "Grilling is the human's, but for a batch grill: an issue whose Status: line
+holds grilling and grill:batch goes to a grill-batch member, which appends its
+batch to the issue file on its own branch, pushes it and stops, so feed reaps
+it. The human answers wherever they read the batch: the shepherd's pane or
+your question. Whoever relays that answer, you or the shepherd, appends it
+under the batch in the issue file on the member's branch, sets that Status:
+line back to `grilling grill:batch`, commits and pushes it, then runs
+`loopherd release --keep-branch <member>`; your next feed starts a fresh
+member, which writes the decision.";
 
 const AGREED: &str = "When the human agrees the outcome, ";
 const GRILL_PUSH: &str = "push the branch as @ACCOUNT@:
@@ -786,9 +845,9 @@ fn settle(
             with_wayfinding.then_some(true),
             ask.terminal || recorded.as_ref().is_some_and(|r| r.wayfinding),
         )?;
-    // A local batch would post on the default branch before the human answers.
+    // A local source cuts each id to fit, as it does for wayfinding.
     let no_grill_batch = match tracker.kind {
-        tracker::Kind::Local => Some("a local tracker's herd has none yet".to_string()),
+        tracker::Kind::Local => None,
         _ if name.len() + "-grill-batch-".len() + 6 > 32 => Some(format!(
             "the herd name {name} leaves no room for grill-batch members' names, \
              {name}-grill-batch-<number>, in 32 characters; a herd with grill-batch takes a \
@@ -1385,7 +1444,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     };
     let (batch_note, wayfinding_note) = match tracker.kind {
         tracker::Kind::GitHub => (GITHUB_GRILL_BATCH_NOTE, GITHUB_ROUTING_NOTE),
-        tracker::Kind::Local => ("", LOCAL_ROUTING_NOTE),
+        tracker::Kind::Local => (LOCAL_GRILL_BATCH_NOTE, LOCAL_ROUTING_NOTE),
         tracker::Kind::Other => (OTHER_GRILL_BATCH_NOTE, OTHER_WAYFINDING_NOTE),
     };
     let routing_note = match (routed, tracker.kind) {
@@ -1445,12 +1504,16 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         }
         false => GITHUB_TASK_HEAD.to_string(),
     };
-    let local_print = match herd.wayfinding {
-        true => LOCAL_ROUTED_PRINT,
-        false => LOCAL_PRINT,
+    let local_print = match routed {
+        true => local_routed_print(herd.wayfinding, herd.grill_batch),
+        false => LOCAL_PRINT.to_string(),
+    };
+    let local_claimable = match herd.grill_batch {
+        true => fill(LOCAL_GRILL_BATCH_CLAIMABLE, &values),
+        false => fill(LOCAL_READY, &values),
     };
     let lead_grilling = match herd.grill_batch {
-        true => fill(LEAD_GRILL_BATCH, &values),
+        true => lead_grill_batch(tracker.kind, &needs_info),
         false => LEAD_GRILLING.to_string(),
     };
     values.extend([
@@ -1475,10 +1538,21 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     let local = |list, print| {
         fill(
             LOCAL_ISSUES,
-            &[values.as_slice(), &[("LIST", list), ("LOCAL_PRINT", print)]].concat(),
+            &[
+                values.as_slice(),
+                &[
+                    ("LIST", list),
+                    ("LOCAL_PRINT", print),
+                    ("LOCAL_CLAIMABLE", &local_claimable),
+                ],
+            ]
+            .concat(),
         )
     };
-    let (local_ready, local_backlog) = (local("ready", local_print), local("backlog", LOCAL_PRINT));
+    let (local_ready, local_backlog) = (
+        local("ready", local_print.as_str()),
+        local("backlog", LOCAL_PRINT),
+    );
     values.push(("LOCAL_READY", &local_ready));
     values.push(("LOCAL_BACKLOG", &local_backlog));
     // Filled before they join the herd file, whose fill leaves inserted text literal.
@@ -1581,7 +1655,7 @@ struct Rendered {
 }
 
 /// Whether the tracker doc of `repo`'s checkout names a local tracker, whose
-/// herd init gives no grill-batch; none when the checkout or doc can't be read.
+/// herd upgrade offers no grill-batch; none when the checkout or doc can't be read.
 pub fn tracker_is_local(repo: &Path) -> Option<bool> {
     let root = checkout_root(repo).ok()?;
     match tracker::read(&root.join(tracker::TRACKER_DOC)).ok()? {
@@ -1717,7 +1791,7 @@ fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
                 "Not changed: the lead's prompt ([lead]'s prompt or prompt_file). \
                  Init writes this in place of {LEAD_GRILLING:?}:"
             ),
-            fill(LEAD_GRILL_BATCH, &[("NEEDS_INFO", needs_info)]),
+            lead_grill_batch(herd.tracker.kind, needs_info),
         ));
     }
     elsewhere.push((
@@ -1752,6 +1826,15 @@ fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
         ));
     }
     elsewhere
+}
+
+/// The lead prompt's word on batch grills, in place of [`LEAD_GRILLING`].
+fn lead_grill_batch(kind: tracker::Kind, needs_info: &str) -> String {
+    let text = match kind {
+        tracker::Kind::Local => LOCAL_LEAD_GRILL_BATCH,
+        tracker::Kind::GitHub | tracker::Kind::Other => LEAD_GRILL_BATCH,
+    };
+    fill(text, &[("NEEDS_INFO", needs_info)])
 }
 
 fn grill_file(paths: &Paths, herd: &str) -> PathBuf {
@@ -1823,6 +1906,33 @@ fn check_lines(checks: &[&str]) -> String {
         .join("\n")
 }
 
+/// The local source's routing: grill-batch ahead of the wayfinding words, each
+/// routed template's id cut by its longer member name.
+fn local_routed_print(wayfinding: bool, grill_batch: bool) -> String {
+    let mut routes = vec![];
+    routes.extend(grill_batch.then_some(LOCAL_GRILL_BATCH_ROUTE));
+    if wayfinding {
+        routes.extend(LOCAL_WAYFINDING_ROUTES);
+    }
+    let mut text = LOCAL_ROUTE_HEAD.to_string();
+    for (i, route) in routes.iter().enumerate() {
+        let keyword = if i == 0 { "if" } else { "else if" };
+        text.push_str(&format!("      {keyword} {route}\n"));
+    }
+    let cuts = [
+        (wayfinding, "wayfinding", "research", "9"),
+        (grill_batch, "grill-batch", "grill-batch", "12"),
+    ];
+    for (_, template, suffix, cut) in cuts.iter().filter(|(on, ..)| *on) {
+        text.push_str(&fill(
+            LOCAL_CUT,
+            &[("TEMPLATE", template), ("SUFFIX", suffix), ("CUT", cut)],
+        ));
+    }
+    text.push_str(LOCAL_ROUTED_TAIL);
+    text
+}
+
 /// The `[template.grill]`, led by a blank line, and its prompt, for the herd's tracker.
 fn grill(herd: &Herd, values: &[(&str, &str)], done: &str) -> (String, String) {
     let (key, params, usage) = match herd.tracker.kind {
@@ -1865,21 +1975,57 @@ fn grill_batch(herd: &Herd, values: &[(&str, &str)], issue: &str) -> (String, St
         .lines()
         .find_map(|line| line.strip_prefix("params = "))
         .expect("the issue template has params");
-    let (task_word, done, post, wait) = match herd.tracker.kind {
+    let (batch_key, report, hold, release, table_release) = match herd.tracker.kind {
+        tracker::Kind::Local => (
+            "{id}",
+            LOCAL_BATCH_REPORT,
+            LOCAL_BATCH_HOLD,
+            LOCAL_BATCH_RELEASE,
+            LOCAL_BATCH_TABLE_RELEASE,
+        ),
+        tracker::Kind::GitHub | tracker::Kind::Other => (
+            "#{number}",
+            BATCH_REPORT,
+            BATCH_HOLD,
+            BATCH_RELEASE,
+            BATCH_TABLE_RELEASE,
+        ),
+    };
+    let [hold, release, table_release] =
+        [hold, release, table_release].map(|text| fill(text, values));
+    let (key, task_word, done, post, wait) = match herd.tracker.kind {
         tracker::Kind::GitHub => (
+            "number",
             "issue",
             GITHUB_BATCH_DONE,
             GITHUB_BATCH_POST,
             GITHUB_BATCH_WAIT,
         ),
-        tracker::Kind::Other => ("task", OTHER_BATCH_DONE, OTHER_BATCH_POST, OTHER_BATCH_WAIT),
-        tracker::Kind::Local => unreachable!("init offers a local tracker's herd no grill-batch"),
+        tracker::Kind::Other => (
+            "number",
+            "task",
+            OTHER_BATCH_DONE,
+            OTHER_BATCH_POST,
+            OTHER_BATCH_WAIT,
+        ),
+        tracker::Kind::Local => (
+            "id",
+            "issue",
+            LOCAL_BATCH_DONE,
+            LOCAL_BATCH_POST,
+            LOCAL_BATCH_WAIT,
+        ),
     };
     let done = fill(done, values);
     let checks = check_lines(&[&done, value(values, "MERGED")]);
     let prompt_file = toml_string(&format!("{}-grill-batch.md", herd.name));
     let steps = grill_steps(herd, values);
-    let [post, wait] = [post, wait].map(|text| fill(text, values));
+    let batch_push = match herd.github {
+        Some(_) => fill(LOCAL_BATCH_GH_PUSH, values),
+        None => LOCAL_BATCH_GIT_PUSH.to_string(),
+    };
+    let with_push = [values, &[("BATCH_PUSH", batch_push.as_str())]].concat();
+    let [post, wait] = [post, wait].map(|text| fill(text, &with_push));
     // The batch's outcome runs once the human has accepted, so it waits on no one.
     let hand_in = match steps.hand_in.strip_prefix(AGREED) {
         Some(rest) => rest[..1].to_uppercase() + &rest[1..],
@@ -1888,7 +2034,7 @@ fn grill_batch(herd: &Herd, values: &[(&str, &str)], issue: &str) -> (String, St
     let values = [
         values,
         &[
-            ("GRILL_KEY", "number"),
+            ("GRILL_KEY", key),
             ("BATCH_PARAMS", params),
             ("BATCH_CHECKS", &checks),
             ("BATCH_PROMPT", &prompt_file),
@@ -1899,6 +2045,11 @@ fn grill_batch(herd: &Herd, values: &[(&str, &str)], issue: &str) -> (String, St
             ("TASK_WORD", task_word),
             ("BATCH_POST", &post),
             ("BATCH_WAIT", &wait),
+            ("BATCH_KEY", batch_key),
+            ("BATCH_REPORT", report),
+            ("BATCH_HOLD", &hold),
+            ("BATCH_RELEASE", &release),
+            ("BATCH_TABLE_RELEASE", &table_release),
             ("TRACKER_DOC", tracker::TRACKER_DOC),
         ],
     ]
@@ -1932,7 +2083,7 @@ fn wayfinding(issue: &str, kind: tracker::Kind, values: &[(&str, &str)]) -> Stri
 fn sections(kind: tracker::Kind, wayfinding: bool, grill_batch: bool, needs_info: &str) -> String {
     let (wayfinding_section, batch_section) = match kind {
         tracker::Kind::GitHub => (GITHUB_WAYFINDING_SECTION, GITHUB_BATCH_SECTION),
-        tracker::Kind::Local => (LOCAL_WAYFINDING_SECTION, ""),
+        tracker::Kind::Local => (LOCAL_WAYFINDING_SECTION, LOCAL_BATCH_SECTION),
         tracker::Kind::Other => (OTHER_WAYFINDING_SECTION, OTHER_BATCH_SECTION),
     };
     let mut text = String::new();
@@ -1988,6 +2139,26 @@ stops. The human replies there: `accept all`, overrides by number, or
 `loopherd release <member>`, and the next feed starts a fresh member, which
 writes the decision and files its issues. A `grilling` issue without
 `grill:batch` waits for a live grill.
+";
+const LOCAL_BATCH_SECTION: &str = "
+## Batch grills
+
+An open issue file whose `Status:` line holds `grilling` and `grill:batch` is
+grilled without the human in the pane, ready or not. loopherd's queue routes it
+to the herd's grill-batch template, whose worker answers the grill's questions
+itself, appends them as one batch under the issue's `## Comments` on its own
+`docs/` branch, sets that copy's `Status:` to `@NEEDS_INFO@ grilling
+grill:batch`, pushes the branch with no pull request and stops. Nothing
+reaches the default branch until the human answers.
+
+The human answers wherever they read the batch: the shepherd's pane or a
+lead's question. The shepherd or lead who relays that answer appends it under
+the batch in the issue file on the member's branch, sets that copy's `Status:`
+back to `grilling grill:batch` so the waiting check no longer passes, commits
+and pushes it, then runs `loopherd release --keep-branch <member>`, and the
+next feed starts a fresh member on that branch, which writes the decision and
+files its issues. A `grilling` issue without `grill:batch` waits for a live
+grill.
 ";
 const OTHER_BATCH_SECTION: &str = "
 ## Batch grills

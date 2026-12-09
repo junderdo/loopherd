@@ -2746,17 +2746,18 @@ impl Fixture {
     fn with_herd(tracker: &[&str]) -> Fixture {
         let fixture = Fixture::new(&["acme"]);
         // With every template init offers, so no migration is pending.
-        // A local tracker's herd has no grill-batch template.
-        let grill_batch: &[&str] = match tracker.contains(&"local") {
-            true => &[],
-            false => &["--with", "grill-batch"],
-        };
         assert_ok(
             &fixture.init(
                 &[
                     tracker,
-                    &["--with", "groom", "--with", "wayfinding"],
-                    grill_batch,
+                    &[
+                        "--with",
+                        "groom",
+                        "--with",
+                        "wayfinding",
+                        "--with",
+                        "grill-batch",
+                    ],
                 ]
                 .concat(),
             ),
@@ -3089,11 +3090,7 @@ fn on_a_terminal_a_rerun_adds_a_lead_as_init_writes_one() {
         let led = fixture.config_listing();
         fs::remove_dir_all(fixture.herds()).unwrap();
         // The repo's tracker doc, written by the first init, now names the tracker.
-        let grill_batch: &[&str] = match tracker.contains(&"local") {
-            true => &[],
-            false => &["--with", "grill-batch"],
-        };
-        assert_ok(&fixture.init(&[&["--no-lead", "--with", "wayfinding"], grill_batch].concat()));
+        assert_ok(&fixture.init(&["--no-lead", "--with", "wayfinding", "--with", "grill-batch"]));
         fill_in_the_source(&fixture);
         let typed = [
             "",  // repo
@@ -8694,11 +8691,333 @@ fn diff_shows_the_grill_batch_template_and_prompt_init_would_add() {
 }
 
 #[test]
-fn a_local_tracker_is_offered_no_grill_batch_and_upgrade_leaves_it_out() {
+fn a_local_tracker_takes_grill_batch_named_by_id_on_a_docs_branch() {
     let fixture = Fixture::new(&["acme"]);
-    let refused = Fixture::new(&["acme"]);
 
-    let out = refused.init(&["--tracker", "local", "--with", "grill-batch"]);
+    assert_ok(&fixture.init(&[
+        "--tracker",
+        "local",
+        "--with",
+        "grill-batch",
+        "--context-limit",
+        "150000",
+    ]));
+
+    let template = grill_batch(&fixture);
+    assert_eq!(template["context_limit"].as_integer(), Some(150000));
+    let issue = herd_toml(&fixture)["template"]["issue"].clone();
+    assert_eq!(template["params"], issue["params"]);
+    assert_eq!(template["name"].as_str(), Some("{herd}-grill-batch-{id}"));
+    assert_eq!(template["branch"].as_str(), Some("docs/{id}-{slug}"));
+    assert_eq!(
+        template["prompt_file"].as_str(),
+        Some("widgets-grill-batch.md")
+    );
+    assert_eq!(
+        herd_toml(&fixture)["queue"]["templates"],
+        toml::Value::Array(vec!["issue".into(), "grill-batch".into()])
+    );
+}
+
+const LOCAL_GRILL_ISSUES: &[(&str, &str)] = &[
+    (".scratch/f/issues/01-plain.md", "Status: ready-for-agent\n"),
+    (
+        ".scratch/f/issues/02-pick-a-queue.md",
+        "Status: grilling grill:batch\n",
+    ),
+    (
+        ".scratch/f/issues/03-survey.md",
+        "**Status:** Grill:Batch, wayfinding:research, Grilling, ready-for-agent\n",
+    ),
+    (
+        ".scratch/f/issues/04-live.md",
+        "Status: grilling ready-for-agent\n",
+    ),
+    (
+        ".scratch/f/issues/05-waiting.md",
+        "Status: grilling grill:batch needs-info\n",
+    ),
+    (
+        ".scratch/f/issues/06-blocked.md",
+        "Status: grilling grill:batch blocked\n",
+    ),
+];
+
+impl Fixture {
+    fn run_source(&self, env: &[(String, String)], herd: &str) -> Output {
+        let source = self.loopherd(&["herd", "get", herd, "queue.source"]);
+        let source: String =
+            toml::from_str::<toml::Table>(&format!("v = {}", text(&source.stdout))).unwrap()["v"]
+                .as_str()
+                .unwrap()
+                .into();
+        self.run(
+            Command::new("sh")
+                .args(["-c", &source])
+                .envs(env.iter().map(|(k, v)| (k, v))),
+        )
+    }
+}
+
+#[test]
+fn with_grill_batch_the_local_queue_routes_batch_grills_ready_or_not_and_leaves_out_live_ones() {
+    let fixture = Fixture::new(&["acme"]);
+    let env = fixture.push_local_issues(LOCAL_GRILL_ISSUES);
+    assert_ok(&fixture.init(&[
+        "--tracker",
+        "local",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
+
+    let tasks = fixture.run_source(&env, "widgets");
+
+    assert_ok(&tasks);
+    assert_eq!(
+        text(&tasks.stdout),
+        "issue f-01 feat tdd plain .scratch/f/issues/01-plain.md\n\
+         grill-batch f-02 docs grilling pick-a-queue .scratch/f/issues/02-pick-a-queue.md\n\
+         grill-batch f-03 docs grilling survey .scratch/f/issues/03-survey.md\n"
+    );
+}
+
+#[test]
+fn with_only_grill_batch_the_local_queue_routes_batch_grills_and_any_other_issue_to_issue() {
+    let fixture = Fixture::new(&["acme"]);
+    let env = fixture.push_local_issues(LOCAL_GRILL_ISSUES);
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "grill-batch"]));
+
+    let tasks = fixture.run_source(&env, "widgets");
+
+    assert_ok(&tasks);
+    assert_eq!(
+        text(&tasks.stdout),
+        "issue f-01 feat tdd plain .scratch/f/issues/01-plain.md\n\
+         grill-batch f-02 docs grilling pick-a-queue .scratch/f/issues/02-pick-a-queue.md\n\
+         grill-batch f-03 docs grilling survey .scratch/f/issues/03-survey.md\n"
+    );
+}
+
+#[test]
+fn a_local_herd_cuts_a_batch_grills_id_to_fit_its_name_and_skips_it_when_none_fits() {
+    // "f-02" fills what a 15-character herd leaves a grill-batch id; 16 leave too little.
+    let tasks = |herd: &str| {
+        let fixture = Fixture::new(&["acme"]);
+        let env = fixture.push_local_issues(&[
+            (".scratch/f/issues/01-plain.md", "Status: ready-for-agent\n"),
+            (
+                ".scratch/f/issues/02-pick-a-queue.md",
+                "Status: grilling grill:batch\n",
+            ),
+        ]);
+        assert_ok(&fixture.init(&[
+            "--tracker",
+            "local",
+            "--with",
+            "grill-batch",
+            "--herd",
+            herd,
+        ]));
+        fixture.run_source(&env, herd)
+    };
+
+    let fitting = tasks("herd-of-fifteen");
+    let skipping = tasks("herd-of-sixteenn");
+
+    assert_ok(&fitting);
+    assert_eq!(
+        text(&fitting.stdout),
+        "issue f-01 feat tdd plain .scratch/f/issues/01-plain.md\n\
+         grill-batch f-02 docs grilling pick-a-queue .scratch/f/issues/02-pick-a-queue.md\n"
+    );
+    assert_ok(&skipping);
+    assert_eq!(
+        text(&skipping.stdout),
+        "issue f-01 feat tdd plain .scratch/f/issues/01-plain.md\n"
+    );
+    assert!(
+        text(&skipping.stderr).contains(
+            "skipped .scratch/f/issues/02-pick-a-queue.md: the herd name leaves no room for its grill-batch name"
+        ),
+        "{}",
+        text(&skipping.stderr)
+    );
+}
+
+impl Fixture {
+    /// Pushes `text` at `path` as the only commit past main on origin's `branch`.
+    fn push_issue_branch(&self, branch: &str, path: &str, text: &str) {
+        let origin = self.root.path().join("origin.git");
+        git(&self.repo(), &["checkout", "-q", "-b", branch]);
+        fs::write(self.repo().join(path), text).unwrap();
+        git(
+            &self.repo(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qam",
+                "batch",
+            ],
+        );
+        git(
+            &self.repo(),
+            &[
+                "push",
+                "-q",
+                origin.to_str().unwrap(),
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        );
+        git(&self.repo(), &["checkout", "-q", "-"]);
+    }
+
+    /// The exit code of the grill-batch done check for `path` on `branch`.
+    /// Fills `{path}` and `{branch}` shell-quoted, as feed does.
+    fn local_batch_done(&self, env: &[(String, String)], path: &str, branch: &str) -> Option<i32> {
+        let quote = |value: &str| format!("'{}'", value.replace('\'', r"'\''"));
+        let done = self
+            .herd_get("template.grill-batch.done")
+            .replace("{path}", &quote(path))
+            .replace("{branch}", &quote(branch))
+            .replace("{{", "{")
+            .replace("}}", "}");
+        self.run(
+            Command::new("sh")
+                .args(["-c", &done])
+                .envs(env.iter().map(|(k, v)| (k, v))),
+        )
+        .status
+        .code()
+    }
+}
+
+#[test]
+fn the_local_grill_batch_is_done_once_main_closes_it_or_its_branch_waits_on_the_human() {
+    let fixture = Fixture::new(&["acme"]);
+    let env = fixture.push_local_issues(&[
+        (".scratch/f/issues/01-settled.md", "Status: resolved\n"),
+        (
+            ".scratch/f/issues/02-waiting.md",
+            "Status: grilling grill:batch\n",
+        ),
+        (
+            ".scratch/f/issues/03-unposted.md",
+            "Status: grilling grill:batch\n",
+        ),
+        (
+            ".scratch/f/issues/04-no-branch.md",
+            "Status: grilling grill:batch\n",
+        ),
+    ]);
+    fixture.push_issue_branch(
+        "docs/f-02-waiting",
+        ".scratch/f/issues/02-waiting.md",
+        "Status: Needs-Info grilling grill:batch\n\n## Comments\n\nBatch grill f-02, round 1\n",
+    );
+    fixture.push_issue_branch(
+        "docs/f-03-unposted",
+        ".scratch/f/issues/03-unposted.md",
+        "Status: claimed\n\n## Comments\n\nStatus: needs-info\n",
+    );
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "grill-batch"]));
+    let done = |path, branch| fixture.local_batch_done(&env, path, branch);
+
+    assert_eq!(
+        done(".scratch/f/issues/01-settled.md", "docs/f-01-settled"),
+        Some(0)
+    );
+    assert_eq!(
+        done(".scratch/f/issues/02-waiting.md", "docs/f-02-waiting"),
+        Some(0)
+    );
+    assert_eq!(
+        done(".scratch/f/issues/03-unposted.md", "docs/f-03-unposted"),
+        Some(1)
+    );
+    assert_eq!(
+        done(".scratch/f/issues/04-no-branch.md", "docs/f-04-no-branch"),
+        Some(1)
+    );
+    assert_eq!(
+        done(".scratch/f/issues/05-no-file.md", "docs/f-02-waiting"),
+        Some(1)
+    );
+}
+
+#[test]
+fn the_local_grill_batch_prompt_posts_its_batch_as_a_commit_on_its_own_branch() {
+    let fixture = Fixture::new(&["acme"]);
+
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "grill-batch"]));
+
+    let prompt = grill_batch_prompt(&fixture);
+    let one_line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_has(
+        &one_line,
+        &[
+            "batch-grilling the local issue {path}",
+            "`Batch grill {id}, round <k>`",
+            "append it under {path}'s `## Comments` (adding the heading if it's missing) and commit. Push nothing yet.",
+            "\"{id}: batch posted in {path} on {branch}, waiting on your answer\"",
+            "then set {path}'s `Status:` line to `needs-info grilling grill:batch`, commit, and push the branch as acme: `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper=",
+            "opening no pull request (if it fails, report that instead). That lets the herd reap you",
+            "relays that answer appends it under your batch in {path} on {branch}, sets its `Status:` line back to `grilling grill:batch`, commits and pushes it",
+            "`loopherd release --keep-branch {name}`",
+        ],
+    );
+    assert!(!prompt.contains("{number}"), "{prompt}");
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/init/local-grill-batch-prompt.md");
+    assert_eq!(prompt, fs::read_to_string(&golden).unwrap());
+}
+
+#[test]
+fn without_github_the_local_grill_batch_pushes_its_batch_with_plain_git() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.push_local_issues_to_plain_origin(LOCAL_GRILL_ISSUES);
+    fixture.fail_gh();
+
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "grill-batch"]));
+
+    let prompt = grill_batch_prompt(&fixture);
+    let one_line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_has(
+        &one_line,
+        &["commit, and push the branch with `git push -u origin HEAD`, opening no pull request"],
+    );
+    for unexpected in ["`gh ", "GH_TOKEN", "acme"] {
+        assert!(!prompt.contains(unexpected), "{unexpected:?} in\n{prompt}");
+    }
+}
+
+#[test]
+fn with_grill_batch_the_local_backlog_keeps_live_grills_and_waiting_batches() {
+    let fixture = Fixture::new(&["acme"]);
+    let env = fixture.push_local_issues(LOCAL_GRILL_ISSUES);
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "grill-batch"]));
+
+    let backlog = fixture.run(
+        Command::new("sh")
+            .args(["-c", &fixture.herd_get("queue.backlog")])
+            .envs(env.iter().map(|(k, v)| (k, v))),
+    );
+
+    assert_ok(&backlog);
+    assert_eq!(
+        text(&backlog.stdout),
+        ".scratch/f/issues/04-live.md 04-live\n\
+         .scratch/f/issues/05-waiting.md 05-waiting\n"
+    );
+}
+
+#[test]
+fn herd_upgrade_still_offers_a_local_herd_no_grill_batch() {
+    let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[
         "--tracker",
         "local",
@@ -8707,41 +9026,51 @@ fn a_local_tracker_is_offered_no_grill_batch_and_upgrade_leaves_it_out() {
         "--with",
         "wayfinding",
     ]));
+
     let upgrade = fixture.loopherd(&["herd", "upgrade", "widgets"]);
 
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        text(&out.stderr).contains("no grill-batch template: a local tracker's herd has none yet"),
-        "{}",
-        text(&out.stderr)
-    );
-    assert!(!refused.herds().join("widgets.toml").exists());
-    assert!(herd_toml(&fixture)["template"].get("grill-batch").is_none());
-    assert!(!fixture.herds().join("widgets-grill-batch.md").exists());
     assert_ok(&upgrade);
     assert_eq!(text(&upgrade.stdout), "herd widgets is up to date\n");
 }
 
 #[test]
-fn on_a_terminal_a_local_tracker_isnt_asked_for_grill_batch() {
-    let fixture = Fixture::new(&["acme"]);
-    let env = fixture.commit_local_issues_under_github_origin(LOCAL_ISSUES);
-    fixture.fail_gh();
-    let envs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+fn on_a_terminal_a_local_tracker_is_asked_for_grill_batch_and_the_summary_shows_the_answer() {
+    for (answer, shown_as) in [("", "yes"), ("n", "no")] {
+        let fixture = Fixture::new(&["acme"]);
+        let env = fixture.commit_local_issues_under_github_origin(LOCAL_ISSUES);
+        fixture.fail_gh();
+        let envs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let typed = [
+            "", "", // repo, herd name
+            "", // github or not
+            "", // max
+            "", // lead
+            "", // merge_guard
+            "", // context_limit
+            "", // default branch
+            "", // groom
+            "", // wayfinding
+            answer, "", // confirm
+        ];
 
-    let out = fixture.on_terminal_with(
-        &envs,
-        &["--check", "cargo test", "--tracker", "local"],
-        "\n\n\n\n\n\n\n\n\n\n\n\n",
-    );
+        let out = fixture.on_terminal_with(
+            &envs,
+            &["--check", "cargo test", "--tracker", "local"],
+            &(typed.join("\n") + "\n"),
+        );
 
-    let shown = text(&out.stdout);
-    assert!(
-        shown.contains("No grill-batch template: a local tracker's herd has none yet."),
-        "{shown}"
-    );
-    assert!(!shown.contains("Add a grill-batch template"), "{shown}");
-    assert!(shown.contains("  grill-batch no\r\n"), "{shown}");
+        let shown = text(&out.stdout);
+        assert!(shown.contains("Add a grill-batch template"), "{shown}");
+        assert!(
+            shown.contains(&format!("  grill-batch {shown_as}\r\n")),
+            "{shown}"
+        );
+        assert_eq!(
+            herd_toml(&fixture)["template"].get("grill-batch").is_some(),
+            answer.is_empty(),
+            "{shown}"
+        );
+    }
 }
 
 #[test]
@@ -8805,6 +9134,38 @@ fn with_grill_batch_the_lead_and_the_loopherd_doc_say_how_a_batch_is_released() 
         }
         assert!(!lead.contains("Grilling is always the human's."), "{lead}");
     }
+}
+
+#[test]
+fn with_grill_batch_a_local_herds_docs_and_lead_say_who_records_the_answer_and_releases() {
+    let fixture = Fixture::new(&["acme"]);
+
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "grill-batch"]));
+
+    let tracker_doc = repo_file(&fixture, "docs/agents/issue-tracker.md");
+    let section = &tracker_doc[tracker_doc
+        .find("## Batch grills")
+        .expect("a ## Batch grills section")..];
+    let lead = fs::read_to_string(fixture.herds().join("widgets-lead.md")).unwrap();
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in [
+        section,
+        &repo_file(&fixture, "docs/agents/loopherd.md"),
+        &lead,
+    ] {
+        assert_has(
+            &one_line(text),
+            &[
+                "grill:batch",
+                "wherever they read",
+                "appends it under the batch",
+                "commits and pushes it",
+                "back to `grilling grill:batch`",
+                "`loopherd release --keep-branch <member>`",
+            ],
+        );
+    }
+    assert!(!lead.contains("drops needs-info"), "{lead}");
 }
 
 #[test]
