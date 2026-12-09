@@ -12,9 +12,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::authority::ShepherdRecord;
+use crate::authority::{Handoffs, ShepherdRecord};
 use crate::context;
-use crate::handoff;
+use crate::handoff::FileHandoffs;
 use crate::ledger::Process;
 use crate::lock::Lock;
 use crate::report::Stop;
@@ -97,10 +97,6 @@ fn record_path(state: &Path) -> PathBuf {
     state.join("shepherd.json")
 }
 
-fn handoff_path(state: &Path) -> PathBuf {
-    handoff::path(state, context::SHEPHERD)
-}
-
 /// Replaces any earlier record with an unused one for `session` at `place`,
 /// whose pane runs `shell`. An unused record of the same session and place
 /// keeps its time, so a repeated handoff line can't postdate a handoff
@@ -150,6 +146,7 @@ fn lock(state: &Path) -> Result<Lock> {
 /// saves what it changed; `None` when there's no record for `place`.
 fn update<T>(
     state: &Path,
+    handoffs: &dyn Handoffs,
     place: &Place,
     change: impl FnOnce(&mut Recorded) -> T,
 ) -> Result<Option<T>> {
@@ -159,8 +156,8 @@ fn update<T>(
     };
     let mut recorded = Recorded {
         used: record.used,
-        handoff_written: handoff_written_after(state, &record.at)?.is_some(),
-        handoff_skipped: handoff::skipped(state, context::SHEPHERD),
+        handoff_written: handoff_written_after(state, handoffs, &record.at)?.is_some(),
+        handoff_skipped: handoffs.skipped(context::SHEPHERD),
         restart: record.restart.clone(),
     };
     let out = change(&mut recorded);
@@ -223,12 +220,14 @@ fn read_any(state: &Path, place: &Place) -> Result<Option<Record>> {
 #[derive(Clone)]
 pub struct FileShepherd {
     state: PathBuf,
+    handoffs: FileHandoffs,
 }
 
 impl FileShepherd {
     pub fn new(state: &Path) -> Self {
         FileShepherd {
             state: state.to_path_buf(),
+            handoffs: FileHandoffs::new(state),
         }
     }
 
@@ -249,7 +248,7 @@ impl ShepherdRecord for FileShepherd {
     }
 
     fn update_with(&self, place: &Place, change: &mut dyn FnMut(&mut Recorded)) -> Result<bool> {
-        Ok(update(&self.state, place, change)?.is_some())
+        Ok(update(&self.state, &self.handoffs, place, change)?.is_some())
     }
 
     fn place(&self) -> Option<(Place, Option<Process>)> {
@@ -262,11 +261,11 @@ impl ShepherdRecord for FileShepherd {
         input: &[u8],
         live_session: &dyn Fn(&str) -> String,
     ) -> Result<Option<String>> {
-        session_started(&self.state, place, input, live_session)
+        session_started(&self.state, &self.handoffs, place, input, live_session)
     }
 
     fn new_resume(&self, socket: Option<&Path>) -> Result<Option<NewResume>> {
-        new_shepherd_resume(&self.state, socket)
+        new_shepherd_resume(&self.state, &self.handoffs, socket)
     }
 
     fn undo_resume(&self, resume: NewResume) -> Result<()> {
@@ -282,6 +281,7 @@ impl ShepherdRecord for FileShepherd {
 /// Any other start only follows the process to the session it started.
 fn session_started(
     state: &Path,
+    handoffs: &dyn Handoffs,
     place: &Place,
     input: &[u8],
     live_session: &dyn Fn(&str) -> String,
@@ -296,10 +296,10 @@ fn session_started(
     let cleared = record.current.as_deref().unwrap_or(&record.session);
     let of_the_recorded = live_session(cleared) == live_session(&record.session);
     let written = match source == "clear" && of_the_recorded {
-        true => handoff_written_after(state, &record.at)?,
+        true => handoff_written_after(state, handoffs, &record.at)?,
         false => None,
     };
-    let Some(written) = written else {
+    let Some((handoff, written)) = written else {
         if record.current.as_deref() != Some(started.as_str()) {
             record.current = Some(started);
             write(state, &record)?;
@@ -309,7 +309,7 @@ fn session_started(
     record.used = true;
     record.current = Some(started);
     write(state, &record)?;
-    let resume = resume_from_moved_handoff(state, written)?;
+    let (resume, _) = resume_from_moved_handoff(handoffs, &handoff, written)?;
     let restarting = record.restart.self_restart.as_ref().map(|a| a.state);
     Ok(Some(match restarting {
         Some(AttemptState::Restarting) => format!(
@@ -326,14 +326,14 @@ pub struct NewResume {
     pub prompt: String,
     /// Where [`NewResume::undo`] puts the handoff back.
     pub handoff: PathBuf,
+    read: PathBuf,
 }
 
 impl NewResume {
-    /// Moves the handoff back from `shepherd.prev.md` and unmarks the record.
+    /// Moves the handoff back from where it was set aside and unmarks the record.
     fn undo(self, state: &Path) -> Result<()> {
         let _lock = lock(state)?;
-        let handoff = self.handoff;
-        let read = handoff::prev(state, context::SHEPHERD);
+        let (handoff, read) = (self.handoff, self.read);
         fs::rename(&read, &handoff)
             .with_context(|| format!("move {} to {}", read.display(), handoff.display()))?;
         match last_record(state) {
@@ -351,7 +351,11 @@ impl NewResume {
 /// another session, and `handoffs/shepherd.md` was written after it: marks the
 /// record used and moves the handoff as a resume does. A moved session means
 /// the handoff was already acted on.
-fn new_shepherd_resume(state: &Path, socket: Option<&Path>) -> Result<Option<NewResume>> {
+fn new_shepherd_resume(
+    state: &Path,
+    handoffs: &dyn Handoffs,
+    socket: Option<&Path>,
+) -> Result<Option<NewResume>> {
     let _lock = lock(state)?;
     let Some(mut record) = last_record(state) else {
         return Ok(None);
@@ -364,28 +368,32 @@ fn new_shepherd_resume(state: &Path, socket: Option<&Path>) -> Result<Option<New
     if record.used || moved_on || !here {
         return Ok(None);
     }
-    let Some(written) = handoff_written_after(state, &record.at)? else {
+    let Some((handoff, written)) = handoff_written_after(state, handoffs, &record.at)? else {
         return Ok(None);
     };
     record.used = true;
     write(state, &record)?;
-    let prompt = resume_from_moved_handoff(state, written)?;
+    let (prompt, read) = resume_from_moved_handoff(handoffs, &handoff, written)?;
     Ok(Some(NewResume {
         prompt,
-        handoff: handoff_path(state),
+        handoff,
+        read,
     }))
 }
 
-/// Moves the handoff to `shepherd.prev.md` and returns the context that
-/// resumes the shepherd from it.
-fn resume_from_moved_handoff(state: &Path, written: SystemTime) -> Result<String> {
-    let handoff = handoff::find(state, context::SHEPHERD).unwrap_or_else(|| handoff_path(state));
-    let aside = handoff::set_aside(state, context::SHEPHERD, &handoff)?;
+/// Sets `handoff` aside and returns the context that resumes the shepherd
+/// from it, with where it now is.
+fn resume_from_moved_handoff(
+    handoffs: &dyn Handoffs,
+    handoff: &Path,
+    written: SystemTime,
+) -> Result<(String, PathBuf)> {
+    let aside = handoffs.set_aside(context::SHEPHERD, handoff)?;
     let read = aside.prev;
     let warning = aside
         .warning
         .map_or(String::new(), |w| format!(" loopherd warning: {w}"));
-    Ok(format!(
+    let prompt = format!(
         "You are the loopherd shepherd, resuming after your handoff. Run `loopherd --skill`, \
          read your handoff at {} (written {}), run `loopherd status` and \
          `loopherd reports --all --tail 40` (for a fuller history, `--since <time>` or plain \
@@ -396,22 +404,25 @@ fn resume_from_moved_handoff(state: &Path, written: SystemTime) -> Result<String
          has one and the handoff's method otherwise; where they disagree, the runbook wins.{warning}",
         read.display(),
         humantime::format_rfc3339_seconds(written),
-    ))
+    );
+    Ok((prompt, read))
 }
 
-/// When the handoff was written, if after the record's time `at`.
-fn handoff_written_after(state: &Path, at: &str) -> Result<Option<SystemTime>> {
-    let Some(handoff) = handoff::find(state, context::SHEPHERD) else {
+/// The handoff and when it was written, if after the record's time `at`.
+fn handoff_written_after(
+    state: &Path,
+    handoffs: &dyn Handoffs,
+    at: &str,
+) -> Result<Option<(PathBuf, SystemTime)>> {
+    let Some(handoff) = handoffs.find(context::SHEPHERD) else {
         return Ok(None);
     };
-    let written = match fs::metadata(&handoff).and_then(|m| m.modified()) {
-        Ok(written) => written,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("read {}", handoff.display())),
+    let Some(written) = handoffs.written_at(&handoff)? else {
+        return Ok(None);
     };
     let at = humantime::parse_rfc3339(at)
         .with_context(|| format!("parse the time in {}", record_path(state).display()))?;
-    Ok((written > at).then_some(written))
+    Ok((written > at).then_some((handoff, written)))
 }
 
 fn parse(input: &[u8]) -> Option<(String, String)> {
@@ -426,6 +437,10 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    fn handoff_path(state: &Path) -> PathBuf {
+        crate::handoff::path(state, context::SHEPHERD)
+    }
 
     const RECORDED_AT: &str = "2026-11-18T10:00:00Z";
 
@@ -453,7 +468,7 @@ mod tests {
 
     /// A session start where no session continued in another.
     fn resume(state: &Path, place: &Place, input: &[u8]) -> Result<Option<String>> {
-        session_started(state, place, input, &|s| s.to_string())
+        FileShepherd::new(state).session_started(place, input, &|s| s.to_string())
     }
 
     fn at(time: &str) -> SystemTime {
@@ -793,15 +808,14 @@ mod tests {
             other => other.to_string(),
         };
         let state = handed_off("2026-11-18T10:05:00Z");
-        session_started(
-            state.path(),
-            &place(),
-            &start_of("resume", "s-cont"),
-            &continued,
-        )
-        .unwrap();
+        let shepherd = FileShepherd::new(state.path());
+        shepherd
+            .session_started(&place(), &start_of("resume", "s-cont"), &continued)
+            .unwrap();
 
-        let told = session_started(state.path(), &place(), &start("clear"), &continued).unwrap();
+        let told = shepherd
+            .session_started(&place(), &start("clear"), &continued)
+            .unwrap();
         assert!(told.is_some());
     }
 }
