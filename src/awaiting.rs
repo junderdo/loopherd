@@ -2,7 +2,7 @@
 //! An `awaiting-<pane>` mark in the mailboxes store names the lead, so
 //! a prompt in an unmarked pane costs one file check.
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
@@ -70,18 +70,38 @@ pub fn unmark(mailboxes: &Mailboxes, pane: &str, lead: &str) -> Option<String> {
 }
 
 /// Removes every mark naming `lead`, whose new session waits on nothing;
-/// a warning naming any it couldn't remove.
+/// a warning naming any it couldn't remove. Waits on their locks for
+/// [`LOCK_TIMEOUT`] in all, as the lead may hold many.
 pub fn started(mailboxes: &Mailboxes, lead: &str) -> Option<String> {
+    started_within(mailboxes, lead, LOCK_TIMEOUT)
+}
+
+fn started_within(mailboxes: &Mailboxes, lead: &str, budget: Duration) -> Option<String> {
     let panes = match marked_panes(mailboxes, lead) {
         Ok(panes) => panes,
         Err(e) => return Some(format!("{e:#}")),
     };
+    let deadline = Instant::now() + budget;
     let failed: Vec<String> = panes
         .iter()
-        .filter_map(|pane| unmark_held(mailboxes, pane, lead).err())
+        .filter_map(|pane| {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            unmark_held_within(mailboxes, pane, lead, wait).err()
+        })
         .map(|e| format!("{e:#}"))
         .collect();
-    (!failed.is_empty()).then(|| failed.join("; "))
+    if failed.is_empty() {
+        return None;
+    }
+    let ran_out = Instant::now() >= deadline;
+    let budget = humantime::format_duration(budget);
+    Some(match ran_out {
+        true => format!(
+            "{} (waited {budget} on their locks in all)",
+            failed.join("; ")
+        ),
+        false => failed.join("; "),
+    })
 }
 
 /// The lead's oldest question or gate request after its last `answered` or
@@ -105,7 +125,11 @@ pub fn wait(mailboxes: &Mailboxes, lead: &str) -> Option<Wait> {
 }
 
 fn unmark_held(mailboxes: &Mailboxes, pane: &str, lead: &str) -> Result<()> {
-    let held = hold(mailboxes, pane)?;
+    unmark_held_within(mailboxes, pane, lead, LOCK_TIMEOUT)
+}
+
+fn unmark_held_within(mailboxes: &Mailboxes, pane: &str, lead: &str, wait: Duration) -> Result<()> {
+    let held = mailboxes.marks().hold("", &kind(pane), wait)?;
     match held.read()? {
         Some(marked) if marked == lead => held.remove(),
         _ => Ok(()),
@@ -600,5 +624,38 @@ mod tests {
         assert!(warning.contains(".awaiting-p-stuck.lock"), "{warning}");
         assert!(mark_path(dir.path(), "p-stuck").exists());
         assert!(!mark_path(dir.path(), "p-lead").exists());
+    }
+
+    #[test]
+    fn a_start_waits_on_its_marks_locks_for_its_budget_in_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let panes = ["p-1", "p-2", "p-3", "p-4"];
+        for pane in panes {
+            mark(&Mailboxes::at(dir.path()), pane, "lead-h").unwrap();
+        }
+        let _held: Vec<Held> = panes.iter().map(|p| lock(dir.path(), p).unwrap()).collect();
+
+        let began = Instant::now();
+        let warning = started_within(
+            &Mailboxes::at(dir.path()),
+            "lead-h",
+            Duration::from_millis(300),
+        )
+        .unwrap();
+
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+        assert!(took < Duration::from_millis(600), "{took:?}");
+        assert!(
+            warning.ends_with("(waited 300ms on their locks in all)"),
+            "{warning}"
+        );
+        for pane in panes {
+            assert!(
+                warning.contains(&format!(".awaiting-{pane}.lock")),
+                "{warning}"
+            );
+            assert!(mark_path(dir.path(), pane).exists());
+        }
     }
 }
