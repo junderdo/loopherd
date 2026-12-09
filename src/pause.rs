@@ -151,11 +151,6 @@ impl Pauses<'static> {
     }
 }
 
-/// `$XDG_STATE_HOME/loopherd/paused`, beside the ledger.
-pub fn dir() -> Result<PathBuf> {
-    Ok(dir_in(&crate::authority::state_dir_from_env()?))
-}
-
 /// A state dir's `paused/`.
 pub fn dir_in(state: &Path) -> PathBuf {
     state.join("paused")

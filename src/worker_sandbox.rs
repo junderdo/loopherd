@@ -911,7 +911,7 @@ pub fn settings_file(paths: &Paths, name: &str) -> PathBuf {
 
 /// Worker `name`'s handoff and mailbox directories, the state it may write.
 fn own_dirs(paths: &Paths, name: &str) -> [PathBuf; 2] {
-    let state = paths.state_dir();
+    let state = paths.state.as_path();
     [handoff::dir(state, name), state.join("reports").join(name)]
 }
 
@@ -920,7 +920,7 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
     let repo = herd::repo(paths, herd)?;
     // A repo that isn't one yet fails the spawn's own git calls.
     let git = crate::worktree::common_dir(&repo).unwrap_or_else(|_| repo.join(".git"));
-    let state = paths.state_dir();
+    let state = paths.state.as_path();
     let config = paths.config_dir();
     let claude = paths.home.join(".claude");
     let own = own_dirs(paths, name);
