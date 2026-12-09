@@ -142,9 +142,7 @@ fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<H
         groom: recorded.groom,
         grill: recorded.grill,
         wayfinding: recorded.wayfinding,
-        // A tracker doc swapped for a local one after init leaves the herd's
-        // grill-batch behind, which init never writes for a local tracker.
-        grill_batch: recorded.grill_batch && tracker.kind != tracker::Kind::Local,
+        grill_batch: recorded.grill_batch,
         tracker,
     })
 }

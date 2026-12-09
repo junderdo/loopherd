@@ -28,8 +28,8 @@ pub struct Upgrade<'a> {
     pub terminal: Option<&'a mut dyn BufRead>,
     /// Renders a herd's named template as init would write it, only when offered.
     pub render: &'a dyn Fn(&str, &str) -> Result<NewTemplate>,
-    /// Whether a repo's tracker is local, which init gives no grill-batch;
-    /// none when it can't be read.
+    /// Whether a repo's tracker is local, whose herd upgrade offers no
+    /// grill-batch; none when it can't be read.
     pub local_tracker: &'a dyn Fn(&Path) -> Option<bool>,
 }
 
@@ -163,7 +163,7 @@ static MIGRATIONS: [Migration; 9] = [
     },
 ];
 
-/// Not for a local tracker's herd, which init offers no batch grill, nor for
+/// Not for a local tracker's herd, whose batch grill only init writes, nor for
 /// one whose tracker can't be read, which init couldn't render it for.
 fn grill_batch(herd: &Herd) -> State {
     match local_tracker(herd) {
