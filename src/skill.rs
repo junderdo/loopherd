@@ -644,13 +644,14 @@ mod tests {
         let own = section("\n### Your own handoff\n", "\n### Notifying the human\n");
         let resume = &own[own.find("In a fresh session").expect(&own)..];
         let runbook = resume
-            .find("read the shepherd runbook of each repo your herds sit in")
+            .find("read the shepherd runbook of the repo you run in and of each repo your herds sit in")
             .expect(resume);
         let next_steps = resume.find("carry on from its next steps").expect(resume);
         assert!(runbook < next_steps, "{resume}");
-        assert!(resume.contains("the runbook wins"), "{resume}");
+        assert!(resume.contains("that runbook wins"), "{resume}");
         for fallback in [
-            "the herd file's `repo =`), where it has one (`docs/agents/shepherd.md`",
+            "the herd file's `repo =`), where each has one (`docs/agents/shepherd.md`",
+            "by the procedure in the runbook of the step's repo where it has one",
             "by the handoff's method otherwise",
         ] {
             assert!(resume.contains(fallback), "{resume}");
@@ -661,10 +662,10 @@ mod tests {
     fn a_handoffs_next_step_names_the_work_and_the_runbooks_procedure_not_a_method() {
         let handoffs = section("\n### Handoffs\n", "**Restart**");
         for rule in [
-            "A shepherd's next step names the work and, where the runbook has a procedure for it, points to that instead of a skill or method of its own",
-            "grill <task> per the runbook's Grilling section",
+            "A shepherd's next step names the work and, where the runbook of the work's repo has a procedure for it, points to that instead of a skill or method of its own",
+            "grill <task> per <repo>'s runbook, Grilling section",
             "where it has none, the step names the method",
-            "Where a handoff and the runbook disagree, the runbook wins",
+            "Where a handoff and that repo's runbook disagree, the runbook wins",
             "A lead's procedures live in its prompt file",
             "never to a runbook",
         ] {
