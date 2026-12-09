@@ -56,8 +56,8 @@ for yourself. The herds run themselves in between.
 - A member blocked on a permission prompt says why (`permission: <tool>
   <target>`) in `watch`, its notification and the view, through the new
   `PermissionRequest` hook that `install-hook` adds.
-- `loopherd stats` records each lead's gate runs and adds `gates`,
-  `re-gates`, `gate time` and `lead wait` to every retired run.
+- Each lead's broker records its gate runs, and `loopherd stats` adds
+  `gates`, `re-gates`, `gate time` and `lead wait` to every retired run.
 - `loopherd herd upgrade` offers existing herds the `groom` template that
   `init --with groom` writes.
 
