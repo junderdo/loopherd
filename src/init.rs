@@ -212,13 +212,13 @@ const LEAD_ON_BRANCH_MERGED: &str = "No `<member> merged` line comes, as the her
    which retires it once its issue is closed.";
 const LEAD_PR_MERGE_ASK: &str = "With merge off, a merge question carries the PR
 link, any PR that must merge first, and the line
-`! GH_TOKEN=$(gh auth token --user @ACCOUNT@) gh pr merge <n> --repo @OWNER_REPO@ --merge --match-head-commit <full sha>`
+`! GH_TOKEN=$(gh auth token --user @ACCOUNT@) gh pr merge <n> --repo @OWNER_REPO@ @MERGE_METHOD@ --match-head-commit <full sha>`
 for the head your reviewer verified. Single-quote that question ('...', not
 \"...\"): double quotes run the $(...) and leak the token.";
 const LEAD_PR_MERGE_ASK_CREDENTIALS: &str = "With merge off, a merge question carries
 the PR link, any PR that must merge first, and the full sha of the head your
 reviewer verified. Your token can't merge, so the human merges from their own
-terminal: `gh pr merge <n> --repo @OWNER_REPO@ --merge --admin --match-head-commit <full sha>`.";
+terminal: `gh pr merge <n> --repo @OWNER_REPO@ @MERGE_METHOD@ --admin --match-head-commit <full sha>`.";
 const OTHER_PR_HAND_IN: &str = "5. Push the branch as @ACCOUNT@:
    `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
    Then open a pull request into @BRANCH@ with `@GH_TOKEN@ gh pr create --repo @OWNER_REPO@ --base @BRANCH@ --head {branch} --assignee @ACCOUNT@ --title \"<title>\" --body \"<summary>\"`.
@@ -260,6 +260,60 @@ pub struct Request<'a> {
     pub running_leads: &'a BTreeSet<String>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum MergeMethod {
+    Squash,
+    Merge,
+}
+
+impl MergeMethod {
+    fn flag(self) -> &'static str {
+        match self {
+            MergeMethod::Squash => "--squash",
+            MergeMethod::Merge => "--merge",
+        }
+    }
+}
+
+/// The method `slug` allows when it allows only squash or only merge commits;
+/// else, both allowed or unreadable (no `token` included), the human's pick,
+/// squash by default.
+fn merge_method(slug: &str, token: Option<&str>, ask: &ask::Asker) -> Result<MergeMethod> {
+    let allowed = token.and_then(|token| {
+        gh(
+            Some(token),
+            &[
+                "repo",
+                "view",
+                slug,
+                "--json",
+                "squashMergeAllowed,mergeCommitAllowed",
+                "--jq",
+                "[.squashMergeAllowed, .mergeCommitAllowed] | map(tostring) | join(\" \")",
+            ],
+        )
+        .ok()
+    });
+    let why = match allowed.as_deref().map(str::trim) {
+        Some("true false") => return Ok(MergeMethod::Squash),
+        Some("false true") => return Ok(MergeMethod::Merge),
+        Some("true true") => format!("{slug} allows squash and merge commits."),
+        _ => format!("init can't read which merge methods {slug} allows."),
+    };
+    ask.value(
+        "Merge method",
+        &format!("{why}\n{}", explain::MERGE_METHOD),
+        None,
+        Some("squash"),
+        "",
+        |answer| match answer {
+            "squash" => Ok(MergeMethod::Squash),
+            "merge" => Ok(MergeMethod::Merge),
+            other => bail!("answer squash or merge, not {other:?}"),
+        },
+    )
+}
+
 /// A template init offers beyond the herd's own, asked on a terminal.
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
 pub enum Template {
@@ -292,6 +346,8 @@ struct Herd {
     switches: String,
     /// How a lead with merge off is kept from merging; `None` with merge on.
     merge_guard: Option<MergeGuard>,
+    /// How the lead's merge line merges a PR.
+    merge_method: MergeMethod,
     context_limit: Option<Limit>,
     /// The limit that applies when `context_limit` is unset.
     config_limit: String,
@@ -686,6 +742,10 @@ fn settle(
         },
         parse_branch,
     )?;
+    let merge_method = match (&github, lead) {
+        (Some(github), true) => merge_method(&github.slug, Some(&github.token), ask)?,
+        _ => MergeMethod::Squash,
+    };
     let groom_name_fits = crate::spawn::validate_name(&format!("groom-{name}")).is_ok();
     let no_groom_room = format!(
         "the herd name {name} leaves no room for its groom member's name, groom-{name}, \
@@ -820,6 +880,7 @@ fn settle(
         lead,
         switches: switch_lines(&defaults),
         merge_guard,
+        merge_method,
         context_limit,
         config_limit,
         docs,
@@ -1254,6 +1315,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         None => herd.switches.clone(),
     };
     let mut values = vec![
+        ("MERGE_METHOD", herd.merge_method.flag()),
         ("OWNER_REPO", slug),
         ("ACCOUNT", account),
         ("GH", &gh),

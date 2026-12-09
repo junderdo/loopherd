@@ -14,7 +14,9 @@ use tempfile::TempDir;
 /// its own directory, applying `--jq` with jq, and logs each call with its
 /// GH_TOKEN. An `auth-plain.out` or `.err` file makes it a gh without
 /// `auth status --json`, printing that file on stdout or stderr instead, and
-/// exiting with the code in `auth-plain.status`, if any.
+/// exiting with the code in `auth-plain.status`, if any. A `methods-fail` file
+/// fails the repo's merge-methods read with its text, and a `token-fails`
+/// file fails `auth token` with its text.
 const FAKE_GH: &str = r#"#!/bin/sh
 ulimit -S -f unlimited
 dir=$(dirname "$0")
@@ -26,7 +28,9 @@ for arg in "$@"; do
   prev=$arg
 done
 case "$1 $2" in
-  "auth token") echo "tok-$4"; exit 0 ;;
+  "auth token")
+    if [ -f "$dir/token-fails" ]; then cat "$dir/token-fails" >&2; exit 1; fi
+    echo "tok-$4"; exit 0 ;;
   "label create") exit 0 ;;
   "auth status")
     if [ -f "$dir/auth-fails" ]; then cat "$dir/auth-fails" >&2; exit 1; fi
@@ -39,7 +43,11 @@ case "$1 $2" in
       exit "$(cat "$dir/auth-plain.status" 2>/dev/null || echo 0)"
     fi
     fixture=auth.json ;;
-  "repo view") fixture=repo.json ;;
+  "repo view")
+    case " $* " in
+      *squashMergeAllowed*) [ -f "$dir/methods-fail" ] && { cat "$dir/methods-fail" >&2; exit 1; } ;;
+    esac
+    fixture=repo.json ;;
   "label list") fixture=labels.json ;;
   "issue list") fixture=issues.json ;;
   "issue view") fixture=issue.json ;;
@@ -84,7 +92,7 @@ impl Fixture {
             "auth.json",
             &format!(r#"{{"hosts": {{"github.com": [{}]}}}}"#, hosts.join(", ")),
         );
-        fixture.gh_json("repo.json", r#"{"defaultBranchRef": {"name": "main"}}"#);
+        fixture.allow_merges(true, false);
         fixture.gh_json("labels.json", "[]");
         fixture.gh_json("issues.json", "[]");
         fs::create_dir_all(fixture.config()).unwrap();
@@ -110,6 +118,16 @@ impl Fixture {
 
     fn herds(&self) -> PathBuf {
         self.config().join("herds")
+    }
+
+    /// The merge methods the repo allows, with `main` its default branch.
+    fn allow_merges(&self, squash: bool, merge_commit: bool) {
+        self.gh_json(
+            "repo.json",
+            &format!(
+                r#"{{"defaultBranchRef": {{"name": "main"}}, "squashMergeAllowed": {squash}, "mergeCommitAllowed": {merge_commit}}}"#
+            ),
+        );
     }
 
     fn gh_json(&self, name: &str, json: &str) {
@@ -9182,4 +9200,212 @@ fn herd_upgrade_offers_no_grill_batch_to_a_herd_whose_checkout_cant_be_read() {
 
     assert_ok(&out);
     assert_eq!(text(&out.stdout), "herd widgets is up to date\n");
+}
+
+/// The merge line of the lead's merge question, from `gh pr merge` to the line's end.
+fn lead_merge_line(fixture: &Fixture) -> String {
+    let lead = fs::read_to_string(fixture.herds().join("widgets-lead.md")).unwrap();
+    let at = lead.find("gh pr merge").expect(&lead);
+    lead[at..].lines().next().unwrap().to_string()
+}
+
+#[test]
+fn the_leads_merge_line_takes_the_only_merge_method_the_repo_allows() {
+    for (squash, merge_commit, method) in [(true, false, "--squash"), (false, true, "--merge")] {
+        for guard in ["hook", "credentials"] {
+            let fixture = Fixture::new(&["acme"]);
+            fixture.allow_merges(squash, merge_commit);
+
+            assert_ok(&fixture.init(&["--merge-guard", guard]));
+
+            let line = lead_merge_line(&fixture);
+            let expected = match guard {
+                "hook" => {
+                    format!("gh pr merge <n> --repo acme/widgets {method} --match-head-commit")
+                }
+                _ => format!(
+                    "gh pr merge <n> --repo acme/widgets {method} --admin --match-head-commit"
+                ),
+            };
+            assert!(line.contains(&expected), "{guard}: {line}");
+        }
+    }
+}
+
+#[test]
+fn off_a_terminal_a_repo_allowing_both_merge_methods_gets_squash() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.allow_merges(true, true);
+
+    assert_ok(&fixture.init(&[]));
+
+    let line = lead_merge_line(&fixture);
+    assert!(
+        line.contains("acme/widgets --squash --match-head-commit"),
+        "{line}"
+    );
+}
+
+#[test]
+fn merge_methods_init_cant_read_give_squash_off_a_terminal_rather_than_failing() {
+    let unset = Fixture::new(&["acme"]);
+    unset.gh_json("repo.json", r#"{"defaultBranchRef": {"name": "main"}}"#);
+    let failing = Fixture::new(&["acme"]);
+    failing.gh_json("methods-fail", "HTTP 403: Resource not accessible");
+
+    for fixture in [&unset, &failing] {
+        assert_ok(&fixture.init(&[]));
+
+        let line = lead_merge_line(fixture);
+        assert!(
+            line.contains("acme/widgets --squash --match-head-commit"),
+            "{line}"
+        );
+    }
+    assert!(
+        failing.gh_calls().contains(
+            "GH_TOKEN=tok-acme repo view acme/widgets --json squashMergeAllowed,mergeCommitAllowed"
+        ),
+        "{}",
+        failing.gh_calls()
+    );
+}
+
+#[test]
+fn on_a_terminal_init_asks_for_the_merge_method_when_the_repo_allows_both_or_cant_say() {
+    let both = Fixture::new(&["acme"]);
+    both.allow_merges(true, true);
+    let unread = Fixture::new(&["acme"]);
+    unread.gh_json("methods-fail", "HTTP 403: Resource not accessible");
+
+    for (fixture, why) in [
+        (&both, "allows squash and merge commits"),
+        (&unread, "can't read which merge methods"),
+    ] {
+        // tracker, GitHub repo, max, lead, merge_guard, limit, account, branch
+        let out = fixture.init_on_terminal(&[], &format!("{}bogus\nmerge", "\n".repeat(8)));
+
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(shown.contains(why), "{shown}");
+        assert!(shown.contains("Merge method (squash): "), "{shown}");
+        assert!(
+            shown.contains("answer squash or merge, not \"bogus\""),
+            "{shown}"
+        );
+        let line = lead_merge_line(fixture);
+        assert!(
+            line.contains("acme/widgets --merge --match-head-commit"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn on_a_terminal_a_repo_allowing_one_merge_method_is_not_asked() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.allow_merges(false, true);
+
+    let out = fixture.init_on_terminal(&[], &"\n".repeat(8));
+
+    assert_ok(&out);
+    assert!(
+        !text(&out.stdout).contains("Merge method"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(lead_merge_line(&fixture).contains(" --merge --match-head-commit"));
+}
+
+#[test]
+fn on_a_terminal_a_rerun_adding_a_lead_asks_for_the_merge_method_as_init_does() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--no-lead"]));
+    fixture.allow_merges(true, true);
+    let typed = [
+        "",      // repo
+        "",      // checks
+        "",      // max
+        "y",     // lead
+        "",      // merge_guard
+        "merge", // merge method
+        "y",     // apply
+        "",      // limit
+        "",      // account
+        "",      // branch
+        "n",     // groom
+        "n",     // wayfinding
+        "n",     // grill-batch
+        "",
+    ];
+
+    let out = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(shown.contains("allows squash and merge commits"), "{shown}");
+    let line = lead_merge_line(&fixture);
+    assert!(
+        line.contains("acme/widgets --merge --match-head-commit"),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_rerun_switches_the_guard_and_account_of_a_lead_whose_merge_line_says_merge() {
+    let fixture = Fixture::new(&["acme", "other"]);
+    fixture.allow_merges(false, true);
+    assert_ok(&fixture.init(&["--gh-account", "acme"]));
+    assert!(lead_merge_line(&fixture).contains(" --merge --match-head-commit"));
+
+    let guard = fixture.loopherd(&["init", "--merge-guard", "credentials"]);
+    let account = fixture.loopherd(&["init", "--gh-account", "other"]);
+
+    assert_ok(&guard);
+    assert_ok(&account);
+    assert_eq!(
+        herd_toml(&fixture)["lead"]["merge_guard"].as_str(),
+        Some("credentials")
+    );
+    let line = lead_merge_line(&fixture);
+    assert!(
+        line.contains(" --merge --admin --match-head-commit"),
+        "{line}"
+    );
+    let herd = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+    assert!(herd.contains("gh auth token --user other)"), "{herd}");
+}
+
+#[test]
+fn on_a_terminal_a_rerun_adding_a_lead_asks_for_the_merge_method_when_gh_has_no_token() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--no-lead"]));
+    fixture.gh_json("token-fails", "no oauth token found for acme");
+    let typed = [
+        "",      // repo
+        "",      // checks
+        "",      // max
+        "y",     // lead
+        "",      // merge_guard
+        "merge", // merge method
+        "y",     // apply
+        "",      // limit
+        "",      // account
+        "",      // branch
+        "n",     // groom
+        "n",     // wayfinding
+        "n",     // grill-batch
+        "",
+    ];
+
+    let out = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(shown.contains("can't read which merge methods"), "{shown}");
+    let line = lead_merge_line(&fixture);
+    assert!(
+        line.contains("acme/widgets --merge --match-head-commit"),
+        "{line}"
+    );
 }

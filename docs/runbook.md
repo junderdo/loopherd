@@ -60,7 +60,7 @@ When the herd has a lead:
 - The merge line the human pastes, with the project's account and flags:
 
   ```text
-  ! gh pr merge <n> --merge --match-head-commit <full sha>
+  ! gh pr merge <n> --squash --match-head-commit <full sha>
   ```
 
 - Anything the lead can't do from its sandbox that falls to the shepherd.
