@@ -2118,3 +2118,40 @@ fn a_reused_name_counts_only_the_gates_and_lead_actions_of_its_own_life() {
         "the released life's done was never acted on before it retired"
     );
 }
+
+#[test]
+fn a_second_done_before_the_lead_acts_keeps_the_wait_from_the_first() {
+    let state = tempfile::tempdir().unwrap();
+    write_ledger(
+        state.path(),
+        &[
+            Member::new("lead-h", "2026-11-01T08:00:00Z").lead(),
+            Member::new("lh-1", "2026-11-01T09:00:00Z").retired("2026-11-01T12:00:00Z"),
+        ],
+    );
+    let done = |at: &str| serde_json::json!({"at": at, "kind": "done", "text": "https://github.com/o/r/pull/7"});
+    append_entries(
+        state.path(),
+        "lh-1",
+        &[done("2026-11-01T10:00:00Z"), done("2026-11-01T10:30:00Z")],
+    );
+    write_gate_runs(
+        state.path(),
+        "h",
+        &[gate_run(
+            Some("lh-1"),
+            "aaa",
+            "b1",
+            [
+                "2026-11-01T11:00:00Z",
+                "2026-11-01T11:00:00Z",
+                "2026-11-01T11:10:00Z",
+            ],
+        )],
+    );
+
+    let json = json(state.path(), &[]);
+
+    let row = &json["herds"][0]["retired"][0];
+    assert_eq!(row["lead_wait_secs"], 60 * 60, "{row}");
+}

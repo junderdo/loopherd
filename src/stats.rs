@@ -362,21 +362,21 @@ fn reviews(lead_entries: &[Entry]) -> Vec<(SystemTime, u64)> {
         .collect()
 }
 
-/// The time from each of `dones` to the first of sorted `actions` before the
-/// next; `None` when the lead acted on none of them.
+/// From the earliest of sorted `dones` the lead hasn't yet acted on to the first of
+/// sorted `actions` at or after it, summed; `None` when it acted on none.
 fn lead_wait(dones: &[SystemTime], actions: &[SystemTime]) -> Option<u64> {
-    let ends = dones.iter().skip(1).map(Some).chain([None]);
-    let waits: Vec<u64> = dones
-        .iter()
-        .zip(ends)
-        .filter_map(|(done, next)| {
-            let acted = actions
-                .iter()
-                .find(|at| *at >= done && next.is_none_or(|next| *at < next))?;
-            Some(secs_between(*done, *acted))
-        })
-        .collect();
-    (!waits.is_empty()).then(|| waits.iter().sum())
+    let mut waits: BTreeMap<SystemTime, SystemTime> = BTreeMap::new();
+    for done in dones {
+        if let Some(acted) = actions.iter().find(|at| *at >= done) {
+            waits.entry(*acted).or_insert(*done);
+        }
+    }
+    (!waits.is_empty()).then(|| {
+        waits
+            .iter()
+            .map(|(acted, done)| secs_between(*done, *acted))
+            .sum()
+    })
 }
 
 fn summarize(retired: &[&Retired]) -> Summary {
