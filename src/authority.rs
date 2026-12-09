@@ -1077,7 +1077,8 @@ mod tests {
             let allowed = LOCAL_PATHS_CALLERS
                 .iter()
                 .any(|&(f, func)| f == file && func == function);
-            if code.contains("local_paths") && !allowed {
+            // The whole line, as a `//` in a string literal isn't a comment.
+            if !line.trim_start().starts_with("//") && line.contains("local_paths") && !allowed {
                 strays.push(format!("{file}: {function}"));
             }
         }
@@ -1116,6 +1117,13 @@ mod tests {
     #[test]
     fn the_local_paths_check_catches_a_path_form_call() {
         let text = "fn run_other() {\n    let dirs = authorities.iter().map(EmbeddedAuthority::local_paths);\n}\n";
+
+        assert_eq!(local_paths_strays("main.rs", text), ["main.rs: run_other"]);
+    }
+
+    #[test]
+    fn the_local_paths_check_catches_a_call_after_a_slash_slash_in_a_string() {
+        let text = "fn run_other() {\n    let u = format!(\"https://{}\", authority.local_paths().display());\n}\n";
 
         assert_eq!(local_paths_strays("main.rs", text), ["main.rs: run_other"]);
     }
