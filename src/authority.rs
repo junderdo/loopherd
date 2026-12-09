@@ -1539,6 +1539,21 @@ mod tests {
         "\"handoff-asked\"",
         "\"limit-noted\"",
         "\"window-noted\"",
+        "\"feed.lock\"",
+        // The stores' own path helpers and constructors.
+        "pause::dir_in(",
+        "brief_lock::dir_in(",
+        "local::dir(",
+        "handoff::dir(",
+        "FileLedger::new(",
+        "FileShepherd::new(",
+        "FileHandoffs::new(",
+        "FilePaused::new(",
+        "FileLocks::new(",
+        "FileGates::new(",
+        "Mailboxes::in_state(",
+        // `Paths.state`, filled from `local_paths()`.
+        "paths.state",
     ];
 
     /// Modules that may name state paths: the embedded authority's stores,
@@ -1573,6 +1588,22 @@ mod tests {
         ("context.rs", "note_failed_limit"),
         ("context.rs", "note_unknown_model"),
         ("context.rs", "shepherd_handoff"),
+        // The mailbox paths that `local_paths()` callers print, delete or hand on.
+        ("doctor.rs", "state_checks"),
+        ("main.rs", "run_herd"),
+        ("main.rs", "run_view"),
+        // The broker's restart claims and the request dirs its lead's
+        // sandboxed process opens.
+        ("broker.rs", "carry_out"),
+        ("broker.rs", "restart"),
+        ("broker.rs", "serve"),
+        // `Paths` filling its dirs from `local_paths()`, and the locks dir a
+        // sandboxed lead is denied.
+        ("herd.rs", "from_env"),
+        ("herd.rs", "locks_dir"),
+        // A test's `Paths`, under a temp dir.
+        ("herd.rs", "under"),
+        ("herd.rs", "locks"),
     ];
 
     #[test]
