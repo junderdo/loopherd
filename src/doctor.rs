@@ -3619,6 +3619,7 @@ mod tests {
                 handoffs: &crate::authority::NoHandoffs,
                 paused: &crate::authority::MemPaused::default(),
                 locks: &crate::authority::MemLocks::default(),
+                gates: &crate::authority::MemGates::default(),
                 herdr: &herdr,
                 procs: &crate::process::ProcFs,
                 claude_dir: None,

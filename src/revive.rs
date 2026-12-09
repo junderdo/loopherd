@@ -1,19 +1,18 @@
 //! `loopherd revive`: bring ledger agents back after a restart or closed tab.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::authority::Locks;
 use crate::broker::{LockHeld, RestartBroker, StartBroker};
 use crate::herd::Paths;
 use crate::herdr::{
     Agent, AgentStatus, Herdr, Pane, StartOutcome, Workspace, wait_for_shell_prompt,
 };
 use crate::ledger::{AgentRecord, Ledger};
-use crate::lock::Lock;
 use crate::process::{Procs, is_herdr};
 use crate::report::{Body, Entry, Mailboxes};
 use crate::sandbox::{self, Probe};
@@ -29,7 +28,7 @@ or plain `--all`), then read the skill's Lead section \
 (`loopherd --skill --section lead`, not the whole skill) and re-arm your \
 watch as it says.";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ReviveRequest {
     /// Only this entry.
     pub name: Option<String>,
@@ -42,6 +41,8 @@ pub struct ReviveRequest {
     pub mailboxes: Mailboxes,
     /// How long to wait for another revive to finish before giving up.
     pub lock_timeout: Duration,
+    /// Holds the lock that runs one revive at a time.
+    pub locks: std::sync::Arc<dyn Locks + Send>,
     /// Run by herdr's startup hook, with the socket herdr gave it: only entries
     /// recorded on it, and a note of its line in each lead's mailbox unless its
     /// watch runs or it stayed alive through a live handoff.
@@ -87,7 +88,7 @@ pub fn revive(
 ) -> Result<Revived> {
     // A second revive, such as herdr's startup hook beside a manual one, waits,
     // then finds what the first started alive.
-    let _only_revive = only_revive(req.mailboxes.reports_dir(), req.lock_timeout)?;
+    let _only_revive = req.locks.revive(req.lock_timeout)?;
     let mut agents = settled_agents(herdr, req).context("settle")?;
     // herdr may still list a continued session under its old id.
     for agent in &mut agents {
@@ -278,36 +279,6 @@ pub fn revive(
     Ok(revived)
 }
 
-fn only_revive(dir: &Path, timeout: Duration) -> Result<Lock> {
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let path = dir.join("revive.lock");
-    let file = File::create(&path).with_context(|| format!("open {}", path.display()))?;
-    let given_up = Instant::now() + timeout;
-    let mut said = false;
-    loop {
-        let attempt = file
-            .try_clone()
-            .with_context(|| format!("open {}", path.display()))?;
-        if let Some(lock) =
-            Lock::try_take(attempt).with_context(|| format!("lock {}", path.display()))?
-        {
-            return Ok(lock);
-        }
-        if Instant::now() >= given_up {
-            bail!(
-                "another revive is still running after {} ({}); retry once it ends",
-                humantime::format_duration(timeout),
-                path.display()
-            );
-        }
-        if !said {
-            eprintln!("waiting for another revive ({})", path.display());
-            said = true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// The herdr server that ran a startup hook, and whether its panes' shells
 /// outlived it, as after a live handoff (D81).
 struct Handoff<'a> {
@@ -446,7 +417,7 @@ fn rearm_lead(
             false
         })
     };
-    let running = || crate::watch::lead_watch_running(req.mailboxes.reports_dir(), name);
+    let running = || req.mailboxes.watch_locks().running(name);
     let mut watching = running();
     let mut stale = None;
     if let (Ok(true), Some(judged_in)) = (&watching, &judged_in) {
@@ -466,7 +437,7 @@ fn rearm_lead(
                 Ok(signalled) => {
                     stale = signalled.then_some(pid);
                     // Only a writer the listing names is a fresh watch; a probe isn't.
-                    watching = Ok(lock_holder(procs, req.mailboxes.reports_dir(), name).is_some());
+                    watching = Ok(lock_holder(procs, &req.mailboxes.watch_locks(), name).is_some());
                 }
                 Err(error) => watching = Err(error),
             },
@@ -517,7 +488,7 @@ fn stale_watch(
     lead: &str,
     pane: Option<&str>,
 ) -> Result<Holder> {
-    let Some(pid) = lock_holder(procs, req.mailboxes.reports_dir(), lead) else {
+    let Some(pid) = lock_holder(procs, &req.mailboxes.watch_locks(), lead) else {
         return Ok(Holder::Unnamed);
     };
     if let Some(pane) = pane {
@@ -546,8 +517,8 @@ fn stale_watch(
 /// The one process holding `lead`'s watch lock for writing, as the system
 /// lists it. Never the PID the watch wrote: a sandboxed watch writes one from
 /// its own namespace, and a stale one can name a reused PID.
-fn lock_holder(procs: &dyn Procs, dir: &Path, lead: &str) -> Option<u32> {
-    let path = crate::watch::lead_lock_path(dir, lead);
+fn lock_holder(procs: &dyn Procs, locks: &crate::watch::WatchLocks, lead: &str) -> Option<u32> {
+    let path = locks.lead(lead);
     match procs.flock_writers(&path)?[..] {
         [pid] => Some(pid),
         _ => None,
@@ -559,8 +530,8 @@ const STALE_WATCH_EXIT: Duration = Duration::from_secs(5);
 /// SIGTERMs `pid` if it still holds `lead`'s lock, and waits until the lock
 /// is free or another writer holds it; whether it sent the signal.
 fn end_watch(procs: &dyn Procs, req: &ReviveRequest, lead: &str, pid: u32) -> Result<bool> {
-    let running = || crate::watch::lead_watch_running(req.mailboxes.reports_dir(), lead);
-    if lock_holder(procs, req.mailboxes.reports_dir(), lead) != Some(pid) {
+    let running = || req.mailboxes.watch_locks().running(lead);
+    if lock_holder(procs, &req.mailboxes.watch_locks(), lead) != Some(pid) {
         if !running()? {
             return Ok(false);
         }
@@ -569,7 +540,7 @@ fn end_watch(procs: &dyn Procs, req: &ReviveRequest, lead: &str, pid: u32) -> Re
     (req.terminate)(pid).with_context(|| format!("can't end stale watch pid {pid}"))?;
     let deadline = Instant::now() + STALE_WATCH_EXIT;
     // An exiting pid can drop out of the listing before its flock goes.
-    while match lock_holder(procs, req.mailboxes.reports_dir(), lead) {
+    while match lock_holder(procs, &req.mailboxes.watch_locks(), lead) {
         Some(holder) => holder == pid,
         None => running()?,
     } {
@@ -1126,9 +1097,12 @@ fn shell_pane(
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, File};
+
     use super::*;
     use crate::herdr::fake::{FakeHerdr, Startup};
     use crate::ledger::{AgentRecord, MemLedger, Process};
+    use crate::lock::Lock;
     use crate::process::{CLAUDE, FakeProcs};
     use crate::sandbox::Unavailable;
     use crate::subagent_view::screens::{SUBAGENT_PICKER, SUBAGENT_PROMPT};
@@ -1142,6 +1116,7 @@ mod tests {
             start_timeout: Duration::from_secs(60),
             mailboxes: Mailboxes::at(&own_reports_dir()),
             lock_timeout: Duration::from_secs(10),
+            locks: std::sync::Arc::new(crate::authority::MemLocks::default()),
             startup: None,
             server: None,
             paths: own_paths(),
@@ -3902,9 +3877,11 @@ mod tests {
         }
     }
 
+    /// Mailboxes in `reports_dir`, and the revive lock in its `reports/`.
     fn startup(reports_dir: &Path) -> ReviveRequest {
         ReviveRequest {
             mailboxes: Mailboxes::at(reports_dir),
+            locks: std::sync::Arc::new(crate::brief_lock::FileLocks::new(reports_dir)),
             startup: Some("/run/dev.sock".into()),
             server: Some(SERVER),
             ..request()
@@ -4320,7 +4297,8 @@ mod tests {
     #[test]
     fn a_revive_gives_up_on_one_that_never_ends() {
         let state = tempfile::tempdir().unwrap();
-        let held = File::create(state.path().join("revive.lock")).unwrap();
+        fs::create_dir(state.path().join("reports")).unwrap();
+        let held = File::create(state.path().join("reports/revive.lock")).unwrap();
         let _held = Lock::try_take(held).unwrap().unwrap();
         let req = ReviveRequest {
             lock_timeout: Duration::from_millis(100),

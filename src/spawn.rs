@@ -1224,7 +1224,7 @@ mod tests {
         let reports = tempfile::tempdir().unwrap();
         let query = crate::stats::Query {
             herd: None,
-            state_dir: None,
+            gates: None,
             window: crate::usage::Window::default(),
             now: SystemTime::now(),
             claude_dir: None,

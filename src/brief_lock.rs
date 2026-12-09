@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -69,6 +69,36 @@ impl Locks for FileLocks {
         let file = create(&path)?;
         let lock = Lock::wait(file, bound).with_context(|| format!("lock {}", path.display()))?;
         Ok(Held::new(lock))
+    }
+
+    fn revive(&self, bound: Duration) -> Result<Held> {
+        // Beside the mailboxes, where it has always been.
+        let path = self.state.join("reports").join("revive.lock");
+        let file = create(&path)?;
+        let given_up = Instant::now() + bound;
+        let mut said = false;
+        loop {
+            let attempt = file
+                .try_clone()
+                .with_context(|| format!("open {}", path.display()))?;
+            if let Some(lock) =
+                Lock::try_take(attempt).with_context(|| format!("lock {}", path.display()))?
+            {
+                return Ok(Held::new(lock));
+            }
+            if Instant::now() >= given_up {
+                anyhow::bail!(
+                    "another revive is still running after {} ({}); retry once it ends",
+                    humantime::format_duration(bound),
+                    path.display()
+                );
+            }
+            if !said {
+                eprintln!("waiting for another revive ({})", path.display());
+                said = true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 

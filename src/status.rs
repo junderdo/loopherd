@@ -326,9 +326,7 @@ fn mark_stalls(view: &mut View, mailboxes: &Subagents, paths: Option<&Paths>) ->
             else {
                 continue;
             };
-            let watching = || {
-                crate::watch::lead_watch_running(dir.reports_dir(), &member.name).unwrap_or(false)
-            };
+            let watching = || dir.watch_locks().running(&member.name).unwrap_or(false);
             let stalled = stall::stalled(parked, after, member.lead, watching);
             member.stalled = stalled.map(|p| p.minutes());
         }

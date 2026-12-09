@@ -194,7 +194,7 @@ pub fn watch(
     if let (Reader::Lead { name, .. }, Some(as_lead)) = (&reader, req.as_lead) {
         as_lead(name)?;
     }
-    let only = only_watch(mailboxes.reports_dir(), &reader)?;
+    let only = mailboxes.watch_locks().take(&reader)?;
     // A Claude killed outright leaves its background watch running and holding the lock.
     let own_claude = match &reader {
         Reader::Lead { name, .. } => {
@@ -723,8 +723,7 @@ impl Stalls<'_> {
             else {
                 continue;
             };
-            let watching =
-                || lead_watch_running(self.mailboxes.reports_dir(), name).unwrap_or(false);
+            let watching = || self.mailboxes.watch_locks().running(name).unwrap_or(false);
             let parked = stall::stalled(parked, after(herd), member.lead, watching);
             let prefix = stall_prefix(name);
             let event = parked.map(|p| Event {
@@ -1721,13 +1720,36 @@ fn shown(socket: Option<&Path>) -> String {
     socket.map_or("unset".into(), |s| s.display().to_string())
 }
 
+/// The locks a watch holds for its life, beside the mailboxes: liveness
+/// locks, so they stay host-local (D221).
+pub struct WatchLocks(PathBuf);
+
+impl WatchLocks {
+    pub fn in_dir(dir: &Path) -> WatchLocks {
+        WatchLocks(dir.to_path_buf())
+    }
+
+    /// `lead`'s watch lock, whose holders the system lists.
+    pub fn lead(&self, lead: &str) -> PathBuf {
+        lead_lock_path(&self.0, lead)
+    }
+
+    /// Whether a watch holds `lead`'s lock, probed with the same
+    /// non-blocking take a watch uses. A missing lock file means none does.
+    pub fn running(&self, lead: &str) -> Result<bool> {
+        lead_watch_running(&self.0, lead)
+    }
+
+    fn take(&self, reader: &Reader) -> Result<Lock> {
+        only_watch(&self.0, reader)
+    }
+}
+
 pub(crate) fn lead_lock_path(dir: &Path, lead: &str) -> PathBuf {
     dir.join(format!("watch-{lead}.lock"))
 }
 
-/// Whether a watch holds `lead`'s lock in `dir`, probed with the same
-/// non-blocking take a watch uses. A missing lock file means none does.
-pub fn lead_watch_running(dir: &Path, lead: &str) -> Result<bool> {
+fn lead_watch_running(dir: &Path, lead: &str) -> Result<bool> {
     let path = lead_lock_path(dir, lead);
     let file = match File::open(&path) {
         Ok(file) => file,

@@ -1,5 +1,6 @@
 //! Each herd's gate runs, appended one JSON line per run to
-//! `gates/<herd>.jsonl` under the state dir, for `stats` to read.
+//! `gates/<herd>.jsonl` under the state dir, for `stats` to read: the
+//! embedded authority's [`Gates`].
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::authority::{Gates, Stored};
 use crate::lock::Lock;
 
 /// The live file moves aside to `<herd>.1.jsonl` past this, replacing the one
@@ -41,40 +43,105 @@ pub enum Outcome {
     Unknown,
 }
 
-pub fn record(state_dir: &Path, herd: &str, run: &GateRun) -> Result<()> {
-    let path = live(state_dir, herd);
-    let dir = state_dir.join("gates");
-    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let lock_path = lock(state_dir, herd);
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("open {}", lock_path.display()))?;
-    // Two brokers can gate in one herd; unlocked, one's rotation renames the
-    // other's fresh live file over the rotated runs.
-    let _held = Lock::wait(lock_file, crate::lock::BRIEF)
-        .with_context(|| format!("lock {}", lock_path.display()))?;
-    if fs::metadata(&path).is_ok_and(|m| m.len() >= ROTATE_AT) {
-        fs::rename(&path, rotated(state_dir, herd))
-            .with_context(|| format!("rotate {}", path.display()))?;
+/// The gate runs kept in the state dir's `gates/`, one file per herd.
+#[derive(Clone)]
+pub struct FileGates {
+    dir: PathBuf,
+}
+
+impl FileGates {
+    pub fn new(state: &Path) -> FileGates {
+        FileGates {
+            dir: state.join("gates"),
+        }
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .read(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let mut line = if ends_torn(&mut file)? {
-        vec![b'\n']
-    } else {
-        vec![]
-    };
-    serde_json::to_writer(&mut line, run)?;
-    line.push(b'\n');
-    file.write_all(&line)
-        .with_context(|| format!("append to {}", path.display()))
+
+    fn live(&self, herd: &str) -> PathBuf {
+        self.dir.join(format!("{herd}.jsonl"))
+    }
+
+    fn rotated(&self, herd: &str) -> PathBuf {
+        self.dir.join(format!("{herd}.1.jsonl"))
+    }
+
+    fn lock(&self, herd: &str) -> PathBuf {
+        self.dir.join(format!("{herd}.lock"))
+    }
+}
+
+impl Gates for FileGates {
+    fn record(&self, herd: &str, run: &GateRun) -> Result<()> {
+        let path = self.live(herd);
+        let dir = &self.dir;
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        let lock_path = self.lock(herd);
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("open {}", lock_path.display()))?;
+        // Two brokers can gate in one herd; unlocked, one's rotation renames the
+        // other's fresh live file over the rotated runs.
+        let _held = Lock::wait(lock_file, crate::lock::BRIEF)
+            .with_context(|| format!("lock {}", lock_path.display()))?;
+        if fs::metadata(&path).is_ok_and(|m| m.len() >= ROTATE_AT) {
+            fs::rename(&path, self.rotated(herd))
+                .with_context(|| format!("rotate {}", path.display()))?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        let mut line = if ends_torn(&mut file)? {
+            vec![b'\n']
+        } else {
+            vec![]
+        };
+        serde_json::to_writer(&mut line, run)?;
+        line.push(b'\n');
+        file.write_all(&line)
+            .with_context(|| format!("append to {}", path.display()))
+    }
+
+    fn read(&self, herd: &str) -> (Vec<GateRun>, Vec<String>) {
+        let mut runs = vec![];
+        let mut warnings = vec![];
+        for path in [self.rotated(herd), self.live(herd)] {
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    warnings.push(format!("read {}: {e}", path.display()));
+                    continue;
+                }
+            };
+            for (i, line) in text.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str(line) {
+                    Ok(run) => runs.push(run),
+                    Err(e) => warnings.push(format!("{}:{}: {e}", path.display(), i + 1)),
+                }
+            }
+        }
+        (runs, warnings)
+    }
+
+    fn stored(&self, herd: &str) -> Result<Vec<Stored>> {
+        let mut stored = vec![];
+        for path in [self.rotated(herd), self.live(herd), self.lock(herd)] {
+            stored.extend(Stored::at(&path)?);
+        }
+        Ok(stored)
+    }
+
+    fn delete(&self, stored: &Stored) -> Result<()> {
+        stored.delete_file(&self.dir)
+    }
 }
 
 /// Whether `file` ends partway through a line, as a short write leaves it.
@@ -86,54 +153,6 @@ fn ends_torn(file: &mut File) -> Result<bool> {
     file.seek(SeekFrom::End(-1))?;
     file.read_exact(&mut last)?;
     Ok(last[0] != b'\n')
-}
-
-/// `herd`'s runs, oldest first, and a warning for each line or file that
-/// couldn't be read. A herd that never gated has none.
-pub fn read(state_dir: &Path, herd: &str) -> (Vec<GateRun>, Vec<String>) {
-    let mut runs = vec![];
-    let mut warnings = vec![];
-    for path in [rotated(state_dir, herd), live(state_dir, herd)] {
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                warnings.push(format!("read {}: {e}", path.display()));
-                continue;
-            }
-        };
-        for (i, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str(line) {
-                Ok(run) => runs.push(run),
-                Err(e) => warnings.push(format!("{}:{}: {e}", path.display(), i + 1)),
-            }
-        }
-    }
-    (runs, warnings)
-}
-
-/// Every file `herd`'s record keeps, for `herd remove` to delete.
-pub fn files(state_dir: &Path, herd: &str) -> [PathBuf; 3] {
-    [
-        rotated(state_dir, herd),
-        live(state_dir, herd),
-        lock(state_dir, herd),
-    ]
-}
-
-fn live(state_dir: &Path, herd: &str) -> PathBuf {
-    state_dir.join("gates").join(format!("{herd}.jsonl"))
-}
-
-fn rotated(state_dir: &Path, herd: &str) -> PathBuf {
-    state_dir.join("gates").join(format!("{herd}.1.jsonl"))
-}
-
-fn lock(state_dir: &Path, herd: &str) -> PathBuf {
-    state_dir.join("gates").join(format!("{herd}.lock"))
 }
 
 #[cfg(test)]
@@ -161,10 +180,10 @@ mod tests {
         let heads: Vec<String> = (0..per_file * 2 + 1).map(|i| format!("{i:08x}")).collect();
 
         for head in &heads {
-            record(dir.path(), "h", &run(head)).unwrap();
+            FileGates::new(dir.path()).record("h", &run(head)).unwrap();
         }
 
-        let (runs, warnings) = read(dir.path(), "h");
+        let (runs, warnings) = FileGates::new(dir.path()).read("h");
         assert_eq!(warnings, Vec::<String>::new());
         let read: Vec<&str> = runs.iter().map(|r| r.head.as_str()).collect();
         let kept: Vec<&str> = heads[per_file..].iter().map(String::as_str).collect();
@@ -174,8 +193,8 @@ mod tests {
     #[test]
     fn an_unknown_outcome_and_a_torn_line_read_as_unknown_and_a_warning() {
         let dir = tempfile::tempdir().unwrap();
-        record(dir.path(), "h", &run("a")).unwrap();
-        let path = live(dir.path(), "h");
+        FileGates::new(dir.path()).record("h", &run("a")).unwrap();
+        let path = FileGates::new(dir.path()).live("h");
         let later = serde_json::to_string(&run("b"))
             .unwrap()
             .replace("pass", "flaky");
@@ -183,7 +202,7 @@ mod tests {
         text.push_str(&format!("{later}\n{{\"head\":\n"));
         fs::write(&path, text).unwrap();
 
-        let (runs, warnings) = read(dir.path(), "h");
+        let (runs, warnings) = FileGates::new(dir.path()).read("h");
 
         let outcomes: Vec<_> = runs.iter().map(|r| r.outcome.clone()).collect();
         assert_eq!(outcomes, [Outcome::Pass, Outcome::Unknown]);
@@ -193,14 +212,14 @@ mod tests {
     #[test]
     fn a_run_recorded_after_a_torn_line_starts_a_line_of_its_own() {
         let dir = tempfile::tempdir().unwrap();
-        record(dir.path(), "h", &run("a")).unwrap();
-        let path = live(dir.path(), "h");
+        FileGates::new(dir.path()).record("h", &run("a")).unwrap();
+        let path = FileGates::new(dir.path()).live("h");
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(b"{\"head\":").unwrap();
 
-        record(dir.path(), "h", &run("b")).unwrap();
+        FileGates::new(dir.path()).record("h", &run("b")).unwrap();
 
-        let (runs, warnings) = read(dir.path(), "h");
+        let (runs, warnings) = FileGates::new(dir.path()).read("h");
         let heads: Vec<&str> = runs.iter().map(|r| r.head.as_str()).collect();
         assert_eq!(heads, ["a", "b"]);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -210,24 +229,24 @@ mod tests {
     fn a_record_waits_while_another_writer_holds_the_herd_s_gates() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("gates")).unwrap();
-        let held = Lock::try_take(File::create(lock(dir.path(), "h")).unwrap())
+        let held = Lock::try_take(File::create(FileGates::new(dir.path()).lock("h")).unwrap())
             .unwrap()
             .unwrap();
         let state = dir.path().to_path_buf();
 
-        let writer = std::thread::spawn(move || record(&state, "h", &run("a")));
+        let writer = std::thread::spawn(move || FileGates::new(&state).record("h", &run("a")));
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let while_held = read(dir.path(), "h").0.len();
+        let while_held = FileGates::new(dir.path()).read("h").0.len();
         drop(held);
         writer.join().unwrap().unwrap();
 
         assert_eq!(while_held, 0);
-        assert_eq!(read(dir.path(), "h").0.len(), 1);
+        assert_eq!(FileGates::new(dir.path()).read("h").0.len(), 1);
     }
 
     #[test]
     fn a_herd_that_never_gated_reads_as_no_runs_and_no_warnings() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read(dir.path(), "h"), (vec![], vec![]));
+        assert_eq!(FileGates::new(dir.path()).read("h"), (vec![], vec![]));
     }
 }
