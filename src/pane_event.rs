@@ -3,8 +3,6 @@
 //! first; a watch prints them only from the mailbox, so each prints once.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -174,7 +172,7 @@ fn pane_event(
             record_blocked(mailboxes, &member.name, now)?;
         }
         ("pane.agent_status_changed", Some("working" | "idle" | "done")) => {
-            notify::forget_block(mailboxes.reports_dir(), &member.name)?;
+            notify::forget_block(mailboxes, &member.name)?;
         }
         ("pane.exited", _) => {
             record_gone(mailboxes, &member.name, None, now)?;
@@ -190,17 +188,13 @@ fn pane_event(
 /// Appends a `blocked` entry to `name`'s mailbox unless its current block
 /// already has one. Returns whether it appended.
 pub fn record_blocked(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Result<bool> {
-    let dir = mailboxes.reports_dir();
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let mark = dir.join(format!("{name}.{BLOCK_RECORDED}"));
-    match OpenOptions::new().write(true).create_new(true).open(&mark) {
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("create {}", mark.display())),
+    let marks = mailboxes.marks();
+    if !marks.create_new(name, BLOCK_RECORDED)? {
+        return Ok(false);
     }
     if let Err(e) = mailboxes.append(name, &Entry::new(now, Body::Blocked { reason: None })) {
         // Unmarked, the next blocked event or poll records it again.
-        let _ = fs::remove_file(&mark);
+        let _ = marks.remove(name, BLOCK_RECORDED);
         return Err(e);
     }
     Ok(true)
@@ -215,18 +209,12 @@ pub fn record_block_reason(
     reason: &str,
     now: SystemTime,
 ) -> Result<()> {
-    let dir = mailboxes.reports_dir();
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let mark = dir.join(format!("{name}.{BLOCK_RECORDED}"));
-    let marked = match OpenOptions::new().write(true).create_new(true).open(&mark) {
-        Ok(_) => true,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
-        Err(e) => return Err(e).with_context(|| format!("create {}", mark.display())),
-    };
+    let marks = mailboxes.marks();
+    let marked = marks.create_new(name, BLOCK_RECORDED)?;
     let reason = Some(reason.to_string());
     if let Err(e) = mailboxes.append(name, &Entry::new(now, Body::Blocked { reason })) {
         if marked {
-            let _ = fs::remove_file(&mark);
+            let _ = marks.remove(name, BLOCK_RECORDED);
         }
         return Err(e);
     }
@@ -240,8 +228,7 @@ pub fn block_reason<'a>(
     name: &str,
     entries: &'a [Entry],
 ) -> Option<&'a str> {
-    let dir = mailboxes.reports_dir();
-    if !dir.join(format!("{name}.{BLOCK_RECORDED}")).exists() {
+    if !mailboxes.marks().exists(name, BLOCK_RECORDED) {
         return None;
     }
     entries.iter().rev().find_map(|e| match &e.body {
@@ -258,11 +245,12 @@ const DIALOG_GRACE: Duration = Duration::from_secs(15);
 /// Whether `name`'s block was just recorded with a reason, so herdr may not
 /// show it blocked yet.
 pub fn dialog_pending(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> bool {
-    let dir = mailboxes.reports_dir();
-    let mark = dir.join(format!("{name}.{BLOCK_RECORDED}"));
-    let fresh = fs::metadata(&mark)
-        .and_then(|m| m.modified())
-        .is_ok_and(|at| now.duration_since(at).unwrap_or_default() < DIALOG_GRACE);
+    let fresh = mailboxes
+        .marks()
+        .stamp(name, BLOCK_RECORDED)
+        .ok()
+        .flatten()
+        .is_some_and(|at| now.duration_since(at.modified).unwrap_or_default() < DIALOG_GRACE);
     fresh
         && mailboxes
             .history(name)
@@ -399,6 +387,7 @@ pub fn record_gone_after(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::fs;
     use std::time::Duration;
 
     use super::*;

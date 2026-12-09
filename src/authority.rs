@@ -836,6 +836,86 @@ mod tests {
         assert_eq!(texts, ["flat", "new"]);
     }
 
+    #[test]
+    fn a_member_s_marks_are_files_named_member_dot_kind_beside_its_mailbox() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+        let marks = authority.mailboxes().marks();
+
+        assert!(marks.create_new("lh-1", "blocked").unwrap());
+        assert!(!marks.create_new("lh-1", "blocked").unwrap());
+        marks.write("lead", "merges", "{}").unwrap();
+        let added = ["a".to_string(), "b".to_string(), "a".to_string()];
+        assert_eq!(marks.add_lines("lh-1", "notified", &added).unwrap(), 2);
+        assert_eq!(marks.add_lines("lh-1", "notified", &added).unwrap(), 0);
+        assert!(marks.create_new("", "notify-herdr.failed").unwrap());
+
+        let reports = state.path().join("reports");
+        assert!(reports.join("lh-1.blocked").is_file());
+        assert!(reports.join(".notify-herdr.failed").is_file());
+        assert_eq!(
+            fs::read_to_string(reports.join("lead.merges")).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            fs::read_to_string(reports.join("lh-1.notified")).unwrap(),
+            "a\nb\n"
+        );
+    }
+
+    #[test]
+    fn mem_authority_marks_can_be_made_read_listed_and_removed() {
+        let authority = MemAuthority::<crate::ledger::MemLedger>::default();
+        let marks = authority.mailboxes().marks();
+
+        assert_eq!(marks.read("lead", "merges").unwrap(), None);
+        marks.write("lead", "merges", "{\"since\":1}").unwrap();
+        marks.create_new("lh-1", "blocked").unwrap();
+        let stamp = marks.stamp("lh-1", "blocked").unwrap();
+
+        assert_eq!(
+            marks.read("lead", "merges").unwrap().as_deref(),
+            Some("{\"since\":1}")
+        );
+        let listed = marks.list("blocked").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].0.as_str(), Some(listed[0].1)), ("lh-1", stamp));
+        marks.remove("lh-1", "blocked").unwrap();
+        marks.remove("lh-1", "blocked").unwrap();
+        assert!(!marks.exists("lh-1", "blocked"));
+        assert_eq!(marks.stamp("lh-1", "blocked").unwrap(), None);
+    }
+
+    /// Modules whose marks go through `Mailboxes::marks`, and text that would
+    /// reach those files another way.
+    const MARK_MODULES: &[&str] = &["notify.rs", "pane_event.rs", "merge_alert.rs"];
+    const MARK_PATHS: &[&str] = &[
+        "reports_dir()",
+        ".join(format!(",
+        "OpenOptions",
+        "remove_file",
+    ];
+
+    #[test]
+    fn notify_pane_event_and_merge_alert_reach_marks_only_through_the_store() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut strays = vec![];
+        for file in MARK_MODULES {
+            let text = fs::read_to_string(src.join(file)).unwrap();
+            for line in text.lines() {
+                if line.trim_start() == "mod tests {" {
+                    break;
+                }
+                if !line.trim_start().starts_with("//")
+                    && MARK_PATHS.iter().any(|text| line.contains(text))
+                {
+                    strays.push(format!("{file}: {}", line.trim()));
+                }
+            }
+        }
+        assert_eq!(strays, Vec::<String>::new());
+    }
+
     /// Text naming a mailbox's or its cursors' files, or building the store
     /// from a path, which only the embedded modules may hold.
     const MAILBOX_FILES: &[&str] = &[

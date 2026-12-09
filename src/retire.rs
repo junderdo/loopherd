@@ -228,7 +228,7 @@ pub fn retire_and_close(
             record
         }
     };
-    out.extend(forget_marks(mailboxes.reports_dir(), name));
+    out.extend(forget_marks(mailboxes, name));
     for pane in record.env_pane_id.iter().chain([&record.pane_id]) {
         out.extend(crate::awaiting::unmark(mailboxes.reports_dir(), pane, name));
     }

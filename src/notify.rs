@@ -3,8 +3,8 @@
 //! a merge only the human should make, per `config.toml`'s `[notify]` table.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -12,9 +12,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::lock::Lock;
 use crate::pane_event::BLOCK_RECORDED;
-use crate::report::{Body, Entry, Mailboxes};
+use crate::report::{Body, Entry, Mailboxes, Stamp};
 use crate::shell;
 use crate::template::Template;
 
@@ -189,7 +188,7 @@ pub struct Launch {
 /// other launch is tried, and the first failure is returned.
 pub fn send(
     config: &Config,
-    mailboxes: &Path,
+    mailboxes: &Mailboxes,
     events: &[Waiting],
     launch: &mut dyn FnMut(Launch) -> Result<()>,
 ) -> Result<()> {
@@ -205,10 +204,11 @@ pub fn send(
         };
         let marked = match &event.at {
             Some(at) => first_to_notify(mailboxes, &event.member, event.kind, at),
+            // Until a watch sees it unblocked, or its broker running.
             None if event.kind == Kind::NoBroker => {
-                first_to_mark(mailboxes, &event.member, NO_BROKER)
+                mailboxes.marks().create_new(&event.member, NO_BROKER)
             }
-            None => first_to_mark(mailboxes, &event.member, "blocked"),
+            None => mailboxes.marks().create_new(&event.member, "blocked"),
         };
         match marked {
             Ok(true) => {}
@@ -290,18 +290,19 @@ pub fn run(
     };
     match problem {
         Some(problem) => failed(launch, mailboxes, &problem, now),
-        None => match fs::remove_file(marker(mailboxes.reports_dir(), launch.sender)) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(e).context("clear the failure mark"),
-            _ => Ok(()),
-        },
+        None => mailboxes
+            .marks()
+            .remove("", failure_mark(launch.sender))
+            .context("clear the failure mark"),
     }
 }
 
-fn marker(mailboxes: &Path, sender: Sender) -> std::path::PathBuf {
-    mailboxes.join(match sender {
-        Sender::Herdr => ".notify-herdr.failed",
-        Sender::Command => ".notify-command.failed",
-    })
+/// The store-wide mark a sender's failure leaves: `.notify-<sender>.failed`.
+fn failure_mark(sender: Sender) -> &'static str {
+    match sender {
+        Sender::Herdr => "notify-herdr.failed",
+        Sender::Command => "notify-command.failed",
+    }
 }
 
 /// Notes in its member's mailbox that `launch` failed with `problem`, unless
@@ -316,33 +317,19 @@ pub fn failed(
         Sender::Herdr => "herdr's toast",
         Sender::Command => "notify command",
     };
-    let dir = mailboxes.reports_dir();
-    let mark = marker(dir, launch.sender);
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    match OpenOptions::new().write(true).create_new(true).open(&mark) {
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(()),
-        opened => opened.with_context(|| format!("create {}", mark.display()))?,
-    };
+    let marks = mailboxes.marks();
+    let mark = failure_mark(launch.sender);
+    if !marks.create_new("", mark)? {
+        return Ok(());
+    }
     let text =
         format!("{what} failed ({problem}); further failures go unnoted until it next succeeds");
     let noted = mailboxes.append(&launch.member, &Entry::new(now, Body::Note { text }));
     if noted.is_err() {
         // Unmarked, so the next failure tries the note again.
-        let _ = fs::remove_file(&mark);
+        let _ = marks.remove("", mark);
     }
     noted
-}
-
-/// Marks `member` notified as blocked, or as having no broker, unless a watch
-/// already did since it was last seen unblocked, or with its broker running.
-fn first_to_mark(mailboxes: &Path, member: &str, mark: &str) -> Result<bool> {
-    fs::create_dir_all(mailboxes).with_context(|| format!("create {}", mailboxes.display()))?;
-    let path = mailboxes.join(format!("{member}.{mark}"));
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
-    }
 }
 
 /// The mark a lead's `no_broker` notification leaves until a watch sees its broker running.
@@ -350,41 +337,23 @@ const NO_BROKER: &str = "no-broker";
 
 /// Removes `lead`'s `no_broker` mark, as a watch saw its broker running, so
 /// its next outage is sent.
-pub fn broker_running(mailboxes: &Path, lead: &str) -> Result<()> {
-    let path = mailboxes.join(format!("{lead}.{NO_BROKER}"));
-    match fs::remove_file(&path) {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("remove {}", path.display()))
-        }
-        _ => Ok(()),
-    }
+pub fn broker_running(mailboxes: &Mailboxes, lead: &str) -> Result<()> {
+    mailboxes.marks().remove(lead, NO_BROKER)
 }
 
 /// The marks a block leaves in a mailboxes directory, as they stood before a
 /// watch read statuses: `<member>.blocked` once it is notified, and
 /// `<member>.block-recorded` once its mailbox has its `blocked` entry.
-pub struct BlockMarks(HashMap<String, (u64, SystemTime)>);
+pub struct BlockMarks(HashMap<(String, &'static str), Stamp>);
 
 const BLOCK_MARKS: [&str; 2] = ["blocked", BLOCK_RECORDED];
 
 impl BlockMarks {
-    pub fn read(mailboxes: &Path) -> Result<BlockMarks> {
+    pub fn read(mailboxes: &Mailboxes) -> Result<BlockMarks> {
         let mut marks = HashMap::new();
-        let entries = match fs::read_dir(mailboxes) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BlockMarks(marks)),
-            entries => entries.with_context(|| format!("read {}", mailboxes.display()))?,
-        };
-        for entry in entries {
-            let entry = entry.with_context(|| format!("read {}", mailboxes.display()))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_mark = BLOCK_MARKS
-                .iter()
-                .any(|kind| name.strip_suffix(kind).is_some_and(|n| n.ends_with('.')));
-            if !is_mark {
-                continue;
-            }
-            if let Some(id) = mark_id(&entry.path())? {
-                marks.insert(name, id);
+        for kind in BLOCK_MARKS {
+            for (member, stamp) in mailboxes.marks().list(kind)? {
+                marks.insert((member, kind), stamp);
             }
         }
         Ok(BlockMarks(marks))
@@ -393,21 +362,14 @@ impl BlockMarks {
     /// Clears `member`'s block marks, as a watch saw it not blocked, so its
     /// next block is sent and recorded. A mark made since
     /// [`BlockMarks::read`] stays: it is for a block that status read predates.
-    pub fn unblocked(&self, mailboxes: &Path, member: &str) -> Result<()> {
+    pub fn unblocked(&self, mailboxes: &Mailboxes, member: &str) -> Result<()> {
+        let marks = mailboxes.marks();
         for kind in BLOCK_MARKS {
-            let file = format!("{member}.{kind}");
-            let path = mailboxes.join(&file);
-            let Some(seen) = self.0.get(&file) else {
+            let Some(seen) = self.0.get(&(member.to_string(), kind)) else {
                 continue;
             };
-            if mark_id(&path)?.as_ref() != Some(seen) {
-                continue;
-            }
-            match fs::remove_file(&path) {
-                Err(e) if e.kind() != ErrorKind::NotFound => {
-                    return Err(e).with_context(|| format!("remove {}", path.display()));
-                }
-                _ => {}
+            if marks.stamp(member, kind)?.as_ref() == Some(seen) {
+                marks.remove(member, kind)?;
             }
         }
         Ok(())
@@ -416,36 +378,16 @@ impl BlockMarks {
 
 /// Removes `member`'s block marks, as herdr reported it not blocked, so its
 /// next block is recorded and sent.
-pub fn forget_block(mailboxes: &Path, member: &str) -> Result<()> {
+pub fn forget_block(mailboxes: &Mailboxes, member: &str) -> Result<()> {
     for kind in BLOCK_MARKS {
-        let path = mailboxes.join(format!("{member}.{kind}"));
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("remove {}", path.display()));
-            }
-            _ => {}
-        }
+        mailboxes.marks().remove(member, kind)?;
     }
     Ok(())
 }
 
-/// A mark's inode and mtime, so a mark removed and made again reads as new.
-fn mark_id(path: &Path) -> Result<Option<(u64, SystemTime)>> {
-    use std::os::unix::fs::MetadataExt;
-    match fs::metadata(path) {
-        Ok(meta) => Ok(Some((
-            meta.ino(),
-            meta.modified()
-                .with_context(|| format!("read {}'s mtime", path.display()))?,
-        ))),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
-    }
-}
-
 /// Removes `member`'s notify marks and a lead's merge-alert state, for a member that will never wake a watch
 /// again. Returns a warning naming each mark that couldn't be removed.
-pub fn forget_marks(mailboxes: &Path, member: &str) -> Vec<String> {
+pub fn forget_marks(mailboxes: &Mailboxes, member: &str) -> Vec<String> {
     [
         "notified",
         "blocked",
@@ -455,19 +397,14 @@ pub fn forget_marks(mailboxes: &Path, member: &str) -> Vec<String> {
         "merges.lock",
     ]
     .iter()
-    .map(|kind| mailboxes.join(format!("{member}.{kind}")))
-    .filter_map(|path| match fs::remove_file(&path) {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            Some(format!("warning: remove {}: {e}", path.display()))
-        }
-        _ => None,
-    })
+    .filter_map(|kind| mailboxes.marks().remove(member, kind).err())
+    .map(|e| format!("warning: {e:#}"))
     .collect()
 }
 
 /// Marks `member`'s `kind` event at `at` notified unless a watch already did,
 /// returning whether this call marked it.
-pub fn first_to_notify(mailboxes: &Path, member: &str, kind: Kind, at: &str) -> Result<bool> {
+pub fn first_to_notify(mailboxes: &Mailboxes, member: &str, kind: Kind, at: &str) -> Result<bool> {
     Ok(first_to_notify_each(mailboxes, member, kind, &[at])? == 1)
 }
 
@@ -475,7 +412,7 @@ pub fn first_to_notify(mailboxes: &Path, member: &str, kind: Kind, at: &str) -> 
 /// already did, returning how many this call marked. One lock covers them
 /// all, so two calls never split a set of marks between them.
 pub fn first_to_notify_each(
-    mailboxes: &Path,
+    mailboxes: &Mailboxes,
     member: &str,
     kind: Kind,
     ats: &[&str],
@@ -483,35 +420,11 @@ pub fn first_to_notify_each(
     if ats.is_empty() {
         return Ok(0);
     }
-    fs::create_dir_all(mailboxes).with_context(|| format!("create {}", mailboxes.display()))?;
-    let path = mailboxes.join(format!("{member}.notified"));
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let mut marks =
-        Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))?;
-    let mut text = String::new();
-    marks
-        .read_to_string(&mut text)
-        .with_context(|| format!("read {}", path.display()))?;
-    let mut new = vec![];
-    for at in ats {
-        let mark = format!("{} {at}", kind.as_str());
-        if !text.lines().any(|line| line == mark) && !new.contains(&mark) {
-            new.push(mark);
-        }
-    }
-    if !new.is_empty() {
-        // One write, so a failure usually leaves none of them marked.
-        let lines = new.join("\n") + "\n";
-        marks
-            .write_all(lines.as_bytes())
-            .with_context(|| format!("write {}", path.display()))?;
-    }
-    Ok(new.len())
+    let lines: Vec<String> = ats
+        .iter()
+        .map(|at| format!("{} {at}", kind.as_str()))
+        .collect();
+    mailboxes.marks().add_lines(member, "notified", &lines)
 }
 
 const MAX_TEXT: usize = 200;
@@ -1008,7 +921,7 @@ mod tests {
 
     fn sent(config: &Config, mailboxes: &Path, events: &[Waiting]) -> Vec<Launch> {
         let mut launched = vec![];
-        send(config, mailboxes, events, &mut |l| {
+        send(config, &Mailboxes::at(mailboxes), events, &mut |l| {
             launched.push(l);
             Ok(())
         })
@@ -1209,14 +1122,14 @@ mod tests {
     fn a_block_marked_after_a_watchs_status_read_outlives_that_watch_seeing_it_unblocked() {
         let dir = tempfile::tempdir().unwrap();
         let config = enabled("herdr = false\ncommand = ['n']\n");
-        let stale = BlockMarks::read(dir.path()).unwrap();
+        let stale = BlockMarks::read(&Mailboxes::at(dir.path())).unwrap();
         assert_eq!(sent(&config, dir.path(), &[blocked("lh-4")]).len(), 1);
 
-        stale.unblocked(dir.path(), "lh-4").unwrap();
+        stale.unblocked(&Mailboxes::at(dir.path()), "lh-4").unwrap();
         assert!(sent(&config, dir.path(), &[blocked("lh-4")]).is_empty());
 
-        let fresh = BlockMarks::read(dir.path()).unwrap();
-        fresh.unblocked(dir.path(), "lh-4").unwrap();
+        let fresh = BlockMarks::read(&Mailboxes::at(dir.path())).unwrap();
+        fresh.unblocked(&Mailboxes::at(dir.path()), "lh-4").unwrap();
         assert_eq!(sent(&config, dir.path(), &[blocked("lh-4")]).len(), 1);
     }
 
@@ -1226,17 +1139,19 @@ mod tests {
         let config = enabled("herdr = false\ncommand = ['n']\n");
         let mark = dir.path().join("lh-4.blocked");
         sent(&config, dir.path(), &[blocked("lh-4")]);
-        let before = BlockMarks::read(dir.path()).unwrap();
+        let before = BlockMarks::read(&Mailboxes::at(dir.path())).unwrap();
 
         // Made again on top, so it has another inode.
         let again = dir.path().join("lh-4.blocked.new");
         fs::write(&again, "").unwrap();
         fs::rename(&again, &mark).unwrap();
-        before.unblocked(dir.path(), "lh-4").unwrap();
+        before
+            .unblocked(&Mailboxes::at(dir.path()), "lh-4")
+            .unwrap();
         assert!(mark.exists());
 
         // An inode reused by a mark made again reads as new by its mtime.
-        let before = BlockMarks::read(dir.path()).unwrap();
+        let before = BlockMarks::read(&Mailboxes::at(dir.path())).unwrap();
         let later = fs::metadata(&mark).unwrap().modified().unwrap() + Duration::from_secs(5);
         fs::File::options()
             .write(true)
@@ -1244,7 +1159,9 @@ mod tests {
             .unwrap()
             .set_modified(later)
             .unwrap();
-        before.unblocked(dir.path(), "lh-4").unwrap();
+        before
+            .unblocked(&Mailboxes::at(dir.path()), "lh-4")
+            .unwrap();
         assert!(mark.exists());
     }
 
@@ -1343,7 +1260,7 @@ mod tests {
 
         let result = send(
             &config,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &[question("lh-3", "Which way?", "t1"), blocked("lh-4")],
             &mut |_| {
                 tried += 1;
@@ -1574,7 +1491,7 @@ mod tests {
 
         let result = send(
             &config,
-            dir.path(),
+            &Mailboxes::at(dir.path()),
             &[question("lh-3", "Which way?", "t1"), blocked("lh-4")],
             &mut |l| {
                 launched.push(l.args);

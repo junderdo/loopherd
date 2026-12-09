@@ -1,9 +1,6 @@
 //! Telling the human of each pull request merged into a lead's repo while
 //! the lead runs with `merge` off (D85).
 
-use std::fs;
-use std::io::ErrorKind;
-use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -12,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use crate::github::{self, Merges};
 use crate::herd::{self, Paths};
 use crate::ledger::Ledger;
-use crate::lock::Lock;
 use crate::notify::{self, Kind, Waiting};
 use crate::report::{Body, Mailboxes};
 
@@ -187,12 +183,8 @@ impl MergeAlerts {
         // Marked only once the window is saved, so an unsaved one finds them again
         // unmarked, and under one lock, so two watches don't each count a part.
         let urls: Vec<&str> = prs.iter().map(|pr| pr.url.as_str()).collect();
-        let marked = notify::first_to_notify_each(
-            self.mailboxes.reports_dir(),
-            &self.lead,
-            Kind::MergeAlert,
-            &urls,
-        );
+        let marked =
+            notify::first_to_notify_each(&self.mailboxes, &self.lead, Kind::MergeAlert, &urls);
         let unsent = match marked {
             Ok(unsent) => unsent,
             Err(e) => {
@@ -254,43 +246,20 @@ impl MergeAlerts {
         Ok(revived)
     }
 
-    fn path(&self) -> PathBuf {
-        self.mailboxes
-            .reports_dir()
-            .join(format!("{}.merges", self.lead))
-    }
-
     /// `None` when there is none or it can't be parsed, which starts a new window.
     fn load(&self) -> Result<Option<State>> {
-        let path = self.path();
-        match fs::read_to_string(&path) {
-            Ok(text) => Ok(serde_json::from_str(&text).ok()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-        }
+        let text = self.mailboxes.marks().read(&self.lead, MERGES)?;
+        Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
     }
 
     fn save(&self, state: &State) -> Result<()> {
-        let path = self.path();
         let text = serde_json::to_string(state)?;
-        let dir = self.mailboxes.reports_dir();
-        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let lock = path.with_extension("merges.lock");
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock)
-            .with_context(|| format!("open {}", lock.display()))?;
-        // Two watches of one lead share the temporary name below.
-        let _held = Lock::wait(file, crate::lock::BRIEF)
-            .with_context(|| format!("lock {}", lock.display()))?;
-        // Renamed into place, so a watch killed mid-write leaves the old state.
-        let new = path.with_extension("merges.new");
-        fs::write(&new, text).with_context(|| format!("write {}", new.display()))?;
-        fs::rename(&new, &path).with_context(|| format!("write {}", path.display()))
+        self.mailboxes.marks().write(&self.lead, MERGES, &text)
     }
 }
+
+/// The mark holding a lead's [`State`].
+const MERGES: &str = "merges";
 
 fn parse(at: &str) -> Result<SystemTime> {
     humantime::parse_rfc3339_weak(at).with_context(|| format!("read time {at}"))
@@ -340,7 +309,8 @@ mod rfc3339 {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Barrier};
     use std::thread;
 
