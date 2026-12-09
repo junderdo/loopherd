@@ -275,26 +275,29 @@ impl MergeMethod {
     }
 }
 
-/// The method `github` allows when it allows only squash or only merge
-/// commits; else, both allowed or unreadable, the human's pick, squash by default.
-fn merge_method(github: &GitHub, ask: &ask::Asker) -> Result<MergeMethod> {
-    let allowed = gh(
-        Some(&github.token),
-        &[
-            "repo",
-            "view",
-            &github.slug,
-            "--json",
-            "squashMergeAllowed,mergeCommitAllowed",
-            "--jq",
-            "[.squashMergeAllowed, .mergeCommitAllowed] | map(tostring) | join(\" \")",
-        ],
-    );
-    let slug = &github.slug;
+/// The method `slug` allows when it allows only squash or only merge commits;
+/// else, both allowed or unreadable (no `token` included), the human's pick,
+/// squash by default.
+fn merge_method(slug: &str, token: Option<&str>, ask: &ask::Asker) -> Result<MergeMethod> {
+    let allowed = token.and_then(|token| {
+        gh(
+            Some(token),
+            &[
+                "repo",
+                "view",
+                slug,
+                "--json",
+                "squashMergeAllowed,mergeCommitAllowed",
+                "--jq",
+                "[.squashMergeAllowed, .mergeCommitAllowed] | map(tostring) | join(\" \")",
+            ],
+        )
+        .ok()
+    });
     let why = match allowed.as_deref().map(str::trim) {
-        Ok("true false") => return Ok(MergeMethod::Squash),
-        Ok("false true") => return Ok(MergeMethod::Merge),
-        Ok("true true") => format!("{slug} allows squash and merge commits."),
+        Some("true false") => return Ok(MergeMethod::Squash),
+        Some("false true") => return Ok(MergeMethod::Merge),
+        Some("true true") => format!("{slug} allows squash and merge commits."),
         _ => format!("init can't read which merge methods {slug} allows."),
     };
     ask.value(
@@ -740,7 +743,7 @@ fn settle(
         parse_branch,
     )?;
     let merge_method = match (&github, lead) {
-        (Some(github), true) => merge_method(github, ask)?,
+        (Some(github), true) => merge_method(&github.slug, Some(&github.token), ask)?,
         _ => MergeMethod::Squash,
     };
     let groom_name_fits = crate::spawn::validate_name(&format!("groom-{name}")).is_ok();
