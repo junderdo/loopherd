@@ -222,8 +222,10 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
     let c =
         |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
     let (a, b) = (c(a)?, c(b)?);
+    // The raw syscall, because the musl Rust bundles has no renameat2 wrapper.
     let done = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             a.as_ptr(),
             libc::AT_FDCWD,
@@ -266,7 +268,8 @@ fn remove_old_copy(dir: &Path) {
 }
 
 /// Removes what a crashed `replace_old_copy` left in `link`: its temp links,
-/// and old copies holding at most loopherd's SKILL.md. Call it under the lock.
+/// and old copies, under either name, holding at most loopherd's SKILL.md.
+/// Call it under the lock.
 fn sweep_leftovers(link: &Path) {
     let Ok(entries) = fs::read_dir(link) else {
         return;
@@ -285,7 +288,7 @@ fn sweep_leftovers(link: &Path) {
         };
         if rest.ends_with(".tmp") && meta.is_symlink() {
             let _ = fs::remove_file(&path);
-        } else if rest.ends_with(".old") && meta.is_dir() {
+        } else if (rest.ends_with(".old") || rest.ends_with(".tmp")) && meta.is_dir() {
             if holds_only_our_skill(&path) {
                 let _ = fs::remove_file(path.join("SKILL.md"));
             }
@@ -1215,6 +1218,16 @@ mod tests {
         fs::create_dir_all(&stranded).unwrap();
         fs::write(stranded.join("SKILL.md"), "---\nname: loopherd\n---\nold\n").unwrap();
         fs::create_dir_all(link.join(".loopherd.123-1.old")).unwrap();
+        let exchanged = link.join(".loopherd.9-0.tmp");
+        fs::create_dir_all(&exchanged).unwrap();
+        fs::write(
+            exchanged.join("SKILL.md"),
+            "---\nname: loopherd\n---\nold\n",
+        )
+        .unwrap();
+        let mine_tmp = link.join(".loopherd.mine.tmp");
+        fs::create_dir_all(&mine_tmp).unwrap();
+        fs::write(mine_tmp.join("notes.md"), "mine").unwrap();
         std::os::unix::fs::symlink(
             "../../.agents/skills/loopherd",
             link.join(".loopherd.123-0.tmp"),
@@ -1231,7 +1244,10 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         names.sort();
-        assert_eq!(names, [".loopherd.mine.old", "loopherd"]);
+        assert_eq!(
+            names,
+            [".loopherd.mine.old", ".loopherd.mine.tmp", "loopherd"]
+        );
         assert_eq!(fs::read_to_string(mine.join("notes.md")).unwrap(), "mine");
     }
 
