@@ -46,7 +46,7 @@ source install for `loopherd update`.
   scripts/install --revive-on-startup true
                                        set it (or: false), asking nothing else
   scripts/install --no-extras          install no extras and run no setup, without the questions
-  scripts/install --update             reinstall after a git pull: no splash and no fresh-install questions;
+  scripts/install --update             reinstall after a git pull: no splash and no fresh-install extras;
                                        refreshes loopherd's agent types only if it installed them, prints the
                                        update command for an installed mattpocock-skills plugin, then runs
                                        plain loopherd setup, which asks only about settings still unset
