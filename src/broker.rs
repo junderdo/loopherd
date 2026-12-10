@@ -995,7 +995,8 @@ pub struct Host<'a> {
     pub gates: &'a dyn Gates,
     /// Moves the broker onto a reinstalled loopherd; `None` keeps it on its own.
     pub follow: Option<Follow<'a>>,
-    /// A process whose exit stops the broker as its lead's retirement does.
+    /// A process whose exit stops the broker as its lead's retirement does;
+    /// a request still running [`LEASH_GRACE`] later makes [`serve`] exit the process.
     pub leash: Option<u32>,
 }
 
@@ -1024,7 +1025,9 @@ pub struct Follow<'a> {
 /// holds at most [`LANE_WAITING`] requests waiting and refuses more as busy.
 /// While its lead reads retired it refuses every request it hasn't started,
 /// and returns once none is in flight. Once its leash dies, it does the same,
-/// but exits the process after [`LEASH_GRACE`] with any request still in flight.
+/// but past [`LEASH_GRACE`] answers any request still in flight as failed and
+/// exits the process from here, skipping callers' destructors: its lanes may be
+/// stuck in a herdr call, which nothing bounds.
 ///
 /// `inherited` is the lock a broker it replaced handed it across `exec`.
 /// When `host.follow` finds a new loopherd installed while no request is in
@@ -1154,6 +1157,11 @@ pub fn serve<A: Authority + Clone + Send>(
                     }
                 }
                 if !in_flight.is_empty() {
+                    if let Ok(requests) =
+                        Dir::open(paths.state.as_path(), &["broker", lead, "requests"])
+                    {
+                        abandon(&requests, &replies, in_flight.keys());
+                    }
                     // The scope would join a lane still waiting on its request, so leave without it.
                     let _ = std::fs::remove_file(pid_file(paths, lead));
                     std::process::exit(0);
@@ -1162,7 +1170,7 @@ pub fn serve<A: Authority + Clone + Send>(
             }
             // Not kept: a restart that gives up withdraws its stop, and serving resumes.
             let asked = asked_to_stop(paths, lead);
-            broker_stopping.store(asked, Ordering::SeqCst);
+            broker_stopping.store(asked || unleashed, Ordering::SeqCst);
             if asked {
                 if in_flight.is_empty() {
                     return Ok(Served::Stopped);
@@ -1210,6 +1218,28 @@ pub fn serve<A: Authority + Clone + Send>(
             std::thread::sleep(poll);
         }
     })
+}
+
+/// Answers requests `names`, still running past [`LEASH_GRACE`], as failed and
+/// removes them, so no later broker runs them again; a reply a lane wrote is kept.
+fn abandon<'n>(requests: &Dir, replies: &Path, names: impl Iterator<Item = &'n String>) {
+    let why = format!(
+        "the broker's leash died and this request ran past its {}s grace, so the broker \
+         gave it up; it may have partly run",
+        LEASH_GRACE.as_secs()
+    );
+    let bytes = serde_json::to_vec(&Reply::Failed(why)).unwrap_or_default();
+    for name in names.filter(|name| requests.has(name)) {
+        if let Some(id) = name.strip_suffix(".json") {
+            let partial = replies.join(format!(".{id}.part"));
+            if std::fs::write(&partial, &bytes).is_ok() {
+                // A link, unlike a rename, never replaces a reply the lane wrote meanwhile.
+                let _ = std::fs::hard_link(&partial, replies.join(name));
+                let _ = std::fs::remove_file(&partial);
+            }
+        }
+        requests.remove(name);
+    }
 }
 
 /// What a broker following installs knows of the loopherd on its PATH.

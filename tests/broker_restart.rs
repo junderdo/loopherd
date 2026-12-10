@@ -692,17 +692,22 @@ impl World {
 
     /// Starts the lead's `read lh-1` and waits until it reaches herdr.
     fn read_in_flight(&self, started: &Path) -> std::process::Child {
-        let read = self
-            .loopherd(Some("w1:p1"), &["read", "lh-1"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let read = self.start_read();
         let given_up = Instant::now() + Duration::from_secs(10);
         while !started.exists() {
             assert!(Instant::now() < given_up, "the read never reached herdr");
             std::thread::sleep(Duration::from_millis(20));
         }
         read
+    }
+
+    /// Starts the lead's `read lh-1`, keeping its output.
+    fn start_read(&self) -> std::process::Child {
+        self.loopherd(Some("w1:p1"), &["read", "lh-1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
     }
 }
 
@@ -1391,6 +1396,54 @@ fn a_request_that_hangs_after_the_leash_dies_holds_the_broker_only_for_the_leash
     assert!(!world.serving());
     let read = wait_with_timeout(in_flight, Duration::from_secs(10));
     assert!(!read.status.success());
+}
+
+#[test]
+fn a_request_abandoned_at_the_leash_grace_is_answered_as_failed_and_not_left_to_run_again() {
+    let world = World::new();
+    let (started, _never_released) = world.gate_reads();
+    let mut leash = Leash::new();
+    let mut broker = world.broker_leashed_to(&leash);
+    let in_flight = world.read_in_flight(&started);
+
+    leash.kill();
+
+    assert!(broker.wait_exited(Duration::from_secs(10)));
+    let read = wait_with_timeout(in_flight, Duration::from_secs(10));
+    assert!(!read.status.success());
+    let stderr = String::from_utf8_lossy(&read.stderr);
+    assert!(stderr.contains("it may have partly run"), "{stderr}");
+    let requests = world
+        .root
+        .path()
+        .join("state/loopherd/broker/lead-k/requests");
+    assert_eq!(fs::read_dir(requests).unwrap().count(), 0);
+}
+
+#[test]
+fn a_request_queued_behind_one_in_flight_when_the_leash_dies_is_refused_unstarted() {
+    let world = World::new();
+    let (started, release) = world.gate_reads();
+    let mut leash = Leash::new();
+    let mut broker = world.broker_leashed_to(&leash);
+    let in_flight = world.read_in_flight(&started);
+    let queued = world.start_read();
+    std::thread::sleep(Duration::from_millis(300));
+
+    leash.kill();
+    std::thread::sleep(Duration::from_millis(300));
+    fs::remove_file(&started).unwrap();
+    fs::write(&release, "").unwrap();
+
+    let read = wait_with_timeout(in_flight, Duration::from_secs(10));
+    assert_eq!(stdout(&read), "served\n");
+    let refused = wait_with_timeout(queued, Duration::from_secs(10));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("takes no new requests"),
+        "{refused:?}"
+    );
+    assert!(broker.wait_exited(Duration::from_secs(2)));
+    assert!(!started.exists(), "the queued read reached herdr");
 }
 
 #[test]
