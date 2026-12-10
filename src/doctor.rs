@@ -1079,7 +1079,7 @@ fn state_checks(
         .filter(|r| only.is_none_or(|herd| r.herd.as_deref() == Some(herd)))
         .collect();
     let mailboxes = setup.authority.mailboxes();
-    let local = crate::report::local::dir(setup.authority.local_paths());
+    let local = crate::report::local::dir(setup.authority.local_paths().state);
     for member in &members {
         checks.extend(mailbox_checks(mailboxes, &local, &member.name));
     }
@@ -1983,8 +1983,8 @@ mod tests {
         }
 
         fn herd_file(&self, herd: &str, text: &str) {
-            std::fs::create_dir_all(&self.paths().herds).unwrap();
-            std::fs::write(self.paths().herds.join(format!("{herd}.toml")), text).unwrap();
+            std::fs::create_dir_all(self.paths().herds_dir()).unwrap();
+            std::fs::write(self.paths().herds_dir().join(format!("{herd}.toml")), text).unwrap();
         }
 
         /// A herd file for `herd` whose repo is a fresh git repo.
@@ -2045,7 +2045,8 @@ mod tests {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
                 definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
-                herds: dir.path().join("config/herds"),
+                definitions_dir: dir.path().join("config/herds"),
+                config: dir.path().join("config"),
                 home: dir.path().to_path_buf(),
                 state: dir.path().join("state"),
                 paused: dir.path().join("state/paused"),
@@ -2959,7 +2960,7 @@ mod tests {
             &m.install.settings,
         )
         .unwrap();
-        let file = m.paths().herds.join("bad.toml");
+        let file = m.paths().herds_dir().join("bad.toml");
         let checks = m.checks(None, &herdr()).unwrap();
         let bad = checks.iter().find(|c| c.name == "herd bad").unwrap();
         assert_eq!(bad.status, Status::Failure);
@@ -5078,7 +5079,11 @@ mod tests {
     fn a_repo_given_from_home_is_expanded() {
         let m = machine(&ALL);
         let repo = m.herd("h");
-        std::fs::write(m.paths().herds.join("h.toml"), "repo = \"~/repos/h\"\n").unwrap();
+        std::fs::write(
+            m.paths().herds_dir().join("h.toml"),
+            "repo = \"~/repos/h\"\n",
+        )
+        .unwrap();
         let checks = m.checks(None, &herdr()).unwrap();
         let check = checks.iter().find(|c| c.name == "herd h repo").unwrap();
         assert_eq!(
@@ -5658,13 +5663,13 @@ mod tests {
     #[test]
     fn a_herds_dir_that_cannot_be_read_fails() {
         let m = machine(&ALL);
-        std::fs::write(&m.paths().herds, "").unwrap();
+        std::fs::write(m.paths().herds_dir(), "").unwrap();
         let problems = problems(&m, &herdr());
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(
             problems[0].starts_with(&format!(
                 "failure herd files: read {}: ",
-                m.paths().herds.display()
+                m.paths().herds_dir().display()
             )),
             "{problems:?}"
         );
@@ -5855,7 +5860,8 @@ mod tests {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
                 definitions: crate::herd::Paths::definitions_at(&self.dir.path().join("herds")),
-                herds: self.dir.path().join("herds"),
+                definitions_dir: self.dir.path().join("herds"),
+                config: self.dir.path().to_path_buf(),
                 home: self.dir.path().to_path_buf(),
                 state: self.dir.path().to_path_buf(),
                 paused: self.dir.path().join("paused"),

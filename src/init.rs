@@ -7,6 +7,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+use crate::authority::HerdPrompt;
 use crate::context::Limit;
 use crate::herd::{self, MergeGuard, Paths};
 use crate::worktree::{checkout_root, same_dir};
@@ -567,9 +568,9 @@ fn settle(
     )?;
     let batch_file = grill_batch_file(paths, &name);
     if mode == Mode::Write && req.with.contains(&Template::GrillBatch) {
-        refuse_grill_batch_prompt(&batch_file)?;
+        refuse_grill_batch_prompt(paths, &batch_file)?;
     }
-    let herd_file = paths.herds.join(format!("{name}.toml"));
+    let herd_file = paths.definitions.location(&name)?;
     let recorded = match mode {
         Mode::Diff => Recorded::read(paths, &name),
         Mode::Write => None,
@@ -677,7 +678,7 @@ fn settle(
         given => given.to_vec(),
     };
     let max = ask_max(ask, req.max.or(recorded.as_ref().and_then(|r| r.max)), "3")?;
-    let lead_file = paths.herds.join(format!("{name}-lead.md"));
+    let lead_file = lead_file(paths, &name);
     let lead = loop {
         let lead = ask.yes(
             "Give the herd a lead, a member that feeds, watches and verifies its workers?",
@@ -877,7 +878,7 @@ fn settle(
             if !grill_batch || mode == Mode::Diff || with_grill_batch {
                 break grill_batch;
             }
-            match refuse_grill_batch_prompt(&batch_file) {
+            match refuse_grill_batch_prompt(paths, &batch_file) {
                 Ok(()) => break grill_batch,
                 Err(refusal) if ask.terminal => eprintln!("{refusal}; answer n or remove it"),
                 Err(refusal) => return Err(refusal),
@@ -951,8 +952,8 @@ fn settle(
     })
 }
 
-fn refuse_grill_batch_prompt(file: &Path) -> Result<()> {
-    if fs::symlink_metadata(file).is_ok() {
+fn refuse_grill_batch_prompt(paths: &Paths, file: &Path) -> Result<()> {
+    if paths.definitions.has_prompt(prompt_file(file)) {
         bail!(
             "{} already exists; init never replaces a grill-batch prompt",
             file.display()
@@ -969,7 +970,7 @@ fn ask_context_limit(
     given: Option<String>,
     default: &str,
 ) -> Result<(Option<Limit>, String)> {
-    let config = paths.herds.with_file_name("config.toml");
+    let config = paths.config_dir().join("config.toml");
     let config_file = crate::config::read(&config)?;
     let cap = crate::context::limit_cap(&config)?;
     let unset = config_file
@@ -1042,7 +1043,7 @@ fn ask_max(ask: &ask::Asker, given: Option<u64>, default: &str) -> Result<u64> {
 
 /// `[lead_defaults]` from config.toml, over loopherd's own defaults.
 fn lead_defaults(paths: &Paths) -> Result<herd::Switches> {
-    let config = paths.herds.with_file_name("config.toml");
+    let config = paths.config_dir().join("config.toml");
     Ok(crate::config::lead_defaults(&config)?
         .unwrap_or_default()
         .over(&Default::default()))
@@ -1285,8 +1286,8 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         branch,
         ..
     } = herd;
-    let herd_file = paths.herds.join(format!("{name}.toml"));
-    let lead_file = paths.herds.join(format!("{name}-lead.md"));
+    let herd_file = paths.definitions.location(name)?;
+    let lead_file = lead_file(paths, name);
     let checks = herd
         .checks
         .iter()
@@ -1295,7 +1296,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         .join("\n");
     let branch = prompt_text(branch)?;
     let repo_path = toml_string(&repo.to_string_lossy());
-    let lead_prompt = toml_string(&format!("{name}-lead.md"));
+    let lead_prompt = toml_string(&prompt_name(paths, name, HerdPrompt::Lead));
     let max = herd.max.to_string();
     let context_limit = match herd.context_limit {
         Some(Limit::Tokens(tokens)) => format!("context_limit = {tokens}\n"),
@@ -1582,13 +1583,15 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         true => format!("\n\n{}", wayfinding(&template, tracker.kind, &values)),
         false => String::new(),
     };
+    let grill_name = prompt_name(paths, &herd.name, HerdPrompt::Grill);
+    let grill_batch_name = prompt_name(paths, &herd.name, HerdPrompt::GrillBatch);
     let (grill, grill_prompt) = match herd.grill {
-        true => grill(herd, &values, done),
+        true => grill(herd, &grill_name, &values, done),
         false => (String::new(), String::new()),
     };
     let batch = herd
         .grill_batch
-        .then(|| grill_batch(herd, &values, &template));
+        .then(|| grill_batch(herd, &grill_batch_name, &values, &template));
     let grill_batch_table = match &batch {
         Some((table, _)) => format!("\n\n{table}"),
         None => String::new(),
@@ -1729,7 +1732,7 @@ pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTe
         .context("init renders no grill prompt")?;
     Ok(herd::NewTemplate {
         table: rendered.grill,
-        prompt: Some((format!("{}-grill.md", herd.name), prompt)),
+        prompt: Some((prompt_name(paths, &herd.name, HerdPrompt::Grill), prompt)),
         queue: None,
         elsewhere: vec![],
     })
@@ -1738,7 +1741,7 @@ pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTe
 /// A template the queue routes to, with the `[queue]` init writes without and
 /// with it, and its prompt file when it has one.
 fn routed(paths: &Paths, herd: &mut Herd, template: Template) -> Result<herd::NewTemplate> {
-    let herd_file = paths.herds.join(format!("{}.toml", herd.name));
+    let herd_file = paths.definitions.location(&herd.name)?;
     let batch_file = grill_batch_file(paths, &herd.name);
     let mut render = |on| -> Result<(toml_edit::Table, Rendered)> {
         match template {
@@ -1767,7 +1770,7 @@ fn routed(paths: &Paths, herd: &mut Herd, template: Template) -> Result<herd::Ne
                 .files
                 .into_iter()
                 .find(|(path, _)| *path == batch_file)
-                .map(|(_, text)| (format!("{}-grill-batch.md", herd.name), text));
+                .map(|(_, text)| (prompt_name(paths, &herd.name, HerdPrompt::GrillBatch), text));
             (rendered.grill_batch, prompt, grill_batch_elsewhere(herd))
         }
         _ => (rendered.wayfinding, None, vec![]),
@@ -1838,12 +1841,25 @@ fn lead_grill_batch(kind: tracker::Kind, needs_info: &str) -> String {
     fill(text, &[("NEEDS_INFO", needs_info)])
 }
 
+fn prompt_name(paths: &Paths, herd: &str, prompt: HerdPrompt) -> String {
+    paths.definitions.prompt_name(herd, prompt)
+}
+
+fn prompt_path(paths: &Paths, herd: &str, prompt: HerdPrompt) -> PathBuf {
+    let name = prompt_name(paths, herd, prompt);
+    paths.definitions.prompt_location(Path::new(&name))
+}
+
+fn lead_file(paths: &Paths, herd: &str) -> PathBuf {
+    prompt_path(paths, herd, HerdPrompt::Lead)
+}
+
 fn grill_file(paths: &Paths, herd: &str) -> PathBuf {
-    paths.herds.join(format!("{herd}-grill.md"))
+    prompt_path(paths, herd, HerdPrompt::Grill)
 }
 
 fn grill_batch_file(paths: &Paths, herd: &str) -> PathBuf {
-    paths.herds.join(format!("{herd}-grill-batch.md"))
+    prompt_path(paths, herd, HerdPrompt::GrillBatch)
 }
 
 /// A grill's words for the herd's tracker: the issue it names, how to read and
@@ -1935,7 +1951,7 @@ fn local_routed_print(wayfinding: bool, grill_batch: bool) -> String {
 }
 
 /// The `[template.grill]`, led by a blank line, and its prompt, for the herd's tracker.
-fn grill(herd: &Herd, values: &[(&str, &str)], done: &str) -> (String, String) {
+fn grill(herd: &Herd, prompt_file: &str, values: &[(&str, &str)], done: &str) -> (String, String) {
     let (key, params, usage) = match herd.tracker.kind {
         tracker::Kind::GitHub | tracker::Kind::Other => {
             ("number", r#"["number", "slug"]"#, "<number> <slug>")
@@ -1945,7 +1961,7 @@ fn grill(herd: &Herd, values: &[(&str, &str)], done: &str) -> (String, String) {
     // A grill takes the worker's context limit from the herd's default, not the issue's.
     let done = fill(done, &[&[("CONTEXT_LIMIT", "")], values].concat());
     let checks = check_lines(&[&done, value(values, "MERGED")]);
-    let prompt_file = toml_string(&format!("{}-grill.md", herd.name));
+    let prompt_file = toml_string(prompt_file);
     let steps = grill_steps(herd, values);
     let values = [
         values,
@@ -1971,7 +1987,12 @@ fn grill(herd: &Herd, values: &[(&str, &str)], done: &str) -> (String, String) {
 
 /// The `[template.grill-batch]` and its prompt, for the herd's tracker. Its
 /// params are the issue template's, as the queue routes tasks to it.
-fn grill_batch(herd: &Herd, values: &[(&str, &str)], issue: &str) -> (String, String) {
+fn grill_batch(
+    herd: &Herd,
+    prompt_file: &str,
+    values: &[(&str, &str)],
+    issue: &str,
+) -> (String, String) {
     let params = issue
         .lines()
         .find_map(|line| line.strip_prefix("params = "))
@@ -2019,7 +2040,7 @@ fn grill_batch(herd: &Herd, values: &[(&str, &str)], issue: &str) -> (String, St
     };
     let done = fill(done, values);
     let checks = check_lines(&[&done, value(values, "MERGED")]);
-    let prompt_file = toml_string(&format!("{}-grill-batch.md", herd.name));
+    let prompt_file = toml_string(prompt_file);
     let steps = grill_steps(herd, values);
     let batch_push = match herd.github {
         Some(_) => fill(LOCAL_BATCH_GH_PUSH, values),
@@ -2212,8 +2233,8 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
         tracker,
         ..
     } = &herd;
-    let herd_file = paths.herds.join(format!("{name}.toml"));
-    let lead_file = paths.herds.join(format!("{name}-lead.md"));
+    let herd_file = paths.definitions.location(name)?;
+    let lead_file = lead_file(paths, name);
     let herd_files = rendered(paths, &herd)?.files;
     let mut lines = match github {
         Some(github) if tracker.kind == tracker::Kind::GitHub => create_labels(
@@ -2393,12 +2414,11 @@ fn and_list(items: &[String]) -> String {
 }
 
 fn refuse_taken_name(paths: &Paths, herd: &str, repo: &Path) -> Result<()> {
-    let herd_file = &paths.herds.join(format!("{herd}.toml"));
-    if fs::symlink_metadata(herd_file).is_ok() {
+    if paths.definitions.stored(herd).is_ok_and(|s| s.is_some()) {
         refuse_other_repo(paths, herd, repo)?;
         bail!(
             "{} already exists; init never replaces a herd file",
-            herd_file.display()
+            paths.definitions.location(herd)?.display()
         );
     }
     let grill_file = grill_file(paths, herd);

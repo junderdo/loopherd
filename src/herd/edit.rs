@@ -167,8 +167,8 @@ merge = false
     fn herds(text: &str) -> (tempfile::TempDir, Paths) {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
-        fs::create_dir(&paths.herds).unwrap();
-        fs::write(paths.herds.join("h.toml"), text).unwrap();
+        fs::create_dir(paths.herds_dir()).unwrap();
+        fs::write(paths.herds_dir().join("h.toml"), text).unwrap();
         (dir, paths)
     }
 
@@ -203,7 +203,7 @@ merge = false
     }
 
     fn text(paths: &Paths) -> String {
-        fs::read_to_string(paths.herds.join("h.toml")).unwrap()
+        fs::read_to_string(paths.herds_dir().join("h.toml")).unwrap()
     }
 
     #[test]
@@ -396,8 +396,8 @@ sandbox = "require"
     #[test]
     fn set_and_unset_write_through_the_herd_definitions() {
         let (_dir, mut paths) = herds(HERD);
-        let file = paths.herds.join("h.toml");
-        paths.herds = PathBuf::from("/nonexistent/herds");
+        let file = paths.herds_dir().join("h.toml");
+        paths.config = PathBuf::from("/nonexistent");
         set(&paths, "h", "queue.max", "3").unwrap();
         assert!(unset(&paths, "h", "lead.merge").unwrap());
         assert_eq!(
@@ -487,12 +487,12 @@ sandbox = "require"
         let (dir, paths) = herds("");
         let target = dir.path().join("dotfiles.toml");
         fs::write(&target, "repo = \"/r\"\n").unwrap();
-        fs::remove_file(paths.herds.join("h.toml")).unwrap();
-        std::os::unix::fs::symlink(&target, paths.herds.join("h.toml")).unwrap();
+        fs::remove_file(paths.herds_dir().join("h.toml")).unwrap();
+        std::os::unix::fs::symlink(&target, paths.herds_dir().join("h.toml")).unwrap();
 
         set(&paths, "h", "workspace", "\"w\"").unwrap();
 
-        assert!(paths.herds.join("h.toml").is_symlink());
+        assert!(paths.herds_dir().join("h.toml").is_symlink());
         assert_eq!(
             fs::read_to_string(&target).unwrap(),
             "repo = \"/r\"\nworkspace = \"w\"\n"
@@ -511,14 +511,14 @@ sandbox = "require"
     fn set_replaces_the_file_rather_than_rewriting_it_in_place() {
         use std::os::unix::fs::MetadataExt;
         let (_dir, paths) = herds(HERD);
-        let file = paths.herds.join("h.toml");
+        let file = paths.herds_dir().join("h.toml");
         let before = fs::metadata(&file).unwrap().ino();
 
         set(&paths, "h", "queue.max", "3").unwrap();
 
         assert_ne!(fs::metadata(&file).unwrap().ino(), before);
         assert_eq!(
-            fs::read_dir(&paths.herds).unwrap().count(),
+            fs::read_dir(paths.herds_dir()).unwrap().count(),
             2,
             "h.toml and its lock"
         );
@@ -528,7 +528,7 @@ sandbox = "require"
     fn set_keeps_the_files_permissions() {
         use std::os::unix::fs::PermissionsExt;
         let (_dir, paths) = herds(HERD);
-        let file = paths.herds.join("h.toml");
+        let file = paths.herds_dir().join("h.toml");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
 
         set(&paths, "h", "queue.max", "3").unwrap();
@@ -540,7 +540,7 @@ sandbox = "require"
     #[test]
     fn concurrent_sets_all_land_and_leave_a_valid_file() {
         let (_dir, paths) = herds(HERD);
-        let herds_dir = paths.herds.clone();
+        let herds_dir = paths.herds_dir();
         for round in 0..20 {
             let writers: Vec<_> = [
                 ("queue.max", format!("{}", round + 3)),
