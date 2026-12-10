@@ -2,7 +2,7 @@
 //! An `awaiting-<pane>` mark in the mailboxes store names the lead, so
 //! a prompt in an unmarked pane costs one file check.
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
@@ -70,17 +70,35 @@ pub fn unmark(mailboxes: &Mailboxes, pane: &str, lead: &str) -> Option<String> {
 }
 
 /// Removes every mark naming `lead`, whose new session waits on nothing;
-/// a warning naming any it couldn't remove.
+/// a warning naming any it couldn't remove. Gives up on the rest once
+/// [`LOCK_TIMEOUT`] has passed in all, as the lead may hold many.
 pub fn started(mailboxes: &Mailboxes, lead: &str) -> Option<String> {
+    started_within(mailboxes, lead, LOCK_TIMEOUT)
+}
+
+fn started_within(mailboxes: &Mailboxes, lead: &str, budget: Duration) -> Option<String> {
     let panes = match marked_panes(mailboxes, lead) {
         Ok(panes) => panes,
         Err(e) => return Some(format!("{e:#}")),
     };
-    let failed: Vec<String> = panes
-        .iter()
-        .filter_map(|pane| unmark_held(mailboxes, pane, lead).err())
-        .map(|e| format!("{e:#}"))
-        .collect();
+    let deadline = Instant::now() + budget;
+    let mut failed = vec![];
+    let mut panes = panes.iter();
+    for pane in panes.by_ref() {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if let Err(e) = unmark_held_within(mailboxes, pane, lead, wait) {
+            failed.push(format!("{e:#}"));
+        }
+        // Each try at a held lock reads all of /proc/locks, so none follow the deadline.
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    let untried = panes.count();
+    if untried > 0 {
+        let budget = humantime::format_duration(budget);
+        failed.push(format!("{untried} more not tried once {budget} ran out"));
+    }
     (!failed.is_empty()).then(|| failed.join("; "))
 }
 
@@ -105,7 +123,11 @@ pub fn wait(mailboxes: &Mailboxes, lead: &str) -> Option<Wait> {
 }
 
 fn unmark_held(mailboxes: &Mailboxes, pane: &str, lead: &str) -> Result<()> {
-    let held = hold(mailboxes, pane)?;
+    unmark_held_within(mailboxes, pane, lead, LOCK_TIMEOUT)
+}
+
+fn unmark_held_within(mailboxes: &Mailboxes, pane: &str, lead: &str, wait: Duration) -> Result<()> {
+    let held = mailboxes.marks().hold("", &kind(pane), wait)?;
     match held.read()? {
         Some(marked) if marked == lead => held.remove(),
         _ => Ok(()),
@@ -600,5 +622,35 @@ mod tests {
         assert!(warning.contains(".awaiting-p-stuck.lock"), "{warning}");
         assert!(mark_path(dir.path(), "p-stuck").exists());
         assert!(!mark_path(dir.path(), "p-lead").exists());
+    }
+
+    #[test]
+    fn a_start_gives_up_on_many_held_marks_once_its_budget_runs_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let panes: Vec<String> = (0..500).map(|i| format!("p-{i}")).collect();
+        for pane in &panes {
+            mark(&Mailboxes::at(dir.path()), pane, "lead-h").unwrap();
+        }
+        let _held: Vec<Held> = panes.iter().map(|p| lock(dir.path(), p).unwrap()).collect();
+
+        let began = Instant::now();
+        let warning = started_within(
+            &Mailboxes::at(dir.path()),
+            "lead-h",
+            Duration::from_millis(300),
+        )
+        .unwrap();
+
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+        assert!(took < Duration::from_millis(600), "{took:?}");
+        assert!(
+            warning.ends_with("; 499 more not tried once 300ms ran out"),
+            "{warning}"
+        );
+        assert!(warning.len() < 1000, "{} bytes", warning.len());
+        for pane in &panes {
+            assert!(mark_path(dir.path(), pane).exists());
+        }
     }
 }
