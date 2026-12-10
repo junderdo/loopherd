@@ -1,5 +1,6 @@
 //! `loopherd --skill` and the skill `install-hook` installs, through the binary.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -1137,7 +1138,7 @@ fn the_shepherds_handoff_reads_reports_from_the_earlier_bound() {
     );
 }
 
-fn config_keys(dir: &Path) -> Vec<String> {
+fn config_keys(dir: &Path) -> BTreeSet<String> {
     let out = Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .args(["config", "get", "no.such.key"])
         .env("LOOPHERD_CONFIG_DIR", dir)
@@ -1146,24 +1147,31 @@ fn config_keys(dir: &Path) -> Vec<String> {
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     let (_, list) = err.split_once("name one of ").expect("key list");
-    let (list, _) = list
-        .split_once(", or context_windows")
-        .expect("key list end");
-    list.split(", ").map(String::from).collect()
+    let list = list.lines().next().unwrap().trim();
+    list.replace(", or ", ", ")
+        .split(", ")
+        .map(String::from)
+        .collect()
 }
 
 #[test]
-fn the_skill_names_every_key_loopherd_config_takes() {
+fn the_skill_names_every_key_loopherd_config_takes_and_no_other() {
     let home = tempfile::tempdir().unwrap();
     let printed = String::from_utf8(skill(home.path())).unwrap();
     let sentence = flat_section(
         &printed,
         "`loopherd config get|set|unset <key>`",
-        "change them only when",
+        "; change them only when",
     );
+    let (_, list) = sentence.split_once("one key:").expect("key list");
+    let named: BTreeSet<String> = list
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(String::from)
+        .collect();
     let keys = config_keys(home.path());
-    assert!(keys.len() >= 8, "{keys:?}");
-    for key in keys {
-        assert!(sentence.contains(&format!("`{key}`")), "{key}: {sentence}");
-    }
+    assert!(keys.len() >= 9, "{keys:?}");
+    assert!(keys.contains("context_windows.<model>"), "{keys:?}");
+    assert_eq!(named, keys, "{sentence}");
 }
