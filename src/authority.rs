@@ -117,6 +117,17 @@ pub trait Herds: Send + Sync {
     /// Copies a definition or prompt file aside, once per `backups`, before
     /// its first write.
     fn back_up(&self, file: Backed<'_>, backups: &mut Backups) -> Result<()>;
+    /// `herd`'s definition, itself and not a symlink's target, if anything
+    /// is there, for `herd remove`'s sweep; fails for a name that can't be a herd's.
+    fn stored(&self, herd: &str) -> Result<Option<Stored>>;
+    /// The prompt files `herd`'s lead and templates name, each once, that go
+    /// with it: regular files among the definitions that no other definition
+    /// names; `Err` says why one is kept. `home` expands a leading `~`.
+    fn own_prompts(&self, herd: &str, home: &Path) -> Vec<Result<Stored, String>>;
+    /// Deletes a definition or prompt file [`Herds::stored`] or
+    /// [`Herds::own_prompts`] gave; refuses one that neither sits in nor
+    /// resolves to a file under the definitions' folder.
+    fn delete(&self, stored: &Stored) -> Result<()>;
 }
 
 /// What a [`Herds::create`] wrote, files and folders, which [`Created::undo`] takes away.
@@ -220,6 +231,29 @@ impl Stored {
             rest.components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)))
         });
+        if !inside {
+            anyhow::bail!("refused: {self} isn't under {}", root.display());
+        }
+        std::fs::remove_file(&self.0).with_context(|| format!("remove {self}"))
+    }
+
+    /// Whether the file is still there, itself and not a symlink's target.
+    pub fn exists(&self) -> Result<bool> {
+        Ok(Stored::at(&self.0)?.is_some())
+    }
+
+    /// Deletes the file, as a file store's [`Herds::delete`] does; refuses
+    /// one that neither is in a folder under `root` nor resolves to a file there.
+    pub fn delete_resolved(&self, root: &Path) -> Result<()> {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("read {}", root.display()))?;
+        let folder = self.0.parent().and_then(|d| d.canonicalize().ok());
+        let entry = folder.zip(self.0.file_name()).map(|(d, n)| d.join(n));
+        let inside = [entry, self.0.canonicalize().ok()]
+            .into_iter()
+            .flatten()
+            .any(|p| p.starts_with(&root));
         if !inside {
             anyhow::bail!("refused: {self} isn't under {}", root.display());
         }
@@ -632,6 +666,18 @@ impl Herds for NoHerds {
             Backed::Definition(herd) => self.read(herd).map(drop),
             Backed::Prompt(file) => Err(self.read_prompt(file).unwrap_err().into()),
         }
+    }
+
+    fn stored(&self, herd: &str) -> Result<Option<Stored>> {
+        self.location(herd).map(|_| None)
+    }
+
+    fn own_prompts(&self, _: &str, _: &Path) -> Vec<Result<Stored, String>> {
+        vec![]
+    }
+
+    fn delete(&self, stored: &Stored) -> Result<()> {
+        anyhow::bail!("refused: no herds hold {stored}")
     }
 }
 
@@ -1418,6 +1464,61 @@ mod tests {
         assert!(definitions.present("dir").is_ok());
         assert!(!definitions.defines("dir").unwrap());
         assert!(definitions.present("stray").is_err());
+    }
+
+    #[test]
+    fn a_herd_s_sweep_holds_its_definition_and_the_prompts_only_it_names() {
+        let state = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let herds = config.path().join("herds");
+        fs::create_dir(&herds).unwrap();
+        fs::write(
+            herds.join("old.toml"),
+            "repo = \"/r\"\n[lead]\nprompt_file = \"old-lead.md\"\n\
+             [template.t]\nprompt_file = \"shared.md\"\n",
+        )
+        .unwrap();
+        fs::write(herds.join("old-lead.md"), "lead\n").unwrap();
+        fs::write(herds.join("shared.md"), "shared\n").unwrap();
+        fs::write(
+            herds.join("twin.toml"),
+            "repo = \"/r\"\n[lead]\nprompt_file = \"shared.md\"\n",
+        )
+        .unwrap();
+        let authority = EmbeddedAuthority::new(state.path(), Some(config.path()));
+        let definitions = authority.herds();
+
+        let definition = definitions.stored("old").unwrap().unwrap();
+        let prompts = definitions.own_prompts("old", Path::new("/home/me"));
+
+        assert_eq!(
+            definition.to_string(),
+            herds.join("old.toml").display().to_string()
+        );
+        assert_eq!(
+            prompts,
+            [
+                Ok(Stored(herds.join("old-lead.md"))),
+                Err(format!(
+                    "{}: {} names it",
+                    herds.join("shared.md").display(),
+                    herds.join("twin.toml").display()
+                )),
+            ]
+        );
+        definitions.delete(&definition).unwrap();
+        definitions.delete(prompts[0].as_ref().unwrap()).unwrap();
+        assert!(!herds.join("old.toml").exists());
+        assert!(!herds.join("old-lead.md").exists());
+        assert!(definitions.stored("old").unwrap().is_none());
+        let outside = config.path().join("elsewhere.md");
+        fs::write(&outside, "x\n").unwrap();
+        let refused = definitions.delete(&Stored(outside.clone())).unwrap_err();
+        assert!(
+            format!("{refused:#}").starts_with("refused: "),
+            "{refused:#}"
+        );
+        assert!(outside.exists());
     }
 
     #[test]

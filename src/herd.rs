@@ -23,7 +23,6 @@ mod upgrade;
 
 pub use edit::{get, rewrite, set, unset};
 pub use files::{FileHerds, NewFiles};
-use files::{file_of, herd_files};
 pub use remove::{Records, Removal, remove};
 pub use upgrade::{NewTemplate, RoutedQueue, Upgrade, new_features, pending, upgrade};
 
