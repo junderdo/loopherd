@@ -1444,7 +1444,6 @@ mod tests {
     use crate::herdr::{Agent, AgentStatus, Side};
     use crate::ledger::{AgentRecord, MemLedger};
     use crate::report::{self, Body, Entry};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::SystemTime;
 
     fn entry(name: &str, herd: Option<&str>) -> AgentRecord {
@@ -2098,8 +2097,8 @@ max = 3
         let mail = quiet_mail(&ledger);
         post(mail.path(), "c", question("which base?"));
         std::fs::remove_file(mail.path().join("a/mailbox.jsonl")).unwrap();
-        let locked = std::fs::Permissions::from_mode(0o000);
-        std::fs::set_permissions(mail.path().join("old/mailbox.jsonl"), locked).unwrap();
+        std::fs::remove_file(mail.path().join("old/mailbox.jsonl")).unwrap();
+        std::fs::create_dir(mail.path().join("old/mailbox.jsonl")).unwrap();
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
         let terminal = render_at(&app, now, 400, 30);
         assert_eq!(
@@ -2114,7 +2113,7 @@ max = 3
         let path = mail.path().join("old/mailbox.jsonl");
         let path = path.display();
         let warning = format!(
-            "warning: old: unreadable {path}: Permission denied (os error 13); \
+            "warning: old: unreadable {path}: Is a directory (os error 21); \
              fix: make {path} readable"
         );
         assert!(shown.contains(&warning), "{shown:#?}");
@@ -2135,6 +2134,28 @@ max = 3
         );
         assert!(shown.contains(&warning), "{shown:#?}");
         assert!(!shown.iter().any(|l| l.contains("bad line")), "{shown:#?}");
+    }
+
+    #[test]
+    fn an_unreadable_mailbox_is_named_by_the_file_that_failed_not_by_what_exists_here() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        std::fs::remove_file(mail.path().join("old/mailbox.jsonl")).unwrap();
+        std::fs::create_dir(mail.path().join("old/mailbox.jsonl")).unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let mut app = App::new(Options::default(), truecolor());
+        let request = app.tick(now).unwrap();
+        let authority = MemAuthority::new(ledger.clone()).with_mailboxes(mail.path());
+        app.apply(serve(request, &herdr, &authority, &dirs(local.path())), now)
+            .unwrap();
+        let shown = text(&render_at(&app, now, 400, 30));
+        let path = local.path().join("old/mailbox.jsonl");
+        let path = path.display();
+        let warning = format!(
+            "warning: old: unreadable {path}: Is a directory (os error 21); \
+             fix: make {path} readable"
+        );
+        assert!(shown.contains(&warning), "{shown:#?}");
     }
 
     #[test]
