@@ -303,11 +303,11 @@ pub fn uninstall(layout: &Layout) -> Result<Outcome> {
         Layout::Linked { real, link } => (real, link),
     };
     refuse_a_symlinked_skill_dir(real)?;
+    refuse_a_directory_at_our_names(real)?;
     let at = link.join(NAME);
     let mut outcome = direct(false);
     match link_state(real, link) {
         Link::Ours => {
-            refuse_a_directory_at_our_names(real)?;
             fs::remove_file(&at).with_context(|| format!("remove {}", at.display()))?;
             outcome.link = true;
         }
@@ -1070,15 +1070,19 @@ mod tests {
     fn remove_fails_naming_a_directory_at_a_shipped_reference_name() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path()).unwrap();
-        let tour = references(dir.path()).join("tour.md");
-        fs::remove_file(&tour).unwrap();
-        fs::create_dir(&tour).unwrap();
+        // Removed last, so a removal that deletes before checking fails this test.
+        let last = crate::references::ALL.last().unwrap().file_name();
+        let blocked = references(dir.path()).join(last);
+        fs::remove_file(&blocked).unwrap();
+        fs::create_dir(&blocked).unwrap();
+        let before = stale_references(&dir.path().join(NAME));
 
         let err = format!("{:#}", remove(dir.path()).unwrap_err());
 
-        assert!(err.contains(&tour.display().to_string()), "{err}");
-        assert!(tour.is_dir());
+        assert!(err.contains(&blocked.display().to_string()), "{err}");
+        assert!(blocked.is_dir());
         assert!(path(dir.path()).is_file());
+        assert_eq!(stale_references(&dir.path().join(NAME)), before);
     }
 
     fn linked(dir: &Path) -> Layout {
@@ -1106,6 +1110,30 @@ mod tests {
             link_state(&real, &dir.path().join(".claude/skills")),
             Link::Ours
         );
+        assert!(path(&real).is_file());
+        assert_eq!(stale_references(&real.join(NAME)), before);
+    }
+
+    #[test]
+    fn a_linked_uninstall_over_an_old_copy_that_cant_remove_a_reference_leaves_both_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = linked(dir.path());
+        install(&layout).unwrap();
+        let (real, link) = (
+            dir.path().join(".agents/skills"),
+            dir.path().join(".claude/skills"),
+        );
+        fs::remove_file(link.join(NAME)).unwrap();
+        old_copy(dir.path());
+        let setup = references(&real).join("setup.md");
+        fs::remove_file(&setup).unwrap();
+        fs::create_dir(&setup).unwrap();
+        let before = stale_references(&real.join(NAME));
+
+        let err = format!("{:#}", uninstall(&layout).unwrap_err());
+
+        assert!(err.contains(&setup.display().to_string()), "{err}");
+        assert_eq!(link_state(&real, &link), Link::OldCopy);
         assert!(path(&real).is_file());
         assert_eq!(stale_references(&real.join(NAME)), before);
     }
