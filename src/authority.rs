@@ -125,7 +125,8 @@ pub trait Herds: Send + Sync {
     /// names; `Err` says why one is kept. `home` expands a leading `~`.
     fn own_prompts(&self, herd: &str, home: &Path) -> Vec<Result<Stored, String>>;
     /// Deletes a definition or prompt file [`Herds::stored`] or
-    /// [`Herds::own_prompts`] gave; refuses one outside the definitions.
+    /// [`Herds::own_prompts`] gave; refuses one that neither sits in nor
+    /// resolves to a file under the definitions' folder.
     fn delete(&self, stored: &Stored) -> Result<()>;
 }
 
@@ -234,6 +235,11 @@ impl Stored {
             anyhow::bail!("refused: {self} isn't under {}", root.display());
         }
         std::fs::remove_file(&self.0).with_context(|| format!("remove {self}"))
+    }
+
+    /// Whether the file is still there, itself and not a symlink's target.
+    pub fn exists(&self) -> Result<bool> {
+        Ok(Stored::at(&self.0)?.is_some())
     }
 
     /// Deletes the file, as a file store's [`Herds::delete`] does; refuses
