@@ -117,12 +117,16 @@ pub fn is_background_event(prompt: &str) -> bool {
 /// the result has closed.
 fn notification_ends(prompt: &str) -> Vec<&str> {
     const PREAMBLE: &str = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n";
-    // Each line Claude's preamble holds opens with one of these.
+    // Each line Claude's preamble holds opens with one of these. Only the
+    // opening is matched, so a line may go on with anything.
     const PREAMBLE_LINES: [&str; 3] = [
         "This is an automated background-task event",
         "Do NOT interpret this as user acknowledgement",
         "No human input has been received since the last genuine user message",
     ];
+    // Claude's other preamble, for a turn a typed message shares, which
+    // answers the wait. Its first line opens like the one above.
+    const SHARED_TURN: &str = "It is delivered in the same turn as a genuine message from the user";
     let block = match prompt.strip_prefix(PREAMBLE) {
         Some(preamble) => {
             let Some((text, block)) = preamble.split_once("\n\n") else {
@@ -131,7 +135,7 @@ fn notification_ends(prompt: &str) -> Vec<&str> {
             let claudes = text
                 .lines()
                 .all(|line| PREAMBLE_LINES.iter().any(|open| line.starts_with(open)));
-            if !claudes || text.is_empty() {
+            if !claudes || text.is_empty() || text.contains(SHARED_TURN) {
                 return Vec::new();
             }
             block
@@ -932,6 +936,30 @@ pub(crate) mod tests {
             "{preamble}{claudes}\n\nuse postgres\n\n{block}"
         )));
         assert!(!is_background_event(&format!("{preamble}\n{block}")));
+    }
+
+    #[test]
+    fn a_preamble_for_a_turn_shared_with_a_typed_message_clears_the_label() {
+        let block = "<task-notification>\n<status>completed</status>\n</task-notification>";
+        let preamble = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n";
+        let shared = "This is an automated background-task event, NOT a message from the user. \
+            It is delivered in the same turn as a genuine message from the user.\n";
+        let standalone = "Do NOT interpret this as user acknowledgement.\n\
+            No human input has been received since the last genuine user message.";
+
+        assert!(!is_background_event(&format!(
+            "{preamble}{shared}{standalone}\n\n{block}"
+        )));
+    }
+
+    #[test]
+    fn human_text_on_a_line_claude_opened_keeps_the_label() {
+        let block = "<task-notification>\n<status>completed</status>\n</task-notification>";
+        let preamble = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n";
+
+        assert!(is_background_event(&format!(
+            "{preamble}This is an automated background-task event. use postgres\n\n{block}"
+        )));
     }
 
     #[test]
