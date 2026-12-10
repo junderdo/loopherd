@@ -313,6 +313,14 @@ exec "$@"
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // The install reads the inherited SIGINT disposition, and a backgrounded
+        // `cargo test` starts with it ignored. SAFETY: signal is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         let mut child = cmd.spawn().unwrap();
         child
             .stdin
