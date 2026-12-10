@@ -4433,6 +4433,18 @@ mod tests {
     }
 
     #[test]
+    fn the_skills_force_check_quotes_the_rearm_prompts_opening() {
+        let marker = "You were revived after a restart";
+        assert!(REARM_PROMPT.starts_with(marker), "{REARM_PROMPT}");
+        let quoted = format!("`{marker}`");
+        let skill = crate::skill::SKILL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(skill.matches(&quoted).count(), 2, "{skill}");
+    }
+
+    #[test]
     fn the_rearm_prompt_points_to_the_skills_lead_section_only() {
         assert!(
             REARM_PROMPT.contains(

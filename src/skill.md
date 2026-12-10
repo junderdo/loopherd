@@ -463,13 +463,19 @@ the revive, checked right before forcing: `loopherd reports --all <name>`
 shows its `handoff` before the revive's `start`, and after that `start`
 only stops, each a bare `finished` (not `error …; finished`), with no
 report of its own; its handoff file is still there; and `loopherd status`
-shows it idle or done. A lead, which the revive prompts, also needs at
-least one such stop, its watch down, and no worker of its herd started
-since: `loopherd reports --all --herd <herd> --since '<the revive's start time, as printed>'`
-shows no worker `start`. These can't see a merge or a `tell` it sent, so
-read its pane (`loopherd read <name> --lines 1000`) for either since the
-revive. One that fails any of these is working on its old context: leave
-it. With the plugin's startup
+shows it idle or done. A lead, which the revive prompts, also needs
+`resume` to have said its watch isn't running, and, checked right before
+forcing, at least one such stop and no worker of its herd started since:
+`loopherd reports --all --herd <herd> --since '<the revive's start time, as printed>'`
+shows no worker `start`. `--since` keeps the whole printed minute, so a
+`start` printed in the revive's minute may predate it; count it anyway.
+These can't see a merge or a `tell` it sent, so read its pane (`loopherd
+read <name> --lines 1000`, the most `read` shows) for either since the
+revive. For a lead the revive's prompt marks that point: the read must hold
+`You were revived after a restart` and no merge or `tell` after its first
+occurrence; a read
+without that text doesn't reach the revive, so leave the lead. One that
+fails any of these is working on its old context: leave it. With the plugin's startup
 revive on, this follows every herdr restart without anyone running
 `revive`, so check for a `handoff` before any restart that refuses. A member that was asked but
 crashed before writing its handoff isn't asked again in that session;
@@ -886,9 +892,12 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   forcing, at least one stop follows the revive's `start` in its reports,
   each a bare `finished` (not `error …; finished`), with no report of its
   own; `loopherd reports --all --herd <herd> --since '<that start's
-  time, as printed>'` shows no worker `start`; its pane (`loopherd read
-  lead-<herd> --lines 1000`) shows no merge or `tell` since; `loopherd status` shows it idle or
-  done; and its drain handoff and handoff file are there. Then the human
+  time, as printed>'` shows no worker `start` (`--since` keeps the whole
+  printed minute, so count a `start` printed in that minute); its pane
+  (`loopherd read lead-<herd> --lines 1000`, the most `read` shows) holds
+  the revive's prompt, `You were revived after a restart`, and no merge or
+  `tell` after its first occurrence, and a read without that text fails the check; `loopherd
+  status` shows it idle or done; and its drain handoff and handoff file are there. Then the human
   runs `loopherd restart lead-<herd> --force` (Handoffs holds the same
   conditions). A revived lead that fails any of these is working on its
   old context: leave it, or `loopherd tell` it to re-arm if its watch is

@@ -725,6 +725,38 @@ fn reports_all_takes_since_and_tail() {
 }
 
 #[test]
+fn since_in_the_printed_form_keeps_the_whole_printed_minute() {
+    let state = tempfile::tempdir().unwrap();
+    write_ledger(state.path());
+    let mailbox = state.path().join("loopherd/reports");
+    fs::create_dir_all(&mailbox).unwrap();
+    fs::write(
+        mailbox.join("lh-1.jsonl"),
+        concat!(
+            r#"{"at":"2026-11-10T20:41:50Z","kind":"note","text":"before"}"#,
+            "\n",
+            r#"{"at":"2026-11-10T20:42:10Z","kind":"note","text":"early"}"#,
+            "\n",
+            r#"{"at":"2026-11-10T20:42:40Z","kind":"note","text":"late"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let out = run(
+        state.path(),
+        None,
+        &["reports", "--all", "--since", "2026-11-10 20:42 UTC"],
+    );
+
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "lh-1 note 2026-11-10 20:42 UTC early\nlh-1 note 2026-11-10 20:42 UTC late\n"
+    );
+}
+
+#[test]
 fn a_bad_since_or_a_zero_tail_is_refused() {
     let state = tempfile::tempdir().unwrap();
     write_ledger(state.path());
