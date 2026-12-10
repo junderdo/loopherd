@@ -1298,11 +1298,13 @@ mod tests {
 
     #[test]
     fn a_dock_moves_the_pane_back_into_the_tab_its_first_lookup_found() {
-        let (herdr, pane, target) = two_tabs();
+        let (mut herdr, pane, target) = two_tabs();
         let tab = herdr.pane(&target).unwrap().tab_id;
+        herdr.fail_pane_get_after_move = true;
 
         dock(&herdr, &pane, &target, Side::Below, 0.4).unwrap();
 
+        herdr.fail_pane_get_after_move = false;
         assert_eq!(herdr.docks()[0].tab, tab);
         assert_eq!(herdr.pane(&pane).unwrap().tab_id, tab);
     }
