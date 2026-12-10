@@ -8,7 +8,7 @@
 //! stops as on retirement once that process is gone, so a killed test's
 //! brokers don't serve on. Production never sets it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -1530,7 +1530,7 @@ impl Broker<'_> {
             return false;
         }
         let started = replies.join(format!("{id}.started"));
-        if let Err(e) = std::fs::write(&started, "") {
+        if let Err(e) = std::fs::write(&started, start_mark(op)) {
             let why = format!(
                 "the broker couldn't mark {} started, so it didn't run it: {e}",
                 op.command()
@@ -3035,9 +3035,29 @@ pub fn gates(paths: &Paths, lead: &str) -> Vec<Gate> {
     let requests = requests_dir(paths, lead);
     let replies = replies_dir(paths, lead);
     let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let marked: BTreeMap<String, (String, Option<SystemTime>)> = files(&replies, ".started")
+        .into_iter()
+        .filter_map(|(id, path)| {
+            let rev = read_small::<String>(&path).filter(|rev| is_sha(rev))?;
+            Some((id, (rev, modified(&path))))
+        })
+        .collect();
     let started = |id: &str| modified(&replies.join(format!("{id}.started")));
-    let mut gates = std::collections::BTreeMap::new();
-    for (id, path) in json_files(&requests) {
+    // A gate runs on after its lead withdraws the request, leaving only its mark.
+    let mut gates: BTreeMap<String, Gate> = marked
+        .iter()
+        .map(|(id, (rev, started))| {
+            let gate = Gate {
+                rev: rev.clone(),
+                state: GateState::Running,
+                queued: requested_at(id),
+                started: *started,
+                finished: None,
+            };
+            (id.clone(), gate)
+        })
+        .collect();
+    for (id, path) in files(&requests, ".json") {
         let Some(Op::Gate { rev, .. }) = read_small::<Request>(&path).map(|r| r.op) else {
             continue;
         };
@@ -3059,8 +3079,11 @@ pub fn gates(paths: &Paths, lead: &str) -> Vec<Gate> {
         gates.insert(id, gate);
     }
     // After the requests: one answered between the two listings reads answered.
-    for (id, path) in json_files(&replies) {
-        let Some((rev, passed)) = gate_answer(&path) else {
+    for (id, path) in files(&replies, ".json") {
+        let marked = marked.get(&id).map(|(rev, _)| rev.as_str());
+        let Some((rev, passed)) = gate_answer(&path, marked) else {
+            // Answered, so not running, whatever its mark says.
+            gates.remove(&id);
             continue;
         };
         let gate = Gate {
@@ -3078,8 +3101,17 @@ pub fn gates(paths: &Paths, lead: &str) -> Vec<Gate> {
     gates.into_values().collect()
 }
 
-/// `dir`'s `<id>.json` files by id; none when it can't be read.
-fn json_files(dir: &Path) -> Vec<(String, PathBuf)> {
+/// What a request's start mark holds: a gate's rev, which the lane reads
+/// once the request is withdrawn or answered by a failure.
+fn start_mark(op: &Op) -> Vec<u8> {
+    match op {
+        Op::Gate { rev, .. } => serde_json::to_vec(rev).unwrap_or_default(),
+        _ => vec![],
+    }
+}
+
+/// `dir`'s `<id><suffix>` files by id; none when it can't be read.
+fn files(dir: &Path, suffix: &str) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return vec![];
     };
@@ -3087,7 +3119,7 @@ fn json_files(dir: &Path) -> Vec<(String, PathBuf)> {
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let id = name.strip_suffix(".json").filter(|id| is_id(id))?;
+            let id = name.strip_suffix(suffix).filter(|id| is_id(id))?;
             Some((id.to_string(), e.path()))
         })
         .collect()
@@ -3117,22 +3149,29 @@ fn requested_at(id: &str) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos))
 }
 
-/// The sha a gate's reply names and whether it passed; `None` for any other reply.
-fn gate_answer(path: &Path) -> Option<(String, bool)> {
+/// The sha a gate's reply names and whether it passed; `None` for any other
+/// reply. A gate that errors answers without its sha, so `marked`, the rev
+/// its start mark holds, names it.
+fn gate_answer(path: &Path, marked: Option<&str>) -> Option<(String, bool)> {
     // Most replies answer other requests, so only a gate's is parsed whole.
-    let mut start = [0; GATE_REPLY.len()];
-    std::fs::File::open(path)
-        .ok()?
-        .read_exact(&mut start)
-        .ok()?;
-    if start != GATE_REPLY.as_bytes() {
-        return None;
+    if marked.is_none() {
+        let mut start = [0; GATE_REPLY.len()];
+        std::fs::File::open(path)
+            .ok()?
+            .read_exact(&mut start)
+            .ok()?;
+        if start != GATE_REPLY.as_bytes() {
+            return None;
+        }
     }
-    let Reply::Done { out, code, .. } = read_small(path)? else {
-        return None;
-    };
-    let (sha, _) = out.strip_prefix("gate ")?.split_once(" merged with ")?;
-    is_sha(sha).then(|| (sha.to_string(), code == 0))
+    match read_small(path)? {
+        Reply::Done { out, code, .. } => {
+            let (sha, _) = out.strip_prefix("gate ")?.split_once(" merged with ")?;
+            is_sha(sha).then(|| (sha.to_string(), code == 0))
+        }
+        Reply::Failed(_) => Some((marked?.to_string(), false)),
+        Reply::Refused(_) => None,
+    }
 }
 
 /// How a gate's reply, as [`write_reply`] writes it, begins.
@@ -8331,6 +8370,107 @@ mod tests {
         );
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_whose_lead_gave_up_while_it_runs_still_reads_running() {
+        let release = tempfile::tempdir().unwrap();
+        let wait = format!(
+            "while [ ! -f {:?} ]; do sleep 0.05; done",
+            release.path().join("go")
+        );
+        let (world, _) = gating_world(&[&wait]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let serving = world.serve(FakeHerdr::new(&[]));
+        let client = Client {
+            answer_within: Some(Duration::from_secs(2)),
+            ..world.client()
+        };
+
+        let gave_up = client.call(&gate(&pr)).unwrap_err();
+
+        assert!(format!("{gave_up:#}").contains("may still be carrying it out"));
+        let read: Vec<_> = gates(&world.paths, "lead-h")
+            .into_iter()
+            .map(|g| (g.rev, g.state, g.started.is_some()))
+            .collect();
+        assert_eq!(read, [(pr, GateState::Running, true)]);
+        std::fs::write(release.path().join("go"), "").unwrap();
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_that_errors_before_its_checks_reads_as_failed() {
+        let (world, _) = gating_world(&["true"]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        world
+            .client()
+            .call(&gate_onto(&pr, "feat/gone"))
+            .unwrap_err();
+
+        let read: Vec<_> = gates(&world.paths, "lead-h")
+            .into_iter()
+            .map(|g| (g.rev, g.state, g.finished.is_some()))
+            .collect();
+        assert_eq!(read, [(pr, GateState::Failed, true)]);
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_started_gate_answered_with_a_refusal_reads_as_neither_running_nor_finished() {
+        let world = World::new();
+        let replies = replies_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(&replies).unwrap();
+        let id = "1700000000100000000-9";
+        std::fs::write(
+            replies.join(format!("{id}.started")),
+            start_mark(&gate("aaa0000")),
+        )
+        .unwrap();
+        write_reply(&replies, id, &Reply::Refused("lead-h is retired".into()));
+
+        assert_eq!(gates(&world.paths, "lead-h"), []);
+    }
+
+    #[test]
+    fn gates_read_requests_from_the_state_dir_and_replies_from_the_config_dir() {
+        let (config, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths {
+            state: state.path().into(),
+            ..Paths::under(config.path())
+        };
+        let requests = state.path().join("broker/lead-h/requests");
+        let replies = config.path().join("broker/lead-h/replies");
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        let queued = serde_json::to_vec(&Request {
+            op: gate("aaa0000"),
+        })
+        .unwrap();
+        write_atomically(&requests, "1700000000100000000-9", &queued).unwrap();
+        let answer = Reply::Done {
+            out: "gate bbb0000 merged with main 0abc: pass".into(),
+            err: String::new(),
+            code: 0,
+        };
+        write_reply(&replies, "1700000000200000000-9", &answer);
+
+        let read: Vec<_> = gates(&paths, "lead-h")
+            .into_iter()
+            .map(|g| (g.rev, g.state))
+            .collect();
+
+        assert_eq!(
+            read,
+            [
+                ("aaa0000".into(), GateState::Queued),
+                ("bbb0000".into(), GateState::Passed)
+            ]
+        );
     }
 
     #[test]
