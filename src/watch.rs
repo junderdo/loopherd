@@ -6365,11 +6365,22 @@ mod tests {
         /// A fresh shepherd's watch over one poll per entry of `up`, lead-cards'
         /// broker running on those marked true, sending what it wakes on through `notifier`.
         fn shepherd_polls(&mut self, notifier: &Notifier, up: &[bool]) -> Option<Vec<String>> {
+            self.shepherd_polls_over(&[], notifier, up)
+        }
+
+        /// [`Checked::shepherd_polls`] by a shepherd's watch over only `herds`.
+        fn shepherd_polls_over(
+            &mut self,
+            herds: &[String],
+            notifier: &Notifier,
+            up: &[bool],
+        ) -> Option<Vec<String>> {
             let polls = up.len() as u32 - 1;
             self.broker = None;
             let mut clock = steps(broker_on(&self.paths, up));
             let req = Request {
                 timeout: Some(Duration::from_secs(2) * polls),
+                herds,
                 ..self.shepherd_request()
             };
             let wake = watch(
@@ -6482,6 +6493,23 @@ mod tests {
             ["lead-cards no broker"]
         );
         assert_eq!(notifier.sent(), [no_broker_sent(), no_broker_sent()]);
+    }
+
+    #[test]
+    fn a_narrower_watch_leaves_a_down_lead_outside_it_reported() {
+        let (mut world, notifier, _) = guarded("", vec![]);
+        assert_eq!(
+            world.shepherd_polls(&notifier, &DOWN).unwrap(),
+            ["lead-cards no broker"]
+        );
+        let prs = ["prs".to_string()];
+        assert_eq!(world.shepherd_polls_over(&prs, &notifier, &DOWN), None);
+        assert_eq!(
+            world.shepherd_polls(&notifier, &DOWN),
+            None,
+            "the ongoing outage was reported again"
+        );
+        assert_eq!(notifier.sent(), [no_broker_sent()]);
     }
 
     #[test]
