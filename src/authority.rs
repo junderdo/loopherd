@@ -1307,6 +1307,68 @@ mod tests {
         assert_eq!(strays, Vec::<String>::new());
     }
 
+    /// Mark file names, as `<member>.<kind>` or the store-wide
+    /// `.notify-<sender>.failed`, which only the store builds from a kind.
+    const MARK_FILES: &[&str] = &[
+        ".notified",
+        ".blocked",
+        ".no-broker",
+        ".block-recorded",
+        ".block-reason",
+        ".merges",
+        ".notify-",
+    ];
+
+    #[test]
+    fn only_the_embedded_modules_name_mark_files() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut strays = vec![];
+        for path in rust_files(&src) {
+            let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
+            if !MAILBOX_MODULES.contains(&file) {
+                strays.extend(mark_file_strays(file, &fs::read_to_string(&path).unwrap()));
+            }
+        }
+        assert_eq!(strays, Vec::<String>::new());
+    }
+
+    fn mark_file_strays(file: &str, text: &str) -> Vec<String> {
+        let mut comments = Comments::default();
+        production_lines(text)
+            .filter(|line| {
+                comments.strip(line);
+                MARK_FILES
+                    .iter()
+                    .any(|name| comments.literals.contains(name))
+            })
+            .map(|line| format!("{file}: {}", line.trim()))
+            .collect()
+    }
+
+    #[test]
+    fn the_mark_file_check_catches_a_planted_write_but_not_a_kind() {
+        let text = "fn retire(dir: &Path, name: &str, spawned: &Spawned) {
+    std::fs::write(dir.join(format!(\"{name}.blocked\")), \"\");
+    let lock = dir.join(\"lead.merges.lock\");
+    let failed = dir.join(\".notify-herdr.failed\");
+    marks.create_new(name, \"blocked\");
+    marks.remove(name, \"merges.lock\");
+    let kind = \"notify-herdr.failed\";
+    if spawned.blocked {}
+    // a comment naming lead.merges
+}
+";
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            [
+                "retire.rs: std::fs::write(dir.join(format!(\"{name}.blocked\")), \"\");",
+                "retire.rs: let lock = dir.join(\"lead.merges.lock\");",
+                "retire.rs: let failed = dir.join(\".notify-herdr.failed\");",
+            ]
+        );
+    }
+
     /// Text naming a mailbox's, its cursors' or its marks' files, or
     /// building the store from a path, which only the embedded modules may hold.
     const MAILBOX_FILES: &[&str] = &[
@@ -2143,11 +2205,13 @@ fn c() {}
     }
 
     /// Strips comments from a file's lines in order, keeping string
-    /// literals whole, as either can span lines.
+    /// literals whole, as either can span lines. `literals` holds the last
+    /// line's string text, each literal on a line of its own.
     #[derive(Default)]
     struct Comments {
         block_depth: usize,
         string: Option<Quote>,
+        literals: String,
     }
 
     /// The string literal a line ends inside: an ordinary one, or a raw one
@@ -2162,6 +2226,7 @@ fn c() {}
         fn strip(&mut self, line: &str) -> String {
             let chars: Vec<char> = line.chars().collect();
             let mut code = String::new();
+            self.literals.clear();
             let mut i = 0;
             while i < chars.len() {
                 let pair = (chars[i], chars.get(i + 1).copied());
@@ -2192,6 +2257,10 @@ fn c() {}
                         }
                         _ => 1,
                     };
+                    match self.string {
+                        Some(_) => self.literals.extend(&chars[i..(i + len).min(chars.len())]),
+                        None => self.literals.push('\n'),
+                    }
                     code.extend(&chars[i..(i + len).min(chars.len())]);
                     i += len;
                     continue;
