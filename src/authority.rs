@@ -2147,7 +2147,15 @@ fn c() {}
     #[derive(Default)]
     struct Comments {
         block_depth: usize,
-        in_string: bool,
+        string: Option<Quote>,
+    }
+
+    /// The string literal a line ends inside: an ordinary one, or a raw one
+    /// closed by `"` and this many `#`.
+    #[derive(Clone, Copy)]
+    enum Quote {
+        Cooked,
+        Raw(usize),
     }
 
     impl Comments {
@@ -2171,10 +2179,26 @@ fn c() {}
                     };
                     continue;
                 }
-                if self.in_string {
-                    let len = if chars[i] == '\\' { 2 } else { 1 };
-                    self.in_string = chars[i] != '"';
+                if let Some(quote) = self.string {
+                    let len = match (quote, chars[i]) {
+                        (Quote::Cooked, '\\') => 2,
+                        (Quote::Cooked, '"') => {
+                            self.string = None;
+                            1
+                        }
+                        (Quote::Raw(hashes), '"') if closes_raw(&chars[i + 1..], hashes) => {
+                            self.string = None;
+                            1 + hashes
+                        }
+                        _ => 1,
+                    };
                     code.extend(&chars[i..(i + len).min(chars.len())]);
+                    i += len;
+                    continue;
+                }
+                if let Some((len, hashes)) = raw_string_opening(&chars, i) {
+                    self.string = Some(Quote::Raw(hashes));
+                    code.extend(&chars[i..i + len]);
                     i += len;
                     continue;
                 }
@@ -2185,7 +2209,7 @@ fn c() {}
                         i += 2;
                     }
                     ('"', _) => {
-                        self.in_string = true;
+                        self.string = Some(Quote::Cooked);
                         code.push('"');
                         i += 1;
                     }
@@ -2202,6 +2226,30 @@ fn c() {}
             }
             code
         }
+    }
+
+    /// The length and `#` count of the `r#"` or `br#"` that opens a raw
+    /// string at `chars[i]`, if one does.
+    fn raw_string_opening(chars: &[char], i: usize) -> Option<(usize, usize)> {
+        if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
+            return None;
+        }
+        let prefix = if chars[i..].starts_with(&['b', 'r']) {
+            2
+        } else if chars[i] == 'r' {
+            1
+        } else {
+            return None;
+        };
+        let hashes = chars[i + prefix..]
+            .iter()
+            .take_while(|&&c| c == '#')
+            .count();
+        (chars.get(i + prefix + hashes) == Some(&'"')).then_some((prefix + hashes + 1, hashes))
+    }
+
+    fn closes_raw(after_quote: &[char], hashes: usize) -> bool {
+        after_quote.len() >= hashes && after_quote[..hashes].iter().all(|&c| c == '#')
     }
 
     /// The length of the char literal `chars` starts with, or 1 for a
@@ -2306,6 +2354,25 @@ fn c() {}
         let text = "fn run_other() {\n    let s = \"fn run_view\";\n    let state = authority.local_paths();\n}\n";
 
         assert_eq!(local_paths_strays("main.rs", text), ["main.rs: run_other"]);
+    }
+
+    #[test]
+    fn a_raw_string_cannot_hide_a_call_after_a_slash_slash_in_a_string() {
+        let text = r###"fn run_other() {
+    const R: &str = r#"{"a":"b "#;
+    let u = "a//b"; let s = authority.local_paths();
+    let p = r"C:\"; let q = "/*";
+    let t = authority.local_paths();
+    let b = br##"x"#"##; let v = format!("https://{}", authority.local_paths());
+    let m = r#"
+"#; let w = format!("https://{}", authority.local_paths());
+}
+"###;
+
+        assert_eq!(
+            local_paths_strays("main.rs", text),
+            ["main.rs: run_other"; 4]
+        );
     }
 
     #[test]
