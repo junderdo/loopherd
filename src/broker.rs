@@ -1513,7 +1513,8 @@ impl Broker<'_> {
                 return true;
             }
             // Left queued: a later round reads the ledger again and decides it.
-            // A withdrawn request's client has already looked for the note.
+            // The client withdraws, then reads and removes the note, so a withdrawal between this
+            // check and the write leaves a note after the client has gone; prune clears it.
             Err(e) => {
                 if requests.has(name) {
                     notes.hold(id, &format!("{e:#}"));
@@ -2903,7 +2904,7 @@ fn take_lock_at(path: &Path) -> Result<Option<Lock>> {
     }
 }
 
-/// Removes replies and start marks past [`REPLY_KEPT`], but not the mark
+/// Removes replies, start marks and held notes past [`REPLY_KEPT`], but not the mark
 /// of a request still in flight.
 fn prune(replies: &Path, in_flight: &HashMap<String, Lane>) {
     let Ok(entries) = std::fs::read_dir(replies) else {
@@ -5504,6 +5505,23 @@ mod tests {
         assert_eq!(herdr.prompts().len(), 1);
     }
 
+    /// Polls until `done` holds, failing with `what` after a bound generous for a loaded host.
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let given_up = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < given_up, "{what}");
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// Plants an unrecorded note for request `id` and waits for a round's sweep
+    /// to clear it, which it does only once `id` is in flight and the ledger reads.
+    fn wait_until_queued(world: &World, id: &str) {
+        let note = held_note(&replies_dir(&world.paths, "lead-h"), id);
+        std::fs::write(&note, "planted").unwrap();
+        wait_for(&format!("no round queued {id}"), || !note.exists());
+    }
+
     #[test]
     fn a_held_note_never_reads_empty_while_the_lane_rewrites_it() {
         let world = World::new();
@@ -5513,17 +5531,26 @@ mod tests {
         let corrupt = corrupt_ledger(&world);
         let serving = world.serve_on(telling_herdr(), POLL, world.ledger());
         let held = replies_dir(&world.paths, "lead-h").join("0-001.held");
-        let until = Instant::now() + Duration::from_secs(1);
-        let mut reads = 0;
+        let given_up = Instant::now() + Duration::from_secs(10);
+        let mut writes = std::collections::HashSet::new();
 
-        while Instant::now() < until {
-            if let Ok(note) = std::fs::read_to_string(&held) {
-                reads += 1;
-                assert!(!note.is_empty(), "read an empty note after {reads} reads");
-            }
+        // Read without pausing, to land inside a rewrite.
+        while writes.len() < 20 {
+            assert!(
+                Instant::now() < given_up,
+                "the lane wrote the note only {} times",
+                writes.len()
+            );
+            let Ok(mut file) = std::fs::File::open(&held) else {
+                continue;
+            };
+            let meta = file.metadata().unwrap();
+            let mut note = String::new();
+            file.read_to_string(&mut note).unwrap();
+            assert!(!note.is_empty(), "read an empty note");
+            writes.insert((meta.ino(), meta.mtime_nsec()));
         }
 
-        assert!(reads > 0, "no lane ever held the request");
         drop(corrupt);
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
@@ -5535,17 +5562,21 @@ mod tests {
         let serving = world.serve(herdr);
         let fed = feeding(&world, &entered);
         hand_over(&world, "0-001", &feed("h"));
-        // Long enough for a round to queue it behind the running feed.
-        std::thread::sleep(POLL * 20);
+        wait_until_queued(&world, "0-001");
+        hand_over(&world, "0-002", &feed("h"));
+        wait_until_queued(&world, "0-002");
         let corrupt = corrupt_ledger(&world);
         std::fs::remove_file(requests_dir(&world.paths, "lead-h").join("0-001.json")).unwrap();
 
         drop(release);
         let _ = fed.join().unwrap();
-        std::thread::sleep(POLL * 20);
+        // The lane takes up its queue in order, so 0-002's note means it has decided 0-001.
+        let replies = replies_dir(&world.paths, "lead-h");
+        wait_for("the lane never held 0-002", || {
+            held_note(&replies, "0-002").exists()
+        });
 
-        let held = replies_dir(&world.paths, "lead-h").join("0-001.held");
-        assert!(!held.exists());
+        assert!(!held_note(&replies, "0-001").exists());
         drop(corrupt);
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
