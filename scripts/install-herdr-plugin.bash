@@ -47,7 +47,12 @@ offer_herdr_plugin() {
     echo "loopherd's herdr plugin is linked from $root; left as is"
     return 0
   fi
-  if [[ "$kind" == github && "$github" != "$herdr_plugin_source" ]]; then
+  # GitHub owner and repo names are case-insensitive, and herdr keeps them as typed;
+  # the subdir is a path in the repo, so it matches exactly.
+  local owner_repo
+  owner_repo=$(printf '%s' "${github%/*}" | tr '[:upper:]' '[:lower:]')
+  if [[ "$kind" == github && ("$owner_repo" != "${herdr_plugin_source%/*}" ||
+    "${github##*/}" != "${herdr_plugin_source##*/}") ]]; then
     echo "loopherd's herdr plugin is installed from $github; left as is"
     return 0
   fi
