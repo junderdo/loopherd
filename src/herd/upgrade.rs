@@ -412,16 +412,13 @@ fn place_inline(doc: &mut DocumentMut, edit: &dyn PromptEdit) {
     }
 }
 
-/// Says why a yes wrote nothing to `file`, found changed under the lock.
-fn not_applied(out: &mut dyn Write, file: &Path, has: bool) -> Result<()> {
-    let why = if has {
-        "already has this change"
-    } else {
-        "changed and no longer takes it"
-    };
+/// Says why a yes wrote nothing to `file`, found changed since it was offered.
+fn not_applied(out: &mut dyn Write, file: &Path, why: &str) -> Result<()> {
     writeln!(out, "Not applied: {} {why}.", file.display())?;
     Ok(())
 }
+
+const NO_LONGER_TAKES: &str = "changed and no longer takes it";
 
 /// Prompt file `file` as it reads now and with `edit` made; none when it can't be.
 fn placed_in_file(
@@ -643,7 +640,7 @@ fn upgrade_herd(
                         Change::Herd(_) => {
                             // Worked out again under the lock, so a hand edit
                             // made while the offer waited is kept.
-                            let mut has = false;
+                            let mut why = NO_LONGER_TAKES;
                             let applied = edit(paths, herd, |doc| match state(migration, doc) {
                                 State::Pending(Change::Herd(change)) => {
                                     paths
@@ -653,13 +650,14 @@ fn upgrade_herd(
                                     Ok(true)
                                 }
                                 State::Current => {
-                                    has = true;
+                                    // Current also means the migration is no longer for this herd.
+                                    why = "changed and no longer needs it";
                                     Ok(false)
                                 }
                                 _ => Ok(false),
                             })?;
                             if !applied {
-                                not_applied(out, &file, has)?;
+                                not_applied(out, &file, why)?;
                             }
                         }
                         Change::Prompt { file, edit } => {
@@ -681,7 +679,12 @@ fn upgrade_herd(
                             )?;
                             if !applied {
                                 let path = paths.definitions.prompt_location(&file);
-                                not_applied(out, &path, has)?;
+                                let why = if has {
+                                    "already has this change"
+                                } else {
+                                    NO_LONGER_TAKES
+                                };
+                                not_applied(out, &path, why)?;
                             }
                         }
                     }
@@ -1294,7 +1297,7 @@ merge = false # the human merges
         let printed = String::from_utf8(out).unwrap();
         assert!(
             printed.ends_with(&format!(
-                "Apply? [Y/n] Not applied: {} already has this change.\n",
+                "Apply? [Y/n] Not applied: {} changed and no longer needs it.\n",
                 file.display()
             )),
             "{printed}"
@@ -1306,6 +1309,35 @@ merge = false # the human merges
             .filter(|n| !n.starts_with('.'))
             .collect();
         assert_eq!(names, ["h.toml"]);
+    }
+
+    #[test]
+    fn a_yes_after_the_lead_was_removed_while_the_offer_waited_does_not_claim_the_change() {
+        let (_dir, paths) = herds(LED);
+        let file = paths.herds.join("h.toml");
+        let lead_removed = LED[..LED.find("[lead]").unwrap()].to_string();
+        let mut input = Meanwhile {
+            meanwhile: Some(|| fs::write(&file, &lead_removed).unwrap()),
+            answer: b"y\n",
+        };
+        let how = Upgrade {
+            running_leads: &BTreeSet::new(),
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: Some(&mut input),
+            render: &render,
+            local_tracker: &|_| Some(false),
+        };
+        let mut out = vec![];
+        upgrade(&paths, Some("h"), how, &mut out).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.ends_with(&format!(
+                "Apply? [Y/n] Not applied: {} changed and no longer needs it.\n",
+                file.display()
+            )),
+            "{printed}"
+        );
+        assert_eq!(text(&paths), lead_removed);
     }
 
     fn upgraded(paths: &Paths, herd: Option<&str>) -> Result<String> {
