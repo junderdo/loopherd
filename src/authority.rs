@@ -2122,24 +2122,99 @@ fn c() {}
 
     fn local_paths_strays(file: &str, text: &str) -> Vec<String> {
         let mut strays = vec![];
-        let mut function = "";
+        let mut function = String::new();
+        let mut comments = Comments::default();
         for line in text.lines() {
             if line.trim_start().ends_with("mod tests {") {
                 break;
             }
-            let code = line.split_once("//").map_or(line, |(code, _)| code);
-            if let Some(name) = function_named(code) {
-                function = name;
+            let code = comments.strip(line);
+            if let Some(name) = function_named(&code) {
+                function = name.to_string();
             }
             let allowed = LOCAL_PATHS_CALLERS
                 .iter()
                 .any(|&(f, func)| f == file && func == function);
-            // The whole line, as a `//` in a string literal isn't a comment.
-            if !line.trim_start().starts_with("//") && line.contains("local_paths") && !allowed {
+            if code.contains("local_paths") && !allowed {
                 strays.push(format!("{file}: {function}"));
             }
         }
         strays
+    }
+
+    /// Strips comments from a file's lines in order, keeping string
+    /// literals whole, as either can span lines.
+    #[derive(Default)]
+    struct Comments {
+        block_depth: usize,
+        in_string: bool,
+    }
+
+    impl Comments {
+        fn strip(&mut self, line: &str) -> String {
+            let chars: Vec<char> = line.chars().collect();
+            let mut code = String::new();
+            let mut i = 0;
+            while i < chars.len() {
+                let pair = (chars[i], chars.get(i + 1).copied());
+                if self.block_depth > 0 {
+                    i += match pair {
+                        ('*', Some('/')) => {
+                            self.block_depth -= 1;
+                            2
+                        }
+                        ('/', Some('*')) => {
+                            self.block_depth += 1;
+                            2
+                        }
+                        _ => 1,
+                    };
+                    continue;
+                }
+                if self.in_string {
+                    let len = if chars[i] == '\\' { 2 } else { 1 };
+                    self.in_string = chars[i] != '"';
+                    code.extend(&chars[i..(i + len).min(chars.len())]);
+                    i += len;
+                    continue;
+                }
+                match pair {
+                    ('/', Some('/')) => break,
+                    ('/', Some('*')) => {
+                        self.block_depth = 1;
+                        i += 2;
+                    }
+                    ('"', _) => {
+                        self.in_string = true;
+                        code.push('"');
+                        i += 1;
+                    }
+                    ('\'', _) => {
+                        let len = char_literal_len(&chars[i..]);
+                        code.extend(&chars[i..i + len]);
+                        i += len;
+                    }
+                    (c, _) => {
+                        code.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            code
+        }
+    }
+
+    /// The length of the char literal `chars` starts with, or 1 for a
+    /// lifetime's quote.
+    fn char_literal_len(chars: &[char]) -> usize {
+        match chars {
+            ['\'', '\\', _, rest @ ..] => rest
+                .iter()
+                .position(|&c| c == '\'')
+                .map_or(1, |end| end + 4),
+            ['\'', _, '\'', ..] => 3,
+            _ => 1,
+        }
     }
 
     fn rust_files(dir: &Path) -> Vec<PathBuf> {
@@ -2155,8 +2230,21 @@ fn c() {}
         files
     }
 
+    /// The function `line` defines, when it starts with a `fn` item's
+    /// qualifiers and `fn`.
     fn function_named(line: &str) -> Option<&str> {
-        let (_, rest) = line.split_once("fn ")?;
+        let mut rest = line.trim_start();
+        while let Some(after) = ["pub ", "async ", "const ", "unsafe ", "extern \"C\" "]
+            .iter()
+            .find_map(|q| rest.strip_prefix(q))
+            .or_else(|| {
+                rest.strip_prefix("pub(")
+                    .and_then(|r| Some(r.split_once(") ")?.1))
+            })
+        {
+            rest = after;
+        }
+        let rest = rest.strip_prefix("fn ")?;
         let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
         (end > 0).then(|| &rest[..end])
     }
@@ -2193,5 +2281,37 @@ fn c() {}
             local_paths_strays("main.rs", text),
             ["main.rs: run_other", "main.rs: run_other"]
         );
+    }
+
+    #[test]
+    fn the_local_paths_check_names_only_item_definitions() {
+        assert_eq!(function_named("pub(crate) async fn go() {"), Some("go"));
+        assert_eq!(function_named("    const unsafe fn k() {"), Some("k"));
+        assert_eq!(function_named("let s = \"fn run_view\";"), None);
+        assert_eq!(function_named("    // as fn run_view does"), None);
+    }
+
+    #[test]
+    fn a_block_comment_naming_an_allowed_caller_does_not_allow_a_call() {
+        let text = "fn run_other() {\n    /*\n     * as fn run_view does\n     */\n    let state = authority.local_paths();\n    /* fn run_view */ let again = authority.local_paths();\n}\n";
+
+        assert_eq!(
+            local_paths_strays("main.rs", text),
+            ["main.rs: run_other", "main.rs: run_other"]
+        );
+    }
+
+    #[test]
+    fn a_string_naming_an_allowed_caller_does_not_allow_a_call() {
+        let text = "fn run_other() {\n    let s = \"fn run_view\";\n    let state = authority.local_paths();\n}\n";
+
+        assert_eq!(local_paths_strays("main.rs", text), ["main.rs: run_other"]);
+    }
+
+    #[test]
+    fn a_comment_mentioning_local_paths_is_not_a_call() {
+        let text = "fn run_other() {\n    let x = foo(); // see local_paths\n    /* local_paths\n     * local_paths\n     */ let y = \"/* \";\n    let z = 1; /* local_paths */\n    let q = ('\\'', '\"'); // local_paths\n}\n";
+
+        assert_eq!(local_paths_strays("main.rs", text), Vec::<String>::new());
     }
 }
