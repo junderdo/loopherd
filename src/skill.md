@@ -923,11 +923,13 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   socket are revived and take that server's. Neither holds when herdr
   can't name its socket: then nothing is skipped or filled in (D68).
   It also skips an attended member the human closed (D140), and one whose
-  shell they exited without the plugin's hook only when a running watch
-  found its pane already gone on the poll confirming its Claude gone,
-  about 2-4s after Claude exits; a later shell exit, or one with no watch
-  running, is revived. Bring a skipped one back with `loopherd revive
-  --name <member>`.
+  shell they exited without the plugin's hook only when the watch reading
+  that member (its lead's for a led herd's worker, else the shepherd's),
+  running since before Claude exited and still running at the poll
+  confirming its Claude gone, about 2-4s after Claude exits, found its
+  pane already gone there; a later shell exit, or one no such watch saw,
+  is revived. Bring a skipped one back with `loopherd revive --name
+  <member>`.
 - **herdr plugin.** `herdr plugin install <owner>/loopherd/herdr-plugin`
   (loopherd's README names the repo) adds plugin `loopherd`,
   whose `status` action runs `loopherd status`; its output and errors go
