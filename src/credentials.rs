@@ -344,11 +344,12 @@ fn store_file(home: &Path, helper: &str) -> Option<PathBuf> {
     let mut words = words.iter().map(String::as_str);
     let program = words.next()?;
     let program_name = Path::new(program).file_name();
-    let as_written = shell.is_some() || Path::new(program).is_absolute();
+    // git tests the raw helper, before sh expands `~` or `$HOME` or drops quotes.
+    let as_written = shell.is_some() || helper.starts_with('/');
     let store = match (as_written, program) {
-        (false, "store") => true,
+        (false, name) => name == "store",
         (true, _) if program_name == Some("git".as_ref()) => words.next()? == "credential-store",
-        _ => program_name == Some("git-credential-store".as_ref()),
+        (true, _) => program_name == Some("git-credential-store".as_ref()),
     };
     if !store {
         return None;
@@ -358,6 +359,8 @@ fn store_file(home: &Path, helper: &str) -> Option<PathBuf> {
         match word.split_once('=') {
             Some((option, value)) if is_file_option(option) => file = Some(value),
             None if is_file_option(word) => file = Some(words.next()?),
+            // git then writes to its default files, which are denied already.
+            None if is_no_file_option(word) => file = None,
             _ => {}
         }
     }
@@ -369,6 +372,11 @@ fn store_file(home: &Path, helper: &str) -> Option<PathBuf> {
 /// Whether `word` names `--file`, which git also takes abbreviated (`--fil`).
 fn is_file_option(word: &str) -> bool {
     word.len() >= 3 && "--file".starts_with(word)
+}
+
+/// Whether `word` names `--no-file`, which git takes down to `--n`.
+fn is_no_file_option(word: &str) -> bool {
+    word.len() >= 3 && "--no-file".starts_with(word)
 }
 
 /// `line` split into words as sh would, quotes and backslashes undone, with
@@ -684,6 +692,16 @@ store --fil=/srv/abbreviated
 store --f /srv/shortest
 store --file=/srv/overridden --file /srv/last-wins
 store --filed=/srv/not-an-option
+store --file=/srv/cleared --no-file
+store --file=/srv/cleared-abbreviated --no-f
+store --file=/srv/cleared-shortest --n
+store --no-file --file=/srv/set-after-clearing
+~/bin/git credential-store --file=/srv/tilde-git-gets-credential-prefixed
+$HOME/bin/git credential-store --file=/srv/home-git-gets-credential-prefixed
+\"/usr/bin/git\" credential-store --file=/srv/quoted-git-gets-credential-prefixed
+~/bin/git-credential-store --file=/srv/tilde-store-gets-credential-prefixed
+git-credential-store --file=/srv/bare-store-gets-credential-prefixed
+!~/bin/git credential-store --file=/srv/bang-tilde-git
 ";
 
         let found = human_credentials(home, &|_| None, helpers);
@@ -705,6 +723,8 @@ store --filed=/srv/not-an-option
                 (PathBuf::from("/srv/abbreviated"), false),
                 (PathBuf::from("/srv/shortest"), false),
                 (PathBuf::from("/srv/last-wins"), false),
+                (PathBuf::from("/srv/set-after-clearing"), false),
+                (PathBuf::from("/srv/bang-tilde-git"), false),
             ]
         );
     }
