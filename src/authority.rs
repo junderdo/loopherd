@@ -1825,6 +1825,7 @@ mod tests {
         "join(\"herds\")",
         "\"herds/",
         "[\"herds\"",
+        ", \"herds\"",
         "paths.herds",
         ".herds.join(",
         "}.toml\"",
@@ -1834,7 +1835,7 @@ mod tests {
     ];
 
     /// Modules that may name herd paths: the embedded herd definitions.
-    const HERD_PATH_MODULES: &[&str] = &["authority.rs", "herd/files.rs"];
+    const HERD_PATH_MODULES: &[&str] = &["herd/files.rs"];
 
     /// Functions elsewhere that may, each for the reason given.
     const HERD_PATH_CALLERS: &[(&str, &str)] = &[

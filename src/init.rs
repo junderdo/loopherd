@@ -2402,7 +2402,7 @@ fn and_list(items: &[String]) -> String {
 }
 
 fn refuse_taken_name(paths: &Paths, herd: &str, repo: &Path) -> Result<()> {
-    if paths.definitions.stored(herd)?.is_some() {
+    if paths.definitions.stored(herd).is_ok_and(|s| s.is_some()) {
         refuse_other_repo(paths, herd, repo)?;
         bail!(
             "{} already exists; init never replaces a herd file",

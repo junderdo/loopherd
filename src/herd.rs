@@ -338,7 +338,11 @@ impl Paths {
         Ok(Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
-            config: config_dir_from_env().context("HOME is not set")?,
+            // As a component list, so a trailing slash doesn't reach the sandbox rules.
+            config: config_dir_from_env()
+                .context("HOME is not set")?
+                .components()
+                .collect(),
             definitions: authority.shared_herds(),
             home,
             paused: crate::pause::dir_in(&state),
