@@ -32,6 +32,11 @@ impl FileHerds {
         }
     }
 
+    /// The definitions' folder on this machine, for `local_paths()`.
+    pub fn local_dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     pub fn unplaced() -> Self {
         FileHerds { dir: None }
     }

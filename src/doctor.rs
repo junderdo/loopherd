@@ -1079,7 +1079,7 @@ fn state_checks(
         .filter(|r| only.is_none_or(|herd| r.herd.as_deref() == Some(herd)))
         .collect();
     let mailboxes = setup.authority.mailboxes();
-    let local = crate::report::local::dir(setup.authority.local_paths());
+    let local = crate::report::local::dir(setup.authority.local_paths().state);
     for member in &members {
         checks.extend(mailbox_checks(mailboxes, &local, &member.name));
     }
@@ -2045,6 +2045,7 @@ mod tests {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
                 definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
+                definitions_dir: dir.path().join("config/herds"),
                 config: dir.path().join("config"),
                 home: dir.path().to_path_buf(),
                 state: dir.path().join("state"),
@@ -5859,6 +5860,7 @@ mod tests {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
                 definitions: crate::herd::Paths::definitions_at(&self.dir.path().join("herds")),
+                definitions_dir: self.dir.path().join("herds"),
                 config: self.dir.path().to_path_buf(),
                 home: self.dir.path().to_path_buf(),
                 state: self.dir.path().to_path_buf(),

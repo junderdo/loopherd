@@ -1779,6 +1779,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             env: |_| None,
             credential_helpers: |_| String::new(),
             definitions: crate::herd::Paths::definitions_at(&herds),
+            definitions_dir: herds.clone(),
             config: herds.parent().unwrap().to_path_buf(),
             home: "/home/me".into(),
             state: config.path().to_path_buf(),

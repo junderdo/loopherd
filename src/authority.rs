@@ -400,12 +400,26 @@ impl EmbeddedAuthority {
         self.locks.clone()
     }
 
-    /// The state dir, for a path printed, deleted or handed to another
-    /// process, such as a written handoff or the view's split pane, or kept
-    /// on this host, such as a liveness lock. A test caps its callers.
-    pub fn local_paths(&self) -> &Path {
-        self.shepherd.state()
+    /// The paths on this machine, for a path printed, deleted or handed to
+    /// another process, such as a written handoff or the view's split pane,
+    /// or kept on this host, such as a liveness lock or a sandbox rule. A
+    /// test caps its callers.
+    pub fn local_paths(&self) -> LocalPaths<'_> {
+        LocalPaths {
+            state: self.shepherd.state(),
+            definitions: self.herds.local_dir(),
+        }
     }
+}
+
+/// [`EmbeddedAuthority::local_paths`]' roots.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalPaths<'a> {
+    /// The state dir.
+    pub state: &'a Path,
+    /// The herd definitions' folder, which a sandboxed lead may read; `None`
+    /// with no config dir.
+    pub definitions: Option<&'a Path>,
 }
 
 impl Authority for EmbeddedAuthority {
@@ -1672,7 +1686,8 @@ mod tests {
         // Which sessions were asked to hand off, noted on this host.
         ("main.rs", "run_watch"),
         // `Paths.state`: the sandbox rules, the broker's request dirs and
-        // the broker's restart claims.
+        // the broker's restart claims; `Paths.definitions_dir`: the lead
+        // sandbox's rule letting a lead read the herd definitions.
         ("herd.rs", "from_env"),
         // Its definition.
         ("authority.rs", "local_paths"),
@@ -1851,14 +1866,6 @@ mod tests {
     /// Modules that may name herd paths: the embedded herd definitions.
     const HERD_PATH_MODULES: &[&str] = &["herd/files.rs"];
 
-    /// Functions elsewhere that may, each for the reason given.
-    const HERD_PATH_CALLERS: &[(&str, &str)] = &[
-        // The OS sandbox rule letting a lead read its herd's definitions.
-        ("credentials.rs", "confined"),
-        // A test's herds dir, which its store keeps definitions in.
-        ("herd.rs", "herds_dir"),
-    ];
-
     #[test]
     fn only_the_herd_definitions_name_herd_paths() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1883,12 +1890,8 @@ mod tests {
             if let Some(name) = function_named(code) {
                 function = name;
             }
-            let allowed = HERD_PATH_CALLERS
-                .iter()
-                .any(|&(f, func)| f == file && func == function);
             if !line.trim_start().starts_with("//")
                 && HERD_PATHS.iter().any(|name| line.contains(name))
-                && !allowed
             {
                 strays.push(format!("{file}: {function}: {}", line.trim()));
             }

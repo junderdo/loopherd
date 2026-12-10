@@ -492,7 +492,8 @@ pub fn confined(paths: &Paths, herd: &str, machine: &Machine) -> Result<Confined
         }
     }
     let mut allow_read = ssh_readable(&paths.home).to_vec();
-    allow_read.extend(["herds", "config.toml", "trello.env"].map(|path| config.join(path)));
+    allow_read.push(paths.definitions_dir.clone());
+    allow_read.extend(["config.toml", "trello.env"].map(|path| config.join(path)));
     allow_read.push(ssh_config(paths));
     allow_read.push(files(paths, herd).key);
     Ok(Confined {
@@ -741,6 +742,7 @@ store --filed=/srv/not-an-option
             env: |_| None,
             credential_helpers: |_| String::new(),
             definitions: crate::herd::Paths::definitions_at(&root.join("config/herds")),
+            definitions_dir: root.join("config/herds"),
             config: root.join("config"),
             home: PathBuf::from("/home/me"),
             state: root.to_path_buf(),
@@ -875,6 +877,7 @@ server:/share /mnt/nfs 9p rw,aname=other 0 0
             env: |_| None,
             credential_helpers: |_| String::new(),
             definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
+            definitions_dir: dir.path().join("config/herds"),
             config: dir.path().join("config"),
             home: dir.path().to_path_buf(),
             state: dir.path().to_path_buf(),

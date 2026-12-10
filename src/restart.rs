@@ -1013,6 +1013,7 @@ mod tests {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
                 definitions: crate::herd::Paths::definitions_at(&config.join("herds")),
+                definitions_dir: config.join("herds"),
                 config: config.to_path_buf(),
                 home: self.state.path().join("home"),
                 state: config.clone(),

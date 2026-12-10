@@ -1318,7 +1318,7 @@ merge = false # the human merges
     #[test]
     fn a_yes_after_the_lead_was_removed_while_the_offer_waited_does_not_claim_the_change() {
         let (_dir, paths) = herds(LED);
-        let file = paths.herds.join("h.toml");
+        let file = paths.herds_dir().join("h.toml");
         let lead_removed = LED[..LED.find("[lead]").unwrap()].to_string();
         let mut input = Meanwhile {
             meanwhile: Some(|| fs::write(&file, &lead_removed).unwrap()),

@@ -4486,6 +4486,7 @@ mod tests {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
                 definitions: crate::herd::Paths::definitions_at(&config.path().join("herds")),
+                definitions_dir: config.path().join("herds"),
                 config: config.path().to_path_buf(),
                 home: PathBuf::from("/home/me"),
                 state: config.path().to_path_buf(),

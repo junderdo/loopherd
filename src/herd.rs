@@ -303,6 +303,10 @@ pub struct Paths {
     /// for what is handed to another process or kept on this host: the
     /// sandbox rules, the broker's request dirs and restart claims.
     pub state: PathBuf,
+    /// The herd definitions' folder from
+    /// [`EmbeddedAuthority::local_paths`](crate::authority::EmbeddedAuthority::local_paths),
+    /// which the sandbox rules let a lead read.
+    pub definitions_dir: PathBuf,
     /// The pauses' dir under `state`, which doctor's fix hint prints.
     pub paused: PathBuf,
 }
@@ -334,7 +338,9 @@ impl Paths {
     pub fn from_env() -> Result<Paths> {
         let home = PathBuf::from(env_var("HOME").context("HOME is not set")?);
         let authority = crate::authority::EmbeddedAuthority::from_env()?;
-        let state = authority.local_paths().to_path_buf();
+        let local = authority.local_paths();
+        let state = local.state.to_path_buf();
+        let definitions_dir = local.definitions.context("HOME is not set")?;
         Ok(Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
@@ -343,6 +349,7 @@ impl Paths {
                 .context("HOME is not set")?
                 .components()
                 .collect(),
+            definitions_dir: definitions_dir.to_path_buf(),
             definitions: authority.shared_herds(),
             home,
             paused: crate::pause::dir_in(&state),
@@ -355,11 +362,13 @@ impl Paths {
 impl Paths {
     /// Herd files, the state and pauses under `root`; home is `/home/me`.
     pub fn under(root: &Path) -> Paths {
+        let definitions = crate::authority::EmbeddedAuthority::at(root).shared_herds();
         Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
             config: root.to_path_buf(),
-            definitions: crate::authority::EmbeddedAuthority::at(root).shared_herds(),
+            definitions_dir: definitions.folder().to_path_buf(),
+            definitions,
             home: PathBuf::from("/home/me"),
             state: root.to_path_buf(),
             paused: crate::pause::dir_in(root),
@@ -368,7 +377,7 @@ impl Paths {
 
     /// The herds dir the test store keeps definitions in.
     pub fn herds_dir(&self) -> PathBuf {
-        self.config.join("herds")
+        self.definitions_dir.clone()
     }
 
     /// loopherd's state dir, holding the ledger.
@@ -1805,6 +1814,7 @@ args = ["--model", "opus"]
                 env: |_| None,
                 credential_helpers: |_| String::new(),
                 definitions: crate::herd::Paths::definitions_at(&self.dir.path().join("herds")),
+                definitions_dir: self.dir.path().join("herds"),
                 config: self.dir.path().to_path_buf(),
                 home: PathBuf::from("/home/me"),
                 state: self.dir.path().to_path_buf(),
@@ -3568,6 +3578,7 @@ args = ["--model", "opus"]
         fs::write(config.path().join("herds/.draft.toml"), "repo = ").unwrap();
         let missing = Paths {
             definitions: Paths::definitions_at(&config.path().join("nope/herds")),
+            definitions_dir: config.path().join("nope/herds"),
             config: config.path().join("nope"),
             ..config.paths()
         };
