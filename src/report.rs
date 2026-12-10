@@ -629,6 +629,13 @@ pub mod local {
         super::flat_mailbox_path(dir, name)
     }
 
+    pub fn file(dir: &Path, name: &str, file: super::MailboxFile) -> PathBuf {
+        match file {
+            super::MailboxFile::Flat => flat_mailbox(dir, name),
+            super::MailboxFile::Current => mailbox(dir, name),
+        }
+    }
+
     /// The directory holding `name`'s mailbox.
     pub fn mailbox_dir(dir: &Path, name: &str) -> PathBuf {
         dir.join(name)
@@ -1107,6 +1114,41 @@ fn whole_mailbox(dir: &Path, name: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// Which of a mailbox's two files: the flat one an older release wrote,
+/// or the current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailboxFile {
+    Flat,
+    Current,
+}
+
+/// A mailbox file that could not be read; a failed mailbox read downcasts
+/// to it, naming the file that failed.
+#[derive(Debug)]
+pub struct Unreadable {
+    file: MailboxFile,
+    path: PathBuf,
+    source: std::io::Error,
+}
+
+impl Unreadable {
+    pub fn file(&self) -> MailboxFile {
+        self.file
+    }
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "could not read {}", self.path.display())
+    }
+}
+
+impl std::error::Error for Unreadable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// One file of a mailbox, cut at its last complete line, under its own
 /// cursor key, so growth in one file can't shift the other's offsets.
 struct Segment {
@@ -1118,9 +1160,12 @@ struct Segment {
 /// warning when the flat file can't be read beside a new one; with neither
 /// readable, the read error.
 fn segments(dir: &Path, name: &str) -> Result<(Vec<Segment>, Option<anyhow::Error>)> {
-    let read = |path: &Path, key: String| {
-        let mut bytes =
-            fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let read = |path: &Path, key: String, file: MailboxFile| {
+        let mut bytes = fs::read(path).map_err(|source| Unreadable {
+            file,
+            path: path.to_path_buf(),
+            source,
+        })?;
         bytes.truncate(bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
         anyhow::Ok(Segment { key, bytes })
     };
@@ -1128,7 +1173,7 @@ fn segments(dir: &Path, name: &str) -> Result<(Vec<Segment>, Option<anyhow::Erro
     let mut found = vec![];
     let mut warning = None;
     if flat.exists() {
-        match read(&flat, name.to_string()) {
+        match read(&flat, name.to_string(), MailboxFile::Flat) {
             Ok(segment) => found.push(segment),
             Err(e) if path.exists() => warning = Some(e),
             Err(e) => return Err(e),
@@ -1136,7 +1181,8 @@ fn segments(dir: &Path, name: &str) -> Result<(Vec<Segment>, Option<anyhow::Erro
     }
     if !flat.exists() || path.exists() {
         // Agent names hold no `/`, so this key can't be another agent's.
-        found.push(read(&path, format!("{name}/mailbox.jsonl"))?);
+        let key = format!("{name}/mailbox.jsonl");
+        found.push(read(&path, key, MailboxFile::Current)?);
     }
     Ok((found, warning))
 }
@@ -2168,6 +2214,26 @@ mod tests {
         assert!(format!("{:#}", appended.unwrap_err()).contains(&shown));
         assert!(format!("{:#}", handoff.unwrap_err()).contains(&shown));
         assert_eq!(history(dir.path(), "lh-1").unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_history_says_which_of_the_two_files_could_not_be_read() {
+        let file_of = |dir: &Path| {
+            let e = history(dir, "lh-1").unwrap_err();
+            e.downcast_ref::<Unreadable>().expect("typed").file()
+        };
+        let lone_flat = tempfile::tempdir().unwrap();
+        std::fs::create_dir(flat_mailbox_path(lone_flat.path(), "lh-1")).unwrap();
+        assert_eq!(file_of(lone_flat.path()), MailboxFile::Flat);
+
+        let both = tempfile::tempdir().unwrap();
+        std::fs::write(
+            flat_mailbox_path(both.path(), "lh-1"),
+            note("2026-11-01T09:00:00Z", "flat-one"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(mailbox_path(both.path(), "lh-1")).unwrap();
+        assert_eq!(file_of(both.path()), MailboxFile::Current);
     }
 
     #[test]

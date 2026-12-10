@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::herd_view::{Member, View};
 use crate::herdr::{AgentStatus, Herdr};
 use crate::pane_event::{block_reason, retracted};
-use crate::report::{Body, Entry, Mailboxes, local};
+use crate::report::{Body, Entry, MailboxFile, Mailboxes, Unreadable, local};
 
 #[derive(Debug, Default)]
 pub struct Mail {
@@ -60,14 +60,10 @@ impl Mail {
                     mail.boxes.insert(name.clone(), entries);
                 }
                 Err(e) => {
-                    // An unreadable flat file beside the mailbox file lands in
-                    // `skipped`, so here it failed only if it stands alone.
-                    let path = local::mailbox(local_dir, name);
-                    let path = if path.exists() {
-                        path
-                    } else {
-                        local::flat_mailbox(local_dir, name)
-                    };
+                    let file = e
+                        .downcast_ref::<Unreadable>()
+                        .map_or(MailboxFile::Current, Unreadable::file);
+                    let path = local::file(local_dir, name, file);
                     mail.warnings.push(unreadable(name, &path, &e));
                 }
             }
