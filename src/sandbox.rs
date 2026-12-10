@@ -1230,33 +1230,69 @@ pub fn loosened(paths: &Paths, name: &str, herd: &str) -> Result<Vec<String>> {
 }
 
 /// Why lead `name`'s sandbox can't keep it out of its herd's other worktrees
-/// on this machine, if it can't. Judged by the temp dirs its settings pin,
-/// when they were written, rather than by whichever shell asks.
-pub fn exposed(paths: &Paths, name: &str, herd: &str) -> Result<Option<String>> {
+/// on this machine, if it can't. A lead `running_sandboxed` is judged by the
+/// temp dirs its settings pin; any other by this process's env, as its next
+/// start would be, since a stale settings file pins nothing it runs under.
+pub fn exposed(
+    paths: &Paths,
+    name: &str,
+    herd: &str,
+    running_sandboxed: bool,
+) -> Result<Option<String>> {
     let worktree = worktree_path(&herd::repo(paths, herd)?, name);
-    let settings = std::fs::read_to_string(settings_file(paths, name))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let settings = running_sandboxed
+        .then(|| kept_settings(paths, name))
+        .flatten();
     Ok(pinned_exposure(paths, settings.as_ref(), &worktree))
 }
 
-/// Why a member's sandbox can't keep it out of the other worktrees beside
-/// `worktree`, if the temp dirs its `settings` pin hold it; those this
-/// process's env gives when they pin none.
-pub fn pinned_exposure(paths: &Paths, settings: Option<&Value>, worktree: &Path) -> Option<String> {
+/// How the temp dirs lead `name`'s settings pin open differ from those this
+/// process's env would pin at its next start, if they do.
+pub fn pin_mismatch(paths: &Paths, name: &str) -> Option<String> {
+    let pinned = pinned_bases(paths, Some(&kept_settings(paths, name)?))?.open_roots();
+    let current = claude_temp_bases(paths)?.open_roots();
+    if pinned == current {
+        return None;
+    }
+    let show = |roots: &[PathBuf]| {
+        let roots: Vec<String> = roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect();
+        roots.join(" and ")
+    };
+    Some(format!(
+        "{name}'s settings pin {} as its sandbox's open temp dir, but this env gives {}, which \
+         its next start would pin",
+        show(&pinned),
+        show(&current)
+    ))
+}
+
+fn kept_settings(paths: &Paths, name: &str) -> Option<Value> {
+    let text = std::fs::read_to_string(settings_file(paths, name)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The bases `settings` pin; none without a `CLAUDE_CODE_TMPDIR` pin.
+fn pinned_bases(paths: &Paths, settings: Option<&Value>) -> Option<TempBases> {
     let pinned = |name: &str| {
         settings?["env"][name]
             .as_str()
             .filter(|base| !base.is_empty())
             .map(PathBuf::from)
     };
-    let bases = match pinned("CLAUDE_CODE_TMPDIR") {
-        Some(claude) => TempBases {
-            claude,
-            os: pinned("TMPDIR").unwrap_or_else(|| os_temp_base(paths.env)),
-        },
-        None => claude_temp_bases(paths)?,
-    };
+    Some(TempBases {
+        claude: pinned("CLAUDE_CODE_TMPDIR")?,
+        os: pinned("TMPDIR").unwrap_or_else(|| os_temp_base(paths.env)),
+    })
+}
+
+/// Why a member's sandbox can't keep it out of the other worktrees beside
+/// `worktree`, if the temp dirs its `settings` pin hold it; those this
+/// process's env gives when they pin none.
+pub fn pinned_exposure(paths: &Paths, settings: Option<&Value>, worktree: &Path) -> Option<String> {
+    let bases = pinned_bases(paths, settings).or_else(|| claude_temp_bases(paths))?;
     (bases.open_roots().iter()).find_map(|root| temp_dir_exposure(worktree, Some(root)))
 }
 
@@ -1291,7 +1327,10 @@ const MAX_COMMAND_TEMP_DIR: usize = 44;
 
 impl TempBases {
     fn open_roots(&self) -> Vec<PathBuf> {
-        let root = temp_root_in(self.claude.clone(), current_uid());
+        // Measured with `.` and doubled slashes collapsed, as `/a/./b` names `/a/b`.
+        let root: PathBuf = temp_root_in(self.claude.clone(), current_uid())
+            .components()
+            .collect();
         match root.as_os_str().len() > MAX_COMMAND_TEMP_DIR {
             true => vec![root, temp_root_in(self.os.clone(), current_uid())],
             false => vec![root],
@@ -3508,12 +3547,21 @@ mod tests {
             os: PathBuf::from("/var/os"),
         };
         let long = TempBases {
-            claude: PathBuf::from(at_limit + "x"),
+            claude: PathBuf::from(at_limit.clone() + "x"),
             os: PathBuf::from("/var/os"),
         };
 
         assert_eq!(short.open_roots(), [Path::new("/tmp").join(&uid)]);
         assert_eq!(limit.open_roots().len(), 1);
+        // Measured once `.` and doubled slashes are collapsed, as `/a/./b` is `/a/b`.
+        let split = format!("{}/b", &at_limit[..at_limit.len() - 2]);
+        for spelled in [split.replace("/b", "/./b"), split.replace("/b", "//b")] {
+            let bases = TempBases {
+                claude: PathBuf::from(&spelled),
+                os: PathBuf::from("/var/os"),
+            };
+            assert_eq!(bases.open_roots().len(), 1, "{spelled}");
+        }
         assert_eq!(
             long.open_roots(),
             [long.claude.join(&uid), Path::new("/var/os").join(&uid)]

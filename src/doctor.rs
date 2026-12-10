@@ -93,7 +93,9 @@ pub fn checks(
     match setup {
         Ok(setup) => {
             checks.extend(config_checks(&setup.paths, install));
-            checks.extend(herd_checks(&setup.paths, herd));
+            // An unreadable ledger fails in state_checks.
+            let ledger = setup.authority.ledger().entries().unwrap_or_default();
+            checks.extend(herd_checks(&setup.paths, herd, &ledger));
             checks.extend(upgrade_checks(&setup.paths, herd));
             checks.extend(unix_socket_checks(install, &setup.paths, herd));
             checks.extend(state_checks(
@@ -481,7 +483,11 @@ fn self_restart_checks(set: Option<bool>, config: &Path, install: &Install) -> V
     checks
 }
 
-fn herd_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
+fn herd_checks(
+    paths: &Paths,
+    only: Option<&str>,
+    ledger: &BTreeMap<String, AgentRecord>,
+) -> Vec<Check> {
     let herds = match only {
         Some(herd) => vec![herd.to_string()],
         None => match paths.definitions.names() {
@@ -571,7 +577,7 @@ fn herd_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
             ));
         }
         checks.extend(loosened_checks(paths, &herd));
-        checks.extend(exposure_checks(paths, &herd));
+        checks.extend(exposure_checks(paths, &herd, ledger));
         checks.extend(lead_arg_checks(paths, &herd));
         if let Ok(wanted) = crate::herd::lead_mcp_servers(paths, &herd) {
             let check = format!("herd {herd} mcp_servers");
@@ -755,19 +761,54 @@ fn loosened_checks(paths: &Paths, herd: &str) -> Vec<Check> {
 
 /// A lead whose worktree sits where Claude Code's sandbox opens writes, failing
 /// where that keeps it from starting.
-fn exposure_checks(paths: &Paths, herd: &str) -> Vec<Check> {
-    let exposed =
-        crate::lead::lead_name(herd).and_then(|name| crate::sandbox::exposed(paths, &name, herd));
-    let Ok(Some(line)) = exposed else {
+/// One running sandboxed is judged by the temp dirs its settings pin, and
+/// warned where this env would pin others.
+fn exposure_checks(
+    paths: &Paths,
+    herd: &str,
+    ledger: &BTreeMap<String, AgentRecord>,
+) -> Vec<Check> {
+    let Ok(name) = crate::lead::lead_name(herd) else {
         return vec![];
     };
-    finding_checks(
-        paths,
-        herd,
-        "sandbox repo",
-        vec![line],
-        "move its repo out of it",
-    )
+    let running_sandboxed = ledger.get(&name).is_some_and(|lead| {
+        !lead.retired
+            && lead.is_lead()
+            && lead.unsandboxed.is_none()
+            && crate::sandbox::launched_with_settings(paths, &name, &lead.claude_args)
+    });
+    let mut checks = vec![];
+    if let Ok(Some(line)) = crate::sandbox::exposed(paths, &name, herd, running_sandboxed) {
+        checks = finding_checks(
+            paths,
+            herd,
+            "sandbox repo",
+            vec![line],
+            "move its repo out of it",
+        );
+    }
+    if let Some(line) = running_sandboxed
+        .then(|| crate::sandbox::pin_mismatch(paths, &name))
+        .flatten()
+    {
+        let (line, fix) = match crate::sandbox::exposed(paths, &name, herd, false) {
+            Ok(Some(next)) => (
+                format!("{line}, and there {next}"),
+                "move its repo out of it, or run loopherd doctor from the shell that starts its \
+                 lead"
+                    .to_string(),
+            ),
+            _ => (
+                line,
+                format!(
+                    "run loopherd doctor from the shell that starts its lead, or quit its \
+                     Claude and run loopherd revive --name {name} to pin this env's"
+                ),
+            ),
+        };
+        checks.push(warning(&format!("herd {herd} sandbox temp dir"), line, fix));
+    }
+    checks
 }
 
 /// Each arg a herd's file passes its lead outside the allowlist, failing where
@@ -4397,7 +4438,8 @@ mod tests {
             "{found:?}"
         );
 
-        // Its settings pin the temp dir its Claude uses, whatever doctor's shell has.
+        // A running sandboxed lead is judged by the temp dir its settings pin,
+        // and warned of a shell whose env gives another.
         let settings = m.dir.path().join("config/sandbox/lead-h.json");
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
         std::fs::write(
@@ -4405,11 +4447,99 @@ mod tests {
             r#"{"env": {"CLAUDE_CODE_TMPDIR": "/srv/elsewhere"}}"#,
         )
         .unwrap();
+        let mut lead_record = member("lead-h", "h", "w1:p1", None);
+        lead_record.role = Some(crate::ledger::Role::Lead);
+        lead_record.claude_args = vec!["--settings".into(), settings.display().to_string()];
+        m.ledger(std::slice::from_ref(&lead_record));
         let found = problems(&m, &herdr());
         assert!(
             !found.iter().any(|p| p.contains("sandbox repo")),
             "{found:?}"
         );
+        let uid = crate::test_fakes::claude_uid_dir();
+        assert!(
+            found.contains(&format!(
+                "warning herd h sandbox temp dir: lead-h's settings pin /srv/elsewhere/{uid} as \
+                 its sandbox's open temp dir, but this env gives {}, which its next start would \
+                 pin, and there {exposed}; fix: move its repo out of it, or run loopherd doctor \
+                 from the shell that starts its lead",
+                root.display()
+            )),
+            "{found:?}"
+        );
+
+        // A pin this env would make again, spelled as the dir itself, is no mismatch.
+        std::fs::write(
+            &settings,
+            format!(
+                r#"{{"env": {{"CLAUDE_CODE_TMPDIR": {:?}}}}}"#,
+                root.display().to_string()
+            ),
+        )
+        .unwrap();
+        let found = problems(&m, &herdr());
+        assert!(
+            !found.iter().any(|p| p.contains("sandbox temp dir")),
+            "{found:?}"
+        );
+
+        // Where only the pin is exposed, reviving pins this env's instead.
+        let elsewhere = tempfile::tempdir().unwrap();
+        m.setup.as_mut().unwrap().paths.env =
+            crate::test_fakes::claude_tmpdir_env(elsewhere.path());
+        let found = problems(&m, &herdr());
+        assert!(
+            found.contains(&format!(
+                "warning herd h sandbox temp dir: lead-h's settings pin {} as its sandbox's open \
+                 temp dir, but this env gives {}, which its next start would pin; fix: run \
+                 loopherd doctor from the shell that starts its lead, or quit its Claude and run \
+                 loopherd revive --name lead-h to pin this env's",
+                root.display(),
+                elsewhere.path().join(&uid).display()
+            )),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&format!(
+                "warning herd h sandbox repo: {exposed}; fix: move its repo out of it"
+            )),
+            "{found:?}"
+        );
+
+        // A retired lead is judged by this env, as its next start would be.
+        let mut retired = lead_record.clone();
+        retired.retired = true;
+        m.ledger(&[retired]);
+        let found = problems(&m, &herdr());
+        assert!(
+            !found
+                .iter()
+                .any(|p| p.contains("sandbox repo") || p.contains("sandbox temp dir")),
+            "{found:?}"
+        );
+        m.setup.as_mut().unwrap().paths.env = crate::test_fakes::claude_tmpdir_env(m.dir.path());
+        std::fs::write(
+            &settings,
+            r#"{"env": {"CLAUDE_CODE_TMPDIR": "/srv/elsewhere"}}"#,
+        )
+        .unwrap();
+
+        // A lead running without its sandbox ignores the pin its stale settings hold.
+        let mut hook_only = lead_record.clone();
+        hook_only.unsandboxed = Some("bubblewrap not installed".into());
+        m.ledger(&[hook_only]);
+        let found = problems(&m, &herdr());
+        assert!(
+            found.contains(&format!(
+                "warning herd h sandbox repo: {exposed}; fix: move its repo out of it"
+            )),
+            "{found:?}"
+        );
+        assert!(
+            !found.iter().any(|p| p.contains("sandbox temp dir")),
+            "{found:?}"
+        );
+        m.ledger(std::slice::from_ref(&lead_record));
 
         // A pinned base too long for its commands' temp dir opens the pinned OS one too.
         let long = "/srv/a-claude-code-temp-dir-too-long-for-commands";
