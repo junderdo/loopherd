@@ -235,6 +235,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D226](decisions/D226.md) | Amends D223. Pairing codes are 16 Crockford base32 characters (80 bits), no attempt cap; write IDs starting with `authority:` are the authority's own; "same body" is JSON value equality with key order ignored (LH-815). |
 | [D227](decisions/D227.md) | Amends D206 and narrows D183. A local batch grill's prompt commits its batch, reports, then sets `needs-info` and pushes the branch last, so `done` can't pass before the report; the report names the issue file and branch, and whoever relays the answer sets the branch's `Status:` back to `grilling grill:batch`. The lead prompt gets a local line, and init's re-run keeps a recorded grill-batch over a local tracker; `herd upgrade` still offers none until LH-615 (LH-614). |
 | [D228](decisions/D228.md) | A restart whose `start` entry can't be appended after the handoff is set aside warns and still sends the resume prompt; clearing a lead's awaiting marks waits 2 s in all rather than per mark (LH-715). |
+| [D229](decisions/D229.md) | Amends D210. A dry run applies the real run's `/proc/self` check before `would end` and reports the refusal it would hit; after a stale watch lets go, only a holder D201 judges the lead's live watch (its pane process or a descendant) counts as a fresh watch, anything else gets the lead prompted (LH-718). |
 
 ## Emerging model
 

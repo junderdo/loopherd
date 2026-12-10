@@ -236,12 +236,13 @@ const LOCAL_GROOM_FORMS: &str = "\
 Start each command with `cd @CHECKOUT@ && ([ \"$(git branch --show-current)\" = @BRANCH@ ] && git pull -q --ff-only origin @BRANCH@ && [ -z \"$(git rev-list origin/@BRANCH@..HEAD)\" ] && git diff --quiet HEAD -- <path> || (echo \"not run: check out @BRANCH@ with no unpushed commits or edits to <path>\" >&2; false)) && `
 and end it, before any `# <reason>`, with ` && git push -q origin HEAD:@BRANCH@`, so it commits only
 its own edit, on an up-to-date @BRANCH@ with nothing unpushed:
-- mark ready: `awk -v value=' @READY_FOR_AGENT@' @STATUS_AWK@ && git commit -qm \"Mark <path> ready\" -- <path>`
+- mark ready: `(awk -v value=' @READY_FOR_AGENT@' @STATUS_AWK@) && git commit -qm \"Mark <path> ready\" -- <path>`
 - needs spec: `(grep -q '^## Comments' <path> || printf '\\n## Comments\\n' >> <path>) && printf '\\n%s\\n' \"<what's missing>\" >> <path> && git commit -qm \"Comment on <path>\" -- <path>`
-- close: `awk -v value=' closed' -v replace=1 @STATUS_AWK@ && git commit -qm \"Close <path>\" -- <path>  # <reason>`";
+- close: `(awk -v value=' closed' -v replace=1 @STATUS_AWK@) && git commit -qm \"Close <path>\" -- <path>  # <reason>`";
 /// Sets the first Status line above `## Comments` (appending one when there is
-/// none) to `value`, or appends `value` to it; POSIX awk, CRLF kept.
-const LOCAL_STATUS_AWK: &str = r#"'{ line = tolower($0); cr = sub(/\r$/, "", line) ? "\r" : "" } !done && line ~ /^#+[ \t]*comments[ \t]*$/ { print "Status:" value cr; print cr; done = 1 } !done && line ~ /^[ \t*_]*status[ \t*_]*:/ { done = 1; if (replace) match(line, /^[ \t*_]*status[ \t*_]*:[*_]*/); else RLENGTH = length(line); $0 = substr($0, 1, RLENGTH) value cr } { print } END { if (!done) { print cr; print "Status:" value cr } }' <path> > <path>.tmp && mv <path>.tmp <path>"#;
+/// none) to `value`, or appends `value` to it; POSIX awk, CRLF kept. Written
+/// back through `cat` to keep the file's mode; a failure removes `<path>.tmp`.
+const LOCAL_STATUS_AWK: &str = r#"'{ line = tolower($0); cr = sub(/\r$/, "", line) ? "\r" : "" } !done && line ~ /^#+[ \t]*comments[ \t]*$/ { print "Status:" value cr; print cr; done = 1 } !done && line ~ /^[ \t*_]*status[ \t*_]*:/ { done = 1; if (replace) match(line, /^[ \t*_]*status[ \t*_]*:[*_]*/); else RLENGTH = length(line); $0 = substr($0, 1, RLENGTH) value cr } { print } END { if (!done) { print cr; print "Status:" value cr } }' <path> > <path>.tmp && cat <path>.tmp > <path> && rm <path>.tmp || { rm -f <path>.tmp; false; }"#;
 const LOCAL_GROOM_NEVER: &str = "Never change a Status: line, which marks a task ready, closes it and holds @NEEDS_INFO@ and\nblocked, and commit nothing.";
 const OTHER_GROOM_READ: &str = "with the tracker's own command (fill in)";
 const OTHER_GROOM_FORMS: &str = "\

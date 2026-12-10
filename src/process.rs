@@ -363,19 +363,25 @@ pub fn claim(
     })
 }
 
-/// Sends SIGTERM to `pid`, refusing where `/proc`'s pids, which name it,
-/// aren't the ones `kill` takes.
+/// Sends SIGTERM to `pid`, refusing where [`signalable`] does.
 pub fn terminate(pid: u32) -> Result<()> {
+    signalable()?;
+    kill(pid)
+}
+
+/// Fails where `/proc`'s pids, which name what revive would signal, aren't
+/// the ones `kill` takes.
+pub fn signalable() -> Result<()> {
     #[cfg(target_os = "linux")]
-    return terminate_with(Path::new("/proc"), pid);
+    return signalable_with(Path::new("/proc"));
     #[cfg(not(target_os = "linux"))]
-    return kill(pid);
+    return Ok(());
 }
 
 /// `proc` mounted from another pid namespace, as a sandbox may bind the
 /// host's, numbers its pids differently from `kill`.
 #[cfg(target_os = "linux")]
-fn terminate_with(proc: &Path, pid: u32) -> Result<()> {
+fn signalable_with(proc: &Path) -> Result<()> {
     use anyhow::Context;
     let link = proc.join("self");
     let seen = std::fs::read_link(&link)
@@ -389,7 +395,7 @@ fn terminate_with(proc: &Path, pid: u32) -> Result<()> {
             seen.display()
         );
     }
-    kill(pid)
+    Ok(())
 }
 
 fn kill(pid: u32) -> Result<()> {
@@ -545,10 +551,10 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn terminate_refuses_when_proc_belongs_to_another_pid_namespace() {
+    fn signalling_is_refused_when_proc_belongs_to_another_pid_namespace() {
         let proc = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("4242", proc.path().join("self")).unwrap();
-        let error = terminate_with(proc.path(), std::process::id()).unwrap_err();
+        let error = signalable_with(proc.path()).unwrap_err();
         assert_eq!(
             format!("{error:#}"),
             format!(

@@ -60,6 +60,8 @@ pub struct ReviveRequest {
     pub brokers_only: bool,
     /// Sends SIGTERM to a lead's stale watch.
     pub terminate: fn(u32) -> Result<()>,
+    /// The check `terminate` runs before it signals, so a dry run can report a refusal.
+    pub signalable: fn() -> Result<()>,
     /// The short id of the background Claude Code session holding a session, if one runs.
     pub backgrounded: fn(&str) -> Option<String>,
 }
@@ -429,15 +431,22 @@ fn rearm_lead(
                 *rearm = Rearm::NotAWatch(pid);
                 return;
             }
-            Ok(Holder::Stale(pid)) if req.dry_run => {
-                stale = Some(pid);
-                watching = Ok(false);
-            }
+            Ok(Holder::Stale(pid)) if req.dry_run => match (req.signalable)() {
+                Ok(()) => {
+                    stale = Some(pid);
+                    watching = Ok(false);
+                }
+                Err(error) => {
+                    *rearm = Rearm::WouldFail(error.context(cant_end(pid)));
+                    return;
+                }
+            },
             Ok(Holder::Stale(pid)) => match end_watch(procs, req, name, pid) {
                 Ok(signalled) => {
                     stale = signalled.then_some(pid);
-                    // Only a writer the listing names is a fresh watch; a probe isn't.
-                    watching = Ok(lock_holder(procs, &req.mailboxes.watch_locks(), name).is_some());
+                    // Only the lead's own watch is a fresh one; a probe or any other writer isn't.
+                    watching = stale_watch(herdr, procs, req, name, pane)
+                        .map(|holder| matches!(holder, Holder::Live));
                 }
                 Err(error) => watching = Err(error),
             },
@@ -525,6 +534,10 @@ fn lock_holder(procs: &dyn Procs, locks: &crate::watch::WatchLocks, lead: &str) 
     }
 }
 
+fn cant_end(pid: u32) -> String {
+    format!("can't end stale watch pid {pid}")
+}
+
 const STALE_WATCH_EXIT: Duration = Duration::from_secs(5);
 
 /// SIGTERMs `pid` if it still holds `lead`'s lock, and waits until the lock
@@ -537,7 +550,7 @@ fn end_watch(procs: &dyn Procs, req: &ReviveRequest, lead: &str, pid: u32) -> Re
         }
         bail!("its watch lock changed hands while revive checked pid {pid}");
     }
-    (req.terminate)(pid).with_context(|| format!("can't end stale watch pid {pid}"))?;
+    (req.terminate)(pid).with_context(|| cant_end(pid))?;
     let deadline = Instant::now() + STALE_WATCH_EXIT;
     // An exiting pid can drop out of the listing before its flock goes.
     while match lock_holder(procs, &req.mailboxes.watch_locks(), lead) {
@@ -588,6 +601,8 @@ enum Rearm {
     Failed(anyhow::Error),
     /// The PID in its watch lock runs something other than `loopherd watch`.
     NotAWatch(u32),
+    /// A dry run's view of a real run that would fail.
+    WouldFail(anyhow::Error),
     /// Its watch had outlived its Claude; `then` is what followed ending it.
     StaleWatch {
         pid: u32,
@@ -616,6 +631,7 @@ impl Rearm {
             Rearm::Failed(error) => {
                 format!(" (re-arm failed: {error:#}; run loopherd revive --name {name})")
             }
+            Rearm::WouldFail(error) => format!(" (re-arm would fail: {error:#})"),
             Rearm::NotAWatch(pid) => format!(
                 " (not prompted to re-arm: its watch lock names pid {pid}, \
                  which isn't a loopherd watch, so revive left it alone)"
@@ -634,9 +650,11 @@ impl Rearm {
 
     fn failed(&self) -> bool {
         match self {
-            Rearm::Failed(_) | Rearm::Unchecked(_) | Rearm::SubagentView | Rearm::NotAWatch(_) => {
-                true
-            }
+            Rearm::Failed(_)
+            | Rearm::WouldFail(_)
+            | Rearm::Unchecked(_)
+            | Rearm::SubagentView
+            | Rearm::NotAWatch(_) => true,
             Rearm::StaleWatch { then, .. } => then.failed(),
             _ => false,
         }
@@ -1125,6 +1143,7 @@ mod tests {
             restart_broker: |_, _| Ok(()),
             brokers_only: false,
             terminate: terminate_watch,
+            signalable: || Ok(()),
             backgrounded: |_| None,
         }
     }
@@ -2807,11 +2826,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_watch_s_lock_is_free_when_its_lead_is_prompted() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let mut herdr = lead_herdr(Some(20));
+        let locks = Mailboxes::at(state.path());
+        herdr.on_prompt = Some(Box::new(move |_| {
+            assert!(!locks.watch_locks().running("lead-h").unwrap());
+        }));
+        let procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            mailboxes: Mailboxes::at(state.path()),
+            terminate: terminate_slowly,
+            ..request()
+        };
+        revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string()).unwrap();
+        assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
     fn a_fresh_watch_taking_the_lock_from_an_ended_stale_one_is_success() {
         let state = tempfile::tempdir().unwrap();
         run_watch(state.path(), "lead-h", 4242);
         let herdr = lead_herdr(Some(20));
-        let procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        let mut procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        procs.add(5000, "/home/u/.local/bin/loopherd", 30, 500);
+        procs.set_cmdline(5000, &["loopherd", "watch", "h"]);
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
@@ -2830,6 +2872,63 @@ mod tests {
             )
         );
         assert_eq!(terminated(), [4242]);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_lock_taken_from_an_ended_stale_watch_by_a_non_watch_still_gets_a_prompt() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let mut procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        procs.add(5000, "/usr/bin/vim", 1, 500);
+        procs.set_cmdline(5000, &["vim"]);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            mailboxes: Mailboxes::at(state.path()),
+            terminate: terminate_and_rewatch,
+            ..request()
+        };
+        let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; prompted to re-arm its watch)",
+                0
+            )
+        );
+        assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_dry_run_where_revive_would_refuse_to_signal_says_so() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            mailboxes: Mailboxes::at(state.path()),
+            dry_run: true,
+            signalable: || bail!("refusing to signal: /proc/self is pid 7"),
+            ..request()
+        };
+        let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (re-arm would fail: can't end stale watch pid 4242: \
+                 refusing to signal: /proc/self is pid 7)",
+                1
+            )
+        );
+        assert!(terminated().is_empty());
         assert!(herdr.prompts().is_empty());
     }
 

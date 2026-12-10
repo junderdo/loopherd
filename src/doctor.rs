@@ -5608,6 +5608,37 @@ mod tests {
     }
 
     #[test]
+    fn a_wedged_herdr_checks_brokers_only_for_leads_on_its_own_socket() {
+        let lead = |name: &str, socket: &str| {
+            let mut lead = member(name, "h", "w1:p1", Some(socket));
+            lead.role = Some(crate::ledger::Role::Lead);
+            lead
+        };
+        let m = machine(&ALL);
+        m.ledger(&[
+            lead("lead-here", "/run/live.sock"),
+            lead("lead-there", "/run/other.sock"),
+        ]);
+        let mut wedged = herdr();
+        wedged.server = Some(Server::NoAnswer {
+            socket: Some("/run/live.sock".into()),
+        });
+
+        let brokers: Vec<String> = problems(&m, &wedged)
+            .into_iter()
+            .filter(|p| is_broker_check(p))
+            .collect();
+
+        assert_eq!(
+            brokers,
+            [
+                "failure broker lead-here: no broker is running for lead-here, so its \
+                 loopherd commands fail; fix: loopherd revive --name lead-here"
+            ]
+        );
+    }
+
+    #[test]
     fn self_restart_on_by_default_warns_only_about_the_prompt_hook() {
         let m = machine(&ALL);
         std::fs::write(m.config(), CONFIG).unwrap();
