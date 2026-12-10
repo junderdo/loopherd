@@ -1,7 +1,8 @@
 //! The shepherd restarting itself after its handoff, unless `[shepherd]
 //! self_restart = false`: `restart --self` from its pane arms a detached waiter,
 //! which sends `/clear` and then `go` into that pane once the turn has ended
-//! and the human has left it alone for [`WARNING`]. Any prompt from the human
+//! and the human has left it alone for its quiet window, `[shepherd]
+//! self_restart_quiet` minutes. Any prompt from the human
 //! there cancels it; a restart that can't happen safely gives up and says so.
 
 use std::path::Path;
@@ -22,8 +23,6 @@ use crate::shepherd_resume::{Attempt, AttemptState, Place, Recorded, StopAt};
 use crate::subagent_view::{TEXT_REACHES_SUBAGENT, input_box_empty, shows_subagent_view};
 use crate::watch::Clock;
 
-/// How long the pane must go without a prompt from the human.
-pub const WARNING: Duration = Duration::from_secs(5 * 60);
 /// How long the waiter waits for its conditions before giving up.
 pub const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How soon after a self-restart another is refused.
@@ -32,7 +31,7 @@ pub const GUARD: Duration = Duration::from_secs(30 * 60);
 pub const RESUME_WAIT: Duration = Duration::from_secs(30);
 pub const POLL: Duration = Duration::from_secs(2);
 /// A longer gap between polls, as when the machine slept, starts the
-/// human's [`WARNING`] minutes again: nothing was seen during it.
+/// human's quiet window again: nothing was seen during it.
 const GAP: Duration = Duration::from_secs(30);
 /// How long arming waits for a cancelled waiter to let go of its claim.
 const CLAIM_WAIT: Duration = Duration::from_secs(5);
@@ -43,6 +42,8 @@ const MANUAL: &str = "your handoff stays for the human's `/clear` and `go`";
 pub struct Switches {
     pub enabled: bool,
     pub prompt_hook: bool,
+    /// How long the pane must go without a prompt from the human.
+    pub quiet: Duration,
 }
 
 /// A pending self-restart, claimed until the waiter holding `waiter` exits.
@@ -91,7 +92,7 @@ pub fn arm(
                  prompt here for {} minutes; any prompt here stops it. It gives up after {} minutes, \
                  saying why. Warn the human in your last message, then end your turn.",
                 place.pane,
-                WARNING.as_secs() / 60,
+                switches.quiet.as_secs() / 60,
                 TIMEOUT.as_secs() / 60,
             ),
         }),
@@ -164,6 +165,8 @@ pub struct Waiter<'a> {
     pub alive: &'a dyn Fn(&Process) -> bool,
     /// Reads `[shepherd] self_restart` afresh, so turning it off stops the waiter.
     pub enabled: &'a dyn Fn() -> Result<bool>,
+    /// How long the pane must go without a prompt from the human.
+    pub quiet: Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -189,9 +192,9 @@ use Gate::GiveUp;
 
 /// Polls every [`POLL`] until the shepherd's stop since arming reads
 /// finished with nothing in flight, herdr shows its pane idle or done, the
-/// human sent no prompt there for [`WARNING`] of polls it saw, and its
+/// human sent no prompt there for its quiet window of polls it saw, and its
 /// input box is empty; then restarts it. A sleep of the machine while it
-/// checked starts the human's [`WARNING`] again. Stops when the switch is turned
+/// checked starts that window again. Stops when the switch is turned
 /// off. Gives up after [`TIMEOUT`], when its pane or Claude is gone, or on
 /// any failure: the reason goes in the record, to `notify`, and on the
 /// pane's label.
@@ -294,7 +297,7 @@ fn check(w: &Waiter, now: SystemTime, quiet_from: SystemTime) -> Result<Gate> {
         )));
     }
     // Any prompt since arming cancelled it, so these are minutes without one.
-    let quiet_until = armed.max(quiet_from) + WARNING;
+    let quiet_until = armed.max(quiet_from) + w.quiet;
     if now < quiet_until {
         let paused = match quiet_from > armed {
             true => ", counted again after a pause in its checks",
@@ -302,7 +305,7 @@ fn check(w: &Waiter, now: SystemTime, quiet_from: SystemTime) -> Result<Gate> {
         };
         return Ok(Gate::Wait(format!(
             "the human's {} minutes{paused} run until {}",
-            WARNING.as_secs() / 60,
+            w.quiet.as_secs() / 60,
             humantime::format_rfc3339_seconds(quiet_until)
         )));
     }
@@ -471,7 +474,7 @@ const WAITER_DIED: &str =
     "Your self-restart had given up: its waiter wasn't running, so nothing restarted you.";
 const NEXT: &str = "Your handoff is still written. Once you've answered, tell the human to run \
     `/clear` and send `go` when they're ready, or ask whether to re-arm it; on a yes, run \
-    `loopherd restart --self` again, which waits another 5 minutes without a prompt here.";
+    `loopherd restart --self` again, which starts its wait for no prompt here over.";
 
 fn time(at: SystemTime) -> String {
     humantime::format_rfc3339_nanos(at).to_string()
@@ -498,6 +501,7 @@ mod tests {
     const RECORDED: &str = "2026-11-19T10:00:00Z";
     const HANDOFF: &str = "2026-11-19T10:01:00Z";
     const ARMED: &str = "2026-11-19T10:02:00Z";
+    const WARNING: Duration = Duration::from_secs(5 * 60);
 
     fn at(time: &str) -> SystemTime {
         humantime::parse_rfc3339(time).unwrap()
@@ -559,6 +563,7 @@ mod tests {
         herdr: FakeHerdr,
         alive: Cell<bool>,
         enabled: Cell<bool>,
+        quiet: Cell<Duration>,
         /// How long the machine sleeps during the waiter's next check.
         suspend_in_check: Cell<Option<Duration>>,
         suspended: Rc<Cell<Duration>>,
@@ -596,6 +601,7 @@ mod tests {
                 herdr,
                 alive: Cell::new(true),
                 enabled: Cell::new(true),
+                quiet: Cell::new(WARNING),
                 suspend_in_check: Cell::default(),
                 suspended: Rc::default(),
                 notified: RefCell::default(),
@@ -620,7 +626,11 @@ mod tests {
         }
 
         fn arm(&self) -> String {
-            let armed = self.arm_at(ARMED, on()).unwrap();
+            self.arm_with(on())
+        }
+
+        fn arm_with(&self, switches: Switches) -> String {
+            let armed = self.arm_at(ARMED, switches).unwrap();
             self.claims.borrow_mut().push(armed.waiter);
             armed.message
         }
@@ -697,6 +707,7 @@ mod tests {
                 place: &place(),
                 alive: &alive,
                 enabled: &enabled,
+                quiet: self.quiet.get(),
             };
             let mut notify = |text: &str| self.notified.borrow_mut().push(text.into());
             run(&waiter, &mut notify)
@@ -716,6 +727,7 @@ mod tests {
         Switches {
             enabled: true,
             prompt_hook: true,
+            quiet: WARNING,
         }
     }
 
@@ -748,6 +760,59 @@ mod tests {
         assert!(saved["last_self_restart"].is_string(), "{saved}");
         assert!(w.path().join("handoffs/shepherd/prev.md").is_file());
         assert!(w.notified.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_2_minute_window_restarts_at_2_minutes_and_not_at_1() {
+        let w = World::new();
+        w.quiet.set(minutes(2));
+        let message = w.arm_with(Switches {
+            quiet: minutes(2),
+            ..on()
+        });
+        assert!(message.contains("for 2 minutes"), "{message}");
+        w.stop(at(ARMED), 0);
+
+        let mut sent_at = None;
+        let waited = w.wait(|now| {
+            if sent_at.is_none() && !w.herdr.prompts().is_empty() {
+                sent_at = Some(now);
+            }
+            w.resume_on_clear();
+        });
+
+        assert_eq!(waited, Waited::Restarted);
+        let sent_at = sent_at.unwrap();
+        assert!(sent_at >= at(ARMED) + minutes(2), "{sent_at:?}");
+        assert!(sent_at <= at(ARMED) + minutes(2) + POLL, "{sent_at:?}");
+    }
+
+    #[test]
+    fn a_gap_in_its_checks_starts_a_2_minute_window_again() {
+        let w = World::new();
+        w.quiet.set(minutes(2));
+        w.arm_with(Switches {
+            quiet: minutes(2),
+            ..on()
+        });
+        w.stop(at(ARMED), 0);
+        let mut sent_at = None;
+        let paused = Steps {
+            gap: Some((1, minutes(10))),
+            ..clock_at(ARMED, |now| {
+                if sent_at.is_none() && !w.herdr.prompts().is_empty() {
+                    sent_at = Some(now);
+                }
+                w.resume_on_clear();
+            })
+        };
+
+        assert_eq!(w.wait_on(paused), Waited::Restarted);
+
+        let woke = at(ARMED) + POLL + minutes(10);
+        let sent_at = sent_at.unwrap();
+        assert!(sent_at >= woke + minutes(2), "{sent_at:?}");
+        assert!(sent_at <= woke + minutes(2) + POLL, "{sent_at:?}");
     }
 
     #[test]
@@ -993,11 +1058,11 @@ mod tests {
     fn arming_is_refused_with_the_reason_and_nothing_pending() {
         let off = Switches {
             enabled: false,
-            prompt_hook: true,
+            ..on()
         };
         let no_hook = Switches {
-            enabled: true,
             prompt_hook: false,
+            ..on()
         };
         for (switches, why) in [
             (off, "self_restart is off"),

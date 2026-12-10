@@ -350,8 +350,8 @@ window (`context_limit = "65%"`). `loopherd setup --context` sets
 `context_window`, `default_context_limit` and `shepherd.context_limit` in
 `config.toml`, and `loopherd config get|set|unset <key>` reads or writes
 one key: `context_window`, `default_context_limit`, `shepherd.context_limit`,
-`shepherd.self_restart`, `herdr_plugin.revive_on_startup`,
-`lead_defaults.review_rounds`, `view.theme`, `view.layout` or
+`shepherd.self_restart`, `shepherd.self_restart_quiet`,
+`herdr_plugin.revive_on_startup`, `lead_defaults.review_rounds`, `view.theme`, `view.layout` or
 `context_windows.<model>`; change them only when the human says so. A
 broken `config.toml` or herd
 file falls back to 160000, and the hook leaves a `note` from the member once
@@ -531,11 +531,12 @@ model isn't in the table, have the human set its `context_windows.<model>`. When
    `[shepherd] self_restart = false`
    (`loopherd config get shepherd.self_restart`); while it is on, first run
    `loopherd restart --self` in this turn. When it arms, tell the human in your last
-   message, above the lines above: you restart yourself in this pane in 5
-   minutes, and any prompt here stops that. Then end your turn. A detached
+   message, above the lines above: you restart yourself in this pane in the
+   minutes its output names (`[shepherd] self_restart_quiet`, 1 to 25,
+   default 5), and any prompt here stops that. Then end your turn. A detached
    waiter sends `/clear` and `go` once your turn has ended, herdr shows the
-   pane idle, its input box is empty and the human sent nothing here for 5
-   minutes. When it refuses, give the human its reason with the lines
+   pane idle, its input box is empty and the human sent nothing here for
+   those minutes. When it refuses, give the human its reason with the lines
    above. A self-restart that gives up labels your pane and sends a
    `self_restart` notification; the handoff stays for the manual resume. A
    prompt from the human while it waits cancels it: once you've answered,

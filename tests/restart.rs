@@ -222,6 +222,29 @@ fn the_shepherd_arms_its_own_restart_and_a_prompt_in_its_pane_cancels_it() {
 }
 
 #[test]
+fn restart_self_names_the_configured_quiet_minutes() {
+    let state = tempfile::tempdir().unwrap();
+    write_shepherd(state.path());
+    fs::write(
+        state.path().join("config/config.toml"),
+        "[shepherd]\nself_restart_quiet = 2\n",
+    )
+    .unwrap();
+
+    let out = as_shepherd(state.path(), &["restart", "--self"], "");
+
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("sends no prompt here for 2 minutes"),
+        "{said}"
+    );
+    let prompt = r#"{"hook_event_name":"UserPromptSubmit","prompt":"stop"}"#;
+    let out = as_shepherd(state.path(), &["prompt-hook"], prompt);
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
 fn a_shepherd_wait_without_the_claim_leaves_the_running_waiters_restart_pending() {
     let state = tempfile::tempdir().unwrap();
     write_shepherd(state.path());

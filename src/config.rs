@@ -39,6 +39,8 @@ pub struct ShepherdConfig {
     pub context_limit: Option<Limit>,
     /// The shepherd restarts itself after its handoff; on unless set false.
     pub self_restart: Option<bool>,
+    /// Minutes the self-restart waits for no prompt in the shepherd's pane.
+    pub self_restart_quiet: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -72,6 +74,27 @@ pub fn self_restart(config: &Path) -> Result<bool> {
         .shepherd
         .and_then(|s| s.self_restart)
         .unwrap_or(true))
+}
+
+/// Minutes the shepherd's self-restart waits for no prompt from the human.
+pub fn self_restart_quiet(config: &Path) -> Result<u64> {
+    Ok(read(config)?
+        .shepherd
+        .and_then(|s| s.self_restart_quiet)
+        .unwrap_or(SELF_RESTART_QUIET_DEFAULT))
+}
+
+pub const SELF_RESTART_QUIET_DEFAULT: u64 = 5;
+/// Ends the window before the self-restart's 30-minute give-up.
+const QUIET_RANGE: std::ops::RangeInclusive<u64> = 1..=25;
+
+fn check_quiet(minutes: Option<u64>) -> Result<()> {
+    match minutes {
+        Some(m) if !QUIET_RANGE.contains(&m) => bail!(
+            "shepherd.self_restart_quiet must be a whole number of minutes from 1 to 25, got {m}"
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the herdr plugin's startup hook runs revive; off unless set.
@@ -129,11 +152,12 @@ pub fn set_lead_defaults(config: &Path, on: &str) -> Result<()> {
 }
 
 /// The keys `config get`, `set` and `unset` take.
-pub const KEYS: [&str; 8] = [
+pub const KEYS: [&str; 9] = [
     "context_window",
     "default_context_limit",
     "shepherd.context_limit",
     "shepherd.self_restart",
+    "shepherd.self_restart_quiet",
     "herdr_plugin.revive_on_startup",
     "lead_defaults.review_rounds",
     "view.theme",
@@ -159,6 +183,7 @@ pub fn get(config: &Path, key: &str) -> Result<Option<String>> {
                 .and_then(|s| s.self_restart)
                 .map(|on| on.to_string()));
         }
+        "shepherd.self_restart_quiet" => file.shepherd.and_then(|s| s.self_restart_quiet),
         "herdr_plugin.revive_on_startup" => {
             return Ok(file
                 .herdr_plugin
@@ -198,6 +223,7 @@ pub fn set(config: &Path, key: &str, value: &str) -> Result<()> {
         "shepherd.self_restart" | "herdr_plugin.revive_on_startup" => {
             Value::from(switch(key, value)?)
         }
+        "shepherd.self_restart_quiet" => Value::from(quiet_minutes(key, value)?),
         key if key == "context_window" || model_of(key).is_some() => {
             Value::from(as_i64(key, context::tokens(key, value)?)?)
         }
@@ -233,6 +259,13 @@ pub fn switch(key: &str, value: &str) -> Result<bool> {
         "true" => Ok(true),
         "false" => Ok(false),
         _ => bail!("{key} must be true or false, got {value:?}"),
+    }
+}
+
+fn quiet_minutes(key: &str, value: &str) -> Result<i64> {
+    match value.trim().parse::<u64>() {
+        Ok(m) if QUIET_RANGE.contains(&m) => as_i64(key, m),
+        _ => bail!("{key} must be a whole number of minutes from 1 to 25, got {value:?}"),
     }
 }
 
@@ -539,6 +572,7 @@ fn check(text: &str) -> Result<ConfigFile> {
         check_tokens(&format!("context_windows.{model}"), Some(tokens))?;
     }
     check_limit("shepherd.context_limit", shepherd)?;
+    check_quiet(file.shepherd.as_ref().and_then(|s| s.self_restart_quiet))?;
     Ok(file)
 }
 
@@ -842,6 +876,50 @@ mod key_tests {
         assert!(unset(&path, key).unwrap());
         assert_eq!(get(&path, key).unwrap(), None);
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn self_restart_quiet_round_trips_and_is_5_minutes_unless_set() {
+        let (_dir, path) = config_with("[shepherd]\nself_restart = true\n");
+        let key = "shepherd.self_restart_quiet";
+        assert_eq!(self_restart_quiet(&path).unwrap(), 5);
+        assert_eq!(get(&path, key).unwrap(), None);
+
+        set(&path, key, "2").unwrap();
+        assert_eq!(self_restart_quiet(&path).unwrap(), 2);
+        assert_eq!(get(&path, key).unwrap().as_deref(), Some("2"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[shepherd]\nself_restart = true\nself_restart_quiet = 2\n"
+        );
+
+        assert!(unset(&path, key).unwrap());
+        assert_eq!(self_restart_quiet(&path).unwrap(), 5);
+    }
+
+    #[test]
+    fn self_restart_quiet_takes_1_to_25_minutes() {
+        let (_dir, path) = config_with("");
+        let key = "shepherd.self_restart_quiet";
+        for good in ["1", "25"] {
+            set(&path, key, good).unwrap();
+        }
+        for bad in ["0", "26", "-1", "five"] {
+            let e = set(&path, key, bad).unwrap_err();
+            assert_eq!(
+                format!("{e:#}"),
+                format!(
+                    "shepherd.self_restart_quiet must be a whole number of minutes from 1 to 25, got {bad:?}"
+                )
+            );
+        }
+        assert_eq!(get(&path, key).unwrap().as_deref(), Some("25"));
+
+        for text in ["0", "26", "5.5", "\"5\""] {
+            let (_dir, path) = config_with(&format!("[shepherd]\nself_restart_quiet = {text}\n"));
+            let e = format!("{:#}", read(&path).unwrap_err());
+            assert!(e.contains("self_restart_quiet"), "{text}: {e}");
+        }
     }
 
     #[test]
