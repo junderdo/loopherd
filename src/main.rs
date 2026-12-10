@@ -171,7 +171,8 @@ enum Command {
     /// `1.5M`), the two limits also a percentage of the window (`65%`),
     /// `lead_defaults.review_rounds`, each lead's review-round limit,
     /// `shepherd.self_restart` or `herdr_plugin.revive_on_startup` (`true` or
-    /// `false`), `view.theme`, `loopherd view`'s palette: `purple-orange`,
+    /// `false`), `shepherd.self_restart_quiet`, the minutes the self-restart
+    /// waits for no prompt (1 to 25, default 5), `view.theme`, `loopherd view`'s palette: `purple-orange`,
     /// `phosphor` or `catppuccin`, or `view.layout`, how the view and the
     /// shepherd share a tab: `side-by-side` (the default) or `stacked`.
     Config {

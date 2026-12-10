@@ -783,7 +783,6 @@ mod tests {
 
         assert_eq!(waited, Waited::Restarted);
         let sent_at = sent_at.unwrap();
-        assert!(sent_at > at(ARMED) + minutes(1), "{sent_at:?}");
         assert!(sent_at >= at(ARMED) + minutes(2), "{sent_at:?}");
         assert!(sent_at <= at(ARMED) + minutes(2) + POLL, "{sent_at:?}");
     }
