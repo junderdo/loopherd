@@ -1013,7 +1013,8 @@ mod tests {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
                 definitions: crate::herd::Paths::definitions_at(&config.join("herds")),
-                herds: config.join("herds"),
+                definitions_dir: config.join("herds"),
+                config: config.to_path_buf(),
                 home: self.state.path().join("home"),
                 state: config.clone(),
                 paused: config.join("paused"),
@@ -1596,7 +1597,7 @@ mod tests {
         let w = World::new();
         w.handed_off();
         fs::write(
-            w.paths().herds.with_file_name("config.toml"),
+            w.paths().config_dir().join("config.toml"),
             "[lead_defaults]\nnew_cards = true\n",
         )
         .unwrap();
@@ -1619,7 +1620,7 @@ mod tests {
     fn a_leads_resume_prompt_re_renders_its_prompt_file_ahead_of_the_handoff_line() {
         let w = World::new();
         w.handed_off();
-        let herds = w.paths().herds;
+        let herds = w.paths().herds_dir();
         fs::write(
             herds.join("lead.md"),
             "{name} leads {herd} in {worktree}.\n\
@@ -1663,7 +1664,7 @@ mod tests {
     /// its sandbox; `launched` says whether its Claude got its settings.
     fn as_worker(w: &World, worker: &str, launched: bool) -> impl Fn(&mut AgentRecord) {
         fs::write(
-            w.paths().herds.join("h.toml"),
+            w.paths().herds_dir().join("h.toml"),
             format!(
                 "repo = \"/src/repo\"\n[template.t]\nparams = []\nprompt = \"go\"\n\
                  [worker]\n{worker}\n"
@@ -1703,7 +1704,7 @@ mod tests {
         local: &str,
     ) -> impl Fn(&mut AgentRecord) {
         let launched = as_worker(w, worker, true);
-        let worktree = w.paths().herds.parent().unwrap().join("wt-lh-1");
+        let worktree = w.paths().config_dir().join("wt-lh-1");
         fs::create_dir_all(worktree.join(".claude")).unwrap();
         fs::write(worktree.join(".claude/settings.local.json"), local).unwrap();
         let dir = w.paths().config_dir().join("sandbox");
@@ -1750,7 +1751,7 @@ mod tests {
 
         let (result, _) = w.restart_as(false, true, None, &worker);
 
-        let file = (w.paths().herds.parent().unwrap()).join("wt-lh-1/.claude/settings.local.json");
+        let file = (w.paths().config_dir()).join("wt-lh-1/.claude/settings.local.json");
         assert_eq!(
             format!("{:#}", result.unwrap_err()),
             format!(
@@ -1797,7 +1798,7 @@ mod tests {
         let (result, _) = w.restart_as(false, true, None, &worker);
 
         let out = result.unwrap();
-        let worktree = w.paths().herds.parent().unwrap().join("wt-lh-1");
+        let worktree = w.paths().config_dir().join("wt-lh-1");
         let file = worktree.join(".claude/settings.local.json");
         assert!(
             out.contains(&format!(
@@ -1850,7 +1851,7 @@ mod tests {
         let w = World::new();
         w.handed_off();
         let worker = as_worker(&w, "sandbox = \"require\"", true);
-        fs::remove_file(w.paths().herds.join("h.toml")).unwrap();
+        fs::remove_file(w.paths().herds_dir().join("h.toml")).unwrap();
 
         let (result, _) = w.restart_as(false, true, None, &worker);
 
@@ -1986,7 +1987,7 @@ mod tests {
         w.handed_off();
         let repo = w.state.path().join("repo");
         fs::write(
-            w.paths().herds.join("h.toml"),
+            w.paths().herds_dir().join("h.toml"),
             format!("repo = \"{}\"\n[lead]\nprompt = \"go\"\n", repo.display()),
         )
         .unwrap();
@@ -2012,7 +2013,7 @@ mod tests {
         w.handed_off();
         w.prepared();
         fs::write(
-            w.paths().herds.join("h.toml"),
+            w.paths().herds_dir().join("h.toml"),
             "repo = \"/src/repo\"\n[lead]\nprompt = \"go\"\ninstall = true\n",
         )
         .unwrap();
@@ -2152,7 +2153,7 @@ mod tests {
         let w = World::new();
         w.handed_off();
         fs::write(
-            w.paths().herds.join("h.toml"),
+            w.paths().herds_dir().join("h.toml"),
             "repo = \"/src/repo\"\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
         )
         .unwrap();
@@ -2177,7 +2178,7 @@ mod tests {
     fn a_lead_started_with_an_arg_outside_the_allowlist_is_not_cleared_under_require() {
         let w = World::new();
         w.handed_off();
-        let herd = w.paths().herds.join("h.toml");
+        let herd = w.paths().herds_dir().join("h.toml");
         let require = fs::read_to_string(&herd).unwrap();
         fs::write(&herd, format!("{require}sandbox = \"prefer\"\n")).unwrap();
         let lead = sandbox::Lead {
@@ -2207,7 +2208,7 @@ mod tests {
         let w = World::new();
         w.handed_off();
         fs::write(
-            w.paths().herds.join("h.toml"),
+            w.paths().herds_dir().join("h.toml"),
             "repo = \"/src/repo\"\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
         )
         .unwrap();
@@ -2297,7 +2298,7 @@ mod tests {
         let w = World::new();
         w.handed_off();
         fs::write(
-            w.paths().herds.join("h.toml"),
+            w.paths().herds_dir().join("h.toml"),
             "repo = \"/src/repo\"\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
         )
         .unwrap();
@@ -2325,7 +2326,7 @@ mod tests {
         let w = World::new();
         w.handed_off();
         fs::write(
-            w.paths().herds.join("h.toml"),
+            w.paths().herds_dir().join("h.toml"),
             "repo = \"/src/repo\"\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
         )
         .unwrap();
@@ -2354,7 +2355,7 @@ mod tests {
         let w = World::new();
         w.handed_off();
         fs::write(
-            w.paths().herds.join("h.toml"),
+            w.paths().herds_dir().join("h.toml"),
             "repo = \"/src/repo\"\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n\
              merge_guard = \"credentials\"\n",
         )
@@ -2378,7 +2379,7 @@ mod tests {
 
     fn herd_file(w: &World, lead: &str) {
         fs::write(
-            w.paths().herds.join("h.toml"),
+            w.paths().herds_dir().join("h.toml"),
             format!("repo = \"/src/repo\"\n[lead]\nprompt = \"go\"\n{lead}"),
         )
         .unwrap();
@@ -2489,7 +2490,7 @@ mod tests {
         let w = World::new();
         w.handed_off();
         fs::write(
-            w.paths().herds.join("h.toml"),
+            w.paths().herds_dir().join("h.toml"),
             "repo = \"/src/repo\"\n[lead]\nprompt_file = \"gone.md\"\n",
         )
         .unwrap();

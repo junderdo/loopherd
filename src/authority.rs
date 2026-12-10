@@ -117,6 +117,8 @@ pub trait Herds: Send + Sync {
     /// Copies a definition or prompt file aside, once per `backups`, before
     /// its first write.
     fn back_up(&self, file: Backed<'_>, backups: &mut Backups) -> Result<()>;
+    /// The name init gives `herd`'s `prompt` file, as its definition names it.
+    fn prompt_name(&self, herd: &str, prompt: HerdPrompt) -> String;
     /// `herd`'s definition, itself and not a symlink's target, if anything
     /// is there, for `herd remove`'s sweep; fails for a name that can't be a herd's.
     fn stored(&self, herd: &str) -> Result<Option<Stored>>;
@@ -128,6 +130,14 @@ pub trait Herds: Send + Sync {
     /// [`Herds::own_prompts`] gave; refuses one that neither sits in nor
     /// resolves to a file under the definitions' folder.
     fn delete(&self, stored: &Stored) -> Result<()>;
+}
+
+/// A prompt file init writes for a new herd.
+#[derive(Debug, Clone, Copy)]
+pub enum HerdPrompt {
+    Lead,
+    Grill,
+    GrillBatch,
 }
 
 /// What a [`Herds::create`] wrote, files and folders, which [`Created::undo`] takes away.
@@ -390,12 +400,26 @@ impl EmbeddedAuthority {
         self.locks.clone()
     }
 
-    /// The state dir, for a path printed, deleted or handed to another
-    /// process, such as a written handoff or the view's split pane, or kept
-    /// on this host, such as a liveness lock. A test caps its callers.
-    pub fn local_paths(&self) -> &Path {
-        self.shepherd.state()
+    /// The paths on this machine, for a path printed, deleted or handed to
+    /// another process, such as a written handoff or the view's split pane,
+    /// or kept on this host, such as a liveness lock or a sandbox rule. A
+    /// test caps its callers.
+    pub fn local_paths(&self) -> LocalPaths<'_> {
+        LocalPaths {
+            state: self.shepherd.state(),
+            definitions: self.herds.local_dir(),
+        }
     }
+}
+
+/// [`EmbeddedAuthority::local_paths`]' roots.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalPaths<'a> {
+    /// The state dir.
+    pub state: &'a Path,
+    /// The herd definitions' folder, which a sandboxed lead may read; `None`
+    /// with no config dir.
+    pub definitions: Option<&'a Path>,
 }
 
 impl Authority for EmbeddedAuthority {
@@ -666,6 +690,10 @@ impl Herds for NoHerds {
             Backed::Definition(herd) => self.read(herd).map(drop),
             Backed::Prompt(file) => Err(self.read_prompt(file).unwrap_err().into()),
         }
+    }
+
+    fn prompt_name(&self, herd: &str, prompt: HerdPrompt) -> String {
+        crate::herd::FileHerds::unplaced().prompt_name(herd, prompt)
     }
 
     fn stored(&self, herd: &str) -> Result<Option<Stored>> {
@@ -1658,7 +1686,8 @@ mod tests {
         // Which sessions were asked to hand off, noted on this host.
         ("main.rs", "run_watch"),
         // `Paths.state`: the sandbox rules, the broker's request dirs and
-        // the broker's restart claims.
+        // the broker's restart claims; `Paths.definitions_dir`: the lead
+        // sandbox's rule letting a lead read the herd definitions.
         ("herd.rs", "from_env"),
         // Its definition.
         ("authority.rs", "local_paths"),
@@ -1816,6 +1845,70 @@ mod tests {
             [
                 "main.rs: run_other: let ledger = paths.state.join(\"ledger.json\");",
                 "main.rs: run_other: let pauses = paths.state.join(\"paused\");",
+            ]
+        );
+    }
+
+    /// Text naming the herds dir or a herd's definition or prompt file in it.
+    const HERD_PATHS: &[&str] = &[
+        "join(\"herds\")",
+        "\"herds/",
+        "[\"herds\"",
+        ", \"herds\"",
+        "paths.herds",
+        ".herds.join(",
+        "}.toml\"",
+        "-lead.md\"",
+        "-grill.md\"",
+        "-grill-batch.md\"",
+    ];
+
+    /// Modules that may name herd paths: the embedded herd definitions.
+    const HERD_PATH_MODULES: &[&str] = &["herd/files.rs"];
+
+    #[test]
+    fn only_the_herd_definitions_name_herd_paths() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut strays = vec![];
+        for path in rust_files(&src) {
+            let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
+            if !HERD_PATH_MODULES.contains(&file) {
+                strays.extend(herd_path_strays(file, &fs::read_to_string(&path).unwrap()));
+            }
+        }
+        assert_eq!(strays, Vec::<String>::new());
+    }
+
+    fn herd_path_strays(file: &str, text: &str) -> Vec<String> {
+        let mut strays = vec![];
+        let mut function = "";
+        for line in text.lines() {
+            if line.trim_start().ends_with("mod tests {") {
+                break;
+            }
+            let code = line.split_once("//").map_or(line, |(code, _)| code);
+            if let Some(name) = function_named(code) {
+                function = name;
+            }
+            if !line.trim_start().starts_with("//")
+                && HERD_PATHS.iter().any(|name| line.contains(name))
+            {
+                strays.push(format!("{file}: {function}: {}", line.trim()));
+            }
+        }
+        strays
+    }
+
+    #[test]
+    fn the_herd_path_check_catches_a_new_join_onto_the_herds_dir() {
+        let text = "fn run_other(paths: &Paths, name: &str) {\n    let herds = paths.config_dir().join(\"herds\");\n    let file = herds.join(format!(\"{name}.toml\"));\n    let lead = herds.join(format!(\"{name}-lead.md\"));\n    let config = paths.config_dir().join(\"config.toml\");\n}\n";
+
+        assert_eq!(
+            herd_path_strays("main.rs", text),
+            [
+                "main.rs: run_other: let herds = paths.config_dir().join(\"herds\");",
+                "main.rs: run_other: let file = herds.join(format!(\"{name}.toml\"));",
+                "main.rs: run_other: let lead = herds.join(format!(\"{name}-lead.md\"));",
             ]
         );
     }

@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 
 use std::collections::BTreeSet;
 
-use crate::authority::{Backed, Backups, Change, Created, Herds, NoConfigDir, Stored};
+use crate::authority::{Backed, Backups, Change, Created, HerdPrompt, Herds, NoConfigDir, Stored};
 use crate::lock::Lock;
 
 /// `None` when the environment names no config dir, so every read fails with [`NoConfigDir`].
@@ -30,6 +30,11 @@ impl FileHerds {
         FileHerds {
             dir: Some(herds.to_path_buf()),
         }
+    }
+
+    /// The definitions' folder on this machine, for `local_paths()`.
+    pub fn local_dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
     pub fn unplaced() -> Self {
@@ -180,6 +185,14 @@ impl Herds for FileHerds {
         }
         backups.taken.insert(file);
         Ok(())
+    }
+
+    fn prompt_name(&self, herd: &str, prompt: HerdPrompt) -> String {
+        match prompt {
+            HerdPrompt::Lead => format!("{herd}-lead.md"),
+            HerdPrompt::Grill => format!("{herd}-grill.md"),
+            HerdPrompt::GrillBatch => format!("{herd}-grill-batch.md"),
+        }
     }
 
     fn stored(&self, herd: &str) -> Result<Option<Stored>> {

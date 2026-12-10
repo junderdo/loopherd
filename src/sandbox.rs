@@ -2814,9 +2814,9 @@ mod tests {
             home: root.path().join("home"),
             ..Paths::under(root.path())
         };
-        std::fs::create_dir_all(&paths.herds).unwrap();
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
         std::fs::write(
-            paths.herds.join("h.toml"),
+            paths.herds_dir().join("h.toml"),
             "repo = \"/src/repo\"\nworkspace = \"w1\"\n[lead]\nprompt = \"go\"\ninstall = true\n",
         )
         .unwrap();
@@ -2857,10 +2857,10 @@ mod tests {
     fn the_kept_path_drops_every_entry_a_lead_could_plant_in() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path());
-        std::fs::create_dir_all(&paths.herds).unwrap();
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
         let repo = root.path().join("repo");
         std::fs::write(
-            paths.herds.join("h.toml"),
+            paths.herds_dir().join("h.toml"),
             format!(
                 "repo = {repo:?}\nworkspace = \"w1\"\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n"
             ),
@@ -2990,10 +2990,10 @@ mod tests {
     fn a_plantable_path_refuses_the_start_before_any_launch_file_is_written() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path());
-        std::fs::create_dir_all(&paths.herds).unwrap();
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
         let repo = root.path().join("repo");
         std::fs::write(
-            paths.herds.join("h.toml"),
+            paths.herds_dir().join("h.toml"),
             format!("repo = {repo:?}\nworkspace = \"w1\"\n[lead]\nprompt = \"go\"\n"),
         )
         .unwrap();
@@ -3028,10 +3028,10 @@ mod tests {
     fn a_credentials_refusal_from_its_settings_leaves_no_launch_file() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path());
-        std::fs::create_dir_all(&paths.herds).unwrap();
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
         let repo = root.path().join("repo");
         std::fs::write(
-            paths.herds.join("h.toml"),
+            paths.herds_dir().join("h.toml"),
             format!(
                 "repo = {repo:?}\nworkspace = \"w1\"\n[lead]\nprompt = \"go\"\n\
                  merge_guard = \"credentials\"\ninstall = true\n"
@@ -3072,9 +3072,9 @@ mod tests {
         crate::worktree::testing::git(&repo, &["init", "--quiet"]).unwrap();
         let url = "https://github.com/acme/widgets.git";
         crate::worktree::testing::git(&repo, &["remote", "add", "origin", url]).unwrap();
-        std::fs::create_dir_all(&paths.herds).unwrap();
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
         std::fs::write(
-            paths.herds.join("h.toml"),
+            paths.herds_dir().join("h.toml"),
             format!(
                 "repo = {repo:?}\nworkspace = \"w1\"\n[lead]\nprompt = \"go\"\n\
                  merge_guard = \"credentials\"\n[worker]\nsandbox = \"require\"\n"
@@ -3095,9 +3095,9 @@ mod tests {
         std::fs::create_dir_all(&paths.home).unwrap();
         std::fs::create_dir_all(repo).unwrap();
         std::fs::write(repo.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
-        std::fs::create_dir_all(&paths.herds).unwrap();
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
         std::fs::write(
-            paths.herds.join("h.toml"),
+            paths.herds_dir().join("h.toml"),
             format!("repo = {repo:?}\nworkspace = \"w1\"\n[lead]\nprompt = \"go\"\n"),
         )
         .unwrap();
@@ -3220,7 +3220,7 @@ mod tests {
     fn a_hook_guarded_leads_settings_carry_no_proc_guard() {
         let root = tempfile::tempdir().unwrap();
         let paths = credentials_lead(root.path());
-        let herd = paths.herds.join("h.toml");
+        let herd = paths.herds_dir().join("h.toml");
         let text = std::fs::read_to_string(&herd).unwrap();
         std::fs::write(&herd, text.replace("\"credentials\"", "\"hook\"")).unwrap();
 
@@ -3536,7 +3536,8 @@ mod tests {
             env: crate::test_fakes::fake_env(&[("CLAUDE_CODE_TMPDIR", base), ("TMPDIR", base)]),
             credential_helpers: |_| String::new(),
             definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
-            herds: dir.path().join("config/herds"),
+            definitions_dir: dir.path().join("config/herds"),
+            config: dir.path().join("config"),
             home: dir.path().join("home"),
             state: dir.path().join("state"),
             paused: dir.path().join("state/paused"),
@@ -3558,7 +3559,8 @@ mod tests {
             env: |_| None,
             credential_helpers: |_| String::new(),
             definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
-            herds: dir.path().join("config/herds"),
+            definitions_dir: dir.path().join("config/herds"),
+            config: dir.path().join("config"),
             home: dir.path().join("home"),
             state: dir.path().join("state"),
             paused: dir.path().join("state/paused"),

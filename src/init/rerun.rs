@@ -2,7 +2,6 @@
 //! change in place, each changed answer shown as its own diff, then offers
 //! the herd's pending migrations as `loopherd herd upgrade` does.
 
-use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -12,7 +11,7 @@ use toml_edit::{DocumentMut, Item, value};
 
 use super::{
     GitHub, Herd, Limit, MergeGuard, MergeMethod, Paths, Recorded, Request, account, ask,
-    ask_context_limit, ask_max, checks, explain, gh, herd, lead_defaults, merge_guard,
+    ask_context_limit, ask_max, checks, explain, gh, herd, lead_defaults, lead_file, merge_guard,
     merge_method, parse_branch, prompt_file, rendered, switch_lines, tracker,
 };
 use crate::line_ending::LineEnding;
@@ -29,8 +28,8 @@ pub(super) fn rerun(
     if let Err(invalid) = herd::checked_repo(paths, &name) {
         bail!("{invalid}; fix it, then run init again");
     }
-    let herd_file = paths.herds.join(format!("{name}.toml"));
-    let lead_file = paths.herds.join(format!("{name}-lead.md"));
+    let herd_file = paths.definitions.location(&name)?;
+    let lead_file = lead_file(paths, &name);
     let recorded = Recorded::read(paths, &name);
     let mut run = Rerun {
         paths,
@@ -47,7 +46,7 @@ pub(super) fn rerun(
     };
     run.checks(req.checks)?;
     run.max(req.max)?;
-    let has_lead = read(&herd_file)?.contains_key("lead");
+    let has_lead = read(paths, &name)?.contains_key("lead");
     match has_lead {
         true if req.lead == Some(false) => {
             bail!("init doesn't remove a herd's lead; drop --no-lead")
@@ -102,8 +101,9 @@ fn refuse_fixed_flags(req: &Request) -> Result<()> {
 
 /// The method the lead prompt's `gh pr merge` line names: squash unless it says
 /// `--merge`, as for a herd without a lead, whose prompt names none.
-fn written_merge_method(lead_file: &Path) -> MergeMethod {
-    let says_merge = fs::read_to_string(lead_file).is_ok_and(|lead| {
+fn written_merge_method(paths: &Paths, lead_file: &Path) -> MergeMethod {
+    let lead = paths.definitions.read_prompt(prompt_file(lead_file));
+    let says_merge = lead.is_ok_and(|lead| {
         lead.lines()
             .filter(|line| line.contains("gh pr merge"))
             .any(|line| line.split_whitespace().any(|word| word == "--merge"))
@@ -134,7 +134,7 @@ fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<H
         lead: recorded.lead,
         switches: switch_lines(&defaults),
         merge_guard: herd::merge_guard(paths, name).ok().flatten(),
-        merge_method: written_merge_method(&paths.herds.join(format!("{name}-lead.md"))),
+        merge_method: written_merge_method(paths, &lead_file(paths, name)),
         context_limit: recorded.context_limit,
         config_limit: String::new(),
         docs: vec![],
@@ -183,7 +183,7 @@ impl Rerun<'_> {
     }
 
     fn max(&mut self, given: Option<u64>) -> Result<()> {
-        let doc = read(self.herd_file)?;
+        let doc = read(self.paths, self.name)?;
         let Some(current) = doc
             .get("queue")
             .and_then(|q| q.get("max"))
@@ -339,7 +339,7 @@ impl Rerun<'_> {
             .filter(|change| change.tag() == similar::ChangeTag::Insert)
             .map(|change| change.value())
             .collect();
-        let was = fs::read_to_string(self.herd_file)?;
+        let was = self.paths.definitions.read(self.name)?;
         let now = format!("{}\n{}", was.trim_end(), table.trim_end_matches('\n')) + "\n";
         let edits = vec![
             Edit {
@@ -365,7 +365,7 @@ impl Rerun<'_> {
     }
 
     fn context_limit(&mut self, given: Option<String>) -> Result<()> {
-        let doc = read(self.herd_file)?;
+        let doc = read(self.paths, self.name)?;
         let Some(issue) = doc
             .get("template")
             .and_then(|t| t.get("issue"))
@@ -512,7 +512,11 @@ impl Rerun<'_> {
             if was == now {
                 continue;
             }
-            let actual = fs::read_to_string(path).unwrap_or_default();
+            let actual = match path == self.herd_file {
+                true => self.paths.definitions.read(self.name).ok(),
+                false => self.paths.definitions.read_prompt(prompt_file(path)).ok(),
+            };
+            let actual = actual.unwrap_or_default();
             match placed(was, now, &actual) {
                 Some(placed) => edits.push(Edit {
                     path: path.clone(),
@@ -526,7 +530,7 @@ impl Rerun<'_> {
     }
 
     fn set_key(&mut self, keys: &[&str], new: Option<Item>) -> Result<bool> {
-        let was = fs::read_to_string(self.herd_file)?;
+        let was = self.paths.definitions.read(self.name)?;
         let mut doc: DocumentMut = was.parse()?;
         let (last, parents) = keys.split_last().expect("a key");
         let mut table = doc.as_table_mut() as &mut dyn toml_edit::TableLike;
@@ -708,6 +712,6 @@ fn placed(was: &str, now: &str, actual: &str) -> Option<String> {
     Some(out)
 }
 
-fn read(file: &Path) -> Result<DocumentMut> {
-    Ok(fs::read_to_string(file)?.parse()?)
+fn read(paths: &Paths, herd: &str) -> Result<DocumentMut> {
+    Ok(paths.definitions.read(herd)?.parse()?)
 }
