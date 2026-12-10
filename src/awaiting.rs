@@ -70,8 +70,8 @@ pub fn unmark(mailboxes: &Mailboxes, pane: &str, lead: &str) -> Option<String> {
 }
 
 /// Removes every mark naming `lead`, whose new session waits on nothing;
-/// a warning naming any it couldn't remove. Waits on their locks for
-/// [`LOCK_TIMEOUT`] in all, as the lead may hold many.
+/// a warning naming any it couldn't remove. Gives up on the rest once
+/// [`LOCK_TIMEOUT`] has passed in all, as the lead may hold many.
 pub fn started(mailboxes: &Mailboxes, lead: &str) -> Option<String> {
     started_within(mailboxes, lead, LOCK_TIMEOUT)
 }
@@ -82,26 +82,24 @@ fn started_within(mailboxes: &Mailboxes, lead: &str, budget: Duration) -> Option
         Err(e) => return Some(format!("{e:#}")),
     };
     let deadline = Instant::now() + budget;
-    let failed: Vec<String> = panes
-        .iter()
-        .filter_map(|pane| {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            unmark_held_within(mailboxes, pane, lead, wait).err()
-        })
-        .map(|e| format!("{e:#}"))
-        .collect();
-    if failed.is_empty() {
-        return None;
+    let mut failed = vec![];
+    let mut panes = panes.iter();
+    for pane in panes.by_ref() {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if let Err(e) = unmark_held_within(mailboxes, pane, lead, wait) {
+            failed.push(format!("{e:#}"));
+        }
+        // Each try at a held lock reads all of /proc/locks, so none follow the deadline.
+        if Instant::now() >= deadline {
+            break;
+        }
     }
-    let ran_out = Instant::now() >= deadline;
-    let budget = humantime::format_duration(budget);
-    Some(match ran_out {
-        true => format!(
-            "{} (waited {budget} on their locks in all)",
-            failed.join("; ")
-        ),
-        false => failed.join("; "),
-    })
+    let untried = panes.count();
+    if untried > 0 {
+        let budget = humantime::format_duration(budget);
+        failed.push(format!("{untried} more not tried once {budget} ran out"));
+    }
+    (!failed.is_empty()).then(|| failed.join("; "))
 }
 
 /// The lead's oldest question or gate request after its last `answered` or
@@ -627,10 +625,10 @@ mod tests {
     }
 
     #[test]
-    fn a_start_waits_on_its_marks_locks_for_its_budget_in_all() {
+    fn a_start_gives_up_on_many_held_marks_once_its_budget_runs_out() {
         let dir = tempfile::tempdir().unwrap();
-        let panes = ["p-1", "p-2", "p-3", "p-4"];
-        for pane in panes {
+        let panes: Vec<String> = (0..500).map(|i| format!("p-{i}")).collect();
+        for pane in &panes {
             mark(&Mailboxes::at(dir.path()), pane, "lead-h").unwrap();
         }
         let _held: Vec<Held> = panes.iter().map(|p| lock(dir.path(), p).unwrap()).collect();
@@ -647,14 +645,11 @@ mod tests {
         assert!(took >= Duration::from_millis(300), "{took:?}");
         assert!(took < Duration::from_millis(600), "{took:?}");
         assert!(
-            warning.ends_with("(waited 300ms on their locks in all)"),
+            warning.ends_with("; 499 more not tried once 300ms ran out"),
             "{warning}"
         );
-        for pane in panes {
-            assert!(
-                warning.contains(&format!(".awaiting-{pane}.lock")),
-                "{warning}"
-            );
+        assert!(warning.len() < 1000, "{} bytes", warning.len());
+        for pane in &panes {
             assert!(mark_path(dir.path(), pane).exists());
         }
     }
