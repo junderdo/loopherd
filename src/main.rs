@@ -1420,6 +1420,7 @@ fn run_revive(
         },
         brokers_only,
         terminate: process::terminate,
+        signalable: process::signalable,
         backgrounded: background::backgrounded,
     };
     let (message, code) = revive(
