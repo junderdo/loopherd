@@ -117,6 +117,8 @@ pub trait Herds: Send + Sync {
     /// Copies a definition or prompt file aside, once per `backups`, before
     /// its first write.
     fn back_up(&self, file: Backed<'_>, backups: &mut Backups) -> Result<()>;
+    /// The name init gives `herd`'s `prompt` file, as its definition names it.
+    fn prompt_name(&self, herd: &str, prompt: HerdPrompt) -> String;
     /// `herd`'s definition, itself and not a symlink's target, if anything
     /// is there, for `herd remove`'s sweep; fails for a name that can't be a herd's.
     fn stored(&self, herd: &str) -> Result<Option<Stored>>;
@@ -128,6 +130,14 @@ pub trait Herds: Send + Sync {
     /// [`Herds::own_prompts`] gave; refuses one that neither sits in nor
     /// resolves to a file under the definitions' folder.
     fn delete(&self, stored: &Stored) -> Result<()>;
+}
+
+/// A prompt file init writes for a new herd.
+#[derive(Debug, Clone, Copy)]
+pub enum HerdPrompt {
+    Lead,
+    Grill,
+    GrillBatch,
 }
 
 /// What a [`Herds::create`] wrote, files and folders, which [`Created::undo`] takes away.
@@ -666,6 +676,10 @@ impl Herds for NoHerds {
             Backed::Definition(herd) => self.read(herd).map(drop),
             Backed::Prompt(file) => Err(self.read_prompt(file).unwrap_err().into()),
         }
+    }
+
+    fn prompt_name(&self, herd: &str, prompt: HerdPrompt) -> String {
+        crate::herd::FileHerds::unplaced().prompt_name(herd, prompt)
     }
 
     fn stored(&self, herd: &str) -> Result<Option<Stored>> {
@@ -1843,16 +1857,6 @@ mod tests {
         ("credentials.rs", "confined"),
         // A test's herds dir, which its store keeps definitions in.
         ("herd.rs", "herds_dir"),
-        // The prompt file names init gives a new herd's definition, and
-        // where the store keeps each.
-        ("init.rs", "rendered"),
-        ("init.rs", "template"),
-        ("init.rs", "routed"),
-        ("init.rs", "grill"),
-        ("init.rs", "grill_batch"),
-        ("init.rs", "lead_file"),
-        ("init.rs", "grill_file"),
-        ("init.rs", "grill_batch_file"),
     ];
 
     #[test]
