@@ -4459,6 +4459,19 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
             .flatten()
             .map_or(Value::Null, |v| v["result"]["agent"].clone())
     };
+    // For failure messages: what `agent()` reads as Null, with herdr's own words.
+    let agent_or_herdr_output = || {
+        let out = dev("herdr").args(["agent", "get", &name]).output().unwrap();
+        match serde_json::from_slice::<Value>(&out.stdout) {
+            Ok(v) if out.status.success() => v["result"]["agent"].to_string(),
+            _ => format!(
+                "herdr agent get {name} ({}): {}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        }
+    };
     // The turn's end, not a guess at its length: a dialog never ends it, so a blocked agent fails now.
     // `no stop (status idle)` with the prompt still in the input box means it was never submitted.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -4485,7 +4498,8 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "no stop (status {status}): {record}\n{}",
+            "no stop (status {status}): {record}\n{}\n{}",
+            agent_or_herdr_output(),
             screen()
         );
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -4517,7 +4531,7 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
         assert!(
             std::time::Instant::now() < deadline,
             "no self-restart: {record}\n{}\n{}",
-            agent(),
+            agent_or_herdr_output(),
             screen()
         );
         std::thread::sleep(std::time::Duration::from_secs(1));
