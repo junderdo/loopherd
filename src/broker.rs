@@ -1558,9 +1558,7 @@ impl Broker<'_> {
                 }
                 return false;
             }
-            Ok(false) => {
-                let _ = std::fs::remove_file(held_note(replies, id));
-            }
+            Ok(false) => notes.clear(id),
         }
         // Left in the queue for the broker a restart starts next.
         if stopping.load(Ordering::SeqCst) {
@@ -2975,6 +2973,8 @@ fn prune(replies: &Path, in_flight: &HashMap<String, Lane>) {
 struct HeldNotes {
     replies: PathBuf,
     round: AtomicU64,
+    /// Also guards the notes' files. A request withdrawn while held keeps its entry until a
+    /// round reads the ledger, so the map stays bounded by the requests.
     written_in: Mutex<HashMap<String, u64>>,
 }
 
@@ -2993,10 +2993,16 @@ impl HeldNotes {
     }
 
     fn hold(&self, id: &str, why: &str) {
-        // Recorded before the write, so a sweep never misses a note it may clear.
-        let round = self.round.load(Ordering::SeqCst);
-        self.written_in.lock().unwrap().insert(id.into(), round);
+        // Written under the lock, so a sweep never drops the record of a note yet to land.
+        let mut written_in = self.written_in.lock().unwrap();
+        written_in.insert(id.into(), self.round.load(Ordering::SeqCst));
         let _ = write_replacing(&held_note(&self.replies, id), why);
+    }
+
+    fn clear(&self, id: &str) {
+        let mut written_in = self.written_in.lock().unwrap();
+        written_in.remove(id);
+        let _ = std::fs::remove_file(held_note(&self.replies, id));
     }
 
     /// Clears in-flight requests' notes written before `round`'s read, and
@@ -5714,7 +5720,7 @@ mod tests {
                 .count()
         };
         // Generous, as the outage and the restore must both fit inside the clients' wait;
-        // the test's own waits share it, so they give up first and say why.
+        // the test's own waits end at the same instant, and say why when they fail.
         let patience = Duration::from_secs(15);
         let given_up = Instant::now() + patience;
         // Two feeds, as a held request may requeue behind the other: either can run first.
@@ -5735,6 +5741,16 @@ mod tests {
         entered
             .recv_timeout(given_up.saturating_duration_since(Instant::now()))
             .expect("neither feed reached start_claude");
+        let started: Vec<_> = std::fs::read_dir(&replies)
+            .unwrap()
+            .filter_map(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_str()?
+                    .strip_suffix(".started")
+                    .map(String::from)
+            })
+            .collect();
         let errs = waiting.map(|w| w.join().unwrap());
 
         let busy = "the broker is busy with an earlier request; ask again later";
@@ -5744,6 +5760,11 @@ mod tests {
             "{errs:#?}"
         );
         drop(release);
+        let [ran] = started.as_slice() else {
+            panic!("expected one started feed: {started:?}");
+        };
+        let answer = answer_to(&world, ran);
+        assert!(matches!(answer, Reply::Done { code: 0, .. }), "{answer:?}");
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
     }
