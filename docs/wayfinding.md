@@ -237,6 +237,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D228](decisions/D228.md) | A restart whose `start` entry can't be appended after the handoff is set aside warns and still sends the resume prompt; clearing a lead's awaiting marks waits 2 s in all rather than per mark (LH-715). |
 | [D229](decisions/D229.md) | Amends D210. A dry run applies the real run's `/proc/self` check before `would end` and reports the refusal it would hit; after a stale watch lets go, only a holder D201 judges the lead's live watch (its pane process or a descendant) counts as a fresh watch, anything else gets the lead prompted (LH-718). |
 | [D230](decisions/D230.md) | Amends D213. Claude's hand-back note must open and end with Claude's words (a queued message's added sentence allowed), so human text after it on the same line still answers a wait; a reworded note fails toward clearing the label (LH-765). |
+| [D231](decisions/D231.md) | Amends D91. `[shepherd] self_restart_quiet` (whole minutes, 1 to 25, default 5) sets the self-restart's warning window; `restart --self` names it, and `config set` and `herds` refuse a value outside the range (LH-821). |
 
 ## Emerging model
 

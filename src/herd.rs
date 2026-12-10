@@ -4495,6 +4495,27 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn herds_reports_a_self_restart_quiet_past_25_minutes_as_a_broken_config() {
+        let config = Config::with(&[("h", LEAD_HERD)]);
+        fs::write(
+            config.path().join("config.toml"),
+            "[shepherd]\nself_restart_quiet = 30\n",
+        )
+        .unwrap();
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert_eq!(code, 1, "{report}");
+        assert!(report.starts_with("invalid "), "{report}");
+        assert!(
+            report.contains(
+                "self_restart_quiet must be a whole number of minutes from 1 to 25, got 30"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
     fn a_broken_config_toml_or_unknown_lead_default_fails_the_switches() {
         let herd = format!("{LEAD_HERD}[lead]\nprompt = \"go\"\nmerge = true\n");
         let config = Config::with(&[("h", &herd)]);

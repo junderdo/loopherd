@@ -406,8 +406,8 @@ enum Command {
         /// waiter that runs the plain restart after its stop since the handoff
         /// reads finished, giving up after 30 minutes with a note. From the
         /// shepherd's recorded pane, unless `[shepherd] self_restart = false`, it also
-        /// waits until the human leaves the pane alone for 5 minutes, and any
-        /// prompt there cancels it.
+        /// waits until the human leaves the pane alone for `[shepherd]
+        /// self_restart_quiet` minutes (default 5), and any prompt there cancels it.
         #[arg(long = "self", id = "own", conflicts_with_all = ["name", "force"])]
         own: bool,
     },
@@ -1929,6 +1929,7 @@ fn arm_shepherd(
     let switches = shepherd_restart::Switches {
         enabled: config::self_restart(&config)?,
         prompt_hook: install_hook::prompt_hook_installed(&install_hook::default_settings()?)?,
+        quiet: Duration::from_secs(config::self_restart_quiet(&config)? * 60),
     };
     let mailboxes = authority.mailboxes();
     let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
@@ -2151,6 +2152,12 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> R
         Ok(config_file) => config::self_restart(config_file),
         Err(e) => Err(anyhow!("{e:#}")),
     };
+    // A config that can't be read fails `enabled` at the first check, before the window counts.
+    let quiet = config_file
+        .as_ref()
+        .ok()
+        .and_then(|c| config::self_restart_quiet(c).ok())
+        .unwrap_or(config::SELF_RESTART_QUIET_DEFAULT);
     let waiter = shepherd_restart::Waiter {
         herdr: &CliHerdr,
         state,
@@ -2162,6 +2169,7 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> R
         place: &place,
         alive: &alive,
         enabled: &enabled,
+        quiet: Duration::from_secs(quiet * 60),
     };
     let _claim = match restart::adopt_claim(state, context::SHEPHERD, fd) {
         Ok(claim) => claim,
