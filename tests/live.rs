@@ -429,17 +429,19 @@ impl Drop for StopBackground {
     }
 }
 
-/// Whether `claude agents` stops listing every session `matches` within 10 seconds.
+/// Whether `claude agents` stops listing every session `matches` within 50
+/// listings of up to 5 seconds each: about 4 minutes at worst.
 fn unlisted_by_claude_agents(matches: impl Fn(&Value) -> bool) -> bool {
     for _ in 0..50 {
-        let out = Command::new("claude")
-            .args(["agents", "--json"])
+        let out = Command::new("timeout")
+            .args(["5", "claude", "agents", "--json"])
             .output()
             .unwrap();
-        let listed = serde_json::from_slice::<Vec<Value>>(&out.stdout)
-            .unwrap_or_default()
-            .iter()
-            .any(&matches);
+        let listed = !out.status.success()
+            || serde_json::from_slice::<Vec<Value>>(&out.stdout)
+                .unwrap_or_default()
+                .iter()
+                .any(&matches);
         if !listed {
             return true;
         }
