@@ -1320,9 +1320,20 @@ mod tests {
         "Mailboxes::in_state(",
     ];
 
+    /// Text building a `<name>.jsonl` file name, as the flat mailbox's is.
+    const JSONL_BUILDERS: &[&str] = &[
+        "}.jsonl\"",
+        "with_extension(\"jsonl\")",
+        "set_extension(\"jsonl\")",
+    ];
+
     /// The embedded modules: the store itself, and the file ledger, which
     /// marks a member's start in its mailbox.
     const MAILBOX_MODULES: &[&str] = &["authority.rs", "report.rs", "ledger.rs"];
+
+    /// Modules that build `<name>.jsonl` files that aren't mailboxes: Claude
+    /// transcripts, and gate run logs.
+    const JSONL_MODULES: &[&str] = &["continuation.rs", "gate_runs.rs"];
 
     #[test]
     fn only_the_embedded_modules_name_mailbox_files() {
@@ -1330,22 +1341,166 @@ mod tests {
         let mut strays = vec![];
         for path in rust_files(&src) {
             let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
-            if MAILBOX_MODULES.contains(&file) {
-                continue;
-            }
-            let text = fs::read_to_string(&path).unwrap();
-            for line in text.lines() {
-                if line.trim_start().ends_with("mod tests {") {
-                    break;
-                }
-                if !line.trim_start().starts_with("//")
-                    && MAILBOX_FILES.iter().any(|name| line.contains(name))
-                {
-                    strays.push(format!("{file}: {}", line.trim()));
-                }
+            if !MAILBOX_MODULES.contains(&file) {
+                strays.extend(mailbox_file_strays(
+                    file,
+                    &fs::read_to_string(&path).unwrap(),
+                ));
             }
         }
         assert_eq!(strays, Vec::<String>::new());
+    }
+
+    fn mailbox_file_strays(file: &str, text: &str) -> Vec<String> {
+        let jsonl_allowed = JSONL_MODULES.contains(&file);
+        production_lines(text)
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| {
+                MAILBOX_FILES.iter().any(|name| line.contains(name))
+                    || (!jsonl_allowed && JSONL_BUILDERS.iter().any(|b| line.contains(b)))
+            })
+            .map(|line| format!("{file}: {}", line.trim()))
+            .collect()
+    }
+
+    #[test]
+    fn the_mailbox_file_check_catches_a_new_flat_mailbox_read() {
+        let text = "fn run_other(dir: &Path, name: &str) {\n    let flat = fs::read(dir.join(format!(\"{name}.jsonl\")));\n    let old = dir.join(name).with_extension(\"jsonl\");\n}\n";
+
+        assert_eq!(
+            mailbox_file_strays("main.rs", text),
+            [
+                "main.rs: let flat = fs::read(dir.join(format!(\"{name}.jsonl\")));",
+                "main.rs: let old = dir.join(name).with_extension(\"jsonl\");",
+            ]
+        );
+        assert_eq!(
+            mailbox_file_strays("continuation.rs", text),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_mailbox_file_check_scans_production_code_after_a_test_module() {
+        let text = "#[cfg(test)]\nmod shepherd_tests {\n    fn a() {\n        let p = dir.join(\"mailbox.jsonl\");\n    }\n}\n\nfn after(dir: &Path) {\n    let p = dir.join(\"mailbox.jsonl\");\n}\n";
+
+        assert_eq!(
+            mailbox_file_strays("main.rs", text),
+            ["main.rs: let p = dir.join(\"mailbox.jsonl\");"]
+        );
+    }
+
+    /// `text`'s lines outside its `#[cfg(test)]` items. An item ends on its
+    /// first line if that ends in `;` or `}`, or else at the first line at its
+    /// indent that opens with a closing bracket and ends in `}` or `;`, as
+    /// rustfmt writes it. Brackets aren't counted, as strings hold them.
+    fn production_lines(text: &str) -> impl Iterator<Item = &str> {
+        enum Skip {
+            No,
+            Attributes,
+            To(String),
+        }
+        let mut skip = Skip::No;
+        text.lines().filter(move |line| {
+            let code = line.split_once("//").map_or(*line, |(code, _)| code);
+            let ends_item = code.trim_end().ends_with(['}', ';']);
+            match &skip {
+                Skip::No if line.trim() == "#[cfg(test)]" => skip = Skip::Attributes,
+                Skip::No => return true,
+                Skip::Attributes if code.trim_start().starts_with("#[") => {}
+                Skip::Attributes if ends_item => skip = Skip::No,
+                Skip::Attributes => {
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    skip = Skip::To(indent.to_string());
+                }
+                Skip::To(indent) => {
+                    let closes = line
+                        .strip_prefix(indent.as_str())
+                        .is_some_and(|rest| rest.starts_with(['}', ']', ')']));
+                    if closes && ends_item {
+                        skip = Skip::No;
+                    }
+                }
+            }
+            false
+        })
+    }
+
+    #[test]
+    fn production_lines_skip_each_cfg_test_item() {
+        let text = "fn a() {}\n#[cfg(test)]\nuse x::Y; // fakes\n#[cfg(test)]\n#[derive(Default)]\nstruct S {\n    f: u8,\n}\nfn b() {}\n#[cfg(test)]\nfn route(\n    x: u8,\n) {\n    x;\n}\n#[cfg(test)]\nmod key_tests {\n    mod inner {\n    }\n}\nfn c() {}\n#[cfg(test)]\nfn fake() {}\n#[cfg(test)]\nconst ALL: [&str; 1] = [\n    \"a\",\n];\n#[cfg(test)]\nuse x::{\n    A,\n};\n#[cfg(test)]\nstruct H(\n    u8,\n);\nfn d() {}\n";
+
+        assert_eq!(
+            production_lines(text).collect::<Vec<_>>(),
+            ["fn a() {}", "fn b() {}", "fn c() {}", "fn d() {}"]
+        );
+    }
+
+    /// Functions outside `report.rs` that may build a mailbox path through
+    /// `report::local`, which takes any directory. Each takes its state dir
+    /// from a `local_paths()` caller.
+    const REPORT_LOCAL_CALLERS: &[(&str, &str)] = &[
+        // The mailboxes' dir, from the state dir.
+        ("doctor.rs", "state_checks"),
+        ("main.rs", "run_herd"),
+        ("main.rs", "run_view"),
+        // A member's mailbox files under that dir: those doctor checks,
+        // herd remove deletes, and the TUI's mail view names.
+        ("doctor.rs", "mailbox_checks"),
+        ("herd/remove.rs", "member_files"),
+        ("herd/remove.rs", "mailbox_dirs"),
+        ("tui/mail.rs", "read"),
+    ];
+
+    #[test]
+    fn only_the_pinned_callers_build_mailbox_paths_through_report_local() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut strays = vec![];
+        for path in rust_files(&src) {
+            let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
+            if file != "report.rs" && file != "authority.rs" {
+                strays.extend(report_local_strays(
+                    file,
+                    &fs::read_to_string(&path).unwrap(),
+                ));
+            }
+        }
+        assert_eq!(strays, Vec::<String>::new());
+    }
+
+    fn report_local_strays(file: &str, text: &str) -> Vec<String> {
+        let mut strays = vec![];
+        let mut function = "";
+        for line in production_lines(text) {
+            let code = line.split_once("//").map_or(line, |(code, _)| code);
+            if let Some(name) = function_named(code) {
+                function = name;
+            }
+            let allowed = REPORT_LOCAL_CALLERS
+                .iter()
+                .any(|&(f, func)| f == file && func == function);
+            if !line.trim_start().starts_with("//")
+                && (line.contains("local::") || line.contains("local as "))
+                && !allowed
+            {
+                strays.push(format!("{file}: {function}: {}", line.trim()));
+            }
+        }
+        strays
+    }
+
+    #[test]
+    fn the_report_local_check_catches_a_new_mailbox_path_from_any_dir() {
+        let text = "use crate::report::{Mailboxes, local as paths};\nfn run_other(dir: &Path, name: &str) {\n    let path = report::local::mailbox(dir, name);\n    let flat = local::flat_mailbox(dir, name);\n}\n";
+
+        assert_eq!(
+            report_local_strays("main.rs", text),
+            [
+                "main.rs: : use crate::report::{Mailboxes, local as paths};",
+                "main.rs: run_other: let path = report::local::mailbox(dir, name);",
+                "main.rs: run_other: let flat = local::flat_mailbox(dir, name);",
+            ]
+        );
     }
 
     #[test]
