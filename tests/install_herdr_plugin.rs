@@ -450,6 +450,7 @@ fn a_plugin_from_another_github_source_is_left_without_asking() {
         "junderdo/other/herdr-plugin",
         "junderdo/loopherd",
         "junderdo/loopherd/elsewhere",
+        "junderdo/loopherd/Herdr-Plugin",
     ] {
         let sandbox = Sandbox::new();
         sandbox.listed(&entry_from("0.2.9", &github_source(from)));
@@ -507,6 +508,21 @@ fn with_herdr_plugin_updates_an_older_one() {
     sandbox.install(&["--with-herdr-plugin"]);
 
     assert_eq!(sandbox.changes(), [format!("{UPDATE} --yes")]);
+}
+
+#[test]
+fn its_own_source_typed_in_another_case_is_updated() {
+    for from in [
+        "Junderdo/loopherd/herdr-plugin",
+        "junderdo/LoopHerd/herdr-plugin",
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.listed(&entry_from("0.2.9", &github_source(from)));
+
+        sandbox.install(&["--with-herdr-plugin"]);
+
+        assert_eq!(sandbox.changes(), [format!("{UPDATE} --yes")], "{from}");
+    }
 }
 
 #[test]
