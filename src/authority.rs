@@ -1390,10 +1390,11 @@ mod tests {
         );
     }
 
-    /// `text`'s lines outside its `#[cfg(test)]` items. An item ends on its
-    /// first line if that ends in `;` or `}`, or else at the first line at its
-    /// indent that opens with a closing bracket and ends in `}` or `;`, as
-    /// rustfmt writes it. Brackets aren't counted, as strings hold them.
+    /// `text`'s lines outside its `#[cfg(test)]` items, each with its
+    /// attributes and comments. An item ends on its first line if that ends
+    /// in `;`, `}` or `,` (a field, variant or arm), or else at the first line
+    /// at its indent that opens with a closing bracket and ends in one of
+    /// those, as rustfmt writes it. Brackets aren't counted, as strings hold them.
     fn production_lines(text: &str) -> impl Iterator<Item = &str> {
         enum Skip {
             No,
@@ -1403,11 +1404,13 @@ mod tests {
         let mut skip = Skip::No;
         text.lines().filter(move |line| {
             let code = line.split_once("//").map_or(*line, |(code, _)| code);
-            let ends_item = code.trim_end().ends_with(['}', ';']);
+            let ends_item = code.trim_end().ends_with(['}', ';', ',']);
             match &skip {
                 Skip::No if line.trim() == "#[cfg(test)]" => skip = Skip::Attributes,
                 Skip::No => return true,
-                Skip::Attributes if code.trim_start().starts_with("#[") => {}
+                Skip::Attributes
+                    if code.trim_start().starts_with("#[")
+                        || line.trim_start().starts_with("//") => {}
                 Skip::Attributes if ends_item => skip = Skip::No,
                 Skip::Attributes => {
                     let indent = &line[..line.len() - line.trim_start().len()];
@@ -1433,6 +1436,55 @@ mod tests {
         assert_eq!(
             production_lines(text).collect::<Vec<_>>(),
             ["fn a() {}", "fn b() {}", "fn c() {}", "fn d() {}"]
+        );
+    }
+
+    #[test]
+    fn production_lines_keep_code_after_a_cfg_test_field_variant_arm_or_documented_item() {
+        let text = "struct Ctx {
+    dir: PathBuf,
+    #[cfg(test)]
+    fake: bool,
+}
+fn a() {}
+enum E {
+    #[cfg(test)]
+    /// A stand-in.
+    Fake,
+}
+fn b(x: u8) -> u8 {
+    match x {
+        #[cfg(test)]
+        0 => {
+            1
+        },
+        #[cfg(test)]
+        1 => 2,
+        _ => 3,
+    }
+}
+#[cfg(test)]
+/// A fake.
+fn fake() {}
+fn c() {}
+";
+
+        assert_eq!(
+            production_lines(text).collect::<Vec<_>>(),
+            [
+                "struct Ctx {",
+                "    dir: PathBuf,",
+                "}",
+                "fn a() {}",
+                "enum E {",
+                "}",
+                "fn b(x: u8) -> u8 {",
+                "    match x {",
+                "        _ => 3,",
+                "    }",
+                "}",
+                "fn c() {}",
+            ]
         );
     }
 
