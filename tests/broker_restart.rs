@@ -1447,6 +1447,28 @@ fn a_request_queued_behind_one_in_flight_when_the_leash_dies_is_refused_unstarte
 }
 
 #[test]
+fn a_request_queued_behind_one_that_hangs_past_the_leash_grace_is_refused_unstarted() {
+    let world = World::new();
+    let (started, _never_released) = world.gate_reads();
+    let mut leash = Leash::new();
+    let mut broker = world.broker_leashed_to(&leash);
+    let in_flight = world.read_in_flight(&started);
+    let queued = world.start_read();
+    std::thread::sleep(Duration::from_millis(300));
+
+    leash.kill();
+
+    assert!(broker.wait_exited(Duration::from_secs(10)));
+    let abandoned = wait_with_timeout(in_flight, Duration::from_secs(10));
+    let abandoned = String::from_utf8_lossy(&abandoned.stderr);
+    assert!(abandoned.contains("it may have partly run"), "{abandoned}");
+    let refused = wait_with_timeout(queued, Duration::from_secs(10));
+    let refused = String::from_utf8_lossy(&refused.stderr);
+    assert!(refused.contains("so it never ran"), "{refused}");
+    assert!(!refused.contains("partly run"), "{refused}");
+}
+
+#[test]
 fn a_broker_broker_restart_starts_carries_the_leash_it_was_run_with() {
     let world = World::new();
     drop(world.broker());

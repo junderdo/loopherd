@@ -1220,19 +1220,26 @@ pub fn serve<A: Authority + Clone + Send>(
     })
 }
 
-/// Answers requests `names`, still running past [`LEASH_GRACE`], as failed and
-/// removes them, so no later broker runs them again; a reply a lane wrote is kept.
+/// Answers requests `names`, still in a lane past [`LEASH_GRACE`], and removes
+/// them, so no later broker runs them again: one with a start mark as failed,
+/// one still queued as refused. A reply a lane wrote meanwhile is kept.
 fn abandon<'n>(requests: &Dir, replies: &Path, names: impl Iterator<Item = &'n String>) {
-    let why = format!(
-        "the broker's leash died and this request ran past its {}s grace, so the broker \
-         gave it up; it may have partly run",
-        LEASH_GRACE.as_secs()
-    );
-    let bytes = serde_json::to_vec(&Reply::Failed(why)).unwrap_or_default();
+    let grace = LEASH_GRACE.as_secs();
+    let failed = Reply::Failed(format!(
+        "the broker's leash died and this request ran past its {grace}s grace, so the broker \
+         gave it up; it may have partly run"
+    ));
+    let refused = Reply::Refused(format!(
+        "the broker's leash died and it stopped after its {grace}s grace before starting \
+         this request, so it never ran"
+    ));
     for name in names.filter(|name| requests.has(name)) {
         if let Some(id) = name.strip_suffix(".json") {
+            // Lanes start nothing once the leash is dead, so a mark missing now stays missing.
+            let started = replies.join(format!("{id}.started")).exists();
+            let reply = if started { &failed } else { &refused };
             let partial = replies.join(format!(".{id}.part"));
-            if std::fs::write(&partial, &bytes).is_ok() {
+            if std::fs::write(&partial, serde_json::to_vec(reply).unwrap_or_default()).is_ok() {
                 // A link, unlike a rename, never replaces a reply the lane wrote meanwhile.
                 let _ = std::fs::hard_link(&partial, replies.join(name));
                 let _ = std::fs::remove_file(&partial);
