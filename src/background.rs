@@ -26,7 +26,12 @@ pub fn backgrounded(session: &str) -> Option<String> {
 /// runs the startup revive, may not have `~/.local/bin` on its PATH.
 fn claude(on_path: Option<PathBuf>, home: Option<OsString>) -> PathBuf {
     on_path
-        .or_else(|| home.map(|home| PathBuf::from(home).join(".local/bin/claude")))
+        .or_else(|| {
+            home.map(PathBuf::from)
+                // A relative HOME would resolve against revive's working directory.
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".local/bin/claude"))
+        })
         .unwrap_or_else(|| "claude".into())
 }
 
@@ -70,6 +75,17 @@ mod tests {
             claude(None, Some("/home/u".into())),
             PathBuf::from("/home/u/.local/bin/claude")
         );
+    }
+
+    #[test]
+    fn claude_off_path_without_an_absolute_home_is_left_to_path_lookup() {
+        for home in [None, Some(""), Some("home/u")] {
+            assert_eq!(
+                claude(None, home.map(OsString::from)),
+                PathBuf::from("claude"),
+                "{home:?}"
+            );
+        }
     }
 
     #[test]
