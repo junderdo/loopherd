@@ -6768,10 +6768,10 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
              commits or edits to <path>\" >&2; false)) && `\nand end it, before any `# <reason>`, \
              with ` && git push -q origin HEAD:main`"
         ),
-        "- mark ready: `awk -v value=' ready-for-agent' '{{".into(),
-        "<path> > <path>.tmp && mv <path>.tmp <path> && git commit -qm \"Mark <path> ready\" -- <path>`".into(),
-        "- close: `awk -v value=' closed' -v replace=1 '{{".into(),
-        "<path> > <path>.tmp && mv <path>.tmp <path> && git commit -qm \"Close <path>\" -- <path>  # <reason>`".into(),
+        "- mark ready: `(awk -v value=' ready-for-agent' '{{".into(),
+        "<path> > <path>.tmp && cat <path>.tmp > <path> && rm <path>.tmp || {{ rm -f <path>.tmp; false; }}) && git commit -qm \"Mark <path> ready\" -- <path>`".into(),
+        "- close: `(awk -v value=' closed' -v replace=1 '{{".into(),
+        "<path> > <path>.tmp && cat <path>.tmp > <path> && rm <path>.tmp || {{ rm -f <path>.tmp; false; }}) && git commit -qm \"Close <path>\" -- <path>  # <reason>`".into(),
         "Never change a Status: line".into(),
     ] {
         assert!(
@@ -7164,6 +7164,88 @@ fn local_mark_ready_and_close_lines_add_a_status_line_above_the_comments_when_no
                 text(&backlog.stdout)
             );
         }
+    }
+}
+
+#[test]
+fn local_mark_ready_and_close_lines_keep_the_issue_files_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for form in ["mark ready", "close"] {
+        let fixture = local_groom_fixture(LOCAL_ISSUES);
+        let issue = fixture.repo().join(LOGIN);
+        fs::set_permissions(&issue, fs::Permissions::from_mode(0o755)).unwrap();
+        git(
+            &fixture.repo(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qam",
+                "executable issue",
+            ],
+        );
+        git(&fixture.repo(), &["push", "-q", "origin", "HEAD:main"]);
+
+        let out = run_batch_line(&fixture, &local_groom_line(&fixture, form, LOGIN));
+
+        assert_ok(&out);
+        assert_eq!(
+            fs::metadata(&issue).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "{form}"
+        );
+        let summary = git_command(&fixture.repo())
+            .args(["show", "--summary", "--format=", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(text(&summary.stdout), "", "{form}");
+    }
+}
+
+#[test]
+fn a_failed_local_mark_ready_or_close_line_leaves_no_tmp_file() {
+    let missing = ".scratch/auth/issues/99-missing.md";
+    for form in ["mark ready", "close"] {
+        let fixture = local_groom_fixture(LOCAL_ISSUES);
+
+        let out = run_batch_line(&fixture, &local_groom_line(&fixture, form, missing));
+
+        assert!(!out.status.success(), "{form}");
+        assert!(
+            !fixture.repo().join(format!("{missing}.tmp")).exists(),
+            "{form}"
+        );
+        assert!(!fixture.repo().join(missing).exists(), "{form}");
+    }
+}
+
+#[test]
+fn local_mark_ready_and_close_lines_keep_the_crlf_of_a_status_line_they_rewrite() {
+    let crlf = ".scratch/auth/issues/05-crlf-status.md";
+    let issues = [(
+        crlf,
+        "# 05: CRLF\r\n\r\nStatus: needs-triage\r\n\r\n## Comments\r\n\r\nStatus: an old note\r\n",
+    )];
+
+    for (form, status) in [
+        ("mark ready", "needs-triage ready-for-agent"),
+        ("close", "closed"),
+    ] {
+        let fixture = local_groom_fixture(&issues);
+
+        let out = run_batch_line(&fixture, &local_groom_line(&fixture, form, crlf));
+
+        assert_ok(&out);
+        assert_eq!(
+            fs::read_to_string(fixture.repo().join(crlf)).unwrap(),
+            format!(
+                "# 05: CRLF\r\n\r\nStatus: {status}\r\n\r\n## Comments\r\n\r\nStatus: an old note\r\n"
+            ),
+            "{form}"
+        );
     }
 }
 
