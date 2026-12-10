@@ -343,7 +343,7 @@ each a bare `finished` (not `error …; finished`), with no report of its own;
 worker `start` (`--since` keeps the whole printed minute, so count a `start`
 printed in that minute); `loopherd read lead-loopherd-cards --lines 1000`
 (the most `read` shows) holds the revive's prompt, `You were revived after
-a restart`, and no merge or `tell` after it, and a read without that text
+a restart`, and no merge or `tell` after its first occurrence, and a read without that text
 fails the check; `loopherd status` shows it idle or done; and the drain
 handoff and its file are there. Otherwise the lead is working; leave it,
 or `loopherd tell` it to re-arm if its watch is down (`loopherd revive --name

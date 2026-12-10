@@ -472,7 +472,8 @@ shows no worker `start`. `--since` keeps the whole printed minute, so a
 These can't see a merge or a `tell` it sent, so read its pane (`loopherd
 read <name> --lines 1000`, the most `read` shows) for either since the
 revive. For a lead the revive's prompt marks that point: the read must hold
-`You were revived after a restart` and no merge or `tell` after it; a read
+`You were revived after a restart` and no merge or `tell` after its first
+occurrence; a read
 without that text doesn't reach the revive, so leave the lead. One that
 fails any of these is working on its old context: leave it. With the plugin's startup
 revive on, this follows every herdr restart without anyone running
@@ -895,7 +896,7 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   printed minute, so count a `start` printed in that minute); its pane
   (`loopherd read lead-<herd> --lines 1000`, the most `read` shows) holds
   the revive's prompt, `You were revived after a restart`, and no merge or
-  `tell` after it, and a read without that text fails the check; `loopherd
+  `tell` after its first occurrence, and a read without that text fails the check; `loopherd
   status` shows it idle or done; and its drain handoff and handoff file are there. Then the human
   runs `loopherd restart lead-<herd> --force` (Handoffs holds the same
   conditions). A revived lead that fails any of these is working on its
