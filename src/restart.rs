@@ -234,7 +234,10 @@ pub fn restart(
         current.unsandboxed = unsandboxed.clone();
         Ok(())
     })?;
-    let uncleared = ledger.started(name, now, false)?;
+    // The handoff is already set aside, so the resume prompt is the only way back.
+    let uncleared = ledger
+        .started(name, now, false)
+        .unwrap_or_else(|e| Some(format!("no start entry in its mailbox: {e:#}")));
     herdr.prompt(name, &resume_prompt(lead, &read))?;
     let unread = match shell {
         Some(Err(e)) => {
@@ -637,7 +640,7 @@ mod tests {
 
     use super::*;
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
-    use crate::ledger::{AgentRecord, MemLedger};
+    use crate::ledger::{AgentRecord, FileLedger, MemLedger};
     use crate::report::{Background, Body, Entry, Stop, Tally};
     use crate::subagent_view::screens::{MAIN_VIEW, SUBAGENT_PICKER, SUBAGENT_PROMPT};
     use std::path::{Path, PathBuf};
@@ -690,9 +693,9 @@ mod tests {
         /// when no new session follows.
         continued: Option<&'static str>,
         recorded: Option<String>,
-        fails_start: bool,
-        /// What `started` warns of, as an awaiting mark it couldn't clear.
-        start_warning: Option<&'static str>,
+        fails_update: bool,
+        /// The state dir whose reports `started` writes, as the file ledger there would.
+        state: &'a Path,
         /// Runs at restart's first ledger read, after a waiter's own checks.
         before_restart: std::cell::Cell<Option<&'a dyn Fn()>>,
     }
@@ -732,6 +735,9 @@ mod tests {
             n: &str,
             c: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
         ) -> Result<AgentRecord> {
+            if self.fails_update {
+                bail!("the ledger is read-only");
+            }
             // Sees the session the hook wrote, as a real ledger's fresh read would.
             if let Some(seen) = self.entries()?.remove(n) {
                 self.ledger.record(seen)?;
@@ -746,11 +752,8 @@ mod tests {
             unreachable!()
         }
         fn started(&mut self, n: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            if self.fails_start {
-                bail!("the ledger is read-only");
-            }
             self.ledger.started(n, at, resumed)?;
-            Ok(self.start_warning.map(str::to_string))
+            FileLedger::new(self.state.join("ledger.json")).started(n, at, resumed)
         }
     }
 
@@ -759,7 +762,6 @@ mod tests {
         herdr: FakeHerdr,
         /// The lead whose sandboxed Claude runs the restart, if one does.
         caller: Option<&'static str>,
-        start_warning: Option<&'static str>,
     }
 
     impl World {
@@ -777,7 +779,6 @@ mod tests {
                 state,
                 herdr: FakeHerdr::new(&[("w1", "loopherd")]).with_agent("lh-1"),
                 caller: None,
-                start_warning: None,
             }
         }
 
@@ -874,8 +875,8 @@ mod tests {
                 herdr: &self.herdr,
                 follows,
                 continued,
-                fails_start: false,
-                start_warning: self.start_warning,
+                fails_update: false,
+                state: self.state.path(),
                 before_restart: Default::default(),
                 clears_before: self
                     .herdr
@@ -913,11 +914,11 @@ mod tests {
         fn wait_with(
             &self,
             give_up: Duration,
-            fails_start: bool,
+            fails_update: bool,
             before_restart: Option<&dyn Fn()>,
         ) -> Result<Waited> {
             let pause = || std::thread::sleep(Duration::from_millis(1));
-            self.wait_paced(give_up, fails_start, before_restart, &pause, &|| {})
+            self.wait_paced(give_up, fails_update, before_restart, &pause, &|| {})
         }
 
         /// Runs the waiter with `pause` between its polls and `between_reads`
@@ -925,7 +926,7 @@ mod tests {
         fn wait_paced(
             &self,
             give_up: Duration,
-            fails_start: bool,
+            fails_update: bool,
             before_restart: Option<&dyn Fn()>,
             pause: &dyn Fn(),
             between_reads: &dyn Fn(),
@@ -938,8 +939,8 @@ mod tests {
                 follows: true,
                 continued: None,
                 clears_before: 0,
-                fails_start,
-                start_warning: None,
+                fails_update,
+                state: self.state.path(),
                 before_restart: before_restart.into(),
             };
             let req = RestartRequest {
@@ -1091,20 +1092,49 @@ mod tests {
 
     #[test]
     fn a_mark_its_start_couldn_t_clear_is_warned_of_after_the_handoff_prompt() {
-        let mut w = World::new();
-        w.start_warning = Some("its awaiting marks weren't all cleared: lock busy");
+        let w = World::new();
         w.handed_off();
+        let reports = w.state.path().join("reports");
+        crate::awaiting::mark(&Mailboxes::at(&reports), "p-stuck", "lh-1").unwrap();
+        fs::remove_file(reports.join(".awaiting-p-stuck.lock")).unwrap();
+        fs::create_dir(reports.join(".awaiting-p-stuck.lock")).unwrap();
+
         let (result, ledger) = w.restart(false, true);
-        assert_eq!(
-            result.unwrap(),
-            format!(
+
+        let out = result.unwrap();
+        assert!(
+            out.starts_with(&format!(
                 "restarted lh-1 in session new; prompted it to read {}\n\
-                 warning: its awaiting marks weren't all cleared: lock busy",
+                 warning: its awaiting marks weren't all cleared: ",
                 w.handoff()
-            )
+            )),
+            "{out}"
         );
+        assert!(out.contains(".awaiting-p-stuck.lock"), "{out}");
         assert_eq!(w.herdr.prompts().len(), 2);
         assert_eq!(ledger.1, ["lh-1"]);
+    }
+
+    #[test]
+    fn a_start_its_mailbox_can_t_record_is_warned_of_after_the_handoff_prompt() {
+        let w = World::new();
+        let mailbox = w.state.path().join("reports/lh-1/mailbox.jsonl");
+        fs::create_dir_all(&mailbox).unwrap();
+
+        let (result, _) = w.restart(true, true);
+
+        let out = result.unwrap();
+        assert!(
+            out.starts_with(&format!(
+                "restarted lh-1 in session new; prompted it to read {}\n\
+                 warning: no start entry in its mailbox: ",
+                w.handoff()
+            )),
+            "{out}"
+        );
+        assert!(out.contains("mailbox.jsonl"), "{out}");
+        assert_eq!(w.herdr.prompts().len(), 2);
+        assert!(!w.state.path().join("handoffs/lh-1/handoff.md").exists());
     }
 
     #[test]
