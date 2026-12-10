@@ -159,13 +159,9 @@ impl Gates {
             .lanes
             .get(&herd.name)
             .is_some_and(|runs| runs.iter().any(Run::open));
-        let waiting = |m: &Member| {
-            m.gone
-                || matches!(
-                    m.status,
-                    AgentStatus::Idle | AgentStatus::Done | AgentStatus::Blocked
-                )
-        };
+        // A blocked member waits on the human, not the gates.
+        let waiting =
+            |m: &Member| m.gone || matches!(m.status, AgentStatus::Idle | AgentStatus::Done);
         open && herd.members.iter().all(waiting)
     }
 

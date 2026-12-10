@@ -5566,6 +5566,22 @@ max = 3
     }
 
     #[test]
+    fn a_herd_with_a_member_blocked_on_a_dialog_does_not_say_it_waits_on_gates() {
+        let world = gate_world();
+        busy_lane(&world);
+        let now = Instant::now();
+
+        let app = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Blocked), now);
+
+        let terminal = render_tall(&app, now);
+        assert!(
+            !title_row(&terminal, "prs").contains("waiting on gates"),
+            "{:#?}",
+            lines(&terminal)
+        );
+    }
+
+    #[test]
     fn the_detail_shows_a_workers_gate_with_its_times_and_the_leads_lane_in_order() {
         let world = gate_world();
         let (queued, started) = busy_lane(&world);
