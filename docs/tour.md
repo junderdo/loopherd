@@ -20,7 +20,7 @@ walks a repo's setup.
 | `docs [<topic>]` | Print one of these docs (`tour`, `setup`, `install`, `glossary`, `herd-file`, `runbook`); with no topic, list them. |
 | `install-herdr-keys` | Bind `prefix+m` and `prefix+shift+m` to the herdr plugin's views (`--remove` takes them out). |
 | `doctor [<herd>]` | Check this machine's loopherd setup and print the warnings and failures, plus an info line per herd with new features from `herd upgrade` (`--verbose`, `--json`, `--trackers`, `--settings`, `--skills-dir`). |
-| `update` | Update loopherd the way it was installed, then run its `herd upgrade` (`--check` to only look and count herds' new features, `--version vX.Y.Z` for a release install). |
+| `update` | Update loopherd the way it was installed, then run its `herd upgrade`, skipped for a `--version` older than v0.2.1, the first release with it (`--check` to only look and count herds' new features, `--version vX.Y.Z` for a release install). |
 
 ## Run
 

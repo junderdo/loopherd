@@ -566,7 +566,7 @@ enum Command {
     /// Either replaces ~/.local/bin/loopherd, then runs that binary's
     /// `loopherd herd upgrade`, which on a terminal offers each herd's new
     /// features and asks `Apply? [Y/n]`; skipped for a release older than
-    /// v0.2.1, which lacks it.
+    /// v0.2.1, the first release with `herd upgrade`.
     Update {
         /// Only report whether a newer release or commits are out, and how
         /// many new features herds have waiting for `herd upgrade`: exits 0
