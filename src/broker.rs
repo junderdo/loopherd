@@ -1256,8 +1256,9 @@ struct Installs<'a> {
     /// An install that couldn't take over, not tried again.
     failed: Option<FileId>,
     looked: Instant,
-    /// When a vanished install was last noted: each answered request looks again.
-    noted_vanished: Option<Instant>,
+    /// The install last noted vanished, noted again only once a look finds
+    /// another install, or one that stays put, as each answered request looks.
+    noted_vanished: Option<PathBuf>,
 }
 
 impl Installs<'_> {
@@ -1269,8 +1270,9 @@ impl Installs<'_> {
     /// broker runs and not one that already failed to take over. Returns
     /// only when it didn't move, noting the lead's mailbox and returning the
     /// install if it tried, unless the install changed during its check. An
-    /// install gone after its check is noted, at most once an `every`, but
-    /// not returned, so that file is followed again should it come back.
+    /// install gone after its check is noted, once until it settles or
+    /// another path is installed, but not returned, so that file is followed
+    /// again should it come back.
     fn move_onto_newer(
         &mut self,
         mailboxes: &Mailboxes,
@@ -1281,6 +1283,7 @@ impl Installs<'_> {
         let exe = (self.follow.installed)()?;
         let file = FileId::of(&exe)?;
         if Some(file) == self.running || Some(file) == self.failed {
+            self.noted_vanished = None;
             return None;
         }
         let e = (self.follow.reexec)(&exe, lead, lock);
@@ -1288,11 +1291,7 @@ impl Installs<'_> {
             return None;
         }
         let vanished = e.is::<Vanished>();
-        if vanished
-            && self
-                .noted_vanished
-                .is_some_and(|at| at.elapsed() < self.follow.every)
-        {
+        if vanished && self.noted_vanished.as_ref() == Some(&exe) {
             return None;
         }
         let text = if vanished {
@@ -1310,9 +1309,10 @@ impl Installs<'_> {
         let note = crate::report::Entry::new(SystemTime::now(), Body::Note { text });
         let _ = mailboxes.append(lead, &note);
         if vanished {
-            self.noted_vanished = Some(Instant::now());
+            self.noted_vanished = Some(exe);
             return None;
         }
+        self.noted_vanished = None;
         self.failed = Some(file);
         Some(file)
     }
@@ -2860,15 +2860,16 @@ fn marks_starts(lock: &Path) -> bool {
     read_record(lock).is_some_and(|text| text.lines().any(|line| line == MARKS))
 }
 
-/// A lock record read until two reads agree on whole lines, as a read racing
-/// a rewrite can mix the old and new bytes of a line or stop partway through
-/// the new record, alike for as long as the writer stalls.
+/// A lock record read until it settles, as [`read_until_settled`] does: a
+/// read racing a rewrite can mix the old and new bytes of a line or stop
+/// partway through the new record, alike for as long as the writer stalls.
 fn read_record(lock: &Path) -> Option<String> {
     read_until_settled(|| std::fs::read_to_string(lock).ok())
 }
 
-/// Past [`RECORD_SETTLES_WITHIN`] two agreeing reads suffice, whole or not;
-/// past [`RECORD_GIVEN_UP`] the last read does.
+/// Reads until two reads agree on whole lines. Past [`RECORD_SETTLES_WITHIN`]
+/// two agreeing reads suffice, whole or not, and it reads a millisecond apart;
+/// past [`RECORD_GIVEN_UP`] the last read does, unchecked.
 fn read_until_settled(mut read: impl FnMut() -> Option<String>) -> Option<String> {
     let started = Instant::now();
     let mut text = read()?;
@@ -2880,6 +2881,9 @@ fn read_until_settled(mut read: impl FnMut() -> Option<String>) -> Option<String
         let agree = again == text;
         if (agree && (whole || waited >= RECORD_SETTLES_WITHIN)) || waited >= RECORD_GIVEN_UP {
             return Some(again);
+        }
+        if waited >= RECORD_SETTLES_WITHIN {
+            std::thread::sleep(Duration::from_millis(1));
         }
         text = again;
     }
@@ -5797,7 +5801,7 @@ mod tests {
     }
 
     #[test]
-    fn an_install_that_keeps_vanishing_is_noted_once_an_every_however_many_requests_are_answered() {
+    fn an_install_that_keeps_vanishing_is_noted_once_however_far_apart_requests_are_answered() {
         let world = World::new();
         world.add(member("lh-1", Some("h")));
         let herdr = telling_herdr();
@@ -5810,7 +5814,7 @@ mod tests {
         host.follow = Some(Follow {
             installed: &installed_now,
             reexec: &reexec,
-            every: Duration::from_secs(3600),
+            every: Duration::from_secs(1),
             moved_onto: None,
         });
         let ledger = world.ledger();
@@ -5833,8 +5837,8 @@ mod tests {
 
             for n in 0..3 {
                 assert_eq!(client.call(&tell("lh-1", &format!("hi {n}"))).unwrap().2, 0);
-                // Lets the broker look between requests.
-                std::thread::sleep(POLL * 5);
+                // Past an `every`, as a chatty lead's requests a few seconds apart are.
+                std::thread::sleep(Duration::from_millis(1100));
             }
 
             world.retire("lead-h");
@@ -5848,6 +5852,71 @@ mod tests {
             .filter(|e| matches!(&e.body, Body::Note { text } if text.contains("vanished")))
             .count();
         assert_eq!(vanished, 1);
+    }
+
+    #[test]
+    fn an_install_vanishing_at_another_path_is_noted_again() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let herdr = telling_herdr();
+        let bin = world.paths.state_dir().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let (first, second) = (bin.join("loopherd"), bin.join("loopherd-2"));
+        std::fs::write(&first, "").unwrap();
+        std::fs::write(&second, "1").unwrap();
+        let moved = AtomicBool::new(false);
+        let installed_now = || {
+            Some(if moved.load(Ordering::SeqCst) {
+                second.clone()
+            } else {
+                first.clone()
+            })
+        };
+        let reexec = |exe: &Path, _: &str, _: &Lock| Vanished(exe.to_path_buf()).into();
+        let mut host = host(&herdr);
+        host.follow = Some(Follow {
+            installed: &installed_now,
+            reexec: &reexec,
+            every: Duration::from_secs(1),
+            moved_onto: None,
+        });
+        let ledger = world.ledger();
+        let mailboxes = world.paths.state_dir().join("reports");
+        std::thread::scope(|scope| {
+            let serving = scope.spawn(|| {
+                serve(
+                    &host,
+                    &MemAuthority::new(ledger.clone()).with_mailboxes(&mailboxes),
+                    &world.paths,
+                    "lead-h",
+                    POLL,
+                    None,
+                )
+            });
+            while !running(&world.paths, "lead-h") {
+                std::thread::sleep(POLL);
+            }
+            let client = world.client();
+
+            for n in 0..4 {
+                moved.store(n >= 2, Ordering::SeqCst);
+                assert_eq!(client.call(&tell("lh-1", &format!("hi {n}"))).unwrap().2, 0);
+                std::thread::sleep(POLL * 5);
+            }
+
+            world.retire("lead-h");
+            assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
+        });
+        let (entries, _) = Mailboxes::at(&mailboxes).history("lead-h").unwrap();
+        let vanished: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Note { text } if text.contains("vanished") => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(vanished.len(), 2, "{vanished:?}");
+        assert!(vanished[1].contains("loopherd-2"), "{vanished:?}");
     }
 
     #[test]
@@ -7273,6 +7342,43 @@ mod tests {
         );
     }
 
+    /// One whole `failed` line, then blank padding, then at most the tail of
+    /// the old line, as a read caught mid-copy while the record shrinks shows.
+    fn whole_up_to_a_fragment(text: &str, failed: &std::collections::HashSet<String>) -> bool {
+        text.strip_prefix("30\nmarks\nfile 1 2\n")
+            .and_then(|rest| rest.split_once('\n'))
+            .is_some_and(|(line, rest)| {
+                let tail = rest.trim_start_matches('\n');
+                failed.contains(line)
+                    && (tail.is_empty()
+                        || tail.strip_suffix('\n').is_some_and(|tail| {
+                            !tail.contains('\n') && failed.iter().any(|old| old.ends_with(tail))
+                        }))
+            })
+    }
+
+    #[test]
+    fn a_read_of_a_shrinking_record_caught_mid_copy_counts_as_whole_up_to_a_fragment() {
+        let failed = [
+            format!("{FAILED}1 2"),
+            format!("{FAILED}1 18446744073709551614"),
+        ]
+        .into_iter()
+        .collect();
+        let read = |rest: &str| format!("30\nmarks\nfile 1 2\n{FAILED}1 2\n{rest}");
+
+        assert!(whole_up_to_a_fragment(&read(""), &failed));
+        assert!(whole_up_to_a_fragment(&read("\n\n"), &failed));
+        assert!(whole_up_to_a_fragment(&read("\n\n073709551614\n"), &failed));
+        assert!(whole_up_to_a_fragment(
+            &read("446744073709551614\n"),
+            &failed
+        ));
+        assert!(!whole_up_to_a_fragment(&read("\n0737"), &failed));
+        assert!(!whole_up_to_a_fragment(&read("0737\n14\n"), &failed));
+        assert!(!whole_up_to_a_fragment(&read("x14\n"), &failed));
+    }
+
     #[test]
     fn a_reader_sees_a_whole_lock_record_while_it_is_rewritten_up_to_a_fragment() {
         let dir = tempfile::tempdir().unwrap();
@@ -7293,14 +7399,7 @@ mod tests {
                 let mut torn = vec![];
                 while !done.load(Ordering::SeqCst) {
                     let text = read_record(&path).unwrap();
-                    // One whole `failed` line, then blank padding, then at most one fragment.
-                    let whole_up_to_a_fragment = text
-                        .strip_prefix("30\nmarks\nfile 1 2\n")
-                        .and_then(|rest| rest.split_once('\n'))
-                        .is_some_and(|(line, rest)| {
-                            failed.contains(line) && !rest.trim_start_matches('\n').contains('\n')
-                        });
-                    if !whole_up_to_a_fragment {
+                    if !whole_up_to_a_fragment(&text, &failed) {
                         torn.push(text);
                     }
                 }
