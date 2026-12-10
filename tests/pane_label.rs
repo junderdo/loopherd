@@ -134,6 +134,9 @@ const SUBAGENT_DONE: &str = include_str!("fixtures/prompt-hook/subagent-finished
 // task's notification under the preamble some sessions add.
 const HANDBACK: &str = include_str!("fixtures/prompt-hook/subagent-handback.json");
 const SYSTEM_NOTIFICATION: &str = include_str!("fixtures/prompt-hook/system-notification.json");
+// The preamble Claude Code 2.1.341 uses when a typed message shares the
+// notification's turn, copied from its strings.
+const SHARED_TURN: &str = include_str!("fixtures/prompt-hook/shared-turn-notification.json");
 const SESSION: &str = r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"s1"}"#;
 
 fn typed(prompt: &str) -> String {
@@ -160,10 +163,15 @@ fn a_finished_background_task_or_subagent_neither_answers_a_lead_nor_clears_its_
 }
 
 #[test]
-fn a_typed_prompt_a_tell_or_text_quoting_a_notification_answers_a_lead() {
+fn a_typed_prompt_a_tell_text_quoting_a_notification_or_a_shared_turn_answers_a_lead() {
     let quoted =
         "why did this fire?\n<task-notification>\n<status>completed</status>\n</task-notification>";
-    for prompt in [PROMPT.to_string(), typed("use postgres"), typed(quoted)] {
+    for prompt in [
+        PROMPT.to_string(),
+        typed("use postgres"),
+        typed(quoted),
+        SHARED_TURN.to_string(),
+    ] {
         let world = World::new(ON);
         world.run("w1:p0", &["report", "--kind", "question", "which DB?"]);
 
