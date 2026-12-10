@@ -1,20 +1,21 @@
 //! `loopherd herd remove`: delete a finished herd and its members' history.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use super::{Paths, expand_home, file_of, herd_files};
-use crate::authority::{Emptied, Gates, Handoffs, Paused, Stored};
+use crate::authority::{Emptied, Gates, Handoffs, Herds, Paused, Stored};
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Ledger, herd_runs};
 use crate::report;
 use crate::retire::open_tab;
 
-/// Where a removed herd's members' records are: their mailboxes, under
-/// `reports`, and their handoffs and the herd's pause and gate runs, in their stores.
+/// Where a removed herd's records are: its definition and prompts, its
+/// members' mailboxes, under `reports`, and their handoffs and the herd's
+/// pause and gate runs, in their stores.
 pub struct Records<'a> {
+    pub herds: &'a dyn Herds,
     pub reports: &'a Path,
     pub handoffs: &'a dyn Handoffs,
     pub paused: &'a dyn Paused,
@@ -36,9 +37,9 @@ pub struct Removal {
 /// changing nothing, while any member is not retired, ran on another herdr
 /// session, or herdr may still show its agent or pane, or herdr can't say.
 /// Stats every file before deleting any. Never touches worktrees, branches
-/// or tabs.
+/// or tabs. `home` expands a leading `~` in a prompt file's name.
 pub fn remove(
-    paths: &Paths,
+    home: &Path,
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
     records: &Records,
@@ -46,7 +47,7 @@ pub fn remove(
     how: Removal,
     out: &mut Vec<String>,
 ) -> Result<()> {
-    let file = file_of(&paths.herds, herd)?;
+    let definition = records.herds.stored(herd)?;
     let entries = ledger.entries()?;
     let members: Vec<&AgentRecord> = entries
         .values()
@@ -54,11 +55,10 @@ pub fn remove(
         .collect();
     let runs = herd_runs(&entries, herd);
     let trimmed = runs.trimmed;
-    let has_file = present(&file)?;
-    if !has_file && runs.gone.is_empty() && trimmed.is_empty() {
+    if definition.is_none() && runs.gone.is_empty() && trimmed.is_empty() {
         bail!(
             "no herd {herd}: no {} and no ledger entries",
-            file.display()
+            records.herds.location(herd)?.display()
         );
     }
     refuse_open(herdr, herd, &entries, &members)?;
@@ -72,15 +72,14 @@ pub fn remove(
     records.handoffs.refuse_links(&[])?;
 
     let mut own = vec![];
-    if has_file {
-        for prompt in own_prompts(paths, herd, &file) {
+    if let Some(definition) = definition {
+        for prompt in records.herds.own_prompts(herd, home) {
             match prompt {
-                Ok(Some(prompt)) => own.push(prompt),
-                Ok(None) => {}
+                Ok(prompt) => own.push(Doomed::Herd(prompt)),
                 Err(kept) => out.push(format!("kept {kept}")),
             }
         }
-        own.push(file);
+        own.push(Doomed::Herd(definition));
     }
     let mailboxes = !how.keep_history;
     if mailboxes {
@@ -100,9 +99,6 @@ pub fn remove(
         }
     }
     records.paused.stored(herd)?;
-    for path in &own {
-        present(path)?;
-    }
     records.handoffs.refuse_links(&names)?;
     for dir in mailbox_dirs(records, &names, mailboxes) {
         if dir.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
@@ -163,7 +159,7 @@ pub fn remove(
     };
     let own: Vec<Doomed> = pause
         .into_iter()
-        .chain(own.into_iter().map(Doomed::File))
+        .chain(own)
         .chain(gates.into_iter().map(Doomed::Gate))
         .collect();
     delete_all(&own, records, verb, how, out)
@@ -236,10 +232,11 @@ fn open_tab_of(
     })
 }
 
-/// A file a removal deletes: a mailbox, prompt or herd file by its path,
-/// or a handoff, pause or gate file through its store.
+/// A file a removal deletes: a mailbox by its path, or a herd, prompt,
+/// handoff, pause or gate file through its store.
 enum Doomed {
     File(PathBuf),
+    Herd(Stored),
     Handoff(Stored),
     Pause(Stored),
     Gate(Stored),
@@ -249,9 +246,10 @@ impl std::fmt::Display for Doomed {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Doomed::File(path) => write!(f, "{}", path.display()),
-            Doomed::Handoff(stored) | Doomed::Pause(stored) | Doomed::Gate(stored) => {
-                write!(f, "{stored}")
-            }
+            Doomed::Herd(stored)
+            | Doomed::Handoff(stored)
+            | Doomed::Pause(stored)
+            | Doomed::Gate(stored) => write!(f, "{stored}"),
         }
     }
 }
@@ -333,6 +331,7 @@ fn delete_all(
     for doomed in doomed {
         let there = match doomed {
             Doomed::File(path) => present(path)?,
+            Doomed::Herd(stored) => stored.exists()?,
             Doomed::Handoff(_) | Doomed::Pause(_) | Doomed::Gate(_) => true,
         };
         if there {
@@ -344,6 +343,7 @@ fn delete_all(
             match doomed {
                 Doomed::File(path) => std::fs::remove_file(path)
                     .with_context(|| format!("remove {}", path.display()))?,
+                Doomed::Herd(stored) => records.herds.delete(stored)?,
                 Doomed::Handoff(stored) => records.handoffs.delete(stored)?,
                 Doomed::Pause(stored) => records.paused.delete(stored)?,
                 Doomed::Gate(stored) => records.gates.delete(stored)?,
@@ -362,87 +362,6 @@ fn present(path: &Path) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
     }
-}
-
-/// Each distinct `prompt_file` of `herd`'s `file`, lead's and templates',
-/// as `Some` when it is a regular file in the herds dir and no other herd
-/// file names it; `Err` says why one is kept.
-fn own_prompts(paths: &Paths, herd: &str, file: &Path) -> Vec<Result<Option<PathBuf>, String>> {
-    let mut named = prompt_files(paths, file).unwrap_or_default();
-    named.sort();
-    let mut seen = BTreeSet::from([entry(file)]);
-    named
-        .into_iter()
-        .filter(|n| seen.insert(entry(n)))
-        .map(|n| owned_prompt(paths, herd, n))
-        .collect()
-}
-
-/// `path` with its directory resolved, so two spellings of one directory
-/// entry compare equal while two symlinks to one file stay apart.
-fn entry(path: &Path) -> PathBuf {
-    let dir = path.parent().and_then(|d| d.canonicalize().ok());
-    match (dir, path.file_name()) {
-        (Some(dir), Some(name)) => dir.join(name),
-        _ => path.to_path_buf(),
-    }
-}
-
-fn owned_prompt(paths: &Paths, herd: &str, named: PathBuf) -> Result<Option<PathBuf>, String> {
-    let Ok(prompt) = named.canonicalize() else {
-        return Ok(None);
-    };
-    if !prompt.is_file() {
-        return Err(format!("{}: not a regular file", named.display()));
-    }
-    let herds = paths
-        .herds
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", named.display()))?;
-    if !prompt.starts_with(&herds) {
-        return Err(format!(
-            "{}: outside {}",
-            named.display(),
-            paths.herds.display()
-        ));
-    }
-    let others = herd_files(&paths.herds).map_err(|e| format!("{}: {e:#}", named.display()))?;
-    for other in others
-        .iter()
-        .filter(|o| o.file_stem() != Some(herd.as_ref()))
-    {
-        let names_it = match prompt_files(paths, other) {
-            Ok(files) => files
-                .iter()
-                .any(|f| f.canonicalize().ok() == Some(prompt.clone())),
-            Err(_) => true,
-        };
-        if names_it || other.canonicalize().ok() == Some(prompt.clone()) {
-            return Err(format!("{}: {} names it", named.display(), other.display()));
-        }
-    }
-    Ok(Some(named))
-}
-
-/// The lead's and every template's, read leniently, so a herd file `herds`
-/// calls invalid still counts.
-fn prompt_files(paths: &Paths, file: &Path) -> Result<Vec<PathBuf>> {
-    let text = std::fs::read_to_string(file)?;
-    let table: toml::Table = text.parse()?;
-    let resolve = |t: &toml::Value| {
-        t.get("prompt_file")
-            .and_then(toml::Value::as_str)
-            .map(|f| paths.herds.join(expand_home(f, &paths.home)))
-    };
-    let lead = table.get("lead").and_then(resolve);
-    let templates = table.get("template").and_then(toml::Value::as_table);
-    let mut all: Vec<PathBuf> = templates
-        .into_iter()
-        .flat_map(|t| t.values())
-        .filter_map(resolve)
-        .collect();
-    all.extend(lead);
-    Ok(all)
 }
 
 #[cfg(test)]
@@ -499,11 +418,10 @@ mod tests {
 
         /// The lines pushed, even before an error.
         fn remove_partly(&mut self, herd: &str, how: Removal) -> (String, Result<()>) {
-            let paths = Paths::under(self.dir.path());
             let records = self.records();
             let mut out = vec![];
             let result = remove(
-                &paths,
+                Path::new("/home/me"),
                 &self.herdr,
                 &mut self.ledger,
                 &records,
@@ -519,6 +437,7 @@ mod tests {
         fn records(&self) -> Records<'static> {
             let state = self.path("state");
             Records {
+                herds: Box::leak(Box::new(crate::herd::FileHerds::new(self.dir.path()))),
                 reports: Box::leak(Box::new(state.join("reports"))),
                 handoffs: Box::leak(Box::new(crate::handoff::FileHandoffs::new(&state))),
                 paused: Box::leak(Box::new(crate::pause::FilePaused::new(
@@ -804,11 +723,9 @@ mod tests {
             ..s.records()
         };
         let mut out = vec![];
-
-        let paths = Paths::under(s.dir.path());
         let how = Removal::default();
         remove(
-            &paths,
+            Path::new("/home/me"),
             &s.herdr,
             &mut s.ledger,
             &records,
@@ -1242,7 +1159,6 @@ mod tests {
             inner: std::mem::take(&mut s.ledger),
             race: respawn_a,
         };
-        let paths = Paths::under(s.dir.path());
         let mut out = vec![];
         let how = Removal {
             keep_history: true,
@@ -1250,7 +1166,7 @@ mod tests {
         };
 
         remove(
-            &paths,
+            Path::new("/home/me"),
             &s.herdr,
             &mut ledger,
             &s.records(),
@@ -1273,7 +1189,6 @@ mod tests {
             inner: std::mem::take(&mut s.ledger),
             race: drop_a,
         };
-        let paths = Paths::under(s.dir.path());
         let mut out = vec![];
         let how = Removal {
             keep_history: true,
@@ -1281,7 +1196,7 @@ mod tests {
         };
 
         let err = remove(
-            &paths,
+            Path::new("/home/me"),
             &s.herdr,
             &mut ledger,
             &s.records(),
@@ -1311,11 +1226,10 @@ mod tests {
             inner: std::mem::take(&mut s.ledger),
             race: respawn_a,
         };
-        let paths = Paths::under(s.dir.path());
         let mut out = vec![];
 
         remove(
-            &paths,
+            Path::new("/home/me"),
             &s.herdr,
             &mut ledger,
             &s.records(),

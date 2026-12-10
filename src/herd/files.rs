@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::authority::{Backed, Backups, Change, Created, Herds, NoConfigDir};
+use std::collections::BTreeSet;
+
+use crate::authority::{Backed, Backups, Change, Created, Herds, NoConfigDir, Stored};
 use crate::lock::Lock;
 
 /// `None` when the environment names no config dir, so every read fails with [`NoConfigDir`].
@@ -179,6 +181,97 @@ impl Herds for FileHerds {
         backups.taken.insert(file);
         Ok(())
     }
+
+    fn stored(&self, herd: &str) -> Result<Option<Stored>> {
+        Stored::at(&self.location(herd)?)
+    }
+
+    fn own_prompts(&self, herd: &str, home: &Path) -> Vec<Result<Stored, String>> {
+        let (Ok(dir), Ok(file)) = (self.dir(), self.location(herd)) else {
+            return vec![];
+        };
+        let mut named = prompt_files(dir, home, &file).unwrap_or_default();
+        named.sort();
+        let mut seen = BTreeSet::from([entry(&file)]);
+        named
+            .into_iter()
+            .filter(|n| seen.insert(entry(n)))
+            .filter_map(|n| owned_prompt(dir, home, herd, n).transpose())
+            .collect()
+    }
+
+    fn delete(&self, stored: &Stored) -> Result<()> {
+        stored.delete_resolved(self.dir()?)
+    }
+}
+
+/// `path` with its directory resolved, so two spellings of one directory
+/// entry compare equal while two symlinks to one file stay apart.
+fn entry(path: &Path) -> PathBuf {
+    let dir = path.parent().and_then(|d| d.canonicalize().ok());
+    match (dir, path.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// `named` when it is a regular file in `dir` that no herd file but
+/// `herd`'s names; `None` when nothing is there.
+fn owned_prompt(
+    dir: &Path,
+    home: &Path,
+    herd: &str,
+    named: PathBuf,
+) -> Result<Option<Stored>, String> {
+    let Ok(prompt) = named.canonicalize() else {
+        return Ok(None);
+    };
+    if !prompt.is_file() {
+        return Err(format!("{}: not a regular file", named.display()));
+    }
+    let herds = dir
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", named.display()))?;
+    if !prompt.starts_with(&herds) {
+        return Err(format!("{}: outside {}", named.display(), dir.display()));
+    }
+    let others = herd_files(dir).map_err(|e| format!("{}: {e:#}", named.display()))?;
+    for other in others
+        .iter()
+        .filter(|o| o.file_stem() != Some(herd.as_ref()))
+    {
+        let names_it = match prompt_files(dir, home, other) {
+            Ok(files) => files
+                .iter()
+                .any(|f| f.canonicalize().ok() == Some(prompt.clone())),
+            Err(_) => true,
+        };
+        if names_it || other.canonicalize().ok() == Some(prompt.clone()) {
+            return Err(format!("{}: {} names it", named.display(), other.display()));
+        }
+    }
+    Stored::at(&named).map_err(|e| format!("{}: {e:#}", named.display()))
+}
+
+/// The lead's and every template's, read leniently, so a herd file `herds`
+/// calls invalid still counts.
+fn prompt_files(dir: &Path, home: &Path, file: &Path) -> Result<Vec<PathBuf>> {
+    let text = fs::read_to_string(file)?;
+    let table: toml::Table = text.parse()?;
+    let resolve = |t: &toml::Value| {
+        t.get("prompt_file")
+            .and_then(toml::Value::as_str)
+            .map(|f| dir.join(super::expand_home(f, home)))
+    };
+    let lead = table.get("lead").and_then(resolve);
+    let templates = table.get("template").and_then(toml::Value::as_table);
+    let mut all: Vec<PathBuf> = templates
+        .into_iter()
+        .flat_map(|t| t.values())
+        .filter_map(resolve)
+        .collect();
+    all.extend(lead);
+    Ok(all)
 }
 
 /// The files and folders written new, to undo when a later write fails.
@@ -261,7 +354,7 @@ fn lock(file: &Path) -> Result<Lock> {
 }
 
 /// `herd`'s file in `dir`; fails for a name that can't be a herd's.
-pub fn file_of(dir: &Path, herd: &str) -> Result<PathBuf> {
+fn file_of(dir: &Path, herd: &str) -> Result<PathBuf> {
     if !super::is_name(herd) {
         bail!("{herd:?} is not a herd name");
     }
@@ -269,7 +362,7 @@ pub fn file_of(dir: &Path, herd: &str) -> Result<PathBuf> {
 }
 
 /// The `*.toml` files in `dir` by herd name, skipping hidden ones; none if `dir` is missing.
-pub fn herd_files(dir: &Path) -> Result<Vec<PathBuf>> {
+fn herd_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         entries => entries.with_context(|| format!("read {}", dir.display()))?,
