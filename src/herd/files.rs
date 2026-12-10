@@ -250,7 +250,7 @@ fn owned_prompt(
             return Err(format!("{}: {} names it", named.display(), other.display()));
         }
     }
-    Stored::at(&named).map_err(|e| format!("{e:#}"))
+    Stored::at(&named).map_err(|e| format!("{}: {e:#}", named.display()))
 }
 
 /// The lead's and every template's, read leniently, so a herd file `herds`

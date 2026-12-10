@@ -331,7 +331,8 @@ fn delete_all(
     for doomed in doomed {
         let there = match doomed {
             Doomed::File(path) => present(path)?,
-            Doomed::Herd(_) | Doomed::Handoff(_) | Doomed::Pause(_) | Doomed::Gate(_) => true,
+            Doomed::Herd(stored) => stored.exists()?,
+            Doomed::Handoff(_) | Doomed::Pause(_) | Doomed::Gate(_) => true,
         };
         if there {
             found.push(doomed);
