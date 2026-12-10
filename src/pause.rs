@@ -758,7 +758,7 @@ mod tests {
         let now = SystemTime::now();
         let hint = format!(
             "no herds: add a herd file at {}/<herd>.toml",
-            s.paths().herds.display()
+            s.paths().herds_dir().display()
         );
         assert_eq!(
             pause(&s.paths(), Herds::All, None, now).unwrap().lines,

@@ -993,13 +993,13 @@ merge = false # the human merges
     fn herds(text: &str) -> (tempfile::TempDir, Paths) {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
-        fs::create_dir(&paths.herds).unwrap();
-        fs::write(paths.herds.join("h.toml"), text).unwrap();
+        fs::create_dir(paths.herds_dir()).unwrap();
+        fs::write(paths.herds_dir().join("h.toml"), text).unwrap();
         (dir, paths)
     }
 
     fn text(paths: &Paths) -> String {
-        fs::read_to_string(paths.herds.join("h.toml")).unwrap()
+        fs::read_to_string(paths.herds_dir().join("h.toml")).unwrap()
     }
 
     fn at(stamp: &str) -> SystemTime {
@@ -1074,7 +1074,7 @@ merge = false # the human merges
     #[test]
     fn an_offer_prints_its_id_explanation_and_a_diff_of_just_that_change() {
         let (_dir, paths) = herds(LED);
-        let file = paths.herds.join("h.toml").display().to_string();
+        let file = paths.herds_dir().join("h.toml").display().to_string();
         let printed = answered(&paths, Some("h"), "n\n", &[]);
         assert_eq!(
             printed,
@@ -1176,7 +1176,11 @@ merge = false # the human merges
              Stop offering this? [y/N] "
         );
         assert_eq!(text(&paths), herd);
-        assert_eq!(fs::read_dir(&paths.herds).unwrap().count(), 1, "{dir:?}");
+        assert_eq!(
+            fs::read_dir(paths.herds_dir()).unwrap().count(),
+            1,
+            "{dir:?}"
+        );
         assert!(answered(&paths, Some("h"), "\n", &[]).starts_with("merged-repo — "));
     }
 
@@ -1206,13 +1210,13 @@ merge = false # the human merges
         ));
         let before = text(&paths);
         answered(&paths, Some("h"), "y\ny\n", &[]);
-        let backups: Vec<_> = fs::read_dir(&paths.herds)
+        let backups: Vec<_> = fs::read_dir(paths.herds_dir())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| n != "h.toml" && !n.starts_with('.'))
             .collect();
         assert_eq!(backups, ["h.toml.bak-2026-11-24T10:00:00Z"]);
-        let kept = fs::read_to_string(paths.herds.join(&backups[0])).unwrap();
+        let kept = fs::read_to_string(paths.herds_dir().join(&backups[0])).unwrap();
         assert_eq!(kept, before);
         assert!(text(&paths).contains("follow_ups_ready = false"));
         assert!(text(&paths).contains("declined = [\"merged-repo\"]"));
@@ -1227,7 +1231,7 @@ merge = false # the human merges
         let original = text(&paths);
         answered(&paths, Some("h"), "y\nn\n", &[]);
         answered(&paths, Some("h"), "y\n", &[]);
-        let mut backups: Vec<_> = fs::read_dir(&paths.herds)
+        let mut backups: Vec<_> = fs::read_dir(paths.herds_dir())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| n.contains(".bak-"))
@@ -1240,7 +1244,7 @@ merge = false # the human merges
                 "h.toml.bak-2026-11-24T10:00:00Z-1"
             ]
         );
-        let first = fs::read_to_string(paths.herds.join(&backups[0])).unwrap();
+        let first = fs::read_to_string(paths.herds_dir().join(&backups[0])).unwrap();
         assert_eq!(first, original);
     }
 
@@ -1276,7 +1280,7 @@ merge = false # the human merges
     #[test]
     fn a_yes_keeps_a_switch_set_by_hand_while_the_offer_waited() {
         let (_dir, paths) = herds(LED);
-        let file = paths.herds.join("h.toml");
+        let file = paths.herds_dir().join("h.toml");
         let set_by_hand = LED.replace("merge = false", "follow_ups_ready = true\nmerge = false");
         let mut input = Meanwhile {
             meanwhile: Some(|| fs::write(&file, &set_by_hand).unwrap()),
@@ -1300,7 +1304,7 @@ merge = false # the human merges
             "{printed}"
         );
         assert_eq!(text(&paths), set_by_hand);
-        let names: Vec<_> = fs::read_dir(&paths.herds)
+        let names: Vec<_> = fs::read_dir(paths.herds_dir())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| !n.starts_with('.'))
@@ -1326,7 +1330,7 @@ merge = false # the human merges
     fn a_named_herd_that_is_missing_or_invalid_fails() {
         let (_dir, paths) = herds(LED);
         fs::write(
-            paths.herds.join("b.toml"),
+            paths.herds_dir().join("b.toml"),
             "repo = \"/r\"\nstalled_after = 0\n",
         )
         .unwrap();
@@ -1352,8 +1356,8 @@ merge = false # the human merges
             &format!("done = \"exit 0\"\n{MERGED_BY_HAND}"),
         ));
         let unled = &LED[..LED.find("[lead]").unwrap()];
-        fs::write(paths.herds.join("g.toml"), unled).unwrap();
-        fs::write(paths.herds.join("k.toml"), unled_with(MERGED_BY_HAND)).unwrap();
+        fs::write(paths.herds_dir().join("g.toml"), unled).unwrap();
+        fs::write(paths.herds_dir().join("k.toml"), unled_with(MERGED_BY_HAND)).unwrap();
         let before = text(&paths);
         let running_leads = BTreeSet::new();
         let mut out = vec![];
@@ -1372,7 +1376,7 @@ merge = false # the human merges
              k: 1 new feature: merged-repo\n  run: loopherd herd upgrade k\n"
         );
         assert_eq!(text(&paths), before);
-        assert_eq!(fs::read_dir(&paths.herds).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(paths.herds_dir()).unwrap().count(), 3);
     }
 
     #[test]
@@ -1413,7 +1417,7 @@ merge = false # the human merges
     fn an_invalid_herd_is_skipped_and_the_rest_upgraded() {
         let (_dir, paths) = herds(LED);
         fs::write(
-            paths.herds.join("b.toml"),
+            paths.herds_dir().join("b.toml"),
             "repo = \"/r\"\nstalled_after = 0\n",
         )
         .unwrap();
@@ -1462,8 +1466,8 @@ merge = false # the human merges
     #[test]
     fn a_herd_without_a_grill_is_offered_one_and_a_yes_writes_the_template_and_its_prompt() {
         let (_dir, paths) = herds(GRILLLESS);
-        let file = paths.herds.join("h.toml").display().to_string();
-        let prompt = paths.herds.join("h-grill.md").display().to_string();
+        let file = paths.herds_dir().join("h.toml").display().to_string();
+        let prompt = paths.herds_dir().join("h-grill.md").display().to_string();
 
         let printed = answered(&paths, Some("h"), "\n", &[]);
 
@@ -1499,7 +1503,7 @@ merge = false # the human merges
             )
         );
         assert_eq!(
-            fs::read_to_string(paths.herds.join("h-grill.md")).unwrap(),
+            fs::read_to_string(paths.herds_dir().join("h-grill.md")).unwrap(),
             "grill {number}\n"
         );
         assert_eq!(
@@ -1521,7 +1525,7 @@ merge = false # the human merges
                 "repo = \"/src/repo\"\ndeclined = [\"grill\"]\n"
             )
         );
-        assert!(!paths.herds.join("h-grill.md").exists());
+        assert!(!paths.herds_dir().join("h-grill.md").exists());
         assert_eq!(
             answered(&paths, Some("h"), "", &[]),
             "herd h is up to date\n"
@@ -1531,9 +1535,9 @@ merge = false # the human merges
     #[test]
     fn a_grill_prompt_without_its_template_is_shown_not_replaced() {
         let (_dir, paths) = herds(GRILLLESS);
-        fs::write(paths.herds.join("h-grill.md"), "mine\n").unwrap();
-        let file = paths.herds.join("h.toml").display().to_string();
-        let prompt = paths.herds.join("h-grill.md").display().to_string();
+        fs::write(paths.herds_dir().join("h-grill.md"), "mine\n").unwrap();
+        let file = paths.herds_dir().join("h.toml").display().to_string();
+        let prompt = paths.herds_dir().join("h-grill.md").display().to_string();
 
         let printed = answered(&paths, Some("h"), "\n", &[]);
 
@@ -1550,7 +1554,7 @@ merge = false # the human merges
         );
         assert_eq!(text(&paths), GRILLLESS);
         assert_eq!(
-            fs::read_to_string(paths.herds.join("h-grill.md")).unwrap(),
+            fs::read_to_string(paths.herds_dir().join("h-grill.md")).unwrap(),
             "mine\n"
         );
     }
@@ -1567,7 +1571,7 @@ merge = false # the human merges
         meanwhile: &str,
         offered: &dyn Fn(&str, &str) -> Result<NewTemplate>,
     ) -> Result<String> {
-        let file = paths.herds.join("h.toml");
+        let file = paths.herds_dir().join("h.toml");
         let render = |herd: &str, template: &str| {
             fs::write(&file, meanwhile).unwrap();
             offered(herd, template)
@@ -1596,7 +1600,7 @@ merge = false # the human merges
         assert!(
             printed.ends_with(&format!(
                 "Apply? [Y/n] Not applied: {} changed while the offer waited.\n",
-                paths.herds.join("h.toml").display()
+                paths.herds_dir().join("h.toml").display()
             )),
             "{printed}"
         );
@@ -1615,7 +1619,7 @@ merge = false # the human merges
 
         assert_eq!(text(&paths), by_hand);
         assert_eq!(
-            fs::read_to_string(paths.herds.join("h-grill.md")).unwrap(),
+            fs::read_to_string(paths.herds_dir().join("h-grill.md")).unwrap(),
             "grill {number}\n"
         );
     }
@@ -1633,7 +1637,7 @@ merge = false # the human merges
 
     /// The herds dir's file names, sorted, without dot files.
     fn listing(paths: &Paths) -> Vec<String> {
-        let mut names: Vec<_> = fs::read_dir(&paths.herds)
+        let mut names: Vec<_> = fs::read_dir(paths.herds_dir())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| !n.starts_with('.'))
@@ -1671,7 +1675,7 @@ merge = false # the human merges
         assert!(
             printed.ends_with(&format!(
                 "Apply? [Y/n] Not applied: {} changed while the offer waited.\n",
-                paths.herds.join("h.toml").display()
+                paths.herds_dir().join("h.toml").display()
             )),
             "{printed}"
         );
@@ -1689,7 +1693,7 @@ merge = false # the human merges
     #[test]
     fn a_herd_without_wayfinding_is_offered_it_and_a_yes_writes_the_template_and_its_routing() {
         let (_dir, paths) = herds(UNROUTED);
-        let file = paths.herds.join("h.toml").display().to_string();
+        let file = paths.herds_dir().join("h.toml").display().to_string();
 
         let printed = answered(&paths, Some("h"), "\n", &[]);
 
@@ -1780,7 +1784,7 @@ merge = false # the human merges
             ),
         ] {
             let (_dir, paths) = herds(&herd);
-            let file = paths.herds.join("h.toml").display().to_string();
+            let file = paths.herds_dir().join("h.toml").display().to_string();
 
             let printed = answered(&paths, Some("h"), "\n", &[]);
 
@@ -1807,11 +1811,11 @@ merge = false # the human merges
             "",
         );
         let (_dir, paths) = herds(&groomless);
-        fs::remove_file(paths.herds.join("h.toml")).unwrap();
+        fs::remove_file(paths.herds_dir().join("h.toml")).unwrap();
         let fits = "a".repeat(32 - "groom-".len());
         let too_long = format!("{fits}b");
         for herd in [&fits, &too_long] {
-            fs::write(paths.herds.join(format!("{herd}.toml")), &groomless).unwrap();
+            fs::write(paths.herds_dir().join(format!("{herd}.toml")), &groomless).unwrap();
         }
 
         let pending = pending(&paths, &|_| Some(false)).unwrap();
@@ -1825,11 +1829,11 @@ merge = false # the human merges
     /// Writes `text` as herds `fits` and `fits` + "b", whose name is one character too long.
     fn herds_at_the_limit(text: &str, fits: usize) -> (tempfile::TempDir, Paths, String, String) {
         let (dir, paths) = herds(text);
-        fs::remove_file(paths.herds.join("h.toml")).unwrap();
+        fs::remove_file(paths.herds_dir().join("h.toml")).unwrap();
         let fits = "a".repeat(fits);
         let too_long = format!("{fits}b");
         for herd in [&fits, &too_long] {
-            fs::write(paths.herds.join(format!("{herd}.toml")), text).unwrap();
+            fs::write(paths.herds_dir().join(format!("{herd}.toml")), text).unwrap();
         }
         (dir, paths, fits, too_long)
     }
@@ -1965,7 +1969,7 @@ merge = false # the human merges
     fn a_herd_whose_template_table_is_inline_is_told_and_the_next_herd_still_offered() {
         let (_dir, paths) = herds(GRILLLESS);
         fs::write(
-            paths.herds.join("a.toml"),
+            paths.herds_dir().join("a.toml"),
             "repo = \"/r\"\ntemplate = { issue = { params = [], prompt = \"x\" } }\n",
         )
         .unwrap();
@@ -1982,7 +1986,7 @@ merge = false # the human merges
     #[test]
     fn stop_offering_a_grill_whose_prompt_exists_declines_it() {
         let (_dir, paths) = herds(GRILLLESS);
-        fs::write(paths.herds.join("h-grill.md"), "mine\n").unwrap();
+        fs::write(paths.herds_dir().join("h-grill.md"), "mine\n").unwrap();
 
         answered(&paths, Some("h"), "y\n", &[]);
 
@@ -2018,12 +2022,12 @@ merge = false # the human merges
             "prompt_file = \"h-lead.md\"\nfollow_ups_ready = false\n",
         );
         let (dir, paths) = herds(&herd);
-        fs::write(paths.herds.join("h-lead.md"), prompt).unwrap();
+        fs::write(paths.herds_dir().join("h-lead.md"), prompt).unwrap();
         (dir, paths)
     }
 
     fn lead_prompt_text(paths: &Paths) -> String {
-        fs::read_to_string(paths.herds.join("h-lead.md")).unwrap()
+        fs::read_to_string(paths.herds_dir().join("h-lead.md")).unwrap()
     }
 
     #[test]
@@ -2033,7 +2037,7 @@ merge = false # the human merges
         let printed = answered(&paths, Some("h"), "y\ny\n", &[]);
         assert_eq!(lead_prompt_text(&paths), init_lead_prompt());
         assert_eq!(text(&paths), herd);
-        let file = paths.herds.join("h-lead.md").display().to_string();
+        let file = paths.herds_dir().join("h-lead.md").display().to_string();
         assert!(
             printed.starts_with(&format!(
                 "lead-review-rounds — Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -2063,7 +2067,7 @@ merge = false # the human merges
     #[test]
     fn a_yes_to_a_prompt_file_changed_by_hand_while_the_offer_waited_writes_nothing() {
         let (_dir, paths) = led_by_file(&old_lead_prompt());
-        let file = paths.herds.join("h-lead.md");
+        let file = paths.herds_dir().join("h-lead.md");
         let mut input = Meanwhile {
             meanwhile: Some(|| fs::write(&file, init_lead_prompt()).unwrap()),
             answer: b"y\n",
@@ -2086,7 +2090,7 @@ merge = false # the human merges
             "{printed}"
         );
         assert_eq!(lead_prompt_text(&paths), init_lead_prompt());
-        let mut names: Vec<_> = fs::read_dir(&paths.herds)
+        let mut names: Vec<_> = fs::read_dir(paths.herds_dir())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| !n.starts_with('.'))
@@ -2099,7 +2103,7 @@ merge = false # the human merges
     fn a_prompt_change_backs_up_the_prompt_file_not_the_herd_file() {
         let (_dir, paths) = led_by_file(&old_lead_prompt());
         answered(&paths, Some("h"), "y\nn\n", &[]);
-        let mut files: Vec<_> = fs::read_dir(&paths.herds)
+        let mut files: Vec<_> = fs::read_dir(paths.herds_dir())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| !n.starts_with('.'))
@@ -2114,7 +2118,7 @@ merge = false # the human merges
                 "h.toml.bak-2026-11-24T10:00:00Z"
             ]
         );
-        let kept = fs::read_to_string(paths.herds.join(&files[1])).unwrap();
+        let kept = fs::read_to_string(paths.herds_dir().join(&files[1])).unwrap();
         assert_eq!(kept, old_lead_prompt());
         assert!(text(&paths).contains("declined = [\"lead-drained\"]"));
     }
@@ -2155,7 +2159,7 @@ merge = false # the human merges
     fn a_reworded_anchor_is_shown_where_it_belongs_not_changed() {
         let reworded = old_lead_prompt().replace("Grilling is always", "Grilling stays");
         let (_dir, paths) = led_by_file(&reworded);
-        let file = paths.herds.join("h-lead.md").display().to_string();
+        let file = paths.herds_dir().join("h-lead.md").display().to_string();
         let printed = answered(&paths, Some("h"), "\nn\n", &[]);
         assert!(
             printed.starts_with(&format!(
@@ -2178,7 +2182,7 @@ merge = false # the human merges
             "re-arm after every exit. Then re-arm after every exit.",
         );
         let (_dir, paths) = led_by_file(&doubled);
-        let file = paths.herds.join("h-lead.md").display().to_string();
+        let file = paths.herds_dir().join("h-lead.md").display().to_string();
         let printed = answered(&paths, Some("h"), "n\ny\n", &[]);
         assert!(
             printed.ends_with(&format!(
@@ -2212,7 +2216,7 @@ merge = false # the human merges
             .replace(re_arm, &format!("{re_arm} Then {re_arm}"));
         for (prompt, times) in [(reworded, "is not"), (doubled, "appears 2 times")] {
             let (_dir, paths) = led_by_file(&prompt);
-            let file = paths.herds.join("h-lead.md").display().to_string();
+            let file = paths.herds_dir().join("h-lead.md").display().to_string();
             let printed = answered(&paths, Some("h"), "\n\n", &[]);
             for (id, anchor) in [("lead-review-rounds", grilling), ("lead-drained", re_arm)] {
                 assert!(printed.contains(&format!("{id} — ")), "{printed}");
@@ -2260,7 +2264,7 @@ merge = false # the human merges
             inline,
         );
         let (_dir, paths) = herds(&herd);
-        let file = paths.herds.join("h.toml");
+        let file = paths.herds_dir().join("h.toml");
         let reworded = herd
             .replace("Grilling is always", "Grilling stays")
             .replace('\n', "\r\n");
@@ -2286,7 +2290,7 @@ merge = false # the human merges
             "{printed}"
         );
         assert_eq!(text(&paths), reworded);
-        let names: Vec<_> = fs::read_dir(&paths.herds)
+        let names: Vec<_> = fs::read_dir(paths.herds_dir())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| !n.starts_with('.'))
@@ -2296,9 +2300,9 @@ merge = false # the human merges
 
     /// `paths` with only its definitions able to reach the herds dir.
     fn through_definitions(paths: Paths) -> (Paths, PathBuf) {
-        let dir = paths.herds.clone();
+        let dir = paths.herds_dir();
         let paths = Paths {
-            herds: PathBuf::from("/nonexistent/herds"),
+            config: PathBuf::from("/nonexistent"),
             ..paths
         };
         (paths, dir)

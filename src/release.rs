@@ -1168,7 +1168,7 @@ mod tests {
             env: |_| None,
             credential_helpers: |_| String::new(),
             definitions: crate::herd::Paths::definitions_at(&herds),
-            herds,
+            config: herds.parent().unwrap().to_path_buf(),
             home: PathBuf::from("/home/me"),
             state: s.root.path().to_path_buf(),
             paused: s.root.path().join("paused"),

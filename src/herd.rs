@@ -280,11 +280,6 @@ pub fn config_dir_from_env() -> Option<PathBuf> {
     )
 }
 
-/// [`Paths::from_env`]'s herds dir; `None` when it needs `$HOME` and that is unset.
-pub fn herds_dir() -> Option<PathBuf> {
-    Some(config_dir_from_env()?.join("herds"))
-}
-
 fn env_var(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name).filter(|v| !v.is_empty())
 }
@@ -299,8 +294,8 @@ pub struct Paths {
     /// Every `credential.helper` the human's git config, read from `home`, sets, one per line;
     /// [`crate::credentials::git_credential_helpers`] under [`Paths::from_env`]; tests supply their own.
     pub credential_helpers: fn(&Path) -> String,
-    /// The herds dir, for the writers not yet behind [`Paths::definitions`].
-    pub herds: PathBuf,
+    /// loopherd's config dir, holding `config.toml` beside the definitions.
+    pub config: PathBuf,
     /// The authority's herd definitions.
     pub definitions: std::sync::Arc<dyn crate::authority::Herds>,
     pub home: PathBuf,
@@ -315,7 +310,7 @@ pub struct Paths {
 impl std::fmt::Debug for Paths {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("Paths")
-            .field("herds", &self.herds)
+            .field("config", &self.config)
             .field("home", &self.home)
             .field("state", &self.state)
             .field("paused", &self.paused)
@@ -326,7 +321,7 @@ impl std::fmt::Debug for Paths {
 impl Paths {
     /// loopherd's config dir, holding `herds/` and `config.toml`.
     pub fn config_dir(&self) -> &Path {
-        self.herds.parent().unwrap_or(&self.herds)
+        &self.config
     }
 
     /// The brief locks' dir, which a sandboxed lead can't read, so it
@@ -335,8 +330,7 @@ impl Paths {
         crate::brief_lock::dir_in(&self.state)
     }
 
-    /// `$LOOPHERD_CONFIG_DIR/herds`, else `$XDG_CONFIG_HOME/loopherd/herds`,
-    /// defaulting to `~/.config/loopherd/herds`.
+    /// The config dir from [`config_dir_from_env`].
     pub fn from_env() -> Result<Paths> {
         let home = PathBuf::from(env_var("HOME").context("HOME is not set")?);
         let authority = crate::authority::EmbeddedAuthority::from_env()?;
@@ -344,7 +338,7 @@ impl Paths {
         Ok(Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
-            herds: herds_dir().context("HOME is not set")?,
+            config: config_dir_from_env().context("HOME is not set")?,
             definitions: authority.shared_herds(),
             home,
             paused: crate::pause::dir_in(&state),
@@ -360,12 +354,17 @@ impl Paths {
         Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
-            herds: root.join("herds"),
+            config: root.to_path_buf(),
             definitions: crate::authority::EmbeddedAuthority::at(root).shared_herds(),
             home: PathBuf::from("/home/me"),
             state: root.to_path_buf(),
             paused: crate::pause::dir_in(root),
         }
+    }
+
+    /// The herds dir the test store keeps definitions in.
+    pub fn herds_dir(&self) -> PathBuf {
+        self.config.join("herds")
     }
 
     /// loopherd's state dir, holding the ledger.
@@ -928,7 +927,7 @@ pub fn context_limit(
 }
 
 pub fn config_file(paths: &Paths) -> PathBuf {
-    paths.herds.with_file_name("config.toml")
+    paths.config_dir().join("config.toml")
 }
 
 /// Whether `herd`'s file defines `template`.
@@ -1802,7 +1801,7 @@ args = ["--model", "opus"]
                 env: |_| None,
                 credential_helpers: |_| String::new(),
                 definitions: crate::herd::Paths::definitions_at(&self.dir.path().join("herds")),
-                herds: self.dir.path().join("herds"),
+                config: self.dir.path().to_path_buf(),
                 home: PathBuf::from("/home/me"),
                 state: self.dir.path().to_path_buf(),
                 paused: self.dir.path().join("paused"),
@@ -3565,7 +3564,7 @@ args = ["--model", "opus"]
         fs::write(config.path().join("herds/.draft.toml"), "repo = ").unwrap();
         let missing = Paths {
             definitions: Paths::definitions_at(&config.path().join("nope/herds")),
-            herds: config.path().join("nope/herds"),
+            config: config.path().join("nope"),
             ..config.paths()
         };
         for paths in [config.paths(), missing] {
@@ -3574,7 +3573,7 @@ args = ["--model", "opus"]
                 report,
                 format!(
                     "no herds: add a herd file at {}/<herd>.toml",
-                    paths.herds.display()
+                    paths.herds_dir().display()
                 )
             );
             assert_eq!(code, 0);

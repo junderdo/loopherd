@@ -1148,7 +1148,7 @@ mod tests {
             env: |_| None,
             credential_helpers: |_| String::new(),
             definitions: crate::herd::Paths::definitions_at(&herds),
-            herds,
+            config: herds.parent().unwrap().to_path_buf(),
             home: PathBuf::from("/home/me"),
             state: root.join("state"),
             paused: root.join("state/paused"),
@@ -1235,7 +1235,7 @@ mod tests {
     /// `cwd`, as its ledger entry records it.
     fn unkept_worker(req: &ReviveRequest, worker: &str, cwd: &Path) -> AgentRecord {
         std::fs::write(
-            req.paths.herds.join("h.toml"),
+            req.paths.herds_dir().join("h.toml"),
             format!(
                 "repo = {:?}\n[template.t]\nparams = []\nprompt = \"go\"\n[worker]\n{worker}\n",
                 own_repo()
@@ -1340,7 +1340,7 @@ mod tests {
         let herdr = herdr();
         let req = request();
         let mut ledger = ledger([kept_worker(&req, "sandbox = \"require\"", cwd.path())]);
-        std::fs::remove_file(req.paths.herds.join("h.toml")).unwrap();
+        std::fs::remove_file(req.paths.herds_dir().join("h.toml")).unwrap();
 
         let (out, code) = run(&herdr, &mut ledger, &req);
 
@@ -3244,7 +3244,7 @@ mod tests {
             ..request()
         };
         std::fs::write(
-            req.paths.herds.join("h.toml"),
+            req.paths.herds_dir().join("h.toml"),
             format!(
                 "repo = {:?}\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
                 own_repo()
@@ -3282,7 +3282,7 @@ mod tests {
             ..request()
         };
         std::fs::write(
-            req.paths.herds.join("h.toml"),
+            req.paths.herds_dir().join("h.toml"),
             format!(
                 "repo = {:?}\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
                 own_repo()
@@ -3314,7 +3314,7 @@ mod tests {
             let mut ledger = ledger([lead("lead-h", cwd.path())]);
             let req = request();
             std::fs::write(
-                req.paths.herds.join("h.toml"),
+                req.paths.herds_dir().join("h.toml"),
                 format!(
                     "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n\
                      sandbox = \"{mode}\"\nunix_sockets = \"all\"\n",
@@ -3346,7 +3346,7 @@ mod tests {
                 let mut ledger = ledger([lead("lead-h", cwd.path())]);
                 let req = request();
                 std::fs::write(
-                    req.paths.herds.join("h.toml"),
+                    req.paths.herds_dir().join("h.toml"),
                     format!(
                         "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n\
                          sandbox = \"{mode}\"\n[worker]\nsandbox = \"{worker}\"\n",
@@ -3518,7 +3518,7 @@ mod tests {
             ..request()
         };
         std::fs::write(
-            req.paths.herds.join("h.toml"),
+            req.paths.herds_dir().join("h.toml"),
             format!(
                 "repo = {:?}\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
                 own_repo()

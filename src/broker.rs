@@ -3239,7 +3239,7 @@ mod tests {
         fn herd(&self, herd: &str) {
             let repo = self.repos.path().join(herd);
             std::fs::create_dir_all(repo.join(".git")).unwrap();
-            std::fs::create_dir_all(&self.paths.herds).unwrap();
+            std::fs::create_dir_all(self.paths.herds_dir()).unwrap();
             let text = format!(
                 "repo = {:?}\n\
                  [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n\
@@ -3247,7 +3247,7 @@ mod tests {
                  [lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
                 repo.to_str().unwrap()
             );
-            std::fs::write(self.paths.herds.join(format!("{herd}.toml")), text).unwrap();
+            std::fs::write(self.paths.herds_dir().join(format!("{herd}.toml")), text).unwrap();
         }
 
         /// Keeps `lead`'s launch record, as `loopherd lead` does, and records it in the ledger.
@@ -3574,7 +3574,7 @@ mod tests {
 
     /// Herd h's file with an attended `grill` template whose `done` check passes.
     fn with_grill(world: &World) {
-        let herd_file = world.paths.herds.join("h.toml");
+        let herd_file = world.paths.herds_dir().join("h.toml");
         let mut text = std::fs::read_to_string(&herd_file).unwrap();
         text = text.replace(
             "[queue]",
@@ -4916,7 +4916,7 @@ mod tests {
     /// signals `entered`, then blocks until `release` sends or drops.
     fn slow_feed() -> (World, FakeHerdr, Receiver<()>, Sender<()>) {
         let world = World::new();
-        let herd_file = world.paths.herds.join("h.toml");
+        let herd_file = world.paths.herds_dir().join("h.toml");
         let text = std::fs::read_to_string(&herd_file).unwrap();
         std::fs::write(
             &herd_file,
@@ -6067,9 +6067,9 @@ mod tests {
              [lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
             repo.to_str().unwrap()
         );
-        std::fs::write(world.paths.herds.join("h.toml"), &text).unwrap();
+        std::fs::write(world.paths.herds_dir().join("h.toml"), &text).unwrap();
         // Herd g shares the repo, so its lead's worktree sits beside h's.
-        std::fs::write(world.paths.herds.join("g.toml"), &text).unwrap();
+        std::fs::write(world.paths.herds_dir().join("g.toml"), &text).unwrap();
         world.launch("lead-g", "g");
         (root, repo)
     }
@@ -6246,7 +6246,7 @@ mod tests {
     /// Herd h's retired `b-earlier` and herd g's live `g-shared` both record
     /// the worktree of branch `shared`, which feeding h would start.
     fn shared_with_g(world: &World, repo: &Path) -> PathBuf {
-        let herd_file = world.paths.herds.join("h.toml");
+        let herd_file = world.paths.herds_dir().join("h.toml");
         let text = std::fs::read_to_string(&herd_file).unwrap();
         std::fs::write(&herd_file, text.replace("echo lead-h", "echo shared")).unwrap();
         let shared = checked_out(repo, "shared");
@@ -6287,7 +6287,7 @@ mod tests {
     fn a_lead_s_feed_won_t_start_a_task_in_a_worktree_the_human_or_another_herd_checked_out() {
         let world = World::new();
         let (_root, repo) = branch_herd(&world);
-        let herd_file = world.paths.herds.join("h.toml");
+        let herd_file = world.paths.herds_dir().join("h.toml");
         let text = std::fs::read_to_string(&herd_file).unwrap();
         let source = text.replace("echo lead-h", "echo mine; echo theirs");
         std::fs::write(&herd_file, source).unwrap();
@@ -6324,7 +6324,7 @@ mod tests {
              [lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
             repo.to_str().unwrap()
         );
-        std::fs::write(world.paths.herds.join("h.toml"), text).unwrap();
+        std::fs::write(world.paths.herds_dir().join("h.toml"), text).unwrap();
     }
 
     #[test]
@@ -6356,7 +6356,7 @@ mod tests {
     /// Adds herd h a `[template.d]` with a detached worktree slugged `{n}`,
     /// and returns the dry-run add of it with `n`.
     fn add_detached(world: &World, n: &str) -> Op {
-        let herd_file = world.paths.herds.join("h.toml");
+        let herd_file = world.paths.herds_dir().join("h.toml");
         let mut text = std::fs::read_to_string(&herd_file).unwrap();
         text.push_str(
             "[template.d]\nparams = [\"n\"]\nname = \"d-{n}\"\nworktree = \"{n}\"\nprompt = \"go\"\n",
@@ -6694,10 +6694,10 @@ mod tests {
              [queue]\ntemplate = \"pr\"\nsource = \"cat tasks\"\nmax = 5\n\
              [lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n"
         );
-        std::fs::write(world.paths.herds.join("h.toml"), h).unwrap();
+        std::fs::write(world.paths.herds_dir().join("h.toml"), h).unwrap();
         // The ledger, which a lead could write, names a herd whose lead may install.
         world.herd("g");
-        let g = world.paths.herds.join("g.toml");
+        let g = world.paths.herds_dir().join("g.toml");
         let text = std::fs::read_to_string(&g).unwrap();
         std::fs::write(&g, format!("{text}install = true\n")).unwrap();
         world
@@ -6782,9 +6782,9 @@ mod tests {
     fn a_feed_that_panics_keeps_the_lines_noting_its_after_merge_interrupted() {
         let world = World::new();
         let repo = world.repos.path().join("h");
-        let h = std::fs::read_to_string(world.paths.herds.join("h.toml")).unwrap();
+        let h = std::fs::read_to_string(world.paths.herds_dir().join("h.toml")).unwrap();
         let h = h.replace("source = \"true\"", "source = \"echo 1\"");
-        std::fs::write(world.paths.herds.join("h.toml"), h).unwrap();
+        std::fs::write(world.paths.herds_dir().join("h.toml"), h).unwrap();
         let mut pending = member("lh-1", Some("h"));
         pending.repo = repo;
         pending.after_merge = Some(crate::ledger::AfterMerge::Pending { owner: me() });
@@ -6857,7 +6857,7 @@ mod tests {
              [lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n",
             repo.to_str().unwrap()
         );
-        std::fs::write(world.paths.herds.join("c.toml"), text).unwrap();
+        std::fs::write(world.paths.herds_dir().join("c.toml"), text).unwrap();
         let sandbox = world.paths.config_dir().join("sandbox");
         std::fs::create_dir_all(&sandbox).unwrap();
         std::fs::write(
@@ -6948,7 +6948,7 @@ mod tests {
     #[test]
     fn a_broker_whose_herd_file_cant_be_read_fails_to_start_rather_than_guess() {
         let world = World::new();
-        std::fs::remove_file(world.paths.herds.join("h.toml")).unwrap();
+        std::fs::remove_file(world.paths.herds_dir().join("h.toml")).unwrap();
 
         let err = lead_env(&world.paths, "lead-h").unwrap_err();
 
@@ -7841,7 +7841,7 @@ mod tests {
         let text = format!(
             "repo = {repo:?}\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\ngate = {gate:?}\n"
         );
-        std::fs::write(world.paths.herds.join("h.toml"), text).unwrap();
+        std::fs::write(world.paths.herds_dir().join("h.toml"), text).unwrap();
         (world, repo)
     }
 

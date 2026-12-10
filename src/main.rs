@@ -1243,7 +1243,7 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
 }
 
 fn config_path() -> Result<PathBuf> {
-    Ok(Paths::from_env()?.herds.with_file_name("config.toml"))
+    Ok(Paths::from_env()?.config_dir().join("config.toml"))
 }
 
 fn run_config(action: ConfigAction) -> Result<i32> {
@@ -1924,7 +1924,7 @@ fn arm_shepherd(
     authority: &EmbeddedAuthority,
     place: &shepherd_resume::Place,
 ) -> Result<shepherd_restart::Armed> {
-    let config = Paths::from_env()?.herds.with_file_name("config.toml");
+    let config = Paths::from_env()?.config_dir().join("config.toml");
     let switches = shepherd_restart::Switches {
         enabled: config::self_restart(&config)?,
         prompt_hook: install_hook::prompt_hook_installed(&install_hook::default_settings()?)?,
@@ -2135,7 +2135,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
 fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> Result<i32> {
     let state = authority.local_paths();
     let mailboxes = authority.mailboxes();
-    let config_file = Paths::from_env().map(|p| p.herds.with_file_name("config.toml"));
+    let config_file = Paths::from_env().map(|p| p.config_dir().join("config.toml"));
     let mut notify = |text: &str| match &config_file {
         Ok(config_file) => notify_self_restart(text, config_file, mailboxes),
         Err(e) => eprintln!("loopherd restart-wait: warning: sent no notification: {e:#}"),
@@ -2237,7 +2237,7 @@ fn run_report(
         text,
         SystemTime::now(),
     )?;
-    let config = Paths::from_env().map(|p| p.herds.with_file_name("config.toml"));
+    let config = Paths::from_env().map(|p| p.config_dir().join("config.toml"));
     let labels = config.is_ok_and(|config| notify::labels_panes(&config));
     if kind != Kind::Question || !labels {
         return Ok(0);
@@ -2392,7 +2392,7 @@ fn run_watch(
     // Which sessions were asked to hand off is noted on this host.
     let state = authority.local_paths().to_path_buf();
     let handoff = || shepherd_handoff(&herd_paths, &state);
-    let config = herd_paths.herds.with_file_name("config.toml");
+    let config = herd_paths.config_dir().join("config.toml");
     let mailboxes = authority.mailboxes();
     let notify_own = |events: &[notify::Waiting]| notify_waiting(events, &config, mailboxes);
     let gh = github::GhCli::default();
@@ -2502,7 +2502,7 @@ fn run_notify(
 /// The shepherd's handoff line when its Claude is past its limit; a failing
 /// check warns and adds no line.
 fn shepherd_handoff(paths: &Paths, state: &Path) -> Option<context::ShepherdHandoff> {
-    let config = paths.herds.with_file_name("config.toml");
+    let config = paths.config_dir().join("config.toml");
     let limit = |model: Option<&str>| {
         context::shepherd_limit(&config, model)
             .inspect_err(|e| eprintln!("loopherd watch: warning: {e:#}"))
@@ -2769,7 +2769,7 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         let mailboxes = authority.mailboxes();
         let mut notify = |text: &str| match Paths::from_env() {
             Ok(paths) => {
-                notify_self_restart(text, &paths.herds.with_file_name("config.toml"), mailboxes)
+                notify_self_restart(text, &paths.config_dir().join("config.toml"), mailboxes)
             }
             Err(e) => eprintln!("loopherd prompt-hook: warning: sent no notification: {e:#}"),
         };
@@ -2922,8 +2922,8 @@ fn doctor_install(
         None => install_hook::default_settings()?,
     };
     // No config dir, or a [notify] that doesn't load, leaves pane labels off.
-    let pane_label = herd::herds_dir()
-        .is_some_and(|herds| notify::labels_panes(&herds.with_file_name("config.toml")));
+    let pane_label = herd::config_dir_from_env()
+        .is_some_and(|config| notify::labels_panes(&config.join("config.toml")));
     Ok(doctor::Install {
         settings,
         settings_given,

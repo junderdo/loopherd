@@ -1814,6 +1814,91 @@ mod tests {
         );
     }
 
+    /// Text naming the herds dir or a herd's definition or prompt file in it.
+    const HERD_PATHS: &[&str] = &[
+        "join(\"herds\")",
+        "\"herds/",
+        "[\"herds\"",
+        "paths.herds",
+        ".herds.join(",
+        "}.toml\"",
+        "-lead.md\"",
+        "-grill.md\"",
+        "-grill-batch.md\"",
+    ];
+
+    /// Modules that may name herd paths: the embedded herd definitions.
+    const HERD_PATH_MODULES: &[&str] = &["authority.rs", "herd/files.rs"];
+
+    /// Functions elsewhere that may, each for the reason given.
+    const HERD_PATH_CALLERS: &[(&str, &str)] = &[
+        // The OS sandbox rule letting a lead read its herd's definitions.
+        ("credentials.rs", "confined"),
+        // A test's herds dir, which its store keeps definitions in.
+        ("herd.rs", "herds_dir"),
+        // The prompt file names init gives a new herd's definition, and
+        // where the store keeps each.
+        ("init.rs", "rendered"),
+        ("init.rs", "template"),
+        ("init.rs", "routed"),
+        ("init.rs", "grill"),
+        ("init.rs", "grill_batch"),
+        ("init.rs", "lead_file"),
+        ("init.rs", "grill_file"),
+        ("init.rs", "grill_batch_file"),
+    ];
+
+    #[test]
+    fn only_the_herd_definitions_name_herd_paths() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut strays = vec![];
+        for path in rust_files(&src) {
+            let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
+            if !HERD_PATH_MODULES.contains(&file) {
+                strays.extend(herd_path_strays(file, &fs::read_to_string(&path).unwrap()));
+            }
+        }
+        assert_eq!(strays, Vec::<String>::new());
+    }
+
+    fn herd_path_strays(file: &str, text: &str) -> Vec<String> {
+        let mut strays = vec![];
+        let mut function = "";
+        for line in text.lines() {
+            if line.trim_start().ends_with("mod tests {") {
+                break;
+            }
+            let code = line.split_once("//").map_or(line, |(code, _)| code);
+            if let Some(name) = function_named(code) {
+                function = name;
+            }
+            let allowed = HERD_PATH_CALLERS
+                .iter()
+                .any(|&(f, func)| f == file && func == function);
+            if !line.trim_start().starts_with("//")
+                && HERD_PATHS.iter().any(|name| line.contains(name))
+                && !allowed
+            {
+                strays.push(format!("{file}: {function}: {}", line.trim()));
+            }
+        }
+        strays
+    }
+
+    #[test]
+    fn the_herd_path_check_catches_a_new_join_onto_the_herds_dir() {
+        let text = "fn run_other(paths: &Paths, name: &str) {\n    let herds = paths.config_dir().join(\"herds\");\n    let file = herds.join(format!(\"{name}.toml\"));\n    let lead = herds.join(format!(\"{name}-lead.md\"));\n    let config = paths.config_dir().join(\"config.toml\");\n}\n";
+
+        assert_eq!(
+            herd_path_strays("main.rs", text),
+            [
+                "main.rs: run_other: let herds = paths.config_dir().join(\"herds\");",
+                "main.rs: run_other: let file = herds.join(format!(\"{name}.toml\"));",
+                "main.rs: run_other: let lead = herds.join(format!(\"{name}-lead.md\"));",
+            ]
+        );
+    }
+
     fn local_paths_strays(file: &str, text: &str) -> Vec<String> {
         let mut strays = vec![];
         let mut function = "";

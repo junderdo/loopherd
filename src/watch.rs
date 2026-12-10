@@ -4486,7 +4486,7 @@ mod tests {
                 env: |_| None,
                 credential_helpers: |_| String::new(),
                 definitions: crate::herd::Paths::definitions_at(&config.path().join("herds")),
-                herds: config.path().join("herds"),
+                config: config.path().to_path_buf(),
                 home: PathBuf::from("/home/me"),
                 state: config.path().to_path_buf(),
                 paused: config.path().join("paused"),
@@ -4521,7 +4521,7 @@ mod tests {
 
         /// Rewrites the herd file through `edit`.
         fn edit_herd(&self, edit: impl Fn(String) -> String) {
-            let file = self.paths.herds.join("cards.toml");
+            let file = self.paths.herds_dir().join("cards.toml");
             fs::write(&file, edit(fs::read_to_string(&file).unwrap())).unwrap();
         }
 

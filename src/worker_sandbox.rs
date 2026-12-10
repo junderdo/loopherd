@@ -1016,10 +1016,10 @@ mod tests {
     fn herd(worker: &str) -> Herd {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path());
-        std::fs::create_dir_all(&paths.herds).unwrap();
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
         let repo = root.path().join("repo");
         std::fs::write(
-            paths.herds.join("h.toml"),
+            paths.herds_dir().join("h.toml"),
             format!(
                 "repo = {repo:?}\n[template.t]\nparams = []\nprompt = \"go\"\n[worker]\n{worker}\n"
             ),
@@ -1457,7 +1457,7 @@ mod tests {
     fn herd_with_args(worker: &str, herd_args: &str, template_args: &str) -> Herd {
         let mut h = herd(worker);
         std::fs::write(
-            h.paths.herds.join("h.toml"),
+            h.paths.herds_dir().join("h.toml"),
             format!(
                 "repo = {:?}\nargs = [{herd_args}]\n[template.t]\nparams = []\nprompt = \"go\"\n\
                  args = [{template_args}]\n[worker]\n{worker}\n",
@@ -1884,12 +1884,12 @@ mod tests {
     fn credentials_herd(worker: &str) -> Herd {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path());
-        std::fs::create_dir_all(&paths.herds).unwrap();
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
         let repo = crate::worktree::testing::repo_with_origin(root.path());
         let url = "https://github.com/acme/widgets.git";
         crate::worktree::testing::git(&repo, &["remote", "set-url", "origin", url]).unwrap();
         std::fs::write(
-            paths.herds.join("h.toml"),
+            paths.herds_dir().join("h.toml"),
             format!(
                 "repo = {repo:?}\n[template.t]\nparams = []\nprompt = \"go\"\n\
                  [lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n[worker]\n{worker}\n"
@@ -2268,7 +2268,7 @@ mod tests {
             "merge = true\nmerge_guard = \"credentials\"",
         ] {
             let h = herd("sandbox = \"require\"");
-            let toml = h.paths.herds.join("h.toml");
+            let toml = h.paths.herds_dir().join("h.toml");
             let text = std::fs::read_to_string(&toml).unwrap();
             std::fs::write(&toml, format!("{text}[lead]\nprompt = \"go\"\n{lead}\n")).unwrap();
 
@@ -2315,7 +2315,7 @@ mod tests {
     #[test]
     fn a_broken_config_toml_doesnt_stop_a_hook_herds_worker() {
         let h = herd("sandbox = \"require\"");
-        let toml = h.paths.herds.join("h.toml");
+        let toml = h.paths.herds_dir().join("h.toml");
         let text = std::fs::read_to_string(&toml).unwrap();
         std::fs::write(&toml, format!("{text}[lead]\nprompt = \"go\"\n")).unwrap();
         std::fs::write(crate::herd::config_file(&h.paths), "[lead_defaults\n").unwrap();
@@ -2792,7 +2792,7 @@ mod tests {
             let mut h = herd("sandbox = \"require\"");
             let repo = under.join("repo");
             std::fs::write(
-                h.paths.herds.join("h.toml"),
+                h.paths.herds_dir().join("h.toml"),
                 format!("repo = {repo:?}\n[template.t]\nparams = []\nprompt = \"go\"\n[worker]\n"),
             )
             .unwrap();

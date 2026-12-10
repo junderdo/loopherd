@@ -741,7 +741,7 @@ store --filed=/srv/not-an-option
             env: |_| None,
             credential_helpers: |_| String::new(),
             definitions: crate::herd::Paths::definitions_at(&root.join("config/herds")),
-            herds: root.join("config/herds"),
+            config: root.join("config"),
             home: PathBuf::from("/home/me"),
             state: root.to_path_buf(),
             paused: root.join("paused"),
@@ -751,9 +751,9 @@ store --filed=/srv/not-an-option
         crate::worktree::testing::git(&repo, &["init", "--quiet"]).unwrap();
         let url = "https://github.com/acme/widgets.git";
         crate::worktree::testing::git(&repo, &["remote", "add", "origin", url]).unwrap();
-        std::fs::create_dir_all(&paths.herds).unwrap();
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
         std::fs::write(
-            paths.herds.join("h.toml"),
+            paths.herds_dir().join("h.toml"),
             format!("repo = {:?}\n", repo.to_str().unwrap()),
         )
         .unwrap();
@@ -875,7 +875,7 @@ server:/share /mnt/nfs 9p rw,aname=other 0 0
             env: |_| None,
             credential_helpers: |_| String::new(),
             definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
-            herds: dir.path().join("config/herds"),
+            config: dir.path().join("config"),
             home: dir.path().to_path_buf(),
             state: dir.path().to_path_buf(),
             paused: dir.path().join("paused"),
