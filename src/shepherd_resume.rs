@@ -326,7 +326,8 @@ pub struct NewResume {
     pub prompt: String,
     /// Where [`NewResume::undo`] puts the handoff back.
     pub handoff: PathBuf,
-    read: PathBuf,
+    /// Where the handoff is set aside while the resume holds it.
+    pub read: PathBuf,
 }
 
 impl NewResume {

@@ -7,7 +7,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::herdr::{AgentStatus, Herdr, WaitOutcome};
 use crate::ledger::Ledger;
 use crate::sandbox::Guard;
-use crate::subagent_view::{TEXT_REACHES_SUBAGENT, ensure_main_view, input_box_empty};
+use crate::subagent_view::{
+    TEXT_REACHES_SUBAGENT, ensure_main_view, input_box_empty, input_box_starts,
+};
 
 /// Enters pressed after a prompt's own before giving up on it.
 const RESUBMITS: usize = 3;
@@ -34,6 +36,23 @@ pub fn ensure_submitted(herdr: &dyn Herdr, name: &str, pane: &str) -> Result<()>
         "{name}'s prompt is still unsubmitted in its input box after {RESUBMITS} more Enters: \
          press Enter in pane {pane}"
     )
+}
+
+/// Whether `text`, whose `herdr agent prompt` call failed, reached `name`
+/// anyway: a failed call doesn't prove nothing was typed. It did when the
+/// agent went to work, or the text sits in its input box.
+pub fn delivered(herdr: &dyn Herdr, name: &str, pane: &str, text: &str) -> bool {
+    let worked = herdr.wait(
+        name,
+        &[AgentStatus::Working, AgentStatus::Done],
+        TAKEN_TIMEOUT,
+    );
+    if matches!(worked, Ok(WaitOutcome::Reached)) {
+        return true;
+    }
+    herdr
+        .visible_text(pane)
+        .is_ok_and(|screen| input_box_starts(&screen, text))
 }
 
 fn taken(herdr: &dyn Herdr, name: &str, pane: &str) -> Result<bool> {

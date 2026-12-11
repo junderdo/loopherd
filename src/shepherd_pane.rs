@@ -13,7 +13,7 @@ use crate::herdr::{
 };
 use crate::process::{self, Procs};
 use crate::prompt;
-use crate::shepherd_resume::Place;
+use crate::shepherd_resume::{NewResume, Place};
 use crate::view_pane::{self, Layout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,18 +242,17 @@ fn start_in(
         .to_string();
     let deadline = Instant::now() + START_TIMEOUT;
     let unprompted = match herdr.start_claude(SHEPHERD, pane, START_TIMEOUT, &[]) {
-        Ok(StartOutcome::Ready(_)) => herdr
-            .prompt(SHEPHERD, &prompt)
-            .err()
-            .map(|e| format!("its prompt failed: {e:#}")),
+        Ok(StartOutcome::Ready(_)) => match herdr.prompt(SHEPHERD, &prompt) {
+            Ok(()) => None,
+            Err(e) if !listed(herdr) => {
+                let e = e.context("the shepherd's agent is gone after its prompt failed");
+                return Err(give_back(shepherd, resume, e));
+            }
+            Err(_) if prompt::delivered(herdr, SHEPHERD, pane, &prompt) => None,
+            Err(e) => Some(format!("its prompt failed: {e:#}")),
+        },
         Ok(StartOutcome::Blocked) => prompt_once_unblocked(herdr, pane, &prompt, deadline),
-        Err(e) => {
-            let undone = resume.map(|r| shepherd.undo_resume(r)).transpose();
-            return Err(match undone {
-                Ok(_) => e,
-                Err(undo) => e.context(format!("and the handoff wasn't given back: {undo:#}")),
-            });
-        }
+        Err(e) => return Err(give_back(shepherd, resume, e)),
     };
     let Some(unprompted) = unprompted else {
         // The prompt is in its input box, so the handoff stays used.
@@ -265,17 +264,40 @@ fn start_in(
             "{unprompted}, so it got no prompt; tell it to run `loopherd --skill`"
         )));
     };
-    let handoff = resume.handoff.clone();
-    Ok(Some(match shepherd.undo_resume(resume) {
-        Ok(()) => format!(
-            "{unprompted}, so it got no prompt; tell it \
-             `continue as the loopherd shepherd from {}`",
-            handoff.display()
+    let (handoff, read) = (resume.handoff.clone(), resume.read.clone());
+    let (given_back, at) = match shepherd.undo_resume(resume) {
+        Ok(()) => (String::new(), handoff),
+        // A failed undo can leave the handoff either side of its move back.
+        Err(undo) => (
+            format!(", and the handoff wasn't given back: {undo:#}"),
+            if read.exists() { read } else { handoff },
         ),
-        Err(undo) => format!(
-            "{unprompted}, so it got no prompt, and the handoff wasn't given back: {undo:#}"
-        ),
-    }))
+    };
+    Ok(Some(format!(
+        "{unprompted}, so it got no prompt{given_back}; tell it \
+         `continue as the loopherd shepherd from {}`",
+        at.display()
+    )))
+}
+
+/// Whether herdr still lists the shepherd's agent; a Claude that exited, or
+/// a herdr that stopped answering, leaves only a shell in its pane.
+fn listed(herdr: &dyn Herdr) -> bool {
+    herdr
+        .agents()
+        .is_ok_and(|agents| agents.iter().any(|a| a.name.as_deref() == Some(SHEPHERD)))
+}
+
+/// `e`, once the handoff of a start that failed is given back.
+fn give_back(
+    shepherd: &dyn ShepherdRecord,
+    resume: Option<NewResume>,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    match resume.map(|r| shepherd.undo_resume(r)).transpose() {
+        Ok(_) => e,
+        Err(undo) => e.context(format!("and the handoff wasn't given back: {undo:#}")),
+    }
 }
 
 /// Shows the dialog a blocked start waits on, and prompts the shepherd if the
@@ -1024,6 +1046,144 @@ mod tests {
             handoff.display()
         );
         assert!(why.contains(&resume), "{why}");
+    }
+
+    #[test]
+    fn a_prompt_delivered_before_its_call_failed_keeps_the_handoff_used() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.fail_prompt_after_delivery = true;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(summoned, Summoned::Started(split.pane));
+        assert!(!handoff.exists());
+        assert!(state.path().join("handoffs/shepherd/prev.md").exists());
+    }
+
+    #[test]
+    fn a_prompt_typed_but_unsubmitted_before_its_call_failed_is_submitted() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.fail_prompt_after_delivery = true;
+        herdr.swallow_enters(1);
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(summoned, Summoned::Started(split.pane));
+        assert_eq!(herdr.submits(), vec!["shepherd"]);
+        assert!(!handoff.exists());
+    }
+
+    #[test]
+    fn a_refused_prompt_under_a_menu_dialog_is_not_taken_as_delivered() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.fail_prompt = true;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+        herdr.set_screen(
+            "w1:p2",
+            "Trust this folder?\n❯ 1. Yes, proceed\n  2. No, exit\n",
+        );
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let Summoned::Unprompted(pane, why) = summoned else {
+            panic!("{summoned:?}");
+        };
+        assert_eq!(pane, "w1:p2");
+        assert!(why.contains("prompt refused"), "{why}");
+        assert!(handoff.exists());
+    }
+
+    #[test]
+    fn a_refused_prompt_whose_handoff_cant_be_given_back_names_where_it_is() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.fail_prompt = true;
+        let blocker = handoff.join("blocker");
+        herdr.on_prompt = Some(Box::new(move |_| {
+            std::fs::create_dir_all(&blocker).unwrap()
+        }));
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let Summoned::Unprompted(_, why) = summoned else {
+            panic!("{summoned:?}");
+        };
+        assert!(why.contains("wasn't given back"), "{why}");
+        let prev = state.path().join("handoffs/shepherd/prev.md");
+        assert!(prev.exists());
+        let resume = format!(
+            "`continue as the loopherd shepherd from {}`",
+            prev.display()
+        );
+        assert!(why.contains(&resume), "{why}");
+    }
+
+    #[test]
+    fn a_shepherd_gone_after_ready_closes_its_pane_and_gives_back_the_handoff() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.startup = Startup::ReadyThenExits;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let failed = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap_err();
+
+        assert!(format!("{failed:#}").contains("not found"), "{failed:#}");
+        let [split] = herdr.splits().try_into().unwrap();
+        assert!(!herdr.has_pane(&split.pane));
+        assert!(handoff.exists());
     }
 
     #[test]
