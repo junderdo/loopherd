@@ -23,7 +23,9 @@ use crate::ledger::{AfterMerge, AgentRecord, Ledger, Process};
 use crate::lock::Lock;
 use crate::merge_alert::MergeAlerts;
 use crate::notify::{self, Waiting};
-use crate::pane_event::{record_blocked, record_gone_after, retracted};
+use crate::pane_event::{
+    block_noted, record_blocked, record_blocked_at_start, record_gone_after, retracted,
+};
 use crate::pause;
 use crate::process::{Procs, live};
 use crate::report::{Body, Filter, Mailbox, Mailboxes, Pending, Stop, member_of_own_pane};
@@ -345,11 +347,18 @@ pub fn watch(
             // On change, or with a dialog noted at any age: one blocked at
             // start would re-wake every re-armed watch.
             let now = SystemTime::now();
-            if member.status == AgentStatus::Blocked
-                && (was.is_some_and(|w| w != AgentStatus::Blocked)
-                    || was.is_none() && crate::pane_event::block_noted(mailboxes, &member.name))
-                && let Err(e) = record_blocked(mailboxes, &member.name, now)
-            {
+            let recorded = match was {
+                _ if member.status != AgentStatus::Blocked => Ok(false),
+                Some(w) => match w != AgentStatus::Blocked {
+                    true => record_blocked(mailboxes, &member.name, now),
+                    false => Ok(false),
+                },
+                None if block_noted(mailboxes, &member.name) => {
+                    record_blocked_at_start(mailboxes, &member.name, now)
+                }
+                None => Ok(false),
+            };
+            if let Err(e) = recorded {
                 let warning = format!("warning: record {} blocked: {e:#}", member.name);
                 if unrecorded.insert(warning.clone()) {
                     warn(&warning);
@@ -497,7 +506,10 @@ pub fn watch(
             let was = last.get(&own.name).copied();
             if own.status == AgentStatus::Blocked && was.is_some_and(|w| w != AgentStatus::Blocked)
             {
-                if let Err(e) = record_blocked(mailboxes, &own.name, SystemTime::now()) {
+                // Only a hooked block, as the shepherd's watch would otherwise wake on it later.
+                if block_noted(mailboxes, &own.name)
+                    && let Err(e) = record_blocked(mailboxes, &own.name, SystemTime::now())
+                {
                     warn(&format!("warning: record {} blocked: {e:#}", own.name));
                 }
                 let (entries, _) = mailboxes.history(&own.name).unwrap_or_default();
@@ -3193,6 +3205,25 @@ mod tests {
     }
 
     #[test]
+    fn a_leads_own_unhooked_block_its_watch_sent_does_not_wake_a_later_shepherds_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr) = quiet_led_world();
+        let notifier = Notifier::new(dir.path());
+        let blocks = |poll| {
+            if poll == 1 {
+                herdr.set_status("lead-cards", AgentStatus::Blocked);
+            }
+        };
+        notifier.lead(&herdr, &ledger, &mut steps(blocks));
+        assert_eq!(notifier.sent(), [sent_for("lead-cards", "blocked")]);
+        herdr.set_status("lead-cards", AgentStatus::Working);
+
+        let wake = run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
+
+        assert_eq!(wake, None);
+    }
+
+    #[test]
     fn a_lead_going_blocked_is_sent_once_by_both_watches_and_again_once_unblocked() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr) = quiet_led_world();
@@ -3448,6 +3479,31 @@ mod tests {
         assert_eq!(
             run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})),
             None
+        );
+    }
+
+    #[test]
+    fn a_second_dialog_shown_while_no_watch_ran_wakes_and_notifies_past_the_firsts_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        let notifier = Notifier::with_command(dir.path(), "['n', '{member}', '{text}']");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        note(dir.path(), "permission: Bash rm a");
+        notifier.shepherd(&herdr, &ledger, &mut steps(|_| {}));
+
+        // No watch runs while the human answers and the member hits its next dialog.
+        note(dir.path(), "permission: Bash rm b");
+        let wake = notifier.shepherd(&herdr, &ledger, &mut steps(|_| {}));
+
+        assert_eq!(wake, ["lh-1 blocked  permission: Bash rm b"]);
+        let sent = |text: &str| ["n", "lh-1", text].map(String::from).to_vec();
+        assert_eq!(
+            notifier.sent(),
+            [
+                sent("blocked: permission: Bash rm a"),
+                sent("blocked: permission: Bash rm b"),
+            ]
         );
     }
 
