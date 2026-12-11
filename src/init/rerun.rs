@@ -914,6 +914,7 @@ prompt = "work {key}"
             ask: &ask::Asker { terminal: false },
             herd_file: &herd_file,
             base: None,
+            tracker_known: false,
             checks_as_init_writes: false,
             steps: vec![],
         };
