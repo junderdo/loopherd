@@ -10068,3 +10068,21 @@ fn on_a_terminal_a_rerun_changing_the_branch_renders_an_accepted_wayfinding_with
     assert!(wayfinding.contains("--base trunk"), "{wayfinding}");
     assert!(!wayfinding.contains("main"), "{wayfinding}");
 }
+
+#[test]
+fn diff_shows_a_github_default_branch_moved_since_init() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+    fixture.gh_json("repo.json", r#"{"defaultBranchRef": {"name": "trunk"}}"#);
+
+    let out = fixture.init(&["--diff"]);
+
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let shown = text(&out.stdout);
+    let changed = |sign: char, branch: &str| {
+        shown
+            .lines()
+            .any(|line| line.starts_with(sign) && line.contains(&format!("--base {branch}")))
+    };
+    assert!(changed('-', "main") && changed('+', "trunk"), "{shown}");
+}

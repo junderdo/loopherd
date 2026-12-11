@@ -1202,7 +1202,7 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
                 running_leads: &running_leads,
                 now: SystemTime::now(),
                 terminal: terminal.then_some(&mut input as &mut dyn BufRead),
-                render: &|herd, template| init::template(&paths, herd, template),
+                render: &|herd, template| init::template(&paths, herd, template, None),
                 local_tracker: &init::tracker_is_local,
             };
             herd::upgrade(&paths, herd.as_deref(), how, &mut std::io::stdout())?;

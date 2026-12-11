@@ -58,13 +58,15 @@ pub(super) fn rerun(
     run.account(req.gh_account)?;
     run.branch()?;
 
+    // The settled branch, which GitHub or origin may not name yet.
+    let branch = run.base.as_ref().map(|base| base.branch.clone());
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let how = herd::Upgrade {
         running_leads: req.running_leads,
         now: SystemTime::now(),
         terminal: ask.terminal.then_some(&mut input as &mut dyn BufRead),
-        render: &|herd, template| super::template(paths, herd, template),
+        render: &|herd, template| super::template(paths, herd, template, branch.as_deref()),
         local_tracker: &super::tracker_is_local,
     };
     let mut out: Box<dyn Write> = match ask.terminal {
