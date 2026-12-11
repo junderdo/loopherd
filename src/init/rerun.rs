@@ -127,9 +127,43 @@ fn merge_ask_method(lead: &str) -> MergeMethod {
 }
 
 /// The herd as today's init would settle it from what its herd file records.
+/// Without the repo's tracker doc, the tracker is the built-in one whose
+/// `[queue] source` the herd file has; none when no built-in's matches.
 fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<Herd> {
-    let doc = tracker::read(&repo.join(tracker::TRACKER_DOC)).ok()?;
-    let tracker = tracker::resolve(repo, doc.is_none().then_some(super::Tracker::GitHub)).ok()?;
+    let herd_with = |tracker| settled(paths, repo, name, recorded, tracker);
+    match tracker::read(&repo.join(tracker::TRACKER_DOC)).ok()? {
+        Some(_) => herd_with(tracker::resolve(repo, None).ok()?),
+        None => {
+            let herd_file = paths.definitions.location(name).ok()?;
+            let source = queue_source(&paths.definitions.read(name).ok()?)?;
+            [super::Tracker::GitHub, super::Tracker::Local]
+                .into_iter()
+                .filter_map(|choice| tracker::resolve(repo, Some(choice)).ok())
+                .filter_map(herd_with)
+                .find(|herd| {
+                    rendered(paths, herd).is_ok_and(|r| {
+                        r.files.iter().any(|(path, text)| {
+                            *path == herd_file && queue_source(text) == Some(source.clone())
+                        })
+                    })
+                })
+        }
+    }
+}
+
+fn queue_source(herd_file: &str) -> Option<String> {
+    let herd: toml::Table = herd_file.parse().ok()?;
+    let source = herd.get("queue")?.get("source")?.as_str()?;
+    Some(source.to_string())
+}
+
+fn settled(
+    paths: &Paths,
+    repo: &Path,
+    name: &str,
+    recorded: &Recorded,
+    tracker: tracker::Tracker,
+) -> Option<Herd> {
     let github = recorded.github.as_ref().map(|slug| GitHub {
         slug: slug.clone(),
         account: recorded.account.clone().unwrap_or_default(),
@@ -252,12 +286,17 @@ impl Rerun<'_> {
                 self.set_key(&["lead", "merge_guard"], Some(value(to.name())))?
             }
             _ => {
-                eprintln!(
+                let why = format!(
                     "merge_guard: not changed, as the herd's text isn't init's own; in {} set \
                      [lead] merge_guard = \"credentials\", [worker] sandbox = \"require\" and \
                      each gh command's GH_TOKEN=${{GH_TOKEN:-$(gh auth token --user <login>)}}",
                     self.herd_file.display()
                 );
+                // Off a terminal only a flag asks for the switch.
+                if !self.ask.terminal {
+                    bail!(why);
+                }
+                eprintln!("{why}");
                 false
             }
         };
@@ -662,10 +701,15 @@ impl Rerun<'_> {
         }
     }
 
-    /// Says, on a terminal or when a flag asked for it, that `setting` isn't
-    /// as init writes it and so is edited by hand at `place`.
+    /// Says on a terminal that `setting` isn't as init writes it and so is
+    /// edited by hand at `place`; off one, refuses the flag that asked for it.
     fn skip(&self, flagged: bool, setting: &str, place: &str) -> Result<()> {
-        if self.ask.terminal || flagged {
+        if flagged && !self.ask.terminal {
+            bail!(
+                "{setting}: not changed, as the herd's text isn't init's own; edit it in {place}"
+            );
+        }
+        if self.ask.terminal {
             eprintln!(
                 "{setting}: not asked, as the herd's text isn't init's own; edit it in {place}"
             );
