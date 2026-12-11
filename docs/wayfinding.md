@@ -243,6 +243,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D234](decisions/D234.md) | Amends D123. Revive gives a broker it restarts 30 seconds, not `FEED_WITHIN`; a failed restart leaves `<lead>.restart-owed`, which revive retries and doctor warns on; a restart checks the new broker's environment before stopping the old one (LH-841). |
 | [D235](decisions/D235.md) | Amends D207 and D188. Revive prompts no lead whose handoff is waiting (restart's own test, pause not read), alive or resumed, and names the `restart` step; `since_handoff` looks past a resumed `start` nothing follows; `resume` prints one step per case; D207's force checks stay as the fallback (LH-771). |
 | [D236](decisions/D236.md) | Amends D171. The submit check presses Enter only into a box holding the sent prompt (a prefix of it or a `[Pasted text` marker); anything else gets no Enter, and an empty box counts as taken only after it was seen holding the prompt. |
+| [D237](decisions/D237.md) | Amends D35, D104 and D107. Every member works in its own clone (`--reference <common dir> --dissociate`), which loopherd trusts in `~/.claude.json` before spawn (write, check, retry; not started if it won't hold) and untrusts on removal, only for paths it recorded; reap and feed sweep entries for gone clones, doctor warns of the rest (LH-323). |
 
 ## Emerging model
 
