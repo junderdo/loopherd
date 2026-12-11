@@ -568,7 +568,7 @@ const MAX_READY_TIMEOUT_SECS: u64 = 60 * 60;
 /// Long enough for `scripts/install` to build a release binary.
 const AFTER_MERGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long a lead waits on a feed through its broker.
-const FEED_WITHIN: Duration = Duration::from_secs(4 * 60 * 60);
+pub const FEED_WITHIN: Duration = Duration::from_secs(4 * 60 * 60);
 
 fn feed_request<'a>(
     ctx: &Ctx<'a>,
@@ -2139,8 +2139,9 @@ pub fn find_lead(
 /// Starts lead `lead`'s broker unless one runs, saying whether it started one.
 pub type StartBroker = fn(&Paths, &str) -> Result<bool>;
 
-/// Restarts a lead's broker, or starts one when none runs, as [`restart_broker`] does.
-pub type RestartBroker = fn(&Paths, &str) -> Result<()>;
+/// Restarts a lead's broker, or starts one when none runs, as [`restart_broker`] does,
+/// giving up on the old one after the duration given.
+pub type RestartBroker = fn(&Paths, &str, Duration) -> Result<()>;
 
 /// How long `start` waits for the broker it started to take its lock.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2530,15 +2531,23 @@ fn adopt_lock(paths: &Paths, lead: &str, file: std::fs::File) -> Option<Lock> {
 /// Stops lead `lead`'s broker once its request in flight is answered, then
 /// starts one from this loopherd's binary; with none running, just starts one.
 /// Requests still queued wait for the new broker. Gives up, leaving the old
-/// one running, after as long as its lead waits on a feed. `exe` is resolved
-/// by the caller up front, since a reinstall during the wait renames over it.
-pub fn restart_broker(paths: &Paths, lead: &str, exe: &Path, sink: &mut dyn Sink) -> Result<()> {
+/// one running, after `within`, or at once when a new one couldn't take on the
+/// lead's environment. Until one succeeds, a restart is [owed](restart_owed).
+/// `exe` is resolved by the caller up front, since a reinstall during the wait
+/// renames over it.
+pub fn restart_broker(
+    paths: &Paths,
+    lead: &str,
+    exe: &Path,
+    within: Duration,
+    sink: &mut dyn Sink,
+) -> Result<()> {
     let path = std::env::var_os("PATH");
     restart_broker_with(
         paths,
         lead,
         &process::ProcFs,
-        FEED_WITHIN,
+        within,
         exe,
         path.as_deref(),
         sink,
@@ -2568,6 +2577,8 @@ fn restart_broker_with(
             restart.display()
         );
     };
+    let owed = owed_file(paths, lead);
+    write_replacing(&owed, "")?;
     let stop = stop_file(paths, lead);
     // A killed restart's leftover, which a broker given its pid would obey.
     let _ = std::fs::remove_file(&stop);
@@ -2576,6 +2587,7 @@ fn restart_broker_with(
     let old = loop {
         if !running(paths, lead) {
             let started = start().with_context(|| format!("start {lead}'s broker"))?;
+            let _ = std::fs::remove_file(&owed);
             sink.out(&format!("started {lead}'s broker: pid {}", started.pid()));
             warn_of_another_binary(paths, lead, started, exe, path, sink);
             return Ok(());
@@ -2596,6 +2608,13 @@ fn restart_broker_with(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    // What a new broker would fail on at once, so the old one isn't stopped for nothing.
+    lead_env(paths, lead).with_context(|| {
+        format!(
+            "{lead}'s broker (pid {old}) is left running, as a new one couldn't start; once that \
+             is fixed, run loopherd broker-restart {lead}"
+        )
+    })?;
     write_replacing(&stop, &old.to_string())?;
     sink.out(&format!(
         "asked {lead}'s broker (pid {old}) to stop once its request in flight is answered"
@@ -2625,8 +2644,12 @@ fn restart_broker_with(
     let started = start();
     let _ = std::fs::remove_file(&stop);
     let new = started.with_context(|| {
-        format!("{lead}'s broker (pid {old}) stopped, but none started in its place")
+        format!(
+            "{lead}'s broker (pid {old}) stopped, but none started in its place, so {lead} has \
+             no broker"
+        )
     })?;
+    let _ = std::fs::remove_file(&owed);
     sink.out(&format!(
         "restarted {lead}'s broker: pid {old} stopped, pid {} serves",
         new.pid()
@@ -3262,6 +3285,25 @@ fn pid_file(paths: &Paths, lead: &str) -> PathBuf {
 /// Locked by `broker-restart` while it runs.
 fn restart_file(paths: &Paths, lead: &str) -> PathBuf {
     dir(paths).join(format!("{lead}.restart"))
+}
+
+/// Marks a restart begun and not yet succeeded, so revive retries it and doctor warns.
+fn owed_file(paths: &Paths, lead: &str) -> PathBuf {
+    dir(paths).join(format!("{lead}.restart-owed"))
+}
+
+/// Whether a restart of `lead`'s broker failed, or is under way, with none succeeding since.
+pub fn restart_owed(paths: &Paths, lead: &str) -> bool {
+    owed_file(paths, lead).exists()
+}
+
+#[cfg(test)]
+pub mod testing {
+    /// Leaves `lead` a restart owed, as one that failed does.
+    pub fn owe_restart(paths: &crate::herd::Paths, lead: &str) {
+        std::fs::create_dir_all(super::dir(paths)).unwrap();
+        super::write_replacing(&super::owed_file(paths, lead), "").unwrap();
+    }
 }
 
 /// Names the pid of the broker `broker-restart` is stopping; in the config
@@ -7924,6 +7966,91 @@ mod tests {
         assert!(running(&world.paths, "lead-h"));
         world.retire("lead-h");
         assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+    }
+
+    #[test]
+    fn a_broker_restart_whose_new_broker_cant_start_leaves_the_old_one_serving_and_owes_it() {
+        let world = World::new();
+        let serving = world.serve(FakeHerdr::new(&[]));
+        std::fs::remove_file(world.paths.herds_dir().join("h.toml")).unwrap();
+
+        let err = restart_broker_with(
+            &world.paths,
+            "lead-h",
+            &lead_h_broker(),
+            Duration::from_secs(10),
+            &std::env::current_exe().unwrap(),
+            None,
+            &mut Kept::default(),
+            &mut || panic!("no new broker starts when it can't take on its lead's environment"),
+        )
+        .unwrap_err();
+
+        let pid = std::process::id();
+        assert!(
+            format!("{err:#}").starts_with(&format!(
+                "lead-h's broker (pid {pid}) is left running, as a new one couldn't start; once \
+                 that is fixed, run loopherd broker-restart lead-h: whether herd h guards merges \
+                 by credentials is unknown: "
+            )),
+            "{err:#}"
+        );
+        assert!(running(&world.paths, "lead-h"));
+        assert!(!stop_file(&world.paths, "lead-h").exists());
+        assert!(restart_owed(&world.paths, "lead-h"));
+        world.retire("lead-h");
+        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+    }
+
+    #[test]
+    fn a_broker_restart_that_stops_the_old_broker_and_starts_none_says_the_lead_has_none() {
+        let world = World::new();
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let err = restart_broker_with(
+            &world.paths,
+            "lead-h",
+            &lead_h_broker(),
+            Duration::from_secs(10),
+            &std::env::current_exe().unwrap(),
+            None,
+            &mut Kept::default(),
+            &mut || spawn(&world.paths, "lead-h", Path::new("/nonexistent/loopherd")),
+        )
+        .unwrap_err();
+
+        let why = format!("{err:#}");
+        let pid = std::process::id();
+        assert!(
+            why.starts_with(&format!(
+                "lead-h's broker (pid {pid}) stopped, but none started in its place, so lead-h \
+                 has no broker: "
+            )),
+            "{why}"
+        );
+        assert!(why.contains("run loopherd broker-restart lead-h"), "{why}");
+        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Stopped);
+        assert!(restart_owed(&world.paths, "lead-h"));
+    }
+
+    #[test]
+    fn a_broker_restart_that_succeeds_pays_off_the_one_owed() {
+        let world = World::new();
+        testing::owe_restart(&world.paths, "lead-h");
+
+        restart_broker_with(
+            &world.paths,
+            "lead-h",
+            &lead_h_broker(),
+            Duration::from_secs(10),
+            &std::env::current_exe().unwrap(),
+            None,
+            &mut Kept::default(),
+            &mut || Ok(Started::Own(4242)),
+        )
+        .unwrap();
+
+        assert!(!restart_owed(&world.paths, "lead-h"));
     }
 
     #[test]

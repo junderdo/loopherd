@@ -1303,6 +1303,16 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
             format!("loopherd revive --name {lead}"),
         ));
     }
+    if crate::broker::restart_owed(paths, lead) {
+        return Some(warning(
+            &name,
+            format!(
+                "a restart of {lead}'s broker failed, so it may serve an older PATH or loopherd \
+                 than its lead's"
+            ),
+            format!("the shepherd runs loopherd broker-restart {lead}"),
+        ));
+    }
     let failed = crate::broker::failed_install(paths, lead)
         .is_some_and(|file| crate::broker::FileId::of(&own.path) == Some(file));
     let moving = || {
@@ -3472,6 +3482,25 @@ mod tests {
             brokers[0].ends_with("fix: the shepherd runs loopherd broker-restart lead-h"),
             "{}",
             brokers[0]
+        );
+    }
+
+    #[test]
+    fn a_broker_whose_restart_failed_is_warned_about_until_one_succeeds() {
+        let mut m = machine(&ALL);
+        let (_held, lock, current) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, current).unwrap();
+        crate::broker::testing::owe_restart(m.paths(), "lead-h");
+
+        let brokers = broker_problems(&m);
+
+        assert_eq!(
+            brokers,
+            [
+                "warning broker lead-h: a restart of lead-h's broker failed, so it may serve an \
+                 older PATH or loopherd than its lead's; fix: the shepherd runs loopherd \
+                 broker-restart lead-h"
+            ]
         );
     }
 

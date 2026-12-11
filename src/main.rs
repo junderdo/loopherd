@@ -1420,13 +1420,13 @@ fn run_revive(
         paths: Paths::from_env()?,
         sandbox: sandbox::probe,
         broker: broker::start,
-        restart_broker: |paths, lead| {
+        restart_broker: |paths, lead, within| {
             let exe = broker::runnable_exe().with_context(|| {
                 format!(
                     "{lead}'s broker can't start; run loopherd revive --name {lead} to try again"
                 )
             })?;
-            broker::restart_broker(paths, lead, &exe, &mut Printed)
+            broker::restart_broker(paths, lead, &exe, within, &mut Printed)
         },
         brokers_only,
         terminate: process::terminate,
@@ -2085,7 +2085,7 @@ fn run_broker_restart(authority: &EmbeddedAuthority, lead: &str) -> Result<i32> 
         why,
         false,
     )?;
-    broker::restart_broker(&paths, lead, &exe, &mut Printed)?;
+    broker::restart_broker(&paths, lead, &exe, broker::FEED_WITHIN, &mut Printed)?;
     Ok(0)
 }
 
