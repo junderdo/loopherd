@@ -11,12 +11,15 @@ use crate::herdr::{
     Agent, AgentStatus, Herdr, NewTab, StartOutcome, WaitOutcome, Workspace, wait_for_shell_prompt,
 };
 use crate::ledger::{AgentRecord, Attended, Ledger, Process, Role};
-use crate::prompt::ensure_submitted;
+use crate::prompt::{Unsubmitted, ensure_submitted};
 use crate::report::member_of_own_pane;
 use crate::template::Template;
 use crate::worktree::{ensure_detached_worktree, ensure_worktree, planned_worktree, worktree_path};
 
 pub const BLOCKED_EXIT: i32 = 3;
+/// A spawned member whose prompt isn't confirmed submitted: it is recorded
+/// and running, so spawning it again would collide on its name.
+pub const UNCONFIRMED_EXIT: i32 = 5;
 
 const SHELL_POLL: Duration = Duration::from_millis(50);
 const SESSION_POLL: Duration = Duration::from_millis(200);
@@ -147,7 +150,40 @@ pub struct Spawned {
     /// marks left behind.
     pub unmarked: Option<String>,
     /// Why its pasted prompt isn't known to be submitted, if it isn't.
-    pub unsubmitted: Option<String>,
+    pub unconfirmed: Option<Unconfirmed>,
+}
+
+/// Why a spawned member's pasted prompt isn't known to be submitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unconfirmed {
+    /// The check ran and the prompt still sits in the input box.
+    Unsubmitted(String),
+    /// herdr failed during the check.
+    Herdr(String),
+}
+
+impl Unconfirmed {
+    fn from_check(err: anyhow::Error) -> Self {
+        match err.downcast_ref::<Unsubmitted>() {
+            Some(unsubmitted) => Self::Unsubmitted(unsubmitted.to_string()),
+            None => Self::Herdr(format!("{err:#}")),
+        }
+    }
+
+    /// Its `key: why` line.
+    fn line(&self) -> String {
+        match self {
+            Self::Unsubmitted(why) => format!("unsubmitted: {why}"),
+            Self::Herdr(why) => format!("herdr error: {why}"),
+        }
+    }
+
+    pub fn why(&self) -> String {
+        match self {
+            Self::Unsubmitted(why) => why.clone(),
+            Self::Herdr(why) => format!("herdr error: {why}"),
+        }
+    }
 }
 
 impl Spawned {
@@ -175,9 +211,9 @@ impl Spawned {
             self.session_id.as_deref().unwrap_or("unknown")
         ));
         lines.extend(self.warnings().iter().map(|w| format!("warning: {w}")));
-        if let Some(why) = &self.unsubmitted {
-            lines.push(format!("unsubmitted: {why}"));
-            return (lines.join("\n"), 1);
+        if let Some(unconfirmed) = &self.unconfirmed {
+            lines.push(unconfirmed.line());
+            return (lines.join("\n"), UNCONFIRMED_EXIT);
         }
         if !self.blocked {
             return (lines.join("\n"), 0);
@@ -276,7 +312,7 @@ pub fn spawn(
                 no_session: None,
                 blocked: true,
                 unmarked,
-                unsubmitted: None,
+                unconfirmed: None,
             });
         }
         Readiness::Ready(agent, no_session) => (agent, no_session),
@@ -291,10 +327,11 @@ pub fn spawn(
     sent?;
     // The member is recorded and running, so a failed check is reported, not
     // returned, letting callers finish their bookkeeping for it.
-    let unsubmitted = prompt.as_ref().and_then(|text| {
+    let unconfirmed = prompt.as_ref().and_then(|text| {
         ensure_submitted(herdr, &req.name, &tab.pane_id, text)
+            .with_context(|| format!("checking {}'s prompt was submitted", req.name))
             .err()
-            .map(|e| format!("{e:#}"))
+            .map(Unconfirmed::from_check)
     });
     Ok(Spawned {
         tab_id: tab.tab_id,
@@ -304,7 +341,7 @@ pub fn spawn(
         no_session,
         blocked: false,
         unmarked,
-        unsubmitted,
+        unconfirmed,
     })
 }
 
@@ -854,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_still_unsubmitted_after_three_more_enters_exits_1_naming_the_member() {
+    fn a_prompt_still_unsubmitted_after_three_more_enters_exits_unconfirmed_naming_the_member() {
         let herdr = herdr();
         herdr.swallow_enters(4);
         let mut ledger = MemLedger::default();
@@ -867,7 +904,7 @@ mod tests {
                 "tab w1:t1\npane w1:p1\nsession session-a\nunsubmitted: a's prompt is still \
                  unsubmitted in its input box after 3 more Enters: press Enter in pane w1:p1"
                     .into(),
-                1
+                UNCONFIRMED_EXIT
             )
         );
         assert_eq!(herdr.prompts().len(), 1);
@@ -877,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dialog_the_prompt_opens_gets_no_enter() {
+    fn a_dialog_the_prompt_opens_gets_no_enter_and_exits_unconfirmed() {
         let herdr = herdr();
         herdr.set_idle_on_prompt();
         herdr.set_screen_on_prompt("w1:p1", "Do you trust this folder?\n❯ 1. Yes\n  2. No\n");
@@ -885,13 +922,39 @@ mod tests {
 
         let spawned = run(&herdr, &mut ledger, &request("a")).unwrap();
 
-        assert!(herdr.submits().is_empty());
-        let (report, code) = spawned.report("a");
-        assert!(
-            report.contains("unsubmitted: a's prompt isn't confirmed submitted"),
-            "{report}"
+        assert_eq!(
+            spawned.report("a"),
+            (
+                "tab w1:t1\npane w1:p1\nsession session-a\nunsubmitted: a's prompt isn't \
+                 confirmed submitted, and its input box doesn't show the prompt to press Enter \
+                 on: check pane w1:p1"
+                    .into(),
+                UNCONFIRMED_EXIT
+            )
         );
-        assert_eq!(code, 1);
+        assert!(herdr.submits().is_empty());
+    }
+
+    #[test]
+    fn a_herdr_error_checking_the_prompt_is_a_herdr_failure_not_unsubmitted() {
+        let mut herdr = herdr();
+        herdr.swallow_enters(1);
+        herdr.fail_visible_text = true;
+        let mut ledger = MemLedger::default();
+
+        let spawned = run(&herdr, &mut ledger, &request("a")).unwrap();
+
+        assert_eq!(
+            spawned.report("a"),
+            (
+                "tab w1:t1\npane w1:p1\nsession session-a\nherdr error: checking a's prompt was \
+                 submitted: read a's pane w1:p1 for its prompt: pane read refused"
+                    .into(),
+                UNCONFIRMED_EXIT
+            )
+        );
+        assert_eq!(herdr.tabs().len(), 1);
+        assert!(ledger.0["a"].prompt_sent);
     }
 
     #[test]

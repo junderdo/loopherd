@@ -35,11 +35,7 @@ pub fn ensure_submitted(herdr: &dyn Herdr, name: &str, pane: &str, text: &str) -
         if input_box_holds(&screen, text) {
             seen_holding = true;
             if check == RESUBMITS {
-                bail!(
-                    "{name}'s prompt is still unsubmitted in its input box after {enters} more \
-                     Enter{}: press Enter in pane {pane}",
-                    if enters == 1 { "" } else { "s" }
-                );
+                return Err(unsubmitted(name, pane, Some(enters)));
             }
             herdr
                 .submit(name)
@@ -49,11 +45,49 @@ pub fn ensure_submitted(herdr: &dyn Herdr, name: &str, pane: &str, text: &str) -
             return Ok(());
         }
     }
-    bail!(
-        "{name}'s prompt isn't confirmed submitted, and its input box doesn't show the prompt \
-         to press Enter on: check pane {pane}"
-    )
+    Err(unsubmitted(name, pane, None))
 }
+
+fn unsubmitted(name: &str, pane: &str, enters_in_box: Option<usize>) -> anyhow::Error {
+    Unsubmitted {
+        name: name.to_string(),
+        pane: pane.to_string(),
+        enters_in_box,
+    }
+    .into()
+}
+
+/// [`ensure_submitted`]'s error when the check ran but didn't confirm the
+/// prompt, as against herdr failing during it.
+#[derive(Debug)]
+pub struct Unsubmitted {
+    name: String,
+    pane: String,
+    /// The Enters pressed, when the box still holds the prompt; `None` when
+    /// the box doesn't show it, so no more Enters were pressed.
+    enters_in_box: Option<usize>,
+}
+
+impl std::fmt::Display for Unsubmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Unsubmitted { name, pane, .. } = self;
+        match self.enters_in_box {
+            Some(enters) => write!(
+                f,
+                "{name}'s prompt is still unsubmitted in its input box after {enters} more \
+                 Enter{}: press Enter in pane {pane}",
+                if enters == 1 { "" } else { "s" }
+            ),
+            None => write!(
+                f,
+                "{name}'s prompt isn't confirmed submitted, and its input box doesn't show the \
+                 prompt to press Enter on: check pane {pane}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Unsubmitted {}
 
 /// Whether `text`, whose `herdr agent prompt` call failed, reached `name`
 /// anyway: a failed call doesn't prove nothing was typed. It did when the
