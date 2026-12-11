@@ -56,11 +56,8 @@ pub fn delivered(herdr: &dyn Herdr, name: &str, pane: &str, text: &str) -> bool 
 }
 
 fn taken(herdr: &dyn Herdr, name: &str, pane: &str) -> Result<bool> {
-    let started = [
-        AgentStatus::Working,
-        AgentStatus::Blocked,
-        AgentStatus::Done,
-    ];
+    // Not Done: a member already done before the prompt would read as having taken it.
+    let started = [AgentStatus::Working, AgentStatus::Blocked];
     let outcome = herdr
         .wait(name, &started, TAKEN_TIMEOUT)
         .with_context(|| format!("wait for {name} to take its prompt"))?;
@@ -312,6 +309,26 @@ mod tests {
         prompt(&herdr, &mut ledger, "a", true, &no_lead()).unwrap();
         assert_eq!(herdr.prompts(), vec![("a".into(), "start work".into())]);
         assert!(ledger.0["a"].prompt_sent);
+    }
+
+    #[test]
+    fn force_on_a_done_member_doesnt_take_its_old_done_as_the_prompt_taken() {
+        let herdr = FakeHerdr::new(&[]).with_agent("a");
+        herdr.set_status("a", AgentStatus::Done);
+        herdr.swallow_enters(4);
+        let mut ledger = ledger_with(AgentRecord {
+            prompt_sent: true,
+            ..record("a")
+        });
+
+        let err = prompt(&herdr, &mut ledger, "a", true, &no_lead()).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "a's prompt is still unsubmitted in its input box after 3 more Enters: \
+             press Enter in pane w9:p9"
+        );
+        assert_eq!(herdr.submits().len(), 3);
     }
 
     #[test]
