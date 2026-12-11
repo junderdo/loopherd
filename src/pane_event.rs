@@ -202,7 +202,7 @@ fn record(mailboxes: &Mailboxes, name: &str, now: SystemTime, at_start: bool) ->
     let marks = mailboxes.marks();
     // The hook notes under this lock too, so a note lands wholly before or after the sighting.
     let noted = marks.hold(name, BLOCK_REASON, crate::lock::BRIEF)?;
-    let note = noted.read()?;
+    let note = noted.read().ok().flatten();
     let marked = marks.create_new(name, BLOCK_RECORDED)?;
     // Recording a block takes its note, so a note beside the mark is a later request's.
     let after_ended = !marked && at_start && note.is_some();
@@ -213,9 +213,9 @@ fn record(mailboxes: &Mailboxes, name: &str, now: SystemTime, at_start: bool) ->
         // The notify mark is the ended block's too, and would stop this one's notification.
         marks.remove(name, "blocked")?;
     }
-    noted.remove()?;
     let reason = note.as_deref().and_then(|note| fresh_reason(note, now));
-    if let Err(e) = mailboxes.append(name, &Entry::new(now, Body::Blocked { reason })) {
+    let entry = Entry::new(now, Body::Blocked { reason });
+    if let Err(e) = noted.remove().and_then(|()| mailboxes.append(name, &entry)) {
         // Unrecorded, the next blocked event or poll records it again.
         if let Some(note) = &note {
             let _ = noted.write(note);
@@ -805,6 +805,32 @@ mod tests {
             reason_now(dir.path()).as_deref(),
             Some("permission: Bash rm x")
         );
+    }
+
+    #[test]
+    fn an_unreadable_note_is_recorded_as_a_block_with_no_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        fs::write(dir.path().join("lh-1.block-reason"), [0xff, 0xfe, 0x00]).unwrap();
+
+        assert!(record_blocked(&mailboxes, "lh-1", SystemTime::now()).unwrap());
+
+        assert_eq!(kinds(dir.path()), [r#""blocked""#]);
+        assert_eq!(reason_now(dir.path()), None);
+    }
+
+    #[test]
+    fn a_block_whose_note_could_not_be_removed_is_recorded_by_the_next_sighting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let note = dir.path().join("lh-1.block-reason");
+        fs::create_dir(&note).unwrap();
+        assert!(record_blocked(&mailboxes, "lh-1", SystemTime::now()).is_err());
+        fs::remove_dir(&note).unwrap();
+
+        assert!(record_blocked(&mailboxes, "lh-1", SystemTime::now()).unwrap());
+
+        assert_eq!(kinds(dir.path()), [r#""blocked""#]);
     }
 
     #[test]
