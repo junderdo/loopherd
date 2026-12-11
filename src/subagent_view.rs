@@ -92,9 +92,10 @@ pub fn input_box_empty(screen: &str) -> bool {
     typed.next().is_some_and(|first| first == &"❯") && typed.all(|line| line.is_empty())
 }
 
-/// Whether Claude's input box on `screen` starts with typed text that begins
-/// `text`; a dialog's selected `❯ 1. Yes` line never does.
-pub fn input_box_starts(screen: &str, text: &str) -> bool {
+/// Whether Claude's input box on `screen` holds `text` sent but not yet
+/// submitted: typed text that begins it, or Claude's `[Pasted text` marker.
+/// A placeholder, a prompt suggestion or a dialog's `❯ 1. Yes` never does.
+pub fn input_box_holds(screen: &str, text: &str) -> bool {
     let lines: Vec<&str> = screen.lines().map(unboxed).collect();
     let Some((prompt, _)) = prompt_box(&lines) else {
         return false;
@@ -103,7 +104,7 @@ pub fn input_box_starts(screen: &str, text: &str) -> bool {
         return false;
     };
     let typed = first.trim();
-    !typed.is_empty() && text.starts_with(typed)
+    !typed.is_empty() && (text.trim_start().starts_with(typed) || typed.starts_with("[Pasted text"))
 }
 
 /// Claude's live prompt box (between the last two rules) and the footer
@@ -186,6 +187,20 @@ mod tests {
         assert!(!input_box_empty(&second_line));
         assert!(!input_box_empty(SUBAGENT_PROMPT));
         assert!(!input_box_empty("● Working…\n"));
+    }
+
+    #[test]
+    fn an_input_box_holds_a_prefix_of_the_text_or_a_paste_marker_only() {
+        let typed = |line: &str| MAIN_VIEW.replace("❯ \n", &format!("❯ {line}\n"));
+        let text = "start work on LH-1";
+        assert!(input_box_holds(&typed("start work"), text));
+        assert!(input_box_holds(&typed("[Pasted text #1 +40 lines]"), text));
+        assert!(input_box_holds(&typed("start work"), "  start work"));
+
+        assert!(!input_box_holds(MAIN_VIEW, text));
+        assert!(!input_box_holds(&typed("Try \"fix lint errors\""), text));
+        assert!(!input_box_holds(&typed("1. Yes"), text));
+        assert!(!input_box_holds("● Working…\n", text));
     }
 
     #[test]

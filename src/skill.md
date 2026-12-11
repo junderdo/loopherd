@@ -1021,6 +1021,9 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
 - Claude's workspace trust dialog can stop a spawn into a new path
   (`prompt_sent: false`, exit 3). The human clicks through; then `loopherd
   prompt <name>`.
+- A spawn, `add` or `lead` whose prompt is pasted but not confirmed submitted
+  exits 5 with an `unsubmitted:` or `herdr error:` line. The member is
+  running: press Enter in its pane, don't spawn it again.
 - Claude Code's auto-mode classifier blocks `retire --close` unless the
   repo's `.claude/settings.local.json` allows it.
 - The ledger stores absolute paths: moving a repo means editing

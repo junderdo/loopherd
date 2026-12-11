@@ -121,8 +121,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Start a named Claude agent in a new herdr tab and record it in the ledger.
+    /// Exits 3 when it's blocked at startup, and 5 when it's running but its
+    /// prompt isn't confirmed submitted, so spawning it again would collide.
     Spawn(SpawnArgs),
-    /// Spawn a herd member from a template in the herd's file.
+    /// Spawn a herd member from a template in the herd's file. Exits 3 and 5
+    /// as spawn does.
     Add(AddArgs),
     /// Write a herd for the repo around the current directory: its herd file
     /// and lead prompt, plus any missing GitHub issue labels, and, uncommitted,
@@ -197,7 +200,7 @@ enum Command {
     /// lead's token, which GitHub makes only in the web UI. Safe to re-run.
     MergeGuard { herd: String },
     /// Start the herd's lead member, lead-<herd>, from its herd file's [lead] table,
-    /// in a detached worktree of the same name.
+    /// in a detached worktree of the same name. Exits 3 and 5 as spawn does.
     Lead(LeadArgs),
     /// Retire members whose template's done check exits 0, then fill the herd's
     /// free slots with members, one per task its queue's source prints.
@@ -1420,13 +1423,13 @@ fn run_revive(
         paths: Paths::from_env()?,
         sandbox: sandbox::probe,
         broker: broker::start,
-        restart_broker: |paths, lead| {
+        restart_broker: |paths, lead, within| {
             let exe = broker::runnable_exe().with_context(|| {
                 format!(
                     "{lead}'s broker can't start; run loopherd revive --name {lead} to try again"
                 )
             })?;
-            broker::restart_broker(paths, lead, &exe, &mut Printed)
+            broker::restart_broker(paths, lead, &exe, within, &mut Printed)
         },
         brokers_only,
         terminate: process::terminate,
@@ -2085,7 +2088,7 @@ fn run_broker_restart(authority: &EmbeddedAuthority, lead: &str) -> Result<i32> 
         why,
         false,
     )?;
-    broker::restart_broker(&paths, lead, &exe, &mut Printed)?;
+    broker::restart_broker(&paths, lead, &exe, broker::FEED_WITHIN, &mut Printed)?;
     Ok(0)
 }
 
