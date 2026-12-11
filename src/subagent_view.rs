@@ -104,7 +104,7 @@ pub fn input_box_holds(screen: &str, text: &str) -> bool {
         return false;
     };
     let typed = first.trim();
-    !typed.is_empty() && (text.starts_with(typed) || typed.starts_with("[Pasted text"))
+    !typed.is_empty() && (text.trim_start().starts_with(typed) || typed.starts_with("[Pasted text"))
 }
 
 /// Claude's live prompt box (between the last two rules) and the footer
@@ -195,6 +195,7 @@ mod tests {
         let text = "start work on LH-1";
         assert!(input_box_holds(&typed("start work"), text));
         assert!(input_box_holds(&typed("[Pasted text #1 +40 lines]"), text));
+        assert!(input_box_holds(&typed("start work"), "  start work"));
 
         assert!(!input_box_holds(MAIN_VIEW, text));
         assert!(!input_box_holds(&typed("Try \"fix lint errors\""), text));

@@ -318,6 +318,23 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_dropped_entirely_isnt_taken_for_an_empty_box() {
+        let herdr = FakeHerdr::new(&[]).with_agent("a");
+        herdr.set_idle_on_prompt();
+        herdr.set_screen("w9:p9", MAIN_VIEW);
+        let mut ledger = ledger_with(record("a"));
+
+        let err = prompt(&herdr, &mut ledger, "a", false, &no_lead()).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("isn't confirmed submitted"),
+            "{err:#}"
+        );
+        assert!(herdr.submits().is_empty());
+        assert!(ledger.0["a"].prompt_sent);
+    }
+
+    #[test]
     fn a_box_emptied_after_holding_the_prompt_counts_as_taken() {
         let herdr = FakeHerdr::new(&[]).with_agent("a");
         herdr.set_idle_on_prompt();
