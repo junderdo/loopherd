@@ -32,11 +32,33 @@ pub fn ensure_submitted(herdr: &dyn Herdr, name: &str, pane: &str) -> Result<()>
     if taken(herdr, name, pane)? {
         return Ok(());
     }
-    bail!(
-        "{name}'s prompt is still unsubmitted in its input box after {RESUBMITS} more Enters: \
-         press Enter in pane {pane}"
-    )
+    Err(Unsubmitted {
+        name: name.to_string(),
+        pane: pane.to_string(),
+    }
+    .into())
 }
+
+/// [`ensure_submitted`]'s error when the check ran but the prompt still sits
+/// in the box, as against herdr failing during it.
+#[derive(Debug)]
+pub struct Unsubmitted {
+    name: String,
+    pane: String,
+}
+
+impl std::fmt::Display for Unsubmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}'s prompt is still unsubmitted in its input box after {RESUBMITS} more Enters: \
+             press Enter in pane {}",
+            self.name, self.pane
+        )
+    }
+}
+
+impl std::error::Error for Unsubmitted {}
 
 /// Whether `text`, whose `herdr agent prompt` call failed, reached `name`
 /// anyway: a failed call doesn't prove nothing was typed. It did when the
