@@ -49,6 +49,11 @@ impl Handoffs for FileHandoffs {
         set_aside(&self.state, name, handoff)
     }
 
+    fn restore(&self, prev: &Path, handoff: &Path) -> Result<()> {
+        fs::rename(prev, handoff)
+            .with_context(|| format!("move {} to {}", prev.display(), handoff.display()))
+    }
+
     fn stored(&self, name: &str) -> Result<Vec<Stored>> {
         let mut stored = vec![];
         for file in files(&self.state, name) {

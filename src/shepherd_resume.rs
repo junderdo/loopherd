@@ -269,7 +269,7 @@ impl ShepherdRecord for FileShepherd {
     }
 
     fn undo_resume(&self, resume: NewResume) -> Result<()> {
-        resume.undo(&self.state)
+        resume.undo(&self.state, &self.handoffs)
     }
 }
 
@@ -332,11 +332,9 @@ pub struct NewResume {
 
 impl NewResume {
     /// Moves the handoff back from where it was set aside and unmarks the record.
-    fn undo(self, state: &Path) -> Result<()> {
+    fn undo(self, state: &Path, handoffs: &dyn Handoffs) -> Result<()> {
         let _lock = lock(state)?;
-        let (handoff, read) = (self.handoff, self.read);
-        fs::rename(&read, &handoff)
-            .with_context(|| format!("move {} to {}", read.display(), handoff.display()))?;
+        handoffs.restore(&self.read, &self.handoff)?;
         match last_record(state) {
             Some(mut record) => {
                 record.used = false;
@@ -499,6 +497,32 @@ mod tests {
 
     fn saved(state: &Path) -> Value {
         serde_json::from_str(&fs::read_to_string(record_path(state)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn undoing_a_new_resume_gives_the_handoff_back_in_either_layout() {
+        for flat in [false, true] {
+            let state = handed_off("2026-11-18T10:05:00Z");
+            let handoffs = state.path().join("handoffs");
+            let handoff = match flat {
+                true => handoffs.join("shepherd.md"),
+                false => handoffs.join("shepherd/handoff.md"),
+            };
+            fs::rename(handoff_path(state.path()), &handoff).unwrap();
+            let shepherd = FileShepherd::new(state.path());
+
+            let resume = shepherd
+                .new_resume(Some(Path::new("/run/herdr.sock")))
+                .unwrap()
+                .unwrap();
+            assert!(!handoff.exists(), "flat: {flat}");
+            shepherd.undo_resume(resume).unwrap();
+
+            assert_eq!(fs::read_to_string(&handoff).unwrap(), "## State\n");
+            assert!(!handoffs.join("shepherd/prev.md").exists(), "flat: {flat}");
+            assert_eq!(shepherd.handoffs.find(context::SHEPHERD), Some(handoff));
+            assert_eq!(saved(state.path())["used"], false);
+        }
     }
 
     #[test]
