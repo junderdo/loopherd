@@ -585,8 +585,8 @@ impl Rerun<'_> {
     }
 
     /// Shows each edit's diff and, on a yes on a terminal or off one, makes
-    /// them: new files, then the checked herd file, undoing the new files if
-    /// it is refused, then the files it changes.
+    /// them all or none: refuses if any file no longer reads as its `was`,
+    /// and undoes the written ones if a later write fails.
     fn offer(&mut self, edits: Vec<Edit>) -> Result<bool> {
         let mut shown = String::new();
         for edit in &edits {
@@ -605,45 +605,87 @@ impl Rerun<'_> {
         if self.ask.terminal && !self.ask.yes("Apply?", "", None, true)? {
             return Ok(false);
         }
-        let (new, changed): (Vec<_>, Vec<_>) = edits
-            .into_iter()
-            .partition(|edit| edit.was.is_empty() && edit.path != self.herd_file);
-        let mut written: Vec<&Path> = vec![];
-        let undo = |written: &[&Path]| {
-            for file in written {
-                let _ = self.paths.definitions.remove_prompt(file);
+        for edit in &edits {
+            if !self.reads_as_was(edit) {
+                bail!(
+                    "{} changed while init asked; run it again",
+                    edit.path.display()
+                );
             }
-        };
-        for edit in &new {
-            let file = prompt_file(&edit.path);
-            if let Err(e) = self.paths.definitions.create_prompt(file, &edit.now) {
-                undo(&written);
-                return Err(e);
-            }
-            written.push(file);
         }
+        let (new, changed): (Vec<_>, Vec<_>) =
+            edits.into_iter().partition(|edit| self.is_new(edit));
         let (herd_edits, prompts): (Vec<_>, Vec<_>) = changed
             .into_iter()
             .partition(|edit| edit.path == self.herd_file);
-        for edit in herd_edits {
-            if let Err(e) = herd::rewrite(self.paths, self.name, &edit.was, &edit.now) {
-                undo(&written);
+        let mut written: Vec<&Edit> = vec![];
+        for edit in new.iter().chain(&herd_edits).chain(&prompts) {
+            if let Err(e) = self.write(edit) {
+                for done in written.iter().rev() {
+                    self.undo(done);
+                }
                 return Err(e);
             }
-        }
-        for edit in prompts {
-            let Edit { path, was, now } = edit;
-            self.paths.definitions.update_prompt(
-                prompt_file(&path),
-                Box::new(move |original, path| {
-                    if original != was {
-                        bail!("{} changed while init asked; run it again", path.display());
-                    }
-                    Ok(Some(now))
-                }),
-            )?;
+            written.push(edit);
         }
         Ok(true)
+    }
+
+    /// A prompt file init adds, rather than one it changes.
+    fn is_new(&self, edit: &Edit) -> bool {
+        edit.was.is_empty() && edit.path != self.herd_file
+    }
+
+    fn reads_as_was(&self, edit: &Edit) -> bool {
+        let file = prompt_file(&edit.path);
+        if self.is_new(edit) {
+            return !self.paths.definitions.has_prompt(file);
+        }
+        let actual = match edit.path == self.herd_file {
+            true => self.paths.definitions.read(self.name).ok(),
+            false => self.paths.definitions.read_prompt(file).ok(),
+        };
+        actual.as_deref() == Some(edit.was.as_str())
+    }
+
+    fn write(&self, edit: &Edit) -> Result<()> {
+        let file = prompt_file(&edit.path);
+        if self.is_new(edit) {
+            return self.paths.definitions.create_prompt(file, &edit.now);
+        }
+        if edit.path == self.herd_file {
+            return herd::rewrite(self.paths, self.name, &edit.was, &edit.now);
+        }
+        let (was, now) = (edit.was.clone(), edit.now.clone());
+        self.paths.definitions.update_prompt(
+            file,
+            Box::new(move |original, path| {
+                if original != was {
+                    bail!("{} changed while init asked; run it again", path.display());
+                }
+                Ok(Some(now))
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// Puts back what [`write`](Self::write) made of `edit`, unless the file
+    /// has changed since; best effort, as the write's own error is reported.
+    fn undo(&self, edit: &Edit) {
+        let file = prompt_file(&edit.path);
+        if self.is_new(edit) {
+            let _ = self.paths.definitions.remove_prompt(file);
+            return;
+        }
+        // The herd file is written in its own line ending.
+        let now = LineEnding::of(&edit.was).apply(&edit.now);
+        let was = edit.was.clone();
+        let restore: crate::authority::Change<'_> =
+            Box::new(move |original, _| Ok((original == now).then_some(was)));
+        let _ = match edit.path == self.herd_file {
+            true => self.paths.definitions.update(self.name, restore),
+            false => self.paths.definitions.update_prompt(file, restore),
+        };
     }
 
     fn update(&mut self, change: impl FnOnce(&mut Herd)) {
@@ -770,6 +812,106 @@ mod tests {
             "--squash"
         );
         assert_eq!(method(""), "--squash");
+    }
+
+    const HERD: &str = r#"repo = "/src/repo"
+
+[queue]
+template = "card"
+source = "scripts/trello ready"
+max = 2
+
+[template.card]
+params = ["key"]
+prompt = "work {key}"
+"#;
+
+    fn herd_with_lead(lead: &str) -> (tempfile::TempDir, Paths) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir(paths.herds_dir()).unwrap();
+        std::fs::write(paths.herds_dir().join("h.toml"), HERD).unwrap();
+        std::fs::write(paths.herds_dir().join("h-lead.md"), lead).unwrap();
+        (dir, paths)
+    }
+
+    fn offer(paths: &Paths, edits: Vec<Edit>) -> Result<bool> {
+        let herd_file = paths.herds_dir().join("h.toml");
+        let mut run = Rerun {
+            paths,
+            name: "h",
+            ask: &ask::Asker { terminal: false },
+            herd_file: &herd_file,
+            base: None,
+            checks_as_init_writes: false,
+            steps: vec![],
+        };
+        run.offer(edits)
+    }
+
+    #[test]
+    fn a_prompt_changed_since_it_was_read_leaves_the_herd_file_unchanged() {
+        let (_dir, paths) = herd_with_lead("on main, edited by hand\n");
+        let edits = vec![
+            Edit {
+                path: paths.herds_dir().join("h.toml"),
+                was: HERD.into(),
+                now: HERD.replace("max = 2", "max = 3"),
+            },
+            Edit {
+                path: paths.herds_dir().join("h-lead.md"),
+                was: "on main\n".into(),
+                now: "on trunk\n".into(),
+            },
+        ];
+
+        let err = offer(&paths, edits).unwrap_err().to_string();
+
+        assert!(err.contains("changed while init asked"), "{err}");
+        let read = |file: &str| std::fs::read_to_string(paths.herds_dir().join(file)).unwrap();
+        assert_eq!(read("h.toml"), HERD);
+        assert_eq!(read("h-lead.md"), "on main, edited by hand\n");
+    }
+
+    #[test]
+    fn a_prompt_that_cant_be_written_undoes_the_herd_file_and_new_prompts() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, paths) = herd_with_lead("");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("lead.md"), "on main\n").unwrap();
+        let lead = paths.herds_dir().join("h-lead.md");
+        std::fs::remove_file(&lead).unwrap();
+        std::os::unix::fs::symlink(locked.join("lead.md"), &lead).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let edits = vec![
+            Edit {
+                path: paths.herds_dir().join("h-grill.md"),
+                was: String::new(),
+                now: "grill on trunk\n".into(),
+            },
+            Edit {
+                path: paths.herds_dir().join("h.toml"),
+                was: HERD.into(),
+                now: HERD.replace("max = 2", "max = 3"),
+            },
+            Edit {
+                path: lead.clone(),
+                was: "on main\n".into(),
+                now: "on trunk\n".into(),
+            },
+        ];
+
+        let result = offer(&paths, edits);
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(paths.herds_dir().join("h.toml")).unwrap(),
+            HERD
+        );
+        assert_eq!(std::fs::read_to_string(&lead).unwrap(), "on main\n");
+        assert!(!paths.herds_dir().join("h-grill.md").exists());
     }
 
     #[test]
