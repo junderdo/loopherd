@@ -411,12 +411,7 @@ impl Marks<'_> {
 
     /// The mark's text, or `None` when there is no mark.
     pub fn read(&self, member: &str, kind: &str) -> Result<Option<String>> {
-        let path = self.path(member, kind);
-        match fs::read_to_string(&path) {
-            Ok(text) => Ok(Some(text)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-        }
+        read_regular(&self.path(member, kind))
     }
 
     /// Replaces the mark's text whole, so a writer killed midway leaves the
@@ -487,15 +482,13 @@ impl Marks<'_> {
         Ok(names)
     }
 
-    /// Appends `text`, making the mark if there is none.
+    /// Appends `text`, making the mark if there is none. Refuses what
+    /// [`Held`]'s writes refuse.
     pub fn append(&self, member: &str, kind: &str, text: &str) -> Result<()> {
         self.create_dir()?;
         let path = self.path(member, kind);
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut file| file.write_all(text.as_bytes()))
+        open_plain(&path, OpenOptions::new().create(true).append(true))?
+            .write_all(text.as_bytes())
             .with_context(|| format!("write {}", path.display()))
     }
 
@@ -532,9 +525,10 @@ impl Marks<'_> {
     }
 }
 
-/// A mark whose lock is held until this drops. Its writes refuse a link or
-/// anything but a plain file planted in their path, as a lead that can write
-/// the mailboxes directory could plant for an unsandboxed broker to write through.
+/// A mark whose lock is held until this drops. Its reads and writes refuse a
+/// link or anything but a plain file planted in their path, as a lead that can
+/// write the mailboxes directory could plant for an unsandboxed broker to write
+/// through, or a FIFO to block it.
 pub struct Held {
     path: PathBuf,
     new: PathBuf,
@@ -544,11 +538,7 @@ pub struct Held {
 impl Held {
     /// The mark's text, or `None` when there is no mark.
     pub fn read(&self) -> Result<Option<String>> {
-        match fs::read_to_string(&self.path) {
-            Ok(text) => Ok(Some(text)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("read {}", self.path.display())),
-        }
+        read_regular(&self.path)
     }
 
     /// Replaces the text whole, so a writer killed midway leaves the old text.
@@ -576,14 +566,36 @@ impl Held {
     }
 }
 
-/// Opens or creates `path` to write, refusing a symlink, a FIFO, a hard
-/// link or anything else but a plain file.
+/// Opens or creates `path` to write, refusing what [`open_plain`] refuses.
 fn open_regular(path: &Path) -> Result<fs::File> {
+    open_plain(
+        path,
+        OpenOptions::new().write(true).create(true).truncate(false),
+    )
+}
+
+/// `path`'s text, or `None` when there is none, refusing what [`open_plain`] refuses.
+fn read_regular(path: &Path) -> Result<Option<String>> {
+    let mut file = match open_plain(path, OpenOptions::new().read(true)) {
+        Err(e)
+            if e.downcast_ref::<std::io::Error>().map(std::io::Error::kind)
+                == Some(ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        file => file?,
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(Some(text))
+}
+
+/// Opens `path` with `options`, refusing a symlink, a FIFO, a hard link or
+/// anything else but a plain file, without blocking on a FIFO.
+fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
+    let file = options
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
@@ -2335,6 +2347,76 @@ mod tests {
         assert_eq!(
             since_handoff(dir.path(), "lh-1").unwrap(),
             SinceHandoff::NotStopped
+        );
+    }
+
+    #[test]
+    fn a_mark_append_refuses_a_symlink_and_writes_nothing_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        fs::write(&target, "the human's settings").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("watch-lead.fired")).unwrap();
+
+        let err = Mailboxes::at(dir.path())
+            .marks()
+            .append("watch-lead", "fired", "resumed\n")
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("watch-lead.fired"), "{err:#}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
+    }
+
+    #[test]
+    fn a_mark_append_refuses_a_hard_link_and_leaves_it_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        fs::write(&target, "the human's settings").unwrap();
+        fs::hard_link(&target, dir.path().join("watch-lead.fired")).unwrap();
+
+        let err = Mailboxes::at(dir.path())
+            .marks()
+            .append("watch-lead", "fired", "resumed\n")
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
+    }
+
+    #[test]
+    fn a_mark_append_refuses_a_fifo_without_blocking() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch-lead.fired");
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo on a path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // A reader, so opening the FIFO for writing would succeed and only the check refuses it.
+        let _reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+
+        let err = Mailboxes::at(dir.path())
+            .marks()
+            .append("watch-lead", "fired", "resumed\n")
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
+    }
+
+    #[test]
+    fn a_mark_append_adds_to_the_text_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = Mailboxes::at(dir.path());
+        let marks = marks.marks();
+
+        marks.append("watch-lead", "fired", "one\n").unwrap();
+        marks.append("watch-lead", "fired", "two\n").unwrap();
+
+        assert_eq!(
+            marks.read("watch-lead", "fired").unwrap().as_deref(),
+            Some("one\ntwo\n")
         );
     }
 
