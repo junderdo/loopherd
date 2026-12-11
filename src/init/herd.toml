@@ -2,7 +2,7 @@
 # Written by `loopherd init`; yours to edit. loopherd changes it only on a yes to `loopherd herd upgrade`.
 repo = @REPO@
 args = ["--permission-mode", "auto"]
-
+@DECLINED@
 [queue]
 @QUEUE_TEMPLATE@
 @SOURCE@
