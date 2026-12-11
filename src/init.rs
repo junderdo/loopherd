@@ -336,10 +336,18 @@ impl MergeMethod {
 }
 
 /// The method `slug` allows when it allows only squash or only merge commits;
-/// else, both allowed or unreadable (no `token` included), the human's pick,
-/// squash by default, which off a terminal is noted on stderr.
-fn merge_method(slug: &str, token: Option<&str>, ask: &ask::Asker) -> Result<MergeMethod> {
+/// else, both allowed or unreadable (`token` the error getting one), the
+/// human's pick, squash by default, which off a terminal is noted on stderr.
+fn merge_method(
+    slug: &str,
+    token: std::result::Result<&str, &str>,
+    ask: &ask::Asker,
+) -> Result<MergeMethod> {
     let unreadable = format!("init can't read which merge methods {slug} allows");
+    let with_first_line = |error: &str| match error.lines().map(str::trim).find(|l| !l.is_empty()) {
+        Some(first) => format!("{unreadable}: {first}"),
+        None => format!("{unreadable}."),
+    };
     let args = [
         "repo",
         "view",
@@ -350,7 +358,7 @@ fn merge_method(slug: &str, token: Option<&str>, ask: &ask::Asker) -> Result<Mer
         "[.squashMergeAllowed, .mergeCommitAllowed] | map(tostring) | join(\" \")",
     ];
     let why = match token.map(|token| gh_output(Some(token), &args)) {
-        Some(Ok(output)) if output.status.success() => {
+        Ok(Ok(output)) if output.status.success() => {
             match String::from_utf8_lossy(&output.stdout).trim() {
                 "true false" => return Ok(MergeMethod::Squash),
                 "false true" => return Ok(MergeMethod::Merge),
@@ -358,15 +366,9 @@ fn merge_method(slug: &str, token: Option<&str>, ask: &ask::Asker) -> Result<Mer
                 _ => format!("{unreadable}."),
             }
         }
-        Some(Ok(output)) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            match stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
-                Some(first) => format!("{unreadable}: {first}"),
-                None => format!("{unreadable}."),
-            }
-        }
-        Some(Err(err)) => format!("{unreadable}: {err}"),
-        None => format!("{unreadable}."),
+        Ok(Ok(output)) => with_first_line(&String::from_utf8_lossy(&output.stderr)),
+        Ok(Err(err)) => with_first_line(&err.to_string()),
+        Err(token_error) => with_first_line(token_error),
     };
     if !ask.terminal {
         eprintln!("{why} Off a terminal, the lead's merge line takes --squash.");
@@ -815,7 +817,7 @@ fn settle(
         parse_branch,
     )?;
     let merge_method = match (&github, lead) {
-        (Some(github), true) => merge_method(&github.slug, Some(&github.token), ask)?,
+        (Some(github), true) => merge_method(&github.slug, Ok(&github.token), ask)?,
         _ => MergeMethod::Squash,
     };
     let groom_name_fits = crate::spawn::validate_name(&format!("groom-{name}")).is_ok();

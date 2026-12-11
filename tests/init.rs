@@ -9845,7 +9845,11 @@ fn on_a_terminal_a_rerun_adding_a_lead_asks_for_the_merge_method_when_gh_has_no_
 
     assert_ok(&out);
     let shown = text(&out.stdout);
-    assert!(shown.contains("can't read which merge methods"), "{shown}");
+    assert!(
+        shown.contains("can't read which merge methods acme/widgets allows: ")
+            && shown.contains("no oauth token found for acme"),
+        "{shown}"
+    );
     let line = lead_merge_line(&fixture);
     assert!(
         line.contains("acme/widgets --merge --match-head-commit"),
