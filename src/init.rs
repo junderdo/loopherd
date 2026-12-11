@@ -1689,8 +1689,14 @@ pub fn tracker_is_local(repo: &Path) -> Option<bool> {
 }
 
 /// `template` as init would write it now for the existing `herd`, rendered as
-/// `init --diff` renders over the herd's files.
-pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTemplate> {
+/// `init --diff` renders over the herd's files; `branch`, when given, replaces
+/// the default branch init would find.
+pub fn template(
+    paths: &Paths,
+    herd: &str,
+    template: &str,
+    branch: Option<&str>,
+) -> Result<herd::NewTemplate> {
     let with = match template {
         "grill" => vec![],
         "groom" => vec![Template::Groom],
@@ -1728,6 +1734,9 @@ pub fn template(paths: &Paths, herd: &str, template: &str) -> Result<herd::NewTe
             Err(e) => e,
         }
     })?;
+    if let Some(branch) = branch {
+        herd.branch = branch.to_string();
+    }
     match template {
         "wayfinding" => return routed(paths, &mut herd, Template::Wayfinding),
         "grill-batch" => return routed(paths, &mut herd, Template::GrillBatch),
