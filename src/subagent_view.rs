@@ -92,6 +92,20 @@ pub fn input_box_empty(screen: &str) -> bool {
     typed.next().is_some_and(|first| first == &"❯") && typed.all(|line| line.is_empty())
 }
 
+/// Whether Claude's input box on `screen` starts with typed text that begins
+/// `text`; a dialog's selected `❯ 1. Yes` line never does.
+pub fn input_box_starts(screen: &str, text: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(unboxed).collect();
+    let Some((prompt, _)) = prompt_box(&lines) else {
+        return false;
+    };
+    let Some(first) = prompt.iter().find_map(|line| line.strip_prefix('❯')) else {
+        return false;
+    };
+    let typed = first.trim();
+    !typed.is_empty() && text.starts_with(typed)
+}
+
 /// Claude's live prompt box (between the last two rules) and the footer
 /// below it; without that box, the lowest `❯` line and what follows it.
 fn prompt_box<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], &'a [&'a str])> {

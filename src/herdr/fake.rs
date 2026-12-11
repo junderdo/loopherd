@@ -19,6 +19,8 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Startup {
     Ready,
+    /// Ready, then Claude exits and its agent is gone.
+    ReadyThenExits,
     /// Blocked at startup, then idle once waited on.
     BlockedThenIdle,
     BlockedForever,
@@ -224,6 +226,8 @@ pub struct FakeHerdr {
     pub fail_create_tab: bool,
     pub fail_close_tab: bool,
     pub fail_prompt: bool,
+    /// `prompt` delivers its text, then fails, as a remote failure can.
+    pub fail_prompt_after_delivery: bool,
     pub fail_focus: bool,
     /// `focus` fails for this one pane.
     pub fail_focus_of: Option<String>,
@@ -292,6 +296,7 @@ impl FakeHerdr {
             fail_create_tab: false,
             fail_close_tab: false,
             fail_prompt: false,
+            fail_prompt_after_delivery: false,
             fail_focus: false,
             fail_focus_of: None,
             unmoved: None,
@@ -1102,6 +1107,12 @@ impl Herdr for FakeHerdr {
             state.agent_unreadable = self.agent_get_fails_after_start;
         }
         match self.startup {
+            Startup::ReadyThenExits => {
+                self.set_status(name, AgentStatus::Idle);
+                let agent = self.find(name)?;
+                self.remove_agent(name);
+                Ok(StartOutcome::Ready(agent))
+            }
             Startup::Ready => {
                 self.set_status(name, AgentStatus::Idle);
                 let mut agent = self.find(name)?;
@@ -1159,6 +1170,9 @@ impl Herdr for FakeHerdr {
         let next = self.state.lock().unwrap().screen_on_prompt.take();
         if let Some((pane, screen)) = next {
             self.set_screen(&pane, &screen);
+        }
+        if self.fail_prompt_after_delivery {
+            bail!("prompt timed out");
         }
         Ok(())
     }
