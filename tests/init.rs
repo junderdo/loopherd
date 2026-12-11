@@ -9845,10 +9845,132 @@ fn on_a_terminal_a_rerun_adding_a_lead_asks_for_the_merge_method_when_gh_has_no_
 
     assert_ok(&out);
     let shown = text(&out.stdout);
-    assert!(shown.contains("can't read which merge methods"), "{shown}");
+    assert!(
+        shown.contains("can't read which merge methods acme/widgets allows: ")
+            && shown.contains("no oauth token found for acme"),
+        "{shown}"
+    );
     let line = lead_merge_line(&fixture);
     assert!(
         line.contains("acme/widgets --merge --match-head-commit"),
         "{line}"
     );
+}
+
+#[test]
+fn off_a_terminal_init_notes_on_stderr_that_it_took_the_squash_default() {
+    let both = Fixture::new(&["acme"]);
+    both.allow_merges(true, true);
+    let unread = Fixture::new(&["acme"]);
+    unread.gh_json("methods-fail", "HTTP 403: Resource not accessible");
+
+    for (fixture, why) in [
+        (&both, "acme/widgets allows squash and merge commits."),
+        (
+            &unread,
+            "init can't read which merge methods acme/widgets allows: HTTP 403: Resource not accessible",
+        ),
+    ] {
+        let out = fixture.init(&[]);
+
+        assert_ok(&out);
+        let note = text(&out.stderr);
+        assert!(note.contains(why), "{note}");
+        assert!(
+            note.contains("the lead's merge line takes --squash"),
+            "{note}"
+        );
+    }
+}
+
+#[test]
+fn off_a_terminal_a_repo_allowing_one_merge_method_gets_no_note() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.allow_merges(true, false);
+
+    let out = fixture.init(&[]);
+
+    assert_ok(&out);
+    assert!(
+        !text(&out.stderr).contains("merge"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn the_unreadable_merge_methods_message_shows_the_first_line_of_ghs_error() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.gh_json(
+        "methods-fail",
+        "HTTP 403: Resource not accessible by personal access token\nhttps://docs.github.com/rest",
+    );
+
+    let out = fixture.init_on_terminal(&[], &format!("{}merge", "\n".repeat(8)));
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains(
+            "init can't read which merge methods acme/widgets allows: \
+             HTTP 403: Resource not accessible by personal access token"
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains("docs.github.com/rest"), "{shown}");
+}
+
+/// The lead prompt with `edit` applied, for a re-run to read its merge line from.
+fn edit_lead(fixture: &Fixture, edit: impl Fn(String) -> String) {
+    let path = fixture.herds().join("widgets-lead.md");
+    let lead = fs::read_to_string(&path).unwrap();
+    fs::write(&path, edit(lead)).unwrap();
+}
+
+#[test]
+fn a_rerun_reads_the_merge_method_from_the_merge_line_not_from_prose_mentioning_it() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.allow_merges(true, true);
+    assert_ok(&fixture.init(&[]));
+    edit_lead(&fixture, |lead| {
+        lead + "\nNever run gh pr merge with --merge here: this repo squashes.\n"
+    });
+
+    let out = fixture.loopherd(&["init", "--merge-guard", "credentials"]);
+
+    assert_ok(&out);
+    let line = lead_merge_line(&fixture);
+    assert!(
+        line.contains(" --squash --admin --match-head-commit"),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_rerun_leaves_a_merge_line_init_did_not_write_and_a_missing_one_for_the_human() {
+    let rebase = |lead: String| lead.replace(" --squash --match", " --rebase --match");
+    let dropped = |lead: String| {
+        lead.lines()
+            .filter(|line| !line.contains("gh pr merge"))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    };
+    for edit in [&rebase as &dyn Fn(String) -> String, &dropped] {
+        let fixture = Fixture::new(&["acme"]);
+        fixture.allow_merges(true, true);
+        assert_ok(&fixture.init(&[]));
+        edit_lead(&fixture, edit);
+        let lead_file = fixture.herds().join("widgets-lead.md");
+        let before = fs::read_to_string(&lead_file).unwrap();
+
+        let out = fixture.loopherd(&["init", "--merge-guard", "credentials"]);
+
+        assert_ok(&out);
+        let shown = text(&out.stderr);
+        assert!(
+            shown.contains("merge_guard: not changed, as the herd's text isn't init's own"),
+            "{shown}"
+        );
+        assert_eq!(fs::read_to_string(&lead_file).unwrap(), before);
+    }
 }
