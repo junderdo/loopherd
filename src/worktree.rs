@@ -539,6 +539,10 @@ fn all_in(repo: &Path, heads: &[&str], base: &str) -> Result<InBase> {
             .args([
                 "-c",
                 "merge.renormalize=false",
+                // A directory rename could move a path the head added past
+                // the driven-path check below.
+                "-c",
+                "merge.directoryRenames=conflict",
                 "merge-tree",
                 "--write-tree",
             ])
@@ -4038,6 +4042,39 @@ mod tests {
             remove_if_merged(&repo, &wt).unwrap(),
             Removal::Kept("feat/x's changes aren't all in origin/main".into())
         );
+    }
+
+    #[test]
+    fn a_worktree_whose_added_file_main_moved_by_a_directory_rename_into_a_keep_ours_path_is_kept()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let seed = ensure_worktree(&repo, "feat/seed").unwrap();
+        std::fs::create_dir_all(seed.join("a")).unwrap();
+        for n in 1..=3 {
+            commit_file(&seed, &format!("a/{n}"), &format!("{n}\n"));
+        }
+        push_head(&seed, "feat/seed");
+        land_on_origin(root.path(), "feat/seed", "--ff-only");
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        commit_file(&wt, "a/new", "one\n");
+        push_head(&wt, "feat/x");
+        land_on_origin(root.path(), "feat/x", "--squash");
+        commit_file(&wt, "a/new", "one\nunmerged work\n");
+        let next = ensure_worktree(&repo, "feat/next").unwrap();
+        git_in(&next, &["mv", "a", "vendor"]);
+        commit(&next, "move");
+        push_head(&next, "feat/next");
+        land_on_origin(root.path(), "feat/next", "--ff-only");
+        std::fs::write(repo.join(".git/info/attributes"), "vendor/* merge=keep\n").unwrap();
+        git_in(&repo, &["config", "merge.keep.driver", "true"]);
+        git_in(&repo, &["config", "merge.directoryRenames", "true"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
+        );
+        assert!(has_branch(&repo, "feat/x"));
     }
 
     #[test]
