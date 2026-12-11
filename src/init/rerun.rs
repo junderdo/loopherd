@@ -621,10 +621,16 @@ impl Rerun<'_> {
         let mut written: Vec<&Edit> = vec![];
         for edit in new.iter().chain(&herd_edits).chain(&prompts) {
             if let Err(e) = self.write(edit) {
-                for done in written.iter().rev() {
-                    self.undo(done);
-                }
-                return Err(e);
+                let left: Vec<String> = written
+                    .iter()
+                    .rev()
+                    .filter(|done| !self.undo(done))
+                    .map(|done| done.path.display().to_string())
+                    .collect();
+                return match left.is_empty() {
+                    true => Err(e),
+                    false => Err(e.context(format!("left changed: {}", left.join(", ")))),
+                };
             }
             written.push(edit);
         }
@@ -670,22 +676,29 @@ impl Rerun<'_> {
     }
 
     /// Puts back what [`write`](Self::write) made of `edit`, unless the file
-    /// has changed since; best effort, as the write's own error is reported.
-    fn undo(&self, edit: &Edit) {
+    /// no longer reads as written; whether it did.
+    fn undo(&self, edit: &Edit) -> bool {
         let file = prompt_file(&edit.path);
         if self.is_new(edit) {
-            let _ = self.paths.definitions.remove_prompt(file);
-            return;
+            return self.paths.definitions.remove_prompt(file).is_ok();
         }
-        // The herd file is written in its own line ending.
-        let now = LineEnding::of(&edit.was).apply(&edit.now);
+        let is_herd_file = edit.path == self.herd_file;
+        // herd::rewrite writes the herd file in its own line ending; prompts are written as is.
+        let written = match is_herd_file {
+            true => LineEnding::of(&edit.was).apply(&edit.now),
+            false => edit.now.clone(),
+        };
         let was = edit.was.clone();
         let restore: crate::authority::Change<'_> =
-            Box::new(move |original, _| Ok((original == now).then_some(was)));
-        let _ = match edit.path == self.herd_file {
+            Box::new(move |original, _| match original == written {
+                true => Ok(Some(was)),
+                false => bail!("changed since written"),
+            });
+        let restored = match is_herd_file {
             true => self.paths.definitions.update(self.name, restore),
             false => self.paths.definitions.update_prompt(file, restore),
         };
+        restored.is_ok()
     }
 
     fn update(&mut self, change: impl FnOnce(&mut Herd)) {
@@ -873,30 +886,50 @@ prompt = "work {key}"
         assert_eq!(read("h-lead.md"), "on main, edited by hand\n");
     }
 
+    /// Puts prompt `name` behind a symlink into a read-only folder, so it
+    /// reads as `text` but can't be written; returns that folder.
+    fn unwritable_prompt(root: &Path, paths: &Paths, name: &str, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join(name), text).unwrap();
+        let prompt = paths.herds_dir().join(name);
+        let _ = std::fs::remove_file(&prompt);
+        std::os::unix::fs::symlink(locked.join(name), &prompt).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        locked
+    }
+
+    fn unlock(locked: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn herd_edit(paths: &Paths) -> Edit {
+        Edit {
+            path: paths.herds_dir().join("h.toml"),
+            was: HERD.into(),
+            now: HERD.replace("max = 2", "max = 3"),
+        }
+    }
+
+    fn read(paths: &Paths, file: &str) -> String {
+        std::fs::read_to_string(paths.herds_dir().join(file)).unwrap()
+    }
+
     #[test]
     fn a_prompt_that_cant_be_written_undoes_the_herd_file_and_new_prompts() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, paths) = herd_with_lead("");
-        let locked = dir.path().join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        std::fs::write(locked.join("lead.md"), "on main\n").unwrap();
-        let lead = paths.herds_dir().join("h-lead.md");
-        std::fs::remove_file(&lead).unwrap();
-        std::os::unix::fs::symlink(locked.join("lead.md"), &lead).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let locked = unwritable_prompt(dir.path(), &paths, "h-lead.md", "on main\n");
         let edits = vec![
             Edit {
                 path: paths.herds_dir().join("h-grill.md"),
                 was: String::new(),
                 now: "grill on trunk\n".into(),
             },
+            herd_edit(&paths),
             Edit {
-                path: paths.herds_dir().join("h.toml"),
-                was: HERD.into(),
-                now: HERD.replace("max = 2", "max = 3"),
-            },
-            Edit {
-                path: lead.clone(),
+                path: paths.herds_dir().join("h-lead.md"),
                 was: "on main\n".into(),
                 now: "on trunk\n".into(),
             },
@@ -904,14 +937,146 @@ prompt = "work {key}"
 
         let result = offer(&paths, edits);
 
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        unlock(&locked);
         assert!(result.is_err());
-        assert_eq!(
-            std::fs::read_to_string(paths.herds_dir().join("h.toml")).unwrap(),
-            HERD
-        );
-        assert_eq!(std::fs::read_to_string(&lead).unwrap(), "on main\n");
+        assert_eq!(read(&paths, "h.toml"), HERD);
+        assert_eq!(read(&paths, "h-lead.md"), "on main\n");
         assert!(!paths.herds_dir().join("h-grill.md").exists());
+    }
+
+    #[test]
+    fn a_changed_prompt_with_mixed_line_endings_is_undone() {
+        let (dir, paths) = herd_with_lead("on main\nextra\r\n");
+        let locked = unwritable_prompt(dir.path(), &paths, "h-grill.md", "grill on main\n");
+        let edits = vec![
+            herd_edit(&paths),
+            Edit {
+                path: paths.herds_dir().join("h-lead.md"),
+                was: "on main\nextra\r\n".into(),
+                now: "on trunk\nextra\r\n".into(),
+            },
+            Edit {
+                path: paths.herds_dir().join("h-grill.md"),
+                was: "grill on main\n".into(),
+                now: "grill on trunk\n".into(),
+            },
+        ];
+
+        let err = offer(&paths, edits).unwrap_err();
+
+        unlock(&locked);
+        assert!(!format!("{err:#}").contains("left changed"), "{err:#}");
+        assert_eq!(read(&paths, "h.toml"), HERD);
+        assert_eq!(read(&paths, "h-lead.md"), "on main\nextra\r\n");
+    }
+
+    /// The file store, except that a prompt file is never removed.
+    struct KeepsPrompts(crate::herd::FileHerds);
+
+    impl crate::authority::Herds for KeepsPrompts {
+        fn names(&self) -> Result<Vec<String>> {
+            self.0.names()
+        }
+        fn read(&self, herd: &str) -> Result<String> {
+            self.0.read(herd)
+        }
+        fn defines(&self, herd: &str) -> Result<bool> {
+            self.0.defines(herd)
+        }
+        fn present(&self, herd: &str) -> Result<()> {
+            self.0.present(herd)
+        }
+        fn location(&self, herd: &str) -> Result<PathBuf> {
+            self.0.location(herd)
+        }
+        fn folder(&self) -> &Path {
+            self.0.folder()
+        }
+        fn prompt_location(&self, file: &Path) -> PathBuf {
+            self.0.prompt_location(file)
+        }
+        fn read_prompt(&self, file: &Path) -> std::io::Result<String> {
+            self.0.read_prompt(file)
+        }
+        fn update(&self, herd: &str, change: crate::authority::Change<'_>) -> Result<bool> {
+            self.0.update(herd, change)
+        }
+        fn update_prompt(&self, file: &Path, change: crate::authority::Change<'_>) -> Result<bool> {
+            self.0.update_prompt(file, change)
+        }
+        fn create(
+            &self,
+            herd: &str,
+            definition: &str,
+            prompts: &[(&Path, &str)],
+        ) -> Result<crate::authority::Created> {
+            self.0.create(herd, definition, prompts)
+        }
+        fn create_prompt(&self, file: &Path, text: &str) -> Result<()> {
+            self.0.create_prompt(file, text)
+        }
+        fn remove_prompt(&self, file: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other(format!("kept {}", file.display())))
+        }
+        fn has_prompt(&self, file: &Path) -> bool {
+            self.0.has_prompt(file)
+        }
+        fn same_prompt(&self, a: &Path, b: &Path) -> bool {
+            self.0.same_prompt(a, b)
+        }
+        fn back_up(
+            &self,
+            file: crate::authority::Backed<'_>,
+            backups: &mut crate::authority::Backups,
+        ) -> Result<()> {
+            self.0.back_up(file, backups)
+        }
+        fn prompt_name(&self, herd: &str, prompt: crate::authority::HerdPrompt) -> String {
+            self.0.prompt_name(herd, prompt)
+        }
+        fn stored(&self, herd: &str) -> Result<Option<crate::authority::Stored>> {
+            self.0.stored(herd)
+        }
+        fn own_prompts(
+            &self,
+            herd: &str,
+            home: &Path,
+        ) -> Vec<Result<crate::authority::Stored, String>> {
+            self.0.own_prompts(herd, home)
+        }
+        fn delete(&self, stored: &crate::authority::Stored) -> Result<()> {
+            self.0.delete(stored)
+        }
+    }
+
+    #[test]
+    fn an_undo_that_fails_is_named_in_the_error() {
+        let (dir, mut paths) = herd_with_lead("");
+        paths.definitions =
+            std::sync::Arc::new(KeepsPrompts(crate::herd::FileHerds::new(dir.path())));
+        let locked = unwritable_prompt(dir.path(), &paths, "h-lead.md", "on main\n");
+        let edits = vec![
+            Edit {
+                path: paths.herds_dir().join("h-grill.md"),
+                was: String::new(),
+                now: "grill on trunk\n".into(),
+            },
+            herd_edit(&paths),
+            Edit {
+                path: paths.herds_dir().join("h-lead.md"),
+                was: "on main\n".into(),
+                now: "on trunk\n".into(),
+            },
+        ];
+
+        let err = format!("{:#}", offer(&paths, edits).unwrap_err());
+
+        unlock(&locked);
+        assert!(err.contains("Permission denied"), "{err}");
+        assert!(err.contains("left changed: "), "{err}");
+        assert!(err.contains("h-grill.md"), "{err}");
+        assert!(!err.contains("h.toml"), "{err}");
+        assert_eq!(read(&paths, "h.toml"), HERD);
     }
 
     #[test]
