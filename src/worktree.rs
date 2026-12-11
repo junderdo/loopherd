@@ -227,7 +227,8 @@ pub enum Plan {
     Ahead { count: usize, base: String },
     /// Change nothing: a worktree has work that isn't committed.
     Dirty(String),
-    /// Change nothing: something else is on it or in the way.
+    /// Change nothing: something else is on it or in the way, or git
+    /// couldn't tell whether its changes are all in the base.
     Taken(String),
 }
 
@@ -446,10 +447,14 @@ pub fn plan_clear(
             .parse()
             .context("git rev-list --count")
     };
-    let ahead = if all_in(repo, &heads, &base)? {
-        0
-    } else {
-        count(&[&base])?
+    let ahead = match all_in(repo, &heads, &base)? {
+        InBase::All => 0,
+        InBase::Unknown(why) if fate == Fate::Clear => {
+            return Ok(Plan::Taken(format!(
+                "can't tell whether its changes are all in {base}: {why}"
+            )));
+        }
+        InBase::Not | InBase::Unknown(_) => count(&[&base])?,
     };
     if ahead > 0 && fate == Fate::Clear {
         return Ok(Plan::Ahead { count: ahead, base });
@@ -500,28 +505,44 @@ fn remote_branch_head(repo: &Path, branch: &str) -> Result<Option<String>> {
 fn unmerged(repo: &Path, branch: &str, head: &str) -> Result<Option<String>> {
     fetch(repo)?;
     let base = default_branch(repo)?;
-    Ok(
-        (!all_in(repo, &[head], &base)?)
-            .then(|| format!("{branch}'s changes aren't all in {base}")),
-    )
+    Ok(match all_in(repo, &[head], &base)? {
+        InBase::All => None,
+        InBase::Not => Some(format!("{branch}'s changes aren't all in {base}")),
+        InBase::Unknown(why) => Some(format!(
+            "can't tell whether {branch}'s changes are all in {base}: {why}"
+        )),
+    })
+}
+
+/// Whether every change some heads make is in a base, as [`all_in`] finds.
+#[derive(Debug, PartialEq, Eq)]
+enum InBase {
+    All,
+    Not,
+    /// git couldn't merge to tell, for this reason.
+    Unknown(String),
 }
 
 /// Whether every change each of `heads` makes is already in `base`: the head
 /// is an ancestor of it, or merging it into `base` leaves `base`'s tree, as
 /// after a squash merge.
-fn all_in(repo: &Path, heads: &[&str], base: &str) -> Result<bool> {
+fn all_in(repo: &Path, heads: &[&str], base: &str) -> Result<InBase> {
     let base_tree = git(repo, &["rev-parse", &format!("{base}^{{tree}}")])?;
     for head in heads {
         if is_ancestor(repo, head, base)? {
             continue;
         }
         let Some(fork) = merge_base(repo, base, head)? else {
-            return Ok(false);
+            return Ok(InBase::Not);
         };
         let out = git_command(repo, repo)?
             .args([
                 "-c",
                 "merge.renormalize=false",
+                // A directory rename could move a path the head added past
+                // the driven-path check below.
+                "-c",
+                "merge.directoryRenames=conflict",
                 "merge-tree",
                 "--write-tree",
             ])
@@ -531,25 +552,23 @@ fn all_in(repo: &Path, heads: &[&str], base: &str) -> Result<bool> {
         let merged_tree = String::from_utf8_lossy(&out.stdout);
         match out.status.code() {
             Some(0) if merged_tree.lines().next() == base_tree.lines().next() => {}
-            Some(0 | 1) => return Ok(false),
+            // Exit 1 is a conflict, whose tree can still equal base's.
+            Some(0 | 1) => return Ok(InBase::Not),
             _ => {
+                let version = git(repo, &["--version"])?;
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                let old_git = if stderr.contains("write-tree") {
-                    " (needs git 2.38 or later)"
-                } else {
-                    ""
-                };
-                bail!(
-                    "git merge-tree --write-tree {base} {head}{old_git}: {}",
+                return Ok(InBase::Unknown(format!(
+                    "git merge-tree --write-tree, new in git 2.38, failed under {}: {}",
+                    version.trim(),
                     stderr.trim()
-                )
+                )));
             }
         }
         if !driven_paths_match(repo, &fork, base, head)? {
-            return Ok(false);
+            return Ok(InBase::Not);
         }
     }
-    Ok(true)
+    Ok(InBase::All)
 }
 
 fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
@@ -567,41 +586,89 @@ fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
     }
 }
 
-/// Whether each path either side changed since `fork` that a merge driver may
-/// merge is the same in `base` and `head`: a driver such as "keep ours" can
-/// drop the head's side, even across a rename, and still yield `base`'s tree.
+/// Whether each path `head` changed since `fork`, or `base` added after
+/// deleting such a path, that a merge driver may merge is the same in `base`
+/// and `head`: a driver such as "keep ours" can drop the head's side, even
+/// across a rename, and still yield `base`'s tree.
 fn driven_paths_match(repo: &Path, fork: &str, base: &str, head: &str) -> Result<bool> {
-    let mut changed = String::new();
-    for side in [head, base] {
-        changed += &git(
-            repo,
-            &["diff", "--name-only", "-z", "--no-renames", fork, side],
-        )?;
+    let changed = git(
+        repo,
+        &["diff", "--name-only", "-z", "--no-renames", fork, head],
+    )?;
+    let mut paths: BTreeSet<&str> = changed.split('\0').filter(|p| !p.is_empty()).collect();
+    let based = git(
+        repo,
+        &["diff", "--name-status", "-z", "--no-renames", fork, base],
+    )?;
+    let based: Vec<[&str; 2]> = based
+        .split('\0')
+        .collect::<Vec<_>>()
+        .as_chunks::<2>()
+        .0
+        .to_vec();
+    // Any path main added may be where a merge's rename detection moved one
+    // the head changed, which diff -M can't be trusted to pair the same way.
+    if based
+        .iter()
+        .any(|[status, path]| *status == "D" && paths.contains(path))
+    {
+        paths.extend(based.iter().filter(|[s, _]| *s == "A").map(|[_, p]| *p));
     }
-    let paths: BTreeSet<&str> = changed.split('\0').filter(|p| !p.is_empty()).collect();
     if paths.is_empty() {
         return Ok(true);
     }
-    // merge.default names a driver for exactly the paths with no merge attribute.
-    let mut args = vec!["check-attr", "-z", "merge", "--"];
-    args.extend(&paths);
-    let attrs = git(repo, &args)?;
-    let fields: Vec<&str> = attrs.split('\0').collect();
     // merge.default picks a driver for exactly the paths with no merge attribute.
     let default_driver = git(repo, &["config", "--get", "merge.default"]).is_ok();
-    let driven: Vec<&str> = fields
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .filter(|[_, _, value]| default_driver || *value != "unspecified")
-        .map(|[path, _, _]| *path)
-        .collect();
+    let driven: Vec<String> = if default_driver {
+        paths.iter().map(|p| p.to_string()).collect()
+    } else {
+        let input = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
+        let out = git_fed(repo, repo, &["check-attr", "--stdin", "-z", "merge"], input)?;
+        if !out.status.success() {
+            bail!(
+                "git check-attr --stdin -z merge: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let attrs = String::from_utf8_lossy(&out.stdout);
+        let fields: Vec<&str> = attrs.split('\0').collect();
+        fields
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|[_, _, value]| *value != "unspecified")
+            .map(|[path, _, _]| path.to_string())
+            .collect()
+    };
     if driven.is_empty() {
         return Ok(true);
     }
-    let mut args = vec!["--literal-pathspecs", "diff", "--quiet", base, head, "--"];
-    args.extend(&driven);
-    Ok(git(repo, &args).is_ok())
+    let differing = git(
+        repo,
+        &["diff", "--name-only", "-z", "--no-renames", base, head],
+    )?;
+    let differing: BTreeSet<&str> = differing.split('\0').collect();
+    Ok(!driven.iter().any(|p| differing.contains(p.as_str())))
+}
+
+/// Runs git in `dir` with `input` on its stdin. A failed write counts only
+/// when git succeeds, since a failing git may stop reading.
+fn git_fed(repo: &Path, dir: &Path, args: &[&str], input: Vec<u8>) -> Result<std::process::Output> {
+    let mut child = git_command(repo, dir)?
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run git")?;
+    let mut stdin = child.stdin.take().context("git stdin")?;
+    let writer = std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &input));
+    let out = child.wait_with_output().context("run git")?;
+    let written = writer.join().expect("stdin writer panicked");
+    if out.status.success() {
+        written.context("write to git")?;
+    }
+    Ok(out)
 }
 
 fn delete_branch(repo: &Path, branch: &str, head: &str) -> Result<()> {
@@ -883,23 +950,12 @@ fn sparse_cone<'a>(
     if String::from_utf8_lossy(&sparse.stdout).trim() != "true" {
         return Ok(None);
     }
-    let mut check = git_command(repo, path)?
-        .args(["sparse-checkout", "check-rules", "-z"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("run git")?;
-    let input: Vec<u8> = paths.flat_map(|p| p.bytes().chain([0])).collect();
-    let mut stdin = check.stdin.take().context("git stdin")?;
-    let writer = std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &input));
-    let out = check.wait_with_output().context("run git")?;
-    let written = writer.join().expect("stdin writer panicked");
+    let input = paths.flat_map(|p| p.bytes().chain([0])).collect();
+    let out = git_fed(repo, path, &["sparse-checkout", "check-rules", "-z"], input)?;
     // git before 2.41 has no check-rules, and it fails without a patterns file.
     if !out.status.success() {
         return Ok(None);
     }
-    written.context("write to git")?;
     Ok(Some(
         String::from_utf8_lossy(&out.stdout)
             .split('\0')
@@ -3910,6 +3966,202 @@ mod tests {
             remove_if_merged(&repo, &wt).unwrap(),
             Removal::Kept("feat/x's changes aren't all in origin/main".into())
         );
+        assert!(has_branch(&repo, "feat/x"));
+    }
+
+    #[test]
+    fn a_squash_merged_worktree_is_removed_after_main_adds_a_path_with_a_merge_attribute() {
+        let setups: [(&str, &[(&str, &str)]); 3] = [
+            ("*.png binary\n", &[]),
+            ("*.png merge=ours\n", &[("merge.ours.driver", "true")]),
+            (
+                "",
+                &[("merge.keep.driver", "true"), ("merge.default", "keep")],
+            ),
+        ];
+        for (attributes, config) in setups {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = landed(root.path(), &repo, "--squash");
+            let next = ensure_worktree(&repo, "feat/next").unwrap();
+            commit_file(&next, "logo.png", "\0png\n");
+            push_head(&next, "feat/next");
+            land_on_origin(root.path(), "feat/next", "--ff-only");
+            std::fs::write(repo.join(".git/info/attributes"), attributes).unwrap();
+            for (key, value) in config {
+                git_in(&repo, &["config", key, value]);
+            }
+
+            assert_eq!(
+                remove_if_merged(&repo, &wt).unwrap(),
+                Removal::Removed,
+                "{attributes:?} {config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_worktree_whose_change_main_moved_past_diffs_rename_limit_into_a_keep_ours_path_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let seed = ensure_worktree(&repo, "feat/seed").unwrap();
+        std::fs::create_dir_all(seed.join("a")).unwrap();
+        std::fs::create_dir_all(seed.join("src")).unwrap();
+        for n in 0..1001 {
+            std::fs::write(seed.join(format!("a/f{n}")), format!("{n}\n2\n3\n4\n")).unwrap();
+        }
+        commit_file(&seed, "src/conf", "1\n2\n3\n4\n5\n");
+        git_in(&seed, &["add", "a"]);
+        commit(&seed, "seed");
+        push_head(&seed, "feat/seed");
+        land_on_origin(root.path(), "feat/seed", "--ff-only");
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        commit_file(&wt, "src/conf", "1\nheadwork\n3\n4\n5\n");
+        let next = ensure_worktree(&repo, "feat/next").unwrap();
+        git_in(&next, &["mv", "a", "b"]);
+        std::fs::create_dir_all(next.join("vendor")).unwrap();
+        git_in(&next, &["mv", "src/conf", "vendor/settings"]);
+        for n in 0..1001 {
+            let moved = format!("b/f{n}");
+            std::fs::rename(next.join(&moved), next.join(format!("b/g{n}"))).unwrap();
+            std::fs::write(
+                next.join(format!("b/g{n}")),
+                format!("{n}\n2\n3\n4\nmore\n"),
+            )
+            .unwrap();
+        }
+        commit_file(&next, "vendor/settings", "0\n1\n2\n3\n4\n5\n");
+        git_in(&next, &["add", "-A"]);
+        commit(&next, "move");
+        push_head(&next, "feat/next");
+        land_on_origin(root.path(), "feat/next", "--ff-only");
+        std::fs::write(repo.join(".git/info/attributes"), "vendor/* merge=keep\n").unwrap();
+        git_in(&repo, &["config", "merge.keep.driver", "true"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
+        );
+    }
+
+    #[test]
+    fn a_worktree_whose_added_file_main_moved_by_a_directory_rename_into_a_keep_ours_path_is_kept()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let seed = ensure_worktree(&repo, "feat/seed").unwrap();
+        std::fs::create_dir_all(seed.join("a")).unwrap();
+        for n in 1..=3 {
+            commit_file(&seed, &format!("a/{n}"), &format!("{n}\n"));
+        }
+        push_head(&seed, "feat/seed");
+        land_on_origin(root.path(), "feat/seed", "--ff-only");
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        commit_file(&wt, "a/new", "one\n");
+        push_head(&wt, "feat/x");
+        land_on_origin(root.path(), "feat/x", "--squash");
+        commit_file(&wt, "a/new", "one\nunmerged work\n");
+        let next = ensure_worktree(&repo, "feat/next").unwrap();
+        git_in(&next, &["mv", "a", "vendor"]);
+        commit(&next, "move");
+        push_head(&next, "feat/next");
+        land_on_origin(root.path(), "feat/next", "--ff-only");
+        std::fs::write(repo.join(".git/info/attributes"), "vendor/* merge=keep\n").unwrap();
+        git_in(&repo, &["config", "merge.keep.driver", "true"]);
+        git_in(&repo, &["config", "merge.directoryRenames", "true"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
+        );
+        assert!(has_branch(&repo, "feat/x"));
+    }
+
+    #[test]
+    fn a_worktree_that_rewrote_a_binary_file_after_its_squash_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        commit_file(&wt, "b", "\0one\n");
+        push_head(&wt, "feat/x");
+        land_on_origin(root.path(), "feat/x", "--squash");
+        commit_file(&wt, "b", "\0two\n");
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
+        );
+        assert!(has_branch(&repo, "feat/x"));
+    }
+
+    #[test]
+    fn a_squash_merged_worktree_changing_more_paths_than_argv_holds_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let blob = git(&wt, &["hash-object", "-w", "--stdin"]).unwrap();
+        let index: String = (0..25_000)
+            .map(|n| format!("100644 blob {}\td/{n:0>100}\n", blob.trim()))
+            .collect();
+        let mut update = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["update-index", "--index-info"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut update.stdin.take().unwrap(), index.as_bytes()).unwrap();
+        assert!(update.wait().unwrap().success());
+        git_in(&wt, &["checkout", "--", "d"]);
+        commit(&wt, "many paths");
+        push_head(&wt, "feat/x");
+        land_on_origin(root.path(), "feat/x", "--squash");
+        std::fs::write(repo.join(".git/info/attributes"), "d/* merge=ours\n").unwrap();
+
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+    }
+
+    #[test]
+    fn a_worktree_whose_merge_git_cannot_check_is_kept_naming_the_git_version() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = landed(root.path(), &repo, "--squash");
+        git_in(&repo, &["config", "merge.conflictStyle", "bogus"]);
+        let version = git(&repo, &["--version"]).unwrap();
+
+        let Removal::Kept(reason) = remove_if_merged(&repo, &wt).unwrap() else {
+            panic!("removed");
+        };
+        assert!(reason.contains("feat/x"), "{reason}");
+        assert!(reason.contains(version.trim()), "{reason}");
+        assert!(wt.exists());
+        let Plan::Taken(reason) = clear(&repo, None, Fate::Clear) else {
+            panic!("not taken");
+        };
+        assert!(reason.contains(version.trim()), "{reason}");
+        assert!(matches!(
+            clear(&repo, None, Fate::Drop),
+            Plan::Clear(Clearing { dropped: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn a_gone_worktree_whose_merge_git_cannot_check_keeps_its_branch_naming_the_git_version() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = landed(root.path(), &repo, "--squash");
+        std::fs::remove_dir_all(&wt).unwrap();
+        git_in(&repo, &["config", "merge.conflictStyle", "bogus"]);
+        let version = git(&repo, &["--version"]).unwrap();
+
+        let Some(Gone::Removed {
+            kept_branch: Some((branch, reason)),
+        }) = remove_if_gone(&repo, &wt).unwrap()
+        else {
+            panic!("branch not kept");
+        };
+        assert_eq!(branch, "feat/x");
+        assert!(reason.contains(version.trim()), "{reason}");
         assert!(has_branch(&repo, "feat/x"));
     }
 
