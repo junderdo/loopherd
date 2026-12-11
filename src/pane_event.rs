@@ -189,14 +189,40 @@ fn pane_event(
 /// already has one, carrying the reason [`note_block_reason`] left for it
 /// if that is fresh. Returns whether it appended.
 pub fn record_blocked(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Result<bool> {
+    record(mailboxes, name, now, false)
+}
+
+/// [`record_blocked`] for a block a watch reads at its first poll, which may
+/// not be the block a `block-recorded` mark left from before it is for.
+pub fn record_blocked_at_start(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Result<bool> {
+    record(mailboxes, name, now, true)
+}
+
+fn record(mailboxes: &Mailboxes, name: &str, now: SystemTime, at_start: bool) -> Result<bool> {
     let marks = mailboxes.marks();
-    if !marks.create_new(name, BLOCK_RECORDED)? {
+    // The hook notes under this lock too, so a note lands wholly before or after the sighting.
+    let noted = marks.hold(name, BLOCK_REASON, crate::lock::BRIEF)?;
+    let note = noted.read().ok().flatten();
+    let marked = marks.create_new(name, BLOCK_RECORDED)?;
+    // Recording a block takes its note, so a note beside the mark is a later request's.
+    let after_ended = !marked && at_start && note.is_some();
+    if !marked && !after_ended {
         return Ok(false);
     }
-    let reason = take_block_reason(mailboxes, name, now);
-    if let Err(e) = mailboxes.append(name, &Entry::new(now, Body::Blocked { reason })) {
-        // Unmarked, the next blocked event or poll records it again.
-        let _ = marks.remove(name, BLOCK_RECORDED);
+    if after_ended {
+        // The notify mark is the ended block's too, and would stop this one's notification.
+        marks.remove(name, "blocked")?;
+    }
+    let reason = note.as_deref().and_then(|note| fresh_reason(note, now));
+    let entry = Entry::new(now, Body::Blocked { reason });
+    if let Err(e) = noted.remove().and_then(|()| mailboxes.append(name, &entry)) {
+        // Unrecorded, the next blocked event or poll records it again.
+        if let Some(note) = &note {
+            let _ = noted.write(note);
+        }
+        if marked {
+            let _ = marks.remove(name, BLOCK_RECORDED);
+        }
         return Err(e);
     }
     Ok(true)
@@ -225,11 +251,13 @@ pub fn note_block_reason(
             reason: Some(reason.to_string()),
         },
     );
+    let noting = mailboxes
+        .marks()
+        .hold(name, BLOCK_REASON, crate::lock::BRIEF)?;
     if just_recorded_bare(mailboxes, name, now) {
         return mailboxes.append(name, &entry);
     }
-    let note = serde_json::to_string(&entry)?;
-    mailboxes.marks().write(name, BLOCK_REASON, &note)
+    noting.write(&serde_json::to_string(&entry)?)
 }
 
 /// Whether `name`'s marked block has a `blocked` entry with no reason, made
@@ -259,11 +287,9 @@ pub fn block_noted(mailboxes: &Mailboxes, name: &str) -> bool {
     mailboxes.marks().exists(name, BLOCK_REASON)
 }
 
-/// Removes `name`'s noted reason, returning it if it is under
-/// [`DIALOG_GRACE`] old at `now`.
-fn take_block_reason(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Option<String> {
-    let note = mailboxes.marks().take(name, BLOCK_REASON).ok()??;
-    let note: Entry = serde_json::from_str(&note).ok()?;
+/// The reason in `note`, if it is under [`DIALOG_GRACE`] old at `now`.
+fn fresh_reason(note: &str, now: SystemTime) -> Option<String> {
+    let note: Entry = serde_json::from_str(note).ok()?;
     if !fresh(&note, now) {
         return None;
     }
@@ -280,7 +306,8 @@ pub fn block_reason<'a>(
     name: &str,
     entries: &'a [Entry],
 ) -> Option<&'a str> {
-    if !mailboxes.marks().exists(name, BLOCK_RECORDED) {
+    // A note beside the mark is a request made after the marked block.
+    if !mailboxes.marks().exists(name, BLOCK_RECORDED) || block_noted(mailboxes, name) {
         return None;
     }
     entries.iter().rev().find_map(|e| match &e.body {
@@ -746,6 +773,101 @@ mod tests {
 
         assert_eq!(kinds(dir.path()), [r#""blocked""#]);
         assert_eq!(reason_now(dir.path()), None);
+    }
+
+    #[test]
+    fn a_sighting_waits_for_a_reason_being_noted_and_takes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let noting = mailboxes
+            .marks()
+            .hold("lh-1", BLOCK_REASON, Duration::from_secs(1))
+            .unwrap();
+
+        std::thread::scope(|s| {
+            let sighting = s.spawn(|| record_blocked(&mailboxes, "lh-1", SystemTime::now()));
+            std::thread::sleep(Duration::from_millis(100));
+            let note = Entry::new(
+                SystemTime::now(),
+                Body::Blocked {
+                    reason: Some("permission: Bash rm x".into()),
+                },
+            );
+            noting
+                .write(&serde_json::to_string(&note).unwrap())
+                .unwrap();
+            drop(noting);
+            sighting.join().unwrap().unwrap();
+        });
+
+        assert_eq!(kinds(dir.path()), [r#""blocked""#]);
+        assert_eq!(
+            reason_now(dir.path()).as_deref(),
+            Some("permission: Bash rm x")
+        );
+    }
+
+    #[test]
+    fn an_unreadable_note_is_recorded_as_a_block_with_no_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        fs::write(dir.path().join("lh-1.block-reason"), [0xff, 0xfe, 0x00]).unwrap();
+
+        assert!(record_blocked(&mailboxes, "lh-1", SystemTime::now()).unwrap());
+
+        assert_eq!(kinds(dir.path()), [r#""blocked""#]);
+        assert_eq!(reason_now(dir.path()), None);
+    }
+
+    #[test]
+    fn a_block_whose_note_could_not_be_removed_is_recorded_by_the_next_sighting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let note = dir.path().join("lh-1.block-reason");
+        fs::create_dir(&note).unwrap();
+        assert!(record_blocked(&mailboxes, "lh-1", SystemTime::now()).is_err());
+        fs::remove_dir(&note).unwrap();
+
+        assert!(record_blocked(&mailboxes, "lh-1", SystemTime::now()).unwrap());
+
+        assert_eq!(kinds(dir.path()), [r#""blocked""#]);
+    }
+
+    #[test]
+    fn a_reason_noted_while_a_sighting_records_is_appended_to_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let sighting = mailboxes
+            .marks()
+            .hold("lh-1", BLOCK_REASON, Duration::from_secs(1))
+            .unwrap();
+
+        std::thread::scope(|s| {
+            let hook = s.spawn(|| {
+                note_block_reason(
+                    &mailboxes,
+                    "lh-1",
+                    "permission: Bash rm x",
+                    SystemTime::now(),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            mailboxes
+                .marks()
+                .create_new("lh-1", BLOCK_RECORDED)
+                .unwrap();
+            let bare = Entry::new(SystemTime::now(), Body::Blocked { reason: None });
+            mailboxes.append("lh-1", &bare).unwrap();
+            drop(sighting);
+            hook.join().unwrap().unwrap();
+        });
+
+        assert_eq!(kinds(dir.path()), [r#""blocked""#, r#""blocked""#]);
+        assert_eq!(
+            reason_now(dir.path()).as_deref(),
+            Some("permission: Bash rm x")
+        );
+        assert!(!block_noted(&mailboxes, "lh-1"));
     }
 
     #[test]
