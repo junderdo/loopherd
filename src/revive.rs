@@ -14,6 +14,7 @@ use crate::herdr::{
 };
 use crate::ledger::{AgentRecord, Ledger};
 use crate::process::{Procs, is_herdr};
+use crate::prompt::ensure_submitted;
 use crate::report::{Body, Entry, Mailboxes};
 use crate::sandbox::{self, Probe};
 use crate::subagent_view::{ShowsSubagentView, TEXT_REACHES_SUBAGENT, ensure_main_view};
@@ -468,7 +469,10 @@ fn rearm_lead(
             Err(error) if req.dry_run => Rearm::Unchecked(error),
             Err(error) => Rearm::Failed(error),
             Ok(_) if req.dry_run => Rearm::WouldSend,
-            Ok(_) => match herdr.prompt(name, REARM_PROMPT) {
+            Ok(_) => match herdr.prompt(name, REARM_PROMPT).and_then(|()| match pane {
+                Some(pane) => ensure_submitted(herdr, name, pane, REARM_PROMPT),
+                None => Ok(()),
+            }) {
                 Ok(()) => Rearm::Sent,
                 Err(error) => Rearm::Failed(error),
             },
@@ -2475,6 +2479,39 @@ mod tests {
             ("alive lead-h w1:p4 (prompted to re-arm its watch)", 0)
         );
         assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_re_arm_prompt_left_unsubmitted_is_pressed_again_then_fails_naming_its_pane() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        herdr.swallow_enters(4);
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p4 (re-arm failed: lead-h's prompt is still unsubmitted in its \
+                 input box after 3 more Enters: press Enter in pane w1:p4; \
+                 run loopherd revive --name lead-h)",
+                1
+            )
+        );
+        assert_eq!(herdr.submits().len(), 3);
+    }
+
+    #[test]
+    fn a_re_arm_prompt_whose_enter_is_swallowed_is_submitted_by_another() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        herdr.swallow_enters(1);
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p4 (prompted to re-arm its watch)", 0)
+        );
+        assert_eq!(herdr.submits(), vec!["lead-h".to_string()]);
     }
 
     const SKIPPED_REARM: &str = " (not prompted to re-arm: its pane shows a subagent's view; \
