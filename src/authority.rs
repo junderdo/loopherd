@@ -209,6 +209,9 @@ pub trait Handoffs: Sync {
     /// Moves `handoff`, as [`find`](Handoffs::find) gave it, to where a read
     /// handoff goes, so no later restart reuses it.
     fn set_aside(&self, name: &str, handoff: &Path) -> Result<SetAside>;
+    /// Moves a handoff [`set_aside`](Handoffs::set_aside) put at `prev` back
+    /// to `handoff`, where [`find`](Handoffs::find) had it.
+    fn restore(&self, prev: &Path, handoff: &Path) -> Result<()>;
     /// `name`'s handoff files there are, read or not and in either layout,
     /// for a sweep; fails when one can't be checked.
     fn stored(&self, name: &str) -> Result<Vec<Stored>>;
@@ -775,6 +778,10 @@ impl Handoffs for NoHandoffs {
 
     fn set_aside(&self, name: &str, _: &Path) -> Result<SetAside> {
         anyhow::bail!("{name} has no handoff to set aside")
+    }
+
+    fn restore(&self, prev: &Path, _: &Path) -> Result<()> {
+        anyhow::bail!("no handoff {} to restore", prev.display())
     }
 
     fn stored(&self, _: &str) -> Result<Vec<Stored>> {
