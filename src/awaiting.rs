@@ -608,6 +608,74 @@ mod tests {
         );
     }
 
+    fn plant_fifo(path: &Path) {
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo on a path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Runs `f` on its own thread, failing rather than hanging when it blocks.
+    fn within_a_second<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("blocked on the planted FIFO")
+    }
+
+    #[test]
+    fn a_fifo_planted_at_a_mark_doesn_t_block_the_wait_or_hide_it() {
+        let dir = tempfile::tempdir().unwrap();
+        plant_fifo(&mark_path(dir.path(), "p-fifo"));
+        file(
+            dir.path(),
+            Kind::Gate,
+            "Gate request: #9",
+            "2026-11-24T10:00:00Z",
+        );
+        let path = dir.path().to_path_buf();
+
+        let found = within_a_second(move || wait(&Mailboxes::at(&path), "lead-h"));
+
+        assert_eq!(found.map(|w| w.kind), Some(Kind::Gate));
+    }
+
+    #[test]
+    fn a_fifo_planted_at_a_mark_doesn_t_block_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        plant_fifo(&mark_path(dir.path(), "p-fifo"));
+        mark(&Mailboxes::at(dir.path()), "p-lead", "lead-h").unwrap();
+        let path = dir.path().to_path_buf();
+
+        let warning = within_a_second(move || started(&Mailboxes::at(&path), "lead-h"));
+
+        assert_eq!(warning, None);
+        assert!(!mark_path(dir.path(), "p-lead").exists());
+    }
+
+    #[test]
+    fn a_fifo_planted_at_the_prompted_pane_s_mark_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        plant_fifo(&mark_path(dir.path(), "p-lead"));
+        let path = dir.path().to_path_buf();
+
+        let result = within_a_second(move || {
+            let ledger = ledger_of(vec![lead("lead-h", "p-lead")]);
+            let input = serde_json::json!({ "prompt": "go on" }).to_string();
+            prompted(
+                &ledger,
+                &Mailboxes::at(&path),
+                "p-lead",
+                &[],
+                input.as_bytes(),
+                at("2026-11-24T10:00:00Z"),
+            )
+            .map_err(|e| format!("{e:#}"))
+        });
+
+        let err = result.unwrap_err();
+        assert!(err.contains("isn't a plain file"), "{err}");
+    }
+
     #[test]
     fn a_start_clears_every_readable_mark_and_warns_of_one_it_can_t_clear() {
         let dir = tempfile::tempdir().unwrap();
