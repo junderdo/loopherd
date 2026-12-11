@@ -224,8 +224,8 @@ pub fn feed(
                         .map(|w| format!("warning: {name}: {w}")),
                 );
                 added += 1;
-                if let Some(why) = &spawned.unsubmitted {
-                    lines.push(format!("error: {name}: {why}; stopping"));
+                if let Some(unconfirmed) = &spawned.unconfirmed {
+                    lines.push(format!("error: {name}: {}; stopping", unconfirmed.why()));
                     errors += 1;
                     code = 1;
                     break;
@@ -2017,6 +2017,27 @@ mod tests {
              Enters: press Enter in pane w1:p1; stopping"
         );
         assert_eq!(fed.lines[2], "prs: 0 retired, 1 added, 0 skipped, 1 error");
+        assert_eq!(fed.lines.len(), 3);
+        assert_eq!(fed.code, 1);
+        assert_eq!(ledger.0.keys().collect::<Vec<_>>(), ["zpr-1"]);
+    }
+
+    #[test]
+    fn a_herdr_error_checking_a_members_prompt_is_reported_as_herdr_and_stops_the_run() {
+        let setup = Setup::new("printf '1\\n2\\n'", 5);
+        let mut herdr = herdr();
+        herdr.swallow_enters(1);
+        herdr.fail_visible_text = true;
+
+        let mut ledger = MemLedger::default();
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            fed.lines[1],
+            "error: zpr-1: herdr error: checking zpr-1's prompt was submitted: read zpr-1's pane \
+             w1:p1 for its prompt: pane read refused; stopping"
+        );
         assert_eq!(fed.lines.len(), 3);
         assert_eq!(fed.code, 1);
         assert_eq!(ledger.0.keys().collect::<Vec<_>>(), ["zpr-1"]);

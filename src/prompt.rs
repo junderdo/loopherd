@@ -8,7 +8,7 @@ use crate::herdr::{AgentStatus, Herdr, WaitOutcome};
 use crate::ledger::Ledger;
 use crate::sandbox::Guard;
 use crate::subagent_view::{
-    TEXT_REACHES_SUBAGENT, ensure_main_view, input_box_empty, input_box_starts,
+    TEXT_REACHES_SUBAGENT, ensure_main_view, input_box_empty, input_box_holds,
 };
 
 /// Enters pressed after a prompt's own before giving up on it.
@@ -16,27 +16,78 @@ const RESUBMITS: usize = 3;
 /// How long a submission has to show the agent took it.
 const TAKEN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Makes sure the prompt just sent to `name` in `pane` was submitted: the
-/// agent went to work on it, or its input box is empty. herdr writes the paste
-/// and its Enter together, and a Claude that has only just started can take
-/// that Enter as part of the paste, so Enter is pressed again a few times.
-pub fn ensure_submitted(herdr: &dyn Herdr, name: &str, pane: &str) -> Result<()> {
-    for _ in 0..RESUBMITS {
-        if taken(herdr, name, pane)? {
+/// Makes sure `text`, just sent to `name` in `pane`, was submitted: the
+/// agent went to work on it, or its input box, once seen holding it, is empty.
+/// herdr writes the paste and its Enter together, and a Claude that has only
+/// just started can take that Enter as part of the paste, so Enter is pressed
+/// again a few times, but only while the box visibly holds `text`: an Enter
+/// into a dialog would pick its default option.
+pub fn ensure_submitted(herdr: &dyn Herdr, name: &str, pane: &str, text: &str) -> Result<()> {
+    let mut seen_holding = false;
+    let mut enters = 0;
+    for check in 0..=RESUBMITS {
+        if started(herdr, name)? {
             return Ok(());
         }
-        herdr
-            .submit(name)
-            .with_context(|| format!("press Enter to submit {name}'s prompt"))?;
+        let screen = herdr
+            .visible_text(pane)
+            .with_context(|| format!("read {name}'s pane {pane} for its prompt"))?;
+        if input_box_holds(&screen, text) {
+            seen_holding = true;
+            if check == RESUBMITS {
+                return Err(unsubmitted(name, pane, Some(enters)));
+            }
+            herdr
+                .submit(name)
+                .with_context(|| format!("press Enter to submit {name}'s prompt"))?;
+            enters += 1;
+        } else if seen_holding && input_box_empty(&screen) {
+            return Ok(());
+        }
     }
-    if taken(herdr, name, pane)? {
-        return Ok(());
-    }
-    bail!(
-        "{name}'s prompt is still unsubmitted in its input box after {RESUBMITS} more Enters: \
-         press Enter in pane {pane}"
-    )
+    Err(unsubmitted(name, pane, None))
 }
+
+fn unsubmitted(name: &str, pane: &str, enters_in_box: Option<usize>) -> anyhow::Error {
+    Unsubmitted {
+        name: name.to_string(),
+        pane: pane.to_string(),
+        enters_in_box,
+    }
+    .into()
+}
+
+/// [`ensure_submitted`]'s error when the check ran but didn't confirm the
+/// prompt, as against herdr failing during it.
+#[derive(Debug)]
+pub struct Unsubmitted {
+    name: String,
+    pane: String,
+    /// The Enters pressed, when the box still holds the prompt; `None` when
+    /// the box doesn't show it, so no more Enters were pressed.
+    enters_in_box: Option<usize>,
+}
+
+impl std::fmt::Display for Unsubmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Unsubmitted { name, pane, .. } = self;
+        match self.enters_in_box {
+            Some(enters) => write!(
+                f,
+                "{name}'s prompt is still unsubmitted in its input box after {enters} more \
+                 Enter{}: press Enter in pane {pane}",
+                if enters == 1 { "" } else { "s" }
+            ),
+            None => write!(
+                f,
+                "{name}'s prompt isn't confirmed submitted, and its input box doesn't show the \
+                 prompt to press Enter on: check pane {pane}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Unsubmitted {}
 
 /// Whether `text`, whose `herdr agent prompt` call failed, reached `name`
 /// anyway: a failed call doesn't prove nothing was typed. It did when the
@@ -52,22 +103,16 @@ pub fn delivered(herdr: &dyn Herdr, name: &str, pane: &str, text: &str) -> bool 
     }
     herdr
         .visible_text(pane)
-        .is_ok_and(|screen| input_box_starts(&screen, text))
+        .is_ok_and(|screen| input_box_holds(&screen, text))
 }
 
-fn taken(herdr: &dyn Herdr, name: &str, pane: &str) -> Result<bool> {
+fn started(herdr: &dyn Herdr, name: &str) -> Result<bool> {
     // Not Done: a member already done before the prompt would read as having taken it.
     let started = [AgentStatus::Working, AgentStatus::Blocked];
     let outcome = herdr
         .wait(name, &started, TAKEN_TIMEOUT)
         .with_context(|| format!("wait for {name} to take its prompt"))?;
-    if outcome == WaitOutcome::Reached {
-        return Ok(true);
-    }
-    let screen = herdr
-        .visible_text(pane)
-        .with_context(|| format!("read {name}'s pane {pane} for its prompt"))?;
-    Ok(input_box_empty(&screen))
+    Ok(outcome == WaitOutcome::Reached)
 }
 
 /// Sends `name`'s stored prompt to its live agent and marks it sent,
@@ -117,7 +162,7 @@ pub fn prompt(
         record.prompt_sent = true;
         Ok(())
     })?;
-    ensure_submitted(herdr, name, &agent.pane_id)
+    ensure_submitted(herdr, name, &agent.pane_id, &text)
 }
 
 #[cfg(test)]
@@ -126,7 +171,7 @@ mod tests {
     use crate::herd::Paths;
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{AgentRecord, MemLedger};
-    use crate::subagent_view::screens::{SUBAGENT_PICKER, SUBAGENT_PROMPT};
+    use crate::subagent_view::screens::{MAIN_VIEW, SUBAGENT_PICKER, SUBAGENT_PROMPT};
 
     fn record(name: &str) -> AgentRecord {
         AgentRecord {
@@ -259,6 +304,78 @@ mod tests {
         );
         assert_eq!(herdr.submits().len(), 3);
         assert!(ledger.0["a"].prompt_sent);
+    }
+
+    fn box_showing(line: &str) -> String {
+        MAIN_VIEW.replace("❯ \n", &format!("❯ {line}\n"))
+    }
+
+    #[test]
+    fn a_box_showing_a_paste_marker_gets_enters() {
+        let herdr = FakeHerdr::new(&[]).with_agent_in("a", AgentStatus::Idle);
+        herdr.set_screen("w9:p9", &box_showing("[Pasted text #1 +40 lines]"));
+
+        let err = ensure_submitted(&herdr, "a", "w9:p9", "start work").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "a's prompt is still unsubmitted in its input box after 3 more Enters: \
+             press Enter in pane w9:p9"
+        );
+        assert_eq!(herdr.submits().len(), 3);
+    }
+
+    #[test]
+    fn a_box_not_showing_the_prompt_gets_no_enter() {
+        for screen in [
+            box_showing("Try \"fix lint errors\""),
+            box_showing("1. Yes"),
+            "Do you trust this folder?\n❯ 1. Yes\n  2. No\n".to_string(),
+            MAIN_VIEW.to_string(),
+        ] {
+            let herdr = FakeHerdr::new(&[]).with_agent_in("a", AgentStatus::Idle);
+            herdr.set_screen("w9:p9", &screen);
+
+            let err = ensure_submitted(&herdr, "a", "w9:p9", "start work").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                "a's prompt isn't confirmed submitted, and its input box doesn't show the \
+                 prompt to press Enter on: check pane w9:p9",
+                "{screen}"
+            );
+            assert!(herdr.submits().is_empty(), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_paste_dropped_entirely_isnt_taken_for_an_empty_box() {
+        let herdr = FakeHerdr::new(&[]).with_agent("a");
+        herdr.set_idle_on_prompt();
+        herdr.set_screen("w9:p9", MAIN_VIEW);
+        let mut ledger = ledger_with(record("a"));
+
+        let err = prompt(&herdr, &mut ledger, "a", false, &no_lead()).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("isn't confirmed submitted"),
+            "{err:#}"
+        );
+        assert!(herdr.submits().is_empty());
+        assert!(ledger.0["a"].prompt_sent);
+    }
+
+    #[test]
+    fn a_box_emptied_after_holding_the_prompt_counts_as_taken() {
+        let herdr = FakeHerdr::new(&[]).with_agent("a");
+        herdr.set_idle_on_prompt();
+        herdr.swallow_enters(1);
+        let mut ledger = ledger_with(record("a"));
+
+        prompt(&herdr, &mut ledger, "a", false, &no_lead()).unwrap();
+
+        assert_eq!(herdr.submits().len(), 1);
+        assert_eq!(herdr.agent("a").unwrap().status, AgentStatus::Idle);
     }
 
     fn assert_refused(herdr: &FakeHerdr, ledger: MemLedger, name: &str, force: bool, msg: &str) {

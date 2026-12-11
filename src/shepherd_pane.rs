@@ -256,7 +256,7 @@ fn start_in(
     };
     let Some(unprompted) = unprompted else {
         // The prompt is in its input box, so the handoff stays used.
-        let unsubmitted = prompt::ensure_submitted(herdr, SHEPHERD, pane).err();
+        let unsubmitted = prompt::ensure_submitted(herdr, SHEPHERD, pane, &prompt).err();
         return Ok(unsubmitted.map(|e| format!("{e:#}")));
     };
     let Some(resume) = resume else {
@@ -872,6 +872,32 @@ mod tests {
         assert_eq!(pane, split.pane);
         assert!(why.contains("press Enter"), "{why}");
         assert!(herdr.has_pane(&split.pane));
+    }
+
+    #[test]
+    fn a_dialog_the_prompt_opens_gets_no_enter() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.set_idle_on_prompt();
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+        herdr.set_screen_on_prompt("w1:p2", "Do you trust this folder?\n❯ 1. Yes\n  2. No\n");
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        let Summoned::Unprompted(pane, why) = summoned else {
+            panic!("{summoned:?}");
+        };
+        assert_eq!(pane, split.pane);
+        assert!(why.contains("isn't confirmed submitted"), "{why}");
+        assert!(herdr.submits().is_empty());
     }
 
     #[test]

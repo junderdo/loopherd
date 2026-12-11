@@ -3357,7 +3357,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_whose_prompt_stays_unsubmitted_still_gets_its_broker_and_exits_1() {
+    fn a_lead_whose_prompt_stays_unsubmitted_still_gets_its_broker_and_exits_unconfirmed() {
         let setup = Setup::with_lead("prompt = \"go\"");
         let req = LeadRequest {
             broker: |paths, lead| {
@@ -3382,7 +3382,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(code, 1);
+        assert_eq!(code, crate::spawn::UNCONFIRMED_EXIT);
         assert!(
             report.ends_with(
                 "unsubmitted: lead-h's prompt is still unsubmitted in its input box after 3 \
