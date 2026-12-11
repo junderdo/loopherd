@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write};
 use std::num::NonZeroUsize;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -362,7 +362,12 @@ impl Marks<'_> {
     pub fn create_new(&self, member: &str, kind: &str) -> Result<bool> {
         self.create_dir()?;
         let path = self.path(member, kind);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(MARK_MODE)
+            .open(&path)
+        {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
@@ -489,6 +494,7 @@ impl Marks<'_> {
             .create(true)
             .read(true)
             .append(true)
+            .mode(MARK_MODE)
             .open(&path)
             .with_context(|| format!("open {}", path.display()))?;
         let mut held = Lock::wait(file, crate::lock::BRIEF)
@@ -553,6 +559,9 @@ impl Held {
     }
 }
 
+/// Every mark, lock and staging file is made owner-only, whichever call makes it.
+const MARK_MODE: u32 = 0o600;
+
 /// Opens or creates `path` to write, refusing what [`open_plain`] refuses.
 fn open_regular(path: &Path) -> Result<fs::File> {
     open_plain(
@@ -581,9 +590,9 @@ fn read_regular(path: &Path) -> Result<Option<String>> {
 /// Opens `path` with `options`, refusing a symlink, a FIFO, a hard link or
 /// anything else but a plain file, without blocking on a FIFO.
 fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
     let file = options
-        .mode(0o600)
+        .mode(MARK_MODE)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
@@ -2390,6 +2399,51 @@ mod tests {
             .unwrap_err();
 
         assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
+    }
+
+    #[test]
+    fn every_way_of_making_a_mark_leaves_it_and_its_siblings_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let marks = mailboxes.marks();
+
+        marks.create_new("lh-1", "created").unwrap();
+        marks.write("lh-1", "written", "text").unwrap();
+        marks.append("lh-1", "appended", "text\n").unwrap();
+        marks
+            .add_lines("lh-1", "added", &["line".to_string()])
+            .unwrap();
+        marks
+            .hold("lh-1", "touched", Duration::from_secs(1))
+            .unwrap()
+            .touch()
+            .unwrap();
+
+        let mut names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "lh-1.added",
+                "lh-1.appended",
+                "lh-1.created",
+                "lh-1.touched",
+                "lh-1.touched.lock",
+                "lh-1.written",
+                "lh-1.written.lock",
+            ]
+        );
+        for name in names {
+            let mode = fs::metadata(dir.path().join(&name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
     }
 
     #[test]

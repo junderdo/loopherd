@@ -568,6 +568,26 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_mark_an_older_binary_left_neither_waits_nor_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join(".awaiting-p.staged");
+        std::fs::write(&staged, "lead-h").unwrap();
+        Mailboxes::at(dir.path())
+            .append(
+                "lead-h",
+                &Entry::new(
+                    at("2026-11-24T10:00:00Z"),
+                    Body::report(Kind::Gate, "Gate request: #9"),
+                ),
+            )
+            .unwrap();
+
+        assert_eq!(wait(&Mailboxes::at(dir.path()), "lead-h"), None);
+        assert_eq!(started(&Mailboxes::at(dir.path()), "lead-h"), None);
+        assert_eq!(std::fs::read_to_string(&staged).unwrap(), "lead-h");
+    }
+
+    #[test]
     fn a_mark_waits_for_the_pane_s_lock() {
         let dir = tempfile::tempdir().unwrap();
         mark(&Mailboxes::at(dir.path()), "p-lead", "lead-h").unwrap();
