@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::authority::Locks;
-use crate::broker::{LockHeld, RestartBroker, StartBroker};
+use crate::broker::{self, LockHeld, RestartBroker, StartBroker};
 use crate::herd::Paths;
 use crate::herdr::{
     Agent, AgentStatus, Herdr, Pane, StartOutcome, Workspace, wait_for_shell_prompt,
@@ -28,6 +28,10 @@ pub const REARM_PROMPT: &str = "You were revived after a restart, so your \
 or plain `--all`), then read the skill's Lead section \
 (`loopherd --skill --section lead`, not the whole skill) and re-arm your \
 watch as it says.";
+
+/// How long revive waits for a broker it restarts to answer its request in flight: a
+/// feed's may take hours, holding up every lead after it. A restart given up on is owed.
+const RESTART_WITHIN: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct ReviveRequest {
@@ -55,7 +59,7 @@ pub struct ReviveRequest {
     pub sandbox: Probe,
     pub broker: StartBroker,
     /// Run instead of `broker` for a lead whose recorded `PATH` revive
-    /// changed, so a broker already running takes it on.
+    /// changed, or whose broker restart is owed, so a broker already running takes it on.
     pub restart_broker: RestartBroker,
     /// Only start the brokers of alive leads: resume, prompt and note nothing.
     pub brokers_only: bool,
@@ -238,18 +242,21 @@ pub fn revive(
             }
         }
         warnings.extend(handoff_warnings);
-        let path_changed = kept_path() != path_before;
+        let restart = kept_path() != path_before || broker::restart_owed(&req.paths, &record.name);
         if record.is_lead()
             && !record.retired
             && !req.dry_run
             && !elsewhere(here.as_deref(), &record)
             && (!req.brokers_only || matches!(outcome, Outcome::Alive { .. }))
-            && let Err(e) = match path_changed {
-                true => (req.restart_broker)(&req.paths, &record.name),
+            && let Err(e) = match restart {
+                true => (req.restart_broker)(&req.paths, &record.name, RESTART_WITHIN),
                 false => (req.broker)(&req.paths, &record.name).map(|_| ()),
             }
         {
             warnings.push(match e.downcast_ref::<LockHeld>() {
+                _ if restart => format!(
+                    "its broker wasn't restarted onto its PATH, which a later revive retries: {e:#}"
+                ),
                 Some(held) => format!(
                     "its broker didn't start, as {}, which revive doesn't stop: {e:#}",
                     held.holder()
@@ -1144,7 +1151,7 @@ mod tests {
             paths: own_paths(),
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             broker: |_, _| Ok(false),
-            restart_broker: |_, _| Ok(()),
+            restart_broker: |_, _, _| Ok(()),
             brokers_only: false,
             terminate: terminate_watch,
             signalable: || Ok(()),
@@ -3840,7 +3847,10 @@ mod tests {
         }
         let req = ReviveRequest {
             broker: |paths, lead| note(paths, format!("started {lead}\n")).map(|()| true),
-            restart_broker: |paths, lead| note(paths, format!("restarted {lead}\n")),
+            restart_broker: |paths, lead, within| {
+                let within = humantime::format_duration(within);
+                note(paths, format!("restarted {lead} within {within}\n"))
+            },
             ..request()
         };
 
@@ -3848,11 +3858,36 @@ mod tests {
 
         assert_eq!(code, 0, "{out}");
         let brokers = std::fs::read_to_string(own_paths().state_dir().join("brokers")).unwrap();
-        assert_eq!(brokers, "started lead-a\nrestarted lead-old\n");
+        assert_eq!(brokers, "started lead-a\nrestarted lead-old within 30s\n");
         let kept = sandbox::Lead::kept(&own_paths(), "lead-old")
             .unwrap()
             .unwrap();
         assert!(kept.path.is_some(), "revive records the PATH");
+    }
+
+    #[test]
+    fn a_lead_whose_broker_restart_is_owed_has_it_restarted_though_its_path_is_unchanged() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        crate::broker::testing::owe_restart(&own_paths(), "lead-h");
+        let req = ReviveRequest {
+            broker: |_, lead| anyhow::bail!("started {lead}'s broker, not restarted it"),
+            restart_broker: |_, lead, _| anyhow::bail!("{lead}'s broker didn't stop"),
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "warning lead-h: its broker wasn't restarted onto its PATH, which a later revive \
+                 retries: lead-h's broker didn't stop\n\
+                 alive lead-h w1:p4 (prompted to re-arm its watch)",
+                1
+            )
+        );
     }
 
     #[test]
