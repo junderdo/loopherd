@@ -9974,3 +9974,67 @@ fn a_rerun_leaves_a_merge_line_init_did_not_write_and_a_missing_one_for_the_huma
         assert_eq!(fs::read_to_string(&lead_file).unwrap(), before);
     }
 }
+
+#[test]
+fn a_herd_init_writes_with_merge_has_squash_merge_declined() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.allow_merges(false, true);
+    assert_ok(&fixture.init(&[]));
+
+    let out = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+
+    assert_ok(&out);
+    assert!(
+        !text(&out.stdout).contains("squash-merge"),
+        "{}",
+        text(&out.stdout)
+    );
+    let declined = herd_toml(&fixture)["declined"].as_array().cloned();
+    assert_eq!(declined, Some(vec!["squash-merge".into()]));
+}
+
+#[test]
+fn a_rerun_adding_a_lead_with_merge_has_squash_merge_declined() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--no-lead"]));
+    fixture.allow_merges(false, true);
+
+    let typed = [
+        "",  // repo
+        "",  // checks
+        "",  // max
+        "y", // lead
+        "",  // merge_guard
+        "y", // apply
+        "",  // limit
+        "",  // account
+        "",  // branch
+        "n", // groom
+        "n", // wayfinding
+        "n", // grill-batch
+    ];
+
+    let rerun = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));
+
+    assert_ok(&rerun);
+    assert!(lead_merge_line(&fixture).contains(" --merge --match-head-commit"));
+    let declined = herd_toml(&fixture)["declined"].as_array().cloned().unwrap();
+    assert!(declined.contains(&"squash-merge".into()), "{declined:?}");
+    assert!(
+        !text(&rerun.stdout).contains("squash-merge —"),
+        "{}",
+        text(&rerun.stdout)
+    );
+    let upgrade = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+    assert_eq!(text(&upgrade.stdout), "herd widgets is up to date\n");
+}
+
+#[test]
+fn a_herd_init_writes_with_squash_declines_nothing() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.allow_merges(true, false);
+
+    assert_ok(&fixture.init(&[]));
+
+    assert!(!herd_toml(&fixture).contains_key("declined"));
+}
