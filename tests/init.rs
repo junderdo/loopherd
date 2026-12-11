@@ -3182,6 +3182,26 @@ fn on_a_terminal_a_rerun_of_a_github_herd_without_its_tracker_doc_asks_for_a_lea
 }
 
 #[test]
+fn off_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_still_places_checks() {
+    let fixture = Fixture::with_herd(TRACKERS[2]);
+    fs::remove_file(fixture.repo().join("docs/agents/issue-tracker.md")).unwrap();
+    let file = fixture.herds().join("widgets.toml");
+    let before = fs::read_to_string(&file).unwrap();
+
+    let out = fixture.loopherd(&["init", "--check", "cargo build"]);
+
+    assert_ok(&out);
+    let now = fs::read_to_string(&file).unwrap();
+    assert!(now.contains("   - `cargo build`\n"), "{now}");
+    assert_eq!(
+        now.replace("   - `cargo build`\n", ""),
+        before
+            .replace("   - `cargo test`\n", "")
+            .replace("   - `cargo fmt --check`\n", "")
+    );
+}
+
+#[test]
 fn on_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_asks_no_lead() {
     let fixture = Fixture::with_herd(TRACKERS[2]);
     fs::remove_dir_all(fixture.herds()).unwrap();

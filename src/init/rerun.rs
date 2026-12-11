@@ -31,6 +31,7 @@ pub(super) fn rerun(
     let herd_file = paths.definitions.location(&name)?;
     let lead_file = lead_file(paths, &name);
     let recorded = Recorded::read(paths, &name);
+    let base = recorded.as_ref().and_then(|r| base(paths, &repo, &name, r));
     let mut run = Rerun {
         paths,
         name: &name,
@@ -38,7 +39,8 @@ pub(super) fn rerun(
         herd_file: &herd_file,
         // What init would write for the herd as it stands, to find where a
         // setting's text sits; none when the herd file doesn't say enough.
-        base: recorded.as_ref().and_then(|r| base(paths, &repo, &name, r)),
+        base: base.clone().map(|(herd, _)| herd),
+        tracker_known: base.is_some_and(|(_, known)| known),
         checks_as_init_writes: recorded
             .as_ref()
             .is_some_and(|r| !r.checks.is_empty() && !r.checks_reworded),
@@ -126,29 +128,38 @@ fn merge_ask_method(lead: &str) -> MergeMethod {
     }
 }
 
-/// The herd as today's init would settle it from what its herd file records.
-/// Without the repo's tracker doc, the tracker is the built-in one whose
-/// `[queue] source` the herd file has; none when no built-in's matches.
-fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<Herd> {
+/// The herd as today's init would settle it from what its herd file records,
+/// and whether its tracker is known. Without the repo's tracker doc, the
+/// tracker is the built-in one whose `[queue] source` the herd file has; when
+/// none matches it is unknown, and GitHub's herd still places other settings.
+fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<(Herd, bool)> {
     let herd_with = |tracker| settled(paths, repo, name, recorded, tracker);
-    match tracker::read(&repo.join(tracker::TRACKER_DOC)).ok()? {
-        Some(_) => herd_with(tracker::resolve(repo, None).ok()?),
-        None => {
-            let herd_file = paths.definitions.location(name).ok()?;
-            let source = queue_source(&paths.definitions.read(name).ok()?)?;
-            [super::Tracker::GitHub, super::Tracker::Local]
-                .into_iter()
-                .filter_map(|choice| tracker::resolve(repo, Some(choice)).ok())
-                .filter_map(herd_with)
-                .find(|herd| {
-                    rendered(paths, herd).is_ok_and(|r| {
-                        r.files.iter().any(|(path, text)| {
-                            *path == herd_file && queue_source(text) == Some(source.clone())
-                        })
-                    })
-                })
-        }
+    if tracker::read(&repo.join(tracker::TRACKER_DOC))
+        .ok()?
+        .is_some()
+    {
+        return Some((herd_with(tracker::resolve(repo, None).ok()?)?, true));
     }
+    let herd_file = paths.definitions.location(name).ok()?;
+    let source = queue_source(&paths.definitions.read(name).ok()?);
+    let mut herds = [super::Tracker::GitHub, super::Tracker::Local]
+        .into_iter()
+        .filter_map(|choice| tracker::resolve(repo, Some(choice)).ok())
+        .filter_map(herd_with)
+        .peekable();
+    let github = herds.peek()?.clone();
+    let matched = herds.find(|herd| {
+        source.is_some()
+            && rendered(paths, herd).is_ok_and(|r| {
+                r.files
+                    .iter()
+                    .any(|(path, text)| *path == herd_file && queue_source(text) == source)
+            })
+    });
+    Some(match matched {
+        Some(herd) => (herd, true),
+        None => (github, false),
+    })
 }
 
 fn queue_source(herd_file: &str) -> Option<String> {
@@ -200,6 +211,8 @@ struct Rerun<'a> {
     ask: &'a ask::Asker,
     herd_file: &'a Path,
     base: Option<Herd>,
+    /// Whether the base's tracker is the herd's, which the lead's prompt follows.
+    tracker_known: bool,
     checks_as_init_writes: bool,
     steps: Vec<String>,
 }
@@ -313,7 +326,7 @@ impl Rerun<'_> {
         given: Option<bool>,
         guard: Option<MergeGuard>,
     ) -> Result<()> {
-        let Some(base) = self.base.clone() else {
+        let Some(base) = self.base.clone().filter(|_| self.tracker_known) else {
             return self.skip(guard.is_some(), "lead", "a [lead] table");
         };
         let question =
