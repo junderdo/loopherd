@@ -748,8 +748,10 @@ fn settle(
         }
         None => None,
     };
-    let branch = match &github {
-        Some(github) => gh(
+    let recorded_branch = recorded.as_ref().and_then(|r| r.branch.clone());
+    let branch = match (&github, recorded_branch) {
+        (_, Some(branch)) if mode == Mode::Diff => branch,
+        (Some(github), _) => gh(
             Some(&github.token),
             &[
                 "repo",
@@ -761,30 +763,27 @@ fn settle(
                 ".defaultBranchRef.name // \"\"",
             ],
         )?,
-        None if tracker.kind == tracker::Kind::Local => {
+        (None, _) if tracker.kind == tracker::Kind::Local => {
             let branch = crate::worktree::default_branch(&repo)?;
             branch
                 .strip_prefix("origin/")
                 .unwrap_or(&branch)
                 .to_string()
         }
-        None => match origin_head(&repo)? {
+        (None, _) => match origin_head(&repo)? {
             Some(branch) => branch,
-            None => {
-                let recorded = recorded.as_ref().and_then(|r| r.branch.clone());
-                match recorded.or(symbolic_ref(&repo, "HEAD")?) {
-                    Some(branch) => {
-                        if mode == Mode::Write {
-                            eprintln!(
-                                "origin/HEAD isn't set, so the default branch is the checked-out \
+            None => match symbolic_ref(&repo, "HEAD")? {
+                Some(branch) => {
+                    if mode == Mode::Write {
+                        eprintln!(
+                            "origin/HEAD isn't set, so the default branch is the checked-out \
                                  {branch}; `git remote set-head origin <branch>` sets it."
-                            );
-                        }
-                        branch
+                        );
                     }
-                    None => String::new(),
+                    branch
                 }
-            }
+                None => String::new(),
+            },
         },
     };
     let unknown_branch = format!(

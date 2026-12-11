@@ -10038,3 +10038,33 @@ fn a_herd_init_writes_with_squash_declines_nothing() {
 
     assert!(!herd_toml(&fixture).contains_key("declined"));
 }
+
+#[test]
+fn on_a_terminal_a_rerun_changing_the_branch_renders_an_accepted_wayfinding_with_it() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+    let file = fixture.herds().join("widgets.toml");
+    assert!(
+        !fs::read_to_string(&file)
+            .unwrap()
+            .contains("[template.wayfinding]")
+    );
+    let typed = [
+        "", "", "", "", "", "",      // repo, checks, max, merge_guard, limit, account
+        "trunk", // default branch
+        "y",     // apply
+        "y", "y", "y", "y",
+    ];
+
+    let out = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));
+
+    assert_ok(&out);
+    let herd = fs::read_to_string(&file).unwrap();
+    let start = herd.find("[template.wayfinding]").expect(&herd);
+    let end = herd[start + 1..]
+        .find("\n[")
+        .map_or(herd.len(), |e| start + 1 + e);
+    let wayfinding = &herd[start..end];
+    assert!(wayfinding.contains("--base trunk"), "{wayfinding}");
+    assert!(!wayfinding.contains("main"), "{wayfinding}");
+}
