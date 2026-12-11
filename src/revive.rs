@@ -470,7 +470,7 @@ fn rearm_lead(
             Err(error) => Rearm::Failed(error),
             Ok(_) if req.dry_run => Rearm::WouldSend,
             Ok(_) => match herdr.prompt(name, REARM_PROMPT).and_then(|()| match pane {
-                Some(pane) => ensure_submitted(herdr, name, pane),
+                Some(pane) => ensure_submitted(herdr, name, pane, REARM_PROMPT),
                 None => Ok(()),
             }) {
                 Ok(()) => Rearm::Sent,
@@ -2512,6 +2512,26 @@ mod tests {
             ("alive lead-h w1:p4 (prompted to re-arm its watch)", 0)
         );
         assert_eq!(herdr.submits(), vec!["lead-h".to_string()]);
+    }
+
+    #[test]
+    fn a_re_arm_prompt_that_opens_a_dialog_gets_no_enter() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        herdr.set_idle_on_prompt();
+        herdr.set_screen_on_prompt("w1:p4", "Do you trust this folder?\n❯ 1. Yes\n  2. No\n");
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p4 (re-arm failed: lead-h's prompt isn't confirmed submitted, \
+                 and its input box doesn't show the prompt to press Enter on: check pane w1:p4; \
+                 run loopherd revive --name lead-h)",
+                1
+            )
+        );
+        assert!(herdr.submits().is_empty());
     }
 
     const SKIPPED_REARM: &str = " (not prompted to re-arm: its pane shows a subagent's view; \

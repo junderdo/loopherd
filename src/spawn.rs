@@ -327,8 +327,8 @@ pub fn spawn(
     sent?;
     // The member is recorded and running, so a failed check is reported, not
     // returned, letting callers finish their bookkeeping for it.
-    let unconfirmed = prompt.as_ref().and_then(|_| {
-        ensure_submitted(herdr, &req.name, &tab.pane_id)
+    let unconfirmed = prompt.as_ref().and_then(|text| {
+        ensure_submitted(herdr, &req.name, &tab.pane_id, text)
             .with_context(|| format!("checking {}'s prompt was submitted", req.name))
             .err()
             .map(Unconfirmed::from_check)
@@ -911,6 +911,28 @@ mod tests {
         assert_eq!(herdr.submits().len(), 3);
         assert_eq!(herdr.tabs().len(), 1);
         assert!(ledger.0["a"].prompt_sent);
+    }
+
+    #[test]
+    fn a_dialog_the_prompt_opens_gets_no_enter_and_exits_unconfirmed() {
+        let herdr = herdr();
+        herdr.set_idle_on_prompt();
+        herdr.set_screen_on_prompt("w1:p1", "Do you trust this folder?\n❯ 1. Yes\n  2. No\n");
+        let mut ledger = MemLedger::default();
+
+        let spawned = run(&herdr, &mut ledger, &request("a")).unwrap();
+
+        assert_eq!(
+            spawned.report("a"),
+            (
+                "tab w1:t1\npane w1:p1\nsession session-a\nunsubmitted: a's prompt isn't \
+                 confirmed submitted, and its input box doesn't show the prompt to press Enter \
+                 on: check pane w1:p1"
+                    .into(),
+                UNCONFIRMED_EXIT
+            )
+        );
+        assert!(herdr.submits().is_empty());
     }
 
     #[test]
