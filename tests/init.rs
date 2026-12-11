@@ -3159,6 +3159,29 @@ fn on_a_terminal_a_rerun_adds_a_local_trackers_lead_when_the_tracker_doc_is_gone
 }
 
 #[test]
+fn on_a_terminal_a_rerun_of_a_github_herd_without_its_tracker_doc_asks_for_a_lead() {
+    for crlf in [false, true] {
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(&["--no-lead"]));
+        fs::remove_file(fixture.repo().join("docs/agents/issue-tracker.md")).unwrap();
+        let file = fixture.herds().join("widgets.toml");
+        if crlf {
+            let herd = fs::read_to_string(&file).unwrap();
+            fs::write(&file, herd.replace('\n', "\r\n")).unwrap();
+        }
+
+        let out = fixture.on_terminal(&[], &"\n".repeat(12));
+
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(
+            shown.contains("Give the herd a lead"),
+            "crlf {crlf}: {shown}"
+        );
+    }
+}
+
+#[test]
 fn on_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_asks_no_lead() {
     let fixture = Fixture::with_herd(TRACKERS[2]);
     fs::remove_dir_all(fixture.herds()).unwrap();
