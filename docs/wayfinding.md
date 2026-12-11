@@ -239,7 +239,8 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D230](decisions/D230.md) | Amends D213. Claude's hand-back note must open and end with Claude's words (a queued message's added sentence allowed), so human text after it on the same line still answers a wait; a reworded note fails toward clearing the label (LH-765). |
 | [D231](decisions/D231.md) | Amends D91. `[shepherd] self_restart_quiet` (whole minutes, 1 to 25, default 5) sets the self-restart's warning window; `restart --self` names it, and `config set` and `herds` refuse a value outside the range (LH-821). |
 | [D232](decisions/D232.md) | Amends D224. The permission hook's note and the sighting decide under the note's lock; a watch's first poll records a block when a note sits beside an old `block-recorded` mark; and clears the ended block's notify mark; a lead's watch records its own block only when hooked; `view` shows the pane tail, not a reason, while a later request's note waits (LH-827). |
-| [D233](decisions/D233.md) | Amends D123. Revive gives a broker it restarts 30 seconds, not `FEED_WITHIN`; a failed restart leaves `<lead>.restart-owed`, which revive retries and doctor warns on; a restart checks the new broker's environment before stopping the old one (LH-841). |
+| [D233](decisions/D233.md) | Amends D220. `init` that writes `--merge` into a lead's merge line, first run or a re-run adding a lead, records `squash-merge` in the herd file's `declined`, so `herd upgrade` doesn't offer it; a `--squash` herd declines nothing. |
+| [D234](decisions/D234.md) | Amends D123. Revive gives a broker it restarts 30 seconds, not `FEED_WITHIN`; a failed restart leaves `<lead>.restart-owed`, which revive retries and doctor warns on; a restart checks the new broker's environment before stopping the old one (LH-841). |
 
 ## Emerging model
 

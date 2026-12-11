@@ -324,9 +324,14 @@ impl Rerun<'_> {
             merge_method,
             ..base.clone()
         };
+        // Rendered with the lead's merge method, so the herd file's diff is only the table.
+        let unled = Herd {
+            merge_method,
+            ..base.clone()
+        };
         let (with_lead, without_lead) = (
             rendered(self.paths, &led)?.files,
-            rendered(self.paths, &base)?.files,
+            rendered(self.paths, &unled)?.files,
         );
         let text_of = |files: &[(PathBuf, String)], path: &Path| {
             files
@@ -354,7 +359,12 @@ impl Rerun<'_> {
             .map(|change| change.value())
             .collect();
         let was = self.paths.definitions.read(self.name)?;
-        let now = format!("{}\n{}", was.trim_end(), table.trim_end_matches('\n')) + "\n";
+        let mut now = format!("{}\n{}", was.trim_end(), table.trim_end_matches('\n')) + "\n";
+        if merge_method == MergeMethod::Merge {
+            let mut doc: DocumentMut = now.parse()?;
+            herd::add_declined(&mut doc, herd::SQUASH_MERGE);
+            now = doc.to_string();
+        }
         let edits = vec![
             Edit {
                 path: lead_file.to_path_buf(),

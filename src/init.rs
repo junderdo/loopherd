@@ -1388,7 +1388,12 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         Some(guard) => format!("{}\nmerge_guard = \"{}\"", herd.switches, guard.name()),
         None => herd.switches.clone(),
     };
+    let declined = match herd.merge_method {
+        MergeMethod::Merge => format!("declined = [\"{}\"]\n", herd::SQUASH_MERGE),
+        MergeMethod::Squash => String::new(),
+    };
     let mut values = vec![
+        ("DECLINED", declined.as_str()),
         ("MERGE_METHOD", herd.merge_method.flag()),
         ("OWNER_REPO", slug),
         ("ACCOUNT", account),
