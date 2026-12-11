@@ -155,7 +155,7 @@ static MIGRATIONS: [Migration; 9] = [
         state: grill_batch,
     },
     Migration {
-        id: "squash-merge",
+        id: SQUASH_MERGE,
         explanation: "Swaps --merge for --squash in the lead prompt's `gh pr merge` lines,\n\
                       and adds the stack step for a squashed parent. Decline it where squash isn't allowed.",
         lead_reads_at_start: true,
@@ -915,7 +915,10 @@ fn names_prompt(doc: &DocumentMut, paths: &Paths, prompt: &Path) -> bool {
         })
 }
 
-fn add_declined(doc: &mut DocumentMut, id: &str) {
+/// The migration a herd whose lead merges with `--merge` has no use for.
+pub const SQUASH_MERGE: &str = "squash-merge";
+
+pub fn add_declined(doc: &mut DocumentMut, id: &str) {
     match doc.get_mut("declined").and_then(Item::as_array_mut) {
         Some(declined) => declined.push(id),
         None => {
