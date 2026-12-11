@@ -31,6 +31,7 @@ pub(super) fn rerun(
     let herd_file = paths.definitions.location(&name)?;
     let lead_file = lead_file(paths, &name);
     let recorded = Recorded::read(paths, &name);
+    let base = recorded.as_ref().and_then(|r| base(paths, &repo, &name, r));
     let mut run = Rerun {
         paths,
         name: &name,
@@ -38,7 +39,8 @@ pub(super) fn rerun(
         herd_file: &herd_file,
         // What init would write for the herd as it stands, to find where a
         // setting's text sits; none when the herd file doesn't say enough.
-        base: recorded.as_ref().and_then(|r| base(paths, &repo, &name, r)),
+        base: base.clone().map(|(herd, _)| herd),
+        tracker_known: base.is_some_and(|(_, known)| known),
         checks_as_init_writes: recorded
             .as_ref()
             .is_some_and(|r| !r.checks.is_empty() && !r.checks_reworded),
@@ -128,10 +130,54 @@ fn merge_ask_method(lead: &str) -> MergeMethod {
     }
 }
 
-/// The herd as today's init would settle it from what its herd file records.
-fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<Herd> {
-    let doc = tracker::read(&repo.join(tracker::TRACKER_DOC)).ok()?;
-    let tracker = tracker::resolve(repo, doc.is_none().then_some(super::Tracker::GitHub)).ok()?;
+/// The herd as today's init would settle it from what its herd file records,
+/// and whether its tracker is known. Without the repo's tracker doc, the
+/// tracker is the built-in one whose `[queue] source` the herd file has; when
+/// none matches it is unknown, and GitHub's herd still places other settings.
+fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<(Herd, bool)> {
+    let herd_with = |tracker| settled(paths, repo, name, recorded, tracker);
+    if tracker::read(&repo.join(tracker::TRACKER_DOC))
+        .ok()?
+        .is_some()
+    {
+        return Some((herd_with(tracker::resolve(repo, None).ok()?)?, true));
+    }
+    let herd_file = paths.definitions.location(name).ok()?;
+    let source = queue_source(&paths.definitions.read(name).ok()?);
+    let mut herds = [super::Tracker::GitHub, super::Tracker::Local]
+        .into_iter()
+        .filter_map(|choice| tracker::resolve(repo, Some(choice)).ok())
+        .filter_map(herd_with)
+        .peekable();
+    let github = herds.peek()?.clone();
+    let matched = herds.find(|herd| {
+        source.is_some()
+            && rendered(paths, herd).is_ok_and(|r| {
+                r.files
+                    .iter()
+                    .any(|(path, text)| *path == herd_file && queue_source(text) == source)
+            })
+    });
+    Some(match matched {
+        Some(herd) => (herd, true),
+        None => (github, false),
+    })
+}
+
+fn queue_source(herd_file: &str) -> Option<String> {
+    let herd: toml::Table = herd_file.parse().ok()?;
+    let source = herd.get("queue")?.get("source")?.as_str()?;
+    // A CRLF herd file keeps its line endings inside multi-line strings.
+    Some(source.replace("\r\n", "\n"))
+}
+
+fn settled(
+    paths: &Paths,
+    repo: &Path,
+    name: &str,
+    recorded: &Recorded,
+    tracker: tracker::Tracker,
+) -> Option<Herd> {
     let github = recorded.github.as_ref().map(|slug| GitHub {
         slug: slug.clone(),
         account: recorded.account.clone().unwrap_or_default(),
@@ -167,6 +213,8 @@ struct Rerun<'a> {
     ask: &'a ask::Asker,
     herd_file: &'a Path,
     base: Option<Herd>,
+    /// Whether the base's tracker is the herd's, which the lead's prompt follows.
+    tracker_known: bool,
     checks_as_init_writes: bool,
     steps: Vec<String>,
 }
@@ -254,12 +302,17 @@ impl Rerun<'_> {
                 self.set_key(&["lead", "merge_guard"], Some(value(to.name())))?
             }
             _ => {
-                eprintln!(
+                let why = format!(
                     "merge_guard: not changed, as the herd's text isn't init's own; in {} set \
                      [lead] merge_guard = \"credentials\", [worker] sandbox = \"require\" and \
                      each gh command's GH_TOKEN=${{GH_TOKEN:-$(gh auth token --user <login>)}}",
                     self.herd_file.display()
                 );
+                // Off a terminal only a flag asks for the switch.
+                if !self.ask.terminal {
+                    bail!(why);
+                }
+                eprintln!("{why}");
                 false
             }
         };
@@ -275,7 +328,7 @@ impl Rerun<'_> {
         given: Option<bool>,
         guard: Option<MergeGuard>,
     ) -> Result<()> {
-        let Some(base) = self.base.clone() else {
+        let Some(base) = self.base.clone().filter(|_| self.tracker_known) else {
             return self.skip(guard.is_some(), "lead", "a [lead] table");
         };
         let question =
@@ -719,10 +772,15 @@ impl Rerun<'_> {
         }
     }
 
-    /// Says, on a terminal or when a flag asked for it, that `setting` isn't
-    /// as init writes it and so is edited by hand at `place`.
+    /// Says on a terminal that `setting` isn't as init writes it and so is
+    /// edited by hand at `place`; off one, refuses the flag that asked for it.
     fn skip(&self, flagged: bool, setting: &str, place: &str) -> Result<()> {
-        if self.ask.terminal || flagged {
+        if flagged && !self.ask.terminal {
+            bail!(
+                "{setting}: not changed, as the herd's text isn't init's own; edit it in {place}"
+            );
+        }
+        if self.ask.terminal {
             eprintln!(
                 "{setting}: not asked, as the herd's text isn't init's own; edit it in {place}"
             );
@@ -858,6 +916,7 @@ prompt = "work {key}"
             ask: &ask::Asker { terminal: false },
             herd_file: &herd_file,
             base: None,
+            tracker_known: false,
             checks_as_init_writes: false,
             steps: vec![],
         };

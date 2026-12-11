@@ -3120,6 +3120,117 @@ fn on_a_terminal_a_rerun_adds_a_lead_as_init_writes_one() {
 }
 
 #[test]
+fn on_a_terminal_a_rerun_adds_a_local_trackers_lead_when_the_tracker_doc_is_gone() {
+    let fixture = Fixture::with_herd(&["--tracker", "local"]);
+    let led = fixture.config_listing();
+    fs::remove_dir_all(fixture.herds()).unwrap();
+    assert_ok(&fixture.init(&[
+        "--no-lead",
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
+    fs::remove_file(fixture.repo().join("docs/agents/issue-tracker.md")).unwrap();
+    let typed = [
+        "",  // repo
+        "",  // checks
+        "",  // max
+        "y", // lead
+        "",  // merge_guard
+        "y", // apply
+        "", "", "", "",
+    ];
+
+    let out = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));
+
+    assert_ok(&out);
+    let lead = |listing: Vec<(PathBuf, String)>| {
+        listing
+            .into_iter()
+            .find(|(path, _)| path.ends_with("widgets-lead.md"))
+            .map(|(_, text)| text)
+            .expect("a lead prompt")
+    };
+    assert!(text(&out.stdout).contains("loopherd lead widgets"));
+    assert_eq!(lead(fixture.config_listing()), lead(led));
+}
+
+#[test]
+fn on_a_terminal_a_rerun_of_a_github_herd_without_its_tracker_doc_asks_for_a_lead() {
+    for crlf in [false, true] {
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(&["--no-lead"]));
+        fs::remove_file(fixture.repo().join("docs/agents/issue-tracker.md")).unwrap();
+        let file = fixture.herds().join("widgets.toml");
+        if crlf {
+            let herd = fs::read_to_string(&file).unwrap();
+            fs::write(&file, herd.replace('\n', "\r\n")).unwrap();
+        }
+
+        let out = fixture.on_terminal(&[], &"\n".repeat(12));
+
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(
+            shown.contains("Give the herd a lead"),
+            "crlf {crlf}: {shown}"
+        );
+    }
+}
+
+#[test]
+fn off_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_still_places_checks() {
+    let fixture = Fixture::with_herd(TRACKERS[2]);
+    fs::remove_file(fixture.repo().join("docs/agents/issue-tracker.md")).unwrap();
+    let file = fixture.herds().join("widgets.toml");
+    let before = fs::read_to_string(&file).unwrap();
+
+    let out = fixture.loopherd(&["init", "--check", "cargo build"]);
+
+    assert_ok(&out);
+    let now = fs::read_to_string(&file).unwrap();
+    assert!(now.contains("   - `cargo build`\n"), "{now}");
+    assert_eq!(
+        now.replace("   - `cargo build`\n", ""),
+        before
+            .replace("   - `cargo test`\n", "")
+            .replace("   - `cargo fmt --check`\n", "")
+    );
+}
+
+#[test]
+fn on_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_asks_no_lead() {
+    let fixture = Fixture::with_herd(TRACKERS[2]);
+    fs::remove_dir_all(fixture.herds()).unwrap();
+    assert_ok(&fixture.init(&[
+        "--no-lead",
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
+    fill_in_the_source(&fixture);
+    fs::remove_file(fixture.repo().join("docs/agents/issue-tracker.md")).unwrap();
+    let unled = fixture.config_listing();
+
+    let out = fixture.on_terminal(&[], &"\n".repeat(12));
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(!shown.contains("Give the herd a lead"), "{shown}");
+    assert!(shown.contains("lead: not asked"), "{shown}");
+    assert_eq!(
+        without_backups(without_locks(fixture.config_listing())),
+        unled
+    );
+}
+
+#[test]
 fn on_a_terminal_an_unreadable_herd_file_is_refused_before_the_name_is_asked() {
     let fixture = Fixture::new(&["acme"]);
     fs::create_dir_all(fixture.herds()).unwrap();
@@ -9965,13 +10076,58 @@ fn a_rerun_leaves_a_merge_line_init_did_not_write_and_a_missing_one_for_the_huma
 
         let out = fixture.loopherd(&["init", "--merge-guard", "credentials"]);
 
-        assert_ok(&out);
+        assert_eq!(out.status.code(), Some(1));
         let shown = text(&out.stderr);
         assert!(
             shown.contains("merge_guard: not changed, as the herd's text isn't init's own"),
             "{shown}"
         );
+        assert!(!text(&out.stdout).contains("up to date"));
         assert_eq!(fs::read_to_string(&lead_file).unwrap(), before);
+    }
+}
+
+#[test]
+fn off_a_terminal_a_rerun_refuses_a_check_or_gh_account_it_cant_place() {
+    let reworded = |herd: String| herd.replace("   - `cargo test`", "   - run `cargo test` twice");
+    let unplaceable = |herd: String| herd.replacen("--user acme", "--user someone", 1);
+    for (flag, value, edit, why) in [
+        (
+            "--check",
+            "cargo build",
+            &reworded as &dyn Fn(String) -> String,
+            "checks: not changed, as the herd's text isn't init's own",
+        ),
+        (
+            "--gh-account",
+            "other",
+            &unplaceable,
+            "gh account: not changed, as the herd's text isn't init's own",
+        ),
+    ] {
+        let fixture = Fixture::new(&["acme", "other"]);
+        assert_ok(&fixture.init(&[
+            "--with",
+            "groom",
+            "--with",
+            "wayfinding",
+            "--with",
+            "grill-batch",
+        ]));
+        let file = fixture.herds().join("widgets.toml");
+        fs::write(&file, edit(fs::read_to_string(&file).unwrap())).unwrap();
+        let before = fixture.config_listing();
+
+        let out = fixture.loopherd(&["init", flag, value]);
+
+        assert_eq!(out.status.code(), Some(1), "{flag}");
+        assert!(
+            text(&out.stderr).contains(why),
+            "{flag}: {}",
+            text(&out.stderr)
+        );
+        assert!(!text(&out.stdout).contains("up to date"), "{flag}");
+        assert_eq!(fixture.config_listing(), before, "{flag}");
     }
 }
 
