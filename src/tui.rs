@@ -2541,6 +2541,28 @@ max = 3
     }
 
     #[test]
+    fn a_blocked_members_detail_shows_no_reason_of_an_earlier_block_a_later_request_followed() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        herdr.set_screen("w1:pb", "Do you want to proceed?\n");
+        record_block(mail.path(), "b", "permission: Bash rm a");
+        let mailboxes = Mailboxes::at(mail.path());
+        crate::pane_event::note_block_reason(
+            &mailboxes,
+            "b",
+            "permission: Bash rm b",
+            SystemTime::now(),
+        )
+        .unwrap();
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let shown = pane_text(&render_at(&app, now, 120, 24), "b");
+
+        assert!(!shown.iter().any(|l| l.contains("rm a")), "{shown:#?}");
+        assert!(shown.iter().any(|l| l.contains("proceed")), "{shown:#?}");
+    }
+
+    #[test]
     fn a_blocked_members_detail_without_a_reason_shows_its_panes_last_lines() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let mail = quiet_mail(&ledger);

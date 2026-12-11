@@ -420,19 +420,6 @@ impl Marks<'_> {
         self.hold(member, kind, crate::lock::BRIEF)?.write(text)
     }
 
-    /// Removes the mark and returns its text, or `None` when there is none.
-    /// Under [`Marks::write`]'s lock, so a text written meanwhile isn't
-    /// removed unread.
-    pub fn take(&self, member: &str, kind: &str) -> Result<Option<String>> {
-        if !self.exists(member, kind) {
-            return Ok(None);
-        }
-        let held = self.hold(member, kind, crate::lock::BRIEF)?;
-        let text = held.read()?;
-        held.remove()?;
-        Ok(text)
-    }
-
     /// Takes the mark's lock, `<member>.<kind>.lock`, within `wait`, for a
     /// read and change that no other holder interleaves with.
     pub fn hold(&self, member: &str, kind: &str, wait: Duration) -> Result<Held> {
