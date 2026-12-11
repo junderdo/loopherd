@@ -99,14 +99,22 @@ fn refuse_fixed_flags(req: &Request) -> Result<()> {
     Ok(())
 }
 
-/// The method the lead prompt's `gh pr merge` line names: squash unless it says
-/// `--merge`, as for a herd without a lead, whose prompt names none.
+/// The method the lead prompt's merge-ask line names, the word after
+/// `gh pr merge <n> --repo <slug>`: squash unless it is `--merge`, as for a
+/// herd without a lead, whose prompt has no such line.
 fn written_merge_method(paths: &Paths, lead_file: &Path) -> MergeMethod {
-    let lead = paths.definitions.read_prompt(prompt_file(lead_file));
-    let says_merge = lead.is_ok_and(|lead| {
-        lead.lines()
-            .filter(|line| line.contains("gh pr merge"))
-            .any(|line| line.split_whitespace().any(|word| word == "--merge"))
+    let lead = paths
+        .definitions
+        .read_prompt(prompt_file(lead_file))
+        .unwrap_or_default();
+    let says_merge = lead.lines().any(|line| {
+        let words: Vec<&str> = line
+            .split_whitespace()
+            .map(|word| word.trim_start_matches('`'))
+            .collect();
+        words
+            .windows(7)
+            .any(|w| w[..5] == ["gh", "pr", "merge", "<n>", "--repo"] && w[6] == "--merge")
     });
     match says_merge {
         true => MergeMethod::Merge,

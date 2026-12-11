@@ -337,29 +337,41 @@ impl MergeMethod {
 
 /// The method `slug` allows when it allows only squash or only merge commits;
 /// else, both allowed or unreadable (no `token` included), the human's pick,
-/// squash by default.
+/// squash by default, which off a terminal is noted on stderr.
 fn merge_method(slug: &str, token: Option<&str>, ask: &ask::Asker) -> Result<MergeMethod> {
-    let allowed = token.and_then(|token| {
-        gh(
-            Some(token),
-            &[
-                "repo",
-                "view",
-                slug,
-                "--json",
-                "squashMergeAllowed,mergeCommitAllowed",
-                "--jq",
-                "[.squashMergeAllowed, .mergeCommitAllowed] | map(tostring) | join(\" \")",
-            ],
-        )
-        .ok()
-    });
-    let why = match allowed.as_deref().map(str::trim) {
-        Some("true false") => return Ok(MergeMethod::Squash),
-        Some("false true") => return Ok(MergeMethod::Merge),
-        Some("true true") => format!("{slug} allows squash and merge commits."),
-        _ => format!("init can't read which merge methods {slug} allows."),
+    let unreadable = format!("init can't read which merge methods {slug} allows");
+    let args = [
+        "repo",
+        "view",
+        slug,
+        "--json",
+        "squashMergeAllowed,mergeCommitAllowed",
+        "--jq",
+        "[.squashMergeAllowed, .mergeCommitAllowed] | map(tostring) | join(\" \")",
+    ];
+    let why = match token.map(|token| gh_output(Some(token), &args)) {
+        Some(Ok(output)) if output.status.success() => {
+            match String::from_utf8_lossy(&output.stdout).trim() {
+                "true false" => return Ok(MergeMethod::Squash),
+                "false true" => return Ok(MergeMethod::Merge),
+                "true true" => format!("{slug} allows squash and merge commits."),
+                _ => format!("{unreadable}."),
+            }
+        }
+        Some(Ok(output)) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            match stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
+                Some(first) => format!("{unreadable}: {first}"),
+                None => format!("{unreadable}."),
+            }
+        }
+        Some(Err(err)) => format!("{unreadable}: {err}"),
+        None => format!("{unreadable}."),
     };
+    if !ask.terminal {
+        eprintln!("{why} Off a terminal, the lead's merge line takes --squash.");
+        return Ok(MergeMethod::Squash);
+    }
     ask.value(
         "Merge method",
         &format!("{why}\n{}", explain::MERGE_METHOD),
