@@ -53,13 +53,14 @@ for yourself. The herds run themselves in between.
 - `watch` says when a member has stalled: idle after a paused stop for
   `stalled_after` minutes (30 by default).
 - `status` and the view show a worker that reported `done` and has stopped
-  as `in review`, not herdr's `done`. The view's `PR` column ties each
-  member to its PR, and a lead's reviewer to the member it's reviewing.
+  as `in review`, not herdr's `done`. The view's `PR` column shows each
+  member's PR, and a lead's reviewer row names the member it's reviewing.
 - A member blocked on a permission prompt says why (`permission: <tool>
   <target>`) in `watch`, its notification and the view, through the new
   `PermissionRequest` hook that `install-hook` adds.
 - Each lead's broker records its gate runs, and `loopherd stats` adds
-  `gates`, `re-gates`, `gate time` and `lead wait` to every retired run.
+  `gates`, `re-gates`, `gate time` and `lead wait` to each retired run
+  started since its herd's first recorded gate run.
 - `loopherd herd upgrade` offers existing herds the `groom` template that
   `init --with groom` writes.
 
@@ -82,8 +83,10 @@ It installs the latest release as `~/.local/bin/loopherd` (put
 `~/.local/bin` on `PATH`), adds loopherd's Claude hooks and skill (backing
 up `settings.json` first), runs `loopherd setup`, and finishes with
 `loopherd doctor`. It takes no options: it asks about each extra (agent
-types, skills, the herdr plugin, herdr key bindings) as it installs, and
-with no terminal it installs loopherd and its hooks and skips the extras.
+types, skills, the herdr plugin, herdr key bindings) as it installs; all
+but the agent types need [`jq`](https://jqlang.github.io/jq/download/), and
+it skips them without it. With no terminal it installs loopherd and its
+hooks and skips the extras.
 Unattended installs of the extras go through `scripts/install`'s flags,
 from a checkout. Pin a release with `LOOPHERD_VERSION=v0.2.1` in front of
 `sh`. Update with
