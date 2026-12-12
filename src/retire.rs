@@ -1560,12 +1560,28 @@ mod tests {
     }
 
     #[test]
-    fn close_removes_a_clean_detached_clone_whose_branches_are_merged() {
+    fn close_keeps_a_detached_clone_on_a_commit_no_branch_holds() {
         let root = tempfile::tempdir().unwrap();
         let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         git_in(&wt, &["checkout", "--quiet", "--detach"]);
         commit(&wt, "detached work no branch holds");
+
+        let out = close(&herdr, &mut ledger);
+
+        kept_line(
+            &out,
+            &wt,
+            "its detached HEAD has commits not pushed to origin",
+        );
+    }
+
+    #[test]
+    fn close_removes_a_clean_detached_clone_whose_commits_are_all_merged() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
 
         let out = close(&herdr, &mut ledger);
 

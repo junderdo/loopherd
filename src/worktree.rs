@@ -94,8 +94,13 @@ pub fn ensure_worktree(repo: &Path, branch: &str) -> Result<PathBuf> {
     let refspec = format!("{local}:{local}");
     let fetch_local = ["fetch", "--quiet", main, &refspec];
     let base;
+    let upstream = format!("--set-upstream-to={remote}");
     let checkout: Vec<Vec<&str>> = if has_ref(repo, &local) {
-        vec![fetch_local.to_vec(), vec!["checkout", "--quiet", branch]]
+        let mut steps = vec![fetch_local.to_vec(), vec!["checkout", "--quiet", branch]];
+        if has_ref(repo, &format!("refs/remotes/{remote}")) {
+            steps.push(vec!["branch", "--quiet", &upstream]);
+        }
+        steps
     } else if has_ref(repo, &format!("refs/remotes/{remote}")) {
         vec![vec![
             "checkout", "--quiet", "--track", "-b", branch, &remote,
@@ -128,13 +133,18 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
     // git refuses a linked worktree as a reference; its common dir works.
     let reference = common_dir(repo)?;
     let reference = reference.to_str().context("repo path is not UTF-8")?;
-    // The clone reaches origin through the same rewrites the main checkout does.
-    let rewrites = git(
+    // The clone reaches origin, and commits, as the main checkout does.
+    let carried = git(
         repo,
-        &["config", "--local", "--get-regexp", r"^url\..*insteadof$"],
+        &[
+            "config",
+            "--local",
+            "--get-regexp",
+            r"^(url\..*insteadof|core\.sshcommand|user\..*|credential\..*)$",
+        ],
     )
     .unwrap_or_default();
-    let rewrites: Vec<String> = rewrites
+    let carried: Vec<String> = carried
         .lines()
         .filter_map(|line| line.split_once(' '))
         .map(|(key, value)| format!("{key}={value}"))
@@ -149,8 +159,8 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
         "-c",
         &marker,
     ];
-    for rewrite in &rewrites {
-        args.extend(["-c", rewrite]);
+    for setting in &carried {
+        args.extend(["-c", setting]);
     }
     args.extend([url.as_str(), path_str]);
     let mut command = plain_git(Path::new("."));
@@ -384,9 +394,16 @@ impl Clearing {
     /// Removes the clones and worktrees, then the local branch, leaving origin
     /// alone. A clone that changed since it was planned is left, failing.
     pub fn remove_local(&self) -> Result<()> {
-        for (path, _) in &self.worktrees {
+        for (path, planned) in &self.worktrees {
             if is_clone(&self.repo, path)? {
                 let clone = Borrowed::new(&self.repo, path)?;
+                if &clone.head != planned {
+                    bail!(
+                        "{} moved to {} since it was checked",
+                        path.display(),
+                        clone.head
+                    );
+                }
                 if let Some(why) = clone.operation().map(|op| format!("a {op} in progress")) {
                     bail!("{} now has {why}", path.display());
                 }
@@ -587,6 +604,7 @@ pub fn plan_clear(
     let mut clone_heads = vec![];
     for clone in &clones {
         clone_heads.extend(clone.branch_heads()?.into_iter().map(|(_, head)| head));
+        clone_heads.extend(clone.other_refs()?.into_iter().map(|(_, commit)| commit));
     }
     let objects: Vec<PathBuf> = clones
         .iter()
@@ -873,7 +891,7 @@ impl Borrowed {
         for file in ["HEAD", "packed-refs", "index", "info/exclude"] {
             copy_regular(&own.join(file), &dir.path().join(file))?;
         }
-        copy_tree(&own.join("refs/heads"), &dir.path().join("refs/heads"))?;
+        copy_tree(&own.join("refs"), &dir.path().join("refs"))?;
         std::fs::create_dir_all(dir.path().join("objects/info"))?;
         let objects = [own.join("objects"), common_dir(repo)?.join("objects")];
         let alternates: Vec<String> = objects
@@ -926,9 +944,13 @@ impl Borrowed {
             .map(|(_, op)| *op)
     }
 
-    /// [`unclean`] for the clone. A submodule's git dir is the member's to
+    /// [`unclean`] for the clone, where a stash also counts, since it goes
+    /// with the clone. A submodule's git dir is the member's to
     /// write, so git never enters one, and a clone holding one is never clean.
     fn unclean(&self) -> Result<Option<String>> {
+        if self.has_ref("refs/stash")? {
+            return Ok(Some("a stash".into()));
+        }
         if self.clone.join(".git/modules").exists() {
             return Ok(Some("a submodule, which loopherd won't look inside".into()));
         }
@@ -947,6 +969,9 @@ impl Borrowed {
     fn unmerged(&self, repo: &Path) -> Result<Option<String>> {
         let mut branches = self.branch_heads()?;
         branches.sort_by_key(|(name, _)| Some(name) != self.branch.as_ref());
+        if self.branch.is_none() {
+            branches.push(("its detached HEAD".into(), self.head.clone()));
+        }
         fetch(repo)?;
         let base = default_branch(repo)?;
         for (branch, head) in branches {
@@ -966,7 +991,41 @@ impl Borrowed {
                 }
             }
         }
+        for (name, commit) in self.other_refs()? {
+            if !has_commit(repo, &commit) {
+                return Ok(Some(format!("{name} is on commits not pushed to origin")));
+            }
+        }
         Ok(None)
+    }
+
+    fn has_ref(&self, name: &str) -> Result<bool> {
+        Ok(!self
+            .git(&["for-each-ref", "--format=%(refname)", name])?
+            .trim()
+            .is_empty())
+    }
+
+    /// Each ref besides branches, origin's and the stash, such as a tag or
+    /// notes, with the commit it peels to.
+    fn other_refs(&self) -> Result<Vec<(String, String)>> {
+        let listed = self.git(&[
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(*objectname)",
+        ])?;
+        let skipped = ["refs/heads/", "refs/remotes/", "refs/stash"];
+        Ok(listed
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(' ');
+                let name = fields.next()?;
+                let object = fields.next()?;
+                let peeled = fields.next().filter(|p| !p.is_empty());
+                Some((name, peeled.unwrap_or(object)))
+            })
+            .filter(|(name, _)| !skipped.iter().any(|s| name.starts_with(s)))
+            .map(|(name, commit)| (name.to_string(), commit.to_string()))
+            .collect())
     }
 
     /// Each of the clone's branches with its head.
@@ -2570,6 +2629,102 @@ mod tests {
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
             Removal::Kept("uncommitted or untracked changes".into())
+        );
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_clone_holding_a_stash_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        std::fs::write(wt.join("notes"), "work in progress").unwrap();
+        git_in(&wt, &["stash", "--quiet", "--include-untracked"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("a stash".into())
+        );
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_detached_clone_on_an_unpushed_commit_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
+        commit(&wt, "detached work no branch holds");
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("its detached HEAD has commits not pushed to origin".into())
+        );
+    }
+
+    #[test]
+    fn a_clone_tagging_an_unpushed_commit_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
+        commit(&wt, "tagged");
+        git_in(&wt, &["tag", "-a", "-m", "mine", "v1"]);
+        git_in(&wt, &["checkout", "--quiet", "feat/x"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("refs/tags/v1 is on commits not pushed to origin".into())
+        );
+    }
+
+    #[test]
+    fn a_clone_gets_the_main_checkouts_ssh_identity_and_upstream() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        git_in(&repo, &["config", "core.sshCommand", "ssh -i /keys/work"]);
+        git_in(&repo, &["config", "user.email", "work@example.com"]);
+        git_in(
+            &repo,
+            &[
+                "branch",
+                "--quiet",
+                "feature/existing",
+                "origin/feature/existing",
+            ],
+        );
+
+        let wt = ensure_worktree(&repo, "feature/existing").unwrap();
+
+        let get = |key: &str| {
+            git(&wt, &["config", "--get", key])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        assert_eq!(get("core.sshCommand"), "ssh -i /keys/work");
+        assert_eq!(get("user.email"), "work@example.com");
+        assert_eq!(upstream(&wt).as_deref(), Some("origin/feature/existing"));
+    }
+
+    #[test]
+    fn a_clone_that_moved_since_it_was_planned_is_not_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let nobody = |_: &Path| None;
+        let Plan::Clear(clearing) =
+            plan_clear(&repo, Some(&wt), Some("feat/x"), Fate::Drop, &nobody).unwrap()
+        else {
+            panic!("expected a clear plan");
+        };
+        commit(&wt, "after the plan");
+
+        let err = clearing.remove_local().unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("since it was checked"),
+            "{err:#}"
         );
         assert!(wt.exists());
     }

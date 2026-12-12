@@ -164,9 +164,15 @@ impl Trust {
     }
 }
 
-/// The `projects` key Claude uses for `dir`: its absolute path.
+/// The `projects` key Claude uses for `dir`: its real path, through any
+/// symlink. A dir already removed is named through its parent's real path.
 fn key(dir: &Path) -> Result<String> {
     let dir = std::path::absolute(dir).with_context(|| format!("{}", dir.display()))?;
+    let real = dir.canonicalize().ok().or_else(|| {
+        let parent = dir.parent()?.canonicalize().ok()?;
+        Some(parent.join(dir.file_name()?))
+    });
+    let dir = real.unwrap_or(dir);
     dir.to_str()
         .map(str::to_string)
         .with_context(|| format!("{} is not UTF-8", dir.display()))
@@ -199,7 +205,9 @@ fn read_json(file: &Path) -> Result<Option<Value>> {
 /// Writes `value` to a temp file beside `file`, with `file`'s permissions,
 /// then renames it over `file`, so no reader sees it half written.
 fn write_json(file: &Path, value: &Value) -> Result<()> {
-    let dir = file
+    // A symlinked file, as from a dotfiles repo, is written through, not replaced.
+    let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let dir = target
         .parent()
         .with_context(|| format!("{} has no parent", file.display()))?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -210,11 +218,11 @@ fn write_json(file: &Path, value: &Value) -> Result<()> {
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
     std::fs::write(temp.path(), text).with_context(|| format!("write {}", file.display()))?;
-    if let Ok(meta) = std::fs::metadata(file) {
+    if let Ok(meta) = std::fs::metadata(&target) {
         std::fs::set_permissions(temp.path(), meta.permissions())
             .with_context(|| format!("copy {}'s permissions", file.display()))?;
     }
-    temp.persist(file)
+    temp.persist(&target)
         .with_context(|| format!("replace {}", file.display()))?;
     Ok(())
 }
@@ -354,6 +362,44 @@ mod tests {
         assert!(projects.get("/w/a").is_none(), "{projects}");
         assert_eq!(projects["/w/b"]["hasTrustDialogAccepted"], true);
         assert_eq!(trust.recorded().unwrap(), ["/w/b"]);
+    }
+
+    #[test]
+    fn a_dir_reached_through_a_symlink_is_keyed_by_its_real_path_until_and_after_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir_all(real.join("clone")).unwrap();
+        std::os::unix::fs::symlink(&real, root.path().join("link")).unwrap();
+        let via_link = root.path().join("link/clone");
+        let trust = trust(root.path());
+
+        trust.grant(&via_link).unwrap();
+        let key = real.join("clone").canonicalize().unwrap();
+        let key = key.to_str().unwrap();
+        assert_eq!(
+            config(root.path())["projects"][key]["hasTrustDialogAccepted"],
+            true
+        );
+
+        std::fs::remove_dir(real.join("clone")).unwrap();
+        trust.revoke(&via_link).unwrap();
+        assert!(config(root.path())["projects"].get(key).is_none());
+    }
+
+    #[test]
+    fn a_symlinked_config_is_written_through_the_link() {
+        let root = tempfile::tempdir().unwrap();
+        let dotfiles = root.path().join("dotfiles");
+        std::fs::create_dir(&dotfiles).unwrap();
+        std::fs::write(dotfiles.join("claude.json"), "{}").unwrap();
+        let link = Paths::under(root.path()).claude_json;
+        std::os::unix::fs::symlink(dotfiles.join("claude.json"), &link).unwrap();
+
+        trust(root.path()).grant(Path::new("/w/a")).unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        let written = std::fs::read_to_string(dotfiles.join("claude.json")).unwrap();
+        assert!(written.contains("/w/a"), "{written}");
     }
 
     #[test]
