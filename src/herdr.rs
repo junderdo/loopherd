@@ -133,6 +133,8 @@ pub trait Herdr {
     fn at_shell_prompt(&self, pane_id: &str) -> Result<bool>;
     /// The pid of the shell herdr started in `pane_id`, if it has one yet.
     fn shell_pid(&self, pane_id: &str) -> Result<Option<u32>>;
+    /// The argv of each process in `pane_id`'s foreground. Read-only.
+    fn foreground_argv(&self, pane_id: &str) -> Result<Vec<Vec<String>>>;
     /// The pane's visible screen as plain text. Read-only.
     fn visible_text(&self, pane_id: &str) -> Result<String>;
     /// The agent in `pane_id`'s last `lines` lines of output, unwrapped, as plain text. Read-only.
@@ -769,6 +771,26 @@ impl Herdr for CliHerdr {
         Ok(result["process_info"]["shell_pid"]
             .as_u64()
             .and_then(|p| p.try_into().ok()))
+    }
+
+    fn foreground_argv(&self, pane_id: &str) -> Result<Vec<Vec<String>>> {
+        #[derive(Deserialize)]
+        struct ProcessInfo {
+            #[serde(default)]
+            foreground_processes: Vec<Process>,
+        }
+        #[derive(Deserialize)]
+        struct Process {
+            #[serde(default)]
+            argv: Vec<String>,
+        }
+        let result = self.call_ok(&["pane", "process-info", "--pane", pane_id])?;
+        let info: ProcessInfo = parse(&result["process_info"], "pane process-info")?;
+        Ok(info
+            .foreground_processes
+            .into_iter()
+            .map(|p| p.argv)
+            .collect())
     }
 
     // `pane read` prints plain text, not a JSON envelope.

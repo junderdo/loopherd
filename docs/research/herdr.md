@@ -247,6 +247,10 @@ for what 0.7.0 already had, and the changelog.
   restored. A split plugin pane's command gets `HERDR_TAB_ID` and
   `HERDR_WORKSPACE_ID` beside `HERDR_PANE_ID`. The startup hook runs after
   the panes are restored, so it sees the bare pane.
+  A running split plugin pane's `pane process-info` lists its command as
+  the pane's own process (`shell_pid`), `loopherd view` once `loopherd.sh`
+  execs it (checked read-only on the live session, LH-850), so it is told
+  from a bare shell without `plugin pane focus`.
 
 ## Key bindings in config.toml (0.9.5, LH-424)
 
