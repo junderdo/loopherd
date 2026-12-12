@@ -9159,7 +9159,8 @@ fn the_local_grill_batch_prompt_posts_its_batch_as_a_commit_on_its_own_branch() 
             "\"{id}: batch posted in {path} on {branch}, waiting on your answer\"",
             "then set {path}'s `Status:` line to `needs-info grilling grill:batch`, commit, and push the branch as acme: `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper=",
             "opening no pull request (if it fails, report that instead). That lets the herd reap you",
-            "relays that answer appends it under your batch in {path} on {branch}, sets its `Status:` line back to `grilling grill:batch`, commits and pushes it",
+            "relays that answer checks out `origin/{branch}` detached in its own worktree, appends the answer under your batch in {path}, sets its `Status:` line back to `grilling grill:batch`, commits, pushes with `git push origin HEAD:{branch}`",
+            "The next feed fast-forwards {branch} to origin's",
             "`loopherd release --keep-branch {name}`",
         ],
     );
@@ -9351,10 +9352,13 @@ fn with_grill_batch_a_local_herds_docs_and_lead_say_who_records_the_answer_and_r
             &[
                 "grill:batch",
                 "wherever they read",
-                "appends it under the batch",
-                "commits and pushes it",
+                "own worktree, never the member's",
+                "checks out `origin/<branch>` detached",
+                "appends the answer under the batch",
                 "back to `grilling grill:batch`",
+                "`git push origin HEAD:<branch>`",
                 "`loopherd release --keep-branch <member>`",
+                "fast-forwards the kept branch to origin's",
             ],
         );
     }

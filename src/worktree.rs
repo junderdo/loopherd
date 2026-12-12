@@ -79,9 +79,13 @@ fn checkout_above(common: &Path) -> Result<PathBuf> {
 /// Returns a worktree checked out on `branch`, reusing an existing one.
 ///
 /// A branch on origin is checked out; otherwise the branch is created from
-/// origin's default branch.
+/// origin's default branch. A kept branch that origin's is ahead of is
+/// fast-forwarded to it, so the new member sees what was pushed meanwhile.
 pub fn ensure_worktree(repo: &Path, branch: &str) -> Result<PathBuf> {
     if let Some(existing) = find_worktree(repo, branch)? {
+        if same_dir(&existing, &worktree_path(repo, branch)) {
+            catch_up_with_origin(repo, &existing, branch)?;
+        }
         return Ok(existing);
     }
     fetch(repo)?;
@@ -90,6 +94,7 @@ pub fn ensure_worktree(repo: &Path, branch: &str) -> Result<PathBuf> {
     let remote = format!("origin/{branch}");
     if has_ref(repo, &format!("refs/heads/{branch}")) {
         git(repo, &["worktree", "add", "--quiet", path_str, branch])?;
+        catch_up_with_origin(repo, &path, branch)?;
     } else if has_ref(repo, &format!("refs/remotes/{remote}")) {
         git(
             repo,
@@ -114,6 +119,20 @@ pub fn ensure_worktree(repo: &Path, branch: &str) -> Result<PathBuf> {
         )?;
     }
     Ok(path)
+}
+
+/// Fast-forwards the worktree at `path` to origin's `branch` when that is
+/// strictly ahead; a branch with commits origin lacks is left as is.
+fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    let Some(theirs) = remote_branch_head(repo, branch)? else {
+        return Ok(());
+    };
+    let ours = git(path, &["rev-parse", "HEAD"])?.trim().to_string();
+    if ours != theirs && is_ancestor(repo, &ours, &theirs)? {
+        git(path, &["merge", "--quiet", "--ff-only", &theirs])
+            .with_context(|| format!("fast-forward {} to origin/{branch}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// What [`remove_if_merged`] did with a worktree.
@@ -1995,6 +2014,69 @@ mod tests {
         let base = git(&wt, &["merge-base", "HEAD", "origin/main"]).unwrap();
         let head = git(&wt, &["rev-parse", "HEAD"]).unwrap();
         assert_eq!(base, head);
+    }
+
+    /// A pushed `feat/x` its worktree keeps, as `release --keep-branch` leaves
+    /// it, then one more commit pushed to origin's `feat/x` from another clone,
+    /// as a relayed answer lands. Returns the worktree and the answer's commit.
+    fn kept_behind_origin(root: &Path, repo: &Path) -> (PathBuf, String) {
+        let wt = ensure_worktree(repo, "feat/x").unwrap();
+        commit_file(&wt, "batch", "questions");
+        push_head(&wt, "feat/x");
+        let relay = root.join("relay-clone");
+        let origin = root.join("origin.git");
+        git_in(
+            root,
+            &[
+                "clone",
+                "--quiet",
+                "-b",
+                "feat/x",
+                path_str(&origin),
+                path_str(&relay),
+            ],
+        );
+        commit_file(&relay, "answer", "accept all");
+        push_head(&relay, "feat/x");
+        (wt, head(&relay))
+    }
+
+    #[test]
+    fn a_kept_worktree_catches_up_with_an_answer_pushed_to_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, answer) = kept_behind_origin(root.path(), &repo);
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert_eq!(wt, kept);
+        assert_eq!(head(&wt), answer);
+        assert!(wt.join("answer").exists());
+    }
+
+    #[test]
+    fn a_kept_branch_without_its_worktree_catches_up_with_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, answer) = kept_behind_origin(root.path(), &repo);
+        git_in(&repo, &["worktree", "remove", path_str(&kept)]);
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert_eq!(head(&wt), answer);
+    }
+
+    #[test]
+    fn a_kept_branch_with_its_own_unpushed_commits_is_left_where_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        commit_file(&kept, "local", "unpushed");
+        let ours = head(&kept);
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert_eq!(head(&wt), ours);
     }
 
     fn nobody(_: &Path) -> Option<String> {
