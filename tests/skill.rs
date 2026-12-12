@@ -1091,7 +1091,12 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
          its `handoff` before the revive's `start`, and after that `start` only stops, each a \
          bare `finished` (not `error …; finished`), with no report of its own; its handoff file \
          is still there; and `loopherd status` shows it idle or done.",
-        "A lead, which the revive prompts, also needs `resume` to have said its watch isn't \
+        "After a herdr restart, revive doesn't prompt a member whose handoff is waiting (its \
+         handoff file is there and its stop after the `handoff` reads `finished` with nothing in \
+         flight): its line reads `<name> handed off, so not prompted: loopherd restart <name>`, \
+         adding `once its herd resumes` for a lead. Its resumed `start` doesn't make restart \
+         refuse while the member has done nothing since, so run that plain restart",
+        "A lead the revive prompted also needs `resume` to have said its watch isn't \
          running, and, checked right before forcing, at least one such stop and no worker of \
          its herd started since: `loopherd reports --all --herd <herd> --since '<the revive's \
          start time, as printed>'` shows no worker `start`. `--since` keeps the whole printed \
