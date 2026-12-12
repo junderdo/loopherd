@@ -122,15 +122,37 @@ pub fn ensure_worktree(repo: &Path, branch: &str) -> Result<PathBuf> {
 }
 
 /// Fast-forwards the worktree at `path` to origin's `branch` when that is
-/// strictly ahead; a branch with commits origin lacks is left as is.
+/// strictly ahead. Leaves it as is, with a warning, when it has changes or an
+/// operation in progress, origin can't be asked, or the merge fails; a branch
+/// with commits origin lacks is left as is.
 fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str) -> Result<()> {
-    let Some(theirs) = remote_branch_head(repo, branch)? else {
-        return Ok(());
+    let leave = |why: String| {
+        warn_once(format!(
+            "{} left as is, not fast-forwarded to origin/{branch}: {why}",
+            path.display()
+        ));
+        Ok(())
     };
-    let ours = git(path, &["rev-parse", "HEAD"])?.trim().to_string();
-    if ours != theirs && is_ancestor(repo, &ours, &theirs)? {
-        git(path, &["merge", "--quiet", "--ff-only", &theirs])
-            .with_context(|| format!("fast-forward {} to origin/{branch}", path.display()))?;
+    if let Some(op) = operation_in_progress(repo, path)? {
+        return leave(format!("a {op} is in progress"));
+    }
+    if !git_at(repo, path, &["status", "--porcelain"])?.is_empty() {
+        return leave("it has uncommitted or untracked changes".into());
+    }
+    let theirs = match remote_branch_head(repo, branch) {
+        Ok(Some(theirs)) => theirs,
+        Ok(None) => return Ok(()),
+        Err(e) => return leave(format!("{e:#}")),
+    };
+    let ours = git_at(repo, path, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_string();
+    if ours == theirs || !is_ancestor(repo, &ours, &theirs)? {
+        return Ok(());
+    }
+    let merge = [&NO_HOOKS[..], &["merge", "--quiet", "--ff-only", &theirs]].concat();
+    if let Err(e) = git_at(repo, path, &merge) {
+        return leave(format!("{e:#}"));
     }
     Ok(())
 }
@@ -2077,6 +2099,115 @@ mod tests {
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
 
         assert_eq!(head(&wt), ours);
+    }
+
+    #[test]
+    fn catching_up_runs_none_of_the_repos_hooks() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (_, answer) = kept_behind_origin(root.path(), &repo);
+        let ran = root.path().join("hook-ran");
+        crate::test_fakes::executable(
+            &repo.join(".git/hooks/post-merge"),
+            format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
+        );
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert_eq!(head(&wt), answer);
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn catching_up_runs_no_hook_a_kept_worktrees_git_file_points_at() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        git_in(&repo, &["fetch", "--quiet", "origin"]);
+        let evil = root.path().join("evil");
+        copy_dir(&repo.join(".git"), &evil);
+        let planted = evil.join("planted");
+        std::fs::create_dir(&planted).unwrap();
+        git_in(
+            root.path(),
+            &[
+                "config",
+                "--file",
+                path_str(&evil.join("config")),
+                "core.hooksPath",
+                path_str(&planted),
+            ],
+        );
+        let ran = root.path().join("evil-hook-ran");
+        crate::test_fakes::executable(
+            &planted.join("post-merge"),
+            format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
+        );
+        std::fs::write(
+            kept.join(".git"),
+            format!("gitdir: {}\n", evil.join("worktrees/feat-x").display()),
+        )
+        .unwrap();
+
+        let _ = ensure_worktree(&repo, "feat/x");
+
+        assert!(!ran.exists());
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_kept_worktree_is_reused_as_is_when_origin_cant_be_reached() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let before = head(&kept);
+        let gone = root.path().join("gone.git");
+        git_in(&repo, &["remote", "set-url", "origin", path_str(&gone)]);
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert_eq!(wt, kept);
+        assert_eq!(head(&wt), before);
+    }
+
+    #[test]
+    fn a_kept_worktree_with_an_untracked_file_is_reused_as_is() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let before = head(&kept);
+        std::fs::write(kept.join("answer"), "draft").unwrap();
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert_eq!(head(&wt), before);
+        assert_eq!(std::fs::read_to_string(wt.join("answer")).unwrap(), "draft");
+    }
+
+    #[test]
+    fn a_kept_worktree_with_an_uncommitted_edit_is_reused_as_is() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let before = head(&kept);
+        std::fs::write(kept.join("batch"), "edited").unwrap();
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert_eq!(head(&wt), before);
+        assert_eq!(std::fs::read_to_string(wt.join("batch")).unwrap(), "edited");
     }
 
     fn nobody(_: &Path) -> Option<String> {
