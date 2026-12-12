@@ -1336,7 +1336,14 @@ fn run_resume(authority: &EmbeddedAuthority, herds: &HerdsArg) -> Result<i32> {
     let paths = Paths::from_env().context("herd")?;
     let ledger = authority.ledger();
     let mailboxes = authority.mailboxes();
-    let done = pause::resume(&paths, authority.paused(), ledger, mailboxes, herds.herds())?;
+    let done = pause::resume(
+        &paths,
+        authority.paused(),
+        ledger,
+        mailboxes,
+        &authority.watch_locks(),
+        herds.herds(),
+    )?;
     done.lines.iter().for_each(|line| println!("{line}"));
     Ok(done.code)
 }
@@ -1416,6 +1423,7 @@ fn run_revive(
         poll_interval: Duration::from_millis(250),
         start_timeout: Duration::from_secs(60),
         mailboxes: authority.mailboxes().clone(),
+        watch_locks: authority.watch_locks(),
         lock_timeout: Duration::from_secs(600),
         locks: authority.shared_locks(),
         server: startup.is_some().then(std::os::unix::process::parent_id),
@@ -1517,6 +1525,7 @@ fn run_status(
         Options { all, strays },
         format,
         Some(&subagents),
+        &authority.watch_locks(),
     )?;
     print!("{}", out.stdout);
     for line in out.stderr.lines() {
@@ -2420,6 +2429,7 @@ fn run_watch(
         &CliHerdr,
         ledger,
         authority.mailboxes(),
+        &authority.watch_locks(),
         &req,
         &mut watch::RealClock::start(),
         &mut |warning| eprintln!("loopherd watch: {warning}"),

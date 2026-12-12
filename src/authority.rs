@@ -16,6 +16,7 @@ use crate::ledger::{FileLedger, Ledger, Process};
 use crate::pause::{FilePaused, Reading};
 use crate::report::Mailboxes;
 use crate::shepherd_resume::{FileShepherd, NewResume, Place, Recorded};
+use crate::watch::WatchLocks;
 
 pub trait Authority {
     fn ledger(&self) -> &dyn Ledger;
@@ -401,6 +402,11 @@ impl EmbeddedAuthority {
     /// The brief locks, for a request that owns what it runs with.
     pub fn shared_locks(&self) -> Arc<dyn Locks + Send> {
         self.locks.clone()
+    }
+
+    /// The watches' liveness locks, kept on this host beside the mailboxes.
+    pub fn watch_locks(&self) -> WatchLocks {
+        WatchLocks::in_dir(&crate::report::local::dir(self.local_paths().state))
     }
 
     /// The paths on this machine, for a path printed, deleted or handed to
@@ -1119,6 +1125,16 @@ mod tests {
     }
 
     #[test]
+    fn the_watch_locks_are_under_reports_in_the_state_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+
+        let lock = authority.watch_locks().lead("lead-prs");
+
+        assert_eq!(lock, state.path().join("reports/watch-lead-prs.lock"));
+    }
+
+    #[test]
     fn the_mailboxes_are_under_reports_in_the_state_dir_an_older_flat_file_read_first() {
         let state = tempfile::tempdir().unwrap();
         let reports = state.path().join("reports");
@@ -1571,6 +1587,8 @@ fn c() {}
         ("herd/remove.rs", "member_files"),
         ("herd/remove.rs", "mailbox_dirs"),
         ("tui/mail.rs", "read"),
+        // The watch locks beside them, which a lead's status reads.
+        ("broker.rs", "status"),
     ];
 
     #[test]
@@ -1965,8 +1983,9 @@ fn c() {}
         // the broker's restart claims; `Paths.definitions_dir`: the lead
         // sandbox's rule letting a lead read the herd definitions.
         ("herd.rs", "from_env"),
-        // Its definition.
+        // Its definition, and the watch locks built from it.
         ("authority.rs", "local_paths"),
+        ("authority.rs", "watch_locks"),
     ];
 
     #[test]
@@ -2066,6 +2085,8 @@ fn c() {}
         ("broker.rs", "carry_out"),
         ("broker.rs", "restart"),
         ("broker.rs", "serve"),
+        // A lead's watch lock, which its status reads.
+        ("broker.rs", "status"),
         // `Paths` filling its dirs from `local_paths()`, and the locks dir a
         // sandboxed lead is denied.
         ("herd.rs", "from_env"),
