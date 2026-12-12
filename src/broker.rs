@@ -372,6 +372,8 @@ fn status(ctx: &mut Ctx, all: bool, json: bool, color: bool, sink: &mut dyn Sink
             mailboxes: ctx.mailboxes,
             now: SystemTime::now(),
         }),
+        // A lead's watch lock, a liveness lock on this host.
+        &crate::watch::WatchLocks::in_dir(&crate::report::local::dir(&ctx.paths.state)),
     )?;
     if !out.stdout.is_empty() {
         sink.out(out.stdout.trim_end_matches('\n'));
@@ -4637,6 +4639,7 @@ mod tests {
             crate::status::Format::Text { color: false },
             "h",
             None,
+            &crate::watch::WatchLocks::in_dir(&world.paths.state),
         )
         .unwrap();
         assert_eq!((code, status.out.join("\n") + "\n"), (0, direct.stdout));
