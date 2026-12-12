@@ -250,6 +250,14 @@ fn catch_up_clone(
     if ours == &theirs || !has_commit(repo, ours) || !is_ancestor(repo, ours, &theirs)? {
         return Ok(());
     }
+    if let Some(file) = ["commondir", "config.worktree"]
+        .into_iter()
+        .find(|f| path.join(".git").join(f).symlink_metadata().is_ok())
+    {
+        return leave(format!(
+            "its .git/{file} could point git at its member's config"
+        ));
+    }
     let main = repo.to_str().context("repo path is not UTF-8")?;
     let tracking = format!("refs/remotes/origin/{branch}");
     let steps: [&[&str]; 2] = [
@@ -298,11 +306,13 @@ fn plain_git(dir: &Path) -> Command {
     command
 }
 
-/// git in a clone loopherd has just made, before any member could write its config.
+/// git in a clone, reading only the config loopherd wrote: the pinned common
+/// dir makes git ignore a `commondir` file its member may have planted.
 fn clone_git(clone: &Path, args: &[&str]) -> Result<String> {
     let mut command = plain_git(clone);
     command
         .env("GIT_DIR", clone.join(".git"))
+        .env("GIT_COMMON_DIR", clone.join(".git"))
         .env("GIT_WORK_TREE", clone)
         .args(args);
     output(command, args)
@@ -2922,6 +2932,34 @@ mod tests {
 
         assert_eq!(head(&wt), answer);
         assert!(!ran.exists());
+    }
+
+    #[test]
+    fn catching_up_leaves_a_kept_clone_whose_commondir_points_elsewhere() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let ours = head(&kept);
+        let evil = root.path().join("evil");
+        copy_dir(&kept.join(".git"), &evil);
+        let ran = root.path().join("smudge-ran");
+        std::fs::write(evil.join("info/attributes"), "* filter=x\n").unwrap();
+        git_in(
+            root.path(),
+            &[
+                "config",
+                "--file",
+                path_str(&evil.join("config")),
+                "filter.x.smudge",
+                &format!("touch '{}'; cat", ran.display()),
+            ],
+        );
+        std::fs::write(kept.join(".git/commondir"), format!("{}\n", evil.display())).unwrap();
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert!(!ran.exists());
+        assert_eq!(head(&wt), ours);
     }
 
     #[test]
