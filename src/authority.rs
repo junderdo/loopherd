@@ -88,9 +88,9 @@ pub trait Herds: Send + Sync {
     fn read(&self, herd: &str) -> Result<String>;
     /// Whether `herd` has a definition; fails for a name that can't be a herd's.
     fn defines(&self, herd: &str) -> Result<bool>;
-    /// Fails, naming where it looked, when nothing is where `herd`'s
-    /// definition goes, without reading it.
-    fn present(&self, herd: &str) -> Result<()>;
+    /// Whether anything is where `herd`'s definition goes, without reading
+    /// it; fails, naming where it looked, when that can't be told.
+    fn present(&self, herd: &str) -> Result<bool>;
     /// Where `herd`'s definition is, as messages name it; fails for a name
     /// that can't be a herd's.
     fn location(&self, herd: &str) -> Result<PathBuf>;
@@ -651,8 +651,8 @@ impl Herds for NoHerds {
         self.location(herd).map(|_| false)
     }
 
-    fn present(&self, herd: &str) -> Result<()> {
-        self.read(herd).map(drop)
+    fn present(&self, herd: &str) -> Result<bool> {
+        self.location(herd).map(|_| false)
     }
 
     fn location(&self, herd: &str) -> Result<PathBuf> {
@@ -1794,9 +1794,9 @@ fn c() {}
         );
         assert!(definitions.read("../prs").is_err());
         fs::create_dir(herds.join("dir.toml")).unwrap();
-        assert!(definitions.present("dir").is_ok());
+        assert!(definitions.present("dir").unwrap());
         assert!(!definitions.defines("dir").unwrap());
-        assert!(definitions.present("stray").is_err());
+        assert!(!definitions.present("stray").unwrap());
     }
 
     #[test]
