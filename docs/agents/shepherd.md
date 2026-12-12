@@ -330,8 +330,13 @@ without restarting itself; leave it stopped while the herd is paused. On
 `all drained`, write your own handoff before telling the human, and give
 them the `/clear`-then-paste line to resume from it (a bare `go` resumes
 nothing here). After
-`loopherd resume loopherd-cards`, re-arm your watch and run `loopherd
-restart lead-loopherd-cards`, which starts it fresh on that handoff. If
+`loopherd resume loopherd-cards`, re-arm your watch and run the one step
+`resume` prints for the lead: with its handoff waiting, `loopherd restart
+lead-loopherd-cards` onto its handoff (`loopherd revive --name
+lead-loopherd-cards` first if its Claude is gone; revive won't prompt it),
+which starts it fresh on that handoff; without one, `loopherd tell` it to
+re-arm (or `loopherd revive --name lead-loopherd-cards` if its Claude is
+gone, which prompts it to re-arm). If
 herdr restarted in between, the revive (startup or yours) doesn't prompt
 the lead, since its handoff is waiting: its line reads
 `lead-loopherd-cards handed off, so not prompted: loopherd restart

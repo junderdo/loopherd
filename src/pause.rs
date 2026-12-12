@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{self, NoConfigDir, Paused, Stored};
+use crate::authority::{self, Handoffs, NoConfigDir, Paused, Stored};
 use crate::herd::{self, Paths};
 use crate::ledger::Ledger;
 use crate::report::Mailboxes;
@@ -312,7 +312,8 @@ pub fn pause(
 }
 
 /// Resumes each herd, with the next step that gets it workers again; prompts
-/// nobody. A named herd's pause file goes even when its herd file is gone.
+/// nobody. A lead whose watch is down gets one step, by whether its handoff
+/// waits. A named herd's pause file goes even when its herd file is gone.
 /// A herd that fails doesn't stop the rest.
 /// Each led herd resumed has its lead's watch announce its claimable tasks
 /// again, through its fired keys in `mailboxes`.
@@ -322,6 +323,7 @@ pub fn resume(
     ledger: &dyn Ledger,
     mailboxes: &Mailboxes,
     watch_locks: &WatchLocks,
+    handoffs: &dyn Handoffs,
     herds: Herds,
 ) -> Result<Done> {
     let entries = ledger.entries().context("ledger")?;
@@ -347,9 +349,20 @@ pub fn resume(
                     Ok(true) => {
                         format!("resumed {herd}; {name}'s watch sees claimable tasks within 60s")
                     }
-                    Ok(false) => format!(
-                        "resumed {herd}; {name}'s watch isn't running now: `loopherd restart {name}` if it handed off on drain, else `loopherd tell` it to re-arm (or `loopherd revive --name {name}` if its Claude is gone)"
-                    ),
+                    Ok(false) => {
+                        let down = format!("resumed {herd}; {name}'s watch isn't running now");
+                        match crate::restart::handoff_waiting(mailboxes, handoffs, name) {
+                            Ok(true) => format!(
+                                "{down}: `loopherd restart {name}` onto its handoff (`loopherd revive --name {name}` first if its Claude is gone; revive won't prompt it)"
+                            ),
+                            Ok(false) => format!(
+                                "{down}: `loopherd tell` it to re-arm (or `loopherd revive --name {name}` if its Claude is gone, which prompts it to re-arm)"
+                            ),
+                            Err(e) => format!(
+                                "{down}: `loopherd restart {name}` if it handed off on drain, else `loopherd tell` it to re-arm (or `loopherd revive --name {name}` if its Claude is gone); warning: can't tell whether {name}'s handoff is waiting: {e:#}"
+                            ),
+                        }
+                    }
                     Err(e) => format!(
                         "resumed {herd}; warning: can't tell whether {name}'s watch runs: {e:#}"
                     ),
@@ -481,6 +494,7 @@ mod tests {
             ledger,
             &Mailboxes::at(reports),
             &WatchLocks::in_dir(reports),
+            &crate::handoff::FileHandoffs::new(&paths.state),
             herds,
         )
     }
@@ -681,50 +695,96 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resume_names_the_restart_for_a_lead_whose_watch_is_down() {
+    const TELL: &str = "resumed prs; lead-prs's watch isn't running now: `loopherd tell` it to re-arm (or `loopherd revive --name lead-prs` if its Claude is gone, which prompts it to re-arm)";
+    const RESTART: &str = "resumed prs; lead-prs's watch isn't running now: `loopherd restart lead-prs` onto its handoff (`loopherd revive --name lead-prs` first if its Claude is gone; revive won't prompt it)";
+
+    /// Pauses prs, led by lead-prs, whose watch isn't running.
+    fn paused_with_lead() -> (Setup, MemLedger) {
         let s = Setup::new(&["prs"]);
         pause(&s.paths(), Herds::One("prs"), None, SystemTime::now()).unwrap();
-        let members = [member("lead-prs", "prs", true, false)];
-        let lines = resume(
-            &s.paths(),
-            &ledger(&members),
-            &s.reports(),
-            Herds::One("prs"),
-        )
-        .unwrap()
-        .lines;
-        assert_eq!(
-            lines,
-            [
-                "resumed prs; lead-prs's watch isn't running now: `loopherd restart lead-prs` if it handed off on drain, else `loopherd tell` it to re-arm (or `loopherd revive --name lead-prs` if its Claude is gone)"
-            ]
-        );
+        (s, ledger(&[member("lead-prs", "prs", true, false)]))
+    }
+
+    /// `name` wrote its handoff file and reported it, and stopped finished unless `stop` is false.
+    fn hand_off(s: &Setup, name: &str, stop: bool) {
+        let file = crate::handoff::path(&s.paths().state, name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "at step 3").unwrap();
+        let mut bodies = vec![crate::report::Body::Handoff {
+            text: "at step 3".into(),
+        }];
+        if stop {
+            bodies.push(crate::report::Body::Stop(crate::report::Stop {
+                background: crate::report::Tally::Known(Default::default()),
+                crons: crate::report::Tally::Known(0),
+                error: None,
+                session: None,
+                context: None,
+                limit: None,
+                window: None,
+            }));
+        }
+        for body in bodies {
+            let entry = crate::report::Entry::new(SystemTime::now(), body);
+            Mailboxes::at(&s.reports()).append(name, &entry).unwrap();
+        }
+    }
+
+    fn resumed_prs(s: &Setup, ledger: &MemLedger) -> Vec<String> {
+        resume(&s.paths(), ledger, &s.reports(), Herds::One("prs"))
+            .unwrap()
+            .lines
     }
 
     #[test]
-    fn resume_still_names_the_restart_when_forgetting_claimable_tasks_fails() {
-        let s = Setup::new(&["prs"]);
-        pause(&s.paths(), Herds::One("prs"), None, SystemTime::now()).unwrap();
-        fs::create_dir_all(s.reports().join("watch-lead-prs.fired")).unwrap();
-        let members = [member("lead-prs", "prs", true, false)];
-        let lines = resume(
-            &s.paths(),
-            &ledger(&members),
-            &s.reports(),
-            Herds::One("prs"),
-        )
-        .unwrap()
-        .lines;
+    fn resume_tells_a_lead_whose_watch_is_down_and_has_no_handoff_to_re_arm() {
+        let (s, ledger) = paused_with_lead();
+        assert_eq!(resumed_prs(&s, &ledger), [TELL]);
+    }
+
+    #[test]
+    fn resume_names_the_restart_for_a_lead_whose_watch_is_down_and_handoff_is_waiting() {
+        let (s, ledger) = paused_with_lead();
+        hand_off(&s, "lead-prs", true);
+        assert_eq!(resumed_prs(&s, &ledger), [RESTART]);
+    }
+
+    #[test]
+    fn resume_tells_a_lead_that_has_not_stopped_since_its_handoff_to_re_arm() {
+        let (s, ledger) = paused_with_lead();
+        hand_off(&s, "lead-prs", false);
+        assert_eq!(resumed_prs(&s, &ledger), [TELL]);
+    }
+
+    #[test]
+    fn resume_gives_both_steps_and_a_warning_when_the_leads_mailbox_cant_be_read() {
+        let (s, ledger) = paused_with_lead();
+        hand_off(&s, "lead-prs", true);
+        let mailbox = s.reports().join("lead-prs/mailbox.jsonl");
+        fs::remove_file(&mailbox).unwrap();
+        fs::create_dir(&mailbox).unwrap();
+        let lines = resumed_prs(&s, &ledger);
         let [line] = &lines[..] else {
             panic!("{lines:?}")
         };
         assert!(
             line.starts_with(
-                "resumed prs; lead-prs's watch isn't running now: `loopherd restart lead-prs` if it handed off on drain"
+                "resumed prs; lead-prs's watch isn't running now: `loopherd restart lead-prs` if it handed off on drain, else `loopherd tell` it to re-arm (or `loopherd revive --name lead-prs` if its Claude is gone); warning: can't tell whether lead-prs's handoff is waiting: "
             ),
             "{line}"
         );
+        assert!(line.contains("mailbox.jsonl"), "{line}");
+    }
+
+    #[test]
+    fn resume_still_names_the_step_when_forgetting_claimable_tasks_fails() {
+        let (s, ledger) = paused_with_lead();
+        fs::create_dir_all(s.reports().join("watch-lead-prs.fired")).unwrap();
+        let lines = resumed_prs(&s, &ledger);
+        let [line] = &lines[..] else {
+            panic!("{lines:?}")
+        };
+        assert!(line.starts_with(TELL), "{line}");
         assert!(
             line.contains(
                 "; warning: lead-prs's watch won't announce tasks it announced before the pause: "

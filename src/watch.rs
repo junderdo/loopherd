@@ -5765,6 +5765,7 @@ mod tests {
                 &self.ledger,
                 &Mailboxes::at(&reports),
                 &WatchLocks::in_dir(&reports),
+                &crate::handoff::FileHandoffs::new(&self.paths.state),
                 herds,
             )
             .unwrap();

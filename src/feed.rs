@@ -2830,6 +2830,7 @@ mod tests {
             &ledger,
             &crate::report::Mailboxes::at(&reports),
             &crate::watch::WatchLocks::in_dir(&reports),
+            &crate::handoff::FileHandoffs::new(&setup.paths().state),
             herds,
         )
         .unwrap();

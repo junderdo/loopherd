@@ -884,8 +884,13 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   <herd> [--reason <text>]` or `loopherd resume <herd>` (`--all` for every
   herd), not a prose prompt to its lead. A paused herd's `feed` retires
   finished members and spawns none; in-flight workers carry on, so it
-  drains by itself. `resume` prints the next step, and for a lead whose
-  watch isn't running says so (D207). Neither prompts anyone.
+  drains by itself. `resume` prints the next step. For a lead whose watch
+  isn't running it prints one: `loopherd restart lead-<herd>` onto its
+  handoff when one is waiting (`loopherd revive --name lead-<herd>` first
+  if its Claude is gone; revive won't prompt it), else `loopherd tell` it
+  to re-arm (or `loopherd revive --name lead-<herd>` if its Claude is gone,
+  which prompts it to re-arm). If it can't read the lead's mailbox it
+  prints both with a warning (D235). Neither prompts anyone.
   A watch that exited `drained` stays down: after `loopherd resume`, re-arm
   yours by hand, and run `loopherd restart lead-<herd>` for a lead that
   handed off on `<herd> drained`, which starts it fresh on its handoff and
