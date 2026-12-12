@@ -1059,7 +1059,7 @@ mod tests {
             &mut ledger,
             &req,
             Some("w1"),
-            &trust_beside(&req.repo),
+            Some(&trust_beside(&req.repo)),
         )
         .unwrap();
         let (tabs, agents) = (herdr.tabs(), herdr.agents().unwrap());
@@ -1096,7 +1096,7 @@ mod tests {
             &mut ledger,
             &req,
             Some("w1"),
-            &trust_beside(&req.repo),
+            Some(&trust_beside(&req.repo)),
         )
         .unwrap();
         (herdr, ledger, repo)
@@ -1166,7 +1166,7 @@ mod tests {
             &mut ledger,
             &req,
             Some("w1"),
-            &trust_beside(&req.repo),
+            Some(&trust_beside(&req.repo)),
         )
         .unwrap();
         ledger
@@ -1854,7 +1854,7 @@ mod tests {
             &mut ledger,
             &req,
             Some("w1"),
-            &trust_beside(&req.repo),
+            Some(&trust_beside(&req.repo)),
         )
         .unwrap();
 
@@ -1905,7 +1905,7 @@ mod tests {
             &mut ledger,
             &req,
             Some("w1"),
-            &trust_beside(&req.repo),
+            Some(&trust_beside(&req.repo)),
         )
         .unwrap();
         let wt = root.path().join("proj/worktrees/feat-new");
@@ -1948,7 +1948,7 @@ mod tests {
             &mut ledger,
             &req,
             Some("w1"),
-            &trust_beside(&req.repo),
+            Some(&trust_beside(&req.repo)),
         )
         .unwrap();
         (herdr, ledger, repo, root.join("proj/worktrees/feat-new"))
@@ -2089,7 +2089,7 @@ mod tests {
             &mut ledger,
             &req,
             Some("w1"),
-            &trust_beside(&req.repo),
+            Some(&trust_beside(&req.repo)),
         )
         .unwrap();
         ledger.0.get_mut("a").unwrap().herd = Some("h".into());
@@ -2239,7 +2239,7 @@ mod tests {
             &mut ledger,
             &req,
             Some("w1"),
-            &trust_beside(&req.repo),
+            Some(&trust_beside(&req.repo)),
         )
         .unwrap();
         ledger.0.get_mut("b").unwrap().herd = Some("h".into());

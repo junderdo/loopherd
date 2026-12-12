@@ -619,8 +619,13 @@ pub fn spawn(
             worktree: req.planned_worktree()?,
         },
         _ => {
-            let spawned =
-                crate::spawn::spawn(herdr, ledger, req, inherited_workspace, &Trust::of(paths))?;
+            let spawned = crate::spawn::spawn(
+                herdr,
+                ledger,
+                req,
+                inherited_workspace,
+                Some(&Trust::of(paths)),
+            )?;
             return Ok((spawned, vec![]));
         }
     };
@@ -640,23 +645,28 @@ pub fn spawn(
         }
     };
     req.claude_args.extend(launch.args());
-    let spawned =
-        match crate::spawn::spawn(herdr, ledger, &req, inherited_workspace, &Trust::of(paths)) {
-            Ok(spawned) => spawned,
-            Err(e) => {
-                // Kept once anything records the worker, whose Claude may run.
-                if launch != Launch::Off && !recorded(ledger).unwrap_or(true) {
-                    for file in [
-                        settings_file(paths, &req.name),
-                        mcp_file(paths, &req.name),
-                        member_file(paths, &req.name),
-                    ] {
-                        let _ = std::fs::remove_file(file);
-                    }
+    let spawned = match crate::spawn::spawn(
+        herdr,
+        ledger,
+        &req,
+        inherited_workspace,
+        Some(&Trust::of(paths)),
+    ) {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            // Kept once anything records the worker, whose Claude may run.
+            if launch != Launch::Off && !recorded(ledger).unwrap_or(true) {
+                for file in [
+                    settings_file(paths, &req.name),
+                    mcp_file(paths, &req.name),
+                    member_file(paths, &req.name),
+                ] {
+                    let _ = std::fs::remove_file(file);
                 }
-                return Err(e);
             }
-        };
+            return Err(e);
+        }
+    };
     let mut warnings = launch.warnings(&req.name);
     if let Some(why) = launch.unsandboxed() {
         let flagged = ledger.update(&req.name, &mut |r| {

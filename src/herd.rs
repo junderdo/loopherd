@@ -2264,7 +2264,7 @@ args = ["--model", "opus"]
             &mut MemLedger::default(),
             &spawn_req,
             Some("w1"),
-            &crate::trust::Trust::of(&config.paths()),
+            Some(&crate::trust::Trust::of(&config.paths())),
         )
         .unwrap();
 

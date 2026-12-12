@@ -77,7 +77,7 @@ pub fn lead(
         ledger,
         &spawn_req,
         inherited_workspace,
-        &Trust::of(paths),
+        Some(&Trust::of(paths)),
     ) {
         Ok(spawned) => spawned,
         Err(e) => {

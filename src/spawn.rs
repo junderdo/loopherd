@@ -236,7 +236,8 @@ enum Readiness {
 }
 
 /// Runs the spawn. `inherited_workspace` is the caller's, from [`inherited_workspace`].
-/// A clone loopherd made is trusted in `trust` before Claude starts in it.
+/// A clone loopherd made is trusted in `trust` before Claude starts in it;
+/// with no `trust`, a spawn into a clone fails.
 ///
 /// Errors are prefixed with the step that failed.
 pub fn spawn(
@@ -244,7 +245,7 @@ pub fn spawn(
     ledger: &mut dyn Ledger,
     req: &SpawnRequest,
     inherited_workspace: Option<&str>,
-    trust: &Trust,
+    trust: Option<&Trust>,
 ) -> Result<Spawned> {
     let (template, workspace, socket) = check(herdr, req, inherited_workspace)?;
     let worktree = match &req.worktree {
@@ -272,10 +273,17 @@ pub fn spawn(
         return Err(close_after_failure(herdr, &tab, e.context("start")));
     }
     // Last before Claude starts, leaving another Claude's save the least time to drop it.
-    if let Some(path) = clone
-        && let Err(e) = trust.grant(path)
-    {
-        return Err(close_after_failure(herdr, &tab, e.context("trust")));
+    if let Some(path) = clone {
+        let granted = match trust {
+            Some(trust) => trust.grant(path),
+            None => Err(anyhow!(
+                "no Claude Code config to trust {} in",
+                path.display()
+            )),
+        };
+        if let Err(e) = granted {
+            return Err(close_after_failure(herdr, &tab, e.context("trust")));
+        }
     }
     let readiness = match start_until_ready(herdr, req, &tab) {
         Ok(r) => r,
@@ -626,11 +634,6 @@ mod tests {
         Trust::under(repo.parent().unwrap_or(Path::new("/nonexistent")))
     }
 
-    /// Trust no test calling it grants: none spawns in a clone.
-    fn no_trust() -> Trust {
-        Trust::under(Path::new("/nonexistent"))
-    }
-
     fn request(name: &str) -> SpawnRequest {
         SpawnRequest {
             repo: PathBuf::from("/src/repo"),
@@ -650,7 +653,13 @@ mod tests {
     }
 
     fn run(herdr: &FakeHerdr, ledger: &mut MemLedger, req: &SpawnRequest) -> Result<Spawned> {
-        spawn(herdr, ledger, req, Some("w1"), &trust_beside(&req.repo))
+        spawn(
+            herdr,
+            ledger,
+            req,
+            Some("w1"),
+            Some(&trust_beside(&req.repo)),
+        )
     }
 
     fn trusted(repo: &Path) -> serde_json::Value {
@@ -786,14 +795,7 @@ mod tests {
     fn a_member_moved_to_another_workspace_spawns_into_its_current_one() {
         let herdr = herdr();
         let mut ledger = MemLedger::default();
-        let lead = spawn(
-            &herdr,
-            &mut ledger,
-            &request("lead-a"),
-            Some("w1"),
-            &no_trust(),
-        )
-        .unwrap();
+        let lead = spawn(&herdr, &mut ledger, &request("lead-a"), Some("w1"), None).unwrap();
         let inherited_under =
             |lineage: &[Process], ledger: &MemLedger, pane: &str, env: &str, socket: &str| {
                 inherited_workspace(
@@ -823,7 +825,7 @@ mod tests {
             &mut ledger,
             &request("b"),
             workspace.as_deref(),
-            &no_trust(),
+            None,
         )
         .unwrap();
 
@@ -864,14 +866,7 @@ mod tests {
     #[test]
     fn outside_herdr_a_missing_workspace_flag_is_an_error() {
         let herdr = herdr();
-        let err = spawn(
-            &herdr,
-            &mut MemLedger::default(),
-            &request("a"),
-            None,
-            &no_trust(),
-        )
-        .unwrap_err();
+        let err = spawn(&herdr, &mut MemLedger::default(), &request("a"), None, None).unwrap_err();
         assert!(format!("{err:#}").starts_with("workspace: "), "{err:#}");
         assert!(herdr.tabs().is_empty());
     }
@@ -954,7 +949,7 @@ mod tests {
                 claude_args: vec!["--model".into(), "opus".into()],
                 ..request("a")
             };
-            spawn(&herdr, &mut ledger, &req, inherited, &no_trust()).unwrap();
+            spawn(&herdr, &mut ledger, &req, inherited, None).unwrap();
             let rec = &ledger.0["a"];
             assert_eq!(rec.workspace, "w2");
             assert_eq!(rec.workspace_label.as_deref(), Some("my-app"));
@@ -1166,7 +1161,7 @@ mod tests {
     fn a_start_the_mailbox_cannot_take_is_a_warning_not_a_failure() {
         let herdr = herdr();
         let mut ledger = crate::ledger::NoMailbox::default();
-        let spawned = spawn(&herdr, &mut ledger, &request("a"), Some("w1"), &no_trust()).unwrap();
+        let spawned = spawn(&herdr, &mut ledger, &request("a"), Some("w1"), None).unwrap();
         assert_eq!(
             spawned.report("a"),
             (
