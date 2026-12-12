@@ -463,8 +463,8 @@ its line reads `<name> handed off, so not prompted: loopherd restart
 <name>`, adding `once its herd resumes` for a lead. Its resumed `start`
 doesn't make restart refuse while the member has done nothing since, so
 run that plain restart (a drained lead's after `loopherd resume`). A
-member revive did prompt (its handoff wasn't waiting then, or an older
-loopherd revived it) has a `start` restart refuses. The human runs
+member whose handoff wasn't waiting at the revive (a lead it prompted, or
+one an older loopherd revived) has a `start` restart refuses. The human runs
 `loopherd restart <name> --force` only for one that shows no work since
 the revive, checked right before forcing: `loopherd reports --all <name>`
 shows its `handoff` before the revive's `start`, and after that `start`
@@ -890,7 +890,8 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   yours by hand, and run `loopherd restart lead-<herd>` for a lead that
   handed off on `<herd> drained`, which starts it fresh on its handoff and
   re-arms its watch (D188). A revive between the drain and the resume
-  (the startup revive included) resumes the lead if its Claude is gone
+  (the startup revive with `revive_on_startup` on included) resumes the
+  lead if its Claude is gone
   but doesn't prompt it, since its handoff is waiting: its line reads
   `lead-<herd> handed off, so not prompted: loopherd restart lead-<herd>
   once its herd resumes`. If its Claude is gone, `loopherd revive --name
