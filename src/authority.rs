@@ -88,9 +88,9 @@ pub trait Herds: Send + Sync {
     fn read(&self, herd: &str) -> Result<String>;
     /// Whether `herd` has a definition; fails for a name that can't be a herd's.
     fn defines(&self, herd: &str) -> Result<bool>;
-    /// Fails, naming where it looked, when nothing is where `herd`'s
-    /// definition goes, without reading it.
-    fn present(&self, herd: &str) -> Result<()>;
+    /// Whether anything is where `herd`'s definition goes, without reading
+    /// it; fails, naming where it looked, when that can't be told.
+    fn present(&self, herd: &str) -> Result<bool>;
     /// Where `herd`'s definition is, as messages name it; fails for a name
     /// that can't be a herd's.
     fn location(&self, herd: &str) -> Result<PathBuf>;
@@ -651,8 +651,8 @@ impl Herds for NoHerds {
         self.location(herd).map(|_| false)
     }
 
-    fn present(&self, herd: &str) -> Result<()> {
-        self.read(herd).map(drop)
+    fn present(&self, herd: &str) -> Result<bool> {
+        self.location(herd).map(|_| false)
     }
 
     fn location(&self, herd: &str) -> Result<PathBuf> {
@@ -1417,11 +1417,15 @@ mod tests {
     ];
 
     /// Text building a `<name>.jsonl` file name, as the flat mailbox's is.
-    const JSONL_BUILDERS: &[&str] = &[
-        "}.jsonl\"",
-        "with_extension(\"jsonl\")",
-        "set_extension(\"jsonl\")",
-    ];
+    const JSONL_BUILDERS: &[&str] = &["with_extension(\"jsonl\")", "set_extension(\"jsonl\")"];
+
+    /// Whether `line` holds a string ending `.jsonl` that isn't a fixed
+    /// `"<word>.jsonl"`, as `format!`, `+` and `concat()` build a name from one.
+    fn builds_jsonl_name(line: &str) -> bool {
+        line.match_indices(".jsonl\"").any(|(at, _)| {
+            !line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-')
+        })
+    }
 
     /// The embedded modules: the store itself, and the file ledger, which
     /// marks a member's start in its mailbox.
@@ -1453,7 +1457,9 @@ mod tests {
             .filter(|line| !line.trim_start().starts_with("//"))
             .filter(|line| {
                 MAILBOX_FILES.iter().any(|name| line.contains(name))
-                    || (!jsonl_allowed && JSONL_BUILDERS.iter().any(|b| line.contains(b)))
+                    || (!jsonl_allowed
+                        && (builds_jsonl_name(line)
+                            || JSONL_BUILDERS.iter().any(|b| line.contains(b))))
             })
             .map(|line| format!("{file}: {}", line.trim()))
             .collect()
@@ -1473,6 +1479,19 @@ mod tests {
         assert_eq!(
             mailbox_file_strays("continuation.rs", text),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_mailbox_file_check_catches_a_jsonl_name_built_by_concatenation() {
+        let text = "fn run_other(dir: &Path, name: &str) {\n    let a = dir.join(name.to_string() + \".jsonl\");\n    let b = dir.join([name, \".jsonl\"].concat());\n    let fixed = dir.join(\"s1.jsonl\");\n}\n";
+
+        assert_eq!(
+            mailbox_file_strays("main.rs", text),
+            [
+                "main.rs: let a = dir.join(name.to_string() + \".jsonl\");",
+                "main.rs: let b = dir.join([name, \".jsonl\"].concat());",
+            ]
         );
     }
 
@@ -1498,15 +1517,15 @@ mod tests {
             To(String),
         }
         let mut skip = Skip::No;
+        let mut comments = Comments::default();
         text.lines().filter(move |line| {
-            let code = line.split_once("//").map_or(*line, |(code, _)| code);
+            let code = comments.strip(line);
             let ends_item = code.trim_end().ends_with(['}', ';', ',']);
             match &skip {
                 Skip::No if line.trim() == "#[cfg(test)]" => skip = Skip::Attributes,
                 Skip::No => return true,
                 Skip::Attributes
-                    if code.trim_start().starts_with("#[")
-                        || line.trim_start().starts_with("//") => {}
+                    if code.trim().is_empty() || code.trim_start().starts_with("#[") => {}
                 Skip::Attributes if ends_item => skip = Skip::No,
                 Skip::Attributes => {
                     let indent = &line[..line.len() - line.trim_start().len()];
@@ -1527,11 +1546,23 @@ mod tests {
 
     #[test]
     fn production_lines_skip_each_cfg_test_item() {
-        let text = "fn a() {}\n#[cfg(test)]\nuse x::Y; // fakes\n#[cfg(test)]\n#[derive(Default)]\nstruct S {\n    f: u8,\n}\nfn b() {}\n#[cfg(test)]\nfn route(\n    x: u8,\n) {\n    x;\n}\n#[cfg(test)]\nmod key_tests {\n    mod inner {\n    }\n}\nfn c() {}\n#[cfg(test)]\nfn fake() {}\n#[cfg(test)]\nconst ALL: [&str; 1] = [\n    \"a\",\n];\n#[cfg(test)]\nuse x::{\n    A,\n};\n#[cfg(test)]\nstruct H(\n    u8,\n);\nfn d() {}\n";
+        let text = "fn a() {}\n#[cfg(test)]\nuse x::Y; // fakes\n#[cfg(test)]\n#[derive(Default)]\nstruct S {\n    f: u8,\n}\nfn b() {}\n#[cfg(test)]\nfn route(\n    x: u8,\n) {\n    x;\n}\n#[cfg(test)]\nmod key_tests {\n    mod inner {\n    }\n}\nfn c() {}\n#[cfg(test)]\nfn fake() {}\n#[cfg(test)]\nconst ALL: [&str; 1] = [\n    \"a\",\n];\n#[cfg(test)]\nuse x::{\n    A,\n};\n#[cfg(test)]\nstruct H(\n    u8,\n);\nfn d() {}\n#[cfg(test)]\n\nfn spaced() {\n}\nfn e() {}\n#[cfg(test)]\n/* a stand-in */\nfn commented() {\n}\nfn f() {}\n#[cfg(test)]\nconst URL: &str = \"http://x\";\nfn g() {}\n#[cfg(test)]\n/* a stand-in */ fn inline() {}\nfn h() {}\nfn i() {\n    #[cfg(test)]\n    *X.lock() = 1;\n    y();\n}\n";
 
         assert_eq!(
             production_lines(text).collect::<Vec<_>>(),
-            ["fn a() {}", "fn b() {}", "fn c() {}", "fn d() {}"]
+            [
+                "fn a() {}",
+                "fn b() {}",
+                "fn c() {}",
+                "fn d() {}",
+                "fn e() {}",
+                "fn f() {}",
+                "fn g() {}",
+                "fn h() {}",
+                "fn i() {",
+                "    y();",
+                "}",
+            ]
         );
     }
 
@@ -1620,11 +1651,18 @@ fn c() {}
 
     fn report_local_strays(file: &str, text: &str) -> Vec<String> {
         let mut strays = vec![];
-        let mut function = "";
+        let (mut function, mut closing) = (String::new(), String::new());
+        let mut comments = Comments::default();
         for line in production_lines(text) {
-            let code = line.split_once("//").map_or(line, |(code, _)| code);
-            if let Some(name) = function_named(code) {
-                function = name;
+            let code = comments.strip(line);
+            if let Some(name) = function_named(&code) {
+                let indent = &line[..line.len() - line.trim_start().len()];
+                closing = if code.trim_end().ends_with(['}', ';']) {
+                    line.to_string()
+                } else {
+                    format!("{indent}}}")
+                };
+                function = name.to_string();
             }
             let allowed = REPORT_LOCAL_CALLERS
                 .iter()
@@ -1634,6 +1672,9 @@ fn c() {}
                 && !allowed
             {
                 strays.push(format!("{file}: {function}: {}", line.trim()));
+            }
+            if line == closing {
+                (function, closing) = (String::new(), String::new());
             }
         }
         strays
@@ -1649,6 +1690,19 @@ fn c() {}
                 "main.rs: : use crate::report::{Mailboxes, local as paths};",
                 "main.rs: run_other: let path = report::local::mailbox(dir, name);",
                 "main.rs: run_other: let flat = local::flat_mailbox(dir, name);",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_report_local_check_credits_no_item_after_a_pinned_function_to_it() {
+        let text = "fn run_view(dir: &Path) {\n    let mailboxes = report::local::dir(dir);\n}\nstatic PROBE: fn(&Path) -> PathBuf = report::local::dir;\nfn run_herd() {}\nconst DIR: fn(&Path) -> PathBuf = report::local::dir;\n";
+
+        assert_eq!(
+            report_local_strays("main.rs", text),
+            [
+                "main.rs: : static PROBE: fn(&Path) -> PathBuf = report::local::dir;",
+                "main.rs: : const DIR: fn(&Path) -> PathBuf = report::local::dir;",
             ]
         );
     }
@@ -1794,9 +1848,9 @@ fn c() {}
         );
         assert!(definitions.read("../prs").is_err());
         fs::create_dir(herds.join("dir.toml")).unwrap();
-        assert!(definitions.present("dir").is_ok());
+        assert!(definitions.present("dir").unwrap());
         assert!(!definitions.defines("dir").unwrap());
-        assert!(definitions.present("stray").is_err());
+        assert!(!definitions.present("stray").unwrap());
     }
 
     #[test]

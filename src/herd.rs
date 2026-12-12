@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::authority::Herds;
@@ -1612,7 +1612,10 @@ const BUILT_INS: [&str; 5] = ["name", "herd", "branch", "worktree", "pane"];
 
 /// Fails as `feed` does when `herd` has no herd file.
 pub fn require(paths: &Paths, herd: &str) -> Result<()> {
-    paths.definitions.present(herd).context("herd")?;
+    if !paths.definitions.present(herd).context("herd")? {
+        let file = paths.definitions.location(herd)?;
+        return Err(anyhow!("read {}: no herd file there", file.display())).context("herd");
+    }
     Ok(())
 }
 
@@ -1670,9 +1673,8 @@ impl HerdFile {
 /// file gets the default; one whose file can't give it, the default and why.
 pub fn stalled_after(paths: &Paths, herd: &str) -> (Duration, Option<String>) {
     let read = || -> Result<Option<Duration>> {
-        paths.definitions.location(herd)?;
-        if let Err(e) = paths.definitions.present(herd) {
-            return if is_not_found(&e) { Ok(None) } else { Err(e) };
+        if !paths.definitions.present(herd)? {
+            return Ok(None);
         }
         let file = load_unchecked(paths, herd)?;
         file.check_stalled_after()?;
@@ -1689,11 +1691,6 @@ pub fn stalled_after(paths: &Paths, herd: &str) -> (Duration, Option<String>) {
             (default, Some(why))
         }
     }
-}
-
-fn is_not_found(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 impl QueueFile {
@@ -3385,6 +3382,19 @@ args = ["--model", "opus"]
         }
         assert_eq!(
             stalled_after(&config.paths(), "gone"),
+            (crate::stall::DEFAULT_AFTER, None)
+        );
+    }
+
+    #[test]
+    fn stalled_after_gives_the_default_without_a_warning_for_a_herd_no_definitions_hold() {
+        let config = Config::with(&[]);
+        let paths = Paths {
+            definitions: std::sync::Arc::new(crate::authority::NoHerds),
+            ..config.paths()
+        };
+        assert_eq!(
+            stalled_after(&paths, "gone"),
             (crate::stall::DEFAULT_AFTER, None)
         );
     }

@@ -247,6 +247,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D238](decisions/D238.md) | Amends D221. `revive.lock` stays in `locks()`; a `Locks` lock is held while one command runs, a revive's for minutes, and never expires while held, so a lease-based `Locks` renews rather than gives it a short TTL (LH-858). |
 | [D239](decisions/D239.md) | Amends D191. A view's reopen takes its pane's tab from herdr, following a view moved to another tab, and finds a running view by its process (`pane process-info`), not `plugin pane focus`, opening with `--no-focus` so it never switches the human's tab (LH-850). |
 | [D240](decisions/D240.md) | Amends D118. Replacing the pre-D118 skill copy falls back from the `RENAME_EXCHANGE` swap to the two renames on any error, unless the swap took effect anyway; removing the swapped-out copy never follows a symlink (LH-860). |
+| [D241](decisions/D241.md) | Amends D183. Spawning onto a kept branch fast-forwards it to origin's when origin's is strictly ahead, so a re-spawned grill-batch member sees the relayed answer; the local relay commits in the relayer's own worktree, detached at `origin/<branch>`, and pushes with `git push origin HEAD:<branch>` (LH-862). |
 
 ## Emerging model
 
