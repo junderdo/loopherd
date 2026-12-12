@@ -1463,10 +1463,12 @@ fn reopen_views(state: &Path, socket: &Path) {
     let lines = view_pane::restore::reopen(&CliHerdr, state, socket, layout, prompt, &mut || {
         revive::live_handoff(&CliHerdr, &process::ProcFs, server, &mut warnings)
     });
+    let swept = view_pane::restore::sweep_abandoned(state, socket, SystemTime::now());
     for line in warnings
         .iter()
         .map(|w| format!("warning: {w}"))
         .chain(lines)
+        .chain(swept)
     {
         println!("{line}");
     }

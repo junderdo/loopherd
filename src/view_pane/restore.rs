@@ -5,7 +5,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,55 @@ pub fn reopen(
         if forget && let Err(e) = fs::remove_file(&path) {
             lines.push(format!("warning: remove {}: {e}", path.display()));
         }
+    }
+    lines
+}
+
+/// How long a record outlives its herdr's socket before a sweep forgets it.
+const ABANDONED_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Forgets the records of other herdrs whose socket is gone and that are
+/// older than [`ABANDONED_AFTER`] at `now`: a herdr that never comes back
+/// can't prune its own. One line per record forgotten.
+pub fn sweep_abandoned(state: &Path, socket: &Path, now: SystemTime) -> Vec<String> {
+    let own = dir(state, socket);
+    let Some(Ok(dirs)) = own.parent().map(fs::read_dir) else {
+        return vec![];
+    };
+    let mut lines = vec![];
+    for dir in dirs.flatten().map(|e| e.path()).filter(|d| *d != own) {
+        for path in fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            let Some(view) = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<OpenView>(&bytes).ok())
+            else {
+                continue;
+            };
+            let old = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| {
+                    now.duration_since(at)
+                        .is_ok_and(|age| age > ABANDONED_AFTER)
+                });
+            if !old || view.socket.exists() {
+                continue;
+            }
+            lines.push(match fs::remove_file(&path) {
+                Ok(()) => format!(
+                    "view in {} forgotten: its herdr at {} is gone",
+                    view.pane,
+                    view.socket.display()
+                ),
+                Err(e) => format!("warning: remove {}: {e}", path.display()),
+            });
+        }
+        // Fails while any record is left, which keeps the directory.
+        let _ = fs::remove_dir(&dir);
     }
     lines
 }
@@ -505,6 +554,70 @@ mod tests {
 
         assert!(lines[0].contains("view in w1:p2 kept"), "{lines:?}");
         assert!(view_path(state.path(), "w1:p2").exists());
+    }
+
+    const MONTH: Duration = Duration::from_secs(31 * 24 * 60 * 60);
+
+    fn on_socket(socket: &Path, pane: &str) -> OpenView {
+        OpenView {
+            socket: socket.into(),
+            ..view_in(pane, "w1:p1")
+        }
+    }
+
+    #[test]
+    fn a_month_old_record_under_a_socket_that_is_gone_is_swept() {
+        let state = tempfile::tempdir().unwrap();
+        let gone = Path::new("/nonexistent/gone.sock");
+        record(state.path(), &on_socket(gone, "w1:p2")).unwrap();
+
+        let lines = sweep_abandoned(
+            state.path(),
+            Path::new(FAKE_SOCKET),
+            SystemTime::now() + MONTH,
+        );
+
+        assert!(!path(state.path(), gone, "w1:p2").exists(), "{lines:?}");
+        assert!(lines[0].contains("w1:p2"), "{lines:?}");
+        assert!(!dir(state.path(), gone).exists());
+    }
+
+    #[test]
+    fn a_recent_record_under_a_socket_that_is_gone_is_kept() {
+        let state = tempfile::tempdir().unwrap();
+        let gone = Path::new("/nonexistent/gone.sock");
+        record(state.path(), &on_socket(gone, "w1:p2")).unwrap();
+
+        let lines = sweep_abandoned(state.path(), Path::new(FAKE_SOCKET), SystemTime::now());
+
+        assert_eq!(lines, Vec::<String>::new());
+        assert!(path(state.path(), gone, "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_month_old_record_under_a_socket_that_still_exists_is_kept() {
+        let state = tempfile::tempdir().unwrap();
+        let socket = tempfile::NamedTempFile::new().unwrap();
+        record(state.path(), &on_socket(socket.path(), "w1:p2")).unwrap();
+
+        sweep_abandoned(
+            state.path(),
+            Path::new(FAKE_SOCKET),
+            SystemTime::now() + MONTH,
+        );
+
+        assert!(path(state.path(), socket.path(), "w1:p2").exists());
+    }
+
+    #[test]
+    fn the_restarting_herdrs_own_records_are_never_swept() {
+        let state = tempfile::tempdir().unwrap();
+        let own = Path::new("/nonexistent/own.sock");
+        record(state.path(), &on_socket(own, "w1:p2")).unwrap();
+
+        sweep_abandoned(state.path(), own, SystemTime::now() + MONTH);
+
+        assert!(path(state.path(), own, "w1:p2").exists());
     }
 
     #[test]
