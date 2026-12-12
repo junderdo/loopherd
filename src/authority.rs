@@ -568,7 +568,7 @@ impl<L: Ledger> Authority for MemAuthority<L> {
     }
 }
 
-/// Gate runs by herd, in memory, with no files to sweep.
+/// Gate runs by herd, in memory; a sweep sees each herd's runs as one record named for the herd.
 #[cfg(test)]
 #[derive(Default)]
 pub struct MemGates(std::sync::Mutex<std::collections::BTreeMap<String, Vec<GateRun>>>);
@@ -586,12 +586,20 @@ impl Gates for MemGates {
         (runs.unwrap_or_default(), vec![])
     }
 
-    fn stored(&self, _: &str) -> Result<Vec<Stored>> {
-        Ok(vec![])
+    fn stored(&self, herd: &str) -> Result<Vec<Stored>> {
+        let gated = self.0.lock().unwrap().contains_key(herd);
+        Ok(gated
+            .then(|| Stored(PathBuf::from(herd)))
+            .into_iter()
+            .collect())
     }
 
     fn delete(&self, stored: &Stored) -> Result<()> {
-        anyhow::bail!("no gate file {stored} to delete")
+        let herd = stored.0.to_string_lossy();
+        match self.0.lock().unwrap().remove(&*herd) {
+            Some(_) => Ok(()),
+            None => anyhow::bail!("{herd} has no gate runs"),
+        }
     }
 }
 
@@ -1903,6 +1911,34 @@ fn c() {}
             gates.delete(stored).unwrap();
         }
         assert_eq!(gates.read("prs"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_sweep_of_in_memory_gates_drops_only_that_herd_s_runs() {
+        let gates = MemGates::default();
+        let run: GateRun = serde_json::from_value(serde_json::json!({
+            "head": "a1",
+            "base": "origin/main",
+            "base_sha": "b2",
+            "started": "2026-12-09T10:00:00Z",
+            "ended": "2026-12-09T10:05:00Z",
+            "outcome": "pass",
+        }))
+        .unwrap();
+        gates.record("prs", &run).unwrap();
+        gates.record("prs", &run).unwrap();
+        gates.record("docs", &run).unwrap();
+
+        let stored = gates.stored("prs").unwrap();
+        assert_eq!(stored.len(), 1);
+        for stored in &stored {
+            gates.delete(stored).unwrap();
+        }
+
+        assert_eq!(gates.read("prs"), (vec![], vec![]));
+        assert_eq!(gates.stored("prs").unwrap(), vec![]);
+        assert!(gates.delete(&stored[0]).is_err());
+        assert_eq!(gates.read("docs"), (vec![run], vec![]));
     }
 
     #[test]
