@@ -199,8 +199,10 @@ fn replace_old_copy(
 ) -> Result<()> {
     let tmp = at.with_file_name(format!(".{NAME}.{}.tmp", unique()));
     std::os::unix::fs::symlink(target, &tmp).with_context(|| format!("link {}", tmp.display()))?;
-    // A failed exchange changed nothing, whatever the errno, so the renames are safe.
-    if exchange(&tmp, at).is_ok() {
+    let exchanged = exchange(&tmp, at).is_ok();
+    // A filesystem can report an error for an exchange it made; the renames
+    // would then undo it.
+    if exchanged || fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_dir()) {
         remove_old_copy(&tmp);
         return Ok(());
     }
@@ -265,6 +267,9 @@ fn swap_by_renames(
 }
 
 fn remove_old_copy(dir: &Path) {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
     let _ = fs::remove_file(dir.join("SKILL.md"));
     let _ = fs::remove_dir(dir);
 }
@@ -1313,6 +1318,47 @@ mod tests {
                 .collect();
             assert_eq!(names, ["loopherd"], "{errno}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exchange_that_took_effect_but_errored_keeps_the_real_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("SKILL.md"), "real").unwrap();
+        let at = dir.path().join("loopherd");
+        fs::create_dir(&at).unwrap();
+        fs::write(at.join("SKILL.md"), "---\nname: loopherd\n---\nold\n").unwrap();
+        let swap_then_fail = |a: &Path, b: &Path| {
+            exchange(a, b).unwrap();
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        };
+
+        replace_old_copy(Path::new("real"), &at, swap_then_fail).unwrap();
+
+        assert_eq!(fs::read_to_string(real.join("SKILL.md")).unwrap(), "real");
+        assert_eq!(fs::read_link(&at).unwrap(), Path::new("real"));
+        let mut names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["loopherd", "real"]);
+    }
+
+    #[test]
+    fn removing_an_old_copy_never_follows_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("SKILL.md"), "real").unwrap();
+        let aside = dir.path().join(".loopherd.1-1.old");
+        std::os::unix::fs::symlink("real", &aside).unwrap();
+
+        remove_old_copy(&aside);
+
+        assert_eq!(fs::read_to_string(real.join("SKILL.md")).unwrap(), "real");
     }
 
     #[test]
