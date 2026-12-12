@@ -384,6 +384,50 @@ fn the_startup_revive_refuses_an_invalid_config() {
 }
 
 #[test]
+fn the_startup_revive_revives_members_before_it_waits_on_a_typed_views_pane() {
+    let config = tempfile::tempdir().unwrap();
+    fs::write(
+        config.path().join("config.toml"),
+        "[herdr_plugin]\nrevive_on_startup = true\n",
+    )
+    .unwrap();
+    executable(
+        &config.path().join("herdr"),
+        r#"#!/bin/sh
+echo "$1 $2 $3" >> "$HOME/calls"
+case "$1 $2" in
+  "agent list") echo '{"result":{"agents":[]}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let socket = config.path().join("herdr.sock");
+    let views = config
+        .path()
+        .join("state/loopherd/views")
+        .join(socket.to_str().unwrap().replace('/', "%2F"));
+    fs::create_dir_all(&views).unwrap();
+    fs::write(
+        views.join("w1:p2.json"),
+        format!(
+            r#"{{"pane":"w1:p2","tab":"w1:t1","socket":"{}"}}"#,
+            socket.display()
+        ),
+    )
+    .unwrap();
+
+    let out = startup_revive(config.path());
+
+    let calls = fs::read_to_string(config.path().join("calls")).unwrap();
+    let at = |call: &str| calls.lines().position(|l| l.trim() == call);
+    let (revive, view) = (at("agent list"), at("pane get w1:p2"));
+    assert!(
+        revive.is_some() && view.is_some() && revive < view,
+        "{calls}\n{out:?}"
+    );
+}
+
+#[test]
 fn the_startup_revive_refuses_without_the_hooks_socket() {
     for full in [true, false] {
         let config = tempfile::tempdir().unwrap();
