@@ -1471,10 +1471,12 @@ fn reopen_views(state: &Path, socket: &Path) {
     let lines = view_pane::restore::reopen(&CliHerdr, state, socket, layout, prompt, &mut || {
         revive::live_handoff(&CliHerdr, &process::ProcFs, server, &mut warnings)
     });
+    let swept = view_pane::restore::sweep_abandoned(state, socket, SystemTime::now());
     for line in warnings
         .iter()
         .map(|w| format!("warning: {w}"))
         .chain(lines)
+        .chain(swept)
     {
         println!("{line}");
     }
@@ -1606,27 +1608,36 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
         config,
         view_pane,
     };
-    let code = tui::run(
-        CliHerdr,
-        subscriber,
-        authority,
-        dirs,
-        Options { all, strays },
-        tui::theme::Theme::from_env(
-            std::env::var("COLORTERM").ok().as_deref(),
-            std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
-        ),
-        std::env::var(view_pane::NOTE)
-            .ok()
-            .filter(|n| !n.is_empty()),
-    )?;
-    // A signal, herdr going down among them, leaves the record for a restart to reopen.
-    if let (0, Some(view)) = (code, recorded)
+    let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tui::run(
+            CliHerdr,
+            subscriber,
+            authority,
+            dirs,
+            Options { all, strays },
+            tui::theme::Theme::from_env(
+                std::env::var("COLORTERM").ok().as_deref(),
+                std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
+            ),
+            std::env::var(view_pane::NOTE)
+                .ok()
+                .filter(|n| !n.is_empty()),
+        )
+    }));
+    if let Some(view) = recorded
+        && !view_record_outlives(&exit)
         && let Err(e) = view_pane::restore::forget(&state, &view.socket, &view.pane)
     {
         eprintln!("loopherd view: warning: {e:#}");
     }
-    Ok(code)
+    exit.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// A view stopped by SIGHUP or SIGTERM, as herdr going down stops it, leaves
+/// its record for a restart to reopen. Any other exit leaves its pane to the
+/// human, so a reused shell isn't replaced at the next restart.
+fn view_record_outlives(exit: &std::thread::Result<Result<i32>>) -> bool {
+    matches!(exit, Ok(Ok(code)) if [libc::SIGHUP, libc::SIGTERM].map(|s| 128 + s).contains(code))
 }
 
 /// Records a view running in a pane, so a herdr restart reopens it.
@@ -3395,6 +3406,21 @@ fn inherited_workspace(ledger: &dyn Ledger) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_view_stopped_by_sighup_or_sigterm_keeps_its_record() {
+        let panicked: std::thread::Result<Result<i32>> = Err(Box::new("boom"));
+        let cases = [
+            (Ok(Ok(0)), false),
+            (Ok(Ok(128 + libc::SIGHUP)), true),
+            (Ok(Ok(128 + libc::SIGTERM)), true),
+            (Ok(Err(anyhow!("herdr reader thread stopped"))), false),
+            (panicked, false),
+        ];
+        for (exit, kept) in cases {
+            assert_eq!(view_record_outlives(&exit), kept, "{exit:?}");
+        }
+    }
 
     #[test]
     fn merges_are_looked_up_only_while_notify_sends_merge_alerts() {

@@ -5,7 +5,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -52,8 +52,7 @@ pub fn record(state: &Path, view: &OpenView) -> Result<()> {
     Ok(())
 }
 
-/// Forgets the view in `pane` on the herdr at `socket`, quit by the human,
-/// so no restart reopens it.
+/// Forgets the view in `pane` on the herdr at `socket`, so no restart reopens it.
 pub fn forget(state: &Path, socket: &Path, pane: &str) -> Result<()> {
     let path = path(state, socket, pane);
     match fs::remove_file(&path) {
@@ -66,8 +65,8 @@ pub fn forget(state: &Path, socket: &Path, pane: &str) -> Result<()> {
 
 /// Reopens the views recorded on the herdr at `socket` that its restart
 /// killed. `handed_off` is asked only when one is recorded: after a live
-/// handoff the views kept running. A view comes back when herdr restored its
-/// pane, now a bare shell: split off the pane it sat beside, else off that
+/// handoff the views kept running, so only records whose pane is gone are
+/// forgotten. A view comes back when herdr restored its pane, now a bare shell: split off the pane it sat beside, else off that
 /// bare pane, which is then closed. One line per view.
 pub fn reopen(
     herdr: &dyn Herdr,
@@ -96,7 +95,23 @@ pub fn reopen(
             )),
         }
     }
-    if views.is_empty() || handed_off() {
+    if views.is_empty() {
+        return lines;
+    }
+    if handed_off() {
+        for (path, view) in views {
+            match herdr.pane(&view.pane) {
+                Ok(_) => {}
+                Err(e) if e.is::<PaneNotFound>() => lines.push(match fs::remove_file(&path) {
+                    Ok(()) => format!("view in {} forgotten: its pane is gone", view.pane),
+                    Err(e) => format!("warning: remove {}: {e}", path.display()),
+                }),
+                Err(e) => lines.push(format!(
+                    "warning: view in {} kept: couldn't tell whether its pane is gone: {e:#}",
+                    view.pane
+                )),
+            }
+        }
         return lines;
     }
     for (path, view) in views {
@@ -120,6 +135,88 @@ pub fn reopen(
         }
     }
     lines
+}
+
+/// How long a herdr's socket stays gone before a sweep forgets its records.
+const ABANDONED_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Forgets the records of other herdrs whose socket a sweep has found gone,
+/// at every sweep since, for [`ABANDONED_AFTER`]: a herdr that never comes
+/// back can't prune its own. The first sweep to find one gone stamps `now`
+/// beside its records, and finding the socket again clears the stamp. Only a
+/// socket path reported as not found is gone. One line per record forgotten.
+pub fn sweep_abandoned(state: &Path, socket: &Path, now: SystemTime) -> Vec<String> {
+    let own = dir(state, socket);
+    let _ = fs::remove_file(gone_stamp(&own));
+    let Some(Ok(entries)) = own.parent().map(fs::read_dir) else {
+        return vec![];
+    };
+    let mut lines = vec![];
+    for dir in entries.flatten().map(|e| e.path()) {
+        if dir == own || !dir.is_dir() {
+            continue;
+        }
+        let records: Vec<(PathBuf, OpenView)> = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter_map(|path| {
+                let view = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+                Some((path, view))
+            })
+            .collect();
+        let Some((_, first)) = records.first() else {
+            continue;
+        };
+        let stamp = gone_stamp(&dir);
+        match first.socket.try_exists() {
+            Ok(false) => {}
+            Ok(true) => {
+                let _ = fs::remove_file(&stamp);
+                continue;
+            }
+            Err(_) => continue,
+        }
+        let since = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let Some(gone_since) = fs::read_to_string(&stamp)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .map(Duration::from_secs)
+        else {
+            if let Err(e) = fs::write(&stamp, since.as_secs().to_string()) {
+                lines.push(format!("warning: write {}: {e}", stamp.display()));
+            }
+            continue;
+        };
+        if since.saturating_sub(gone_since) < ABANDONED_AFTER {
+            continue;
+        }
+        for (path, view) in records {
+            lines.push(match fs::remove_file(&path) {
+                Ok(()) => format!(
+                    "view in {} forgotten: its herdr at {} has been gone 30 days",
+                    view.pane,
+                    view.socket.display()
+                ),
+                Err(e) => format!("warning: remove {}: {e}", path.display()),
+            });
+        }
+        // Fails while any file is left, which keeps the directory and its stamp.
+        if fs::remove_dir(&dir).is_ok() {
+            let _ = fs::remove_file(&stamp);
+        }
+    }
+    lines
+}
+
+/// Beside a socket's records, not among them, so a reopen never reads it.
+fn gone_stamp(dir: &Path) -> PathBuf {
+    let mut stamp = dir.as_os_str().to_owned();
+    stamp.push(".gone");
+    stamp.into()
 }
 
 const PROMPT_POLL: Duration = Duration::from_millis(100);
@@ -597,6 +694,158 @@ mod tests {
         assert!(herdr.has_pane("w1:p2"));
         assert!(herdr.plugin_panes().is_empty());
         assert!(view_path(state.path(), "w1:p2").exists());
+    }
+
+    #[test]
+    fn after_a_live_handoff_a_view_whose_pane_is_gone_is_forgotten() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+        record(state.path(), &view_in("w1:p9", "w1:p1")).unwrap();
+
+        let lines = reopen(
+            &herdr,
+            state.path(),
+            Path::new(FAKE_SOCKET),
+            Layout::SideBySide,
+            Duration::ZERO,
+            &mut || true,
+        );
+
+        assert_eq!(
+            lines,
+            ["view in w1:p9 forgotten: its pane is gone"],
+            "{lines:?}"
+        );
+        assert!(!view_path(state.path(), "w1:p9").exists());
+        assert!(view_path(state.path(), "w1:p2").exists());
+        assert!(herdr.has_pane("w1:p2"));
+        assert!(herdr.plugin_panes().is_empty());
+    }
+
+    #[test]
+    fn after_a_live_handoff_a_herdr_error_keeps_the_record() {
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = restarted();
+        herdr.fail_pane_get = true;
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+
+        let lines = reopen(
+            &herdr,
+            state.path(),
+            Path::new(FAKE_SOCKET),
+            Layout::SideBySide,
+            Duration::ZERO,
+            &mut || true,
+        );
+
+        assert!(lines[0].contains("view in w1:p2 kept"), "{lines:?}");
+        assert!(view_path(state.path(), "w1:p2").exists());
+    }
+
+    const MONTH: Duration = Duration::from_secs(31 * 24 * 60 * 60);
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    fn on_socket(socket: &Path, pane: &str) -> OpenView {
+        OpenView {
+            socket: socket.into(),
+            ..view_in(pane, "w1:p1")
+        }
+    }
+
+    /// Sweeps as a herdr starting up at `at` on the fake's socket.
+    fn sweep_at(state: &Path, at: SystemTime) -> Vec<String> {
+        sweep_abandoned(state, Path::new(FAKE_SOCKET), at)
+    }
+
+    #[test]
+    fn a_long_open_view_whose_herdr_only_just_went_away_is_kept() {
+        let (state, sockets) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let socket = sockets.path().join("named.sock");
+        fs::write(&socket, "").unwrap();
+        record(state.path(), &on_socket(&socket, "w1:p2")).unwrap();
+        let forty_days_on = SystemTime::now() + MONTH + 9 * DAY;
+        assert_eq!(sweep_at(state.path(), forty_days_on), Vec::<String>::new());
+
+        fs::remove_file(&socket).unwrap();
+        let lines = sweep_at(state.path(), forty_days_on + DAY);
+
+        assert_eq!(lines, Vec::<String>::new());
+        assert!(path(state.path(), &socket, "w1:p2").exists());
+    }
+
+    #[test]
+    fn records_go_once_their_herdr_has_been_gone_a_month() {
+        let state = tempfile::tempdir().unwrap();
+        let gone = Path::new("/nonexistent/gone.sock");
+        record(state.path(), &on_socket(gone, "w1:p2")).unwrap();
+        let first_seen_gone = SystemTime::now();
+        sweep_at(state.path(), first_seen_gone);
+        assert!(path(state.path(), gone, "w1:p2").exists());
+
+        let lines = sweep_at(state.path(), first_seen_gone + MONTH);
+
+        assert!(!path(state.path(), gone, "w1:p2").exists(), "{lines:?}");
+        assert!(lines[0].contains("w1:p2"), "{lines:?}");
+        assert_eq!(fs::read_dir(state.path().join("views")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_herdr_that_comes_back_restarts_the_month() {
+        let (state, sockets) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let socket = sockets.path().join("named.sock");
+        record(state.path(), &on_socket(&socket, "w1:p2")).unwrap();
+        let t0 = SystemTime::now();
+        sweep_at(state.path(), t0);
+        fs::write(&socket, "").unwrap();
+        sweep_at(state.path(), t0 + DAY);
+        fs::remove_file(&socket).unwrap();
+        sweep_at(state.path(), t0 + 2 * DAY);
+
+        sweep_at(state.path(), t0 + MONTH);
+
+        assert!(path(state.path(), &socket, "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_herdr_that_restarted_between_sweeps_restarts_the_month() {
+        let state = tempfile::tempdir().unwrap();
+        let named = Path::new("/nonexistent/named.sock");
+        record(state.path(), &on_socket(named, "w1:p2")).unwrap();
+        let t0 = SystemTime::now();
+        sweep_at(state.path(), t0);
+        sweep_abandoned(state.path(), named, t0 + 2 * DAY);
+
+        sweep_at(state.path(), t0 + MONTH);
+
+        assert!(path(state.path(), named, "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_socket_that_cant_be_checked_isnt_taken_for_gone() {
+        let state = tempfile::tempdir().unwrap();
+        let not_a_dir = tempfile::NamedTempFile::new().unwrap();
+        let socket = not_a_dir.path().join("named.sock");
+        record(state.path(), &on_socket(&socket, "w1:p2")).unwrap();
+        let t0 = SystemTime::now();
+        sweep_at(state.path(), t0);
+
+        sweep_at(state.path(), t0 + MONTH);
+
+        assert!(path(state.path(), &socket, "w1:p2").exists());
+    }
+
+    #[test]
+    fn the_starting_herdrs_own_records_are_never_swept() {
+        let state = tempfile::tempdir().unwrap();
+        let own = Path::new("/nonexistent/own.sock");
+        record(state.path(), &on_socket(own, "w1:p2")).unwrap();
+        let t0 = SystemTime::now();
+        sweep_abandoned(state.path(), own, t0);
+
+        sweep_abandoned(state.path(), own, t0 + MONTH);
+
+        assert!(path(state.path(), own, "w1:p2").exists());
     }
 
     #[test]
