@@ -133,6 +133,8 @@ pub trait Herdr {
     fn at_shell_prompt(&self, pane_id: &str) -> Result<bool>;
     /// The pid of the shell herdr started in `pane_id`, if it has one yet.
     fn shell_pid(&self, pane_id: &str) -> Result<Option<u32>>;
+    /// The argv of each process in `pane_id`'s foreground. Read-only.
+    fn foreground_argv(&self, pane_id: &str) -> Result<Vec<Vec<String>>>;
     /// The pane's visible screen as plain text. Read-only.
     fn visible_text(&self, pane_id: &str) -> Result<String>;
     /// The agent in `pane_id`'s last `lines` lines of output, unwrapped, as plain text. Read-only.
@@ -447,12 +449,14 @@ impl CliHerdr {
     /// Swaps a pane just split off `target` into its place, focusing the new
     /// pane only when `focus_new` is set.
     fn swap(&self, target: &str, new: &str, focus_new: bool) -> Result<()> {
-        let focused = match focus_new {
-            true => None,
-            false => self
-                .call_ok(&["pane", "layout", "--pane", target])
-                .ok()
-                .and_then(|r| r["layout"]["focused_pane_id"].as_str().map(String::from)),
+        let (in_tab, human) = match focus_new {
+            true => (None, None),
+            false => (
+                self.call_ok(&["pane", "layout", "--pane", target])
+                    .ok()
+                    .and_then(|r| r["layout"]["focused_pane_id"].as_str().map(String::from)),
+                self.focused_pane().ok().flatten(),
+            ),
         };
         // herdr's swap focuses its source and brings that pane's tab forward.
         let (source, other) = match focus_new {
@@ -473,9 +477,12 @@ impl CliHerdr {
             let reason = swap["reason"].as_str().unwrap_or("no reason given");
             bail!("herdr pane swap left {source} and {other} in place ({reason})");
         }
-        if let Some(focused) = focused.filter(|f| f != source) {
+        // The human's pane last, as the swap brought the target's tab forward.
+        let mut refocus: Vec<String> = in_tab.into_iter().collect();
+        refocus.extend(human.filter(|h| !refocus.contains(h)));
+        for pane in refocus.iter().filter(|p| *p != source) {
             // Best effort: the layout is right whether or not focus goes back.
-            let _ = self.focus_pane(&focused);
+            let _ = self.focus_pane(pane);
         }
         Ok(())
     }
@@ -769,6 +776,26 @@ impl Herdr for CliHerdr {
         Ok(result["process_info"]["shell_pid"]
             .as_u64()
             .and_then(|p| p.try_into().ok()))
+    }
+
+    fn foreground_argv(&self, pane_id: &str) -> Result<Vec<Vec<String>>> {
+        #[derive(Deserialize)]
+        struct ProcessInfo {
+            #[serde(default)]
+            foreground_processes: Vec<Process>,
+        }
+        #[derive(Deserialize)]
+        struct Process {
+            #[serde(default)]
+            argv: Vec<String>,
+        }
+        let result = self.call_ok(&["pane", "process-info", "--pane", pane_id])?;
+        let info: ProcessInfo = parse(&result["process_info"], "pane process-info")?;
+        Ok(info
+            .foreground_processes
+            .into_iter()
+            .map(|p| p.argv)
+            .collect())
     }
 
     // `pane read` prints plain text, not a JSON envelope.

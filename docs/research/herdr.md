@@ -247,6 +247,10 @@ for what 0.7.0 already had, and the changelog.
   restored. A split plugin pane's command gets `HERDR_TAB_ID` and
   `HERDR_WORKSPACE_ID` beside `HERDR_PANE_ID`. The startup hook runs after
   the panes are restored, so it sees the bare pane.
+  A running split plugin pane's `pane process-info` lists its command as
+  the pane's own process (`shell_pid`), `loopherd view` once `loopherd.sh`
+  execs it (checked read-only on the live session, LH-850), so it is told
+  from a bare shell without `plugin pane focus`.
 
 ## Key bindings in config.toml (0.9.5, LH-424)
 
@@ -393,7 +397,9 @@ Checked 2026-11-19 against herdr 0.9.5 on the `loopherd-dev` server through
   `down`. `pane split --ratio r` gives the target (first slot) `r`.
   `pane swap --source-pane a --target-pane b` trades their places, the
   ratio staying with the slot, and focuses `a`, bringing its workspace and
-  tab forward. A swap herdr doesn't make still succeeds, answering
+  tab forward. The socket's `pane.focus` on the pane `pane list` marked
+  `focused` before the swap brings the human's workspace and tab back
+  (checked on the dev session, LH-850). A swap herdr doesn't make still succeeds, answering
   `.result.swap.changed: false` and a `reason` (`same_pane`, `not_found`,
   `cross_tab`). `pane move` within one tab changes nothing. A move out of a
   zoomed tab answers `.result.move_result.changed: false` with `reason:
