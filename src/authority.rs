@@ -1517,15 +1517,15 @@ mod tests {
             To(String),
         }
         let mut skip = Skip::No;
+        let mut comments = Comments::default();
         text.lines().filter(move |line| {
-            let code = code_of(line);
+            let code = comments.strip(line);
             let ends_item = code.trim_end().ends_with(['}', ';', ',']);
             match &skip {
                 Skip::No if line.trim() == "#[cfg(test)]" => skip = Skip::Attributes,
                 Skip::No => return true,
                 Skip::Attributes
-                    if code.trim().is_empty() || code.trim_start().starts_with(['#', '/', '*']) => {
-                }
+                    if code.trim().is_empty() || code.trim_start().starts_with("#[") => {}
                 Skip::Attributes if ends_item => skip = Skip::No,
                 Skip::Attributes => {
                     let indent = &line[..line.len() - line.trim_start().len()];
@@ -1544,26 +1544,9 @@ mod tests {
         })
     }
 
-    /// `line` up to a `//` comment, leaving one inside a string.
-    fn code_of(line: &str) -> &str {
-        let mut in_string = false;
-        let mut chars = line.char_indices();
-        while let Some((at, c)) = chars.next() {
-            match c {
-                '\\' if in_string => {
-                    chars.next();
-                }
-                '"' if in_string || !line[..at].ends_with(['\'', '\\']) => in_string = !in_string,
-                '/' if !in_string && line[at + 1..].starts_with('/') => return &line[..at],
-                _ => {}
-            }
-        }
-        line
-    }
-
     #[test]
     fn production_lines_skip_each_cfg_test_item() {
-        let text = "fn a() {}\n#[cfg(test)]\nuse x::Y; // fakes\n#[cfg(test)]\n#[derive(Default)]\nstruct S {\n    f: u8,\n}\nfn b() {}\n#[cfg(test)]\nfn route(\n    x: u8,\n) {\n    x;\n}\n#[cfg(test)]\nmod key_tests {\n    mod inner {\n    }\n}\nfn c() {}\n#[cfg(test)]\nfn fake() {}\n#[cfg(test)]\nconst ALL: [&str; 1] = [\n    \"a\",\n];\n#[cfg(test)]\nuse x::{\n    A,\n};\n#[cfg(test)]\nstruct H(\n    u8,\n);\nfn d() {}\n#[cfg(test)]\n\nfn spaced() {\n}\nfn e() {}\n#[cfg(test)]\n/* a stand-in */\nfn commented() {\n}\nfn f() {}\n#[cfg(test)]\nconst URL: &str = \"http://x\";\nfn g() {}\n";
+        let text = "fn a() {}\n#[cfg(test)]\nuse x::Y; // fakes\n#[cfg(test)]\n#[derive(Default)]\nstruct S {\n    f: u8,\n}\nfn b() {}\n#[cfg(test)]\nfn route(\n    x: u8,\n) {\n    x;\n}\n#[cfg(test)]\nmod key_tests {\n    mod inner {\n    }\n}\nfn c() {}\n#[cfg(test)]\nfn fake() {}\n#[cfg(test)]\nconst ALL: [&str; 1] = [\n    \"a\",\n];\n#[cfg(test)]\nuse x::{\n    A,\n};\n#[cfg(test)]\nstruct H(\n    u8,\n);\nfn d() {}\n#[cfg(test)]\n\nfn spaced() {\n}\nfn e() {}\n#[cfg(test)]\n/* a stand-in */\nfn commented() {\n}\nfn f() {}\n#[cfg(test)]\nconst URL: &str = \"http://x\";\nfn g() {}\n#[cfg(test)]\n/* a stand-in */ fn inline() {}\nfn h() {}\nfn i() {\n    #[cfg(test)]\n    *X.lock() = 1;\n    y();\n}\n";
 
         assert_eq!(
             production_lines(text).collect::<Vec<_>>(),
@@ -1574,7 +1557,11 @@ mod tests {
                 "fn d() {}",
                 "fn e() {}",
                 "fn f() {}",
-                "fn g() {}"
+                "fn g() {}",
+                "fn h() {}",
+                "fn i() {",
+                "    y();",
+                "}",
             ]
         );
     }
@@ -1664,17 +1651,18 @@ fn c() {}
 
     fn report_local_strays(file: &str, text: &str) -> Vec<String> {
         let mut strays = vec![];
-        let (mut function, mut closing) = ("", String::new());
+        let (mut function, mut closing) = (String::new(), String::new());
+        let mut comments = Comments::default();
         for line in production_lines(text) {
-            let code = code_of(line);
-            if let Some(name) = function_named(code) {
+            let code = comments.strip(line);
+            if let Some(name) = function_named(&code) {
                 let indent = &line[..line.len() - line.trim_start().len()];
                 closing = if code.trim_end().ends_with(['}', ';']) {
                     line.to_string()
                 } else {
                     format!("{indent}}}")
                 };
-                function = name;
+                function = name.to_string();
             }
             let allowed = REPORT_LOCAL_CALLERS
                 .iter()
@@ -1686,7 +1674,7 @@ fn c() {}
                 strays.push(format!("{file}: {function}: {}", line.trim()));
             }
             if line == closing {
-                (function, closing) = ("", String::new());
+                (function, closing) = (String::new(), String::new());
             }
         }
         strays
