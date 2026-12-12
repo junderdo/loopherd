@@ -2057,8 +2057,16 @@ fn c() {}
         "FileLocks::new(",
         "FileGates::new(",
         "Mailboxes::in_state(",
-        // `Paths.state`, filled from `local_paths()`.
+        // `Paths.state` and `Paths.paused`, filled from `local_paths()`,
+        // and any binding's `state` or `paused` dir used as a path.
         "paths.state",
+        "paths.paused",
+        ".state.join(",
+        ".state.display(",
+        ".state.as_path(",
+        ".state.to_path_buf(",
+        ".paused.join(",
+        ".paused.display(",
     ];
 
     /// Modules that may name state paths: the embedded authority's stores,
@@ -2102,6 +2110,9 @@ fn c() {}
         ("broker.rs", "carry_out"),
         ("broker.rs", "restart"),
         ("broker.rs", "serve"),
+        ("broker.rs", "requests_dir"),
+        // The pauses' dir doctor's fix hint prints.
+        ("doctor.rs", "pause_checks"),
         // `Paths` filling its dirs from `local_paths()`, and the locks dir a
         // sandboxed lead is denied.
         ("herd.rs", "from_env"),
@@ -2127,25 +2138,45 @@ fn c() {}
     fn state_path_strays(file: &str, text: &str) -> Vec<String> {
         let mut strays = vec![];
         let mut function = "";
-        for line in text.lines() {
-            if line.trim_start().ends_with("mod tests {") {
+        let lines = chains_joined(text);
+        for line in &lines {
+            if line.ends_with("mod tests {") {
                 break;
             }
-            let code = line.split_once("//").map_or(line, |(code, _)| code);
+            let code = line
+                .split_once("//")
+                .map_or(line.as_str(), |(code, _)| code);
             if let Some(name) = function_named(code) {
                 function = name;
             }
             let allowed = STATE_PATH_CALLERS
                 .iter()
                 .any(|&(f, func)| f == file && func == function);
-            if !line.trim_start().starts_with("//")
-                && STATE_PATHS.iter().any(|name| line.contains(name))
+            // `local_paths()`'s callers are capped by their own test.
+            let read = line.replace("local_paths().state", "local_paths()");
+            if !line.starts_with("//")
+                && STATE_PATHS.iter().any(|name| read.contains(name))
                 && !allowed
             {
-                strays.push(format!("{file}: {function}: {}", line.trim()));
+                strays.push(format!("{file}: {function}: {line}"));
             }
         }
         strays
+    }
+
+    /// `text`'s trimmed lines, each with the `.`-led lines rustfmt split
+    /// its method chain onto appended.
+    fn chains_joined(text: &str) -> Vec<String> {
+        let mut lines: Vec<String> = vec![];
+        for line in text.lines().map(str::trim) {
+            match lines.last_mut() {
+                Some(head) if line.starts_with('.') && !line.starts_with("..") => {
+                    head.push_str(line)
+                }
+                _ => lines.push(line.to_string()),
+            }
+        }
+        lines
     }
 
     #[test]
@@ -2157,6 +2188,33 @@ fn c() {}
             [
                 "main.rs: run_other: let ledger = paths.state.join(\"ledger.json\");",
                 "main.rs: run_other: let pauses = paths.state.join(\"paused\");",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_catches_a_pause_read_and_a_state_read_split_or_under_any_name() {
+        let text = "fn run_other(paths: &Paths, p: &Paths, lead: &str) -> PathBuf {
+    let pause = paths.paused.join(\"prs.json\");
+    let fix = format!(\"fix {} by hand\", paths.paused.display());
+    let lock = p.state.join(\"shepherd.json.lock\");
+    let ledger = format!(\"{}/ledger.json\", p.state.display());
+    paths
+        .state
+        .as_path()
+        .join(\"broker\")
+        .join(lead)
+}
+";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            [
+                "main.rs: run_other: let pause = paths.paused.join(\"prs.json\");",
+                "main.rs: run_other: let fix = format!(\"fix {} by hand\", paths.paused.display());",
+                "main.rs: run_other: let lock = p.state.join(\"shepherd.json.lock\");",
+                "main.rs: run_other: let ledger = format!(\"{}/ledger.json\", p.state.display());",
+                "main.rs: run_other: paths.state.as_path().join(\"broker\").join(lead)",
             ]
         );
     }
