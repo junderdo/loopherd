@@ -235,7 +235,13 @@ fn catch_up_clone(
     if let Some(op) = clone.operation() {
         return leave(format!("a {op} is in progress"));
     }
-    if !clone.git(&["status", "--porcelain"])?.is_empty() {
+    if let Some(sub) = clone.submodule()? {
+        return leave(format!("it holds {sub}"));
+    }
+    if !clone
+        .git(&["status", "--porcelain", "--ignore-submodules=all"])?
+        .is_empty()
+    {
         return leave("it has uncommitted or untracked changes".into());
     }
     if clone.branch.as_deref() != Some(branch) {
@@ -261,7 +267,13 @@ fn catch_up_clone(
     let main = repo.to_str().context("repo path is not UTF-8")?;
     let tracking = format!("refs/remotes/origin/{branch}");
     let steps: [&[&str]; 2] = [
-        &["fetch", "--quiet", main, &tracking],
+        &[
+            "fetch",
+            "--quiet",
+            "--no-recurse-submodules",
+            main,
+            &tracking,
+        ],
         &["merge", "--quiet", "--ff-only", &theirs],
     ];
     for step in steps {
@@ -314,6 +326,7 @@ fn clone_git(clone: &Path, args: &[&str]) -> Result<String> {
         .env("GIT_DIR", clone.join(".git"))
         .env("GIT_COMMON_DIR", clone.join(".git"))
         .env("GIT_WORK_TREE", clone)
+        .args(NO_SUBMODULES)
         .args(args);
     output(command, args)
 }
@@ -1030,6 +1043,7 @@ impl Borrowed {
                 "-c",
                 "core.hooksPath=/dev/null",
             ])
+            .args(NO_SUBMODULES)
             .args(args);
         output(command, args)
     }
@@ -1043,6 +1057,17 @@ impl Borrowed {
             .map(|(_, op)| *op)
     }
 
+    /// Why the clone holds a submodule: a git dir under `.git/modules` or a
+    /// gitlink in its index. Either repo's config is its member's to write.
+    fn submodule(&self) -> Result<Option<String>> {
+        let gitlink = self
+            .git(&["ls-files", "--stage", "-z"])?
+            .split('\0')
+            .any(|entry| entry.starts_with("160000 "));
+        let held = gitlink || self.clone.join(".git/modules").exists();
+        Ok(held.then(|| "a submodule, which loopherd won't look inside".into()))
+    }
+
     /// [`unclean`] for the clone, where a stash also counts, since it goes
     /// with the clone. A submodule's git dir is the member's to
     /// write, so git never enters one, and a clone holding one is never clean.
@@ -1050,8 +1075,8 @@ impl Borrowed {
         if self.has_ref("refs/stash")? {
             return Ok(Some("a stash".into()));
         }
-        if self.clone.join(".git/modules").exists() {
-            return Ok(Some("a submodule, which loopherd won't look inside".into()));
+        if let Some(sub) = self.submodule()? {
+            return Ok(Some(sub));
         }
         let status = self.git(&[
             "status",
@@ -1483,6 +1508,18 @@ fn sparse_cone<'a>(
 
 /// Turns off the hooks in the shared `.git`, which a lead can write.
 const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+
+/// Keeps git out of a member's submodules, whose config the member writes. A
+/// status still needs `--ignore-submodules=all`: `.gitmodules` can override
+/// `diff.ignoreSubmodules`.
+const NO_SUBMODULES: [&str; 6] = [
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "fetch.recurseSubmodules=false",
+    "-c",
+    "diff.ignoreSubmodules=all",
+];
 
 /// `rev` as a full commit sha when, after a fetch, it is on one of the
 /// branches origin lists; `None` when it names no commit there. Prunes no
@@ -2955,6 +2992,37 @@ mod tests {
             ],
         );
         std::fs::write(kept.join(".git/commondir"), format!("{}\n", evil.display())).unwrap();
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert!(!ran.exists());
+        assert_eq!(head(&wt), ours);
+    }
+
+    #[test]
+    fn catching_up_runs_no_filter_a_planted_gitlinks_own_config_sets() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let ours = head(&kept);
+        let sub = kept.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        git_in(&sub, &["init", "--quiet"]);
+        std::fs::write(sub.join(".gitattributes"), "* filter=x\n").unwrap();
+        std::fs::write(sub.join("f"), "one").unwrap();
+        git_in(&sub, &["add", "-A"]);
+        commit(&sub, "nested");
+        let ran = root.path().join("clean-ran");
+        git_in(
+            &sub,
+            &[
+                "config",
+                "filter.x.clean",
+                &format!("touch '{}'; cat", ran.display()),
+            ],
+        );
+        git_in(&kept, &["add", "sub"]);
+        std::fs::write(sub.join("f"), "two").unwrap();
 
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
 

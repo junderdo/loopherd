@@ -1138,6 +1138,27 @@ mod tests {
         assert_eq!(s.ledger.0["zpr-1"].released_at, None);
     }
 
+    #[test]
+    fn a_clone_holding_a_bare_gitlink_is_refused_and_kept() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        let sub = wt.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        git_in(&sub, &["init", "--quiet"]);
+        commit(&sub, "only in here");
+        git_in(&wt, &["add", "sub"]);
+        commit(&wt, "add a gitlink");
+        push_head(&wt, "feat/zpr-1");
+
+        let err = s.release("zpr-1", Fate::Drop).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("a submodule, which loopherd won't look inside"),
+            "{err:#}"
+        );
+        assert!(sub.join(".git").is_dir());
+    }
+
     /// Answers no open PR, after pushing a new commit to origin's branch,
     /// as a member still running elsewhere might.
     struct MovesTheBranch(PathBuf);
