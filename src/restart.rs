@@ -1285,7 +1285,7 @@ mod tests {
     fn a_member_not_finished_since_its_handoff_is_refused_without_force_and_sent_nothing() {
         let handoff = || Body::Handoff { text: "x".into() };
         type Setup<'a> = &'a dyn Fn(&World);
-        let cases: [(Setup, &str); 7] = [
+        let cases: [(Setup, &str); 8] = [
             (
                 &|w| {
                     w.put(handoff());
@@ -1311,6 +1311,14 @@ mod tests {
                 &|w| {
                     w.handed_off();
                     w.put(Body::Start { resumed: false });
+                    w.stop(0, None);
+                },
+                "lh-1 hasn't handed off since it started (after a revive, check `loopherd reports --all lh-1` for its handoff)",
+            ),
+            (
+                &|w| {
+                    w.handed_off();
+                    w.put(Body::Start { resumed: true });
                     w.stop(0, None);
                 },
                 "lh-1 hasn't handed off since it started (after a revive, check `loopherd reports --all lh-1` for its handoff)",
@@ -1457,6 +1465,23 @@ mod tests {
 
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(fs::read_to_string(w.handoff()).unwrap(), "## State\n");
+    }
+
+    #[test]
+    fn a_member_revived_after_its_handoff_and_untouched_since_restarts_without_force() {
+        let w = World::new();
+        w.handed_off();
+        w.put(Body::Start { resumed: true });
+
+        let (result, _) = w.restart(false, true);
+
+        assert_eq!(
+            result.unwrap(),
+            format!(
+                "restarted lh-1 in session new; prompted it to read {}",
+                w.handoff()
+            )
+        );
     }
 
     #[test]
@@ -2929,13 +2954,14 @@ mod tests {
     }
 
     #[test]
-    fn a_revive_while_a_self_restart_waits_ends_it_with_a_note() {
+    fn a_revived_member_stopping_while_a_self_restart_waits_ends_it_with_a_note() {
         let w = World::new();
         w.put(Body::Handoff { text: "x".into() });
         let waited = std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(Duration::from_millis(20));
                 w.put(Body::Start { resumed: true });
+                w.stop(0, None);
             });
             w.wait(Duration::from_secs(5))
         });
@@ -2946,6 +2972,33 @@ mod tests {
         assert!(
             notes[0].starts_with("self-restart stopped: lh-1 started again since its handoff"),
             "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_waiting_self_restart_restarts_a_member_revived_and_untouched_since_its_stop() {
+        let w = World::new();
+        w.handed_off();
+        w.put(Body::Start { resumed: true });
+
+        let waited = w.wait(Duration::from_secs(5));
+
+        assert!(matches!(waited.unwrap(), Waited::Restarted));
+        assert!(w.notes().is_empty());
+    }
+
+    #[test]
+    fn a_self_restart_reads_past_an_untouched_revive_to_the_handoff() {
+        let w = World::new();
+        w.put(Body::Handoff { text: "x".into() });
+        w.put(Body::Start { resumed: true });
+        assert!(schedule(&w, Some("w1:p1")).is_ok());
+
+        w.stop(0, None);
+        let err = format!("{:#}", schedule(&w, Some("w1:p1")).err().unwrap());
+        assert!(
+            err.starts_with("lh-1 hasn't reported --kind handoff since it started"),
+            "{err}"
         );
     }
 
