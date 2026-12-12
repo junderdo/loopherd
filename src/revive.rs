@@ -1113,6 +1113,14 @@ fn revive_one(
             rearm: Rearm::NotSent,
         };
     }
+    // Claude's save may have dropped the trust given at spawn.
+    let in_clone = crate::worktree::is_clone(&record.repo, cwd).unwrap_or(false);
+    if in_clone && let Err(error) = crate::trust::Trust::of(&req.paths).grant(cwd) {
+        return Outcome::Failed {
+            step: "trust",
+            error,
+        };
+    }
     let worker = match worker {
         Ok(member) => member,
         Err(error) => {
@@ -1313,6 +1321,7 @@ mod tests {
             definitions_dir: herds.clone(),
             config: herds.parent().unwrap().to_path_buf(),
             home: PathBuf::from("/home/me"),
+            claude_json: root.join("state").join("claude.json"),
             state: root.join("state"),
             paused: root.join("state/paused"),
         }
@@ -1443,6 +1452,31 @@ mod tests {
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
         written["sandbox"]["filesystem"]["allowWrite"][0].clone()
+    }
+
+    #[test]
+    fn a_worker_in_a_clone_has_its_trust_given_again_before_it_resumes() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x").unwrap();
+        let herdr = herdr();
+        let req = request();
+        let worker = AgentRecord {
+            repo,
+            worktree: Some(clone.clone()),
+            ..record("w1", &clone)
+        };
+        let mut ledger = ledger([worker]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&req.paths.claude_json).unwrap())
+                .unwrap();
+        let key = clone.to_str().unwrap();
+        assert_eq!(config["projects"][key]["hasTrustDialogAccepted"], true);
+        assert_eq!(herdr.tabs()[0].cwd, clone);
     }
 
     #[test]

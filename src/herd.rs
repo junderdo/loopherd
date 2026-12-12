@@ -301,6 +301,8 @@ pub struct Paths {
     /// The authority's herd definitions.
     pub definitions: std::sync::Arc<dyn crate::authority::Herds>,
     pub home: PathBuf,
+    /// The `.claude.json` Claude Code keeps its folder trust in.
+    pub claude_json: PathBuf,
     /// The state dir from [`EmbeddedAuthority::local_paths`](crate::authority::EmbeddedAuthority::local_paths),
     /// for what is handed to another process or kept on this host: the
     /// sandbox rules, the broker's request dirs and restart claims.
@@ -353,6 +355,7 @@ impl Paths {
                 .collect(),
             definitions_dir: definitions_dir.to_path_buf(),
             definitions: authority.shared_herds(),
+            claude_json: crate::credentials::claude_json(&home, &|name| std::env::var_os(name)),
             home,
             paused: crate::pause::dir_in(&state),
             state,
@@ -362,7 +365,7 @@ impl Paths {
 
 #[cfg(test)]
 impl Paths {
-    /// Herd files, the state and pauses under `root`; home is `/home/me`.
+    /// Herd files, the state, pauses and `.claude.json` under `root`; home is `/home/me`.
     pub fn under(root: &Path) -> Paths {
         let definitions = crate::authority::EmbeddedAuthority::at(root).shared_herds();
         Paths {
@@ -372,6 +375,7 @@ impl Paths {
             definitions_dir: definitions.folder().to_path_buf(),
             definitions,
             home: PathBuf::from("/home/me"),
+            claude_json: root.join("claude.json"),
             state: root.to_path_buf(),
             paused: crate::pause::dir_in(root),
         }
@@ -1816,6 +1820,7 @@ args = ["--model", "opus"]
                 definitions_dir: self.dir.path().join("herds"),
                 config: self.dir.path().to_path_buf(),
                 home: PathBuf::from("/home/me"),
+                claude_json: self.dir.path().join("claude.json"),
                 state: self.dir.path().to_path_buf(),
                 paused: self.dir.path().join("paused"),
             }
@@ -2254,7 +2259,14 @@ args = ["--model", "opus"]
 
         let spawned = herdr();
         let spawn_req = resolve(&config.paths(), &req).unwrap();
-        crate::spawn::spawn(&spawned, &mut MemLedger::default(), &spawn_req, Some("w1")).unwrap();
+        crate::spawn::spawn(
+            &spawned,
+            &mut MemLedger::default(),
+            &spawn_req,
+            Some("w1"),
+            Some(&crate::trust::Trust::of(&config.paths())),
+        )
+        .unwrap();
 
         assert_eq!(added.calls(), spawned.calls());
     }

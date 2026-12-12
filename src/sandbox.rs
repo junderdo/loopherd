@@ -752,6 +752,11 @@ impl Guard {
         Ok(None)
     }
 
+    /// Claude Code's trust in the clones loopherd made.
+    pub fn trust(&self) -> crate::trust::Trust {
+        crate::trust::Trust::of(&self.paths)
+    }
+
     /// Whether a lead runs this loopherd.
     pub fn for_lead(&self) -> bool {
         self.caller.is_some()
@@ -3587,6 +3592,7 @@ mod tests {
             definitions_dir: dir.path().join("config/herds"),
             config: dir.path().join("config"),
             home: dir.path().join("home"),
+            claude_json: dir.path().join("state").join("claude.json"),
             state: dir.path().join("state"),
             paused: dir.path().join("state/paused"),
         };
@@ -3610,6 +3616,7 @@ mod tests {
             definitions_dir: dir.path().join("config/herds"),
             config: dir.path().join("config"),
             home: dir.path().join("home"),
+            claude_json: dir.path().join("state").join("claude.json"),
             state: dir.path().join("state"),
             paused: dir.path().join("state/paused"),
         };

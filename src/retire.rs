@@ -282,6 +282,7 @@ pub fn retire_and_close(
         match remove_if_gone(&record.repo, path)? {
             Some(Gone::Unlisted) => {
                 out.push(format!("worktree {} already gone", path.display()));
+                out.extend(revoke(guard, path));
                 return Ok(());
             }
             Some(Gone::Unchecked(reason)) => {
@@ -306,12 +307,27 @@ pub fn retire_and_close(
             Some(reason) => Removal::Kept(reason.into()),
             None => remove_if_merged(&record.repo, path)?,
         };
-        out.push(match removal {
-            Removal::Removed => format!("removed {}", path.display()),
-            Removal::Kept(reason) => format!("kept {}: {reason}", path.display()),
-        });
+        match removal {
+            Removal::Removed => {
+                out.push(format!("removed {}", path.display()));
+                out.extend(revoke(guard, path));
+            }
+            Removal::Kept(reason) => out.push(format!("kept {}: {reason}", path.display())),
+        }
     }
     Ok(())
+}
+
+/// Drops Claude's trust in the clone that was at `path`; a warning line
+/// when it can't be.
+pub fn revoke(guard: &Guard, path: &Path) -> Option<String> {
+    let revoked = guard.trust().revoke(path);
+    revoked.err().map(|e| {
+        format!(
+            "warning: Claude's trust in {} is left: {e:#}",
+            path.display()
+        )
+    })
 }
 
 /// Focuses the live shepherd's pane, as the herd view's `s` finds it, else
@@ -752,8 +768,8 @@ mod tests {
     use crate::process::{CLAUDE, FakeProcs};
     use crate::spawn::{SpawnRequest, spawn};
     use crate::worktree::testing::{
-        commit, current_branch, git_in, has_branch, head, head_of, merge_on_origin,
-        move_origin_default, push_head, repo_with_origin, worktree_list,
+        commit, current_branch, git_in, has_branch, head, head_of, linked_worktree,
+        merge_on_origin, move_origin_default, push_head, repo_with_origin, worktree_list,
     };
 
     fn open_guard() -> Guard {
@@ -1038,7 +1054,14 @@ mod tests {
             claude_args: vec![],
             member_of: None,
         };
-        spawn(&herdr, &mut ledger, &req, Some("w1")).unwrap();
+        spawn(
+            &herdr,
+            &mut ledger,
+            &req,
+            Some("w1"),
+            Some(&trust_beside(&req.repo)),
+        )
+        .unwrap();
         let (tabs, agents) = (herdr.tabs(), herdr.agents().unwrap());
 
         retire(&mut ledger, "a", halloween_noon(), Outcome::Retired).unwrap();
@@ -1051,7 +1074,10 @@ mod tests {
     }
 
     fn spawned_in_worktree(root: &Path, branch: &str) -> (FakeHerdr, MemLedger, PathBuf) {
-        let repo = repo_with_origin(root);
+        spawned_in(repo_with_origin(root), branch)
+    }
+
+    fn spawned_in(repo: PathBuf, branch: &str) -> (FakeHerdr, MemLedger, PathBuf) {
         let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
         let mut ledger = MemLedger::default();
         let req = SpawnRequest {
@@ -1065,8 +1091,32 @@ mod tests {
             claude_args: vec![],
             member_of: None,
         };
-        spawn(&herdr, &mut ledger, &req, Some("w1")).unwrap();
+        spawn(
+            &herdr,
+            &mut ledger,
+            &req,
+            Some("w1"),
+            Some(&trust_beside(&req.repo)),
+        )
+        .unwrap();
         (herdr, ledger, repo)
+    }
+
+    /// [`spawned_in_worktree`] for a member spawned before members got clones.
+    fn spawned_in_linked_worktree(root: &Path, branch: &str) -> (FakeHerdr, MemLedger, PathBuf) {
+        let repo = repo_with_origin(root);
+        linked_worktree(&repo, branch);
+        let (herdr, ledger, _) = spawned_in(repo.clone(), branch);
+        (herdr, ledger, repo)
+    }
+
+    /// Where a test keeps Claude's trust: beside `repo`'s project dir, in the test's temp dir.
+    fn trust_dir(repo: &Path) -> PathBuf {
+        repo.parent().unwrap().with_file_name("trust")
+    }
+
+    fn trust_beside(repo: &Path) -> crate::trust::Trust {
+        crate::trust::Trust::under(&trust_dir(repo))
     }
 
     fn close(herdr: &FakeHerdr, ledger: &mut MemLedger) -> Vec<String> {
@@ -1111,7 +1161,14 @@ mod tests {
             claude_args: vec![],
             member_of: None,
         };
-        spawn(herdr, &mut ledger, &req, Some("w1")).unwrap();
+        spawn(
+            herdr,
+            &mut ledger,
+            &req,
+            Some("w1"),
+            Some(&trust_beside(&req.repo)),
+        )
+        .unwrap();
         ledger
             .update("a", &mut |r| {
                 r.attended = Some(Attended {
@@ -1436,21 +1493,21 @@ mod tests {
     #[test]
     fn close_keeps_an_unmerged_worktree_and_its_branch() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         commit_file(&wt, "f", "unpushed");
 
         let out = close(&herdr, &mut ledger);
 
-        kept_line(&out, &wt, "feat/new's changes aren't all in origin/main");
-        assert!(has_branch(&repo, "feat/new"));
+        kept_line(&out, &wt, "feat/new has commits not pushed to origin");
+        assert!(has_branch(&wt, "feat/new"));
         assert!(herdr.tabs().is_empty());
     }
 
     #[test]
     fn close_keeps_a_worktree_with_uncommitted_changes() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         std::fs::write(wt.join("f"), "x").unwrap();
         git_in(&wt, &["add", "f"]);
@@ -1458,7 +1515,7 @@ mod tests {
         let out = close(&herdr, &mut ledger);
 
         kept_line(&out, &wt, "uncommitted or untracked changes");
-        assert!(has_branch(&repo, "feat/new"));
+        assert!(has_branch(&wt, "feat/new"));
     }
 
     #[test]
@@ -1475,9 +1532,9 @@ mod tests {
     }
 
     #[test]
-    fn close_removes_a_clean_detached_worktree_even_when_unmerged() {
+    fn close_removes_a_clean_detached_linked_worktree_even_when_unmerged() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         commit(&wt, "unpushed");
         git_in(&wt, &["checkout", "--quiet", "--detach"]);
@@ -1487,6 +1544,100 @@ mod tests {
         assert_eq!(out.last().unwrap(), &format!("removed {}", wt.display()));
         assert!(!wt.exists());
         assert!(has_branch(&repo, "feat/new"));
+    }
+
+    #[test]
+    fn close_keeps_a_detached_clone_whose_branch_is_unmerged() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        commit(&wt, "unpushed");
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
+
+        let out = close(&herdr, &mut ledger);
+
+        kept_line(&out, &wt, "feat/new has commits not pushed to origin");
+    }
+
+    #[test]
+    fn close_keeps_a_detached_clone_on_a_commit_no_branch_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
+        commit(&wt, "detached work no branch holds");
+
+        let out = close(&herdr, &mut ledger);
+
+        kept_line(
+            &out,
+            &wt,
+            "its detached HEAD has commits not pushed to origin",
+        );
+    }
+
+    #[test]
+    fn close_removes_a_clean_detached_clone_whose_commits_are_all_merged() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
+
+        let out = close(&herdr, &mut ledger);
+
+        assert_eq!(out.last().unwrap(), &format!("removed {}", wt.display()));
+        assert!(!wt.exists());
+    }
+
+    /// `close`, with Claude's trust kept where `spawned_in_worktree` gave it.
+    fn close_trusting(herdr: &FakeHerdr, ledger: &mut MemLedger, repo: &Path) -> Vec<String> {
+        let paths = crate::herd::Paths::under(&trust_dir(repo));
+        let mut out = vec![];
+        retire_and_close(
+            herdr,
+            &FakeProcs::default(),
+            ledger,
+            &crate::authority::MemShepherd::default(),
+            &Guard::new(paths, None),
+            "a",
+            halloween_noon(),
+            Outcome::Retired,
+            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            None,
+            None,
+            &mut out,
+        )
+        .unwrap();
+        out
+    }
+
+    fn trusted_projects(repo: &Path) -> serde_json::Value {
+        let file = trust_dir(repo).join("claude.json");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        config["projects"].clone()
+    }
+
+    #[test]
+    fn close_removing_a_clone_removes_its_trust_and_keeping_one_keeps_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let key = wt.to_str().unwrap();
+        assert_eq!(trusted_projects(&repo)[key]["hasTrustDialogAccepted"], true);
+        commit(&wt, "unpushed");
+
+        close_trusting(&herdr, &mut ledger, &repo);
+        assert_eq!(trusted_projects(&repo)[key]["hasTrustDialogAccepted"], true);
+
+        git_in(&wt, &["reset", "--quiet", "--hard", "origin/main"]);
+        ledger.0.get_mut("a").unwrap().retired = false;
+        let out = close_trusting(&herdr, &mut ledger, &repo);
+
+        assert_eq!(out.last().unwrap(), &format!("removed {}", wt.display()));
+        assert!(trusted_projects(&repo).get(key).is_none());
+        let record = trust_dir(&repo).join("trusted.json");
+        assert_eq!(std::fs::read_to_string(record).unwrap().trim(), "[]");
     }
 
     #[test]
@@ -1531,7 +1682,7 @@ mod tests {
     #[test]
     fn close_keeps_a_worktree_with_only_a_sequencer_left() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         let git = |args: &[&str]| {
             std::process::Command::new("git")
@@ -1555,7 +1706,7 @@ mod tests {
         let picked = git(&["cherry-pick", "side~1", "side"]);
         assert!(!picked.status.success(), "the first pick should conflict");
         git(&["reset", "--quiet", "--merge"]);
-        let git_dir = repo.join(".git/worktrees/feat-new");
+        let git_dir = wt.join(".git");
         assert!(git_dir.join("sequencer").is_dir());
         assert!(!git_dir.join("CHERRY_PICK_HEAD").exists());
 
@@ -1676,7 +1827,7 @@ mod tests {
         kept_line(
             &out,
             &repo,
-            &format!("not a linked worktree of {}", repo.display()),
+            &format!("not a clone or linked worktree of {}", repo.display()),
         );
         assert_eq!(current_branch(&repo), "main");
     }
@@ -1698,7 +1849,14 @@ mod tests {
             claude_args: vec![],
             member_of: None,
         };
-        spawn(&herdr, &mut ledger, &req, Some("w1")).unwrap();
+        spawn(
+            &herdr,
+            &mut ledger,
+            &req,
+            Some("w1"),
+            Some(&trust_beside(&req.repo)),
+        )
+        .unwrap();
 
         let out = close(&herdr, &mut ledger);
 
@@ -1742,7 +1900,14 @@ mod tests {
             claude_args: vec![],
             member_of: None,
         };
-        spawn(&herdr, &mut ledger, &req, Some("w1")).unwrap();
+        spawn(
+            &herdr,
+            &mut ledger,
+            &req,
+            Some("w1"),
+            Some(&trust_beside(&req.repo)),
+        )
+        .unwrap();
         let wt = root.path().join("proj/worktrees/feat-new");
         let alias = root.path().join("alias");
         std::os::unix::fs::symlink(root.path().join("proj/worktrees"), &alias).unwrap();
@@ -1759,13 +1924,13 @@ mod tests {
             ]
         );
         assert_eq!(current_branch(&wt), "feat/new");
-        assert!(has_branch(&repo, "feat/new"));
+        assert!(has_branch(&wt, "feat/new"));
     }
 
-    /// Spawns `b` onto `a`'s worktree after retiring `a`; returns the repo and
-    /// the worktree's real path.
+    /// Spawns `b` onto `a`'s linked worktree after retiring `a`; returns the
+    /// repo and the worktree's real path.
     fn shared_with_b(root: &Path) -> (FakeHerdr, MemLedger, PathBuf, PathBuf) {
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root, "feat/new");
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root, "feat/new");
         retire(&mut ledger, "a", halloween_noon(), Outcome::Retired).unwrap();
         let req = SpawnRequest {
             repo: repo.clone(),
@@ -1778,7 +1943,14 @@ mod tests {
             claude_args: vec![],
             member_of: None,
         };
-        spawn(&herdr, &mut ledger, &req, Some("w1")).unwrap();
+        spawn(
+            &herdr,
+            &mut ledger,
+            &req,
+            Some("w1"),
+            Some(&trust_beside(&req.repo)),
+        )
+        .unwrap();
         (herdr, ledger, repo, root.join("proj/worktrees/feat-new"))
     }
 
@@ -1912,7 +2084,14 @@ mod tests {
             claude_args: vec![],
             member_of: None,
         };
-        spawn(&herdr, &mut ledger, &req, Some("w1")).unwrap();
+        spawn(
+            &herdr,
+            &mut ledger,
+            &req,
+            Some("w1"),
+            Some(&trust_beside(&req.repo)),
+        )
+        .unwrap();
         ledger.0.get_mut("a").unwrap().herd = Some("h".into());
         let config = root.path().join("loopherd");
         std::fs::create_dir_all(config.join("herds")).unwrap();
@@ -1928,7 +2107,7 @@ mod tests {
     #[test]
     fn a_leads_close_keeps_a_worktree_the_entry_places_away_from_its_herds_worktrees() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo, guard) = herd_member(root.path(), Some("lead-h"));
+        let (herdr, mut ledger, _, guard) = herd_member(root.path(), Some("lead-h"));
         keep_lead(root.path(), "lead-h", "h");
         let elsewhere = root.path().join("elsewhere/feat-new");
         ledger.0.get_mut("a").unwrap().worktree = Some(elsewhere.clone());
@@ -1943,7 +2122,10 @@ mod tests {
             )),
             "{out:?}"
         );
-        assert!(has_branch(&repo, "feat/new"));
+        assert!(has_branch(
+            &root.path().join("proj/worktrees/feat-new"),
+            "feat/new"
+        ));
     }
 
     #[test]
@@ -2037,9 +2219,100 @@ mod tests {
     }
 
     #[test]
-    fn close_runs_no_command_a_planted_commondir_points_git_at() {
+    fn close_removes_a_linked_member_and_a_cloned_member_of_the_same_herd() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, repo, guard) = herd_member(root.path(), None);
+        let linked = linked_worktree(&repo, "feat/old");
+        let req = SpawnRequest {
+            repo: repo.clone(),
+            name: "b".into(),
+            worktree: Some("feat/old".into()),
+            workspace: None,
+            prompt: None,
+            ready_timeout: Duration::from_secs(60),
+            shell_timeout: crate::spawn::SHELL_TIMEOUT,
+            claude_args: vec![],
+            member_of: None,
+        };
+        spawn(
+            &herdr,
+            &mut ledger,
+            &req,
+            Some("w1"),
+            Some(&trust_beside(&req.repo)),
+        )
+        .unwrap();
+        ledger.0.get_mut("b").unwrap().herd = Some("h".into());
+        let cloned = root.path().join("proj/worktrees/feat-new");
+        assert!(cloned.join(".git").is_dir());
+        assert_eq!(ledger.0["b"].worktree.as_deref(), Some(linked.as_path()));
+
+        let mut out = vec![];
+        for name in ["a", "b"] {
+            retire_and_close(
+                &herdr,
+                &FakeProcs::default(),
+                &mut ledger,
+                &crate::authority::MemShepherd::default(),
+                &guard,
+                name,
+                halloween_noon(),
+                Outcome::Retired,
+                &Mailboxes::at(Path::new("/nonexistent/reports")),
+                None,
+                None,
+                &mut out,
+            )
+            .unwrap();
+        }
+
+        assert!(
+            out.contains(&format!("removed {}", cloned.display())),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!("removed {}", linked.display())),
+            "{out:?}"
+        );
+        assert!(!worktree_list(&repo).contains("feat-old"));
+        assert!(!has_branch(&repo, "feat/old"));
+    }
+
+    #[test]
+    fn close_runs_no_command_a_clones_own_git_dir_names() {
         let root = tempfile::tempdir().unwrap();
         let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        std::fs::write(wt.join("f"), "x").unwrap();
+        git_in(&wt, &["add", "f"]);
+        commit(&wt, "f");
+        push_head(&wt, "feat/new");
+        merge_on_origin(root.path(), "feat/new");
+        let ran = root.path().join("ran");
+        let touch = format!("touch {}; false", ran.display());
+        git_in(&wt, &["config", "core.fsmonitor", &touch]);
+        git_in(&wt, &["config", "filter.planted.clean", &touch]);
+        std::fs::write(wt.join(".git/info/attributes"), "* filter=planted\n").unwrap();
+        let hook = format!("#!/bin/sh\ntouch {}\n", ran.display());
+        crate::test_fakes::executable(&wt.join(".git/hooks/post-index-change"), hook);
+        std::fs::write(wt.join("f"), "x").unwrap();
+        let planted = planted_git_dir(root.path(), &repo, &ran);
+        std::fs::write(
+            wt.join(".git/commondir"),
+            format!("{}\n", planted.display()),
+        )
+        .unwrap();
+
+        let out = close(&herdr, &mut ledger);
+
+        assert!(!ran.exists(), "{out:?}");
+        assert_eq!(out.last().unwrap(), &format!("removed {}", wt.display()));
+    }
+
+    #[test]
+    fn close_runs_no_command_a_planted_commondir_points_git_at() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root.path(), "feat/new");
         let ran = root.path().join("ran");
         let planted = planted_git_dir(root.path(), &repo, &ran);
         let admin = repo.join(".git/worktrees/feat-new");
@@ -2060,7 +2333,7 @@ mod tests {
     #[test]
     fn close_runs_no_command_a_worktrees_rewritten_git_file_points_git_at() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         let ran = root.path().join("ran");
         let planted = wt.join("planted");
@@ -2097,7 +2370,7 @@ mod tests {
     #[test]
     fn close_runs_no_git_in_a_herdless_entrys_repo_inside_a_leads_worktree() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo, guard) = herd_member(root.path(), None);
+        let (herdr, mut ledger, _, guard) = herd_member(root.path(), None);
         keep_lead(root.path(), "lead-h", "h");
         let lead_wt = root.path().join("proj/worktrees/lead-h");
         let planted = lead_wt.join("planted");
@@ -2118,7 +2391,7 @@ mod tests {
                 lead_wt.display()
             )
         );
-        assert!(worktree_list(&repo).contains("feat-new"));
+        assert!(wt.is_dir());
     }
 
     /// Closes `lead-h`, whose tab is gone, after a role-`role` entry replaced
@@ -2201,7 +2474,7 @@ mod tests {
     #[test]
     fn an_unreadable_kept_lead_record_stops_no_retire() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo, guard) = herd_member(root.path(), None);
+        let (herdr, mut ledger, _, guard) = herd_member(root.path(), None);
         let sandbox = root.path().join("loopherd/sandbox");
         std::fs::create_dir_all(&sandbox).unwrap();
         std::fs::write(sandbox.join("lead-x.lead.json"), "not json").unwrap();
@@ -2210,13 +2483,13 @@ mod tests {
         let out = close_guarded(&herdr, &mut ledger, &guard);
 
         assert_eq!(out.last().unwrap(), &format!("removed {}", wt.display()));
-        assert!(!worktree_list(&repo).contains("feat-new"));
+        assert!(!wt.exists());
     }
 
     #[test]
     fn close_does_not_count_the_closed_entry_as_a_sharer_of_its_missing_worktree() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root.path(), "feat/new");
         let alias = root.path().join("alias");
         std::os::unix::fs::symlink(root.path().join("proj/worktrees"), &alias).unwrap();
         let aliased = alias.join("feat-new");
@@ -2771,7 +3044,7 @@ mod tests {
     #[test]
     fn close_removes_a_deleted_worktrees_record_and_deletes_its_merged_branch() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         std::fs::remove_dir_all(&wt).unwrap();
 
@@ -2792,7 +3065,7 @@ mod tests {
     #[test]
     fn close_removes_a_deleted_worktrees_record_but_keeps_its_unmerged_branch() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         commit_file(&wt, "f", "unpushed");
         std::fs::remove_dir_all(&wt).unwrap();
@@ -2813,8 +3086,8 @@ mod tests {
     #[test]
     fn close_of_a_deleted_worktree_leaves_another_missing_worktrees_record() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
-        let other = crate::worktree::ensure_worktree(&repo, "feat/other").unwrap();
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root.path(), "feat/new");
+        let other = linked_worktree(&repo, "feat/other");
         std::fs::remove_dir_all(root.path().join("proj/worktrees/feat-new")).unwrap();
         std::fs::remove_dir_all(&other).unwrap();
 
@@ -2828,7 +3101,7 @@ mod tests {
     #[test]
     fn close_keeps_a_deleted_worktree_that_is_locked_with_its_reason() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         git_in(
             &repo,
@@ -2855,7 +3128,7 @@ mod tests {
     #[test]
     fn close_keeps_a_deleted_worktree_that_is_locked_without_a_reason() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         git_in(&repo, &["worktree", "lock", wt.to_str().unwrap()]);
         std::fs::remove_dir_all(&wt).unwrap();
@@ -2870,7 +3143,7 @@ mod tests {
     #[test]
     fn close_keeps_a_worktree_it_cannot_look_at() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         let parent = root.path().join("proj/worktrees");
         let wt = parent.join("feat-new");
         let mode = |m| {
@@ -2890,14 +3163,13 @@ mod tests {
             )
         );
         assert!(wt.is_dir());
-        assert!(worktree_list(&repo).contains("feat-new"));
-        assert!(has_branch(&repo, "feat/new"));
+        assert!(has_branch(&wt, "feat/new"));
     }
 
     #[test]
     fn close_keeps_a_deleted_worktrees_record_when_the_fetch_fails() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root.path(), "feat/new");
         std::fs::remove_dir_all(root.path().join("proj/worktrees/feat-new")).unwrap();
         let missing = root.path().join("no-origin.git");
         git_in(
@@ -3112,7 +3384,7 @@ mod tests {
     #[test]
     fn close_keeps_a_merged_worktree_holding_ignored_files() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         merged_with_ignores(&wt, ".env\n");
         write(&wt.join(".env"));
@@ -3121,7 +3393,7 @@ mod tests {
 
         kept_line(&out, &wt, "ignored file .env");
         assert!(wt.join(".env").exists());
-        assert!(has_branch(&repo, "feat/new"));
+        assert!(has_branch(&wt, "feat/new"));
     }
 
     #[test]

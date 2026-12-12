@@ -316,6 +316,7 @@ mod tests {
             definitions_dir: dir.path().to_path_buf(),
             config: dir.path().parent().unwrap().to_path_buf(),
             home: dir.path().to_path_buf(),
+            claude_json: dir.path().join("claude.json"),
             state: dir.path().to_path_buf(),
             paused: dir.path().join("paused"),
         };

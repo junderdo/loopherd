@@ -1858,6 +1858,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             definitions_dir: herds.clone(),
             config: herds.parent().unwrap().to_path_buf(),
             home: "/home/me".into(),
+            claude_json: config.path().join("claude.json"),
             state: config.path().to_path_buf(),
             paused: config.path().join("paused"),
         };
@@ -2268,6 +2269,18 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         e.repo = repo.to_path_buf();
         e.worktree = Some(worktree.to_path_buf());
         e
+    }
+
+    #[test]
+    fn shows_the_branch_a_members_clone_has_checked_out() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x").unwrap();
+        let mut e = entry("a", None, "x");
+        e.repo = repo;
+        e.worktree = Some(clone);
+
+        assert_eq!(Branches::default().of(&e).as_deref(), Some("feat/x"));
     }
 
     #[test]

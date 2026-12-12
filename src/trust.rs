@@ -1,0 +1,416 @@
+//! Claude Code's trust in the clones loopherd makes for workers, kept in the
+//! `projects` map of the human's `.claude.json`.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value};
+
+use crate::herd::Paths;
+use crate::lock::{BRIEF, Lock};
+
+/// How many times [`Trust::grant`] writes the entry before giving up on a
+/// Claude that keeps rewriting the file without it.
+const WRITES: usize = 5;
+
+/// Trust given in one `.claude.json`, with loopherd's record of the paths it
+/// gave it for.
+pub struct Trust {
+    config: PathBuf,
+    record: PathBuf,
+    /// How long an entry that held must go on holding: another Claude may
+    /// still save what it read before the write.
+    settle: Duration,
+}
+
+/// [`Trust::settle`] outside tests.
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// Why [`Trust::grant`] couldn't make trust hold.
+#[derive(Debug)]
+pub struct Untrusted(pub String);
+
+impl std::fmt::Display for Untrusted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Untrusted {}
+
+impl Trust {
+    pub fn of(paths: &Paths) -> Trust {
+        Trust {
+            config: paths.claude_json.clone(),
+            record: paths.state.join("trusted.json"),
+            settle: SETTLE,
+        }
+    }
+
+    /// [`Trust::of`] [`Paths::under`] `root`.
+    #[cfg(test)]
+    pub fn under(root: &Path) -> Trust {
+        Trust {
+            config: root.join("claude.json"),
+            record: root.join("trusted.json"),
+            settle: Duration::ZERO,
+        }
+    }
+
+    /// Marks `dir` trusted, so Claude started there asks nothing, and records
+    /// it first so [`Trust::revoke`] can find it. Claude rewrites the file
+    /// whole and takes no lock, so the entry is read back and rewritten until
+    /// it holds. Fails with [`Untrusted`] when it can't be written or never holds.
+    pub fn grant(&self, dir: &Path) -> Result<()> {
+        self.grant_between(dir, &|| {})
+    }
+
+    /// [`Trust::grant`], running `between` after each write, as a concurrent
+    /// writer would.
+    fn grant_between(&self, dir: &Path, between: &dyn Fn()) -> Result<()> {
+        let why = match self.write_until_held(dir, between) {
+            Ok(true) => return Ok(()),
+            Ok(false) => format!(
+                "its trust in {} didn't hold in {}: something rewrote it {WRITES} times",
+                dir.display(),
+                self.config.display()
+            ),
+            Err(e) => format!("its trust in {} can't be written: {e:#}", dir.display()),
+        };
+        Err(Untrusted(why).into())
+    }
+
+    fn write_until_held(&self, dir: &Path, between: &dyn Fn()) -> Result<bool> {
+        let key = key(dir)?;
+        let _lock = self.lock()?;
+        let mut recorded = self.recorded()?;
+        if !recorded.contains(&key) {
+            recorded.push(key.clone());
+            write_json(&self.record, &Value::from(recorded))?;
+        }
+        for _ in 0..WRITES {
+            let mut config = self.read_config()?;
+            let projects = object_at(&mut config, "projects")?;
+            let entry = object_at(projects, &key)?;
+            entry["hasTrustDialogAccepted"] = Value::Bool(true);
+            write_json(&self.config, &config)?;
+            between();
+            if !self.holds(&key)? {
+                continue;
+            }
+            std::thread::sleep(self.settle);
+            if self.holds(&key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Removes `dir`'s whole `projects` entry and loopherd's record of it,
+    /// when loopherd recorded it; any other entry is the human's, left alone.
+    pub fn revoke(&self, dir: &Path) -> Result<()> {
+        let key = key(dir)?;
+        if !self.record.exists() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let mut recorded = self.recorded()?;
+        if !recorded.contains(&key) {
+            return Ok(());
+        }
+        let mut config = self.read_config()?;
+        let removed = config
+            .get_mut("projects")
+            .and_then(Value::as_object_mut)
+            .and_then(|projects| projects.remove(&key));
+        if removed.is_some() {
+            write_json(&self.config, &config)?;
+        }
+        recorded.retain(|p| p != &key);
+        write_json(&self.record, &Value::from(recorded))
+    }
+
+    fn holds(&self, key: &str) -> Result<bool> {
+        let config = self.read_config()?;
+        Ok(config["projects"][key]["hasTrustDialogAccepted"] == Value::Bool(true))
+    }
+
+    fn read_config(&self) -> Result<Value> {
+        Ok(read_json(&self.config)?.unwrap_or_else(|| Value::Object(Map::new())))
+    }
+
+    fn recorded(&self) -> Result<Vec<String>> {
+        let Some(value) = read_json(&self.record)? else {
+            return Ok(vec![]);
+        };
+        serde_json::from_value(value).with_context(|| format!("read {}", self.record.display()))
+    }
+
+    /// Serializes every loopherd writing this `.claude.json`, whatever its
+    /// state dir; Claude's own writes aren't stopped by it.
+    fn lock(&self) -> Result<Lock> {
+        let file = self.config.with_file_name(".loopherd-trust.lock");
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&file)
+            .with_context(|| format!("open {}", file.display()))?;
+        Lock::wait(opened, BRIEF).with_context(|| format!("lock {}", file.display()))
+    }
+}
+
+/// The `projects` key Claude uses for `dir`: its real path, through any
+/// symlink. A dir already removed is named through its parent's real path.
+fn key(dir: &Path) -> Result<String> {
+    let dir = std::path::absolute(dir).with_context(|| format!("{}", dir.display()))?;
+    let real = dir.canonicalize().ok().or_else(|| {
+        let parent = dir.parent()?.canonicalize().ok()?;
+        Some(parent.join(dir.file_name()?))
+    });
+    let dir = real.unwrap_or(dir);
+    dir.to_str()
+        .map(str::to_string)
+        .with_context(|| format!("{} is not UTF-8", dir.display()))
+}
+
+/// `value[key]` as an object, made one when missing.
+fn object_at<'a>(value: &'a mut Value, key: &str) -> Result<&'a mut Value> {
+    let object = value
+        .as_object_mut()
+        .with_context(|| format!("expected an object holding {key:?}"))?;
+    let entry = object
+        .entry(key)
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        bail!("{key:?} isn't an object");
+    }
+    Ok(entry)
+}
+
+fn read_json(file: &Path) -> Result<Option<Value>> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .with_context(|| format!("parse {}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
+    }
+}
+
+/// Writes `value` to a temp file beside `file`, with `file`'s permissions,
+/// then renames it over `file`, so no reader sees it half written.
+fn write_json(file: &Path, value: &Value) -> Result<()> {
+    // A symlinked file, as from a dotfiles repo, is written through, not replaced.
+    let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let dir = target
+        .parent()
+        .with_context(|| format!("{} has no parent", file.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let temp = tempfile::Builder::new()
+        .prefix(".loopherd-")
+        .tempfile_in(dir)
+        .with_context(|| format!("write beside {}", file.display()))?;
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    std::fs::write(temp.path(), text).with_context(|| format!("write {}", file.display()))?;
+    if let Ok(meta) = std::fs::metadata(&target) {
+        std::fs::set_permissions(temp.path(), meta.permissions())
+            .with_context(|| format!("copy {}'s permissions", file.display()))?;
+    }
+    temp.persist(&target)
+        .with_context(|| format!("replace {}", file.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn trust(root: &Path) -> Trust {
+        Trust::under(root)
+    }
+
+    fn config(root: &Path) -> Value {
+        read_json(&Paths::under(root).claude_json).unwrap().unwrap()
+    }
+
+    #[test]
+    fn granting_marks_the_dir_trusted_keeping_the_rest_of_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let file = Paths::under(root.path()).claude_json;
+        std::fs::write(
+            &file,
+            r#"{"numStartups": 3, "projects": {"/w/a": {"allowedTools": ["x"]}}}"#,
+        )
+        .unwrap();
+
+        trust(root.path()).grant(Path::new("/w/a")).unwrap();
+
+        let config = config(root.path());
+        assert_eq!(config["numStartups"], 3);
+        assert_eq!(config["projects"]["/w/a"]["allowedTools"][0], "x");
+        assert_eq!(config["projects"]["/w/a"]["hasTrustDialogAccepted"], true);
+    }
+
+    #[test]
+    fn granting_creates_the_file_when_claude_has_none_yet() {
+        let root = tempfile::tempdir().unwrap();
+
+        trust(root.path()).grant(Path::new("/w/a")).unwrap();
+
+        assert_eq!(
+            config(root.path())["projects"]["/w/a"]["hasTrustDialogAccepted"],
+            true
+        );
+    }
+
+    #[test]
+    fn grants_from_loopherds_with_their_own_state_dirs_keep_each_others_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join(".claude.json");
+        let trusts: Vec<Trust> = (0..8)
+            .map(|n| Trust {
+                config: config.clone(),
+                record: root.path().join(format!("state-{n}/trusted.json")),
+                settle: Duration::ZERO,
+            })
+            .collect();
+
+        std::thread::scope(|scope| {
+            for (n, trust) in trusts.iter().enumerate() {
+                scope.spawn(move || trust.grant(Path::new(&format!("/w/{n}"))).unwrap());
+            }
+        });
+
+        let config = read_json(&config).unwrap().unwrap();
+        for n in 0..8 {
+            let key = format!("/w/{n}");
+            assert_eq!(
+                config["projects"][&key]["hasTrustDialogAccepted"], true,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_grant_dropped_by_a_concurrent_writer_is_written_again() {
+        let root = tempfile::tempdir().unwrap();
+        let file = Paths::under(root.path()).claude_json;
+        let drops = Cell::new(2);
+        let claude = || {
+            if drops.get() > 0 {
+                drops.set(drops.get() - 1);
+                std::fs::write(&file, r#"{"projects": {}}"#).unwrap();
+            }
+        };
+
+        trust(root.path())
+            .grant_between(Path::new("/w/a"), &claude)
+            .unwrap();
+
+        assert_eq!(drops.get(), 0);
+        assert_eq!(
+            config(root.path())["projects"]["/w/a"]["hasTrustDialogAccepted"],
+            true
+        );
+    }
+
+    #[test]
+    fn a_grant_a_concurrent_writer_always_drops_fails_untrusted_and_stays_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let file = Paths::under(root.path()).claude_json;
+        let claude = || std::fs::write(&file, r#"{"projects": {}}"#).unwrap();
+
+        let err = trust(root.path())
+            .grant_between(Path::new("/w/a"), &claude)
+            .unwrap_err();
+
+        assert!(err.downcast_ref::<Untrusted>().is_some(), "{err:#}");
+        assert!(format!("{err:#}").contains("/w/a"), "{err:#}");
+        let recorded = trust(root.path()).recorded().unwrap();
+        assert_eq!(recorded, ["/w/a"]);
+    }
+
+    #[test]
+    fn a_grant_into_a_file_that_isnt_json_fails_untrusted_leaving_it() {
+        let root = tempfile::tempdir().unwrap();
+        let file = Paths::under(root.path()).claude_json;
+        std::fs::write(&file, "not json").unwrap();
+
+        let err = trust(root.path()).grant(Path::new("/w/a")).unwrap_err();
+
+        assert!(err.downcast_ref::<Untrusted>().is_some(), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not json");
+    }
+
+    #[test]
+    fn revoking_removes_a_granted_dirs_whole_entry_and_its_record() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = trust(root.path());
+        trust.grant(Path::new("/w/a")).unwrap();
+        trust.grant(Path::new("/w/b")).unwrap();
+
+        trust.revoke(Path::new("/w/a")).unwrap();
+
+        let projects = &config(root.path())["projects"];
+        assert!(projects.get("/w/a").is_none(), "{projects}");
+        assert_eq!(projects["/w/b"]["hasTrustDialogAccepted"], true);
+        assert_eq!(trust.recorded().unwrap(), ["/w/b"]);
+    }
+
+    #[test]
+    fn a_dir_reached_through_a_symlink_is_keyed_by_its_real_path_until_and_after_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir_all(real.join("clone")).unwrap();
+        std::os::unix::fs::symlink(&real, root.path().join("link")).unwrap();
+        let via_link = root.path().join("link/clone");
+        let trust = trust(root.path());
+
+        trust.grant(&via_link).unwrap();
+        let key = real.join("clone").canonicalize().unwrap();
+        let key = key.to_str().unwrap();
+        assert_eq!(
+            config(root.path())["projects"][key]["hasTrustDialogAccepted"],
+            true
+        );
+
+        std::fs::remove_dir(real.join("clone")).unwrap();
+        trust.revoke(&via_link).unwrap();
+        assert!(config(root.path())["projects"].get(key).is_none());
+    }
+
+    #[test]
+    fn a_symlinked_config_is_written_through_the_link() {
+        let root = tempfile::tempdir().unwrap();
+        let dotfiles = root.path().join("dotfiles");
+        std::fs::create_dir(&dotfiles).unwrap();
+        std::fs::write(dotfiles.join("claude.json"), "{}").unwrap();
+        let link = Paths::under(root.path()).claude_json;
+        std::os::unix::fs::symlink(dotfiles.join("claude.json"), &link).unwrap();
+
+        trust(root.path()).grant(Path::new("/w/a")).unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        let written = std::fs::read_to_string(dotfiles.join("claude.json")).unwrap();
+        assert!(written.contains("/w/a"), "{written}");
+    }
+
+    #[test]
+    fn revoking_leaves_an_entry_loopherd_never_granted() {
+        let root = tempfile::tempdir().unwrap();
+        let file = Paths::under(root.path()).claude_json;
+        let humans = r#"{"projects": {"/w/mine": {"hasTrustDialogAccepted": true}}}"#;
+        std::fs::write(&file, humans).unwrap();
+
+        trust(root.path()).revoke(Path::new("/w/mine")).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), humans);
+    }
+}

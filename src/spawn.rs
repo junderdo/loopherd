@@ -14,7 +14,10 @@ use crate::ledger::{AgentRecord, Attended, Ledger, Process, Role};
 use crate::prompt::{Unsubmitted, ensure_submitted};
 use crate::report::member_of_own_pane;
 use crate::template::Template;
-use crate::worktree::{ensure_detached_worktree, ensure_worktree, planned_worktree, worktree_path};
+use crate::trust::Trust;
+use crate::worktree::{
+    ensure_detached_worktree, ensure_worktree, is_clone, planned_worktree, worktree_path,
+};
 
 pub const BLOCKED_EXIT: i32 = 3;
 /// A spawned member whose prompt isn't confirmed submitted: it is recorded
@@ -233,6 +236,8 @@ enum Readiness {
 }
 
 /// Runs the spawn. `inherited_workspace` is the caller's, from [`inherited_workspace`].
+/// A clone loopherd made is trusted in `trust` before Claude starts in it;
+/// with no `trust`, a spawn into a clone fails.
 ///
 /// Errors are prefixed with the step that failed.
 pub fn spawn(
@@ -240,11 +245,16 @@ pub fn spawn(
     ledger: &mut dyn Ledger,
     req: &SpawnRequest,
     inherited_workspace: Option<&str>,
+    trust: Option<&Trust>,
 ) -> Result<Spawned> {
     let (template, workspace, socket) = check(herdr, req, inherited_workspace)?;
     let worktree = match &req.worktree {
         Some(checkout) => Some(checkout.ensure(&req.repo).context("worktree")?),
         None => None,
+    };
+    let clone = match &worktree {
+        Some(path) if is_clone(&req.repo, path).context("worktree")? => Some(path),
+        _ => None,
     };
     let cwd = worktree.as_ref().unwrap_or(&req.repo);
     let tab = herdr
@@ -259,6 +269,22 @@ pub fn spawn(
         None => None,
     };
 
+    if let Err(e) = wait_for_shell_prompt(herdr, &tab.pane_id, req.shell_timeout, SHELL_POLL) {
+        return Err(close_after_failure(herdr, &tab, e.context("start")));
+    }
+    // Last before Claude starts, leaving another Claude's save the least time to drop it.
+    if let Some(path) = clone {
+        let granted = match trust {
+            Some(trust) => trust.grant(path),
+            None => Err(anyhow!(
+                "no Claude Code config to trust {} in",
+                path.display()
+            )),
+        };
+        if let Err(e) = granted {
+            return Err(close_after_failure(herdr, &tab, e.context("trust")));
+        }
+    }
     let readiness = match start_until_ready(herdr, req, &tab) {
         Ok(r) => r,
         Err(e) => return Err(close_after_failure(herdr, &tab, e.context("start"))),
@@ -534,7 +560,6 @@ fn resolve_workspace(
 }
 
 fn start_until_ready(herdr: &dyn Herdr, req: &SpawnRequest, tab: &NewTab) -> Result<Readiness> {
-    wait_for_shell_prompt(herdr, &tab.pane_id, req.shell_timeout, SHELL_POLL)?;
     let deadline = Instant::now() + req.ready_timeout;
     match herdr.start_claude(&req.name, &tab.pane_id, req.ready_timeout, &req.claude_args)? {
         StartOutcome::Ready(agent) => return Ok(with_session(herdr, &req.name, agent, deadline)),
@@ -604,6 +629,11 @@ mod tests {
     use crate::process::PANE_SHELL;
     use crate::worktree::testing::{current_branch, repo_with_origin};
 
+    /// Trust kept beside `repo`'s project dir, which a test's temp dir holds.
+    fn trust_beside(repo: &Path) -> Trust {
+        Trust::under(repo.parent().unwrap_or(Path::new("/nonexistent")))
+    }
+
     fn request(name: &str) -> SpawnRequest {
         SpawnRequest {
             repo: PathBuf::from("/src/repo"),
@@ -623,7 +653,75 @@ mod tests {
     }
 
     fn run(herdr: &FakeHerdr, ledger: &mut MemLedger, req: &SpawnRequest) -> Result<Spawned> {
-        spawn(herdr, ledger, req, Some("w1"))
+        spawn(
+            herdr,
+            ledger,
+            req,
+            Some("w1"),
+            Some(&trust_beside(&req.repo)),
+        )
+    }
+
+    fn trusted(repo: &Path) -> serde_json::Value {
+        let file = repo.parent().unwrap().join("claude.json");
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_members_clone_is_trusted_before_claude_starts_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let herdr = herdr();
+        let req = SpawnRequest {
+            repo: repo.clone(),
+            worktree: Some("feat/new".into()),
+            ..request("a")
+        };
+
+        run(&herdr, &mut MemLedger::default(), &req).unwrap();
+
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let key = wt.to_str().unwrap();
+        assert_eq!(
+            trusted(&repo)["projects"][key]["hasTrustDialogAccepted"],
+            true
+        );
+    }
+
+    #[test]
+    fn a_linked_worktree_is_not_trusted() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        crate::worktree::testing::linked_worktree(&repo, "feat/old");
+        let req = SpawnRequest {
+            repo: repo.clone(),
+            worktree: Some("feat/old".into()),
+            ..request("a")
+        };
+
+        run(&herdr(), &mut MemLedger::default(), &req).unwrap();
+
+        assert!(!root.path().join("proj/claude.json").exists());
+    }
+
+    #[test]
+    fn a_member_whose_trust_cant_be_written_is_not_started() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        std::fs::write(root.path().join("proj/claude.json"), "not json").unwrap();
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        let req = SpawnRequest {
+            repo,
+            worktree: Some("feat/new".into()),
+            ..request("a")
+        };
+
+        let err = run(&herdr, &mut ledger, &req).unwrap_err();
+
+        assert!(format!("{err:#}").starts_with("trust: "), "{err:#}");
+        assert!(herdr.tabs().is_empty());
+        assert!(ledger.0.is_empty());
     }
 
     #[test]
@@ -697,7 +795,7 @@ mod tests {
     fn a_member_moved_to_another_workspace_spawns_into_its_current_one() {
         let herdr = herdr();
         let mut ledger = MemLedger::default();
-        let lead = spawn(&herdr, &mut ledger, &request("lead-a"), Some("w1")).unwrap();
+        let lead = spawn(&herdr, &mut ledger, &request("lead-a"), Some("w1"), None).unwrap();
         let inherited_under =
             |lineage: &[Process], ledger: &MemLedger, pane: &str, env: &str, socket: &str| {
                 inherited_workspace(
@@ -722,7 +820,14 @@ mod tests {
         moved.pane_id = "w2:p9".into();
         moved.workspace = "w2".into();
         let workspace = inherited(&ledger, &lead.pane_id, "w1", FAKE_SOCKET);
-        spawn(&herdr, &mut ledger, &request("b"), workspace.as_deref()).unwrap();
+        spawn(
+            &herdr,
+            &mut ledger,
+            &request("b"),
+            workspace.as_deref(),
+            None,
+        )
+        .unwrap();
 
         assert_eq!(herdr.tabs()[1].workspace_id, "w2");
         let cases = [
@@ -761,7 +866,7 @@ mod tests {
     #[test]
     fn outside_herdr_a_missing_workspace_flag_is_an_error() {
         let herdr = herdr();
-        let err = spawn(&herdr, &mut MemLedger::default(), &request("a"), None).unwrap_err();
+        let err = spawn(&herdr, &mut MemLedger::default(), &request("a"), None, None).unwrap_err();
         assert!(format!("{err:#}").starts_with("workspace: "), "{err:#}");
         assert!(herdr.tabs().is_empty());
     }
@@ -844,7 +949,7 @@ mod tests {
                 claude_args: vec!["--model".into(), "opus".into()],
                 ..request("a")
             };
-            spawn(&herdr, &mut ledger, &req, inherited).unwrap();
+            spawn(&herdr, &mut ledger, &req, inherited, None).unwrap();
             let rec = &ledger.0["a"];
             assert_eq!(rec.workspace, "w2");
             assert_eq!(rec.workspace_label.as_deref(), Some("my-app"));
@@ -1056,7 +1161,7 @@ mod tests {
     fn a_start_the_mailbox_cannot_take_is_a_warning_not_a_failure() {
         let herdr = herdr();
         let mut ledger = crate::ledger::NoMailbox::default();
-        let spawned = spawn(&herdr, &mut ledger, &request("a"), Some("w1")).unwrap();
+        let spawned = spawn(&herdr, &mut ledger, &request("a"), Some("w1"), None).unwrap();
         assert_eq!(
             spawned.report("a"),
             (

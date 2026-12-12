@@ -76,11 +76,14 @@ fn checkout_above(common: &Path) -> Result<PathBuf> {
         .with_context(|| format!("repo: {}", root.display()))
 }
 
-/// Returns a worktree checked out on `branch`, reusing an existing one.
+/// Returns a tree checked out on `branch`, reusing an existing one: a clone
+/// of origin at [`worktree_path`], or a linked worktree made before members
+/// got clones.
 ///
-/// A branch on origin is checked out; otherwise the branch is created from
-/// origin's default branch. A kept branch that origin's is ahead of is
-/// fast-forwarded to it, so the new member sees what was pushed meanwhile.
+/// A local branch of the main checkout, else a branch on origin, is checked
+/// out; otherwise the branch is created from origin's default branch. A kept
+/// branch that origin's is ahead of is fast-forwarded to it, so the new member
+/// sees what was pushed meanwhile.
 pub fn ensure_worktree(repo: &Path, branch: &str) -> Result<PathBuf> {
     if let Some(existing) = find_worktree(repo, branch)? {
         if same_dir(&existing, &worktree_path(repo, branch)) {
@@ -90,35 +93,95 @@ pub fn ensure_worktree(repo: &Path, branch: &str) -> Result<PathBuf> {
     }
     fetch(repo)?;
     let path = worktree_path(repo, branch);
-    let path_str = path.to_str().context("worktree path is not UTF-8")?;
+    let local = format!("refs/heads/{branch}");
     let remote = format!("origin/{branch}");
-    if has_ref(repo, &format!("refs/heads/{branch}")) {
-        git(repo, &["worktree", "add", "--quiet", path_str, branch])?;
-        catch_up_with_origin(repo, &path, branch)?;
+    let main = repo.to_str().context("repo path is not UTF-8")?;
+    let refspec = format!("{local}:{local}");
+    let fetch_local = ["fetch", "--quiet", main, &refspec];
+    let base;
+    let upstream = format!("--set-upstream-to={remote}");
+    let checkout: Vec<Vec<&str>> = if has_ref(repo, &local) {
+        let mut steps = vec![fetch_local.to_vec(), vec!["checkout", "--quiet", branch]];
+        if has_ref(repo, &format!("refs/remotes/{remote}")) {
+            steps.push(vec!["branch", "--quiet", &upstream]);
+        }
+        steps
     } else if has_ref(repo, &format!("refs/remotes/{remote}")) {
-        git(
-            repo,
-            &[
-                "worktree", "add", "--quiet", "--track", "-b", branch, path_str, &remote,
-            ],
-        )?;
+        vec![vec![
+            "checkout", "--quiet", "--track", "-b", branch, &remote,
+        ]]
     } else {
-        let base = default_branch(repo)?;
-        git(
-            repo,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "--no-track",
-                "-b",
-                branch,
-                path_str,
-                &base,
-            ],
-        )?;
+        base = default_branch(repo)?;
+        vec![vec![
+            "checkout",
+            "--quiet",
+            "--no-track",
+            "-b",
+            branch,
+            &base,
+        ]]
+    };
+    make_clone(repo, &path, &checkout)?;
+    if has_ref(repo, &local) {
+        catch_up_with_origin(repo, &path, branch)?;
     }
     Ok(path)
+}
+
+/// Names the main checkout a clone was made for, in the clone's config.
+const CLONE_MARKER: &str = "loopherd.checkout";
+
+/// Clones `repo`'s origin to `path`, borrowing `repo`'s objects only while it
+/// copies, then runs each git call of `checkout` in it. Removes the clone if
+/// one fails.
+fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
+    let url = origin_url(repo)?;
+    let marker = format!("{CLONE_MARKER}={}", repo.canonicalize()?.display());
+    let path_str = path.to_str().context("worktree path is not UTF-8")?;
+    // git refuses a linked worktree as a reference; its common dir works.
+    let reference = common_dir(repo)?;
+    let reference = reference.to_str().context("repo path is not UTF-8")?;
+    // The clone reaches origin, and commits, as the main checkout does.
+    let carried = git(
+        repo,
+        &[
+            "config",
+            "--local",
+            "--get-regexp",
+            r"^(url\..*insteadof|core\.sshcommand|user\..*|credential\..*)$",
+        ],
+    )
+    .unwrap_or_default();
+    let carried: Vec<String> = carried
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    let mut args = vec![
+        "clone",
+        "--quiet",
+        "--no-checkout",
+        "--reference",
+        reference,
+        "--dissociate",
+        "-c",
+        &marker,
+    ];
+    for setting in &carried {
+        args.extend(["-c", setting]);
+    }
+    args.extend([url.as_str(), path_str]);
+    let mut command = plain_git(Path::new("."));
+    command.args(&args);
+    run_remote(repo, command, &args, remote_timeout()?)?;
+    let checked_out = checkout
+        .iter()
+        .try_for_each(|args| clone_git(path, args).map(drop));
+    if let Err(e) = checked_out {
+        let _ = std::fs::remove_dir_all(path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Fast-forwards the worktree at `path` to origin's `branch` when that is
@@ -133,6 +196,9 @@ fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str) -> Result<()> {
         ));
         Ok(())
     };
+    if is_clone(repo, path)? {
+        return catch_up_clone(repo, path, branch, &leave);
+    }
     if let Some(op) = operation_in_progress(repo, path)? {
         return leave(format!("a {op} is in progress"));
     }
@@ -157,6 +223,141 @@ fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// [`catch_up_with_origin`] for a clone: origin's head comes from the main
+/// checkout's fetch, so only the fast-forward runs git in the clone.
+fn catch_up_clone(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    leave: &dyn Fn(String) -> Result<()>,
+) -> Result<()> {
+    let clone = Borrowed::new(repo, path)?;
+    if let Some(op) = clone.operation() {
+        return leave(format!("a {op} is in progress"));
+    }
+    if let Some(sub) = clone.submodule()? {
+        return leave(format!("it holds {sub}"));
+    }
+    if !clone
+        .git(&["status", "--porcelain", "--ignore-submodules=all"])?
+        .is_empty()
+    {
+        return leave("it has uncommitted or untracked changes".into());
+    }
+    if clone.branch.as_deref() != Some(branch) {
+        return Ok(());
+    }
+    let theirs = match remote_branch_head(repo, branch) {
+        Ok(Some(theirs)) => theirs,
+        Ok(None) => return Ok(()),
+        Err(e) => return leave(format!("{e:#}")),
+    };
+    let ours = &clone.head;
+    if ours == &theirs || !has_commit(repo, ours) || !is_ancestor(repo, ours, &theirs)? {
+        return Ok(());
+    }
+    if let Some(file) = ["commondir", "config.worktree"]
+        .into_iter()
+        .find(|f| path.join(".git").join(f).symlink_metadata().is_ok())
+    {
+        return leave(format!(
+            "its .git/{file} could point git at its member's config"
+        ));
+    }
+    let main = repo.to_str().context("repo path is not UTF-8")?;
+    let tracking = format!("refs/remotes/origin/{branch}");
+    let steps: [&[&str]; 2] = [
+        &[
+            "fetch",
+            "--quiet",
+            "--no-recurse-submodules",
+            main,
+            &tracking,
+        ],
+        &["merge", "--quiet", "--ff-only", &theirs],
+    ];
+    for step in steps {
+        let args = [&NO_HOOKS[..], &["-c", "core.fsmonitor=false"], step].concat();
+        if let Err(e) = clone_git(path, &args) {
+            return leave(format!("{e:#}"));
+        }
+    }
+    Ok(())
+}
+
+/// Origin's URL as `repo` has it, a relative local path made absolute so a
+/// clone made elsewhere reaches the same remote.
+fn origin_url(repo: &Path) -> Result<String> {
+    let url = git(repo, &["config", "--get", "remote.origin.url"])?
+        .trim()
+        .to_string();
+    let local = !url.contains(':') && Path::new(&url).is_relative();
+    Ok(match local {
+        true => std::path::absolute(repo.join(&url))?
+            .to_str()
+            .context("origin path is not UTF-8")?
+            .to_string(),
+        false => url,
+    })
+}
+
+/// git with none of the caller's repo-selecting environment.
+fn plain_git(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(dir);
+    for var in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(var);
+    }
+    command
+}
+
+/// git in a clone, reading only the config loopherd wrote: the pinned common
+/// dir makes git ignore a `commondir` file its member may have planted.
+fn clone_git(clone: &Path, args: &[&str]) -> Result<String> {
+    let mut command = plain_git(clone);
+    command
+        .env("GIT_DIR", clone.join(".git"))
+        .env("GIT_COMMON_DIR", clone.join(".git"))
+        .env("GIT_WORK_TREE", clone)
+        .args(NO_SUBMODULES)
+        .args(args);
+    output(command, args)
+}
+
+/// Whether `path` is a clone [`make_clone`] made for `repo`: a directory with
+/// its own `.git`, marked for `repo`, whose origin is `repo`'s. Its config is
+/// read as data, never by git working in the clone.
+pub(crate) fn is_clone(repo: &Path, path: &Path) -> Result<bool> {
+    let is_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let config = path.join(".git/config");
+    if !is_dir(path) || !is_dir(&path.join(".git")) || !config.is_file() {
+        return Ok(false);
+    }
+    let marked = config_values(&config, &["--get", CLONE_MARKER])?;
+    if marked.trim().is_empty() || !same_dir(Path::new(marked.trim()), repo) {
+        return Ok(false);
+    }
+    let origin = config_values(&config, &["--get", "remote.origin.url"])?;
+    Ok(origin.trim() == origin_url(repo)?)
+}
+
+/// The branch a clone's HEAD names, read from the file, or `None` when detached.
+fn clone_branch(clone: &Path) -> Result<Option<String>> {
+    let head = std::fs::read_to_string(clone.join(".git/HEAD"))
+        .with_context(|| format!("read {}'s HEAD", clone.display()))?;
+    Ok(head
+        .trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(str::to_string))
+}
+
 /// What [`remove_if_merged`] did with a worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Removal {
@@ -164,14 +365,28 @@ pub enum Removal {
     Kept(String),
 }
 
-/// Removes the linked worktree at `path` when it's clean, with no ignored
-/// files outside build directories, no rebase, merge or bisect in progress, and
-/// either detached or merged into origin's default branch, then
-/// deletes its branch. Never forces.
+/// Removes the clone or linked worktree at `path` when it's clean, with no
+/// ignored files outside build directories, no rebase, merge or bisect in
+/// progress, and either detached or merged into origin's default branch, then
+/// deletes a linked worktree's branch. Never forces.
 pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
+    if is_clone(repo, path)? {
+        let clone = Borrowed::new(repo, path)?;
+        if let Some(op) = clone.operation() {
+            return Ok(Removal::Kept(format!("{op} in progress")));
+        }
+        if let Some(reason) = clone.unclean()? {
+            return Ok(Removal::Kept(reason));
+        }
+        if let Some(reason) = clone.unmerged(repo)? {
+            return Ok(Removal::Kept(reason));
+        }
+        remove_clone(path)?;
+        return Ok(Removal::Removed);
+    }
     let path_str = path.to_str().context("worktree path is not UTF-8")?;
     if !is_linked_worktree(repo, path)? {
-        let reason = format!("not a linked worktree of {}", repo.display());
+        let reason = format!("not a clone or linked worktree of {}", repo.display());
         return Ok(Removal::Kept(reason));
     }
     if let Some(op) = operation_in_progress(repo, path)? {
@@ -288,9 +503,28 @@ pub struct Clearing {
 }
 
 impl Clearing {
-    /// Removes the worktrees, then the local branch, leaving origin alone.
+    /// Removes the clones and worktrees, then the local branch, leaving origin
+    /// alone. A clone that changed since it was planned is left, failing.
     pub fn remove_local(&self) -> Result<()> {
-        for (path, _) in &self.worktrees {
+        for (path, planned) in &self.worktrees {
+            if is_clone(&self.repo, path)? {
+                let clone = Borrowed::new(&self.repo, path)?;
+                if &clone.head != planned {
+                    bail!(
+                        "{} moved to {} since it was checked",
+                        path.display(),
+                        clone.head
+                    );
+                }
+                if let Some(why) = clone.operation().map(|op| format!("a {op} in progress")) {
+                    bail!("{} now has {why}", path.display());
+                }
+                if let Some(why) = clone.unclean()? {
+                    bail!("{} now has {why}", path.display());
+                }
+                remove_clone(path)?;
+                continue;
+            }
             let path = path.to_str().context("worktree path is not UTF-8")?;
             git(&self.repo, &["worktree", "remove", path])?;
         }
@@ -384,11 +618,24 @@ pub fn plan_clear(
         if worktrees.iter().any(|w| same_dir(Path::new(&w.path), path)) {
             continue;
         }
-        let Some(listed) = listed_worktree(repo, path)? else {
+        let listed = match listed_worktree(repo, path)? {
+            None if is_clone(repo, path)? => {
+                let clone = Borrowed::new(repo, path)?;
+                Some(ListedWorktree {
+                    path: path.to_str().context("worktree path is not UTF-8")?.into(),
+                    head: clone.head.clone(),
+                    branch: clone.branch.clone(),
+                    locked: None,
+                    clone: Some(clone),
+                })
+            }
+            listed => listed,
+        };
+        let Some(listed) = listed else {
             let in_the_way = std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_some());
             if Some(path) == spawn_path.as_deref() && in_the_way {
                 return Ok(Plan::Taken(format!(
-                    "{} is in the way and isn't a worktree of {}",
+                    "{} is in the way and isn't a clone or worktree of {}",
                     path.display(),
                     repo.display()
                 )));
@@ -454,18 +701,33 @@ pub fn plan_clear(
         if !path.exists() {
             continue;
         }
-        if let Some(op) = operation_in_progress(repo, path)? {
+        let (op, unclean) = match &w.clone {
+            Some(clone) => (clone.operation(), clone.unclean()?),
+            None => (operation_in_progress(repo, path)?, unclean(repo, path)?),
+        };
+        if let Some(op) = op {
             return Ok(Plan::Dirty(format!("{} has a {op} in progress", w.path)));
         }
-        if let Some(reason) = unclean(repo, path)? {
+        if let Some(reason) = unclean {
             return Ok(Plan::Dirty(format!("{} has {reason}", w.path)));
         }
     }
+    let clones: Vec<&Borrowed> = worktrees.iter().filter_map(|w| w.clone.as_ref()).collect();
+    let mut clone_heads = vec![];
+    for clone in &clones {
+        clone_heads.extend(clone.branch_heads()?.into_iter().map(|(_, head)| head));
+        clone_heads.extend(clone.other_refs()?.into_iter().map(|(_, commit)| commit));
+    }
+    let objects: Vec<PathBuf> = clones
+        .iter()
+        .map(|c| c.clone.join(".git/objects"))
+        .collect();
     let heads: Vec<&str> = worktrees
         .iter()
         .map(|w| w.head.as_str())
         .chain(branch_head.as_deref())
         .chain(remote_head.as_deref())
+        .chain(clone_heads.iter().map(String::as_str))
         .filter(|h| !h.is_empty())
         .collect();
     fetch(repo)?;
@@ -483,12 +745,17 @@ pub fn plan_clear(
         args.extend(&heads);
         args.push("--not");
         args.extend(not);
-        git(repo, &args)?
+        git_seeing(repo, &objects, &args)?
             .trim()
             .parse()
             .context("git rev-list --count")
     };
-    let ahead = match all_in(repo, &heads, &base)? {
+    let unpushed = heads.iter().any(|h| !has_commit(repo, h));
+    let in_base = match unpushed {
+        true => InBase::Not,
+        false => all_in(repo, &heads, &base)?,
+    };
+    let ahead = match in_base {
         InBase::All => 0,
         InBase::Unknown(why) if fate == Fate::Clear => {
             return Ok(Plan::Taken(format!(
@@ -712,6 +979,231 @@ fn git_fed(repo: &Path, dir: &Path, args: &[&str], input: Vec<u8>) -> Result<std
     Ok(out)
 }
 
+/// Deletes a clone's directory; a symlink at `path` is refused, not followed.
+fn remove_clone(path: &Path) -> Result<()> {
+    std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
+}
+
+/// A clone's state, read by git through a git dir loopherd makes: copies of
+/// the clone's HEAD, branches and index, its objects borrowed read-only. The
+/// clone's own config, hooks and `commondir`, which its member can write,
+/// never steer that git.
+struct Borrowed {
+    dir: tempfile::TempDir,
+    clone: PathBuf,
+    head: String,
+    branch: Option<String>,
+}
+
+impl Borrowed {
+    /// Borrows `clone`, a clone of `repo`, whose objects it can also read.
+    fn new(repo: &Path, clone: &Path) -> Result<Borrowed> {
+        let dir = tempfile::tempdir().context("make a git dir to read a clone through")?;
+        let own = clone.join(".git");
+        for file in ["HEAD", "packed-refs", "index", "info/exclude"] {
+            copy_regular(&own.join(file), &dir.path().join(file))?;
+        }
+        copy_tree(&own.join("refs"), &dir.path().join("refs"))?;
+        std::fs::create_dir_all(dir.path().join("objects/info"))?;
+        let objects = [own.join("objects"), common_dir(repo)?.join("objects")];
+        let alternates: Vec<String> = objects
+            .iter()
+            .map(|o| std::path::absolute(o).map(|o| o.display().to_string()))
+            .collect::<std::io::Result<_>>()?;
+        std::fs::write(
+            dir.path().join("objects/info/alternates"),
+            alternates.join("\n") + "\n",
+        )?;
+        std::fs::write(
+            dir.path().join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )?;
+        let mut borrowed = Borrowed {
+            dir,
+            clone: clone.to_path_buf(),
+            head: String::new(),
+            branch: clone_branch(clone)?,
+        };
+        borrowed.head = borrowed
+            .git(&["rev-parse", "--verify", "HEAD"])?
+            .trim()
+            .to_string();
+        Ok(borrowed)
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String> {
+        let mut command = plain_git(&self.clone);
+        command
+            .env("GIT_DIR", self.dir.path())
+            .env("GIT_WORK_TREE", &self.clone)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(NO_SUBMODULES)
+            .args(args);
+        output(command, args)
+    }
+
+    /// The operation git left part way in the clone, if any.
+    fn operation(&self) -> Option<&'static str> {
+        let own = self.clone.join(".git");
+        IN_PROGRESS
+            .iter()
+            .find(|(marker, _)| own.join(marker).exists())
+            .map(|(_, op)| *op)
+    }
+
+    /// Why the clone holds a submodule: a git dir under `.git/modules` or a
+    /// gitlink in its index. Either repo's config is its member's to write.
+    fn submodule(&self) -> Result<Option<String>> {
+        let gitlink = self
+            .git(&["ls-files", "--stage", "-z"])?
+            .split('\0')
+            .any(|entry| entry.starts_with("160000 "));
+        let held = gitlink || self.clone.join(".git/modules").exists();
+        Ok(held.then(|| "a submodule, which loopherd won't look inside".into()))
+    }
+
+    /// [`unclean`] for the clone, where a stash also counts, since it goes
+    /// with the clone. A submodule's git dir is the member's to
+    /// write, so git never enters one, and a clone holding one is never clean.
+    fn unclean(&self) -> Result<Option<String>> {
+        if self.has_ref("refs/stash")? {
+            return Ok(Some("a stash".into()));
+        }
+        if let Some(sub) = self.submodule()? {
+            return Ok(Some(sub));
+        }
+        let status = self.git(&[
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignored=matching",
+            "--ignore-submodules=all",
+        ])?;
+        Ok(unclean_in(&status))
+    }
+
+    /// Why the clone holds a branch, the checked-out one first, whose changes
+    /// aren't all on origin's default branch; removing the clone would lose them.
+    fn unmerged(&self, repo: &Path) -> Result<Option<String>> {
+        let mut branches = self.branch_heads()?;
+        branches.sort_by_key(|(name, _)| Some(name) != self.branch.as_ref());
+        if self.branch.is_none() {
+            branches.push(("its detached HEAD".into(), self.head.clone()));
+        }
+        fetch(repo)?;
+        let base = default_branch(repo)?;
+        for (branch, head) in branches {
+            // The main checkout has every pushed commit once fetched.
+            if !has_commit(repo, &head) {
+                return Ok(Some(format!("{branch} has commits not pushed to origin")));
+            }
+            match all_in(repo, &[&head], &base)? {
+                InBase::All => {}
+                InBase::Not => {
+                    return Ok(Some(format!("{branch}'s changes aren't all in {base}")));
+                }
+                InBase::Unknown(why) => {
+                    return Ok(Some(format!(
+                        "can't tell whether {branch}'s changes are all in {base}: {why}"
+                    )));
+                }
+            }
+        }
+        for (name, commit) in self.other_refs()? {
+            if !has_commit(repo, &commit) {
+                return Ok(Some(format!("{name} is on commits not pushed to origin")));
+            }
+        }
+        Ok(None)
+    }
+
+    fn has_ref(&self, name: &str) -> Result<bool> {
+        Ok(!self
+            .git(&["for-each-ref", "--format=%(refname)", name])?
+            .trim()
+            .is_empty())
+    }
+
+    /// Each ref besides branches, origin's and the stash, such as a tag or
+    /// notes, with the commit it peels to.
+    fn other_refs(&self) -> Result<Vec<(String, String)>> {
+        let listed = self.git(&[
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(*objectname)",
+        ])?;
+        let skipped = ["refs/heads/", "refs/remotes/", "refs/stash"];
+        Ok(listed
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(' ');
+                let name = fields.next()?;
+                let object = fields.next()?;
+                let peeled = fields.next().filter(|p| !p.is_empty());
+                Some((name, peeled.unwrap_or(object)))
+            })
+            .filter(|(name, _)| !skipped.iter().any(|s| name.starts_with(s)))
+            .map(|(name, commit)| (name.to_string(), commit.to_string()))
+            .collect())
+    }
+
+    /// Each of the clone's branches with its head.
+    fn branch_heads(&self) -> Result<Vec<(String, String)>> {
+        let listed = self.git(&[
+            "for-each-ref",
+            "--format=%(refname:short) %(objectname)",
+            "refs/heads",
+        ])?;
+        Ok(listed
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(name, head)| (name.to_string(), head.to_string()))
+            .collect())
+    }
+}
+
+/// Copies `from` to `to` when it's a regular file; skips a symlink or a missing one.
+fn copy_regular(from: &Path, to: &Path) -> Result<()> {
+    match from.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(to, std::fs::read(from)?)
+                .with_context(|| format!("copy {}", from.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("read {}", from.display())),
+    }
+}
+
+/// [`copy_regular`] for every file under `from`, not following symlinks.
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", from.display())),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let to = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &to)?;
+        } else {
+            copy_regular(&entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
 fn delete_branch(repo: &Path, branch: &str, head: &str) -> Result<()> {
     // `branch -d` judges against the checkout's HEAD, which may lag origin;
     // callers check merging, and the old value guards the delete.
@@ -728,6 +1220,8 @@ struct ListedWorktree {
     branch: Option<String>,
     /// `Some` when locked, holding git's reason if it has one.
     locked: Option<Option<String>>,
+    /// Set for a clone rather than a linked worktree.
+    clone: Option<Borrowed>,
 }
 
 /// `repo`'s linked worktree entry at `path`, which may no longer exist.
@@ -746,6 +1240,7 @@ fn listed_worktree(repo: &Path, path: &Path) -> Result<Option<ListedWorktree>> {
             head: String::new(),
             branch: None,
             locked: None,
+            clone: None,
         };
         for line in lines {
             if let Some(head) = line.strip_prefix("HEAD ") {
@@ -808,22 +1303,27 @@ const BUILD_DIRS: [&str; 2] = ["target", "node_modules"];
 /// Why the worktree at `path` isn't clean: changes, or an ignored file outside
 /// [`BUILD_DIRS`].
 fn unclean(repo: &Path, path: &Path) -> Result<Option<String>> {
-    // -z leaves paths unquoted. Rename entries carry a second path, but any
-    // change returns before that matters.
     let status = git_at(
         repo,
         path,
         &["status", "--porcelain", "-z", "--ignored=matching"],
     )?;
+    Ok(unclean_in(&status))
+}
+
+/// [`unclean`]'s reason from `git status --porcelain -z --ignored=matching`.
+fn unclean_in(status: &str) -> Option<String> {
+    // -z leaves paths unquoted. Rename entries carry a second path, but any
+    // change returns before that matters.
     for entry in status.split('\0').filter(|e| !e.is_empty()) {
         let Some(ignored) = entry.strip_prefix("!! ") else {
-            return Ok(Some("uncommitted or untracked changes".into()));
+            return Some("uncommitted or untracked changes".into());
         };
         if !in_build_dir(ignored) {
-            return Ok(Some(format!("ignored file {ignored}")));
+            return Some(format!("ignored file {ignored}"));
         }
     }
-    Ok(None)
+    None
 }
 
 /// `entry` is a path git reports, with a trailing `/` for a directory.
@@ -1009,6 +1509,18 @@ fn sparse_cone<'a>(
 /// Turns off the hooks in the shared `.git`, which a lead can write.
 const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
+/// Keeps git out of a member's submodules, whose config the member writes. A
+/// status still needs `--ignore-submodules=all`: `.gitmodules` can override
+/// `diff.ignoreSubmodules`.
+const NO_SUBMODULES: [&str; 6] = [
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "fetch.recurseSubmodules=false",
+    "-c",
+    "diff.ignoreSubmodules=all",
+];
+
 /// `rev` as a full commit sha when, after a fetch, it is on one of the
 /// branches origin lists; `None` when it names no commit there. Prunes no
 /// ref, so a branch gone from origin keeps its tracking ref.
@@ -1178,15 +1690,22 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
     })
 }
 
-/// Removes the worktree at `path`, with whatever it holds.
+/// Removes the clone or linked worktree at `path`, with whatever it holds.
 pub fn remove_worktree(repo: &Path, path: &Path) -> Result<()> {
+    if is_clone(repo, path)? {
+        return remove_clone(path);
+    }
     let path_str = path.to_str().context("worktree path is not UTF-8")?;
     git(repo, &["worktree", "remove", "--force", path_str])?;
     Ok(())
 }
 
-/// Removes the worktree at `path`, then local `branch`, which it had checked out.
+/// Removes the worktree at `path`, then local `branch`, which it had checked
+/// out; a clone holds its own branches, so goes with them.
 pub fn remove_worktree_and_branch(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    if is_clone(repo, path)? {
+        return remove_clone(path);
+    }
     let head = git(
         repo,
         &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
@@ -1210,6 +1729,8 @@ fn is_worktree(repo: &Path, path: &Path) -> Result<bool> {
         .any(|p| Path::new(p).canonicalize().is_ok_and(|p| p == wanted)))
 }
 
+/// The tree checked out on `branch`: the main checkout or a linked worktree
+/// git lists, else a clone at `branch`'s [`worktree_path`].
 fn find_worktree(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
     let list = git(repo, &["worktree", "list", "--porcelain"])?;
     let wanted = format!("branch refs/heads/{branch}");
@@ -1220,6 +1741,10 @@ fn find_worktree(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
         } else if line == wanted {
             return Ok(current);
         }
+    }
+    let path = worktree_path(repo, branch);
+    if is_clone(repo, &path)? && clone_branch(&path)?.as_deref() == Some(branch) {
+        return Ok(Some(path));
     }
     Ok(None)
 }
@@ -1416,8 +1941,19 @@ impl std::error::Error for TimedOut {}
 /// helpers after `timeout`.
 fn remote_git_within(repo: &Path, args: &[&str], timeout: Duration) -> Result<String> {
     let mut command = git_command(repo, repo)?;
+    command.args(args);
+    run_remote(repo, command, args, timeout)
+}
+
+/// Runs `command`, git with `args` reaching origin as `repo` would, under
+/// [`remote_git_within`]'s rules.
+fn run_remote(
+    repo: &Path,
+    mut command: Command,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String> {
     command
-        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         // Untranslated, so the messages matched on below read the same everywhere.
         .env("LC_ALL", "C");
@@ -1727,11 +2263,27 @@ pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String> {
     git_at(repo, repo, args)
 }
 
+/// [`git`] that can also read the commits in each of `objects`, a clone's
+/// object dir, without running git in the clone.
+fn git_seeing(repo: &Path, objects: &[PathBuf], args: &[&str]) -> Result<String> {
+    let mut command = git_command(repo, repo)?;
+    if !objects.is_empty() {
+        let joined = std::env::join_paths(objects).context("a clone's path holds a ':'")?;
+        command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", joined);
+    }
+    command.args(args);
+    output(command, args)
+}
+
 fn git_at(repo: &Path, dir: &Path, args: &[&str]) -> Result<String> {
-    let out = git_command(repo, dir)?
-        .args(args)
-        .output()
-        .context("run git")?;
+    let mut command = git_command(repo, dir)?;
+    command.args(args);
+    output(command, args)
+}
+
+/// `command`'s stdout, failing with git's stderr.
+fn output(mut command: Command, args: &[&str]) -> Result<String> {
+    let out = command.output().context("run git")?;
     if !out.status.success() {
         bail!(
             "git {}: {}",
@@ -1862,6 +2414,33 @@ pub mod testing {
         );
         std::fs::remove_dir_all(full).unwrap();
         repo
+    }
+
+    /// A linked worktree of `repo` on `branch` at its spawn path, as members
+    /// got before each had its own clone.
+    pub fn linked_worktree(repo: &Path, branch: &str) -> PathBuf {
+        let wt = super::worktree_path(repo, branch);
+        run(repo, &["fetch", "--quiet"]);
+        let remote = format!("origin/{branch}");
+        let on_origin = git(repo, &["rev-parse", "--verify", "--quiet", &remote]).is_ok();
+        let (track, start) = match on_origin {
+            true => ("--track", remote.as_str()),
+            false => ("--no-track", "origin/main"),
+        };
+        run(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                track,
+                "-b",
+                branch,
+                path(&wt),
+                start,
+            ],
+        );
+        wt
     }
 
     fn path(p: &Path) -> &str {
@@ -2027,6 +2606,284 @@ mod tests {
     }
 
     #[test]
+    fn a_members_tree_is_its_own_clone_of_origin_not_a_worktree_of_the_main_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+
+        let wt = ensure_worktree(&repo, "feat/new").unwrap();
+
+        assert!(
+            wt.join(".git").is_dir(),
+            "{} has no .git of its own",
+            wt.display()
+        );
+        let origin = git(&wt, &["config", "--get", "remote.origin.url"]).unwrap();
+        assert_eq!(
+            origin.trim(),
+            root.path().join("origin.git").to_str().unwrap()
+        );
+        assert!(!worktree_list(&repo).contains("feat/new"));
+        assert!(!has_branch(&repo, "feat/new"));
+        let alternates = wt.join(".git/objects/info/alternates");
+        assert!(
+            !alternates.exists(),
+            "the clone still borrows the main checkout's objects"
+        );
+    }
+
+    #[test]
+    fn a_herd_whose_repo_is_a_linked_worktree_still_gets_a_clone() {
+        let root = tempfile::tempdir().unwrap();
+        let main = repo_with_origin(root.path());
+        let linked = root.path().join("linked/linked");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "side",
+                linked.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let wt = ensure_worktree(&linked, "feat/new").unwrap();
+
+        assert!(wt.join(".git").is_dir());
+        assert_eq!(current_branch(&wt), "feat/new");
+    }
+
+    #[test]
+    fn a_clone_at_the_branchs_path_is_found_and_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/new").unwrap();
+        commit(&wt, "work");
+
+        assert_eq!(planned_worktree(&repo, "feat/new").unwrap(), wt);
+        assert_eq!(ensure_worktree(&repo, "feat/new").unwrap(), wt);
+        assert_eq!(
+            git(&wt, &["log", "-1", "--format=%s"]).unwrap().trim(),
+            "work"
+        );
+    }
+
+    #[test]
+    fn an_unmarked_clone_at_the_branchs_path_is_not_taken_for_a_members() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = worktree_path(&repo, "feature/existing");
+        let origin = root.path().join("origin.git");
+        git_in(
+            root.path(),
+            &[
+                "clone",
+                "--quiet",
+                "-b",
+                "feature/existing",
+                path_str(&origin),
+                path_str(&wt),
+            ],
+        );
+
+        assert_eq!(find_worktree(&repo, "feature/existing").unwrap(), None);
+        assert!(ensure_worktree(&repo, "feature/existing").is_err());
+        let removal = remove_if_merged(&repo, &wt).unwrap();
+        assert!(matches!(removal, Removal::Kept(_)), "{removal:?}");
+        assert!(wt.join(".git").is_dir());
+    }
+
+    #[test]
+    fn a_marked_clone_of_another_origin_is_not_taken_for_a_members() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/new").unwrap();
+        git_in(&wt, &["remote", "set-url", "origin", "/somewhere/else.git"]);
+
+        assert_eq!(find_worktree(&repo, "feat/new").unwrap(), None);
+        let removal = remove_if_merged(&repo, &wt).unwrap();
+        assert!(matches!(removal, Removal::Kept(_)), "{removal:?}");
+        assert!(wt.join(".git").is_dir());
+    }
+
+    #[test]
+    fn a_squash_merged_clone_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        commit_file(&wt, "f", "one\n");
+        push_head(&wt, "feat/x");
+        land_on_origin(root.path(), "feat/x", "--squash");
+
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_clone_with_an_unpushed_commit_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        commit_file(&wt, "f", "one\n");
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x has commits not pushed to origin".into())
+        );
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_clone_whose_other_branch_is_unpushed_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        git_in(&wt, &["checkout", "--quiet", "-b", "side"]);
+        commit_file(&wt, "f", "one\n");
+        git_in(&wt, &["checkout", "--quiet", "feat/x"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("side has commits not pushed to origin".into())
+        );
+    }
+
+    #[test]
+    fn a_clone_mid_rebase_or_dirty_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        std::fs::create_dir(wt.join(".git/rebase-merge")).unwrap();
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("rebase in progress".into())
+        );
+        std::fs::remove_dir(wt.join(".git/rebase-merge")).unwrap();
+        std::fs::write(wt.join("scratch"), "x").unwrap();
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("uncommitted or untracked changes".into())
+        );
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_clone_holding_a_stash_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        std::fs::write(wt.join("notes"), "work in progress").unwrap();
+        git_in(&wt, &["stash", "--quiet", "--include-untracked"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("a stash".into())
+        );
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_detached_clone_on_an_unpushed_commit_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
+        commit(&wt, "detached work no branch holds");
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("its detached HEAD has commits not pushed to origin".into())
+        );
+    }
+
+    #[test]
+    fn a_clone_tagging_an_unpushed_commit_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
+        commit(&wt, "tagged");
+        git_in(&wt, &["tag", "-a", "-m", "mine", "v1"]);
+        git_in(&wt, &["checkout", "--quiet", "feat/x"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("refs/tags/v1 is on commits not pushed to origin".into())
+        );
+    }
+
+    #[test]
+    fn a_clone_gets_the_main_checkouts_ssh_identity_and_upstream() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        git_in(&repo, &["config", "core.sshCommand", "ssh -i /keys/work"]);
+        git_in(&repo, &["config", "user.email", "work@example.com"]);
+        git_in(
+            &repo,
+            &[
+                "branch",
+                "--quiet",
+                "feature/existing",
+                "origin/feature/existing",
+            ],
+        );
+
+        let wt = ensure_worktree(&repo, "feature/existing").unwrap();
+
+        let get = |key: &str| {
+            git(&wt, &["config", "--get", key])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        assert_eq!(get("core.sshCommand"), "ssh -i /keys/work");
+        assert_eq!(get("user.email"), "work@example.com");
+        assert_eq!(upstream(&wt).as_deref(), Some("origin/feature/existing"));
+    }
+
+    #[test]
+    fn a_clone_that_moved_since_it_was_planned_is_not_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let nobody = |_: &Path| None;
+        let Plan::Clear(clearing) =
+            plan_clear(&repo, Some(&wt), Some("feat/x"), Fate::Drop, &nobody).unwrap()
+        else {
+            panic!("expected a clear plan");
+        };
+        commit(&wt, "after the plan");
+
+        let err = clearing.remove_local().unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("since it was checked"),
+            "{err:#}"
+        );
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_held_config_lock_in_one_clone_blocks_no_config_write_elsewhere() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let held = ensure_worktree(&repo, "feat/a").unwrap();
+        let other = ensure_worktree(&repo, "feat/b").unwrap();
+        std::fs::write(held.join(".git/config.lock"), "").unwrap();
+
+        git(&repo, &["config", "--local", "loopherd.test", "main"]).unwrap();
+        git(&other, &["config", "--local", "loopherd.test", "other"]).unwrap();
+
+        let blocked = git(&held, &["config", "--local", "loopherd.test", "held"]).unwrap_err();
+        assert!(
+            format!("{blocked:#}").contains("could not lock config file"),
+            "{blocked:#}"
+        );
+    }
+
+    #[test]
     fn creates_a_new_branch_from_origins_default_branch() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -2043,6 +2900,15 @@ mod tests {
     /// as a relayed answer lands. Returns the worktree and the answer's commit.
     fn kept_behind_origin(root: &Path, repo: &Path) -> (PathBuf, String) {
         let wt = ensure_worktree(repo, "feat/x").unwrap();
+        behind_origin(root, wt)
+    }
+
+    /// [`kept_behind_origin`] in a linked worktree, as members got before clones.
+    fn kept_linked_behind_origin(root: &Path, repo: &Path) -> (PathBuf, String) {
+        behind_origin(root, linked_worktree(repo, "feat/x"))
+    }
+
+    fn behind_origin(root: &Path, wt: PathBuf) -> (PathBuf, String) {
         commit_file(&wt, "batch", "questions");
         push_head(&wt, "feat/x");
         let relay = root.join("relay-clone");
@@ -2080,12 +2946,88 @@ mod tests {
     fn a_kept_branch_without_its_worktree_catches_up_with_origin() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let (kept, answer) = kept_behind_origin(root.path(), &repo);
+        let (kept, answer) = kept_linked_behind_origin(root.path(), &repo);
         git_in(&repo, &["worktree", "remove", path_str(&kept)]);
 
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
 
         assert_eq!(head(&wt), answer);
+    }
+
+    #[test]
+    fn catching_up_runs_none_of_a_kept_clones_own_hooks() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, answer) = kept_behind_origin(root.path(), &repo);
+        let ran = root.path().join("hook-ran");
+        crate::test_fakes::executable(
+            &kept.join(".git/hooks/post-merge"),
+            format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
+        );
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert_eq!(head(&wt), answer);
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn catching_up_leaves_a_kept_clone_whose_commondir_points_elsewhere() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let ours = head(&kept);
+        let evil = root.path().join("evil");
+        copy_dir(&kept.join(".git"), &evil);
+        let ran = root.path().join("smudge-ran");
+        std::fs::write(evil.join("info/attributes"), "* filter=x\n").unwrap();
+        git_in(
+            root.path(),
+            &[
+                "config",
+                "--file",
+                path_str(&evil.join("config")),
+                "filter.x.smudge",
+                &format!("touch '{}'; cat", ran.display()),
+            ],
+        );
+        std::fs::write(kept.join(".git/commondir"), format!("{}\n", evil.display())).unwrap();
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert!(!ran.exists());
+        assert_eq!(head(&wt), ours);
+    }
+
+    #[test]
+    fn catching_up_runs_no_filter_a_planted_gitlinks_own_config_sets() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let ours = head(&kept);
+        let sub = kept.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        git_in(&sub, &["init", "--quiet"]);
+        std::fs::write(sub.join(".gitattributes"), "* filter=x\n").unwrap();
+        std::fs::write(sub.join("f"), "one").unwrap();
+        git_in(&sub, &["add", "-A"]);
+        commit(&sub, "nested");
+        let ran = root.path().join("clean-ran");
+        git_in(
+            &sub,
+            &[
+                "config",
+                "filter.x.clean",
+                &format!("touch '{}'; cat", ran.display()),
+            ],
+        );
+        git_in(&kept, &["add", "sub"]);
+        std::fs::write(sub.join("f"), "two").unwrap();
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert!(!ran.exists());
+        assert_eq!(head(&wt), ours);
     }
 
     #[test]
@@ -2122,7 +3064,7 @@ mod tests {
     fn catching_up_runs_no_hook_a_kept_worktrees_git_file_points_at() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let (kept, _) = kept_linked_behind_origin(root.path(), &repo);
         git_in(&repo, &["fetch", "--quiet", "origin"]);
         let evil = root.path().join("evil");
         copy_dir(&repo.join(".git"), &evil);
@@ -2173,8 +3115,8 @@ mod tests {
         let repo = repo_with_origin(root.path());
         let (kept, _) = kept_behind_origin(root.path(), &repo);
         let before = head(&kept);
-        let gone = root.path().join("gone.git");
-        git_in(&repo, &["remote", "set-url", "origin", path_str(&gone)]);
+        let origin = root.path().join("origin.git");
+        std::fs::rename(&origin, root.path().join("gone.git")).unwrap();
 
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
 
@@ -2233,10 +3175,34 @@ mod tests {
     }
 
     #[test]
-    fn clearing_a_branch_with_nothing_new_removes_it_and_its_worktree() {
+    fn clearing_a_branch_with_nothing_new_removes_its_clone() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let start = head(&wt);
+
+        let cleared = clear(&repo, None, Fate::Clear);
+
+        assert_eq!(
+            cleared,
+            Plan::Clear(Clearing {
+                repo: repo.clone(),
+                branch: Some("feat/x".into()),
+                worktrees: vec![(wt.clone(), start.clone())],
+                head: None,
+                remote: None,
+                dropped: 0,
+                base: "origin/main".into(),
+            })
+        );
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn clearing_a_branch_with_nothing_new_removes_it_and_its_linked_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = linked_worktree(&repo, "feat/x");
         let start = head(&wt);
 
         let cleared = clear(&repo, None, Fate::Clear);
@@ -2274,7 +3240,7 @@ mod tests {
             }
         );
         assert!(wt.exists());
-        assert!(has_branch(&repo, "feat/x"));
+        assert!(has_branch(&wt, "feat/x"));
 
         let dropped = clear(&repo, None, Fate::Drop);
 
@@ -2282,7 +3248,7 @@ mod tests {
             matches!(dropped, Plan::Clear(Clearing { dropped: 1, .. })),
             "{dropped:?}"
         );
-        assert!(!has_branch(&repo, "feat/x"));
+        assert!(!has_branch(&wt, "feat/x"));
     }
 
     #[test]
@@ -2299,7 +3265,7 @@ mod tests {
             }
         );
         assert!(wt.exists());
-        assert!(has_branch(&repo, "feat/x"));
+        assert!(has_branch(&wt, "feat/x"));
     }
 
     #[test]
@@ -2319,7 +3285,7 @@ mod tests {
             ))
         );
         assert!(wt.join("notes").exists());
-        assert!(has_branch(&repo, "feat/x"));
+        assert!(has_branch(&wt, "feat/x"));
     }
 
     #[test]
@@ -2364,7 +3330,7 @@ mod tests {
         let repo = repo_with_origin(root.path());
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
         git_in(&wt, &["checkout", "--quiet", "--detach"]);
-        git_in(&repo, &["branch", "--quiet", "-D", "feat/x"]);
+        git_in(&wt, &["branch", "--quiet", "-D", "feat/x"]);
 
         let cleared = clear(&repo, Some(&wt), Fate::Clear);
 
@@ -2732,7 +3698,7 @@ mod tests {
     fn clearing_a_branch_whose_worktree_dir_is_gone_removes_its_record_and_the_branch() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         std::fs::remove_dir_all(&wt).unwrap();
 
         let cleared = clear(&repo, Some(&wt), Fate::Clear);
@@ -2755,8 +3721,8 @@ mod tests {
         commit_file(&wt, "f", "pushed");
         push_head(&wt, "feat/x");
         let pushed = head(&wt);
-        git_in(repo, &["worktree", "remove", path_str(&wt)]);
-        git_in(repo, &["branch", "--quiet", "-D", "feat/x"]);
+        std::fs::remove_dir_all(&wt).unwrap();
+        git_in(repo, &["fetch", "--quiet"]);
         assert!(on_origin(root, "feat/x"));
         pushed
     }
@@ -2901,7 +3867,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
         let recorded = ensure_detached_worktree(&repo, "old").unwrap();
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         git_in(
             &repo,
             &["worktree", "lock", "--reason", "on a stick", path_str(&wt)],
@@ -3038,7 +4004,7 @@ mod tests {
             assert_eq!(
                 clear(&repo, Some(&leftover), fate),
                 Plan::Taken(format!(
-                    "{} is in the way and isn't a worktree of {}",
+                    "{} is in the way and isn't a clone or worktree of {}",
                     leftover.display(),
                     repo.display()
                 ))
@@ -3871,7 +4837,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
         git(&repo, &["sparse-checkout", "init", "--cone"]).unwrap();
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         let Plan::Clear(clearing) =
             plan_clear(&repo, Some(&wt), Some("feat/x"), Fate::Clear, &nobody).unwrap()
         else {
@@ -3900,7 +4866,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
         git(&repo, &["sparse-checkout", "init", "--cone"]).unwrap();
-        ensure_worktree(&repo, "feat/x").unwrap();
+        linked_worktree(&repo, "feat/x");
         let worktrees = repo.join(".git/worktrees");
         std::fs::set_permissions(&worktrees, std::fs::Permissions::from_mode(0o100)).unwrap();
 
@@ -3959,7 +4925,7 @@ mod tests {
     fn a_repo_that_reads_config_worktree_files_gets_no_git_run_in_it() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         git(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
         let ran = root.path().join("ran");
         let fsmonitor = format!("core.fsmonitor = touch {}; false\n", ran.display());
@@ -3981,7 +4947,7 @@ mod tests {
     fn pinned_git_reads_each_admin_dir_once_however_the_repo_or_gitdir_is_spelled() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         git(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
         let below_root = |p: &Path| p.strip_prefix(root.path()).unwrap().to_path_buf();
         let up = "../".repeat(below_root(&wt).components().count());
@@ -4015,7 +4981,7 @@ mod tests {
     fn a_checkout_whose_git_dir_lies_outside_the_common_dir_has_its_own_config_checked() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         git(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
         let redirected = root.path().join("gd");
         std::fs::create_dir(&redirected).unwrap();
@@ -4039,7 +5005,7 @@ mod tests {
     fn repo_root_from_a_linked_worktree_is_the_main_checkout() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/new").unwrap();
+        let wt = linked_worktree(&repo, "feat/new");
         assert_eq!(repo_root(&wt).unwrap(), repo.canonicalize().unwrap());
     }
 
@@ -4073,7 +5039,7 @@ mod tests {
     /// A worktree on `feat/x` with two commits to `f`, pushed and landed on
     /// origin's `main` by `how`.
     fn landed(root: &Path, repo: &Path, how: &str) -> PathBuf {
-        let wt = ensure_worktree(repo, "feat/x").unwrap();
+        let wt = linked_worktree(repo, "feat/x");
         commit_file(&wt, "f", "one\n");
         commit_file(&wt, "f", "one\ntwo\n");
         push_head(&wt, "feat/x");
@@ -4165,7 +5131,7 @@ mod tests {
         commit_file(&seed, "p", "1\n2\n3\n4\n5\n6\n7\n8\n");
         push_head(&seed, "feat/p");
         land_on_origin(root.path(), "feat/p", "--ff-only");
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         commit_file(&wt, "p", "1\n2\n3\n4\n5\n6\n7\n8\nheadwork\n");
         let next = ensure_worktree(&repo, "feat/next").unwrap();
         git_in(&next, &["mv", "p", "q"]);
@@ -4228,7 +5194,7 @@ mod tests {
         commit(&seed, "seed");
         push_head(&seed, "feat/seed");
         land_on_origin(root.path(), "feat/seed", "--ff-only");
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         commit_file(&wt, "src/conf", "1\nheadwork\n3\n4\n5\n");
         let next = ensure_worktree(&repo, "feat/next").unwrap();
         git_in(&next, &["mv", "a", "b"]);
@@ -4269,7 +5235,7 @@ mod tests {
         }
         push_head(&seed, "feat/seed");
         land_on_origin(root.path(), "feat/seed", "--ff-only");
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         commit_file(&wt, "a/new", "one\n");
         push_head(&wt, "feat/x");
         land_on_origin(root.path(), "feat/x", "--squash");
@@ -4294,7 +5260,7 @@ mod tests {
     fn a_worktree_that_rewrote_a_binary_file_after_its_squash_is_kept() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         commit_file(&wt, "b", "\0one\n");
         push_head(&wt, "feat/x");
         land_on_origin(root.path(), "feat/x", "--squash");
@@ -4311,7 +5277,7 @@ mod tests {
     fn a_squash_merged_worktree_changing_more_paths_than_argv_holds_is_removed() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         let blob = git(&wt, &["hash-object", "-w", "--stdin"]).unwrap();
         let index: String = (0..25_000)
             .map(|n| format!("100644 blob {}\td/{n:0>100}\n", blob.trim()))
@@ -4419,7 +5385,7 @@ mod tests {
     fn a_worktree_with_no_history_in_common_with_main_is_kept() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = linked_worktree(&repo, "feat/x");
         git_in(&wt, &["checkout", "--quiet", "--orphan", "feat/x2"]);
         commit_file(&wt, "f", "unrelated\n");
 
@@ -4504,7 +5470,7 @@ mod tests {
     fn remove_keeps_a_branch_that_moved_after_its_head_was_checked() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/new").unwrap();
+        let wt = linked_worktree(&repo, "feat/new");
         commit(&wt, "work");
         push_head(&wt, "feat/new");
         merge_on_origin(root.path(), "feat/new");

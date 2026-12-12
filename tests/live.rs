@@ -2605,6 +2605,19 @@ fn feed_fills_a_slot_then_reaps_the_member_once_its_done_check_passes() {
     );
 }
 
+/// `dir`'s entry in the `projects` of the `.claude.json` Claude reads.
+fn trust_entry(dir: &Path) -> serde_json::Value {
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(
+            || PathBuf::from(std::env::var("HOME").unwrap()),
+            PathBuf::from,
+        );
+    let text = std::fs::read_to_string(config_dir.join(".claude.json")).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+    config["projects"][dir.to_str().unwrap()].clone()
+}
+
 fn branch_exists(repo: &Path, branch: &str) -> bool {
     Command::new("git")
         .arg("-C")
@@ -2670,25 +2683,28 @@ fn feed_a_branch_member(kind: &str) -> BranchMember {
     let wt = root.path().join(format!("proj/worktrees/feat-{name}"));
     let cleanup = CloseTab(name.clone());
 
-    // A fresh repo stops Claude at its trust dialog; the tab and worktree are what matter.
+    // A trusted clone reaches the prompt; a trust dialog would leave it blocked, exiting 3.
     let out = feed_with(
         state.path(),
         config.path(),
-        &[&herd, "--ready-timeout", "5"],
+        &[&herd, "--ready-timeout", "60"],
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        matches!(out.status.code(), Some(0 | 3)),
+    assert_eq!(
+        out.status.code(),
+        Some(0),
         "{stdout}{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(stdout.starts_with(&format!("added {name}\n")), "{stdout}");
+    assert_eq!(trust_entry(&wt)["hasTrustDialogAccepted"], true);
     let tab = herdr_ok(&["agent", "get", &name])["result"]["agent"]["tab_id"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(wt.is_dir());
-    assert!(branch_exists(&repo, &branch));
+    assert!(branch_exists(&wt, &branch));
+    assert!(!branch_exists(&repo, &branch));
 
     BranchMember {
         state,
@@ -2746,6 +2762,7 @@ fn feed_reaps_a_member_and_removes_its_clean_merged_worktree_and_branch() {
     assert!(!m.wt.exists());
     assert!(!branch_exists(&m.repo, &m.branch));
     assert!(m.repo.join(".git").is_dir());
+    assert!(trust_entry(&m.wt).is_null());
 }
 
 #[test]
@@ -2779,7 +2796,19 @@ fn feed_reaps_a_member_but_keeps_its_dirty_worktree_and_says_why() {
     );
     assert_eq!(ledger_entry(m.state.path(), &m.name)["retired"], true);
     assert!(m.wt.join("scratch.txt").is_file());
-    assert!(branch_exists(&m.repo, &m.branch));
+    assert!(branch_exists(&m.wt, &m.branch));
+    assert_eq!(trust_entry(&m.wt)["hasTrustDialogAccepted"], true);
+
+    // Once kept work is cleared, a close removes the clone and its trust.
+    std::fs::remove_file(m.wt.join("scratch.txt")).unwrap();
+    let out = retire_close(m.state.path(), m.config.path(), &m.name);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!m.wt.exists());
+    assert!(trust_entry(&m.wt).is_null());
 }
 
 /// Closes a tab by id when dropped.

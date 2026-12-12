@@ -13,6 +13,7 @@ use crate::report::{Body, Entry, Mailboxes};
 use crate::sandbox::{self, Probe};
 use crate::spawn::{Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, spawn};
 use crate::template::Template;
+use crate::trust::Trust;
 use crate::worktree::{remove_worktree, worktree_path};
 
 pub struct LeadRequest {
@@ -71,7 +72,13 @@ pub fn lead(
         Err(e) => return Err(e.context("sandbox")),
     };
     spawn_req.claude_args.extend(launch.args());
-    let spawned = match spawn(herdr, ledger, &spawn_req, inherited_workspace) {
+    let spawned = match spawn(
+        herdr,
+        ledger,
+        &spawn_req,
+        inherited_workspace,
+        Some(&Trust::of(paths)),
+    ) {
         Ok(spawned) => spawned,
         Err(e) => {
             let new = Created {
@@ -405,6 +412,7 @@ mod tests {
                 definitions_dir: self.root.join("config/herds"),
                 config: self.root.join("config"),
                 home: PathBuf::from("/home/me"),
+                claude_json: self.root.join("state").join("claude.json"),
                 state: self.root.join("state"),
                 paused: self.root.join("state/paused"),
             }

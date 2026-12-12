@@ -19,8 +19,10 @@ for yourself. The herds run themselves in between.
 
 ![loopherd view of a herd with all 5 slots full: the lead and three members done, two members working, the selected member's detail panel with its PR report, the latest events, and the key row](docs/images/loopherd-view.png)
 
-- **Templates**: declare once how to spawn a member (repo, worktree, prompt),
-  then `loopherd add <herd> <template> <params…>`.
+- **Templates**: declare once how to spawn a member (repo, branch, prompt),
+  then `loopherd add <herd> <template> <params…>`. Each worker gets its own
+  clone of the repo, trusted in Claude Code so it starts without the trust
+  dialog.
 - **Queues**: `feed` fills a herd's free slots from a task source, such as
   a repo's `ready-for-agent` issues, and retires members whose work is done.
 - **Leads**: a lead member runs a herd's loop unattended, in Claude Code's

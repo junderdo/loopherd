@@ -63,6 +63,7 @@ mod template;
 #[cfg(test)]
 mod test_fakes;
 mod tool_hook;
+mod trust;
 mod tui;
 mod update;
 mod usage;
@@ -3250,7 +3251,17 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
     };
     let ledger = authority.ledger_mut();
     let inherited = inherited_workspace(ledger)?;
-    let spawned = spawn(&CliHerdr, ledger, &req, inherited.as_deref())?;
+    let trust = match &req.worktree {
+        Some(_) => Some(trust::Trust::of(&Paths::from_env()?)),
+        None => None,
+    };
+    let spawned = spawn(
+        &CliHerdr,
+        ledger,
+        &req,
+        inherited.as_deref(),
+        trust.as_ref(),
+    )?;
     let (message, code) = spawned.report(&req.name);
     println!("{message}");
     Ok(code)

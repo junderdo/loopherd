@@ -34,7 +34,7 @@ _Avoid_: proxy, daemon
 
 **Member**:
 An agent session that loopherd started and tracks, each with its own terminal
-pane, worktree and branch. A member is a worker, a lead or an attended
+pane, tree and branch. A member is a worker, a lead or an attended
 member. It usually belongs to a herd but doesn't have to.
 _Avoid_: agent (too broad)
 
@@ -70,6 +70,12 @@ any issue tracker can serve as one.
 **Task**:
 One piece of work from a queue, such as an issue or card.
 _Avoid_: job, ticket
+
+**Clone**:
+A worker's tree: its own clone of the herd's repo, marked as loopherd's and
+trusted in Claude Code until it is removed. A lead's tree, and a worker's from
+before clones, is a linked worktree of the main checkout.
+_Avoid_: worktree (for a worker's tree)
 
 **Wayfinding**:
 Work that settles direction rather than building something: research, a
@@ -150,8 +156,8 @@ Giving a member that has handed off a fresh session in the same pane, worktree
 and branch, starting from its handoff.
 
 **Retire**:
-Marking a member finished. Closing it as well removes its pane, worktree and
-branch once its work is merged.
+Marking a member finished. Closing it as well removes its pane and its clone
+or worktree and branch once its work is merged.
 
 **Revive**:
 Bringing members back after herdr itself restarts.

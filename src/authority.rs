@@ -2202,6 +2202,8 @@ fn c() {}
         ("herd.rs", "locks_dir"),
         // A test's `Paths`, under a temp dir.
         ("herd.rs", "under"),
+        // The clones this host's `.claude.json` was told to trust.
+        ("trust.rs", "of"),
         ("herd.rs", "locks"),
     ];
 

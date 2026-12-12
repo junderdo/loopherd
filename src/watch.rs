@@ -4580,6 +4580,7 @@ mod tests {
                 definitions_dir: config.path().join("herds"),
                 config: config.path().to_path_buf(),
                 home: PathBuf::from("/home/me"),
+                claude_json: config.path().join("claude.json"),
                 state: config.path().to_path_buf(),
                 paused: config.path().join("paused"),
             };

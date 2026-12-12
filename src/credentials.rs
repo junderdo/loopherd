@@ -279,6 +279,15 @@ pub fn git_credential_helpers(home: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// The `.claude.json` Claude Code reads: in `CLAUDE_CONFIG_DIR` when `env`
+/// sets it, else in `home`.
+pub fn claude_json(home: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    env("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| home.to_path_buf(), PathBuf::from)
+        .join(".claude.json")
+}
+
 /// Where gh, git, ssh and the other tools that hold a GitHub token keep the
 /// human's credentials, each with whether it's a directory: their default
 /// places, those `env` moves them to, and the files `store` helpers name.
@@ -660,6 +669,21 @@ mod tests {
     }
 
     #[test]
+    fn claudes_config_is_in_its_config_dir_when_set_else_home() {
+        let home = Path::new("/home/me");
+        let moved = |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| "/elsewhere/claude".into());
+
+        assert_eq!(
+            claude_json(home, &moved),
+            Path::new("/elsewhere/claude/.claude.json")
+        );
+        assert_eq!(
+            claude_json(home, &|_| None),
+            Path::new("/home/me/.claude.json")
+        );
+    }
+
+    #[test]
     fn the_files_store_helpers_name_are_the_humans_credentials() {
         let home = Path::new("/home/me");
         let helpers = "\
@@ -765,6 +789,7 @@ git-credential-store --file=/srv/bare-store-gets-credential-prefixed
             definitions_dir: root.join("config/herds"),
             config: root.join("config"),
             home: PathBuf::from("/home/me"),
+            claude_json: root.join("claude.json"),
             state: root.to_path_buf(),
             paused: root.join("paused"),
         };
@@ -900,6 +925,7 @@ server:/share /mnt/nfs 9p rw,aname=other 0 0
             definitions_dir: dir.path().join("config/herds"),
             config: dir.path().join("config"),
             home: dir.path().to_path_buf(),
+            claude_json: dir.path().join("claude.json"),
             state: dir.path().to_path_buf(),
             paused: dir.path().join("paused"),
         };
