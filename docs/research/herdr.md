@@ -338,8 +338,12 @@ hook runs, so it starts at or after the server; this held with no client
 attached. A pane with a resumable agent session is different: in
 `src/persist/restore.rs` `restore_tab` it gets a pending resume plan and no
 runtime, and its shell starts later from `src/app/agent_resume.rs`
-`start_pending_agent_resume`. So at hook time such a pane may have no
-`shell_pid` yet. It counts toward neither case.
+`start_pending_agent_resume`, which runs only once a client attaches
+(`pending_agent_resume_candidates` needs a terminal area). Until then
+`agent list` shows its agent, session included, but `pane process-info` and
+`pane read` answer `pane_not_found` (no runtime; `src/app/api/panes.rs`),
+while `pane get` and `pane list` still show it (LH-898). It counts toward
+neither case.
 
 The rule: a pane shell that started before the server, or whose parent is
 not the server, means a handoff; a shell that started at or after the
