@@ -244,7 +244,8 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D235](decisions/D235.md) | Amends D207 and D188. Revive prompts no lead whose handoff is waiting (restart's own test, pause not read), alive or resumed, and names the `restart` step; `since_handoff` looks past a resumed `start` nothing follows; `resume` prints one step per case; D207's force checks stay as the fallback (LH-771). |
 | [D236](decisions/D236.md) | Amends D171. The submit check presses Enter only into a box holding the sent prompt (a prefix of it or a `[Pasted text` marker); anything else gets no Enter, and an empty box counts as taken only after it was seen holding the prompt. |
 | [D237](decisions/D237.md) | Amends D35, D104 and D107. Every member works in its own clone (`--reference <common dir> --dissociate`), which loopherd trusts in `~/.claude.json` before spawn (write, check, retry; not started if it won't hold) and untrusts on removal, only for paths it recorded; reap and feed sweep entries for gone clones, doctor warns of the rest (LH-323). |
-| [D238](decisions/D238.md) | Amends D118. Replacing the pre-D118 skill copy falls back from the `RENAME_EXCHANGE` swap to the two renames on any error, since a failed exchange changed nothing (LH-860). |
+| [D238](decisions/D238.md) | Amends D221. `revive.lock` stays in `locks()`; a `Locks` lock is held while one command runs, a revive's for minutes, and never expires while held, so a lease-based `Locks` renews rather than gives it a short TTL (LH-858). |
+| [D240](decisions/D240.md) | Amends D118. Replacing the pre-D118 skill copy falls back from the `RENAME_EXCHANGE` swap to the two renames on any error, since a failed exchange changed nothing (LH-860). |
 
 ## Emerging model
 
