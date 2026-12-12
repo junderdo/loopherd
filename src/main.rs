@@ -1441,6 +1441,7 @@ fn run_revive(
         terminate: process::terminate,
         signalable: process::signalable,
         backgrounded: background::backgrounded,
+        handoffs: authority.shared_handoffs(),
     };
     let revived = revive(
         &CliHerdr,

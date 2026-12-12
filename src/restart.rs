@@ -260,10 +260,15 @@ pub fn restart(
     ))
 }
 
-/// Why `name` can't be restarted without `--force` yet, if anything: it must
-/// have reported a handoff since its last start, stopped finished with nothing
-/// in flight since, and show idle or done in herdr.
-fn unfinished(mailboxes: &Mailboxes, name: &str, status: AgentStatus) -> Result<Option<String>> {
+/// Whether `name`'s handoff waits for a plain restart: its file is there and
+/// it stopped finished since reporting it. Neither herdr's status nor its herd's pause is read.
+pub fn handoff_waiting(mailboxes: &Mailboxes, handoffs: &dyn Handoffs, name: &str) -> Result<bool> {
+    Ok(handoffs.find(name).is_some() && not_handed_off(mailboxes, name)?.is_none())
+}
+
+/// Why `name` hasn't handed off cleanly: it must have reported a handoff
+/// since its last start, then stopped finished with nothing in flight.
+fn not_handed_off(mailboxes: &Mailboxes, name: &str) -> Result<Option<String>> {
     Ok(match mailboxes.since_handoff(name)? {
         SinceHandoff::None => Some(format!(
             "{name} hasn't handed off since it started (after a revive, check `loopherd reports --all {name}` for its handoff)"
@@ -275,11 +280,18 @@ fn unfinished(mailboxes: &Mailboxes, name: &str, status: AgentStatus) -> Result<
                 stop.describe()
             ))
         }
-        SinceHandoff::Stopped(_) if !matches!(status, AgentStatus::Idle | AgentStatus::Done) => {
-            Some(format!("{name} is {} in herdr", status.as_str()))
-        }
         SinceHandoff::Stopped(_) => None,
     })
+}
+
+/// Why `name` can't be restarted without `--force` yet, if anything: it must
+/// have handed off cleanly and show idle or done in herdr.
+fn unfinished(mailboxes: &Mailboxes, name: &str, status: AgentStatus) -> Result<Option<String>> {
+    if let Some(why) = not_handed_off(mailboxes, name)? {
+        return Ok(Some(why));
+    }
+    Ok((!matches!(status, AgentStatus::Idle | AgentStatus::Done))
+        .then(|| format!("{name} is {} in herdr", status.as_str())))
 }
 
 /// A restart that sent nothing, for a reason a waiter acts on.

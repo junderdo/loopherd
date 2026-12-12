@@ -407,6 +407,11 @@ impl EmbeddedAuthority {
         self.locks.clone()
     }
 
+    /// The handoffs, for a request that owns what it runs with.
+    pub fn shared_handoffs(&self) -> Arc<dyn Handoffs + Send> {
+        Arc::new(self.handoffs.clone())
+    }
+
     /// The watches' liveness locks, kept on this host beside the mailboxes.
     pub fn watch_locks(&self) -> WatchLocks {
         WatchLocks::in_dir(&crate::report::local::dir(self.local_paths().state))

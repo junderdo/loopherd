@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::authority::Locks;
+use crate::authority::{Handoffs, Locks};
 use crate::broker::{self, LockHeld, RestartBroker, StartBroker};
 use crate::herd::Paths;
 use crate::herdr::events::PaneNotFound;
@@ -17,6 +17,7 @@ use crate::ledger::{AgentRecord, Ledger};
 use crate::process::{Procs, is_herdr};
 use crate::prompt::ensure_submitted;
 use crate::report::{Body, Entry, Mailboxes};
+use crate::restart;
 use crate::sandbox::{self, Probe};
 use crate::subagent_view::{ShowsSubagentView, TEXT_REACHES_SUBAGENT, ensure_main_view};
 use crate::watch::WatchLocks;
@@ -72,6 +73,8 @@ pub struct ReviveRequest {
     pub signalable: fn() -> Result<()>,
     /// The short id of the background Claude Code session holding a session, if one runs.
     pub backgrounded: fn(&str) -> Option<String>,
+    /// The handoffs a lead's re-arm checks for one waiting; revive never moves them.
+    pub handoffs: std::sync::Arc<dyn Handoffs + Send>,
 }
 
 /// One line per entry, and whether any entry failed.
@@ -395,7 +398,9 @@ pub fn live_handoff(
 }
 
 /// Prompts a lead that is alive or just started, unless its watch is running,
-/// its session survived a live handoff, or its pane shows a subagent's view.
+/// its session survived a live handoff, its handoff is waiting for a restart,
+/// or its pane shows a subagent's view. A worker is never prompted, only
+/// named for a restart when its handoff is waiting.
 fn rearm_lead(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
@@ -419,10 +424,38 @@ fn rearm_lead(
     let Some(rearm) = outcome.rearm_mut() else {
         return warnings;
     };
+    let name = &record.name;
+    let handoff_waiting = |warnings: &mut Vec<String>| {
+        restart::handoff_waiting(&req.mailboxes, &*req.handoffs, name).unwrap_or_else(|error| {
+            warnings.push(format!(
+                "can't tell whether its handoff is waiting: {error:#}"
+            ));
+            false
+        })
+    };
     if !record.is_lead() {
+        if handoff_waiting(&mut warnings) {
+            *rearm = Rearm::HandoffWaiting {
+                lead: false,
+                would: req.dry_run,
+            };
+        }
         return warnings;
     }
-    let name = &record.name;
+    // Nothing is typed to a lead whose handoff waits, so a problem reaching it is only a warning.
+    let waiting_or =
+        |otherwise: Rearm, problem: String, warnings: &mut Vec<String>| match handoff_waiting(
+            warnings,
+        ) {
+            true => {
+                warnings.push(problem);
+                Rearm::HandoffWaiting {
+                    lead: true,
+                    would: req.dry_run,
+                }
+            }
+            false => otherwise,
+        };
     if let (true, Some(pane)) = (alive, pane) {
         // A dry run only looks: it doesn't wait.
         let by = if req.dry_run {
@@ -431,10 +464,12 @@ fn rearm_lead(
             ready_by
         };
         if let Err(error) = started_pane(herdr, req, pane, by) {
-            *rearm = match req.dry_run {
+            let problem = format!("{error:#}");
+            let otherwise = match req.dry_run {
                 true => Rearm::Unchecked(error),
                 false => Rearm::Failed(error),
             };
+            *rearm = waiting_or(otherwise, problem, &mut warnings);
             return warnings;
         }
     }
@@ -462,7 +497,7 @@ fn rearm_lead(
             // A probe of the lock, such as the shepherd's watch checking for stalls.
             Ok(Holder::Unnamed) => watching = running(),
             Ok(Holder::NotAWatch(pid)) => {
-                *rearm = Rearm::NotAWatch(pid);
+                *rearm = waiting_or(Rearm::NotAWatch(pid), not_a_watch(pid), &mut warnings);
                 return warnings;
             }
             Ok(Holder::Stale(pid)) if req.dry_run => match (req.signalable)() {
@@ -471,7 +506,9 @@ fn rearm_lead(
                     watching = Ok(false);
                 }
                 Err(error) => {
-                    *rearm = Rearm::WouldFail(error.context(cant_end(pid)));
+                    let error = error.context(cant_end(pid));
+                    let problem = format!("{error:#}");
+                    *rearm = waiting_or(Rearm::WouldFail(error), problem, &mut warnings);
                     return warnings;
                 }
             },
@@ -489,6 +526,10 @@ fn rearm_lead(
     }
     let then = match watching {
         Ok(true) => Rearm::WatchRunning,
+        Ok(false) if handoff_waiting(&mut warnings) => Rearm::HandoffWaiting {
+            lead: true,
+            would: req.dry_run,
+        },
         Ok(false) if stale.is_none() && handed_off(&mut warnings) => Rearm::HandedOff,
         Ok(false) => match pane.map(main_view).transpose() {
             Err(error) if error.is::<ShowsSubagentView>() => Rearm::SubagentView,
@@ -503,7 +544,10 @@ fn rearm_lead(
                 Err(error) => Rearm::Failed(error),
             },
         },
-        Err(error) => Rearm::Failed(error),
+        Err(error) => {
+            let problem = format!("its watch couldn't be checked: {error:#}");
+            waiting_or(Rearm::Failed(error), problem, &mut warnings)
+        }
     };
     *rearm = match stale {
         Some(pid) => Rearm::StaleWatch {
@@ -616,6 +660,10 @@ fn lock_holder(procs: &dyn Procs, locks: &WatchLocks, lead: &str) -> Option<u32>
     }
 }
 
+fn not_a_watch(pid: u32) -> String {
+    format!("its watch lock names pid {pid}, which isn't a loopherd watch, so revive left it alone")
+}
+
 fn cant_end(pid: u32) -> String {
     format!("can't end stale watch pid {pid}")
 }
@@ -674,6 +722,11 @@ enum Rearm {
     WatchRunning,
     /// Alive through a live handoff, so whatever re-arms its watch still runs.
     HandedOff,
+    /// Its handoff waits for a plain restart, which a re-arm prompt would spoil.
+    HandoffWaiting {
+        lead: bool,
+        would: bool,
+    },
     WouldSend,
     Sent,
     /// Text typed there would reach the subagent, not the lead.
@@ -701,6 +754,15 @@ impl Rearm {
             Rearm::HandedOff => {
                 " (not prompted: herdr handed off live, so its session kept running)".into()
             }
+            Rearm::HandoffWaiting { lead, would } => format!(
+                " ({name} handed off, so {}: loopherd restart {name}{})",
+                if *would {
+                    "would not prompt"
+                } else {
+                    "not prompted"
+                },
+                if *lead { " once its herd resumes" } else { "" }
+            ),
             Rearm::WouldSend => format!(" (would prompt: {REARM_PROMPT})"),
             Rearm::Sent => " (prompted to re-arm its watch)".into(),
             Rearm::SubagentView => format!(
@@ -714,10 +776,7 @@ impl Rearm {
                 format!(" (re-arm failed: {error:#}; run loopherd revive --name {name})")
             }
             Rearm::WouldFail(error) => format!(" (re-arm would fail: {error:#})"),
-            Rearm::NotAWatch(pid) => format!(
-                " (not prompted to re-arm: its watch lock names pid {pid}, \
-                 which isn't a loopherd watch, so revive left it alone)"
-            ),
+            Rearm::NotAWatch(pid) => format!(" (not prompted to re-arm: {})", not_a_watch(*pid)),
             Rearm::StaleWatch { pid, ended, then } => {
                 let did = if *ended { "ended" } else { "would end" };
                 let then = then.suffix(name);
@@ -1236,6 +1295,7 @@ mod tests {
             terminate: terminate_watch,
             signalable: || Ok(()),
             backgrounded: |_| None,
+            handoffs: std::sync::Arc::new(crate::handoff::FileHandoffs::new(&own_paths().state)),
         }
     }
 
@@ -2574,6 +2634,123 @@ mod tests {
         vec![(lead.into(), REARM_PROMPT.into())]
     }
 
+    /// `name` reported a handoff, wrote its file, then stopped finished.
+    fn hand_off(req: &ReviveRequest, name: &str, error: Option<&str>) {
+        let file = crate::handoff::path(&req.paths.state, name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "at step 3").unwrap();
+        let stop = crate::report::Stop {
+            background: crate::report::Tally::Known(Default::default()),
+            crons: crate::report::Tally::Known(0),
+            error: error.map(str::to_string),
+            session: None,
+            context: None,
+            limit: None,
+            window: None,
+        };
+        for body in [
+            Body::Handoff {
+                text: "at step 3".into(),
+            },
+            Body::Stop(stop),
+        ] {
+            req.mailboxes
+                .append(name, &Entry::new(SystemTime::now(), body))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_alive_lead_whose_handoff_is_waiting_is_not_prompted() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = request();
+        hand_off(&req, "lead-h", None);
+        let (out, code) = run(&herdr, &mut ledger, &req);
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p4 (lead-h handed off, so not prompted: \
+                 loopherd restart lead-h once its herd resumes)",
+                0
+            )
+        );
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_lead_revive_resumes_whose_handoff_is_waiting_is_not_prompted_and_keeps_it() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = request();
+        hand_off(&req, "lead-h", None);
+        // The start a file ledger writes when revive resumes it; the mem ledger writes none.
+        let resumed = Entry::new(SystemTime::now(), Body::Start { resumed: true });
+        req.mailboxes.append("lead-h", &resumed).unwrap();
+        let (out, code) = run(&herdr, &mut ledger, &req);
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "resumed lead-h w1:p1 (lead-h handed off, so not prompted: \
+                 loopherd restart lead-h once its herd resumes)",
+                0
+            )
+        );
+        assert!(herdr.prompts().is_empty());
+        let file = crate::handoff::path(&req.paths.state, "lead-h");
+        assert_eq!(fs::read_to_string(file).unwrap(), "at step 3");
+    }
+
+    #[test]
+    fn a_dry_run_would_not_prompt_a_lead_whose_handoff_is_waiting() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            dry_run: true,
+            ..request()
+        };
+        hand_off(&req, "lead-h", None);
+        let (out, _) = run(&herdr, &mut ledger, &req);
+        assert_eq!(
+            out,
+            "would resume lead-h in a new tab in workspace loopherd (lead-h handed off, so would not prompt: \
+             loopherd restart lead-h once its herd resumes)"
+        );
+    }
+
+    #[test]
+    fn a_lead_whose_stop_after_its_handoff_failed_is_prompted_as_before() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = request();
+        hand_off(&req, "lead-h", Some("overloaded"));
+        let (out, _) = run(&herdr, &mut ledger, &req);
+        assert_eq!(out, "alive lead-h w1:p4 (prompted to re-arm its watch)");
+        assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_worker_whose_handoff_is_waiting_is_named_for_a_restart() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([record("w", cwd.path())]);
+        let req = request();
+        hand_off(&req, "w", None);
+        let (out, code) = run(&herdr, &mut ledger, &req);
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "resumed w w1:p1 (w handed off, so not prompted: loopherd restart w)",
+                0
+            )
+        );
+        assert!(herdr.prompts().is_empty());
+    }
+
     #[test]
     fn an_alive_lead_with_no_watch_running_is_prompted_to_re_arm() {
         let cwd = tempfile::tempdir().unwrap();
@@ -3223,6 +3400,32 @@ mod tests {
             assert!(terminated().is_empty());
             assert!(herdr.prompts().is_empty());
         }
+    }
+
+    #[test]
+    fn a_lead_whose_handoff_is_waiting_is_named_for_a_restart_past_a_lock_held_by_another_process()
+    {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let req = ReviveRequest {
+            mailboxes: Mailboxes::at(state.path()),
+            ..request()
+        };
+        hand_off(&req, "lead-h", None);
+        let herdr = lead_herdr(Some(20));
+        let procs = lead_pane_with(4242, 1, &["sleep", "600"]);
+        let (out, code) = revive_lead(&herdr, &procs, state.path());
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "warning lead-h: its watch lock names pid 4242, which isn't a loopherd watch, \
+                 so revive left it alone\n\
+                 alive lead-h w1:p1 (lead-h handed off, so not prompted: \
+                 loopherd restart lead-h once its herd resumes)",
+                0
+            )
+        );
+        assert!(herdr.prompts().is_empty());
     }
 
     #[test]
@@ -4453,6 +4656,28 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_revive_notes_a_lead_whose_handoff_is_waiting_without_prompting_it() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let herdr = alive_lead_herdr();
+        let mut ledger = ledger([dev(lead("lead-h", cwd.path()))]);
+        let req = startup(state.path());
+        hand_off(&req, "lead-h", None);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert!(herdr.prompts().is_empty());
+        assert_eq!(
+            notes(state.path(), "lead-h"),
+            [
+                "herdr's startup revive: alive lead-h w1:p1 (lead-h handed off, so not prompted: \
+              loopherd restart lead-h once its herd resumes)"
+            ]
+        );
+    }
+
+    #[test]
     fn a_startup_revive_leaves_a_note_for_a_lead_it_skips_for_a_subagent_view() {
         let cwd = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
@@ -4807,6 +5032,24 @@ mod tests {
             assert!(herdr.prompts().is_empty());
             assert!(notes(state.path(), "lead-h").is_empty());
         }
+    }
+
+    #[test]
+    fn after_a_live_handoff_a_lead_whose_handoff_is_waiting_is_named_for_a_restart() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let herdr = alive_lead_herdr();
+        let procs = shell_under(&herdr, 1, 150);
+        hand_off(&startup(state.path()), "lead-h", None);
+
+        let out = run_startup(&herdr, &procs, lead("lead-h", cwd.path()), state.path());
+
+        assert_eq!(
+            out,
+            "alive lead-h w1:p1 (lead-h handed off, so not prompted: \
+             loopherd restart lead-h once its herd resumes)"
+        );
+        assert!(herdr.prompts().is_empty());
     }
 
     #[test]
