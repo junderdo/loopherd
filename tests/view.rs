@@ -233,3 +233,71 @@ esac
         "pane swap --source-pane w1:p1 --target-pane w1:p2"
     );
 }
+
+/// Starts a view in pane `w1:p3` of tab `w1:t1` with `env` set, waits for
+/// its record of itself, ends it and returns the record.
+fn recorded_view(env: &[(&str, &str)]) -> serde_json::Value {
+    let home = tempfile::tempdir().unwrap();
+    let pane = [("HERDR_PANE_ID", "w1:p3"), ("HERDR_TAB_ID", "w1:t1")];
+    let env: Vec<_> = pane.iter().chain(env).copied().collect();
+    let mut view = start_view_with(home.path(), "exit 1\n", &env);
+    let socket = home.path().join("herdr.sock");
+    let record = home
+        .path()
+        .join("state/loopherd/views")
+        .join(socket.to_str().unwrap().replace('/', "%2F"))
+        .join("w1:p3.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !record.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    end(&mut view);
+    let text = std::fs::read_to_string(&record)
+        .unwrap_or_else(|e| panic!("no record at {}: {e}", record.display()));
+    let record: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (&record["pane"], &record["tab"], &record["socket"]),
+        (
+            &serde_json::json!("w1:p3"),
+            &serde_json::json!("w1:t1"),
+            &serde_json::json!(socket.to_str().unwrap())
+        ),
+        "{record}"
+    );
+    record
+}
+
+#[test]
+fn a_view_in_the_plugins_pane_records_itself_as_the_plugins() {
+    let record = recorded_view(&[("HERDR_PLUGIN_ENTRYPOINT_ID", "view")]);
+
+    assert_eq!(record["plugin"], true, "{record}");
+}
+
+#[test]
+fn a_view_typed_into_a_shell_records_itself_as_typed() {
+    let record = recorded_view(&[("HERDR_PLUGIN_ENTRYPOINT_ID", "")]);
+
+    assert_eq!(record["plugin"], false, "{record}");
+}
+
+#[test]
+fn a_view_run_by_another_plugin_entrypoint_records_itself_as_typed() {
+    let record = recorded_view(&[("HERDR_PLUGIN_ENTRYPOINT_ID", "pr-member")]);
+
+    assert_eq!(record["plugin"], false, "{record}");
+}
+
+#[test]
+fn a_view_split_beside_a_pane_records_that_pane() {
+    let record = recorded_view(&[("LOOPHERD_VIEW_BESIDE", "w1:p2")]);
+
+    assert_eq!(record["beside"], "w1:p2", "{record}");
+}
+
+#[test]
+fn a_view_split_beside_no_pane_records_none() {
+    let record = recorded_view(&[("LOOPHERD_VIEW_BESIDE", "")]);
+
+    assert_eq!(record.get("beside"), None, "{record}");
+}

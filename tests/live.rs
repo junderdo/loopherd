@@ -3018,16 +3018,19 @@ impl IsolatedServer {
 
     /// Stops the server, as a reboot would, and starts it again on its saved session.
     fn restart(&mut self) {
-        self.ok(&["server", "stop"]);
-        self.server.wait().unwrap();
-        // A view whose pty hangs up can spin rather than exit; herdr going down killed it.
-        for (pid, _) in self.loopherds() {
-            // SAFETY: kill takes no pointers.
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-        }
+        self.stop();
         self.wait_for_loopherds(0);
+        self.start_again();
+    }
+
+    fn start_again(&mut self) {
         self.server = Self::spawn(self.home.path(), &self.socket, &self.env);
         self.wait_until_up();
+    }
+
+    fn stop(&mut self) {
+        self.ok(&["server", "stop"]);
+        self.server.wait().unwrap();
     }
 
     fn herdr(&self) -> Command {
@@ -3576,10 +3579,44 @@ fn a_view_open_beside_the_shepherd_is_open_there_again_after_herdr_restarts() {
     assert_ne!(after, before);
     assert_eq!(var(&env, "LOOPHERD_VIEW_BESIDE"), Some("w1:p2"));
     assert_eq!(var(&env, "HERDR_TAB_ID"), Some("w1:t1"));
-    let panes = panes_across(&server);
-    let ids: Vec<&str> = panes.iter().map(|(id, ..)| id.as_str()).collect();
-    assert_eq!(ids, ["w1:p1", "w1:p2", after.as_str()], "{panes:?}");
-    assert_eq!(server.loopherds().len(), 1);
+    // The reopened view opens before the bare pane it replaces closes.
+    let across = |server: &IsolatedServer| -> Vec<String> {
+        panes_across(server)
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect()
+    };
+    let expected = ["w1:p1", "w1:p2", after.as_str()];
+    for _ in 0..50 {
+        if across(&server) == expected {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(across(&server), expected);
+    server.wait_for_loopherds(1);
+}
+
+#[test]
+fn a_view_herdr_stops_keeps_its_record_and_none_outlives_the_reopened_one() {
+    if !live_enabled() {
+        return;
+    }
+    let mut server = IsolatedServer::start();
+    let (before, pane) = view_beside_the_shepherd(&server);
+
+    server.stop();
+    server.wait_for_loopherds(0);
+    let record = std::fs::read_to_string(view_record(&server, &pane)).unwrap();
+    let record: Value = serde_json::from_str(&record).unwrap();
+    assert_eq!(record["plugin"], true, "{record}");
+    server.start_again();
+
+    let (after, _) = server.view();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let pids: Vec<u32> = server.loopherds().into_iter().map(|(pid, _)| pid).collect();
+    assert_ne!(after, before);
+    assert_eq!(pids, [after]);
 }
 
 #[test]

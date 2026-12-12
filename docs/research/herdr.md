@@ -248,6 +248,18 @@ for what 0.7.0 already had, and the changelog.
   `HERDR_WORKSPACE_ID` beside `HERDR_PANE_ID`. The startup hook runs after
   the panes are restored, so it sees the bare pane.
 
+- **Split plugin panes and a real stop** (LH-852, 0.9.5, probed
+  2026-12-12 on an isolated server). herdr sets
+  `HERDR_PLUGIN_ENTRYPOINT_ID` for a split plugin pane's command, not
+  only a popup's: the view the `view-beside-shepherd` action splits
+  runs with it set to `view`. On `server stop`, that view exits by
+  itself, with no signal from the test, within five seconds of the
+  server, and exits nonzero, so it keeps its restore record. After a
+  start, the reopened view is the only `loopherd` on that socket: no
+  orphan of the old one outlives the server. The reopened view starts
+  before the restored bare pane closes, so for a moment both show in
+  the layout.
+
 ## Key bindings in config.toml (0.9.5, LH-424)
 
 Checked 2026-11-21 against herdr 0.9.5's source (`src/config/io.rs`,
