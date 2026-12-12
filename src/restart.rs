@@ -1472,6 +1472,9 @@ mod tests {
         let w = World::new();
         w.handed_off();
         w.put(Body::Start { resumed: true });
+        w.put(Body::Note {
+            text: "herdr's startup revive: lh-1 revived".into(),
+        });
 
         let (result, _) = w.restart(false, true);
 
@@ -2954,14 +2957,13 @@ mod tests {
     }
 
     #[test]
-    fn a_revived_member_stopping_while_a_self_restart_waits_ends_it_with_a_note() {
+    fn a_revive_while_a_self_restart_waits_ends_it_with_a_note() {
         let w = World::new();
         w.put(Body::Handoff { text: "x".into() });
         let waited = std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(Duration::from_millis(20));
                 w.put(Body::Start { resumed: true });
-                w.stop(0, None);
             });
             w.wait(Duration::from_secs(5))
         });
@@ -2988,14 +2990,13 @@ mod tests {
     }
 
     #[test]
-    fn a_self_restart_reads_past_an_untouched_revive_to_the_handoff() {
+    fn a_self_restart_after_a_revive_with_no_stop_since_its_handoff_is_refused() {
         let w = World::new();
         w.put(Body::Handoff { text: "x".into() });
         w.put(Body::Start { resumed: true });
-        assert!(schedule(&w, Some("w1:p1")).is_ok());
 
-        w.stop(0, None);
         let err = format!("{:#}", schedule(&w, Some("w1:p1")).err().unwrap());
+
         assert!(
             err.starts_with("lh-1 hasn't reported --kind handoff since it started"),
             "{err}"
