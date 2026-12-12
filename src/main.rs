@@ -1336,7 +1336,14 @@ fn run_resume(authority: &EmbeddedAuthority, herds: &HerdsArg) -> Result<i32> {
     let paths = Paths::from_env().context("herd")?;
     let ledger = authority.ledger();
     let mailboxes = authority.mailboxes();
-    let done = pause::resume(&paths, authority.paused(), ledger, mailboxes, herds.herds())?;
+    let done = pause::resume(
+        &paths,
+        authority.paused(),
+        ledger,
+        mailboxes,
+        &authority.watch_locks(),
+        herds.herds(),
+    )?;
     done.lines.iter().for_each(|line| println!("{line}"));
     Ok(done.code)
 }
@@ -1406,9 +1413,6 @@ fn run_revive(
             Some(socket)
         }
     };
-    if let Some(socket) = startup.as_deref().filter(|_| !dry_run) {
-        reopen_views(authority.local_paths().state, socket);
-    }
     let req = ReviveRequest {
         name,
         dry_run,
@@ -1416,6 +1420,7 @@ fn run_revive(
         poll_interval: Duration::from_millis(250),
         start_timeout: Duration::from_secs(60),
         mailboxes: authority.mailboxes().clone(),
+        watch_locks: authority.watch_locks(),
         lock_timeout: Duration::from_secs(600),
         locks: authority.shared_locks(),
         server: startup.is_some().then(std::os::unix::process::parent_id),
@@ -1436,18 +1441,24 @@ fn run_revive(
         signalable: process::signalable,
         backgrounded: background::backgrounded,
     };
-    let (message, code) = revive(
+    let revived = revive(
         &CliHerdr,
         &process::ProcFs,
         authority.ledger_mut(),
         &req,
         &live_session,
-    )?
-    .report();
-    if !message.is_empty() {
+    )
+    .map(|r| r.report());
+    if let Ok((message, _)) = &revived
+        && !message.is_empty()
+    {
         println!("{message}");
     }
-    Ok(code)
+    // After the members, so none waits on a typed view's pane reaching its prompt.
+    if let Some(socket) = req.startup.as_deref().filter(|_| !dry_run) {
+        reopen_views(authority.local_paths().state, socket);
+    }
+    Ok(revived?.1)
 }
 
 /// Reopens the views a restart of the herdr at `socket` killed; a live
@@ -1517,6 +1528,7 @@ fn run_status(
         Options { all, strays },
         format,
         Some(&subagents),
+        &authority.watch_locks(),
     )?;
     print!("{}", out.stdout);
     for line in out.stderr.lines() {
@@ -2420,6 +2432,7 @@ fn run_watch(
         &CliHerdr,
         ledger,
         authority.mailboxes(),
+        &authority.watch_locks(),
         &req,
         &mut watch::RealClock::start(),
         &mut |warning| eprintln!("loopherd watch: {warning}"),

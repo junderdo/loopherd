@@ -16,6 +16,7 @@ use crate::ledger::{FileLedger, Ledger, Process};
 use crate::pause::{FilePaused, Reading};
 use crate::report::Mailboxes;
 use crate::shepherd_resume::{FileShepherd, NewResume, Place, Recorded};
+use crate::watch::WatchLocks;
 
 pub trait Authority {
     fn ledger(&self) -> &dyn Ledger;
@@ -41,7 +42,8 @@ pub trait Gates: Sync {
     fn delete(&self, stored: &Stored) -> Result<()>;
 }
 
-/// Locks held only briefly, for mutual exclusion (D221). Liveness locks,
+/// Locks for mutual exclusion, each held while one command runs (D221, D238).
+/// A held lock never expires, however long its holder runs. Liveness locks,
 /// held for a process's life, stay host-local and aren't here.
 pub trait Locks: Sync {
     /// The lock that keeps `feed`, `add` and `release` from filling a
@@ -53,7 +55,9 @@ pub trait Locks: Sync {
     /// for up to `bound`; fails naming the lock and its holder past that.
     fn after_merge(&self, bound: Duration) -> Result<Held>;
     /// The lock that runs one revive at a time, waited for up to `bound`
-    /// with a line on stderr while it waits; fails past that.
+    /// with a line on stderr while it waits; fails past that. A revive holds
+    /// it for its whole run, often minutes; losing it lets a second revive
+    /// start a second copy of a member.
     fn revive(&self, bound: Duration) -> Result<Held>;
 }
 
@@ -403,6 +407,11 @@ impl EmbeddedAuthority {
         self.locks.clone()
     }
 
+    /// The watches' liveness locks, kept on this host beside the mailboxes.
+    pub fn watch_locks(&self) -> WatchLocks {
+        WatchLocks::in_dir(&crate::report::local::dir(self.local_paths().state))
+    }
+
     /// The paths on this machine, for a path printed, deleted or handed to
     /// another process, such as a written handoff or the view's split pane,
     /// or kept on this host, such as a liveness lock or a sandbox rule. A
@@ -568,7 +577,7 @@ impl<L: Ledger> Authority for MemAuthority<L> {
     }
 }
 
-/// Gate runs by herd, in memory, with no files to sweep.
+/// Gate runs by herd, in memory; a sweep sees each herd's runs as one record named for the herd.
 #[cfg(test)]
 #[derive(Default)]
 pub struct MemGates(std::sync::Mutex<std::collections::BTreeMap<String, Vec<GateRun>>>);
@@ -586,12 +595,20 @@ impl Gates for MemGates {
         (runs.unwrap_or_default(), vec![])
     }
 
-    fn stored(&self, _: &str) -> Result<Vec<Stored>> {
-        Ok(vec![])
+    fn stored(&self, herd: &str) -> Result<Vec<Stored>> {
+        let gated = self.0.lock().unwrap().contains_key(herd);
+        Ok(gated
+            .then(|| Stored(PathBuf::from(herd)))
+            .into_iter()
+            .collect())
     }
 
     fn delete(&self, stored: &Stored) -> Result<()> {
-        anyhow::bail!("no gate file {stored} to delete")
+        let herd = stored.0.to_string_lossy();
+        match self.0.lock().unwrap().remove(&*herd) {
+            Some(_) => Ok(()),
+            None => anyhow::bail!("{herd} has no gate runs"),
+        }
     }
 }
 
@@ -1119,6 +1136,16 @@ mod tests {
     }
 
     #[test]
+    fn the_watch_locks_are_under_reports_in_the_state_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(state.path());
+
+        let lock = authority.watch_locks().lead("lead-prs");
+
+        assert_eq!(lock, state.path().join("reports/watch-lead-prs.lock"));
+    }
+
+    #[test]
     fn the_mailboxes_are_under_reports_in_the_state_dir_an_older_flat_file_read_first() {
         let state = tempfile::tempdir().unwrap();
         let reports = state.path().join("reports");
@@ -1571,6 +1598,8 @@ fn c() {}
         ("herd/remove.rs", "member_files"),
         ("herd/remove.rs", "mailbox_dirs"),
         ("tui/mail.rs", "read"),
+        // The watch locks beside them, which a lead's status reads.
+        ("broker.rs", "status"),
     ];
 
     #[test]
@@ -1906,6 +1935,34 @@ fn c() {}
     }
 
     #[test]
+    fn a_sweep_of_in_memory_gates_drops_only_that_herd_s_runs() {
+        let gates = MemGates::default();
+        let run: GateRun = serde_json::from_value(serde_json::json!({
+            "head": "a1",
+            "base": "origin/main",
+            "base_sha": "b2",
+            "started": "2026-12-09T10:00:00Z",
+            "ended": "2026-12-09T10:05:00Z",
+            "outcome": "pass",
+        }))
+        .unwrap();
+        gates.record("prs", &run).unwrap();
+        gates.record("prs", &run).unwrap();
+        gates.record("docs", &run).unwrap();
+
+        let stored = gates.stored("prs").unwrap();
+        assert_eq!(stored.len(), 1);
+        for stored in &stored {
+            gates.delete(stored).unwrap();
+        }
+
+        assert_eq!(gates.read("prs"), (vec![], vec![]));
+        assert_eq!(gates.stored("prs").unwrap(), vec![]);
+        assert!(gates.delete(&stored[0]).is_err());
+        assert_eq!(gates.read("docs"), (vec![run], vec![]));
+    }
+
+    #[test]
     fn the_revive_lock_is_a_flock_on_reports_revive_lock_that_a_second_revive_waits_out() {
         let state = tempfile::tempdir().unwrap();
         let authority = EmbeddedAuthority::at(state.path());
@@ -1965,8 +2022,9 @@ fn c() {}
         // the broker's restart claims; `Paths.definitions_dir`: the lead
         // sandbox's rule letting a lead read the herd definitions.
         ("herd.rs", "from_env"),
-        // Its definition.
+        // Its definition, and the watch locks built from it.
         ("authority.rs", "local_paths"),
+        ("authority.rs", "watch_locks"),
     ];
 
     #[test]
@@ -2066,6 +2124,8 @@ fn c() {}
         ("broker.rs", "carry_out"),
         ("broker.rs", "restart"),
         ("broker.rs", "serve"),
+        // A lead's watch lock, which its status reads.
+        ("broker.rs", "status"),
         // `Paths` filling its dirs from `local_paths()`, and the locks dir a
         // sandboxed lead is denied.
         ("herd.rs", "from_env"),
