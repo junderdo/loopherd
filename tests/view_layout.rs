@@ -19,6 +19,8 @@ struct Answers {
     /// `plugin pane open`'s `.result`.
     opened: &'static str,
     swap_changed: bool,
+    /// The pane the human's client has focused, as `pane list` marks it.
+    human: &'static str,
 }
 
 impl Default for Answers {
@@ -27,6 +29,7 @@ impl Default for Answers {
             visible_tab: "w1:t1",
             opened: r#"{"plugin_pane":{"pane":{"pane_id":"w1:p2"}}}"#,
             swap_changed: true,
+            human: "w1:p3",
         }
     }
 }
@@ -36,13 +39,16 @@ fn stub(bin: &Path, answers: &Answers) {
         visible_tab,
         opened,
         swap_changed,
+        human,
     } = answers;
+    let human_tab = human.replace(":p", ":t");
+    let human_ws = human.split(':').next().unwrap();
     let script = format!(
         r#"#!/bin/sh
 echo "$*" >> "$HOME/calls"
 case "$1 $2" in
   "pane get") echo '{{"result":{{"pane":{{"pane_id":"w1:p1","tab_id":"w1:t1","workspace_id":"w1"}}}}}}' ;;
-  "pane list") echo '{{"result":{{"panes":[]}}}}' ;;
+  "pane list") echo '{{"result":{{"panes":[{{"pane_id":"{human}","tab_id":"{human_tab}","workspace_id":"{human_ws}","focused":true}}]}}}}' ;;
   "workspace list") echo '{{"result":{{"workspaces":[{{"focused":true,"active_tab_id":"{visible_tab}"}}]}}}}' ;;
   "plugin pane") echo '{{"result":{opened}}}' ;;
   "pane layout") echo '{{"result":{{"layout":{{"focused_pane_id":"w1:p3"}}}}}}' ;;
@@ -151,6 +157,23 @@ fn a_stacked_view_splits_down_swaps_up_shrinks_toward_itself_and_refocuses_by_id
         "{}",
         run.stdout
     );
+}
+
+#[test]
+fn a_stacked_view_split_unfocused_hands_focus_back_to_the_humans_pane_last() {
+    let run = view_beside_shepherd(Answers {
+        human: "w9:p9",
+        ..Answers::default()
+    });
+
+    let focused: Vec<String> = run
+        .socket
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|req| req["method"] == "pane.focus")
+        .map(|req| req["params"]["pane_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(focused, ["w1:p3", "w9:p9"]);
 }
 
 #[test]

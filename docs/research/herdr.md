@@ -397,7 +397,9 @@ Checked 2026-11-19 against herdr 0.9.5 on the `loopherd-dev` server through
   `down`. `pane split --ratio r` gives the target (first slot) `r`.
   `pane swap --source-pane a --target-pane b` trades their places, the
   ratio staying with the slot, and focuses `a`, bringing its workspace and
-  tab forward. A swap herdr doesn't make still succeeds, answering
+  tab forward. The socket's `pane.focus` on the pane `pane list` marked
+  `focused` before the swap brings the human's workspace and tab back
+  (checked on the dev session, LH-850). A swap herdr doesn't make still succeeds, answering
   `.result.swap.changed: false` and a `reason` (`same_pane`, `not_found`,
   `cross_tab`). `pane move` within one tab changes nothing. A move out of a
   zoomed tab answers `.result.move_result.changed: false` with `reason:

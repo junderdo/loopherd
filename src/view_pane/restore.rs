@@ -491,6 +491,31 @@ mod tests {
     }
 
     #[test]
+    fn a_stacked_view_reopened_in_a_tab_out_of_sight_leaves_the_humans_tab_alone() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+        let elsewhere = herdr.add_tab("w1", "other", Path::new("/src"), true);
+        herdr.show_tab_of(&elsewhere);
+
+        reopen(
+            &herdr,
+            state.path(),
+            Path::new(FAKE_SOCKET),
+            Layout::Stacked,
+            Duration::ZERO,
+            &mut || false,
+        );
+
+        let [(_, placement, _)] = herdr.plugin_panes().try_into().unwrap();
+        assert_eq!(placement, split_off("w1:p1", Side::Above));
+        assert_eq!(
+            herdr.visible_tab().unwrap(),
+            Some(herdr.pane(&elsewhere).unwrap().tab_id)
+        );
+    }
+
+    #[test]
     fn a_view_moved_to_another_tab_reopens_in_that_tab() {
         let state = tempfile::tempdir().unwrap();
         let herdr = restarted();
