@@ -1342,6 +1342,7 @@ fn run_resume(authority: &EmbeddedAuthority, herds: &HerdsArg) -> Result<i32> {
         ledger,
         mailboxes,
         &authority.watch_locks(),
+        authority.handoffs(),
         herds.herds(),
     )?;
     done.lines.iter().for_each(|line| println!("{line}"));
