@@ -42,7 +42,8 @@ pub trait Gates: Sync {
     fn delete(&self, stored: &Stored) -> Result<()>;
 }
 
-/// Locks held only briefly, for mutual exclusion (D221). Liveness locks,
+/// Locks for mutual exclusion, each held while one command runs (D221, D238).
+/// A held lock never expires, however long its holder runs. Liveness locks,
 /// held for a process's life, stay host-local and aren't here.
 pub trait Locks: Sync {
     /// The lock that keeps `feed`, `add` and `release` from filling a
@@ -54,7 +55,9 @@ pub trait Locks: Sync {
     /// for up to `bound`; fails naming the lock and its holder past that.
     fn after_merge(&self, bound: Duration) -> Result<Held>;
     /// The lock that runs one revive at a time, waited for up to `bound`
-    /// with a line on stderr while it waits; fails past that.
+    /// with a line on stderr while it waits; fails past that. A revive holds
+    /// it for its whole run, often minutes; losing it lets a second revive
+    /// start a second copy of a member.
     fn revive(&self, bound: Duration) -> Result<Held>;
 }
 
