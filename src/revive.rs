@@ -9,8 +9,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::authority::{Handoffs, Locks};
 use crate::broker::{self, LockHeld, RestartBroker, StartBroker};
 use crate::herd::Paths;
+use crate::herdr::events::PaneNotFound;
 use crate::herdr::{
-    Agent, AgentStatus, Herdr, Pane, StartOutcome, Workspace, wait_for_shell_prompt,
+    Agent, AgentNotReady, AgentStatus, Herdr, Pane, StartOutcome, Workspace, wait_for_shell_prompt,
 };
 use crate::ledger::{AgentRecord, Ledger};
 use crate::process::{Procs, is_herdr};
@@ -102,6 +103,8 @@ pub fn revive(
     // then finds what the first started alive.
     let _only_revive = req.locks.revive(req.lock_timeout)?;
     let mut agents = settled_agents(herdr, req).context("settle")?;
+    // Shared, so leads herdr hasn't resumed for want of a client wait it out once.
+    let ready_by = Instant::now() + req.settle_timeout;
     // herdr may still list a continued session under its old id.
     for agent in &mut agents {
         agent.session_id = agent.session_id.take().map(|s| live(&s));
@@ -215,18 +218,18 @@ pub fn revive(
                 }
             }
         }
-        let mut handoff_warnings = vec![];
-        if !req.brokers_only {
-            rearm_lead(
+        let handoff_warnings = match req.brokers_only {
+            true => vec![],
+            false => rearm_lead(
                 herdr,
                 procs,
                 req,
                 &record,
                 handoff.as_ref(),
+                ready_by,
                 &mut outcome,
-                &mut handoff_warnings,
-            );
-        }
+            ),
+        };
         let line = outcome.line(&record);
         // Nobody reads a startup hook's output, so a lead's line goes to the
         // shepherd's next watch unless its own watch already runs.
@@ -372,7 +375,12 @@ fn pane_shells(herdr: &dyn Herdr) -> Result<Vec<u32>> {
     let mut shells = vec![];
     for workspace in herdr.workspaces()? {
         for pane in herdr.panes_in(&workspace.id)? {
-            shells.extend(herdr.shell_pid(&pane.id)?);
+            match herdr.shell_pid(&pane.id) {
+                Ok(shell) => shells.extend(shell),
+                // Not yet started, awaiting its agent's resume: no shell says nothing.
+                Err(error) if error.is::<PaneNotFound>() => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(shells)
@@ -399,9 +407,10 @@ fn rearm_lead(
     req: &ReviveRequest,
     record: &AgentRecord,
     handoff: Option<&Handoff>,
+    ready_by: Instant,
     outcome: &mut Outcome,
-    warnings: &mut Vec<String>,
-) {
+) -> Vec<String> {
+    let mut warnings = vec![];
     let alive = matches!(outcome, Outcome::Alive { .. });
     // A dry run judges the watch from where the lead would resume: a pane, or a new tab.
     let (pane, judged_in) = match outcome {
@@ -413,7 +422,7 @@ fn rearm_lead(
     };
     let pane = pane.as_deref();
     let Some(rearm) = outcome.rearm_mut() else {
-        return;
+        return warnings;
     };
     let name = &record.name;
     let handoff_waiting = |warnings: &mut Vec<String>| {
@@ -425,13 +434,44 @@ fn rearm_lead(
         })
     };
     if !record.is_lead() {
-        if handoff_waiting(warnings) {
+        if handoff_waiting(&mut warnings) {
             *rearm = Rearm::HandoffWaiting {
                 lead: false,
                 would: req.dry_run,
             };
         }
-        return;
+        return warnings;
+    }
+    // Nothing is typed to a lead whose handoff waits, so a problem reaching it is only a warning.
+    let waiting_or =
+        |otherwise: Rearm, problem: String, warnings: &mut Vec<String>| match handoff_waiting(
+            warnings,
+        ) {
+            true => {
+                warnings.push(problem);
+                Rearm::HandoffWaiting {
+                    lead: true,
+                    would: req.dry_run,
+                }
+            }
+            false => otherwise,
+        };
+    if let (true, Some(pane)) = (alive, pane) {
+        // A dry run only looks: it doesn't wait.
+        let by = if req.dry_run {
+            Instant::now()
+        } else {
+            ready_by
+        };
+        if let Err(error) = started_pane(herdr, req, pane, by) {
+            let problem = format!("{error:#}");
+            let otherwise = match req.dry_run {
+                true => Rearm::Unchecked(error),
+                false => Rearm::Failed(error),
+            };
+            *rearm = waiting_or(otherwise, problem, &mut warnings);
+            return warnings;
+        }
     }
     let main_view = |pane| {
         let retry = format!("run loopherd revive --name {name}");
@@ -448,20 +488,6 @@ fn rearm_lead(
             false
         })
     };
-    // Nothing is typed to a lead whose handoff waits, so a watch-lock problem is only a warning.
-    let waiting_or =
-        |otherwise: Rearm, problem: String, warnings: &mut Vec<String>| match handoff_waiting(
-            warnings,
-        ) {
-            true => {
-                warnings.push(problem);
-                Rearm::HandoffWaiting {
-                    lead: true,
-                    would: req.dry_run,
-                }
-            }
-            false => otherwise,
-        };
     let running = || req.watch_locks.running(name);
     let mut watching = running();
     let mut stale = None;
@@ -471,8 +497,8 @@ fn rearm_lead(
             // A probe of the lock, such as the shepherd's watch checking for stalls.
             Ok(Holder::Unnamed) => watching = running(),
             Ok(Holder::NotAWatch(pid)) => {
-                *rearm = waiting_or(Rearm::NotAWatch(pid), not_a_watch(pid), warnings);
-                return;
+                *rearm = waiting_or(Rearm::NotAWatch(pid), not_a_watch(pid), &mut warnings);
+                return warnings;
             }
             Ok(Holder::Stale(pid)) if req.dry_run => match (req.signalable)() {
                 Ok(()) => {
@@ -482,8 +508,8 @@ fn rearm_lead(
                 Err(error) => {
                     let error = error.context(cant_end(pid));
                     let problem = format!("{error:#}");
-                    *rearm = waiting_or(Rearm::WouldFail(error), problem, warnings);
-                    return;
+                    *rearm = waiting_or(Rearm::WouldFail(error), problem, &mut warnings);
+                    return warnings;
                 }
             },
             Ok(Holder::Stale(pid)) => match end_watch(procs, req, name, pid) {
@@ -500,17 +526,17 @@ fn rearm_lead(
     }
     let then = match watching {
         Ok(true) => Rearm::WatchRunning,
-        Ok(false) if handoff_waiting(warnings) => Rearm::HandoffWaiting {
+        Ok(false) if handoff_waiting(&mut warnings) => Rearm::HandoffWaiting {
             lead: true,
             would: req.dry_run,
         },
-        Ok(false) if stale.is_none() && handed_off(warnings) => Rearm::HandedOff,
+        Ok(false) if stale.is_none() && handed_off(&mut warnings) => Rearm::HandedOff,
         Ok(false) => match pane.map(main_view).transpose() {
             Err(error) if error.is::<ShowsSubagentView>() => Rearm::SubagentView,
             Err(error) if req.dry_run => Rearm::Unchecked(error),
             Err(error) => Rearm::Failed(error),
             Ok(_) if req.dry_run => Rearm::WouldSend,
-            Ok(_) => match herdr.prompt(name, REARM_PROMPT).and_then(|()| match pane {
+            Ok(_) => match prompt_when_ready(herdr, req, name, ready_by).and_then(|()| match pane {
                 Some(pane) => ensure_submitted(herdr, name, pane, REARM_PROMPT),
                 None => Ok(()),
             }) {
@@ -520,7 +546,7 @@ fn rearm_lead(
         },
         Err(error) => {
             let problem = format!("its watch couldn't be checked: {error:#}");
-            waiting_or(Rearm::Failed(error), problem, warnings)
+            waiting_or(Rearm::Failed(error), problem, &mut warnings)
         }
     };
     *rearm = match stale {
@@ -531,6 +557,51 @@ fn rearm_lead(
         },
         None => then,
     };
+    warnings
+}
+
+/// Waits until `by` for herdr to start `pane`. After a restart herdr lists
+/// an agent it will resume with its session, but starts its pane only once a
+/// client attaches, answering `pane_not_found` for it until then.
+fn started_pane(herdr: &dyn Herdr, req: &ReviveRequest, pane: &str, by: Instant) -> Result<()> {
+    loop {
+        match herdr.shell_pid(pane) {
+            Err(error) if error.is::<PaneNotFound>() && herdr.pane(pane).is_ok() => {
+                if Instant::now() >= by {
+                    let waited = match req.dry_run {
+                        true => "yet".to_string(),
+                        false => {
+                            format!("after {}", humantime::format_duration(req.settle_timeout))
+                        }
+                    };
+                    bail!(
+                        "herdr hasn't started pane {pane} to resume its Claude {waited}; \
+                         it does once a client attaches"
+                    );
+                }
+                std::thread::sleep(req.poll_interval);
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// Prompts `name`, waiting until `by` while herdr refuses it as not running,
+/// as while a resumed Claude boots in a pane herdr has just started.
+fn prompt_when_ready(
+    herdr: &dyn Herdr,
+    req: &ReviveRequest,
+    name: &str,
+    by: Instant,
+) -> Result<()> {
+    loop {
+        match herdr.prompt(name, REARM_PROMPT) {
+            Err(error) if error.is::<AgentNotReady>() && Instant::now() < by => {
+                std::thread::sleep(req.poll_interval);
+            }
+            sent => return sent,
+        }
+    }
 }
 
 enum Holder {
@@ -4982,6 +5053,75 @@ mod tests {
             );
             assert_eq!(herdr.prompts().len(), 1);
         }
+    }
+
+    #[test]
+    fn a_startup_revive_waits_for_herdr_to_resume_an_alive_lead_then_re_arms_it() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let herdr = alive_lead_herdr();
+        herdr.resume_pending("w1:p1", Some(3), 2);
+        let procs = herdr_server();
+
+        let out = run_startup(&herdr, &procs, lead("lead-h", cwd.path()), state.path());
+
+        assert_eq!(out, "alive lead-h w1:p1 (prompted to re-arm its watch)");
+        assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_lead_herdr_never_resumes_fails_its_re_arm_saying_a_client_must_attach() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let herdr = alive_lead_herdr();
+        herdr.resume_pending("w1:p1", None, 0);
+        let procs = herdr_server();
+        let mut ledger = ledger([dev(lead("lead-h", cwd.path()))]);
+        let req = ReviveRequest {
+            settle_timeout: Duration::from_millis(50),
+            ..startup(state.path())
+        };
+
+        let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (re-arm failed: herdr hasn't started pane w1:p1 \
+                 to resume its Claude after 50ms; it does once a client attaches; \
+                 run loopherd revive --name lead-h)",
+                1
+            )
+        );
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_dry_run_says_herdr_hasnt_started_an_alive_leads_pane_without_waiting() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let herdr = alive_lead_herdr();
+        herdr.resume_pending("w1:p1", None, 0);
+        let mut ledger = ledger([dev(lead("lead-h", cwd.path()))]);
+        let req = ReviveRequest {
+            dry_run: true,
+            settle_timeout: Duration::from_secs(600),
+            ..startup(state.path())
+        };
+
+        let (out, _) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+
+        assert_eq!(
+            out,
+            "alive lead-h w1:p1 (can't tell whether it would be prompted: herdr hasn't \
+             started pane w1:p1 to resume its Claude yet; it does once a client attaches)"
+        );
     }
 
     #[test]

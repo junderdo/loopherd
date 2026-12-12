@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 
+use super::AgentNotReady;
 use super::events::{Connection, OnPush, PaneNotFound, Pushed, Subscriber, Subscription};
 use super::{
     Agent, AgentStatus, Herdr, Landed, MalformedReply, MoveTo, Moved, NewTab, Pane, Placement,
@@ -144,9 +145,53 @@ struct State {
     agent_unreadable: bool,
     mutations: u32,
     calls: u32,
+    /// Panes restored with an agent herdr hasn't resumed yet.
+    resume_pending: Vec<Resume>,
+}
+
+/// A pane herdr restored to resume its agent once a client attaches.
+struct Resume {
+    pane: String,
+    /// Reads answered `pane_not_found` before herdr starts the pane; `None`, never.
+    reads: Option<u32>,
+    /// Prompts refused as `agent_not_ready` once started, while Claude boots in its shell.
+    booting: u32,
 }
 
 impl State {
+    /// Fails as herdr does reading a pane it hasn't started, counting the read.
+    fn read_runtime(&mut self, pane_id: &str) -> Result<()> {
+        let Some(resume) = self.resume_pending.iter_mut().find(|r| r.pane == pane_id) else {
+            return Ok(());
+        };
+        match &mut resume.reads {
+            Some(0) => Ok(()),
+            left => {
+                if let Some(n) = left {
+                    *n -= 1;
+                }
+                Err(anyhow::Error::new(PaneNotFound).context(format!("pane {pane_id} not found")))
+            }
+        }
+    }
+
+    /// Refuses a prompt as herdr does until the resumed Claude in `pane_id` runs.
+    fn prompt_runtime(&mut self, pane_id: &str) -> Result<()> {
+        let Some(resume) = self.resume_pending.iter_mut().find(|r| r.pane == pane_id) else {
+            return Ok(());
+        };
+        if resume.reads != Some(0) {
+            bail!("agent target {pane_id} not found (agent_not_found)");
+        }
+        if resume.booting > 0 {
+            resume.booting -= 1;
+            return Err(anyhow::Error::new(AgentNotReady).context(format!(
+                "agent {pane_id} is no longer the pane foreground process"
+            )));
+        }
+        Ok(())
+    }
+
     fn panes_in_tab<'a>(&'a self, tab_id: &'a str) -> impl Iterator<Item = &'a FakePane> {
         self.panes.iter().filter(move |p| p.tab_id == tab_id)
     }
@@ -601,6 +646,18 @@ impl FakeHerdr {
         pane.expect("fake pane").shell_pid = pid;
     }
 
+    /// herdr restored `pane_id` with an agent it resumes only once a client
+    /// attaches: reads of the pane fail `reads` times first, or always, then
+    /// `booting` prompts are refused while Claude starts in its shell.
+    pub fn resume_pending(&self, pane_id: &str, reads: Option<u32>, booting: u32) {
+        let mut state = self.state.lock().unwrap();
+        state.resume_pending.push(Resume {
+            pane: pane_id.to_string(),
+            reads,
+            booting,
+        });
+    }
+
     pub fn set_screen(&self, pane_id: &str, text: &str) {
         let mut state = self.state.lock().unwrap();
         state.screens.retain(|(p, _)| p != pane_id);
@@ -860,6 +917,7 @@ impl Herdr for FakeHerdr {
         if self.fail_shell_pid || (flaky && state.shell_pid_reads > 1) {
             bail!("herdr pane process-info failed");
         }
+        state.read_runtime(pane_id)?;
         let pane = state.panes.iter().find(|p| p.id == pane_id);
         Ok(pane
             .ok_or_else(|| anyhow!("pane {pane_id} not found"))?
@@ -874,10 +932,9 @@ impl Herdr for FakeHerdr {
         if self.fail_visible_text {
             bail!("pane read refused");
         }
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
+        let mut state = self.state.lock().unwrap();
+        state.read_runtime(pane_id)?;
+        Ok(state
             .screens
             .iter()
             .find(|(p, _)| p == pane_id)
@@ -1168,7 +1225,9 @@ impl Herdr for FakeHerdr {
         if let Some(on_prompt) = &self.on_prompt {
             on_prompt(text);
         }
-        if self.find(name)?.status == AgentStatus::Blocked {
+        let agent = self.find(name)?;
+        self.state.lock().unwrap().prompt_runtime(&agent.pane_id)?;
+        if agent.status == AgentStatus::Blocked {
             bail!("agent {name} is blocked");
         }
         if self.fail_prompt {
