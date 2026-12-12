@@ -44,10 +44,12 @@ With none on the issue:
    `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`,
    opening no pull request (if it fails, report that instead). That lets the herd reap you, so do it last, and end your
    turn. The human answers wherever they read the batch. The
-   shepherd or lead who relays that answer appends it under your batch in
-   {path} on {branch}, sets its `Status:` line back to `grilling grill:batch`,
-   commits and pushes it, then runs `loopherd release --keep-branch {name}`,
-   and the next feed starts a fresh member on that branch.
+   shepherd or lead who relays that answer checks out `origin/{branch}`
+   detached in its own worktree, appends the answer under your batch in
+   {path}, sets its `Status:` line back to `grilling grill:batch`, commits,
+   pushes with `git push origin HEAD:{branch}`, then runs
+   `loopherd release --keep-branch {name}`. The next feed fast-forwards
+   {branch} to origin's and starts a fresh member on it.
 
 ## Later runs: a batch is on the issue
 

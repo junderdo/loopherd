@@ -157,18 +157,22 @@ const LOCAL_BATCH_REPORT: &str = "{id}: batch posted in {path} on {branch}, wait
 const BATCH_RELEASE: &str = "Once the human answers, the shepherd drops @NEEDS_INFO@ and runs
    `loopherd release {name}`, and the next feed starts a fresh member.";
 const LOCAL_BATCH_RELEASE: &str = "The human answers wherever they read the batch. The
-   shepherd or lead who relays that answer appends it under your batch in
-   {path} on {branch}, sets its `Status:` line back to `grilling grill:batch`,
-   commits and pushes it, then runs `loopherd release --keep-branch {name}`,
-   and the next feed starts a fresh member on that branch.";
+   shepherd or lead who relays that answer checks out `origin/{branch}`
+   detached in its own worktree, appends the answer under your batch in
+   {path}, sets its `Status:` line back to `grilling grill:batch`, commits,
+   pushes with `git push origin HEAD:{branch}`, then runs
+   `loopherd release --keep-branch {name}`. The next feed fast-forwards
+   {branch} to origin's and starts a fresh member on it.";
 const BATCH_TABLE_RELEASE: &str =
     "# so feed reaps it. Once the human answers, the shepherd drops @NEEDS_INFO@ and
 # runs `loopherd release <member>`, and feed starts a fresh one to finish.";
 const LOCAL_BATCH_TABLE_RELEASE: &str =
-    "# so feed reaps it. The shepherd or lead who relays the human's answer appends
-# it under the batch on the member's branch, sets that Status: line back to
-# `grilling grill:batch`, commits and pushes it, then runs
-# `loopherd release --keep-branch <member>`, and feed starts a fresh one to finish.";
+    "# so feed reaps it. The shepherd or lead who relays the human's answer checks
+# out origin/<branch> detached in its own worktree, appends the answer under
+# the batch, sets that Status: line back to `grilling grill:batch`, commits,
+# pushes with `git push origin HEAD:<branch>`, then runs
+# `loopherd release --keep-branch <member>`; feed fast-forwards the kept branch
+# to origin's and starts a fresh one to finish.";
 const OTHER_BATCH_POST: &str = "comment it on task {number}. (fill in)";
 const OTHER_BATCH_WAIT: &str = "mark task {number} @NEEDS_INFO@. (fill in)";
 const LEAD_GRILLING: &str = "Grilling is always the human's.";
@@ -184,11 +188,15 @@ const LOCAL_LEAD_GRILL_BATCH: &str =
 holds grilling and grill:batch goes to a grill-batch member, which appends its
 batch to the issue file on its own branch, pushes it and stops, so feed reaps
 it. The human answers wherever they read the batch: the shepherd's pane or
-your question. Whoever relays that answer, you or the shepherd, appends it
-under the batch in the issue file on the member's branch, sets that Status:
-line back to `grilling grill:batch`, commits and pushes it, then runs
-`loopherd release --keep-branch <member>`; your next feed starts a fresh
-member, which writes the decision.";
+your question. Whoever relays that answer, you or the shepherd, does it in
+their own worktree, never the member's: checks out `origin/<branch>` detached
+(`git fetch origin <branch>`, then `git switch --detach origin/<branch>`),
+appends the answer under the batch in the issue file, sets that Status: line
+back to `grilling grill:batch`, commits, pushes with
+`git push origin HEAD:<branch>` and switches back, then runs
+`loopherd release --keep-branch <member>`. Your next feed fast-forwards the
+kept branch to origin's and starts a fresh member on it, which writes the
+decision.";
 
 const AGREED: &str = "When the human agrees the outcome, ";
 const GRILL_PUSH: &str = "push the branch as @ACCOUNT@:
@@ -2202,12 +2210,14 @@ grill:batch`, pushes the branch with no pull request and stops. Nothing
 reaches the default branch until the human answers.
 
 The human answers wherever they read the batch: the shepherd's pane or a
-lead's question. The shepherd or lead who relays that answer appends it under
-the batch in the issue file on the member's branch, sets that copy's `Status:`
-back to `grilling grill:batch` so the waiting check no longer passes, commits
-and pushes it, then runs `loopherd release --keep-branch <member>`, and the
-next feed starts a fresh member on that branch, which writes the decision and
-files its issues. A `grilling` issue without `grill:batch` waits for a live
+lead's question. The shepherd or lead who relays that answer does it in its
+own worktree, never the member's: it checks out `origin/<branch>` detached,
+appends the answer under the batch in the issue file, sets that copy's
+`Status:` back to `grilling grill:batch` so the waiting check no longer passes,
+commits, pushes with `git push origin HEAD:<branch>`, then runs
+`loopherd release --keep-branch <member>`. The next feed fast-forwards the
+kept branch to origin's and starts a fresh member on it, which writes the
+decision and files its issues. A `grilling` issue without `grill:batch` waits for a live
 grill.
 ";
 const OTHER_BATCH_SECTION: &str = "
