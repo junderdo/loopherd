@@ -18,6 +18,7 @@ use crate::prompt::ensure_submitted;
 use crate::report::{Body, Entry, Mailboxes};
 use crate::sandbox::{self, Probe};
 use crate::subagent_view::{ShowsSubagentView, TEXT_REACHES_SUBAGENT, ensure_main_view};
+use crate::watch::WatchLocks;
 use crate::worker_sandbox;
 use crate::worktree::{same_dir, worktree_path};
 
@@ -42,8 +43,9 @@ pub struct ReviveRequest {
     pub settle_timeout: Duration,
     pub poll_interval: Duration,
     pub start_timeout: Duration,
-    /// Members' mailboxes, beside which watches hold their locks.
     pub mailboxes: Mailboxes,
+    /// The watches' locks on this host, which a lead's re-arm probes.
+    pub watch_locks: WatchLocks,
     /// How long to wait for another revive to finish before giving up.
     pub lock_timeout: Duration,
     /// Holds the lock that runs one revive at a time.
@@ -427,7 +429,7 @@ fn rearm_lead(
             false
         })
     };
-    let running = || req.mailboxes.watch_locks().running(name);
+    let running = || req.watch_locks.running(name);
     let mut watching = running();
     let mut stale = None;
     if let (Ok(true), Some(judged_in)) = (&watching, &judged_in) {
@@ -508,7 +510,7 @@ fn stale_watch(
     lead: &str,
     pane: Option<&str>,
 ) -> Result<Holder> {
-    let Some(pid) = lock_holder(procs, &req.mailboxes.watch_locks(), lead) else {
+    let Some(pid) = lock_holder(procs, &req.watch_locks, lead) else {
         return Ok(Holder::Unnamed);
     };
     if let Some(pane) = pane {
@@ -537,7 +539,7 @@ fn stale_watch(
 /// The one process holding `lead`'s watch lock for writing, as the system
 /// lists it. Never the PID the watch wrote: a sandboxed watch writes one from
 /// its own namespace, and a stale one can name a reused PID.
-fn lock_holder(procs: &dyn Procs, locks: &crate::watch::WatchLocks, lead: &str) -> Option<u32> {
+fn lock_holder(procs: &dyn Procs, locks: &WatchLocks, lead: &str) -> Option<u32> {
     let path = locks.lead(lead);
     match procs.flock_writers(&path)?[..] {
         [pid] => Some(pid),
@@ -554,8 +556,8 @@ const STALE_WATCH_EXIT: Duration = Duration::from_secs(5);
 /// SIGTERMs `pid` if it still holds `lead`'s lock, and waits until the lock
 /// is free or another writer holds it; whether it sent the signal.
 fn end_watch(procs: &dyn Procs, req: &ReviveRequest, lead: &str, pid: u32) -> Result<bool> {
-    let running = || req.mailboxes.watch_locks().running(lead);
-    if lock_holder(procs, &req.mailboxes.watch_locks(), lead) != Some(pid) {
+    let running = || req.watch_locks.running(lead);
+    if lock_holder(procs, &req.watch_locks, lead) != Some(pid) {
         if !running()? {
             return Ok(false);
         }
@@ -564,7 +566,7 @@ fn end_watch(procs: &dyn Procs, req: &ReviveRequest, lead: &str, pid: u32) -> Re
     (req.terminate)(pid).with_context(|| cant_end(pid))?;
     let deadline = Instant::now() + STALE_WATCH_EXIT;
     // An exiting pid can drop out of the listing before its flock goes.
-    while match lock_holder(procs, &req.mailboxes.watch_locks(), lead) {
+    while match lock_holder(procs, &req.watch_locks, lead) {
         Some(holder) => holder == pid,
         None => running()?,
     } {
@@ -1144,6 +1146,7 @@ mod tests {
             poll_interval: Duration::ZERO,
             start_timeout: Duration::from_secs(60),
             mailboxes: Mailboxes::at(&own_reports_dir()),
+            watch_locks: WatchLocks::in_dir(&own_reports_dir()),
             lock_timeout: Duration::from_secs(10),
             locks: std::sync::Arc::new(crate::authority::MemLocks::default()),
             startup: None,
@@ -2653,6 +2656,7 @@ mod tests {
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
             mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
             ..request()
         };
         let (out, code) = run(&herdr, &mut ledger, &req);
@@ -2759,6 +2763,7 @@ mod tests {
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
             mailboxes: Mailboxes::at(state),
+            watch_locks: WatchLocks::in_dir(state),
             ..request()
         };
         revive(herdr, procs, &mut ledger, &req, &|s| s.to_string())
@@ -2822,6 +2827,7 @@ mod tests {
             let mut ledger = ledger([lead("lead-h", cwd.path())]);
             let req = ReviveRequest {
                 mailboxes: Mailboxes::at(state.path()),
+                watch_locks: WatchLocks::in_dir(state.path()),
                 dry_run: true,
                 ..request()
             };
@@ -2874,6 +2880,7 @@ mod tests {
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
             mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
             terminate: terminate_slowly,
             ..request()
         };
@@ -2895,15 +2902,16 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         run_watch(state.path(), "lead-h", 4242);
         let mut herdr = lead_herdr(Some(20));
-        let locks = Mailboxes::at(state.path());
+        let locks = WatchLocks::in_dir(state.path());
         herdr.on_prompt = Some(Box::new(move |_| {
-            assert!(!locks.watch_locks().running("lead-h").unwrap());
+            assert!(!locks.running("lead-h").unwrap());
         }));
         let procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
             mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
             terminate: terminate_slowly,
             ..request()
         };
@@ -2923,6 +2931,7 @@ mod tests {
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
             mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
             terminate: terminate_and_rewatch,
             ..request()
         };
@@ -2952,6 +2961,7 @@ mod tests {
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
             mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
             terminate: terminate_and_rewatch,
             ..request()
         };
@@ -2978,6 +2988,7 @@ mod tests {
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
             mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
             dry_run: true,
             signalable: || bail!("refusing to signal: /proc/self is pid 7"),
             ..request()
@@ -3007,6 +3018,7 @@ mod tests {
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
             mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
             dry_run: true,
             ..request()
         };
@@ -3071,6 +3083,7 @@ mod tests {
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
             mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
             terminate: |_| bail!("Operation not permitted"),
             ..request()
         };
@@ -3171,6 +3184,7 @@ mod tests {
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
             mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
             ..request()
         };
         run(&herdr, &mut ledger, &req);
@@ -4047,6 +4061,7 @@ mod tests {
         let req = ReviveRequest {
             dry_run: true,
             mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
             ..request()
         };
         let (out, _) = run(&herdr, &mut ledger, &req);
@@ -4073,6 +4088,7 @@ mod tests {
     fn startup(reports_dir: &Path) -> ReviveRequest {
         ReviveRequest {
             mailboxes: Mailboxes::at(reports_dir),
+            watch_locks: WatchLocks::in_dir(reports_dir),
             locks: std::sync::Arc::new(crate::brief_lock::FileLocks::new(reports_dir)),
             startup: Some("/run/dev.sock".into()),
             server: Some(SERVER),
@@ -4426,6 +4442,7 @@ mod tests {
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
             mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
             ..request()
         };
 

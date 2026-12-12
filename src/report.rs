@@ -274,11 +274,6 @@ impl Mailboxes {
         }
     }
 
-    /// The watches' liveness locks, kept beside the mailboxes on this host.
-    pub fn watch_locks(&self) -> crate::watch::WatchLocks {
-        crate::watch::WatchLocks::in_dir(&self.dir)
-    }
-
     /// Whether `name` has a mailbox in either layout.
     pub fn has(&self, name: &str) -> bool {
         has_mailbox(&self.dir, name)

@@ -2829,6 +2829,7 @@ mod tests {
             &crate::pause::FilePaused::new(&setup.paths().paused),
             &ledger,
             &crate::report::Mailboxes::at(&reports),
+            &crate::watch::WatchLocks::in_dir(&reports),
             herds,
         )
         .unwrap();
