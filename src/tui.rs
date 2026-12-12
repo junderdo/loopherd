@@ -1347,7 +1347,13 @@ where
         &STOP_SIGNAL,
         &config,
     );
-    ratatui::try_restore()?;
+    let restored = ratatui::try_restore();
+    // A stop signal wins over a terminal error: herdr going down hangs the tty up.
+    let signal = STOP_SIGNAL.load(Ordering::Relaxed);
+    if signal != 0 {
+        return Ok(128 + signal);
+    }
+    restored?;
     // A hung read keeps the reader thread blocked; exiting the process ends it.
     result
 }
