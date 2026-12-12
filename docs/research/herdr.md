@@ -252,6 +252,18 @@ for what 0.7.0 already had, and the changelog.
   execs it (checked read-only on the live session, LH-850), so it is told
   from a bare shell without `plugin pane focus`.
 
+- **Split plugin panes and a real stop** (LH-852, 0.9.5, probed
+  2026-12-12 on an isolated server). herdr sets
+  `HERDR_PLUGIN_ENTRYPOINT_ID` for a split plugin pane's command, not
+  only a popup's: the view the `view-beside-shepherd` action splits
+  runs with it set to `view`. On `server stop`, that view exits by
+  itself, with no signal from the test, within five seconds of the
+  server, and exits nonzero, so it keeps its restore record. After a
+  start, the reopened view is the only `loopherd` on that socket: no
+  orphan of the old one outlives the server. The reopened view starts
+  before the restored bare pane closes, so for a moment both show in
+  the layout.
+
 ## Key bindings in config.toml (0.9.5, LH-424)
 
 Checked 2026-11-21 against herdr 0.9.5's source (`src/config/io.rs`,
@@ -326,8 +338,12 @@ hook runs, so it starts at or after the server; this held with no client
 attached. A pane with a resumable agent session is different: in
 `src/persist/restore.rs` `restore_tab` it gets a pending resume plan and no
 runtime, and its shell starts later from `src/app/agent_resume.rs`
-`start_pending_agent_resume`. So at hook time such a pane may have no
-`shell_pid` yet. It counts toward neither case.
+`start_pending_agent_resume`, which runs only once a client attaches
+(`pending_agent_resume_candidates` needs a terminal area). Until then
+`agent list` shows its agent, session included, but `pane process-info` and
+`pane read` answer `pane_not_found` (no runtime; `src/app/api/panes.rs`),
+while `pane get` and `pane list` still show it (LH-898). It counts toward
+neither case.
 
 The rule: a pane shell that started before the server, or whose parent is
 not the server, means a handoff; a shell that started at or after the

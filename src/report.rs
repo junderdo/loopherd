@@ -958,7 +958,8 @@ fn unread_wakes(dir: &Path, names: &[String]) -> Result<(Vec<Mailbox>, Pending)>
 /// Where a member stands relative to its last handoff report.
 #[derive(Debug, PartialEq)]
 pub enum SinceHandoff {
-    /// No handoff since its last start.
+    /// No handoff since its last start, not counting a resumed start the
+    /// member hasn't acted after once a stop followed its handoff.
     None,
     /// Handed off, and hasn't stopped since.
     NotStopped,
@@ -976,11 +977,34 @@ fn since_handoff(dir: &Path, name: &str) -> Result<SinceHandoff> {
     // An older release may still append to the flat file, which reads first.
     entries.sort_by(|(_, a), (_, b)| a.at.cmp(&b.at));
     let mut last = None;
+    let mut acted = false;
+    let mut revived = false;
     for (_, entry) in entries.into_iter().rev() {
+        // A revive that the member hasn't acted on since leaves its handoff waiting.
+        if matches!(entry.body, Body::Start { resumed: true }) && !acted {
+            revived = true;
+            continue;
+        }
+        // loopherd writes notes into members' mailboxes too, so a note isn't the member acting.
+        acted |= matches!(
+            entry.body,
+            Body::Stop(_)
+                | Body::SubagentStart(_)
+                | Body::SubagentStop(_)
+                | Body::Done { .. }
+                | Body::Question { .. }
+                | Body::Handoff { .. }
+                | Body::Gate { .. }
+        );
         match entry.body {
             Body::Stop(stop) if last.is_none() => last = Some(stop),
             Body::Handoff { .. } => {
-                return Ok(last.map_or(SinceHandoff::NotStopped, SinceHandoff::Stopped));
+                return Ok(match last {
+                    Some(stop) => SinceHandoff::Stopped(stop),
+                    // Only a stop before the revive left the handoff waiting.
+                    None if revived => SinceHandoff::None,
+                    None => SinceHandoff::NotStopped,
+                });
             }
             Body::Start { .. } => break,
             _ => {}
@@ -2338,6 +2362,113 @@ mod tests {
         assert_eq!(
             since_handoff(dir.path(), "lh-1").unwrap(),
             SinceHandoff::NotStopped
+        );
+    }
+
+    fn handed_off_then_started(dir: &Path, resumed: bool) {
+        put(
+            dir,
+            "lh-1",
+            "2026-11-01T08:00:00Z",
+            Body::Start { resumed: false },
+        );
+        put(
+            dir,
+            "lh-1",
+            "2026-11-01T09:00:00Z",
+            Body::report(Kind::Handoff, "bye"),
+        );
+        put(
+            dir,
+            "lh-1",
+            "2026-11-01T09:10:00Z",
+            stop(0, Tally::Known(0), None),
+        );
+        put(dir, "lh-1", "2026-11-01T10:00:00Z", Body::Start { resumed });
+    }
+
+    #[test]
+    fn an_untouched_resumed_start_reads_on_to_the_handoff_and_its_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        handed_off_then_started(dir.path(), true);
+        put(
+            dir.path(),
+            "lh-1",
+            "2026-11-01T10:01:00Z",
+            Body::Blocked { reason: None },
+        );
+        put(
+            dir.path(),
+            "lh-1",
+            "2026-11-01T10:02:00Z",
+            Body::report(Kind::Note, "herdr's startup revive: lh-1 revived"),
+        );
+
+        assert_eq!(
+            since_handoff(dir.path(), "lh-1").unwrap(),
+            SinceHandoff::Stopped(match stop(0, Tally::Known(0), None) {
+                Body::Stop(stop) => stop,
+                _ => unreachable!(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_resumed_start_the_member_acted_after_counts_as_a_start() {
+        let after = [
+            stop(0, Tally::Known(0), None),
+            Body::report(Kind::Question, "which base?"),
+            Body::SubagentStart(Subagent {
+                id: "a1".into(),
+                agent_type: "scout".into(),
+                description: None,
+                session: None,
+                meta: None,
+            }),
+        ];
+        for body in after {
+            let dir = tempfile::tempdir().unwrap();
+            handed_off_then_started(dir.path(), true);
+            put(dir.path(), "lh-1", "2026-11-01T10:05:00Z", body.clone());
+
+            assert_eq!(
+                since_handoff(dir.path(), "lh-1").unwrap(),
+                SinceHandoff::None,
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resumed_start_after_a_handoff_with_no_stop_between_hides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "lh-1",
+            "2026-11-01T09:00:00Z",
+            Body::report(Kind::Handoff, "bye"),
+        );
+        put(
+            dir.path(),
+            "lh-1",
+            "2026-11-01T10:00:00Z",
+            Body::Start { resumed: true },
+        );
+
+        assert_eq!(
+            since_handoff(dir.path(), "lh-1").unwrap(),
+            SinceHandoff::None
+        );
+    }
+
+    #[test]
+    fn a_plain_start_after_a_handoff_hides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        handed_off_then_started(dir.path(), false);
+
+        assert_eq!(
+            since_handoff(dir.path(), "lh-1").unwrap(),
+            SinceHandoff::None
         );
     }
 

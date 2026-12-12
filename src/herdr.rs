@@ -110,6 +110,19 @@ pub enum StartOutcome {
     Blocked,
 }
 
+/// herdr refused a prompt because the agent isn't its pane's foreground
+/// process yet, as while a resumed Claude boots in its shell.
+#[derive(Debug)]
+pub struct AgentNotReady;
+
+impl std::fmt::Display for AgentNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the agent isn't running in its pane yet")
+    }
+}
+
+impl std::error::Error for AgentNotReady {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitOutcome {
     Reached,
@@ -132,6 +145,8 @@ pub trait Herdr {
     /// command, editor, agent, or rc file running.
     fn at_shell_prompt(&self, pane_id: &str) -> Result<bool>;
     /// The pid of the shell herdr started in `pane_id`, if it has one yet.
+    /// Fails with [`events::PaneNotFound`] for a pane herdr hasn't started,
+    /// as one restored to resume its agent once a client attaches.
     fn shell_pid(&self, pane_id: &str) -> Result<Option<u32>>;
     /// The argv of each process in `pane_id`'s foreground. Read-only.
     fn foreground_argv(&self, pane_id: &str) -> Result<Vec<Vec<String>>>;
@@ -169,7 +184,8 @@ pub trait Herdr {
         args: &[String],
     ) -> Result<StartOutcome>;
     fn wait(&self, name: &str, until: &[AgentStatus], timeout: Duration) -> Result<WaitOutcome>;
-    /// Submits `text` without waiting for the agent's turn.
+    /// Submits `text` without waiting for the agent's turn. Fails with
+    /// [`AgentNotReady`], sending nothing, while the agent isn't running.
     fn prompt(&self, name: &str, text: &str) -> Result<()>;
     /// Presses Enter in the agent's input box, submitting whatever it holds.
     fn submit(&self, name: &str) -> Result<()>;
@@ -444,6 +460,16 @@ impl CliHerdr {
 
     fn call_ok(&self, args: &[&str]) -> Result<Value> {
         ok_reply(args, self.call(args)?)
+    }
+
+    /// [`Self::call_ok`] for a pane, failing with [`events::PaneNotFound`]
+    /// when herdr has no such pane, or none running yet.
+    fn call_pane(&self, args: &[&str]) -> Result<Value> {
+        match self.call(args)? {
+            Err(e) if e.code == "pane_not_found" => Err(anyhow::Error::new(events::PaneNotFound)
+                .context(format!("herdr {}: {}", args[..2].join(" "), e.message))),
+            reply => ok_reply(args, reply),
+        }
     }
 
     /// Swaps a pane just split off `target` into its place, focusing the new
@@ -721,14 +747,7 @@ impl Herdr for CliHerdr {
     }
 
     fn pane(&self, pane_id: &str) -> Result<Pane> {
-        let args = ["pane", "get", pane_id];
-        let result = match self.call(&args)? {
-            Err(e) if e.code == "pane_not_found" => {
-                return Err(anyhow::Error::new(events::PaneNotFound)
-                    .context(format!("herdr pane get: {}", e.message)));
-            }
-            reply => ok_reply(&args, reply)?,
-        };
+        let result = self.call_pane(&["pane", "get", pane_id])?;
         Ok(parse::<PaneJson>(&result["pane"], "pane get")?.into())
     }
 
@@ -772,7 +791,7 @@ impl Herdr for CliHerdr {
     }
 
     fn shell_pid(&self, pane_id: &str) -> Result<Option<u32>> {
-        let result = self.call_ok(&["pane", "process-info", "--pane", pane_id])?;
+        let result = self.call_pane(&["pane", "process-info", "--pane", pane_id])?;
         Ok(result["process_info"]["shell_pid"]
             .as_u64()
             .and_then(|p| p.try_into().ok()))
@@ -1001,7 +1020,12 @@ impl Herdr for CliHerdr {
     }
 
     fn prompt(&self, name: &str, text: &str) -> Result<()> {
-        self.call_ok(&["agent", "prompt", name, text]).map(drop)
+        let args = ["agent", "prompt", name, text];
+        match self.call(&args)? {
+            Err(e) if e.code == "agent_not_ready" => Err(anyhow::Error::new(AgentNotReady)
+                .context(format!("herdr agent prompt: {}", e.message))),
+            reply => ok_reply(&args, reply).map(drop),
+        }
     }
 
     fn submit(&self, name: &str) -> Result<()> {

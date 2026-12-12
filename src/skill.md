@@ -748,7 +748,7 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   starts afresh; when they hold changes not all in the base (pushed or not,
   a squash merge counts as in) it
   refuses until you pass `--keep-branch` (the new member continues from
-  them) or `--drop-branch` (deleted; the lines printed name each head sha).
+  them, fast-forwarded to origin's branch when that is ahead) or `--drop-branch` (deleted; the lines printed name each head sha).
   It never removes uncommitted changes, a locked worktree, the main
   checkout, a clone or worktree loopherd didn't make, or a live member's;
   it refuses and names them, and refuses while a feed, add or release
