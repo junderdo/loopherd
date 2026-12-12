@@ -1044,7 +1044,7 @@ prompt = "work {key}"
         fn defines(&self, herd: &str) -> Result<bool> {
             self.0.defines(herd)
         }
-        fn present(&self, herd: &str) -> Result<()> {
+        fn present(&self, herd: &str) -> Result<bool> {
             self.0.present(herd)
         }
         fn location(&self, herd: &str) -> Result<PathBuf> {
