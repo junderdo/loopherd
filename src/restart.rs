@@ -1016,6 +1016,7 @@ mod tests {
                 definitions_dir: config.join("herds"),
                 config: config.to_path_buf(),
                 home: self.state.path().join("home"),
+                claude_json: config.join("claude.json"),
                 state: config.clone(),
                 paused: config.join("paused"),
             }

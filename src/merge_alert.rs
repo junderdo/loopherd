@@ -342,6 +342,7 @@ mod tests {
                 definitions_dir: herds.clone(),
                 config: herds.parent().unwrap().to_path_buf(),
                 home: PathBuf::from("/home/me"),
+                claude_json: dir.path().join("claude.json"),
                 state: dir.path().to_path_buf(),
                 paused: dir.path().join("paused"),
             };

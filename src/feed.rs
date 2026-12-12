@@ -241,7 +241,8 @@ pub fn feed(
             }
             Err(e)
                 if e.downcast_ref::<crate::worker_sandbox::NotStarted>()
-                    .is_some() =>
+                    .is_some()
+                    || e.downcast_ref::<crate::trust::Untrusted>().is_some() =>
             {
                 lines.push(format!("not started: {task}: {}", e.root_cause()));
                 errors += 1;
@@ -1237,6 +1238,7 @@ mod tests {
                 definitions_dir: self.config.path().join("herds"),
                 config: self.config.path().to_path_buf(),
                 home: PathBuf::from("/home/me"),
+                claude_json: self.config.path().join("claude.json"),
                 state: self.config.path().to_path_buf(),
                 paused: self.config.path().join("paused"),
             }
@@ -1861,6 +1863,50 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_whose_clone_cant_be_trusted_is_not_started_and_gives_its_slot_back() {
+        let setup = Setup::new("printf '1\\n2\\n'", 1);
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let file = setup.config.path().join("herds/prs.toml");
+        let herd = fs::read_to_string(&file).unwrap().replace(
+            &format!("repo = {:?}\n", setup.repo.path().display().to_string()),
+            &format!("repo = {repo:?}\n"),
+        );
+        let herd = herd.replace(
+            "[queue]",
+            "branch = \"feat/{number}\"\n[worker]\nsandbox = \"off\"\n[queue]",
+        );
+        fs::write(file, herd).unwrap();
+        let paths = setup.paths();
+        fs::write(&paths.claude_json, "not json").unwrap();
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+
+        let fed = feed(
+            &herdr,
+            &mut ledger,
+            &paths,
+            &setup.request(false, None),
+            Some("w1"),
+        )
+        .unwrap();
+
+        for (line, n) in fed.lines.iter().zip(["1", "2"]) {
+            let clone = crate::worktree::worktree_path(&repo, &format!("feat/{n}"));
+            assert!(
+                line.starts_with(&format!(
+                    "not started: {n}: its trust in {} can't be written: ",
+                    clone.display()
+                )),
+                "{:?}",
+                fed.lines
+            );
+        }
+        assert!(herdr.tabs().is_empty());
+        assert!(ledger.0.is_empty());
+    }
+
+    #[test]
     fn a_worker_its_sandbox_refuses_gives_its_slot_back() {
         let setup = Setup::new("printf '1\\n2\\n'", 1);
         let file = setup.config.path().join("herds/prs.toml");
@@ -2394,6 +2440,7 @@ mod tests {
             definitions_dir: config.path().join("herds"),
             config: config.path().to_path_buf(),
             home: PathBuf::from("/home/me"),
+            claude_json: config.path().join("claude.json"),
             state: config.path().to_path_buf(),
             paused: config.path().join("paused"),
         };

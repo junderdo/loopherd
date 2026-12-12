@@ -720,8 +720,9 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   To judge a template or prompt change, run it once per window, before and
   after, and compare the template's lines (D92).
 - `loopherd retire <name>` marks a member finished in the ledger only;
-  `--close` also closes its tab and removes its worktree and branch if
-  they're clean and merged. Feed's `done` check does this for you. Retire
+  `--close` also closes its tab and removes its clone (or, for a member from
+  before clones, its worktree and branch) if they're clean and merged, with
+  Claude's trust in that clone. Feed's `done` check does this for you. Retire
   refuses an entry not yet retired that herdr shows `working` or
   `blocked`, whatever it reported, or shows idle (or done, or unknown)
   with no `done`, `question` or `handoff` report since its last start, so a
@@ -742,14 +743,14 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   one whose tab may be open (`loopherd retire --close <name>` first, with
   `--force` if herdr shows it working, blocked, or idle with no report
   since its start). It
-  removes the member's worktree, any leftover at the path the new member
-  spawns into, its local branch and its branch on origin, so the new member
+  removes the member's clone (or worktree and local branch), any leftover at
+  the path the new member spawns into, and its branch on origin, so the new member
   starts afresh; when they hold changes not all in the base (pushed or not,
   a squash merge counts as in) it
   refuses until you pass `--keep-branch` (the new member continues from
   them) or `--drop-branch` (deleted; the lines printed name each head sha).
   It never removes uncommitted changes, a locked worktree, the main
-  checkout, a worktree loopherd didn't make, or a live member's worktree;
+  checkout, a clone or worktree loopherd didn't make, or a live member's;
   it refuses and names them, and refuses while a feed, add or release
   runs (retry once it ends). It won't delete an origin branch that an open
   PR is on, naming the PR, unless you pass `--drop-branch`, which closes
@@ -1207,7 +1208,7 @@ What differs from the shepherd:
   a worktree or refuse when the ledger puts one anywhere its herd file
   wouldn't, and your broker refuses `retire --force` and
   `release --drop-branch`, which are the human's.
-  `loopherd spawn --worktree` is the human's: its worktree sits beside
+  `loopherd spawn --worktree` is the human's: its clone sits beside
   yours, where you can't write; use `loopherd add` instead. Every host is
   reachable, and gh and git use the human's credentials as before, except
   any behind a Unix socket (a keyring, an ssh agent, Git Credential Manager

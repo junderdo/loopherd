@@ -2099,6 +2099,7 @@ mod tests {
                 definitions_dir: dir.path().join("config/herds"),
                 config: dir.path().join("config"),
                 home: dir.path().to_path_buf(),
+                claude_json: dir.path().join("state").join("claude.json"),
                 state: dir.path().join("state"),
                 paused: dir.path().join("state/paused"),
             },
@@ -6022,6 +6023,7 @@ mod tests {
                 definitions_dir: self.dir.path().join("herds"),
                 config: self.dir.path().to_path_buf(),
                 home: self.dir.path().to_path_buf(),
+                claude_json: self.dir.path().join("claude.json"),
                 state: self.dir.path().to_path_buf(),
                 paused: self.dir.path().join("paused"),
             }
