@@ -12,6 +12,7 @@ use crate::authority::{self, NoConfigDir, Paused, Stored};
 use crate::herd::{self, Paths};
 use crate::ledger::Ledger;
 use crate::report::Mailboxes;
+use crate::watch::WatchLocks;
 
 /// A herd's pause as shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -320,6 +321,7 @@ pub fn resume(
     paused: &dyn Paused,
     ledger: &dyn Ledger,
     mailboxes: &Mailboxes,
+    watch_locks: &WatchLocks,
     herds: Herds,
 ) -> Result<Done> {
     let entries = ledger.entries().context("ledger")?;
@@ -341,7 +343,7 @@ pub fn resume(
             Some(lead) => {
                 let name = &lead.name;
                 let forgot = crate::watch::forget_claimable(mailboxes, name);
-                let step = match mailboxes.watch_locks().running(name) {
+                let step = match watch_locks.running(name) {
                     Ok(true) => {
                         format!("resumed {herd}; {name}'s watch sees claimable tasks within 60s")
                     }
@@ -478,6 +480,7 @@ mod tests {
             &FilePaused::new(&paths.paused),
             ledger,
             &Mailboxes::at(reports),
+            &WatchLocks::in_dir(reports),
             herds,
         )
     }

@@ -182,12 +182,13 @@ impl Wake {
 
 /// Polls until a member needs the shepherd and returns what woke it; `None`
 /// when `req.timeout` passes first. Calls `warn` as herdr becomes unreadable
-/// and for each bad mailbox line. Refuses to run beside another watch on
-/// the mailboxes' directory.
+/// and for each bad mailbox line. Refuses to run while another watch holds
+/// its lock in `watch_locks`.
 pub fn watch(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
     mailboxes: &Mailboxes,
+    watch_locks: &WatchLocks,
     req: &Request,
     clock: &mut dyn Clock,
     warn: &mut dyn FnMut(&str),
@@ -196,8 +197,8 @@ pub fn watch(
     if let (Reader::Lead { name, .. }, Some(as_lead)) = (&reader, req.as_lead) {
         as_lead(name)?;
     }
-    let only = mailboxes.watch_locks().take(&reader)?;
-    let lead_watching = |lead: &str| mailboxes.watch_locks().running(lead).unwrap_or(false);
+    let only = watch_locks.take(&reader)?;
+    let lead_watching = |lead: &str| watch_locks.running(lead).unwrap_or(false);
     // A Claude killed outright leaves its background watch running and holding the lock.
     let own_claude = match &reader {
         Reader::Lead { name, .. } => {
@@ -1738,6 +1739,7 @@ fn shown(socket: Option<&Path>) -> String {
 
 /// The locks a watch holds for its life, beside the mailboxes: liveness
 /// locks, so they stay host-local (D221).
+#[derive(Clone)]
 pub struct WatchLocks(PathBuf);
 
 impl WatchLocks {
@@ -2100,7 +2102,16 @@ mod tests {
         req: &Request,
         clock: &mut dyn Clock,
     ) -> Option<Vec<String>> {
-        let woke = watch(herdr, ledger, &Mailboxes::at(dir), req, clock, &mut |_| {}).unwrap();
+        let woke = watch(
+            herdr,
+            ledger,
+            &Mailboxes::at(dir),
+            &WatchLocks::in_dir(dir),
+            req,
+            clock,
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!(herdr.mutations(), 0);
         woke.map(printed)
     }
@@ -2227,6 +2238,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut steps(|_| {}),
             &mut |_| {},
@@ -2241,6 +2253,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut clock,
             &mut |_| {},
@@ -2328,6 +2341,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut clock,
             &mut |w| warnings.push(w.to_string()),
@@ -2363,6 +2377,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut clock,
             &mut |w| warnings.push(w.to_string()),
@@ -2448,6 +2463,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut clock,
             &mut |_| {},
@@ -2789,6 +2805,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
             &mut |w| warnings.push(w.to_string()),
@@ -2817,6 +2834,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
             &mut |_| {},
@@ -2840,6 +2858,7 @@ mod tests {
                 &herdr,
                 &ledger,
                 &Mailboxes::at(dir.path()),
+                &WatchLocks::in_dir(dir.path()),
                 &ONCE,
                 &mut steps(|_| {}),
                 &mut |_| {}
@@ -2864,6 +2883,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
             &mut |_| {},
@@ -3045,6 +3065,7 @@ mod tests {
                 herdr,
                 ledger,
                 &Mailboxes::at(&self.dir),
+                &WatchLocks::in_dir(&self.dir),
                 &req,
                 clock,
                 &mut |_| {},
@@ -3371,6 +3392,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
             &mut |_| {},
@@ -3409,6 +3431,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
             &mut |_| {},
@@ -3683,6 +3706,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut clock,
             &mut |w| warnings.push(w.to_string()),
@@ -3739,6 +3763,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
             &mut |_| {},
@@ -3805,6 +3830,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &req,
             &mut steps(|_| {}),
             &mut |_| {},
@@ -4019,6 +4045,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &from_pane("w9:p0"),
             &mut steps(|_| {}),
             &mut |_| {},
@@ -4066,6 +4093,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &req,
             &mut clock,
             &mut |_| {},
@@ -4165,6 +4193,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &req,
             &mut clock,
             &mut |_| {},
@@ -4189,6 +4218,7 @@ mod tests {
             herdr,
             ledger,
             &Mailboxes::at(dir),
+            &WatchLocks::in_dir(dir),
             req,
             &mut steps(|_| {}),
             &mut |_| {},
@@ -4254,6 +4284,7 @@ mod tests {
                 &herdr,
                 &ledger,
                 &Mailboxes::at(dir.path()),
+                &WatchLocks::in_dir(dir.path()),
                 &req,
                 &mut steps(|_| {}),
                 &mut |w| warnings.push(w.to_string()),
@@ -4274,6 +4305,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &from_pane("w9:p1"),
             &mut steps(|_| {}),
             &mut |w| warnings.push(w.to_string()),
@@ -4296,6 +4328,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             req,
             &mut steps(|_| {}),
             &mut |w| warnings.push(w.to_string()),
@@ -4368,6 +4401,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &req,
             &mut steps(|_| {}),
             &mut |_| {},
@@ -4424,6 +4458,7 @@ mod tests {
             &herdr,
             &ledger,
             &Mailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
             &req,
             &mut steps(|_| {}),
             &mut |_| {},
@@ -4621,6 +4656,7 @@ mod tests {
                 &self.herdr,
                 &self.ledger,
                 &Mailboxes::at(&self.reports()),
+                &WatchLocks::in_dir(&self.reports()),
                 &req,
                 &mut steps_from(at, |_| {}),
                 &mut |w| warned.push(w.to_string()),
@@ -4903,6 +4939,7 @@ mod tests {
             &world.herdr,
             &world.ledger,
             &Mailboxes::at(&world.reports()),
+            &WatchLocks::in_dir(&world.reports()),
             &req,
             &mut steps(|_| {}),
             &mut |w| warned.push(w.to_string()),
@@ -5112,6 +5149,7 @@ mod tests {
             &world.herdr,
             &world.ledger,
             &Mailboxes::at(&world.reports()),
+            &WatchLocks::in_dir(&world.reports()),
             &req,
             &mut steps_from(LATER, |_| {}),
             &mut |w| warned.push(w.to_string()),
@@ -5140,6 +5178,7 @@ mod tests {
             &world.herdr,
             &world.ledger,
             &Mailboxes::at(&world.reports()),
+            &WatchLocks::in_dir(&world.reports()),
             &req,
             &mut steps_from("2026-11-01T09:20:00Z", |poll| {
                 if poll == 5 {
@@ -5559,6 +5598,7 @@ mod tests {
             &world.herdr,
             &world.ledger,
             &Mailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
             &req,
             &mut steps(|_| {}),
             &mut |w| warnings.push(w.to_string()),
@@ -5605,6 +5645,7 @@ mod tests {
             &world.herdr,
             &world.ledger,
             &Mailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
             &broken("w9:p1"),
             &mut steps(|_| {}),
             &mut |_| {},
@@ -5614,6 +5655,7 @@ mod tests {
             &world.herdr,
             &world.ledger,
             &Mailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
             &broken("w9:p0"),
             &mut steps(|_| {}),
             &mut |_| {},
@@ -5722,6 +5764,7 @@ mod tests {
                 &crate::pause::FilePaused::new(&self.paths.paused),
                 &self.ledger,
                 &Mailboxes::at(&reports),
+                &WatchLocks::in_dir(&reports),
                 herds,
             )
             .unwrap();
@@ -5824,6 +5867,7 @@ mod tests {
             &world.herdr,
             &world.ledger,
             &Mailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
             &req,
             &mut steps(|_| {}),
             &mut |w| warnings.push(w.to_string()),
@@ -6140,6 +6184,7 @@ mod tests {
                 &self.herdr,
                 &self.ledger,
                 &Mailboxes::at(&dir),
+                &WatchLocks::in_dir(&dir),
                 &req,
                 &mut steps(|_| {}),
                 &mut |_| {},
@@ -6443,6 +6488,7 @@ mod tests {
                 &self.herdr,
                 &self.ledger,
                 &Mailboxes::at(&self.reports()),
+                &WatchLocks::in_dir(&self.reports()),
                 &req,
                 &mut clock,
                 &mut |_| {},
@@ -6470,6 +6516,7 @@ mod tests {
                 &self.herdr,
                 &self.ledger,
                 &Mailboxes::at(&self.reports()),
+                &WatchLocks::in_dir(&self.reports()),
                 &req,
                 &mut clock,
                 &mut |_| {},
@@ -6869,6 +6916,7 @@ mod tests {
             &world.herdr,
             &world.ledger,
             &Mailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
             &req,
             &mut steps(|_| {}),
             &mut |w| warnings.push(w.to_string()),
@@ -7697,6 +7745,7 @@ mod tests {
                 &world.herdr,
                 &world.ledger,
                 &Mailboxes::at(&world.reports()),
+                &WatchLocks::in_dir(&world.reports()),
                 &req,
                 &mut clock,
                 &mut |w| warnings.push(w.to_string()),
@@ -7841,6 +7890,7 @@ mod tests {
             &world.herdr,
             &world.ledger,
             &Mailboxes::at(&reports),
+            &WatchLocks::in_dir(&reports),
             &Request {
                 timeout: Some(Duration::from_secs(10)),
                 ..req
