@@ -837,6 +837,19 @@ impl Herdr for FakeHerdr {
         Ok(pane.at_prompt && pane.polls_until_prompt == Some(0))
     }
 
+    /// A split plugin pane runs the plugin's command; any other pane only its shell.
+    fn foreground_argv(&self, pane_id: &str) -> Result<Vec<Vec<String>>> {
+        self.called();
+        let state = self.state.lock().unwrap();
+        if !state.panes.iter().any(|p| p.id == pane_id) {
+            bail!("pane {pane_id} not found");
+        }
+        Ok(match state.plugin_pane_ids.iter().any(|p| p == pane_id) {
+            true => vec![vec!["/bin/loopherd".into(), "view".into()]],
+            false => vec![vec!["/bin/bash".into()]],
+        })
+    }
+
     fn shell_pid(&self, pane_id: &str) -> Result<Option<u32>> {
         self.called();
         let mut state = self.state.lock().unwrap();

@@ -245,6 +245,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D236](decisions/D236.md) | Amends D171. The submit check presses Enter only into a box holding the sent prompt (a prefix of it or a `[Pasted text` marker); anything else gets no Enter, and an empty box counts as taken only after it was seen holding the prompt. |
 | [D237](decisions/D237.md) | Amends D35, D104 and D107. Every member works in its own clone (`--reference <common dir> --dissociate`), which loopherd trusts in `~/.claude.json` before spawn (write, check, retry; not started if it won't hold) and untrusts on removal, only for paths it recorded; reap and feed sweep entries for gone clones, doctor warns of the rest (LH-323). |
 | [D238](decisions/D238.md) | Amends D221. `revive.lock` stays in `locks()`; a `Locks` lock is held while one command runs, a revive's for minutes, and never expires while held, so a lease-based `Locks` renews rather than gives it a short TTL (LH-858). |
+| [D239](decisions/D239.md) | Amends D191. A view's reopen takes its pane's tab from herdr, following a view moved to another tab, and finds a running view by its process (`pane process-info`), not `plugin pane focus`, opening with `--no-focus` so it never switches the human's tab (LH-850). |
 
 ## Emerging model
 

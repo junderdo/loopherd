@@ -10,9 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{How, Layout, VIEW_TITLE, beside};
+use super::{BESIDE, Layout, SHARE, VIEW, VIEW_TITLE, views_in_tab_of};
 use crate::herdr::events::PaneNotFound;
-use crate::herdr::{Herdr, wait_for_shell_prompt};
+use crate::herdr::{Herdr, Placement, wait_for_shell_prompt};
 
 /// A view running in `pane`, in `tab` of the herdr at `socket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,12 +147,12 @@ fn reopen_one(
         }
         restored => restored?,
     };
-    let still_the_views = restored.tab_id == view.tab
-        && (!view.plugin || restored.label.as_deref() == Some(VIEW_TITLE));
-    if !still_the_views {
+    // A pane keeps its ID moving between the tabs of its workspace, so the
+    // view is reopened in whichever tab herdr has it in now.
+    if view.plugin && restored.label.as_deref() != Some(VIEW_TITLE) {
         return Ok(Reopened::Done(format!(
-            "view in {} not reopened: its pane left tab {} or was renamed",
-            view.pane, view.tab
+            "view in {} not reopened: its pane was renamed",
+            view.pane
         )));
     }
     // A shell pane is closed only once it shows nothing but its prompt.
@@ -160,19 +160,34 @@ fn reopen_one(
         wait_for_shell_prompt(herdr, &view.pane, prompt_timeout, PROMPT_POLL)?;
     }
     let target = match view.beside.as_deref().map(|b| (b, herdr.pane(b))) {
-        Some((beside, Ok(p))) if p.tab_id == view.tab => beside,
+        Some((beside, Ok(p))) if p.tab_id == restored.tab_id => beside,
         Some((_, Err(e))) if !not_found(&e) => return Err(e),
         _ => &view.pane,
     };
-    // Opened before the bare pane closes, so a refused open leaves it to retry.
-    let how = beside(herdr, target, layout.view_side(), &[])?;
-    let line = match how {
-        How::Focused { view: open } if open == view.pane => return Ok(Reopened::Running),
-        How::Focused { view: open } => format!(
-            "view in {} not reopened: focused the view already open in {open}",
+    let mut running = None;
+    for open in views_in_tab_of(herdr, &restored) {
+        if runs_view(herdr, &open)? {
+            running = Some(open);
+            break;
+        }
+    }
+    let line = match running {
+        Some(open) if open == view.pane => return Ok(Reopened::Running),
+        Some(open) => format!(
+            "view in {} not reopened: a view already runs in {open}",
             view.pane
         ),
-        _ => format!("view in {} reopened beside {target}", view.pane),
+        None => {
+            // Opened before the bare pane closes, so a refused open leaves it to retry.
+            let placement = Placement::Split {
+                pane: target.into(),
+                side: layout.view_side(),
+                share: SHARE,
+                focus: false,
+            };
+            herdr.open_plugin_pane(VIEW, &placement, &[(BESIDE, target)])?;
+            format!("view in {} reopened beside {target}", view.pane)
+        }
     };
     Ok(Reopened::Done(match herdr.close_pane(&view.pane) {
         Ok(()) => line,
@@ -180,11 +195,26 @@ fn reopen_one(
     }))
 }
 
+/// Told apart from a bare shell by its process, as focusing it would
+/// switch the human's tab.
+fn runs_view(herdr: &dyn Herdr, pane: &str) -> Result<bool> {
+    let is_view = |argv: &[String]| {
+        argv.first()
+            .and_then(|bin| Path::new(bin).file_name())
+            .is_some_and(|name| name == "loopherd")
+            && argv.get(1).map(String::as_str) == Some(VIEW)
+    };
+    Ok(herdr
+        .foreground_argv(pane)?
+        .iter()
+        .any(|argv| is_view(argv)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
-    use crate::herdr::{Placement, Side};
+    use crate::herdr::{MoveTo, Placement, Side};
     use crate::view_pane::BESIDE;
 
     /// A tab `w1:t1` holding the shepherd's pane `w1:p1`, its Claude not yet
@@ -390,6 +420,130 @@ mod tests {
         assert!(herdr.has_pane(&running));
         assert_eq!(herdr.plugin_panes().len(), 1);
         assert!(view_path(state.path(), &running).exists());
+    }
+
+    #[test]
+    fn a_view_still_running_in_its_pane_is_found_without_switching_the_humans_tab() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        herdr.close_pane("w1:p2").unwrap();
+        herdr
+            .open_plugin_pane("view", &split_off("w1:p1", Side::Right), &[])
+            .unwrap();
+        let running = herdr.plugin_pane_ids()[0].clone();
+        record(state.path(), &view_in(&running, "w1:p1")).unwrap();
+        let elsewhere = herdr.add_tab("w1", "other", Path::new("/src"), true);
+        herdr.show_tab_of(&elsewhere);
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(lines[0].contains("still runs"), "{lines:?}");
+        assert_eq!(herdr.focused(), Vec::<String>::new());
+        assert_eq!(
+            herdr.visible_tab().unwrap(),
+            Some(herdr.pane(&elsewhere).unwrap().tab_id)
+        );
+    }
+
+    #[test]
+    fn a_view_already_running_beside_the_bare_pane_is_left_unfocused() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        herdr
+            .open_plugin_pane("view", &split_off("w1:p1", Side::Right), &[])
+            .unwrap();
+        let running = herdr.plugin_pane_ids()[0].clone();
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+        let elsewhere = herdr.add_tab("w1", "other", Path::new("/src"), true);
+        herdr.show_tab_of(&elsewhere);
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(
+            lines[0].contains(&format!("already runs in {running}")),
+            "{lines:?}"
+        );
+        assert!(!herdr.has_pane("w1:p2"));
+        assert_eq!(herdr.plugin_panes().len(), 1);
+        assert_eq!(herdr.focused(), Vec::<String>::new());
+        assert_eq!(
+            herdr.visible_tab().unwrap(),
+            Some(herdr.pane(&elsewhere).unwrap().tab_id)
+        );
+    }
+
+    #[test]
+    fn a_view_reopened_in_a_tab_out_of_sight_leaves_the_humans_tab_alone() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+        let elsewhere = herdr.add_tab("w1", "other", Path::new("/src"), true);
+        herdr.show_tab_of(&elsewhere);
+
+        reopen_here(&herdr, state.path());
+
+        let [(_, placement, _)] = herdr.plugin_panes().try_into().unwrap();
+        assert_eq!(placement, split_off("w1:p1", Side::Right));
+        assert_eq!(
+            herdr.visible_tab().unwrap(),
+            Some(herdr.pane(&elsewhere).unwrap().tab_id)
+        );
+    }
+
+    #[test]
+    fn a_stacked_view_reopened_in_a_tab_out_of_sight_leaves_the_humans_tab_alone() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+        let elsewhere = herdr.add_tab("w1", "other", Path::new("/src"), true);
+        herdr.show_tab_of(&elsewhere);
+
+        reopen(
+            &herdr,
+            state.path(),
+            Path::new(FAKE_SOCKET),
+            Layout::Stacked,
+            Duration::ZERO,
+            &mut || false,
+        );
+
+        let [(_, placement, _)] = herdr.plugin_panes().try_into().unwrap();
+        assert_eq!(placement, split_off("w1:p1", Side::Above));
+        assert_eq!(
+            herdr.visible_tab().unwrap(),
+            Some(herdr.pane(&elsewhere).unwrap().tab_id)
+        );
+    }
+
+    #[test]
+    fn a_view_moved_to_another_tab_reopens_in_that_tab() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+        herdr.move_pane("w1:p2", MoveTo::NewTab).unwrap();
+        let moved_to = herdr.pane("w1:p2").unwrap().tab_id;
+        assert_ne!(moved_to, "w1:t1");
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(!herdr.has_pane("w1:p2"), "{lines:?}");
+        let [(_, placement, _)] = herdr.plugin_panes().try_into().unwrap();
+        assert_eq!(placement, split_off("w1:p2", Side::Right));
+        assert!(!view_path(state.path(), "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_typed_view_moved_to_another_tab_reopens_in_that_tab() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted_typed();
+        record(state.path(), &typed_in("w1:p2")).unwrap();
+        herdr.move_pane("w1:p2", MoveTo::NewTab).unwrap();
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(!herdr.has_pane("w1:p2"), "{lines:?}");
+        let [(_, placement, _)] = herdr.plugin_panes().try_into().unwrap();
+        assert_eq!(placement, split_off("w1:p2", Side::Right));
     }
 
     #[test]
