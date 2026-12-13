@@ -438,8 +438,9 @@ fn plantable_path_entry(path: Option<&std::ffi::OsStr>, writable: &[&Path]) -> O
 /// `path` less every entry a lead could plant a binary in: those
 /// [`plantable_path_entry`] names, and any in the temp dir or under a
 /// world-writable dir, such as its sandbox's temp dir, judged as written, where
-/// it resolves and at each link on the way; and any not UTF-8. `None` when unset or
-/// when no entry is left, since an empty `PATH` searches the cwd.
+/// it resolves, at each link on the way and at each dir a `..` leaves; and any
+/// not UTF-8. `None` when unset or when no entry is left, since an empty `PATH`
+/// searches the cwd.
 fn recorded_path(path: Option<&std::ffi::OsStr>, writable: &[&Path]) -> Option<String> {
     let temp = std::env::temp_dir();
     let off_limits: Vec<PathBuf> = writable
@@ -465,17 +466,18 @@ fn recorded_path(path: Option<&std::ffi::OsStr>, writable: &[&Path]) -> Option<S
 }
 
 /// Every place entry `dir` passes through: where it lands, with its symlinks
-/// resolved one component at a time, and where each link it follows sits,
-/// since whoever can write there can repoint it. `None` past a link loop or
-/// a `..` out of a dir that doesn't exist.
+/// resolved one component at a time, where each link it follows sits and
+/// each dir a `..` leaves, since whoever can write there can repoint what
+/// comes next. `None` past a link loop or a `..` out of a dir that doesn't exist.
 fn path_walk(dir: &Path) -> Option<Vec<PathBuf>> {
-    fn walk(dir: &Path, links: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    fn walk(dir: &Path, points: &mut Vec<PathBuf>, links: &mut usize) -> Option<PathBuf> {
         use std::path::Component;
         let mut at = PathBuf::from("/");
         for component in dir.components() {
             match component {
                 Component::RootDir | Component::CurDir => {}
                 Component::ParentDir if at.exists() => {
+                    points.push(at.clone());
                     at.pop();
                 }
                 Component::Normal(name) => {
@@ -487,11 +489,12 @@ fn path_walk(dir: &Path) -> Option<Vec<PathBuf>> {
                         at = next;
                         continue;
                     }
-                    if links.len() >= 40 {
+                    if *links >= 40 {
                         return None;
                     }
-                    links.push(next.clone());
-                    at = walk(&at.join(std::fs::read_link(&next).ok()?), links)?;
+                    *links += 1;
+                    points.push(next.clone());
+                    at = walk(&at.join(std::fs::read_link(&next).ok()?), points, links)?;
                 }
                 Component::ParentDir | Component::Prefix(_) => return None,
             }
@@ -499,7 +502,7 @@ fn path_walk(dir: &Path) -> Option<Vec<PathBuf>> {
         Some(at)
     }
     let mut points = vec![];
-    let end = walk(dir, &mut points)?;
+    let end = walk(dir, &mut points, &mut 0)?;
     points.push(end);
     Some(points)
 }
@@ -2970,31 +2973,36 @@ mod tests {
     }
 
     /// A dir no world-writable dir holds, unlike the temp dir.
-    fn private_dir() -> Option<tempfile::TempDir> {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        std::fs::create_dir_all(&target).unwrap();
-        let dir = tempfile::tempdir_in(&target).unwrap();
-        let real = dir.path().canonicalize().unwrap();
-        match under_world_writable(dir.path()) || under_world_writable(&real) {
-            true => {
-                eprintln!(
-                    "skipped: {} is under a world-writable dir",
-                    target.display()
-                );
-                None
+    fn private_dir() -> tempfile::TempDir {
+        let candidates = ["XDG_RUNTIME_DIR", "HOME"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from);
+        for parent in candidates {
+            let Ok(dir) = tempfile::tempdir_in(&parent) else {
+                continue;
+            };
+            let real = dir.path().canonicalize().unwrap();
+            if !under_world_writable(dir.path()) && !under_world_writable(&real) {
+                return dir;
             }
-            false => Some(dir),
         }
+        panic!("needs $XDG_RUNTIME_DIR or $HOME set to a dir no world-writable dir holds");
     }
 
     #[test]
     fn symlinked_and_missing_path_entries_are_judged_where_they_resolve() {
         use std::os::unix::fs::symlink;
-        let Some(root) = private_dir() else { return };
+        let root = private_dir();
         let root = root.path();
         let worktree = root.join("worktree");
         let state = root.join("state");
-        for dir in [&worktree, &state, &root.join("real/bin")] {
+        for dir in [
+            &worktree,
+            &state,
+            &root.join("real/bin"),
+            &worktree.join("sub"),
+        ] {
             std::fs::create_dir_all(dir).unwrap();
         }
         symlink(&worktree, root.join("to-worktree")).unwrap();
@@ -3005,6 +3013,7 @@ mod tests {
         symlink(root.join("real"), root.join("to-real")).unwrap();
         symlink(root.join("real"), worktree.join("link")).unwrap();
         symlink(worktree.join("link"), root.join("via-worktree")).unwrap();
+        symlink(worktree.join("sub/../../real/bin"), root.join("climbs-out")).unwrap();
         let entry = |rel: &str| root.join(rel).display().to_string();
         let given = [
             entry("to-worktree/bin"),
@@ -3014,6 +3023,8 @@ mod tests {
             entry("missing/../to-worktree"),
             entry("via-worktree/bin"),
             entry("via-worktree/bin/"),
+            entry("climbs-out"),
+            entry("real/bin/../bin"),
             entry("real/bin"),
             entry("to-real/bin"),
             entry("not-yet/bin"),
@@ -3023,6 +3034,7 @@ mod tests {
         let kept = recorded_path(Some(given.as_ref()), &[&worktree, &state]);
 
         let expected = [
+            entry("real/bin/../bin"),
             entry("real/bin"),
             entry("to-real/bin"),
             entry("not-yet/bin"),
