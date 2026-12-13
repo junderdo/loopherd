@@ -1979,6 +1979,101 @@ mod tests {
     }
 
     #[test]
+    fn a_preferred_worker_the_ledger_cant_flag_is_noted_without_the_ledgers_failure() {
+        let setup = worker_setup("printf '1\\n'", "sandbox = \"prefer\"");
+        let mut ledger = crate::ledger::NoUpdate(MemLedger::default());
+        let req = FeedRequest {
+            sandbox: sandbox_unavailable,
+            ..setup.request(false, None)
+        };
+
+        let fed = feed(&herdr(), &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
+
+        let warning = "zpr-1 runs unsandboxed (it has no worktree of its own, and its sandbox \
+                       won't open the main checkout); give herd prs's template pr a branch";
+        assert!(
+            fed.lines.contains(&format!(
+                "warning: zpr-1: {warning}; not flagged in the ledger: disk full"
+            )),
+            "{:?}",
+            fed.lines
+        );
+        let (mailbox, _) = Mailboxes::at(&setup.config.path().join("reports"))
+            .history("zpr-1")
+            .unwrap();
+        let notes: Vec<_> = (mailbox.iter())
+            .filter_map(|e| match &e.body {
+                crate::report::Body::Note { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes, [warning]);
+    }
+
+    #[test]
+    fn a_preferred_worker_whose_worktree_is_in_claudes_temp_dir_has_the_warning_in_its_mailbox() {
+        // SAFETY: getuid can't fail and touches no memory.
+        let claude_tmp = std::env::temp_dir().join(format!("claude-{}", unsafe { libc::getuid() }));
+        fs::create_dir_all(&claude_tmp).unwrap();
+        let root = tempfile::tempdir_in(&claude_tmp).unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let setup = Setup::new("printf '1\\n'", 5);
+        let file = setup.config.path().join("herds/prs.toml");
+        let herd = fs::read_to_string(&file).unwrap().replace(
+            &format!("repo = {:?}\n", setup.repo.path().display().to_string()),
+            &format!("repo = {repo:?}\n"),
+        );
+        let herd = herd.replace(
+            "[queue]",
+            "branch = \"feat/{number}\"\n[worker]\nsandbox = \"prefer\"\n[queue]",
+        );
+        fs::write(file, herd).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            env: |name| (name == "CLAUDE_CODE_TMPDIR").then(|| std::env::temp_dir().into()),
+            home: home.path().to_path_buf(),
+            ..setup.paths()
+        };
+        let req = FeedRequest {
+            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            ..setup.request(false, None)
+        };
+
+        let fed = feed(
+            &herdr(),
+            &mut MemLedger::default(),
+            &paths,
+            &req,
+            Some("w1"),
+        )
+        .unwrap();
+
+        let (mailbox, _) = Mailboxes::at(&setup.config.path().join("reports"))
+            .history("zpr-1")
+            .unwrap();
+        let notes: Vec<_> = (mailbox.iter())
+            .filter_map(|e| match &e.body {
+                crate::report::Body::Note { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notes.len() == 1
+                && notes[0].starts_with(
+                    "zpr-1's sandbox can't keep it out of herd prs's other worktrees: its worktree "
+                )
+                && notes[0].contains(&format!(" is inside {}", claude_tmp.display())),
+            "{notes:?} {:?}",
+            fed.lines
+        );
+        assert!(
+            fed.lines.contains(&format!("warning: zpr-1: {}", notes[0])),
+            "{:?}",
+            fed.lines
+        );
+    }
+
+    #[test]
     fn a_broken_config_toml_doesnt_stop_a_feed_of_sandboxed_workers() {
         let setup = worker_setup("printf '1\\n'", "sandbox = \"prefer\"");
         let file = setup.config.path().join("herds/prs.toml");
