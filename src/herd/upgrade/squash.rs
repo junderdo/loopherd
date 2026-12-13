@@ -14,8 +14,8 @@ const STACK_STEP: &str =
 merge `origin/<default>` into the child and push, never force-push, before
 the child's gate and merge.";
 
-/// A fragment of the stack step, so a prompt holding it isn't given it twice.
-const HAS_STACK_STEP: &str = "squash-merged";
+/// A fragment only the stack step holds, so a prompt with it isn't given it twice.
+const HAS_STACK_STEP: &str = "into the child and push, never force-push";
 
 /// Where `--merge` stands as a word of `line`, punctuation such as a closing
 /// backtick ending it.
@@ -30,8 +30,16 @@ fn merge_flags(line: &str) -> Vec<usize> {
         .collect()
 }
 
-fn is_merge_line(line: &str) -> bool {
-    line.contains("gh pr merge") && !merge_flags(line).is_empty()
+/// The lines whose `--merge` belongs to a `gh pr merge`: on its line, or on
+/// the next when its own line has none, as a wrapped command has.
+fn merge_lines(lines: &[&str]) -> BTreeSet<usize> {
+    let opens = |i: usize| lines[i].contains("gh pr merge");
+    (0..lines.len())
+        .filter(|&i| {
+            let wrapped = i > 0 && opens(i - 1) && merge_flags(lines[i - 1]).is_empty();
+            (opens(i) || wrapped) && !merge_flags(lines[i]).is_empty()
+        })
+        .collect()
 }
 
 fn squashed(line: &str) -> String {
@@ -42,12 +50,33 @@ fn squashed(line: &str) -> String {
     line
 }
 
+/// How often `needle` starts in `hay`, overlaps counted.
+fn occurrences(hay: &str, needle: &str) -> usize {
+    hay.char_indices()
+        .filter(|&(at, _)| hay[at..].starts_with(needle))
+        .count()
+}
+
+/// `prompt`'s lines, each as its byte span without the line break.
+fn line_spans(prompt: &str) -> Vec<(usize, usize)> {
+    let mut at = 0;
+    prompt
+        .split_inclusive('\n')
+        .map(|line| {
+            let start = at;
+            at += line.len();
+            (start, start + line.trim_end_matches(['\n', '\r']).len())
+        })
+        .collect()
+}
+
 impl PromptEdit for SquashMerge {
+    /// Each changed line is replaced with the lines around it, as few as make
+    /// the fragment appear once, so a repeated line is still placed.
     fn replacements(&self, prompt: &str) -> Placed<Vec<(String, String)>> {
-        let lines: Vec<&str> = prompt.lines().collect();
-        let merge_lines: BTreeSet<usize> = (0..lines.len())
-            .filter(|&i| is_merge_line(lines[i]))
-            .collect();
+        let spans = line_spans(prompt);
+        let lines: Vec<&str> = spans.iter().map(|&(s, e)| &prompt[s..e]).collect();
+        let merge_lines = merge_lines(&lines);
         let Some(&first) = merge_lines.first() else {
             return Placed::Has;
         };
@@ -61,29 +90,49 @@ impl PromptEdit for SquashMerge {
         if step.is_some() {
             changed.insert(paragraph_end);
         }
-        let mut replacements = vec![];
+        let fragment = |(a, b): (usize, usize)| &prompt[spans[a].0..spans[b].1];
+        let mut windows: Vec<(usize, usize)> = vec![];
         for i in changed {
-            let line = lines[i];
-            let matches = prompt.matches(line).count();
-            if matches != 1 {
-                return Placed::Unplaced { matches };
+            let (mut a, mut b) = (i, i);
+            while occurrences(prompt, fragment((a, b))) != 1 {
+                if a == 0 && b == lines.len() - 1 {
+                    return Placed::Unplaced {
+                        matches: occurrences(prompt, fragment((a, b))),
+                    };
+                }
+                (a, b) = (a.saturating_sub(1), (b + 1).min(lines.len() - 1));
             }
-            let mut new = match merge_lines.contains(&i) {
-                true => squashed(line),
-                false => line.to_string(),
-            };
-            if i == paragraph_end
-                && let Some(step) = &step
-            {
-                new.push_str(step);
+            match windows.last_mut() {
+                Some(last) if a <= last.1 => *last = (last.0.min(a), last.1.max(b)),
+                _ => windows.push((a, b)),
             }
-            replacements.push((line.to_string(), new));
         }
+        let replacements = windows
+            .into_iter()
+            .map(|(a, b)| {
+                let mut new = String::new();
+                for i in a..=b {
+                    match merge_lines.contains(&i) {
+                        true => new.push_str(&squashed(lines[i])),
+                        false => new.push_str(lines[i]),
+                    }
+                    if i == paragraph_end
+                        && let Some(step) = &step
+                    {
+                        new.push_str(step);
+                    }
+                    if i < b {
+                        new.push_str(&prompt[spans[i].1..spans[i + 1].0]);
+                    }
+                }
+                (fragment((a, b)).to_string(), new)
+            })
+            .collect();
         Placed::Edited(replacements)
     }
 
     fn unplaced(&self, matches: usize) -> String {
-        format!("a line it changes appears {matches} times")
+        format!("its lines, and every line around them, appear {matches} times")
     }
 
     fn place_name(&self) -> String {
@@ -91,10 +140,10 @@ impl PromptEdit for SquashMerge {
     }
 
     fn snippet(&self, prompt: &str) -> String {
-        let lines: Vec<String> = prompt
-            .lines()
-            .filter(|line| is_merge_line(line))
-            .map(squashed)
+        let lines: Vec<&str> = prompt.lines().collect();
+        let lines: Vec<String> = merge_lines(&lines)
+            .into_iter()
+            .map(|i| squashed(lines[i]))
             .collect();
         match prompt.contains(HAS_STACK_STEP) {
             true => lines.join("\n"),
@@ -117,17 +166,75 @@ mod tests {
             squashed("Merge with `gh pr merge 7 --merge`."),
             "Merge with `gh pr merge 7 --squash`."
         );
-        assert!(!is_merge_line("gh pr merge 7 --merged"));
-        assert!(!is_merge_line("gh pr merge 7 ---merge"));
-        assert!(!is_merge_line("git merge --merge"));
+        for line in [
+            "gh pr merge 7 --merged",
+            "gh pr merge 7 ---merge",
+            "git merge --merge",
+        ] {
+            assert!(merge_lines(&[line]).is_empty(), "{line}");
+        }
+    }
+
+    fn with_step(prompt: &str) -> String {
+        format!("{prompt}\n\n{STACK_STEP}")
     }
 
     #[test]
-    fn a_repeated_merge_line_is_not_placed() {
-        let line = "gh pr merge 7 --merge\n";
+    fn a_repeated_merge_line_is_swapped_everywhere() {
+        let line = "gh pr merge 7 --merge";
+        let squashed = "gh pr merge 7 --squash";
         assert_eq!(
-            SquashMerge.place(&format!("{line}\n{line}")),
-            Placed::Unplaced { matches: 2 }
+            SquashMerge.place(&format!("{line}\n\n{line}\n")),
+            Placed::Edited(format!("{}\n\n{squashed}\n", with_step(squashed)))
+        );
+    }
+
+    #[test]
+    fn a_repeated_paragraph_end_still_takes_the_stack_step() {
+        assert_eq!(
+            SquashMerge.place("x\n   stop.\n\n`gh pr merge 1 --merge`\n   stop.\n"),
+            Placed::Edited(format!(
+                "x\n   stop.\n\n{}\n",
+                with_step("`gh pr merge 1 --squash`\n   stop.")
+            ))
+        );
+    }
+
+    #[test]
+    fn a_merge_flag_wrapped_onto_the_next_line_is_swapped() {
+        assert_eq!(
+            SquashMerge.place("run `gh pr merge <n>\n--merge --match-head-commit <sha>`.\n"),
+            Placed::Edited(format!(
+                "{}\n",
+                with_step("run `gh pr merge <n>\n--squash --match-head-commit <sha>`.")
+            ))
+        );
+    }
+
+    #[test]
+    fn a_prompt_merely_mentioning_squash_merged_still_gets_the_stack_step() {
+        let prose = "PRs here are squash-merged elsewhere.\n\n";
+        assert_eq!(
+            SquashMerge.place(&format!("{prose}gh pr merge 7 --merge\n")),
+            Placed::Edited(format!("{prose}{}\n", with_step("gh pr merge 7 --squash")))
+        );
+        assert_eq!(
+            SquashMerge.place(&format!("gh pr merge 7 --squash\n\n{STACK_STEP}\n")),
+            Placed::Has
+        );
+    }
+
+    #[test]
+    fn an_inline_multiline_basic_prompt_with_bare_quotes_is_edited() {
+        let ask = "`gh pr merge 7 --merge`.\nSingle-quote it ('...', not \"...\").";
+        let raw: toml_edit::Value = format!("\"\"\"\n{ask}\n\"\"\"").parse().unwrap();
+        let Some(Placed::Edited(edited)) = SquashMerge.place_in_toml(&raw) else {
+            panic!("not edited");
+        };
+        let squashed = ask.replace("--merge", "--squash");
+        assert_eq!(
+            edited.to_string(),
+            format!("\"\"\"\n{}\n\"\"\"", with_step(&squashed))
         );
     }
 
