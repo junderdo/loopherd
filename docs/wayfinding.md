@@ -249,6 +249,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D240](decisions/D240.md) | Amends D118. Replacing the pre-D118 skill copy falls back from the `RENAME_EXCHANGE` swap to the two renames on any error, unless the swap took effect anyway; removing the swapped-out copy never follows a symlink (LH-860). |
 | [D241](decisions/D241.md) | Amends D183. Spawning onto a kept branch fast-forwards it to origin's when origin's is strictly ahead, so a re-spawned grill-batch member sees the relayed answer; the local relay commits in the relayer's own worktree, detached at `origin/<branch>`, and pushes with `git push origin HEAD:<branch>` (LH-862). |
 | [D242](decisions/D242.md) | Refines D237. A clone is removed only when every branch, detached HEAD and other ref is pushed and merged and it holds no stash; it carries the main checkout's ssh, identity and credential settings; trust is written just before Claude starts, re-checked after a settle, keyed by real path, under a lock beside `.claude.json` (LH-904). |
+| [D243](decisions/D243.md) | Amends D112, D140. The shepherd's watch prints a led herd's attended `merged` once its lead holds no watch lock on two checks in a row (same herdr), keyed `<name> merged since <created>` by both watches, each skipping the other's; with no watch running the grill's close-out prompt announces it, and the shepherd closes out and feeds until reaped when the herd is unled or its lead drained. From a batch grill accepted on the card (LH-484). |
 
 ## Emerging model
 
