@@ -28,8 +28,8 @@ pub struct Upgrade<'a> {
     pub terminal: Option<&'a mut dyn BufRead>,
     /// Renders a herd's named template as init would write it, only when offered.
     pub render: &'a dyn Fn(&str, &str) -> Result<NewTemplate>,
-    /// Whether a repo's tracker is local, whose herd upgrade offers no
-    /// grill-batch; none when it can't be read.
+    /// Whether a repo's tracker is local, whose source cuts member names to
+    /// fit; none when it can't be read.
     pub local_tracker: &'a dyn Fn(&Path) -> Option<bool>,
 }
 
@@ -163,10 +163,11 @@ static MIGRATIONS: [Migration; 9] = [
     },
 ];
 
-/// Not for a local tracker's herd, whose batch grill only init writes, nor for
-/// one whose tracker can't be read, which init couldn't render it for.
+/// A local source cuts each id to fit; elsewhere `<herd>-grill-batch-<number>`
+/// must. Not for a herd whose tracker can't be read, which init couldn't render it for.
 fn grill_batch(herd: &Herd) -> State {
     match local_tracker(herd) {
+        Some(true) => template(herd, "grill-batch"),
         Some(false) if member_name_fits(herd, "grill-batch") => template(herd, "grill-batch"),
         _ => State::Current,
     }
@@ -1901,42 +1902,50 @@ merge = false # the human merges
     }
 
     #[test]
-    fn grill_batch_is_offered_only_to_a_herd_whose_grill_batch_member_name_fits() {
+    fn grill_batch_is_offered_to_a_herd_whose_member_name_fits_or_whose_tracker_is_local() {
         let without = GRILLLESS.replace(
             "[template.grill-batch]\nparams = []\nprompt = \"batch\"\n\n",
             "",
         );
         let (_dir, paths, fits, too_long) = herds_at_the_limit(&without, 13);
 
-        let pending = pending(&paths, &|_| Some(false)).unwrap();
+        let not_local = pending(&paths, &|_| Some(false)).unwrap();
+        let local = pending(&paths, &|_| Some(true)).unwrap();
 
         assert_eq!(
-            pending,
+            not_local,
+            [
+                (fits.clone(), vec!["grill", "grill-batch"]),
+                (too_long.clone(), vec!["grill"])
+            ]
+        );
+        assert_eq!(
+            local,
             [
                 (fits, vec!["grill", "grill-batch"]),
-                (too_long, vec!["grill"])
+                (too_long, vec!["grill", "grill-batch"])
             ]
         );
     }
 
     #[test]
-    fn grill_batch_is_pending_only_for_a_herd_whose_tracker_reads_as_not_local() {
+    fn grill_batch_is_pending_only_for_a_herd_whose_tracker_can_be_read() {
         let without = LED.replace(
             "[template.grill-batch]\nparams = [\"number\"]\nprompt = \"batch {number}\"\n\n",
             "",
         );
         let (_dir, paths) = herds(&without);
 
-        let readable = pending(&paths, &|_| Some(false)).unwrap();
+        let not_local = pending(&paths, &|_| Some(false)).unwrap();
+        let local = pending(&paths, &|_| Some(true)).unwrap();
         let unreadable = pending(&paths, &|_| None).unwrap();
 
-        assert_eq!(
-            readable,
-            [(
-                "h".to_string(),
-                vec!["lead-follow-ups-ready", "grill-batch"]
-            )]
-        );
+        let offered = [(
+            "h".to_string(),
+            vec!["lead-follow-ups-ready", "grill-batch"],
+        )];
+        assert_eq!(not_local, offered);
+        assert_eq!(local, offered);
         assert_eq!(
             unreadable,
             [("h".to_string(), vec!["lead-follow-ups-ready"])]
