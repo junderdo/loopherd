@@ -423,17 +423,13 @@ impl Marks<'_> {
     /// Takes the mark's lock, `<member>.<kind>.lock`, within `wait`, for a
     /// read and change that no other holder interleaves with.
     pub fn hold(&self, member: &str, kind: &str, wait: Duration) -> Result<Held> {
-        self.create_dir()?;
-        let lock = self.path(member, &format!("{kind}.lock"));
         let given_up = Instant::now() + wait;
-        let lock = loop {
-            let file = open_regular(&lock)?;
-            if let Some(held) =
-                Lock::try_take(file).with_context(|| format!("lock {}", lock.display()))?
-            {
-                break held;
+        loop {
+            if let Some(held) = self.try_hold(member, kind)? {
+                return Ok(held);
             }
             if Instant::now() >= given_up {
+                let lock = self.path(member, &format!("{kind}.lock"));
                 let holder =
                     open_regular(&lock).map_or_else(|_| String::new(), |f| crate::lock::holder(&f));
                 bail!(
@@ -443,12 +439,21 @@ impl Marks<'_> {
                 );
             }
             std::thread::sleep(Duration::from_millis(10));
-        };
-        Ok(Held {
+        }
+    }
+
+    /// Takes the mark's lock as [`Marks::hold`] does, or `None` at once if
+    /// another holder has it, without looking that holder up.
+    pub fn try_hold(&self, member: &str, kind: &str) -> Result<Option<Held>> {
+        self.create_dir()?;
+        let lock = self.path(member, &format!("{kind}.lock"));
+        let file = open_regular(&lock)?;
+        let taken = Lock::try_take(file).with_context(|| format!("lock {}", lock.display()))?;
+        Ok(taken.map(|lock| Held {
             path: self.path(member, kind),
             new: self.path(member, &format!("{kind}.new")),
             _lock: lock,
-        })
+        }))
     }
 
     /// The store marks named `.<prefix><name>`, as each `name`.

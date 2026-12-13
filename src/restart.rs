@@ -220,7 +220,7 @@ pub fn restart(
     let read = aside.prev;
     let shell = (current.pane_id != agent.pane_id && current.env_pane_id.is_none())
         .then(|| (req.pane_shell)(&agent.pane_id));
-    ledger.update(name, &mut |current| {
+    let unrecorded = ledger.update(name, &mut |current| {
         // Its agent keeps the recorded id in `$HERDR_PANE_ID`, as after a missed move hook.
         if current.pane_id != agent.pane_id {
             let recorded = std::mem::take(&mut current.pane_id);
@@ -233,8 +233,11 @@ pub fn restart(
         current.tab_id = Some(agent.tab_id.clone());
         current.unsandboxed = unsandboxed.clone();
         Ok(())
-    })?;
+    });
     // The handoff is already set aside, so the resume prompt is the only way back.
+    let unrecorded = unrecorded
+        .err()
+        .map(|e| format!("its ledger entry wasn't updated with its pane: {e:#}"));
     let uncleared = ledger
         .started(name, now, false)
         .unwrap_or_else(|e| Some(format!("no start entry in its mailbox: {e:#}")));
@@ -251,6 +254,7 @@ pub fn restart(
     let warning: String = warnings
         .iter()
         .chain(&aside.warning)
+        .chain(&unrecorded)
         .chain(&uncleared)
         .map(|w| format!("\nwarning: {w}"))
         .collect();
@@ -774,6 +778,8 @@ mod tests {
         herdr: FakeHerdr,
         /// The lead whose sandboxed Claude runs the restart, if one does.
         caller: Option<&'static str>,
+        /// Whether the ledger refuses every update, as a read-only ledger.json does.
+        fails_update: bool,
     }
 
     impl World {
@@ -791,6 +797,7 @@ mod tests {
                 state,
                 herdr: FakeHerdr::new(&[("w1", "loopherd")]).with_agent("lh-1"),
                 caller: None,
+                fails_update: false,
             }
         }
 
@@ -878,7 +885,7 @@ mod tests {
                 herdr: &self.herdr,
                 follows,
                 continued,
-                fails_update: false,
+                fails_update: self.fails_update,
                 state: self.state.path(),
                 before_restart: Default::default(),
                 clears_before: self
@@ -1179,6 +1186,26 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("mailbox.jsonl"), "{out}");
+        assert_eq!(w.herdr.prompts().len(), 2);
+        assert!(!w.state.path().join("handoffs/lh-1/handoff.md").exists());
+    }
+
+    #[test]
+    fn a_ledger_update_that_fails_after_the_set_aside_is_warned_of_after_the_handoff_prompt() {
+        let mut w = World::new();
+        w.fails_update = true;
+
+        let (result, _) = w.restart(true, true);
+
+        let out = result.unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "restarted lh-1 in session new; prompted it to read {}\n\
+                 warning: its ledger entry wasn't updated with its pane: the ledger is read-only",
+                w.handoff()
+            )
+        );
         assert_eq!(w.herdr.prompts().len(), 2);
         assert!(!w.state.path().join("handoffs/lh-1/handoff.md").exists());
     }
@@ -3141,13 +3168,21 @@ mod tests {
     }
 
     #[test]
-    fn a_self_restart_whose_restart_fails_after_using_the_handoff_leaves_a_note() {
+    fn a_self_restart_whose_ledger_update_fails_after_using_the_handoff_notes_the_warning() {
         let w = World::new();
         w.handed_off();
         let waited = w.wait_with(Duration::from_secs(5), true, None).unwrap();
-        assert!(matches!(waited, Waited::GaveUp));
+        assert!(matches!(waited, Waited::Restarted));
         assert!(!w.state.path().join("handoffs/lh-1/handoff.md").exists());
-        assert_eq!(w.notes(), ["self-restart failed: the ledger is read-only"]);
+        assert_eq!(w.herdr.prompts().len(), 2);
+        let notes = w.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains(
+                "\nwarning: its ledger entry wasn't updated with its pane: the ledger is read-only"
+            ),
+            "{notes:?}"
+        );
     }
 
     #[test]
