@@ -1270,7 +1270,7 @@ impl std::fmt::Display for BrokersOwn {
 }
 
 /// The binary `lead`'s broker records, given until `own`'s deadline to move
-/// onto `own` when it follows that install.
+/// onto `own` when it follows that install, or to write a record it hasn't yet.
 fn recorded_after_moving(
     paths: &Paths,
     lead: &str,
@@ -1278,10 +1278,9 @@ fn recorded_after_moving(
 ) -> Option<crate::broker::Binary> {
     loop {
         let recorded = crate::broker::recorded_binary(paths, lead);
-        // A broker just started may not have written its record yet.
         let waits = match &recorded {
             Some(r) => !own.runs(r) && own.followed_by(r),
-            None => own.on_path,
+            None => own.on_path && !crate::broker::record_written(paths, lead),
         };
         let moved_by = own
             .moved_by
@@ -3539,6 +3538,25 @@ mod tests {
 
         assert_eq!(brokers.len(), 1, "{brokers:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_broker_whose_record_names_no_build_is_warned_about_without_a_wait() {
+        let mut m = machine(&ALL);
+        let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, "300\n").unwrap();
+        m.install.broker_move_grace = Duration::from_secs(5);
+
+        let started = std::time::Instant::now();
+        let brokers = broker_problems(&m);
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(brokers.len(), 1, "{brokers:?}");
+        assert!(
+            brokers[0].contains("a loopherd from before brokers recorded their build"),
+            "{}",
+            brokers[0]
+        );
     }
 
     #[test]

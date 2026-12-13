@@ -2866,6 +2866,12 @@ pub fn recorded_binary(paths: &Paths, lead: &str) -> Option<Binary> {
     })
 }
 
+/// Whether `lead`'s broker has written its lock record, which one just
+/// started, or one exiting, has not.
+pub fn record_written(paths: &Paths, lead: &str) -> bool {
+    read_record(&lock_file(paths, lead)).is_some_and(|text| !text.trim().is_empty())
+}
+
 /// The install `lead`'s broker last couldn't move onto, which it won't try again.
 pub fn failed_install(paths: &Paths, lead: &str) -> Option<FileId> {
     let text = read_record(&lock_file(paths, lead))?;
