@@ -2013,7 +2013,12 @@ mod tests {
     #[test]
     fn a_preferred_worker_whose_worktree_is_in_claudes_temp_dir_has_the_warning_in_its_mailbox() {
         // SAFETY: getuid can't fail and touches no memory.
-        let claude_tmp = std::env::temp_dir().join(format!("claude-{}", unsafe { libc::getuid() }));
+        let uid_dir = format!("claude-{}", unsafe { libc::getuid() });
+        // A sandboxed command's temp dir is already Claude Code's, and counts as the root itself.
+        let claude_tmp = match std::env::temp_dir() {
+            base if base.ends_with(&uid_dir) => base,
+            base => base.join(&uid_dir),
+        };
         fs::create_dir_all(&claude_tmp).unwrap();
         let root = tempfile::tempdir_in(&claude_tmp).unwrap();
         let repo = crate::worktree::testing::repo_with_origin(root.path());
