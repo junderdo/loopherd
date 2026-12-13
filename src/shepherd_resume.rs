@@ -399,9 +399,10 @@ fn resume_from_moved_handoff(
          `--all`), re-arm your watch, read the shepherd runbook of the repo you run in and of \
          each repo your herds sit in (the herd file's `repo =`), where each has one \
          (`docs/agents/shepherd.md` unless that repo's AGENTS.md says otherwise), and \
-         continue from the handoff's next steps, following the procedure in the runbook of \
-         the step's repo where it has one and the handoff's method otherwise; where they \
-         disagree, that runbook wins.{warning}",
+         continue from the handoff's next steps, each by \
+         the procedure in the runbook of the step's repo (the repo its work is in), \
+         else in the runbook of the repo you run in, else the handoff's method; where a \
+         runbook and the handoff disagree, that runbook wins.{warning}",
         read.display(),
         humantime::format_rfc3339_seconds(written),
     );

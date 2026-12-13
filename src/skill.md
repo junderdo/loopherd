@@ -381,10 +381,11 @@ The plan, in order.
 What would bite whoever picks this up.
 ```
 
-A shepherd's next step names the work and, where the runbook of the work's
-repo has a procedure for it, points to that instead of a skill or method of
-its own ("grill <task> per <repo>'s runbook, Grilling section"); where it
-has none, the step names the method. Where a handoff and that repo's runbook
+A shepherd's next step names the work and, where the runbook of the step's
+repo (the repo its work is in), else the runbook of the repo the shepherd
+runs in, has a procedure for it, points to that instead of a skill or method
+of its own ("grill <task> per <repo>'s runbook, Grilling section"); where
+neither has one, the step names the method. Where a handoff and that runbook
 disagree, the runbook wins. A lead's procedures live in its prompt file, so
 a lead's next step points there the same way, never to a runbook: its
 successor is never sent to one.
@@ -559,9 +560,9 @@ history, `--since <time>` or plain `--all`), then re-arm your watch,
 read the shepherd runbook of the repo you run in and of each repo your herds
 sit in (the herd file's `repo =`), where each has one (`docs/agents/shepherd.md`
 unless that repo's AGENTS.md says otherwise), and carry on from its next
-steps, each by the procedure in the runbook of the step's repo where it has
-one and by the handoff's method otherwise: where they disagree, that runbook
-wins.
+steps, each by the procedure in the runbook of the step's repo (the repo its work is in), else in the runbook of the repo
+you run in, else the handoff's method. Where a runbook and the handoff
+disagree, that runbook wins.
 
 ### Notifying the human
 

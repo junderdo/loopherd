@@ -538,7 +538,7 @@ fn refuse_a_directory_at_our_names(skills_dir: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::report::Kind;
     use clap::ValueEnum;
@@ -734,6 +734,23 @@ mod tests {
         assert!(read < write, "reading reports comes after writing: {own}");
     }
 
+    /// The step's repo's runbook, then the one the shepherd runs beside, then the handoff (D216).
+    pub(crate) fn assert_fallback_chain(text: &str) {
+        let chain = [
+            "the procedure in the runbook of the step's repo (the repo its work is in)",
+            "else in the runbook of the repo you run in",
+            "else the handoff's method",
+        ];
+        let at: Vec<usize> = chain
+            .iter()
+            .map(|link| {
+                text.find(link)
+                    .unwrap_or_else(|| panic!("misses {link:?}: {text}"))
+            })
+            .collect();
+        assert!(at.is_sorted(), "fallback chain out of order: {text}");
+    }
+
     #[test]
     fn a_resumed_shepherd_reads_the_runbook_before_the_handoffs_next_steps() {
         let own = section("\n### Your own handoff\n", "\n### Notifying the human\n");
@@ -744,23 +761,23 @@ mod tests {
         let next_steps = resume.find("carry on from its next steps").expect(resume);
         assert!(runbook < next_steps, "{resume}");
         assert!(resume.contains("that runbook wins"), "{resume}");
-        for fallback in [
-            "the herd file's `repo =`), where each has one (`docs/agents/shepherd.md`",
-            "by the procedure in the runbook of the step's repo where it has one",
-            "by the handoff's method otherwise",
-        ] {
-            assert!(resume.contains(fallback), "{resume}");
-        }
+        assert!(
+            resume.contains(
+                "the herd file's `repo =`), where each has one (`docs/agents/shepherd.md`"
+            ),
+            "{resume}"
+        );
+        assert_fallback_chain(resume);
     }
 
     #[test]
     fn a_handoffs_next_step_names_the_work_and_the_runbooks_procedure_not_a_method() {
         let handoffs = section("\n### Handoffs\n", "**Restart**");
         for rule in [
-            "A shepherd's next step names the work and, where the runbook of the work's repo has a procedure for it, points to that instead of a skill or method of its own",
+            "A shepherd's next step names the work and, where the runbook of the step's repo (the repo its work is in), else the runbook of the repo the shepherd runs in, has a procedure for it, points to that instead of a skill or method of its own",
             "grill <task> per <repo>'s runbook, Grilling section",
-            "where it has none, the step names the method",
-            "Where a handoff and that repo's runbook disagree, the runbook wins",
+            "where neither has one, the step names the method",
+            "Where a handoff and that runbook disagree, the runbook wins",
             "A lead's procedures live in its prompt file",
             "never to a runbook",
         ] {
