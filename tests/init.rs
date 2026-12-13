@@ -9210,21 +9210,45 @@ fn with_grill_batch_the_local_backlog_keeps_live_grills_and_waiting_batches() {
 }
 
 #[test]
-fn herd_upgrade_still_offers_a_local_herd_no_grill_batch() {
-    let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&[
+fn herd_upgrade_gives_a_local_herd_without_grill_batch_the_herd_file_and_prompt_init_writes() {
+    let local = [
         "--tracker",
         "local",
         "--with",
         "groom",
         "--with",
         "wayfinding",
-    ]));
+    ];
+    let routed = Fixture::new(&["acme"]);
+    assert_ok(&routed.init(&[&local[..], &["--with", "grill-batch"]].concat()));
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&local));
 
-    let upgrade = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+        return;
+    };
 
-    assert_ok(&upgrade);
-    assert_eq!(text(&upgrade.stdout), "herd widgets is up to date\n");
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("grill-batch — Adds [template.grill-batch]"),
+        "{shown}"
+    );
+    // Upgrade adds a template at the file's end, so the tables and every line,
+    // comments included, are compared, not their order.
+    let herd_file = |fixture: &Fixture| {
+        let root = fixture.root.path().display().to_string();
+        let text = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+        let mut lines: Vec<_> = text.lines().map(|l| l.replace(&root, "<root>")).collect();
+        lines.sort();
+        (
+            format!("{:?}", herd_toml(fixture)).replace(&root, "<root>"),
+            lines,
+        )
+    };
+    assert_eq!(herd_file(&fixture), herd_file(&routed), "{shown}");
+    assert_eq!(grill_batch_prompt(&fixture), grill_batch_prompt(&routed));
+    assert_ok(&fixture.loopherd(&["herds"]));
 }
 
 #[test]
@@ -9588,7 +9612,7 @@ fn a_rerun_of_a_grill_batch_herd_whose_repo_now_names_a_local_tracker_doesnt_pan
 }
 
 #[test]
-fn herd_upgrade_offers_no_grill_batch_to_a_local_tracker_whatever_its_source() {
+fn herd_upgrade_shows_a_local_herd_grill_batch_over_a_source_the_human_edited() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[
         "--tracker",
@@ -9599,11 +9623,24 @@ fn herd_upgrade_offers_no_grill_batch_to_a_local_tracker_whatever_its_source() {
         "wayfinding",
     ]));
     assert_ok(&fixture.loopherd(&["herd", "set", "widgets", "queue.source", "'echo'"]));
+    let before = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
 
-    let out = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+        return;
+    };
 
     assert_ok(&out);
-    assert_eq!(text(&out.stdout), "herd widgets is up to date\n");
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("Not applied: [queue]'s source isn't the one init writes for this herd."),
+        "{shown}"
+    );
+    assert!(shown.contains("[template.grill-batch]"), "{shown}");
+    assert_eq!(
+        fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap(),
+        before
+    );
+    assert!(!fixture.herds().join("widgets-grill-batch.md").exists());
 }
 
 #[test]

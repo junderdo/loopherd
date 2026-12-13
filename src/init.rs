@@ -1685,8 +1685,8 @@ struct Rendered {
     grill_batch: String,
 }
 
-/// Whether the tracker doc of `repo`'s checkout names a local tracker, whose
-/// herd upgrade offers no grill-batch; none when the checkout or doc can't be read.
+/// Whether the tracker doc of `repo`'s checkout names a local tracker; none when
+/// the checkout or doc can't be read.
 pub fn tracker_is_local(repo: &Path) -> Option<bool> {
     let root = checkout_root(repo).ok()?;
     match tracker::read(&root.join(tracker::TRACKER_DOC)).ok()? {
