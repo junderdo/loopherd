@@ -1409,8 +1409,10 @@ What differs from the shepherd:
 - **Getting ready for a revive.** Keep your watch armed and keep working
   until the human quits your Claude: a quit Claude ends its watch and
   frees its lock, and `loopherd revive` has no check that a running shell
-  fails. Stopping background shells and Monitors applies only before
-  `restart --self`, whose stop must read finished. Any handoff you write,
+  fails. Stopping every background shell and Monitor you started, your
+  watch among them, applies only before `restart --self`, whose stop must
+  read finished; After merge still stops a merged PR's review shells. Any
+  handoff you write,
   for any reason, is followed by `loopherd report --kind handoff`, never a
   plain `note`: the revive's start makes a plain `loopherd restart` refuse
   you anyway, so the report is what the shepherd or human checks in
