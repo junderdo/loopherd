@@ -586,13 +586,13 @@ mod tests {
         let next_steps = prompt.find("the handoff's next steps").expect(&prompt);
         assert!(runbook < next_steps, "{prompt}");
         assert!(prompt.contains("that runbook wins"), "{prompt}");
-        for fallback in [
-            "the herd file's `repo =`), where each has one (`docs/agents/shepherd.md`",
-            "the procedure in the runbook of the step's repo where it has one",
-            "the handoff's method otherwise",
-        ] {
-            assert!(prompt.contains(fallback), "{prompt}");
-        }
+        assert!(
+            prompt.contains(
+                "the herd file's `repo =`), where each has one (`docs/agents/shepherd.md`"
+            ),
+            "{prompt}"
+        );
+        crate::skill::tests::assert_fallback_chain(&prompt);
         assert!(!handoff.exists() && moved.exists());
         assert!(started_prompt(state.path()).contains("Shepherd section"));
     }

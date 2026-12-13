@@ -189,6 +189,8 @@ fn check_write_id(id: &str) -> Result<(), LogError> {
 /// its own for each check that folds with the suite's [`Fold`].
 #[cfg(test)]
 pub mod conformance {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use serde_json::{Value, json};
 
     use super::{Appended, Event, Fold, HerdLog, LogError, MAX_WRITE_ID};
@@ -271,7 +273,11 @@ pub mod conformance {
                         (1..=rounds)
                             .map(|round| {
                                 start.wait();
-                                log.append("alpha", &format!("w{round}"), json!(round))
+                                // A racer that unwound would leave the others at the next barrier forever.
+                                let try_once = AssertUnwindSafe(|| {
+                                    log.append("alpha", &format!("w{round}"), json!(round))
+                                });
+                                catch_unwind(try_once).map_err(|panic| panic_text(&*panic))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -279,17 +285,35 @@ pub mod conformance {
                 .collect();
             racers.into_iter().map(|t| t.join().unwrap()).collect()
         });
+        let panics: Vec<_> = outcomes
+            .iter()
+            .flatten()
+            .filter_map(|o| o.as_ref().err())
+            .collect();
+        if let Some(first) = panics.first() {
+            panic!("{} tries panicked, first: {first}", panics.len());
+        }
         for round in 1..=rounds {
             let seq = round as u64;
             let of_round: Vec<_> = outcomes.iter().map(|o| &o[round - 1]).collect();
-            let new = of_round.iter().filter(|o| ***o == Ok(Appended::New(seq)));
+            let new = of_round
+                .iter()
+                .filter(|o| ***o == Ok(Ok(Appended::New(seq))));
             assert_eq!(new.count(), 1, "w{round}: {of_round:?}");
-            let duplicate = Ok(Appended::Duplicate(seq));
+            let duplicate = Ok(Ok(Appended::Duplicate(seq)));
             let duplicates = of_round.iter().filter(|o| ***o == duplicate).count();
             assert_eq!(duplicates, tries - 1, "w{round}: {of_round:?}");
         }
         let state = log.snapshot("alpha").unwrap().state;
         assert_eq!(state, json!((1..=rounds).collect::<Vec<_>>()));
+    }
+
+    fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+        match (panic.downcast_ref::<String>(), panic.downcast_ref::<&str>()) {
+            (Some(text), _) => text.clone(),
+            (None, Some(text)) => text.to_string(),
+            (None, None) => "a panic with no message".into(),
+        }
     }
 
     pub fn a_retry_with_its_object_keys_reordered_is_a_duplicate(make: Make) {
@@ -455,7 +479,59 @@ pub(crate) use herd_log_conformance;
 
 #[cfg(test)]
 mod tests {
-    use super::{HerdLog, InProcessLog};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use serde_json::Value;
+
+    use super::{Appended, Event, Fold, HerdLog, InProcessLog, LogError, Snapshot, conformance};
 
     super::herd_log_conformance!(|fold| Box::new(InProcessLog::new(fold)) as Box<dyn HerdLog>);
+
+    /// Panics on the first append of `alpha`'s `w5`, then behaves.
+    struct PanicsOnce {
+        inner: InProcessLog,
+        fired: AtomicBool,
+    }
+
+    impl HerdLog for PanicsOnce {
+        fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            if (herd, write_id) == ("alpha", "w5") && !self.fired.swap(true, Ordering::SeqCst) {
+                panic!("append of w5 blew up");
+            }
+            self.inner.append(herd, write_id, body)
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.inner.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+            self.inner.snapshot(herd)
+        }
+    }
+
+    #[test]
+    fn the_race_check_fails_naming_a_panicking_try_instead_of_hanging() {
+        let make = |fold: Fold| {
+            Box::new(PanicsOnce {
+                inner: InProcessLog::new(fold),
+                fired: AtomicBool::new(false),
+            }) as Box<dyn HerdLog>
+        };
+        let (done, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            let check = || conformance::racing_retries_of_one_write_apply_once(&make);
+            done.send(std::panic::catch_unwind(check)).ok();
+        });
+        let failure = outcome
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the race check hung")
+            .expect_err("the race check passed despite a panicking try");
+        let message = failure
+            .downcast_ref::<String>()
+            .expect("a formatted message");
+        assert!(message.contains("append of w5 blew up"), "{message}");
+    }
 }

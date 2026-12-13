@@ -220,7 +220,7 @@ pub fn restart(
     let read = aside.prev;
     let shell = (current.pane_id != agent.pane_id && current.env_pane_id.is_none())
         .then(|| (req.pane_shell)(&agent.pane_id));
-    ledger.update(name, &mut |current| {
+    let unrecorded = ledger.update(name, &mut |current| {
         // Its agent keeps the recorded id in `$HERDR_PANE_ID`, as after a missed move hook.
         if current.pane_id != agent.pane_id {
             let recorded = std::mem::take(&mut current.pane_id);
@@ -233,8 +233,11 @@ pub fn restart(
         current.tab_id = Some(agent.tab_id.clone());
         current.unsandboxed = unsandboxed.clone();
         Ok(())
-    })?;
+    });
     // The handoff is already set aside, so the resume prompt is the only way back.
+    let unrecorded = unrecorded
+        .err()
+        .map(|e| format!("its ledger entry wasn't updated with its pane: {e:#}"));
     let uncleared = ledger
         .started(name, now, false)
         .unwrap_or_else(|e| Some(format!("no start entry in its mailbox: {e:#}")));
@@ -251,6 +254,7 @@ pub fn restart(
     let warning: String = warnings
         .iter()
         .chain(&aside.warning)
+        .chain(&unrecorded)
         .chain(&uncleared)
         .map(|w| format!("\nwarning: {w}"))
         .collect();
@@ -774,6 +778,8 @@ mod tests {
         herdr: FakeHerdr,
         /// The lead whose sandboxed Claude runs the restart, if one does.
         caller: Option<&'static str>,
+        /// Whether the ledger refuses every update, as a read-only ledger.json does.
+        fails_update: bool,
     }
 
     impl World {
@@ -791,6 +797,7 @@ mod tests {
                 state,
                 herdr: FakeHerdr::new(&[("w1", "loopherd")]).with_agent("lh-1"),
                 caller: None,
+                fails_update: false,
             }
         }
 
@@ -870,16 +877,7 @@ mod tests {
             live: &dyn Fn(&str) -> String,
         ) -> (Result<String>, MemLedger) {
             let mut member = record("lh-1");
-            member.claude_args = vec![
-                "--settings".into(),
-                self.settings().display().to_string(),
-                "--strict-mcp-config".into(),
-                "--mcp-config".into(),
-                self.settings()
-                    .with_extension("mcp.json")
-                    .display()
-                    .to_string(),
-            ];
+            member.claude_args = self.sandboxed_args();
             edit(&mut member);
             let mut ledger = Clearing {
                 recorded: member.session_id.clone(),
@@ -887,7 +885,7 @@ mod tests {
                 herdr: &self.herdr,
                 follows,
                 continued,
-                fails_update: false,
+                fails_update: self.fails_update,
                 state: self.state.path(),
                 before_restart: Default::default(),
                 clears_before: self
@@ -918,6 +916,19 @@ mod tests {
             (result, after)
         }
 
+        fn sandboxed_args(&self) -> Vec<String> {
+            vec![
+                "--settings".into(),
+                self.settings().display().to_string(),
+                "--strict-mcp-config".into(),
+                "--mcp-config".into(),
+                self.settings()
+                    .with_extension("mcp.json")
+                    .display()
+                    .to_string(),
+            ]
+        }
+
         /// Runs a self-restart's waiter for lh-1, polling every millisecond.
         fn wait(&self, give_up: Duration) -> Result<Waited> {
             self.wait_with(give_up, false, None)
@@ -933,6 +944,15 @@ mod tests {
             self.wait_paced(give_up, fails_update, before_restart, &pause, &|| {})
         }
 
+        /// [`World::wait`] for a sandboxed lh-1 whose ledger entry `edit` shapes.
+        fn wait_as(&self, give_up: Duration, edit: &dyn Fn(&mut AgentRecord)) -> Result<Waited> {
+            let pause = || std::thread::sleep(Duration::from_millis(1));
+            let mut member = record("lh-1");
+            member.claude_args = self.sandboxed_args();
+            edit(&mut member);
+            self.wait_for(member, give_up, false, None, &pause, &|| {})
+        }
+
         /// Runs the waiter with `pause` between its polls and `between_reads`
         /// between its reports read and handoff read.
         fn wait_paced(
@@ -944,6 +964,25 @@ mod tests {
             between_reads: &dyn Fn(),
         ) -> Result<Waited> {
             let member = record("lh-1");
+            self.wait_for(
+                member,
+                give_up,
+                fails_update,
+                before_restart,
+                pause,
+                between_reads,
+            )
+        }
+
+        fn wait_for(
+            &self,
+            member: AgentRecord,
+            give_up: Duration,
+            fails_update: bool,
+            before_restart: Option<&dyn Fn()>,
+            pause: &dyn Fn(),
+            between_reads: &dyn Fn(),
+        ) -> Result<Waited> {
             let mut ledger = Clearing {
                 recorded: member.session_id.clone(),
                 ledger: MemLedger([("lh-1".to_string(), member)].into(), vec![]),
@@ -1147,6 +1186,26 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("mailbox.jsonl"), "{out}");
+        assert_eq!(w.herdr.prompts().len(), 2);
+        assert!(!w.state.path().join("handoffs/lh-1/handoff.md").exists());
+    }
+
+    #[test]
+    fn a_ledger_update_that_fails_after_the_set_aside_is_warned_of_after_the_handoff_prompt() {
+        let mut w = World::new();
+        w.fails_update = true;
+
+        let (result, _) = w.restart(true, true);
+
+        let out = result.unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "restarted lh-1 in session new; prompted it to read {}\n\
+                 warning: its ledger entry wasn't updated with its pane: the ledger is read-only",
+                w.handoff()
+            )
+        );
         assert_eq!(w.herdr.prompts().len(), 2);
         assert!(!w.state.path().join("handoffs/lh-1/handoff.md").exists());
     }
@@ -2845,6 +2904,30 @@ mod tests {
     }
 
     #[test]
+    fn a_self_restarts_waiter_leaves_a_leads_launch_record_and_its_path_as_they_were() {
+        let w = World::new();
+        w.put(Body::Handoff { text: "x".into() });
+        w.flat_handoff();
+        w.prepared();
+        let record = w.paths().config_dir().join("sandbox/lh-1.lead.json");
+        let kept = r#"{"herd": "h", "args": [], "path": "/recorded/bin"}"#;
+        fs::write(&record, kept).unwrap();
+        let scheduled = schedule(&w, Some("w1:p1")).unwrap();
+
+        let waited = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                w.stop(0, None);
+            });
+            w.wait_as(Duration::from_secs(5), &as_lead)
+        });
+
+        drop(scheduled);
+        assert!(matches!(waited.unwrap(), Waited::Restarted));
+        assert_eq!(fs::read_to_string(&record).unwrap(), kept);
+    }
+
+    #[test]
     fn a_self_restart_notes_the_older_handoff_it_couldnt_move_aside() {
         let w = World::new();
         w.put(Body::Handoff { text: "x".into() });
@@ -3085,13 +3168,21 @@ mod tests {
     }
 
     #[test]
-    fn a_self_restart_whose_restart_fails_after_using_the_handoff_leaves_a_note() {
+    fn a_self_restart_whose_ledger_update_fails_after_using_the_handoff_notes_the_warning() {
         let w = World::new();
         w.handed_off();
         let waited = w.wait_with(Duration::from_secs(5), true, None).unwrap();
-        assert!(matches!(waited, Waited::GaveUp));
+        assert!(matches!(waited, Waited::Restarted));
         assert!(!w.state.path().join("handoffs/lh-1/handoff.md").exists());
-        assert_eq!(w.notes(), ["self-restart failed: the ledger is read-only"]);
+        assert_eq!(w.herdr.prompts().len(), 2);
+        let notes = w.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains(
+                "\nwarning: its ledger entry wasn't updated with its pane: the ledger is read-only"
+            ),
+            "{notes:?}"
+        );
     }
 
     #[test]

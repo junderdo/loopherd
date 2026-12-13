@@ -893,11 +893,15 @@ fn a_lead_getting_ready_for_a_revive_keeps_its_watch_and_reports_every_handoff()
     let lead = flat_section(&printed, "\n## Lead\n", "\n## Groom\n");
     for rule in [
         "**Getting ready for a revive.** Keep your watch armed and keep working until the human quits your Claude",
-        "Stopping background shells and Monitors applies only before `restart --self`",
+        "Stopping every background shell and Monitor you started, your watch among them, applies only before `restart --self`",
         "Any handoff you write, for any reason, is followed by `loopherd report --kind handoff`, never a plain `note`",
     ] {
         assert!(lead.contains(rule), "{rule}: {lead}");
     }
+    assert!(
+        !lead.contains("Stopping background shells and Monitors applies only before"),
+        "{lead}"
+    );
 }
 
 #[test]

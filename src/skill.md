@@ -381,10 +381,11 @@ The plan, in order.
 What would bite whoever picks this up.
 ```
 
-A shepherd's next step names the work and, where the runbook of the work's
-repo has a procedure for it, points to that instead of a skill or method of
-its own ("grill <task> per <repo>'s runbook, Grilling section"); where it
-has none, the step names the method. Where a handoff and that repo's runbook
+A shepherd's next step names the work and, where the runbook of the step's
+repo (the repo its work is in), else the runbook of the repo the shepherd
+runs in, has a procedure for it, points to that instead of a skill or method
+of its own ("grill <task> per <repo>'s runbook, Grilling section"); where
+neither has one, the step names the method. Where a handoff and that runbook
 disagree, the runbook wins. A lead's procedures live in its prompt file, so
 a lead's next step points there the same way, never to a runbook: its
 successor is never sent to one.
@@ -559,9 +560,9 @@ history, `--since <time>` or plain `--all`), then re-arm your watch,
 read the shepherd runbook of the repo you run in and of each repo your herds
 sit in (the herd file's `repo =`), where each has one (`docs/agents/shepherd.md`
 unless that repo's AGENTS.md says otherwise), and carry on from its next
-steps, each by the procedure in the runbook of the step's repo where it has
-one and by the handoff's method otherwise: where they disagree, that runbook
-wins.
+steps, each by the procedure in the runbook of the step's repo (the repo its work is in), else in the runbook of the repo
+you run in, else the handoff's method. Where a runbook and the handoff
+disagree, that runbook wins.
 
 ### Notifying the human
 
@@ -1409,8 +1410,10 @@ What differs from the shepherd:
 - **Getting ready for a revive.** Keep your watch armed and keep working
   until the human quits your Claude: a quit Claude ends its watch and
   frees its lock, and `loopherd revive` has no check that a running shell
-  fails. Stopping background shells and Monitors applies only before
-  `restart --self`, whose stop must read finished. Any handoff you write,
+  fails. Stopping every background shell and Monitor you started, your
+  watch among them, applies only before `restart --self`, whose stop must
+  read finished; After merge still stops a merged PR's review shells. Any
+  handoff you write,
   for any reason, is followed by `loopherd report --kind handoff`, never a
   plain `note`: the revive's start makes a plain `loopherd restart` refuse
   you anyway, so the report is what the shepherd or human checks in

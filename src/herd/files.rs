@@ -156,38 +156,38 @@ impl Herds for FileHerds {
         };
         // Writes go to a symlink's target, so that is what is kept.
         let file = fs::canonicalize(&file).with_context(|| format!("read {}", file.display()))?;
-        if backups.taken.contains(&file) {
-            return Ok(());
-        }
-        let backed_up = || format!("back up {}", file.display());
-        let stamp = humantime::format_rfc3339_seconds(backups.now);
-        // A run in the same second as another adds a suffix, never overwriting its backup.
-        for n in 0.. {
-            let mut name = file.as_os_str().to_owned();
-            name.push(format!(".bak-{stamp}"));
-            if n > 0 {
-                name.push(format!("-{n}"));
-            }
-            let backup = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&name);
-            match backup {
-                Ok(mut backup) => {
-                    let mut original = fs::File::open(&file).with_context(backed_up)?;
-                    std::io::copy(&mut original, &mut backup).with_context(backed_up)?;
-                    let permissions = original.metadata().with_context(backed_up)?.permissions();
-                    backup
-                        .set_permissions(permissions)
-                        .with_context(backed_up)?;
-                    break;
+        let key = file.clone().into_os_string();
+        backups.once(key, |now| {
+            let backed_up = || format!("back up {}", file.display());
+            let stamp = humantime::format_rfc3339_seconds(now);
+            // A run in the same second as another adds a suffix, never overwriting its backup.
+            for n in 0.. {
+                let mut name = file.as_os_str().to_owned();
+                name.push(format!(".bak-{stamp}"));
+                if n > 0 {
+                    name.push(format!("-{n}"));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e).with_context(backed_up),
+                let backup = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&name);
+                match backup {
+                    Ok(mut backup) => {
+                        let mut original = fs::File::open(&file).with_context(backed_up)?;
+                        std::io::copy(&mut original, &mut backup).with_context(backed_up)?;
+                        let permissions =
+                            original.metadata().with_context(backed_up)?.permissions();
+                        backup
+                            .set_permissions(permissions)
+                            .with_context(backed_up)?;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e).with_context(backed_up),
+                }
             }
-        }
-        backups.taken.insert(file);
-        Ok(())
+            Ok(())
+        })
     }
 
     fn prompt_name(&self, herd: &str, prompt: HerdPrompt) -> String {

@@ -38,8 +38,8 @@ pub enum Placed<T = String> {
 /// One change to a lead prompt, made by replacing fragments that each appear
 /// once in it.
 pub trait PromptEdit: Sync {
-    /// Each fragment of `prompt` to replace and its replacement, added line
-    /// breaks in the prompt's own line ending.
+    /// Each fragment of `prompt` to replace and its replacement, in the order
+    /// the fragments appear, added line breaks in the prompt's own line ending.
     fn replacements(&self, prompt: &str) -> Placed<Vec<(String, String)>>;
 
     /// Why it was not placed, for `Unplaced { matches }`, ahead of "in <prompt>".
@@ -81,12 +81,18 @@ pub trait PromptEdit: Sync {
     }
 }
 
+/// Each fragment replaced where it next appears after the one before, so a
+/// replacement's own text is never taken for a later fragment.
 fn replaced(prompt: &str, replacements: &[(String, String)]) -> String {
-    replacements
-        .iter()
-        .fold(prompt.to_string(), |text, (old, new)| {
-            text.replacen(old, new, 1)
-        })
+    let mut text = prompt.to_string();
+    let mut cursor = 0;
+    for (old, new) in replacements {
+        if let Some(at) = text[cursor..].find(old.as_str()) {
+            text.replace_range(cursor + at..cursor + at + old.len(), new);
+            cursor += at + new.len();
+        }
+    }
+    text
 }
 
 /// The replacements made on `old`'s raw text, when that decodes to `edited`.
@@ -96,12 +102,16 @@ fn reencoded(old: &Value, replacements: &[(String, String)], edited: &str) -> Op
     };
     let mut raw = formatted.as_repr()?.as_raw().as_str()?.to_string();
     let style = Style::of(&raw)?;
+    let mut cursor = 0;
     for (from, to) in replacements {
-        let from = style.encode(from)?;
-        if raw.matches(&from).count() != 1 {
-            return None;
-        }
-        raw = raw.replacen(&from, &style.encode(to)?, 1);
+        let (from, to) = style.quotings().iter().find_map(|&quotes| {
+            let from = style.encode(from, quotes)?;
+            (raw[cursor..].matches(&from).count() == 1).then_some((from, style.encode(to, quotes)))
+        })?;
+        let to = to?;
+        let at = cursor + raw[cursor..].find(&from)?;
+        raw.replace_range(at..at + from.len(), &to);
+        cursor = at + to.len();
     }
     let new: Value = raw.parse().ok()?;
     (new.as_str() == Some(edited)).then_some(new)
@@ -148,6 +158,12 @@ impl PromptEdit for Anchored {
 }
 
 #[derive(Clone, Copy)]
+enum Quotes {
+    Escaped,
+    Bare,
+}
+
+#[derive(Clone, Copy)]
 enum Style {
     Basic,
     MultilineBasic,
@@ -168,8 +184,17 @@ impl Style {
         .map(|(_, style)| style)
     }
 
+    /// How a `"` may read in this style: escaped, or also bare in a
+    /// multiline basic string, which holds both.
+    fn quotings(self) -> &'static [Quotes] {
+        match self {
+            Self::MultilineBasic => &[Quotes::Escaped, Quotes::Bare],
+            _ => &[Quotes::Escaped],
+        }
+    }
+
     /// `text` as it reads inside a string of this style.
-    fn encode(self, text: &str) -> Option<String> {
+    fn encode(self, text: &str, quotes: Quotes) -> Option<String> {
         match self {
             Self::Literal if text.contains(['\'', '\n', '\r']) => None,
             Self::MultilineLiteral if text.contains("'''") => None,
@@ -180,6 +205,7 @@ impl Style {
                 for c in text.chars() {
                     match c {
                         '\\' => out.push_str("\\\\"),
+                        '"' if matches!(quotes, Quotes::Bare) => out.push(c),
                         '"' => out.push_str("\\\""),
                         // Raw, so a CRLF string's added lines stay CRLF.
                         '\n' | '\r' if multiline => out.push(c),
@@ -234,6 +260,12 @@ mod tests {
             REPLACE.place("Watch, re-arm. Feed."),
             Placed::Edited("Watch, re-arm but on \"drained\". Feed.".into())
         );
+    }
+
+    #[test]
+    fn a_replacements_own_text_is_not_taken_for_a_later_fragment() {
+        let replacements = [("a".into(), "b a".into()), ("b".into(), "c".into())];
+        assert_eq!(replaced("a b", &replacements), "b a c");
     }
 
     #[test]
