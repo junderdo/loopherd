@@ -2,6 +2,7 @@
 //! this module the ledger, the shepherd record, handoffs, pauses, brief
 //! locks, herd definitions and gate runs go through an [`Authority`], never their files.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -106,6 +107,8 @@ pub trait Herds: Send + Sync {
     fn update(&self, herd: &str, change: Change<'_>) -> Result<bool>;
     /// Applies `change` to the prompt file a definition names as `file`,
     /// writing the new text whole or not at all; returns whether it wrote.
+    /// Unlike [`update`](Herds::update) it takes no lock, so two writers
+    /// editing one prompt at once can lose one's edit.
     fn update_prompt(&self, file: &Path, change: Change<'_>) -> Result<bool>;
     /// Writes a new herd: each prompt file, then `definition` as `herd`'s,
     /// making any missing folder; refuses a file that exists, writing none.
@@ -165,9 +168,8 @@ pub enum Backed<'a> {
 
 /// The copies one run has taken, each stamped with its `now`.
 pub struct Backups {
-    pub now: SystemTime,
-    /// The files already copied, as the store tells them apart.
-    pub taken: std::collections::BTreeSet<PathBuf>,
+    now: SystemTime,
+    taken: std::collections::BTreeSet<OsString>,
 }
 
 impl Backups {
@@ -176,6 +178,22 @@ impl Backups {
             now,
             taken: Default::default(),
         }
+    }
+
+    /// Runs `copy` with this run's `now` unless a copy of `key`, however the
+    /// store tells files apart, already succeeded in this run.
+    pub fn once(
+        &mut self,
+        key: impl Into<OsString>,
+        copy: impl FnOnce(SystemTime) -> Result<()>,
+    ) -> Result<()> {
+        let key = key.into();
+        if self.taken.contains(&key) {
+            return Ok(());
+        }
+        copy(self.now)?;
+        self.taken.insert(key);
+        Ok(())
     }
 }
 
@@ -1013,6 +1031,27 @@ mod tests {
     use super::*;
     use crate::ledger::AgentRecord;
     use crate::report::{Body, Entry};
+
+    #[test]
+    fn backups_copy_each_key_once_and_only_count_a_copy_that_succeeded() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+        let mut backups = Backups::new(now);
+        let mut copies = Vec::new();
+        let failed = backups.once("lead", |at| {
+            copies.push(("lead", at));
+            anyhow::bail!("disk full")
+        });
+        assert!(failed.is_err());
+        for key in ["lead", "lead", "grill"] {
+            backups
+                .once(key, |at| {
+                    copies.push((key, at));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(copies, [("lead", now), ("lead", now), ("grill", now)]);
+    }
 
     fn place() -> Place {
         Place {
