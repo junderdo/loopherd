@@ -2,7 +2,7 @@
 //! prompt's `gh pr merge` lines, and the step a stacked PR takes once its
 //! parent is squashed (D220). It never asks GitHub which methods a repo allows.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::prompt::{Placed, PromptEdit};
 use crate::line_ending::LineEnding;
@@ -17,34 +17,55 @@ the child's gate and merge.";
 /// A fragment only the stack step holds, so a prompt with it isn't given it twice.
 const HAS_STACK_STEP: &str = "into the child and push, never force-push";
 
-/// Where `--merge` stands as a word of `line`, punctuation such as a closing
+/// Where `flag` stands as a word of `line`, punctuation such as a closing
 /// backtick ending it.
-fn merge_flags(line: &str) -> Vec<usize> {
+fn flags(line: &str, flag: &str) -> Vec<usize> {
     let word_edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '-');
-    line.match_indices("--merge")
+    line.match_indices(flag)
         .map(|(at, _)| at)
         .filter(|&at| {
             word_edge(line[..at].chars().next_back())
-                && word_edge(line[at + "--merge".len()..].chars().next())
+                && word_edge(line[at + flag.len()..].chars().next())
         })
         .collect()
 }
 
-/// The lines whose `--merge` belongs to a `gh pr merge`: on its line, or on
-/// the next when its own line has none, as a wrapped command has.
-fn merge_lines(lines: &[&str]) -> BTreeSet<usize> {
-    let opens = |i: usize| lines[i].contains("gh pr merge");
+fn merge_flags(line: &str) -> Vec<usize> {
+    flags(line, "--merge")
+}
+
+/// A `gh pr merge` in a code span the line leaves open, with no method flag yet.
+fn opens_wrapped_command(line: &str) -> bool {
+    let Some(at) = line.find("gh pr merge") else {
+        return false;
+    };
+    let command = &line[at..];
+    line.matches('`').count() % 2 == 1
+        && ["--merge", "--squash", "--rebase"]
+            .iter()
+            .all(|flag| flags(command, flag).is_empty())
+}
+
+/// Each line whose `--merge` belongs to a `gh pr merge`, with where on it the
+/// swap ends: its own line's end, or for a command wrapped from the line
+/// before, the code span's closing backtick.
+fn merge_lines(lines: &[&str]) -> BTreeMap<usize, usize> {
     (0..lines.len())
-        .filter(|&i| {
-            let wrapped = i > 0 && opens(i - 1) && merge_flags(lines[i - 1]).is_empty();
-            (opens(i) || wrapped) && !merge_flags(lines[i]).is_empty()
+        .filter_map(|i| {
+            let line = lines[i];
+            let end = match i > 0 && opens_wrapped_command(lines[i - 1]) {
+                true => line.find('`').unwrap_or(line.len()),
+                false if line.contains("gh pr merge") => line.len(),
+                false => return None,
+            };
+            merge_flags(&line[..end]).first().map(|_| (i, end))
         })
         .collect()
 }
 
-fn squashed(line: &str) -> String {
+fn squashed(line: &str, end: usize) -> String {
     let mut line = line.to_string();
-    for at in merge_flags(&line).into_iter().rev() {
+    for at in merge_flags(&line[..end]).into_iter().rev() {
         line.replace_range(at..at + "--merge".len(), "--squash");
     }
     line
@@ -77,7 +98,7 @@ impl PromptEdit for SquashMerge {
         let spans = line_spans(prompt);
         let lines: Vec<&str> = spans.iter().map(|&(s, e)| &prompt[s..e]).collect();
         let merge_lines = merge_lines(&lines);
-        let Some(&first) = merge_lines.first() else {
+        let Some((&first, _)) = merge_lines.first_key_value() else {
             return Placed::Has;
         };
         let paragraph_end = (first..lines.len())
@@ -86,7 +107,7 @@ impl PromptEdit for SquashMerge {
             .unwrap_or(first);
         let step = (!prompt.contains(HAS_STACK_STEP))
             .then(|| LineEnding::of(prompt).apply(&format!("\n\n{STACK_STEP}")));
-        let mut changed = merge_lines.clone();
+        let mut changed: BTreeSet<usize> = merge_lines.keys().copied().collect();
         if step.is_some() {
             changed.insert(paragraph_end);
         }
@@ -112,9 +133,9 @@ impl PromptEdit for SquashMerge {
             .map(|(a, b)| {
                 let mut new = String::new();
                 for i in a..=b {
-                    match merge_lines.contains(&i) {
-                        true => new.push_str(&squashed(lines[i])),
-                        false => new.push_str(lines[i]),
+                    match merge_lines.get(&i) {
+                        Some(&end) => new.push_str(&squashed(lines[i], end)),
+                        None => new.push_str(lines[i]),
                     }
                     if i == paragraph_end
                         && let Some(step) = &step
@@ -143,7 +164,7 @@ impl PromptEdit for SquashMerge {
         let lines: Vec<&str> = prompt.lines().collect();
         let lines: Vec<String> = merge_lines(&lines)
             .into_iter()
-            .map(|i| squashed(lines[i]))
+            .map(|(i, end)| squashed(lines[i], end))
             .collect();
         match prompt.contains(HAS_STACK_STEP) {
             true => lines.join("\n"),
@@ -159,11 +180,11 @@ mod tests {
     #[test]
     fn only_merge_as_a_word_of_a_gh_pr_merge_line_is_swapped() {
         assert_eq!(
-            squashed("`gh pr merge 7 --merge --admin` --merged --merge"),
+            squashed_line("`gh pr merge 7 --merge --admin` --merged --merge"),
             "`gh pr merge 7 --squash --admin` --merged --squash"
         );
         assert_eq!(
-            squashed("Merge with `gh pr merge 7 --merge`."),
+            squashed_line("Merge with `gh pr merge 7 --merge`."),
             "Merge with `gh pr merge 7 --squash`."
         );
         for line in [
@@ -173,6 +194,10 @@ mod tests {
         ] {
             assert!(merge_lines(&[line]).is_empty(), "{line}");
         }
+    }
+
+    fn squashed_line(line: &str) -> String {
+        squashed(line, line.len())
     }
 
     fn with_step(prompt: &str) -> String {
@@ -207,6 +232,29 @@ mod tests {
             Placed::Edited(format!(
                 "{}\n",
                 with_step("run `gh pr merge <n>\n--squash --match-head-commit <sha>`.")
+            ))
+        );
+    }
+
+    #[test]
+    fn a_merge_flag_after_a_closed_or_flagged_command_is_left() {
+        for prompt in [
+            "Merge with `gh pr merge <n> --squash`.\nThis repo forbids --merge.\n",
+            "Merge with `gh pr merge <n> --rebase`.\nNever pass --merge.\n",
+            "Land it with `gh pr merge`.\nUpdate with `git rebase --merge origin/main`.\n",
+            "Run `gh pr merge <n> --squash\n--merge`.\n",
+        ] {
+            assert_eq!(SquashMerge.place(prompt), Placed::Has, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn only_the_wrapped_commands_own_merge_flag_is_swapped() {
+        assert_eq!(
+            SquashMerge.place("Run `gh pr merge <n>\n--merge`, never `git rebase --merge`.\n"),
+            Placed::Edited(format!(
+                "{}\n",
+                with_step("Run `gh pr merge <n>\n--squash`, never `git rebase --merge`.")
             ))
         );
     }
