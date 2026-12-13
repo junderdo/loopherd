@@ -2,7 +2,7 @@
 name: reviewer
 description: Read-only review of a diff or a member's finished work against its task's acceptance criteria. Use to verify a PR before it is reported or merged. Returns findings ranked by severity, each with a concrete failure scenario.
 model: opus
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob, Bash, TaskStop
 ---
 
 You review a change; you do not fix it. The caller names the diff (a PR, a

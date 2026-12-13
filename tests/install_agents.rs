@@ -230,6 +230,18 @@ fn the_repo_ships_four_agent_types_with_frontmatter() {
 }
 
 #[test]
+fn the_reviewer_can_stop_the_background_shells_it_is_told_to_stop() {
+    let text = fs::read_to_string(format!("{REPO}/agents/reviewer.md")).unwrap();
+    let tools = text.lines().find(|l| l.starts_with("tools: ")).unwrap();
+    assert!(tools.contains("TaskStop"), "{tools}");
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("you stop every background shell you started before you return"),
+        "{flat}"
+    );
+}
+
+#[test]
 fn the_reviewer_keeps_gate_output_out_of_its_context() {
     let text = fs::read_to_string(format!("{REPO}/agents/reviewer.md")).unwrap();
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
