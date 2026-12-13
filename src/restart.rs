@@ -870,16 +870,7 @@ mod tests {
             live: &dyn Fn(&str) -> String,
         ) -> (Result<String>, MemLedger) {
             let mut member = record("lh-1");
-            member.claude_args = vec![
-                "--settings".into(),
-                self.settings().display().to_string(),
-                "--strict-mcp-config".into(),
-                "--mcp-config".into(),
-                self.settings()
-                    .with_extension("mcp.json")
-                    .display()
-                    .to_string(),
-            ];
+            member.claude_args = self.sandboxed_args();
             edit(&mut member);
             let mut ledger = Clearing {
                 recorded: member.session_id.clone(),
@@ -918,6 +909,19 @@ mod tests {
             (result, after)
         }
 
+        fn sandboxed_args(&self) -> Vec<String> {
+            vec![
+                "--settings".into(),
+                self.settings().display().to_string(),
+                "--strict-mcp-config".into(),
+                "--mcp-config".into(),
+                self.settings()
+                    .with_extension("mcp.json")
+                    .display()
+                    .to_string(),
+            ]
+        }
+
         /// Runs a self-restart's waiter for lh-1, polling every millisecond.
         fn wait(&self, give_up: Duration) -> Result<Waited> {
             self.wait_with(give_up, false, None)
@@ -933,6 +937,15 @@ mod tests {
             self.wait_paced(give_up, fails_update, before_restart, &pause, &|| {})
         }
 
+        /// [`World::wait`] for a sandboxed lh-1 whose ledger entry `edit` shapes.
+        fn wait_as(&self, give_up: Duration, edit: &dyn Fn(&mut AgentRecord)) -> Result<Waited> {
+            let pause = || std::thread::sleep(Duration::from_millis(1));
+            let mut member = record("lh-1");
+            member.claude_args = self.sandboxed_args();
+            edit(&mut member);
+            self.wait_for(member, give_up, false, None, &pause, &|| {})
+        }
+
         /// Runs the waiter with `pause` between its polls and `between_reads`
         /// between its reports read and handoff read.
         fn wait_paced(
@@ -944,6 +957,25 @@ mod tests {
             between_reads: &dyn Fn(),
         ) -> Result<Waited> {
             let member = record("lh-1");
+            self.wait_for(
+                member,
+                give_up,
+                fails_update,
+                before_restart,
+                pause,
+                between_reads,
+            )
+        }
+
+        fn wait_for(
+            &self,
+            member: AgentRecord,
+            give_up: Duration,
+            fails_update: bool,
+            before_restart: Option<&dyn Fn()>,
+            pause: &dyn Fn(),
+            between_reads: &dyn Fn(),
+        ) -> Result<Waited> {
             let mut ledger = Clearing {
                 recorded: member.session_id.clone(),
                 ledger: MemLedger([("lh-1".to_string(), member)].into(), vec![]),
@@ -2842,6 +2874,30 @@ mod tests {
             "## State\n"
         );
         assert!(!handoffs.join("lh-1.md").exists());
+    }
+
+    #[test]
+    fn a_self_restarts_waiter_leaves_a_leads_launch_record_and_its_path_as_they_were() {
+        let w = World::new();
+        w.put(Body::Handoff { text: "x".into() });
+        w.flat_handoff();
+        w.prepared();
+        let record = w.paths().config_dir().join("sandbox/lh-1.lead.json");
+        let kept = r#"{"herd": "h", "args": [], "path": "/recorded/bin"}"#;
+        fs::write(&record, kept).unwrap();
+        let scheduled = schedule(&w, Some("w1:p1")).unwrap();
+
+        let waited = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                w.stop(0, None);
+            });
+            w.wait_as(Duration::from_secs(5), &as_lead)
+        });
+
+        drop(scheduled);
+        assert!(matches!(waited.unwrap(), Waited::Restarted));
+        assert_eq!(fs::read_to_string(&record).unwrap(), kept);
     }
 
     #[test]
