@@ -1276,11 +1276,15 @@ fn recorded_after_moving(
     lead: &str,
     own: &BrokersOwn,
 ) -> Option<crate::broker::Binary> {
+    use crate::broker::Recorded;
     loop {
-        let recorded = crate::broker::recorded_binary(paths, lead);
-        let waits = match &recorded {
-            Some(r) => !own.runs(r) && own.followed_by(r),
-            None => own.on_path && !crate::broker::record_written(paths, lead),
+        let (recorded, waits) = match crate::broker::recorded(paths, lead) {
+            Recorded::Binary(r) => {
+                let waits = !own.runs(&r) && own.followed_by(&r);
+                (Some(r), waits)
+            }
+            Recorded::Unwritten => (None, own.on_path),
+            Recorded::NoBuild => (None, false),
         };
         let moved_by = own
             .moved_by
@@ -3557,6 +3561,36 @@ mod tests {
             "{}",
             brokers[0]
         );
+    }
+
+    #[test]
+    fn a_broker_writing_its_first_record_is_never_read_as_naming_no_build() {
+        let mut m = machine(&ALL);
+        let (_held, lock, current) = lead_on_an_earlier_build(&mut m);
+        m.install.broker_move_grace = Duration::from_secs(2);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let starting = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::fs::write(&lock, "").unwrap();
+                    std::thread::sleep(Duration::from_micros(300));
+                    std::fs::write(&lock, &current).unwrap();
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            }
+        });
+
+        let unrecorded = (0..2000)
+            .filter(|_| {
+                let own = BrokersOwn::of(&m.install);
+                recorded_after_moving(m.paths(), "lead-h", &own).is_none()
+            })
+            .count();
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        starting.join().unwrap();
+        assert_eq!(unrecorded, 0);
     }
 
     #[test]

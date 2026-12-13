@@ -2853,23 +2853,39 @@ impl FileId {
 
 /// The binary `lead`'s broker recorded; `None` from one that predates recording it.
 pub fn recorded_binary(paths: &Paths, lead: &str) -> Option<Binary> {
-    let text = read_record(&lock_file(paths, lead))?;
-    let field = |prefix: &str| text.lines().find_map(|line| line.strip_prefix(prefix));
-    let (dev, ino) = field(FILE)?.split_once(' ')?;
-    Some(Binary {
-        version: field(VERSION)?.into(),
-        path: field(BINARY)?.into(),
-        file: FileId {
-            dev: dev.parse().ok()?,
-            ino: ino.parse().ok()?,
-        },
-    })
+    match recorded(paths, lead) {
+        Recorded::Binary(binary) => Some(binary),
+        Recorded::Unwritten | Recorded::NoBuild => None,
+    }
 }
 
-/// Whether `lead`'s broker has written its lock record, which one just
-/// started, or one exiting, has not.
-pub fn record_written(paths: &Paths, lead: &str) -> bool {
-    read_record(&lock_file(paths, lead)).is_some_and(|text| !text.trim().is_empty())
+/// What `lead`'s broker lock record says of its build, from one read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recorded {
+    /// Missing or empty, as from a broker just started or exiting.
+    Unwritten,
+    /// Written by a broker that predates recording its build.
+    NoBuild,
+    Binary(Binary),
+}
+
+pub fn recorded(paths: &Paths, lead: &str) -> Recorded {
+    let Some(text) = read_record(&lock_file(paths, lead)).filter(|t| !t.trim().is_empty()) else {
+        return Recorded::Unwritten;
+    };
+    let field = |prefix: &str| text.lines().find_map(|line| line.strip_prefix(prefix));
+    let binary = || {
+        let (dev, ino) = field(FILE)?.split_once(' ')?;
+        Some(Binary {
+            version: field(VERSION)?.into(),
+            path: field(BINARY)?.into(),
+            file: FileId {
+                dev: dev.parse().ok()?,
+                ino: ino.parse().ok()?,
+            },
+        })
+    };
+    binary().map_or(Recorded::NoBuild, Recorded::Binary)
 }
 
 /// The install `lead`'s broker last couldn't move onto, which it won't try again.
