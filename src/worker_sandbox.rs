@@ -667,23 +667,27 @@ pub fn spawn(
             return Err(e);
         }
     };
+    let flagged = match launch.unsandboxed() {
+        None => Ok(()),
+        Some(why) => ledger
+            .update(&req.name, &mut |r| {
+                r.unsandboxed = Some(why.to_string());
+                Ok(())
+            })
+            .map(drop),
+    };
     let mut warnings = launch.warnings(&req.name);
-    if let Some(why) = launch.unsandboxed() {
-        let flagged = ledger.update(&req.name, &mut |r| {
-            r.unsandboxed = Some(why.to_string());
-            Ok(())
-        });
-        if let (Err(e), Some(warning)) = (flagged, warnings.first_mut()) {
-            *warning += &format!("; not flagged in the ledger: {e:#}");
-        }
-    }
-    for warning in &mut warnings {
+    for (i, warning) in warnings.iter_mut().enumerate() {
         let note = Entry::new(
             SystemTime::now(),
             Body::Note {
                 text: warning.clone(),
             },
         );
+        // The unsandboxed warning, when there is one, comes first.
+        if let (0, Err(e)) = (i, &flagged) {
+            *warning += &format!("; not flagged in the ledger: {e:#}");
+        }
         if let Err(e) = mailboxes.append(&req.name, &note) {
             *warning += &format!("; not noted in its mailbox: {e:#}");
         }
