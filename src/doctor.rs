@@ -1270,18 +1270,21 @@ impl std::fmt::Display for BrokersOwn {
 }
 
 /// The binary `lead`'s broker records, given until `own`'s deadline to move
-/// onto `own` when it follows that install.
+/// onto `own` when it follows that install, or to write a record it hasn't yet.
 fn recorded_after_moving(
     paths: &Paths,
     lead: &str,
     own: &BrokersOwn,
 ) -> Option<crate::broker::Binary> {
+    use crate::broker::Recorded;
     loop {
-        let recorded = crate::broker::recorded_binary(paths, lead);
-        // A broker just started may not have written its record yet.
-        let waits = match &recorded {
-            Some(r) => !own.runs(r) && own.followed_by(r),
-            None => own.on_path,
+        let (recorded, waits) = match crate::broker::recorded(paths, lead) {
+            Recorded::Binary(r) => {
+                let waits = !own.runs(&r) && own.followed_by(&r);
+                (Some(r), waits)
+            }
+            Recorded::Unwritten => (None, own.on_path),
+            Recorded::NoBuild => (None, false),
         };
         let moved_by = own
             .moved_by
@@ -3539,6 +3542,55 @@ mod tests {
 
         assert_eq!(brokers.len(), 1, "{brokers:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_broker_whose_record_names_no_build_is_warned_about_without_a_wait() {
+        let mut m = machine(&ALL);
+        let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, "300\n").unwrap();
+        m.install.broker_move_grace = Duration::from_secs(5);
+
+        let started = std::time::Instant::now();
+        let brokers = broker_problems(&m);
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(brokers.len(), 1, "{brokers:?}");
+        assert!(
+            brokers[0].contains("a loopherd from before brokers recorded their build"),
+            "{}",
+            brokers[0]
+        );
+    }
+
+    #[test]
+    fn a_broker_writing_its_first_record_is_never_read_as_naming_no_build() {
+        let mut m = machine(&ALL);
+        let (_held, lock, current) = lead_on_an_earlier_build(&mut m);
+        m.install.broker_move_grace = Duration::from_secs(2);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let starting = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::fs::write(&lock, "").unwrap();
+                    std::thread::sleep(Duration::from_micros(300));
+                    std::fs::write(&lock, &current).unwrap();
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            }
+        });
+
+        let unrecorded = (0..2000)
+            .filter(|_| {
+                let own = BrokersOwn::of(&m.install);
+                recorded_after_moving(m.paths(), "lead-h", &own).is_none()
+            })
+            .count();
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        starting.join().unwrap();
+        assert_eq!(unrecorded, 0);
     }
 
     #[test]
