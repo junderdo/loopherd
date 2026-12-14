@@ -187,7 +187,8 @@ fn pane_event(
 
 /// Appends a `blocked` entry to `name`'s mailbox unless its current block
 /// already has one, carrying the reason [`note_block_reason`] left for it
-/// if that is fresh. Returns whether it appended.
+/// if that is fresh. Returns whether it appended. A note it couldn't remove
+/// is an error after the entry is appended, and the block stays recorded.
 pub fn record_blocked(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Result<bool> {
     record(mailboxes, name, now, false)
 }
@@ -204,8 +205,13 @@ fn record(mailboxes: &Mailboxes, name: &str, now: SystemTime, at_start: bool) ->
     let noted = marks.hold(name, BLOCK_REASON, crate::lock::BRIEF)?;
     let note = noted.read().ok().flatten();
     let marked = marks.create_new(name, BLOCK_RECORDED)?;
-    // Recording a block takes its note, so a note beside the mark is a later request's.
-    let after_ended = !marked && at_start && note.is_some();
+    // Recording a block takes its note, so a note beside the mark is a later request's,
+    // unless it predates the last entry: one whose removal failed.
+    let after_ended = !marked
+        && at_start
+        && note
+            .as_deref()
+            .is_some_and(|note| noted_since_last_block(mailboxes, name, note));
     if !marked && !after_ended {
         return Ok(false);
     }
@@ -215,17 +221,37 @@ fn record(mailboxes: &Mailboxes, name: &str, now: SystemTime, at_start: bool) ->
     }
     let reason = note.as_deref().and_then(|note| fresh_reason(note, now));
     let entry = Entry::new(now, Body::Blocked { reason });
-    if let Err(e) = noted.remove().and_then(|()| mailboxes.append(name, &entry)) {
+    if let Err(e) = mailboxes.append(name, &entry) {
         // Unrecorded, the next blocked event or poll records it again.
-        if let Some(note) = &note {
-            let _ = noted.write(note);
-        }
         if marked {
             let _ = marks.remove(name, BLOCK_RECORDED);
         }
         return Err(e);
     }
+    noted.remove().with_context(|| {
+        format!("recorded {name} blocked, but couldn't remove its noted reason")
+    })?;
     Ok(true)
+}
+
+/// Whether `note` was made after `name`'s last `blocked` entry, or it has none.
+fn noted_since_last_block(mailboxes: &Mailboxes, name: &str, note: &str) -> bool {
+    let at = |at: &str| humantime::parse_rfc3339(at).ok();
+    let Some(noted) = serde_json::from_str::<Entry>(note)
+        .ok()
+        .and_then(|n| at(&n.at))
+    else {
+        return true;
+    };
+    let Ok((entries, _)) = mailboxes.history(name) else {
+        return true;
+    };
+    entries
+        .iter()
+        .rev()
+        .find(|e| matches!(e.body, Body::Blocked { .. }))
+        .and_then(|e| at(&e.at))
+        .is_none_or(|last| noted > last)
 }
 
 /// The suffix of `<member>.block-reason`, the reason the permission hook
@@ -820,16 +846,50 @@ mod tests {
     }
 
     #[test]
-    fn a_block_whose_note_could_not_be_removed_is_recorded_by_the_next_sighting() {
+    fn a_note_that_cant_be_removed_still_records_its_block_once() {
         let dir = tempfile::tempdir().unwrap();
         let mailboxes = Mailboxes::at(dir.path());
-        let note = dir.path().join("lh-1.block-reason");
-        fs::create_dir(&note).unwrap();
-        assert!(record_blocked(&mailboxes, "lh-1", SystemTime::now()).is_err());
-        fs::remove_dir(&note).unwrap();
+        fs::create_dir(dir.path().join("lh-1.block-reason")).unwrap();
 
-        assert!(record_blocked(&mailboxes, "lh-1", SystemTime::now()).unwrap());
+        let first = record_blocked(&mailboxes, "lh-1", SystemTime::now());
+        let again = record_blocked(&mailboxes, "lh-1", SystemTime::now());
+        let at_start = record_blocked_at_start(&mailboxes, "lh-1", SystemTime::now());
 
+        assert!(
+            first.is_err_and(|e| format!("{e:#}").contains("couldn't remove its noted reason"))
+        );
+        assert!(!again.unwrap());
+        assert!(!at_start.unwrap());
+        assert_eq!(kinds(dir.path()), [r#""blocked""#]);
+    }
+
+    #[test]
+    fn a_note_older_than_the_recorded_block_is_not_recorded_again_at_a_watchs_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let then = SystemTime::now();
+        let note = Entry::new(
+            then,
+            Body::Blocked {
+                reason: Some("permission: Bash rm x".into()),
+            },
+        );
+        fs::write(
+            dir.path().join("lh-1.block-reason"),
+            serde_json::to_string(&note).unwrap(),
+        )
+        .unwrap();
+        mailboxes
+            .marks()
+            .create_new("lh-1", BLOCK_RECORDED)
+            .unwrap();
+        let recorded = Entry::new(then + Duration::from_secs(1), note.body.clone());
+        mailboxes.append("lh-1", &recorded).unwrap();
+
+        let at_start =
+            record_blocked_at_start(&mailboxes, "lh-1", then + Duration::from_secs(60)).unwrap();
+
+        assert!(!at_start);
         assert_eq!(kinds(dir.path()), [r#""blocked""#]);
     }
 
