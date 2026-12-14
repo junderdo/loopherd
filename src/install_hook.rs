@@ -315,7 +315,14 @@ fn edit(
 
 pub(crate) fn back_up(settings: &Path, bytes: &[u8], now: SystemTime) -> Result<PathBuf> {
     let mut name = settings.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.bak", humantime::format_rfc3339_nanos(now)));
+    let stamp = humantime::format_rfc3339_nanos(now).to_string();
+    // Windows refuses a `:` in a file name.
+    let stamp = if cfg!(windows) {
+        stamp.replace(':', "-")
+    } else {
+        stamp
+    };
+    name.push(format!(".{stamp}.bak"));
     let backup = settings.with_file_name(name);
     // Settings can hold API keys in `env`; the copy keeps the original's mode.
     let mode = platform::mode_of(settings)?;
@@ -1115,6 +1122,11 @@ mod windows_tests {
         else {
             panic!("{outcome:?}");
         };
+        assert_eq!(
+            backup,
+            dir.path()
+                .join("settings.json.2026-11-02T09-00-00.000000000Z.bak")
+        );
         assert_eq!(platform::mode_of(&settings).unwrap(), 0o600);
         assert_eq!(platform::mode_of(&backup).unwrap(), 0o600);
     }
