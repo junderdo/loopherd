@@ -2556,6 +2556,8 @@ mod tests {
         std::fs::write(mailboxes.join(format!("{member}.block-reason")), "{}").unwrap();
         std::fs::write(mailboxes.join(format!("{member}.merges")), "{}").unwrap();
         std::fs::write(mailboxes.join(format!("{member}.merges.lock")), "").unwrap();
+        std::fs::write(mailboxes.join(format!("{member}.merges.new")), "{}").unwrap();
+        std::fs::write(mailboxes.join(format!("{member}.block-reason.new")), "{}").unwrap();
     }
 
     fn marks_in(dir: &Path) -> Vec<String> {
@@ -2590,10 +2592,12 @@ mod tests {
             [
                 "a.jsonl",
                 "b.block-reason",
+                "b.block-reason.new",
                 "b.block-recorded",
                 "b.blocked",
                 "b.merges",
                 "b.merges.lock",
+                "b.merges.new",
                 "b.notified"
             ]
         );
