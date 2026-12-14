@@ -531,10 +531,11 @@ fn under_world_writable(dir: &Path) -> bool {
     })
 }
 
-/// Windows has no mode bits to read; its ACLs are a later check.
+/// Windows has no mode bits to read, and its ACLs aren't read yet, so every
+/// dir counts as one: a lead's PATH keeps nothing rather than an unchecked dir.
 #[cfg(windows)]
 fn under_world_writable(_: &Path) -> bool {
-    false
+    true
 }
 
 /// The sandbox dir and lead name a lead's settings file `file` names.
@@ -3760,5 +3761,12 @@ mod windows_tests {
     #[test]
     fn the_probe_on_windows_says_there_is_no_sandbox_without_running_claude() {
         assert_eq!(super::probe(), Err(super::no_windows_sandbox()));
+    }
+
+    #[test]
+    fn a_lead_path_keeps_no_entry_while_world_writable_dirs_go_unchecked() {
+        let dir = std::env::current_dir().unwrap();
+
+        assert_eq!(super::recorded_path(Some(dir.as_os_str()), &[]), None);
     }
 }
