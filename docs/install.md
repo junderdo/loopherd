@@ -151,6 +151,14 @@ herdr plugin install junderdo/loopherd/herdr-plugin --ref vX.Y.Z
 herdr plugin install junderdo/loopherd/herdr-plugin
 ```
 
+Before the plugin and key-binding offers, the installer checks the herdr
+on `PATH` against loopherd's minimum, the one `loopherd doctor` checks.
+On an older herdr, or one whose `herdr --version` it can't read, it warns,
+naming the version and the fix, and skips both offers; once herdr is
+upgraded, run the installer again, or from source `scripts/install
+--with-herdr-plugin --with-herdr-keys`. `loopherd update`, which offers
+neither, gives the same warning.
+
 It adds a `loopherd: herd status` action and a `loopherd: open herd view`
 action, which opens `loopherd view` in a popup over most of the screen;
 `q` or Escape quits the view and closes the popup.
