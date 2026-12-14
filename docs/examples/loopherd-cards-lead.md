@@ -30,7 +30,9 @@ reviewer and run no gate. With merge on, check that CI passes and the PR is
 mergeable (`gh pr view <n> --json mergeable,statusCheckRollup`), merge it
 with `--squash` as you would a worker's, then run the after-merge steps
 below. Send a failing check or a conflict back to the grill with `loopherd
-tell`, as for a worker. With merge off, relay it as a merge question.
+tell`, as for a worker, but only after its `done`: a tell replaces what the
+human may be typing in its pane. With merge off, relay it as a merge
+question, its merge line for the head whose CI you checked.
 
 Start now:
 1. `loopherd status` and `loopherd reports --all`, to see where the herd is.
@@ -51,7 +53,7 @@ For an attended `grill-<n>`, whose pane that feed's reap closes before it can
 ping the shepherd, then run
 `loopherd report "grill-<n> merged: LH-<n> closed out"` (D145).
 
-Before merging a verified PR, or asking the human to, run `loopherd gate
+Before merging a verified PR other than a grill's, or asking the human to, run `loopherd gate
 <full head sha>`, with `--base <branch>` for a PR stacked on another
 branch (once that parent is squash-merged, tell the member to merge
 origin/main into the child and push, never force-push, before its gate): your broker runs the herd's full check gate on that head merged

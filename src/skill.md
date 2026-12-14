@@ -687,8 +687,9 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   null without a `backlog`, with `claimable_error` or `unready_error` beside
   a failed one (D60, D61). A member of an `attended = true` template, one
   the human sits in, reads `(attended)` and `--json` gives it `attended`:
-  it holds no slot, and a watch wakes on its `gone` alone, and on its
-  `merged` the lead's watch, or the shepherd's for an unled herd (D112).
+  it holds no slot, and a watch wakes on its `gone` and its `done` (a
+  grill's PR, D250) alone, and on its `merged` the lead's watch, or the
+  shepherd's for an unled herd (D112).
   `--json` gives each member `subagents`, its running subagents oldest
   first, each with `id`, `type`, `description` (null until Claude writes
   it) and `started`; `view` shows each as a dim `↳ <type>  <description>
@@ -1103,7 +1104,7 @@ Shepherd section has the detail):
    comment <n> --body-file <scratch>/pr<n>/review-<round>-blocking.md`),
    then `loopherd tell` the member to read it. Keep the files until the PR
    merges or closes.
-   Before you merge a passing PR or ask to, run `loopherd gate <full head
+   Before you merge a passing PR or ask to, except a grill's (D250), run `loopherd gate <full head
    sha>` when your herd file sets `[lead] gate`: your broker runs those
    checks outside your sandbox on that head merged with origin's default
    branch, sockets and all. For a PR into another branch (a stacked PR's
@@ -1187,14 +1188,15 @@ What differs from the shepherd:
 - **Attended members** are the human's (D112). Your broker refuses
   `prompt`, `restart`, `retire` and `release` on one, and `add` of an
   attended template; your watch shows only its `done`, `merged` and `gone`.
-  A grill's `done` carries its PR (D250). Start no reviewer for it: the
-  human approved its outcome in the grill. With `merge` on, check that CI
+  A grill's `done` carries its PR (D250). Start no reviewer and run no gate
+  for it: the human approved its outcome in the grill. `tell` a grill only
+  after its `done`, since it replaces what the human may be typing there. With `merge` on, check that CI
   passes and it is mergeable (`gh pr view <n> --json
   mergeable,statusCheckRollup`), merge with `--squash` as for a worker's
   PR, then run the after-merge steps. Send a failing check or a conflict
   back to the grill with `loopherd tell`, the one command your broker lets
   through to it. With `merge` off, relay it as a `question` carrying the
-  merge line. After its merge, move its card to Done and run `feed`, which
+  merge line for the head whose CI you checked. After its merge, move its card to Done and run `feed`, which
   reaps it.
 - **Sandbox.** Your Claude runs in the Claude Code sandbox, from
   settings loopherd writes for you to `<config dir>/sandbox/<you>.json`

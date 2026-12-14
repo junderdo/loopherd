@@ -1112,7 +1112,7 @@ impl Borrowed {
             let pushed = has_commit(repo, &head);
             let objects = match pushed {
                 true => vec![],
-                false => vec![self.clone.join(".git/objects")],
+                false => vec![std::path::absolute(self.clone.join(".git/objects"))?],
             };
             match all_in(repo, &objects, &[&head], &base)? {
                 InBase::All => {}

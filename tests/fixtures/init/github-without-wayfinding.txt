@@ -114,10 +114,12 @@ Grilling is always the human's.
 
 A grill, an attended member the human grills in, reports `done` once it
 hands in its PR. On a grill's `done`, start no reviewer: the human approved
-its outcome in the grill. With merge on, merge it as you would a worker's
-once its checks pass and it merges cleanly, then run the after-merge steps.
-Send a failing check or a conflict back to the grill with
-`loopherd tell`, as for a worker. With merge off, relay it as a merge question.
+its outcome in the grill, and run no gate. With merge on, merge it as you
+would a worker's once its checks pass and it merges cleanly, then run the
+after-merge steps. Send a failing check or a conflict back to the grill with
+`loopherd tell`, as for a worker, but only after its `done`: a tell replaces
+what the human may be typing there. With merge off, relay it as a merge question.
+Its merge line takes the head whose checks you read, as it had no reviewer.
 
 Start now:
 1. `loopherd status` and `loopherd reports --all`, to see where the herd is.
