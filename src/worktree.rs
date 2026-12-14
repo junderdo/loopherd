@@ -202,7 +202,16 @@ fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str) -> Result<()> {
     if let Some(op) = operation_in_progress(repo, path)? {
         return leave(format!("a {op} is in progress"));
     }
-    if !git_at(repo, path, &["status", "--porcelain"])?.is_empty() {
+    if let Some(sub) = submodule(repo, path)? {
+        return leave(format!("it holds {sub}"));
+    }
+    if !git_at(
+        repo,
+        path,
+        &["status", "--porcelain", "--ignore-submodules=all"],
+    )?
+    .is_empty()
+    {
         return leave("it has uncommitted or untracked changes".into());
     }
     let theirs = match remote_branch_head(repo, branch) {
@@ -1068,12 +1077,9 @@ impl Borrowed {
     /// Why the clone holds a submodule: a git dir under `.git/modules` or a
     /// gitlink in its index. Either repo's config is its member's to write.
     fn submodule(&self) -> Result<Option<String>> {
-        let gitlink = self
-            .git(&["ls-files", "--stage", "-z"])?
-            .split('\0')
-            .any(|entry| entry.starts_with("160000 "));
-        let held = gitlink || self.clone.join(".git/modules").exists();
-        Ok(held.then(|| "a submodule, which loopherd won't look inside".into()))
+        let index = self.git(&["ls-files", "--stage", "-z"])?;
+        let held = gitlinks(&index).next().is_some() || self.clone.join(".git/modules").exists();
+        Ok(held.then(|| HOLDS_SUBMODULE.into()))
     }
 
     /// [`unclean`] for the clone, where a stash also counts, since it goes
@@ -1311,16 +1317,46 @@ fn operation_in_progress(repo: &Path, path: &Path) -> Result<Option<&'static str
         .map(|(_, op)| *op))
 }
 
+const HOLDS_SUBMODULE: &str = "a submodule, which loopherd won't look inside";
+
+/// [`Borrowed::submodule`] for the linked worktree at `path`, where only a
+/// populated gitlink counts: `worktree add` leaves a repo's real submodules
+/// empty, and git, kept out of submodules, never enters an empty one.
+fn submodule(repo: &Path, path: &Path) -> Result<Option<String>> {
+    let index = git_at(repo, path, &["ls-files", "--stage", "-z"])?;
+    let populated =
+        gitlinks(&index).any(|sub| path.join(sub).join(".git").symlink_metadata().is_ok());
+    let held = populated || git_dir(path)?.join("modules").exists();
+    Ok(held.then(|| HOLDS_SUBMODULE.into()))
+}
+
+/// The paths of the gitlinks in `index`, an `ls-files --stage -z` listing.
+fn gitlinks(index: &str) -> impl Iterator<Item = &str> {
+    index
+        .split('\0')
+        .filter(|entry| entry.starts_with("160000 "))
+        .filter_map(|entry| entry.split_once('\t').map(|(_, path)| path))
+}
+
 /// Ignored directories that are regenerated, so removing them loses nothing.
 const BUILD_DIRS: [&str; 2] = ["target", "node_modules"];
 
 /// Why the worktree at `path` isn't clean: changes, or an ignored file outside
-/// [`BUILD_DIRS`].
+/// [`BUILD_DIRS`], or a submodule, which git never enters.
 fn unclean(repo: &Path, path: &Path) -> Result<Option<String>> {
+    if let Some(sub) = submodule(repo, path)? {
+        return Ok(Some(sub));
+    }
     let status = git_at(
         repo,
         path,
-        &["status", "--porcelain", "-z", "--ignored=matching"],
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignored=matching",
+            "--ignore-submodules=all",
+        ],
     )?;
     Ok(unclean_in(&status))
 }
@@ -1410,10 +1446,21 @@ pub fn ensure_detached_worktree(repo: &Path, slug: &str) -> Result<PathBuf> {
     }
     let base = default_branch(repo)?;
     if reused {
+        if let Some(sub) = submodule(repo, &path)? {
+            bail!(
+                "{} holds {sub}; remove the worktree so it can start at {base}",
+                path.display()
+            );
+        }
         let tracked_changes = git_at(
             repo,
             &path,
-            &["status", "--porcelain", "--untracked-files=no"],
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+                "--ignore-submodules=all",
+            ],
         )?;
         let head = git_at(repo, &path, &["rev-parse", "HEAD"])?;
         if !tracked_changes.is_empty() || !is_ancestor(repo, head.trim(), &base)? {
@@ -2217,7 +2264,8 @@ impl PinnedGit {
     /// git run in `dir`, a checkout of the repo, reading config and hooks
     /// from the repo's own common git dir only. A worktree's `.git` file or
     /// admin dir can't point it at a config, hence a command, of someone
-    /// else's choosing.
+    /// else's choosing, nor git into a submodule, whose config is the
+    /// member's.
     pub(crate) fn command(&self, dir: &Path) -> Result<Command> {
         if self.worktree_config {
             self.refuse_own_config(dir)?;
@@ -2226,7 +2274,8 @@ impl PinnedGit {
         command
             .arg("-C")
             .arg(dir)
-            .env("GIT_COMMON_DIR", &self.common);
+            .env("GIT_COMMON_DIR", &self.common)
+            .args(NO_SUBMODULES);
         Ok(command)
     }
 
@@ -3097,14 +3146,26 @@ mod tests {
         let repo = repo_with_origin(root.path());
         let (kept, _) = kept_behind_origin(root.path(), &repo);
         let ours = head(&kept);
-        let sub = kept.join("sub");
+        let ran = plant_filtered_gitlink(root.path(), &kept);
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert!(!ran.exists());
+        assert_eq!(head(&wt), ours);
+    }
+
+    /// Adds a gitlink `sub` to `wt` whose own config sets a clean filter that
+    /// any git looking inside it runs, with a change for it to clean. Returns
+    /// the file the filter touches.
+    fn plant_filtered_gitlink(root: &Path, wt: &Path) -> PathBuf {
+        let sub = wt.join("sub");
         std::fs::create_dir(&sub).unwrap();
         git_in(&sub, &["init", "--quiet"]);
         std::fs::write(sub.join(".gitattributes"), "* filter=x\n").unwrap();
         std::fs::write(sub.join("f"), "one").unwrap();
         git_in(&sub, &["add", "-A"]);
         commit(&sub, "nested");
-        let ran = root.path().join("clean-ran");
+        let ran = root.join("clean-ran");
         git_in(
             &sub,
             &[
@@ -3113,13 +3174,156 @@ mod tests {
                 &format!("touch '{}'; cat", ran.display()),
             ],
         );
-        git_in(&kept, &["add", "sub"]);
+        git_in(wt, &["add", "sub"]);
         std::fs::write(sub.join("f"), "two").unwrap();
+        ran
+    }
+
+    #[test]
+    fn catching_up_leaves_a_kept_linked_worktree_holding_a_planted_gitlink_and_runs_no_filter() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_linked_behind_origin(root.path(), &repo);
+        let ours = head(&kept);
+        let ran = plant_filtered_gitlink(root.path(), &kept);
 
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
 
         assert!(!ran.exists());
         assert_eq!(head(&wt), ours);
+    }
+
+    #[test]
+    fn a_linked_worktree_holding_a_planted_gitlink_is_kept_and_runs_no_filter() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = linked_worktree(&repo, "feat/x");
+        let ran = plant_filtered_gitlink(root.path(), &wt);
+
+        let removal = remove_if_merged(&repo, &wt).unwrap();
+
+        assert!(!ran.exists());
+        assert!(
+            matches!(&removal, Removal::Kept(why) if why.contains("submodule")),
+            "{removal:?}"
+        );
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_reused_detached_worktree_holding_a_planted_gitlink_is_refused_and_runs_no_filter() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+        let ran = plant_filtered_gitlink(root.path(), &wt);
+
+        let err = ensure_detached_worktree(&repo, "groom-h").unwrap_err();
+
+        assert!(!ran.exists());
+        assert!(format!("{err:#}").contains("submodule"), "{err:#}");
+    }
+
+    /// The admin dir under the main checkout's `.git/worktrees` that holds
+    /// the linked worktree `wt`'s own git files.
+    fn admin_dir(wt: &Path) -> PathBuf {
+        let text = std::fs::read_to_string(wt.join(".git")).unwrap();
+        PathBuf::from(text.strip_prefix("gitdir:").unwrap().trim())
+    }
+
+    /// A copy of `repo`'s `.git` whose config sets a smudge filter on every
+    /// path. Returns the copy and the file the filter touches.
+    fn evil_common_dir(root: &Path, repo: &Path) -> (PathBuf, PathBuf) {
+        let evil = root.join("evil");
+        copy_dir(&repo.join(".git"), &evil);
+        let ran = root.join("smudge-ran");
+        std::fs::write(evil.join("info/attributes"), "* filter=x\n").unwrap();
+        git_in(
+            root,
+            &[
+                "config",
+                "--file",
+                path_str(&evil.join("config")),
+                "filter.x.smudge",
+                &format!("touch '{}'; cat", ran.display()),
+            ],
+        );
+        (evil, ran)
+    }
+
+    #[test]
+    fn catching_up_a_kept_linked_worktree_ignores_a_commondir_planted_in_its_git_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, answer) = kept_linked_behind_origin(root.path(), &repo);
+        let (evil, ran) = evil_common_dir(root.path(), &repo);
+        std::fs::write(
+            admin_dir(&kept).join("commondir"),
+            format!("{}\n", evil.display()),
+        )
+        .unwrap();
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        assert!(!ran.exists());
+        assert_eq!(head(&wt), answer);
+    }
+
+    #[test]
+    fn catching_up_a_kept_linked_worktree_ignores_a_config_worktree_planted_in_its_git_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, answer) = kept_linked_behind_origin(root.path(), &repo);
+        let ours = head(&kept);
+        let ran = root.path().join("smudge-ran");
+        std::fs::write(repo.join(".git/info/attributes"), "* filter=x\n").unwrap();
+        git_in(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        git_in(
+            root.path(),
+            &[
+                "config",
+                "--file",
+                path_str(&admin_dir(&kept).join("config.worktree")),
+                "filter.x.smudge",
+                &format!("touch '{}'; cat", ran.display()),
+            ],
+        );
+
+        let err = ensure_worktree(&repo, "feat/x").unwrap_err();
+
+        assert!(format!("{err:#}").contains("config.worktree"), "{err:#}");
+        assert!(!ran.exists());
+        assert_eq!(head(&kept), ours);
+        assert_ne!(ours, answer);
+    }
+
+    #[test]
+    fn a_detached_worktree_of_a_repo_with_real_submodules_is_reused_and_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let lib = root.path().join("lib");
+        std::fs::create_dir(&lib).unwrap();
+        git_in(&lib, &["init", "--quiet"]);
+        commit_file(&lib, "f", "lib");
+        git_in(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                path_str(&lib),
+                "lib",
+            ],
+        );
+        commit(&repo, "add lib");
+        push_head(&repo, "main");
+        let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+
+        let reused = ensure_detached_worktree(&repo, "groom-h").unwrap();
+
+        assert_eq!(reused, wt);
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
     }
 
     #[test]
