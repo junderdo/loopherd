@@ -51,11 +51,11 @@ pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<(String
     let method = request["method"].as_str().unwrap_or("the request");
     let mut stream = connect(socket)?;
     writeln!(stream, "{request}").with_context(|| format!("send {method}"))?;
-    // Pipes have no read timeout, so reads poll instead.
+    #[cfg(unix)]
     stream
         .set_nonblocking(true)
         .context("make the connection nonblocking")?;
-    let mut lines = Lines(BufReader::new(stream));
+    let mut lines = Lines(BufReader::new(Polled(stream)));
     let never = AtomicBool::new(false);
     match lines.next(Some(Instant::now() + timeout), &never) {
         Got::Line(line) => Ok((line, lines)),
@@ -68,7 +68,47 @@ pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<(String
 const POLL: Duration = Duration::from_millis(25);
 
 /// Reply lines from herdr, read without blocking.
-pub struct Lines(BufReader<Stream>);
+pub struct Lines(BufReader<Polled>);
+
+/// A connection whose reads fail with `WouldBlock` rather than wait. Pipes
+/// have no read timeout, and their nonblocking mode is a legacy one that
+/// fails once a request is written, so on Windows a read first peeks, as
+/// herdr's own client does.
+pub struct Polled(Stream);
+
+impl Read for Polled {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        if waiting(&self.0)? == 0 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.0.read(buf)
+    }
+}
+
+/// Bytes ready to read from the pipe; fails once herdr has closed it and
+/// every byte is read.
+#[cfg(windows)]
+fn waiting(stream: &Stream) -> io::Result<u32> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    let Stream::NamedPipe(pipe) = stream;
+    let mut available = 0;
+    // SAFETY: the handle is open for the borrow, and only `available` is written.
+    let peeked = unsafe {
+        windows_sys::Win32::System::Pipes::PeekNamedPipe(
+            pipe.as_handle().as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut available,
+            std::ptr::null_mut(),
+        )
+    };
+    match peeked {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(available),
+    }
+}
 
 enum Got {
     Line(String),

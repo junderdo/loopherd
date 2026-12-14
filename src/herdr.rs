@@ -209,7 +209,9 @@ pub trait Herdr {
     /// The plugin `id` in the reached herdr's registry; `None` when neither
     /// installed nor linked. Gives up after `timeout`.
     fn plugin(&self, id: &str, timeout: Duration) -> Result<Option<Plugin>>;
-    /// The socket of the herdr these calls reach; `None` when herdr can't say.
+    /// The socket of the herdr these calls reach: the one herdr reports, else
+    /// where herdr would put it when it can't be run. `None` when herdr runs
+    /// but names none, or no config dir is known.
     fn socket(&self) -> Option<PathBuf>;
     /// The server as `herdr status server` reports it, giving up after `timeout`.
     fn server(&self, timeout: Duration) -> Result<Server>;

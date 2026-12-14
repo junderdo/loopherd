@@ -767,6 +767,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "unicode-width",
+ "windows-sys",
 ]
 
 [[package]]
