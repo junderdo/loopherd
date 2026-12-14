@@ -46,10 +46,11 @@ source install for `loopherd update`.
   scripts/install --revive-on-startup true
                                        set it (or: false), asking nothing else
   scripts/install --no-extras          install no extras and run no setup, without the questions
-  scripts/install --update             reinstall after a git pull: no splash and no fresh-install extras;
-                                       refreshes loopherd's agent types only if it installed them, prints the
-                                       update command for an installed mattpocock-skills plugin, then runs
-                                       plain loopherd setup, which asks only about settings still unset
+  scripts/install --update             reinstall after a git pull: no splash, and offers none of a fresh
+                                       install's extras; refreshes loopherd's agent types only if it installed
+                                       them, prints the update command for an installed mattpocock-skills
+                                       plugin, then runs plain loopherd setup, which asks only about settings
+                                       still unset
   scripts/install -h, --help           print this and exit
 
 Values given with --lead-defaults, --context or --revive-on-startup are set right after the
