@@ -205,6 +205,29 @@ fn enter_keeps_a_limit_already_set_and_saves_only_the_unset_one() {
 }
 
 #[test]
+fn enter_saves_the_tokens_it_echoed_when_the_percentage_shown_rounds_down() {
+    let config = Config::new(Some("context_window = 400000\n"));
+
+    let Some(out) = config.setup_on_terminal(&["--context"], "\n\n\n") else {
+        return;
+    };
+
+    assert!(
+        out.contains("[62%]") && out.contains("= 250,000 tokens"),
+        "{out}"
+    );
+    assert!(
+        out.contains("set default_context_limit = 250000")
+            && out.contains("set shepherd.context_limit = 250000"),
+        "{out}"
+    );
+    let values = config.values();
+    assert_eq!(int(&values, "context_window"), Some(400_000));
+    assert_eq!(int(&values, "default_context_limit"), Some(250_000));
+    assert_eq!(int(&values, "shepherd.context_limit"), Some(250_000));
+}
+
+#[test]
 fn after_a_first_setup_taking_every_default_doctor_finds_the_context_limits_set() {
     let config = Config::new(None);
     let Some(out) = config.setup_on_terminal(&[], &"\n".repeat(20)) else {

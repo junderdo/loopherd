@@ -393,6 +393,12 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
             _ => (shown, kept),
         }
     };
+    // Enter on an unset limit saves what it echoed: a percentage rounded down
+    // to show would resolve under `kept`.
+    let saved = |shown: Limit, kept: u64| match shown.of(effective_window) == kept {
+        true => shown,
+        false => Limit::Tokens(kept),
+    };
     let (shown, kept) = shown_for(file.default_context_limit);
     let limit = ask(
         term,
@@ -406,7 +412,10 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
             parse: context::limit,
         },
     )?
-    .or(file.default_context_limit.is_none().then_some(shown));
+    .or(file
+        .default_context_limit
+        .is_none()
+        .then(|| saved(shown, kept)));
     let effective_limit = limit.or(file.default_context_limit);
     let (shown, kept) = shown_for(shepherd(file).or(effective_limit));
     let shepherd = ask(
@@ -421,7 +430,7 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
             parse: context::limit,
         },
     )?
-    .or(shepherd(file).is_none().then_some(shown));
+    .or(shepherd(file).is_none().then(|| saved(shown, kept)));
     Ok(Limits {
         window,
         limit,
