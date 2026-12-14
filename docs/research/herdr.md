@@ -463,3 +463,4 @@ vendor its source.
 - herdr v0.9.5 source: https://github.com/herdrdev/herdr/tree/v0.9.5
 - herdr 0.9.5 docs: CLI reference (panes), socket API (`pane.report_metadata`),
   configuration (agent sidebar rows), https://herdr.dev/llms.txt
+
