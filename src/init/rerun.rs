@@ -11,8 +11,8 @@ use toml_edit::{DocumentMut, Item, value};
 
 use super::{
     GitHub, Herd, Limit, MergeGuard, MergeMethod, Paths, Recorded, Request, account, ask,
-    ask_context_limit, ask_max, checks, explain, gh, herd, lead_defaults, lead_file, merge_guard,
-    merge_method, parse_branch, prompt_file, rendered, switch_lines, tracker,
+    ask_context_limit, ask_max, checks, explain, gh_output, herd, lead_defaults, lead_file,
+    merge_guard, merge_method, parse_branch, prompt_file, rendered, switch_lines, tracker,
 };
 use crate::line_ending::LineEnding;
 
@@ -103,6 +103,8 @@ fn refuse_fixed_flags(req: &Request) -> Result<()> {
     Ok(())
 }
 
+/// The method the lead prompt's merge-ask line names; a missing or unreadable
+/// prompt reads as squash, as a prompt without that line does.
 fn written_merge_method(paths: &Paths, lead_file: &Path) -> MergeMethod {
     let lead = paths
         .definitions
@@ -364,8 +366,13 @@ impl Rerun<'_> {
         }
         let merge_method = match &base.github {
             Some(github) => {
-                let token = gh(None, &["auth", "token", "--user", &github.account])
-                    .map_err(|err| err.to_string());
+                let token = match gh_output(None, &["auth", "token", "--user", &github.account]) {
+                    Ok(out) if out.status.success() => {
+                        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+                    }
+                    Ok(out) => Err(String::from_utf8_lossy(&out.stderr).into_owned()),
+                    Err(err) => Err(err.to_string()),
+                };
                 let token = token.as_deref().map(str::trim).map_err(String::as_str);
                 merge_method(&github.slug, token, self.ask)?
             }
@@ -906,6 +913,20 @@ prompt = "work {key}"
         std::fs::write(paths.herds_dir().join("h.toml"), HERD).unwrap();
         std::fs::write(paths.herds_dir().join("h-lead.md"), lead).unwrap();
         (dir, paths)
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_lead_prompt_reads_as_squash() {
+        let merge = "`gh pr merge <n> --repo acme/widgets --merge --match-head-commit <full sha>`";
+        let (_dir, paths) = herd_with_lead(merge);
+        let lead = paths.herds_dir().join("h-lead.md");
+        assert_eq!(written_merge_method(&paths, &lead).flag(), "--merge");
+
+        std::fs::remove_file(&lead).unwrap();
+        assert_eq!(written_merge_method(&paths, &lead).flag(), "--squash");
+
+        std::fs::create_dir(&lead).unwrap();
+        assert_eq!(written_merge_method(&paths, &lead).flag(), "--squash");
     }
 
     fn offer(paths: &Paths, edits: Vec<Edit>) -> Result<bool> {
