@@ -125,7 +125,8 @@ fn notification_ends(prompt: &str) -> Vec<&str> {
         "No human input has been received since the last genuine user message",
     ];
     // Claude's other preamble, for a turn a typed message shares, which
-    // answers the wait. Its first line opens like the one above.
+    // answers the wait. Its later lines already fail PREAMBLE_LINES; this
+    // backs that up should they be reworded to match (D213).
     const SHARED_TURN: &str = "It is delivered in the same turn as a genuine message from the user";
     let block = match prompt.strip_prefix(PREAMBLE) {
         Some(preamble) => {

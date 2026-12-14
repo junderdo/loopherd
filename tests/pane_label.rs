@@ -135,7 +135,7 @@ const SUBAGENT_DONE: &str = include_str!("fixtures/prompt-hook/subagent-finished
 const HANDBACK: &str = include_str!("fixtures/prompt-hook/subagent-handback.json");
 const SYSTEM_NOTIFICATION: &str = include_str!("fixtures/prompt-hook/system-notification.json");
 // The preamble Claude Code 2.1.341 uses when a typed message shares the
-// notification's turn, copied from its strings.
+// notification's turn, copied from its binary's strings; the block is made up.
 const SHARED_TURN: &str = include_str!("fixtures/prompt-hook/shared-turn-notification.json");
 const SESSION: &str = r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"s1"}"#;
 
