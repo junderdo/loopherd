@@ -21,7 +21,19 @@ const RECORD_MAX: usize = 64;
 
 /// An exclusive lock on a file, released when dropped.
 #[derive(Debug)]
-pub struct Lock(File);
+pub struct Lock {
+    file: File,
+    record: Record,
+}
+
+/// Where a [`Lock`] recorded its holder, cleared before it unlocks so a
+/// waiter never names a holder that has let go.
+#[derive(Debug)]
+enum Record {
+    None,
+    InLock,
+    Beside(File),
+}
 
 /// The process a lock file records as its holder. `start` is when it started,
 /// as [`Procs::start`] gives it, so a reader can tell a reused pid; a
@@ -68,17 +80,21 @@ impl Lock {
     /// the holder the file records, while that process still runs. A file
     /// opened read-only is locked but not written, so it names no new holder.
     pub fn wait(file: File, bound: Duration) -> io::Result<Lock> {
-        let lock = poll(file, bound, held_by)?;
-        write_record(&lock.0);
+        let mut lock = poll(file, bound, held_by)?;
+        if write_record(&lock.file) {
+            lock.record = Record::InLock;
+        }
         Ok(lock)
     }
 
     /// Locks `file` and records this process in it, as [`Lock::wait`] does,
     /// or returns `None` at once if another holder has it.
     pub fn try_take(file: File) -> io::Result<Option<Lock>> {
-        let taken = Lock::try_take_keeping_contents(file)?;
-        if let Some(lock) = &taken {
-            write_record(&lock.0);
+        let mut taken = Lock::try_take_keeping_contents(file)?;
+        if let Some(lock) = &mut taken
+            && write_record(&lock.file)
+        {
+            lock.record = Record::InLock;
         }
         Ok(taken)
     }
@@ -87,16 +103,21 @@ impl Lock {
     /// the holder records itself beside it in `<path>.holder.lock` instead.
     pub fn wait_keeping_contents(file: File, path: &Path, bound: Duration) -> io::Result<Lock> {
         let beside = holder_beside(path);
-        let lock = poll(file, bound, |_| named(live_holder(&beside)))?;
-        if let Ok(record) = open_beside(&beside, path) {
-            write_record(&record);
+        let mut lock = poll(file, bound, |_| named(live_holder(&beside)))?;
+        if let Ok(record) = open_beside(&beside, path)
+            && write_record(&record)
+        {
+            lock.record = Record::Beside(record);
         }
         Ok(lock)
     }
 
     /// [`Lock::try_take`] on a file with data of its own, which stays as it is.
     pub fn try_take_keeping_contents(file: File) -> io::Result<Option<Lock>> {
-        Ok(os::try_lock(&file)?.then_some(Lock(file)))
+        Ok(os::try_lock(&file)?.then(|| Lock {
+            file,
+            record: Record::None,
+        }))
     }
 
     /// The locked file, still locked: whoever holds it, or a process it is
@@ -104,8 +125,10 @@ impl Lock {
     #[cfg(unix)]
     pub fn into_file(self) -> File {
         let lock = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `lock` is never dropped, so the file is read out exactly once.
-        unsafe { std::ptr::read(&lock.0) }
+        // SAFETY: `lock` is never dropped, so each field is read out exactly once.
+        let (file, record) = unsafe { (std::ptr::read(&lock.file), std::ptr::read(&lock.record)) };
+        drop(record);
+        file
     }
 }
 
@@ -127,10 +150,10 @@ fn holder_beside(path: &Path) -> std::path::PathBuf {
 
 /// Writes this process's record into `file`, unless it is anything but a
 /// plain file with one name: a lock file in a dir a worker can write may be
-/// a link to a file of the human's.
-fn write_record(file: &File) {
+/// a link to a file of the human's. Whether it wrote it, so it is cleared.
+fn write_record(file: &File) -> bool {
     if !single_plain_file(file) {
-        return;
+        return false;
     }
     static RECORD: OnceLock<String> = OnceLock::new();
     let record = RECORD.get_or_init(|| {
@@ -142,9 +165,11 @@ fn write_record(file: &File) {
     });
     // Written over the old record before trimming it, so a reader never
     // sees the file empty; readers take only the first line.
-    if crate::platform::write_all_at(file, record.as_bytes(), 0).is_ok() {
+    let written = crate::platform::write_all_at(file, record.as_bytes(), 0).is_ok();
+    if written {
         let _ = file.set_len(record.len() as u64);
     }
+    written
 }
 
 fn single_plain_file(file: &File) -> bool {
@@ -163,7 +188,10 @@ fn poll(file: File, bound: Duration, holder: impl Fn(&File) -> String) -> io::Re
     let mut pause = Duration::from_millis(1);
     loop {
         if os::try_lock(&file)? {
-            return Ok(Lock(file));
+            return Ok(Lock {
+                file,
+                record: Record::None,
+            });
         }
         let now = Instant::now();
         if now >= given_up {
@@ -183,9 +211,18 @@ fn poll(file: File, bound: Duration, holder: impl Fn(&File) -> String) -> io::Re
 
 impl Drop for Lock {
     fn drop(&mut self) {
+        match &self.record {
+            Record::None => {}
+            Record::InLock => {
+                let _ = self.file.set_len(0);
+            }
+            Record::Beside(record) => {
+                let _ = record.set_len(0);
+            }
+        }
         // Unlock before close: a child forked by another thread shares this open
         // file description until it execs, and closing alone leaves it locked.
-        os::unlock(&self.0);
+        os::unlock(&self.file);
     }
 }
 
@@ -195,6 +232,11 @@ pub fn holder(file: &File) -> String {
 }
 
 fn held_by(file: &File) -> String {
+    named(read_record(file).and_then(still_running))
+}
+
+/// The holder `file` records in its first [`RECORD_MAX`] bytes.
+fn read_record(file: &File) -> Option<Holder> {
     let mut text = [0; RECORD_MAX];
     let mut read = 0;
     while read < text.len() {
@@ -203,7 +245,7 @@ fn held_by(file: &File) -> String {
             Ok(n) => read += n,
         }
     }
-    named(parse(&String::from_utf8_lossy(&text[..read])).and_then(still_running))
+    parse(&String::from_utf8_lossy(&text[..read]))
 }
 
 fn named(holder: Option<u32>) -> String {
@@ -220,20 +262,20 @@ pub fn live_holder(path: &Path) -> Option<u32> {
 }
 
 /// `holder`'s pid if it still has its recorded start; a record from before
-/// starts were recorded can't be checked, so its pid stands.
+/// starts were recorded can't be checked, so it names no one.
 fn still_running(holder: Holder) -> Option<u32> {
-    match holder.start {
-        Some(start) => {
-            let now = crate::process::ProcFs.start(holder.pid);
-            (now == Some(start)).then_some(holder.pid)
-        }
-        None => Some(holder.pid),
-    }
+    let now = crate::process::ProcFs.start(holder.pid);
+    (holder.start.is_some() && now == holder.start).then_some(holder.pid)
 }
 
-/// The holder `path` records, if it records one.
+/// The holder `path` records, if it records one. A link, FIFO or anything
+/// but a plain file records none, since a worker may plant one to hang the reader.
 pub fn recorded_holder(path: &Path) -> Option<Holder> {
-    parse(&std::fs::read_to_string(path).ok()?)
+    let file = unfollowed(OpenOptions::new().read(true)).open(path).ok()?;
+    file.metadata()
+        .ok()?
+        .is_file()
+        .then(|| read_record(&file))?
 }
 
 /// The first line's `<pid>` or `<pid> <start>`; a holder from before starts
@@ -318,13 +360,13 @@ impl Deref for Lock {
     type Target = File;
 
     fn deref(&self) -> &File {
-        &self.0
+        &self.file
     }
 }
 
 impl DerefMut for Lock {
     fn deref_mut(&mut self) -> &mut File {
-        &mut self.0
+        &mut self.file
     }
 }
 
@@ -419,6 +461,90 @@ mod tests {
         let e = Lock::wait(open_at(&path), Duration::from_millis(50)).unwrap_err();
 
         assert_eq!(e.to_string(), "held past 50ms; holder not recorded");
+    }
+
+    #[test]
+    fn a_record_without_a_start_names_no_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let _held = held_as(&path, &format!("{}\n", std::process::id()));
+
+        let e = Lock::wait(open_at(&path), Duration::from_millis(50)).unwrap_err();
+
+        assert_eq!(e.to_string(), "held past 50ms; holder not recorded");
+    }
+
+    #[test]
+    fn a_holder_that_released_the_lock_is_not_named_by_its_successor_s_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        drop(Lock::try_take(open_at(&path)).unwrap().unwrap());
+        let _unrecorded = Lock::try_take_keeping_contents(open_at(&path))
+            .unwrap()
+            .unwrap();
+
+        let e = Lock::wait(open_at(&path), Duration::from_millis(50)).unwrap_err();
+
+        assert_eq!(e.to_string(), "held past 50ms; holder not recorded");
+    }
+
+    #[test]
+    fn a_holder_beside_that_released_the_lock_is_not_named_by_its_successor_s_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailbox");
+        std::fs::write(&path, "line one\n").unwrap();
+        drop(Lock::wait_keeping_contents(open_at(&path), &path, BRIEF).unwrap());
+        let _unrecorded = Lock::try_take_keeping_contents(open_at(&path))
+            .unwrap()
+            .unwrap();
+
+        let e = Lock::wait_keeping_contents(open_at(&path), &path, Duration::from_millis(50))
+            .unwrap_err();
+
+        assert_eq!(e.to_string(), "held past 50ms; holder not recorded");
+    }
+
+    /// Waits past a held `mailbox` whose holder file is what `plant` makes,
+    /// on another thread, so a hang fails the test rather than stalling it.
+    #[cfg(unix)]
+    fn wait_past_a_planted_holder(plant: impl FnOnce(&Path)) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailbox");
+        std::fs::write(&path, "line one\n").unwrap();
+        plant(&dir.path().join("mailbox.holder.lock"));
+        let _held = Lock::try_take_keeping_contents(open_at(&path))
+            .unwrap()
+            .unwrap();
+
+        let (sent, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let waited = Lock::wait_keeping_contents(open_at(&path), &path, Duration::ZERO);
+            let _ = sent.send(waited.unwrap_err().to_string());
+        });
+        got.recv_timeout(Duration::from_secs(5))
+            .expect("the timeout hung reading the holder record")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_planted_as_the_holder_record_still_lets_the_wait_time_out() {
+        let said = wait_past_a_planted_holder(|at| {
+            let c_path = std::ffi::CString::new(at.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: mkfifo only reads a C string the call borrows.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        });
+
+        assert_eq!(said, "held past 0s; holder not recorded");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_dev_zero_planted_as_the_holder_record_still_lets_the_wait_time_out() {
+        let said = wait_past_a_planted_holder(|at| {
+            std::os::unix::fs::symlink("/dev/zero", at).unwrap();
+        });
+
+        assert_eq!(said, "held past 0s; holder not recorded");
     }
 
     #[test]

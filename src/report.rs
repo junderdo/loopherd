@@ -485,13 +485,23 @@ impl Marks<'_> {
     /// two calls never split a set of lines between them. Returns how many
     /// it appended.
     pub fn add_lines(&self, member: &str, kind: &str, lines: &[String]) -> Result<usize> {
+        self.add_lines_within(member, kind, lines, crate::lock::BRIEF)
+    }
+
+    fn add_lines_within(
+        &self,
+        member: &str,
+        kind: &str,
+        lines: &[String],
+        wait: Duration,
+    ) -> Result<usize> {
         self.create_dir()?;
         let path = self.path(member, kind);
         let file = open_plain(
             &path,
             OpenOptions::new().create(true).read(true).append(true),
         )?;
-        let mut held = Lock::wait_keeping_contents(file, &path, crate::lock::BRIEF)
+        let mut held = Lock::wait_keeping_contents(file, &path, wait)
             .with_context(|| format!("lock {}", path.display()))?;
         let mut text = String::new();
         held.read_to_string(&mut text)
@@ -755,7 +765,7 @@ fn open_mailbox(dir: &Path, name: &str) -> Result<(PathBuf, Lock)> {
     let path = mailbox_path(dir, name);
     let parent = dir.join(name);
     fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
-    let file = lock_mailbox(&path)?;
+    let file = lock_mailbox(&path, crate::lock::BRIEF)?;
     Ok((path, file))
 }
 
@@ -800,16 +810,16 @@ fn append_locked(file: &mut fs::File, path: &Path, entry: &Entry) -> Result<()> 
     Ok(())
 }
 
-/// Opens `path` for append, locked so no other writer is mid-copy while we
-/// read the last byte.
-fn lock_mailbox(path: &Path) -> Result<Lock> {
+/// Opens `path` for append, locked within `wait` so no other writer is
+/// mid-copy while we read the last byte.
+fn lock_mailbox(path: &Path, wait: Duration) -> Result<Lock> {
     let file = OpenOptions::new()
         .create(true)
         .read(true)
         .append(true)
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
-    Lock::wait_keeping_contents(file, path, crate::lock::BRIEF)
+    Lock::wait_keeping_contents(file, path, wait)
         .with_context(|| format!("lock {}", path.display()))
 }
 
@@ -1651,12 +1661,44 @@ mod tests {
     fn dropping_the_mailbox_lock_frees_it_while_a_spawning_thread_holds_a_copy() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("zpr-1.jsonl");
-        let held = lock_mailbox(&path).unwrap();
+        let held = lock_mailbox(&path, crate::lock::BRIEF).unwrap();
         assert!(!is_free(&path));
         // A child forked by another test thread holds this copy until it execs.
         let _inherited = held.try_clone().unwrap();
         drop(held);
         assert!(is_free(&path));
+    }
+
+    #[test]
+    fn a_mailbox_lock_that_times_out_names_its_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailbox.jsonl");
+        let _held = lock_mailbox(&path, crate::lock::BRIEF).unwrap();
+
+        let e = lock_mailbox(&path, Duration::from_millis(50)).unwrap_err();
+
+        let said = format!("{e:#}");
+        let by = format!("held past 50ms by pid {}", std::process::id());
+        assert!(said.ends_with(&by), "{said}");
+    }
+
+    #[test]
+    fn adding_lines_to_a_mark_that_stays_locked_names_its_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let marks = mailboxes.marks();
+        let line = ["line".to_string()];
+        marks.add_lines("lh-1", "notified", &line).unwrap();
+        let path = marks.path("lh-1", "notified");
+        let file = fs::File::options().read(true).open(&path).unwrap();
+        let _held = Lock::wait_keeping_contents(file, &path, crate::lock::BRIEF).unwrap();
+
+        let e = (marks.add_lines_within("lh-1", "notified", &line, Duration::from_millis(50)))
+            .unwrap_err();
+
+        let said = format!("{e:#}");
+        let by = format!("held past 50ms by pid {}", std::process::id());
+        assert!(said.ends_with(&by), "{said}");
     }
 
     #[test]
