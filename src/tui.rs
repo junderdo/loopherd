@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -1254,11 +1254,19 @@ fn time(since: Option<Duration>) -> String {
 
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
+#[cfg(unix)]
 extern "C" fn on_stop_signal(signal: libc::c_int) {
     STOP_SIGNAL.store(signal, Ordering::Relaxed);
 }
 
+/// No-op on Windows, which has no SIGTERM or SIGHUP.
+#[cfg(windows)]
+fn catch_stop_signals() -> Result<()> {
+    Ok(())
+}
+
 /// SIGTERM and SIGHUP set [`STOP_SIGNAL`] so the loop can restore the terminal.
+#[cfg(unix)]
 fn catch_stop_signals() -> Result<()> {
     for signal in [libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: a zeroed sigaction is valid, and the handler only stores an atomic.
@@ -1269,15 +1277,21 @@ fn catch_stop_signals() -> Result<()> {
             libc::sigaction(signal, &action, std::ptr::null_mut()) != 0
         };
         if failed {
-            bail!("catch signal {signal}: {}", std::io::Error::last_os_error());
+            anyhow::bail!("catch signal {signal}: {}", std::io::Error::last_os_error());
         }
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn exit_on_hangup() -> Result<()> {
     Ok(())
 }
 
 /// Exits the process 128 + SIGHUP once the terminal hangs up. crossterm's
 /// reader spins on a hung-up tty and never returns to the loop, and a dead
 /// terminal has nothing to restore.
+#[cfg(unix)]
 fn exit_on_hangup() -> Result<()> {
     use std::io::IsTerminal;
     use std::os::fd::AsRawFd;
@@ -1433,7 +1447,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::Duration;
 

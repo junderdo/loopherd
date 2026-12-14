@@ -2,6 +2,8 @@
 //! through `LOOPHERD_RELEASE_BASE`, with a `curl` or `wget` on PATH that
 //! answers the `releases/latest` redirect.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

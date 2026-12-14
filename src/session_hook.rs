@@ -102,7 +102,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::ledger::{AgentRecord, FileLedger, MemLedger, Process};
+    #[cfg(unix)]
+    use crate::ledger::FileLedger;
+    use crate::ledger::{AgentRecord, MemLedger, Process};
     use crate::process::{CLAUDE, FakeProcs, PANE_SHELL};
 
     const SOCKET: &str = "/run/herdr/herdr.sock";
@@ -623,6 +625,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_update_keeps_a_write_made_between_the_read_and_the_write() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.json");

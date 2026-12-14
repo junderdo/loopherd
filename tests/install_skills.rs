@@ -2,6 +2,8 @@
 //! the question on a terminal, and the overlap listing, driven against a stub
 //! `claude` and `curl` so no test installs a real plugin.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

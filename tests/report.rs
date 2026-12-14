@@ -1,5 +1,7 @@
 //! `loopherd report` and `loopherd reports` through the binary.
 
+#![cfg(unix)]
+
 mod common;
 
 use common::feed_stdin;

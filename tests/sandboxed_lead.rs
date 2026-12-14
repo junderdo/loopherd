@@ -1,6 +1,8 @@
 //! Commands a lead's sandbox runs, where the state dir is read-only and the
 //! lead's Claude is out of sight of the parent-pid walk.
 
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

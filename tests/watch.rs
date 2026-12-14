@@ -1,5 +1,7 @@
 //! `loopherd watch` through the binary, with herdr off PATH.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

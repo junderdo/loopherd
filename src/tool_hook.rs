@@ -566,7 +566,10 @@ mod tests {
     use anyhow::anyhow;
 
     use super::*;
-    use crate::ledger::{AgentRecord, FileLedger, MemLedger, Role};
+    #[cfg(unix)]
+    use crate::ledger::FileLedger;
+    use crate::ledger::{AgentRecord, MemLedger, Role};
+    #[cfg(unix)]
     use crate::lock::Lock;
 
     const SOCKET: &str = "/run/herdr/herdr.sock";
@@ -1235,6 +1238,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn it_runs_while_another_process_holds_the_ledger_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.json");

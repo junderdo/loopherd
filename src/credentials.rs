@@ -3,7 +3,6 @@
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -194,12 +193,9 @@ pub fn write_host_block(paths: &Paths, herd: &str) -> Result<bool> {
     }
     // ssh refuses an included file others can write, which would break all the human's ssh.
     let temp = dir.join(format!(".config.{}", std::process::id()));
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temp)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    let mut out = crate::platform::with_mode(&mut options, 0o600)?.open(&temp)?;
     out.write_all(blocks.concat().as_bytes())?;
     std::fs::rename(&temp, &file).with_context(|| format!("write {}", file.display()))?;
     Ok(true)
@@ -525,7 +521,6 @@ pub fn confined(paths: &Paths, herd: &str, machine: &Machine) -> Result<Confined
 /// `virtiofs` from its `drvfs` or `drvfsa` tag, or from a GUID tag when
 /// `virtioFsAggregateShares` is off and each drive is its own share.
 fn drvfs_mounts(mounts: &[u8]) -> Vec<OsString> {
-    use std::os::unix::ffi::OsStringExt;
     mounts
         .split(|&b| b == b'\n')
         .filter_map(|line| {
@@ -545,9 +540,20 @@ fn drvfs_mounts(mounts: &[u8]) -> Vec<OsString> {
                 b"virtiofs" => matches!(source, b"drvfs" | b"drvfsa") || is_guid(source),
                 _ => false,
             };
-            drvfs.then(|| OsString::from_vec(unescape_mount(dir)))
+            drvfs.then(|| os_string(unescape_mount(dir)))
         })
         .collect()
+}
+
+#[cfg(unix)]
+fn os_string(bytes: Vec<u8>) -> OsString {
+    std::os::unix::ffi::OsStringExt::from_vec(bytes)
+}
+
+/// Lossy: Windows paths aren't bytes, and only WSL's `/proc/mounts` holds drvfs.
+#[cfg(windows)]
+fn os_string(bytes: Vec<u8>) -> OsString {
+    String::from_utf8_lossy(&bytes).into_owned().into()
 }
 
 /// Whether `tag` is a GUID, with or without braces.
@@ -684,6 +690,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_files_store_helpers_name_are_the_humans_credentials() {
         let home = Path::new("/home/me");
         let helpers = "\
@@ -854,6 +861,7 @@ server:/share /mnt/nfs 9p rw,aname=other 0 0
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_windows_drive_that_cant_be_named_or_found_refuses_the_member() {
         let dir = tempfile::tempdir().unwrap();
         let paths = credentials_herd(dir.path());
@@ -906,6 +914,7 @@ server:/share /mnt/nfs 9p rw,aname=other 0 0
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_host_block_isnt_written_over_an_ssh_config_that_cant_be_read() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {

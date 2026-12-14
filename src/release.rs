@@ -250,7 +250,7 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::PathBuf;
 
@@ -1209,6 +1209,7 @@ mod tests {
 
     /// Installs a pre-push hook in the member's repo that prints `say` on
     /// stderr and `say (stdout)` on stdout, touches `ran`, and exits `code`.
+    #[cfg(unix)]
     fn pre_push_hook(s: &Setup, say: &str, code: i32) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let hooks = s.root.path().join("hooks");

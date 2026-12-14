@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod fakes;
 
 use fakes::executable;

@@ -2,6 +2,8 @@
 //! with a stub `herdr` on PATH that logs each call. The lead's own PATH has
 //! no `herdr`, so only its broker can reach one.
 
+#![cfg(unix)]
+
 mod brokers;
 mod fakes;
 

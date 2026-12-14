@@ -3,6 +3,8 @@
 //! clear it, with a `herdr` on PATH that records each call and, like herdr's
 //! `pane report-metadata`, prints nothing.
 
+#![cfg(unix)]
+
 mod brokers;
 mod common;
 mod fakes;

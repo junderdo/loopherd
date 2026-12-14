@@ -282,7 +282,7 @@ fn names(text: &str, url: &str) -> bool {
         .any(|(i, _)| !text[i + url.len()..].starts_with(|c: char| c.is_ascii_digit()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::herdr::fake::FakeHerdr;

@@ -433,7 +433,7 @@ fn parse(input: &[u8]) -> Option<(String, String)> {
     (!session.is_empty()).then(|| (source.to_string(), session.to_string()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::Duration;
 

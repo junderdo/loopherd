@@ -1,5 +1,7 @@
 //! `loopherd status` through the binary, with a stub `herdr` on PATH.
 
+#![cfg(unix)]
+
 mod common;
 mod fakes;
 

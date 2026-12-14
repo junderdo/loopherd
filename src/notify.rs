@@ -891,7 +891,7 @@ fn token_shaped(word: &str) -> bool {
 #[cfg(test)]
 mod fuzz;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

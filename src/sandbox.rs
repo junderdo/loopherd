@@ -2,7 +2,6 @@
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -176,7 +175,11 @@ fn socket_filter(filters: impl Iterator<Item = Filter>) -> Sockets {
         return open("no temp dir to try its seccomp filter in".into(), tmp_fix());
     };
     let socket = dir.path().join("probe.sock");
-    let Ok(_listener) = std::os::unix::net::UnixListener::bind(&socket) else {
+    #[cfg(unix)]
+    let bound = std::os::unix::net::UnixListener::bind(&socket);
+    #[cfg(windows)]
+    let bound: std::io::Result<()> = Err(crate::platform::unsupported("a Unix socket"));
+    let Ok(_listener) = bound else {
         return open(
             "no Unix socket to try its seccomp filter on".into(),
             tmp_fix(),
@@ -508,11 +511,19 @@ fn path_walk(dir: &Path) -> Option<Vec<PathBuf>> {
 }
 
 /// Whether a dir anyone may write holds `dir`.
+#[cfg(unix)]
 fn under_world_writable(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     dir.ancestors().any(|d| {
         d.metadata()
             .is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
     })
+}
+
+/// Windows has no mode bits to read; its ACLs are a later check.
+#[cfg(windows)]
+fn under_world_writable(_: &Path) -> bool {
+    false
 }
 
 /// The sandbox dir and lead name a lead's settings file `file` names.
@@ -1392,9 +1403,15 @@ fn os_temp_base(env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
         .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
+#[cfg(unix)]
 fn current_uid() -> u32 {
     // SAFETY: getuid can't fail and touches no memory.
     unsafe { libc::getuid() }
+}
+
+#[cfg(windows)]
+fn current_uid() -> u32 {
+    0
 }
 
 /// A sandboxed Claude Code command gets the resolved root itself as its base.
@@ -1966,7 +1983,13 @@ fn absolute(path: &str, home: &Path) -> Option<PathBuf> {
     (path.is_absolute() && !climbs).then_some(path)
 }
 
+#[cfg(windows)]
+pub fn write_private(_: &Path, _: &str) -> std::io::Result<()> {
+    Err(crate::platform::unsupported("writing a private file"))
+}
+
 /// A credentials lead's settings hold its token, so only the human reads them.
+#[cfg(unix)]
 pub fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut open = std::fs::OpenOptions::new();
@@ -2217,8 +2240,14 @@ pub fn create_state(paths: &Paths, name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn create_private_dir(_: &Path) -> std::io::Result<()> {
+    Err(crate::platform::unsupported("making a private folder"))
+}
+
 /// Makes `dir` with mode 0700, as the broker makes its own, and tightens it
 /// to 0700 if it is already our directory: older installs made these 0755.
+#[cfg(unix)]
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
@@ -2553,7 +2582,7 @@ pub fn file_rule(file: &Path) -> String {
     format!("Edit(/{})", file.display())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::ledger::Role;

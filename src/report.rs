@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write};
 use std::num::NonZeroUsize;
-use std::os::unix::fs::{FileExt, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::lock::Lock;
+use crate::platform::with_mode;
 use crate::usage::Usage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -357,12 +357,9 @@ impl Marks<'_> {
     pub fn create_new(&self, member: &str, kind: &str) -> Result<bool> {
         self.create_dir()?;
         let path = self.path(member, kind);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(MARK_MODE)
-            .open(&path)
-        {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        match with_mode(&mut options, MARK_MODE)?.open(&path) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
@@ -490,13 +487,12 @@ impl Marks<'_> {
     pub fn add_lines(&self, member: &str, kind: &str, lines: &[String]) -> Result<usize> {
         self.create_dir()?;
         let path = self.path(member, kind);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(MARK_MODE)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
+        let file = with_mode(
+            OpenOptions::new().create(true).read(true).append(true),
+            MARK_MODE,
+        )?
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
         let mut held = Lock::wait(file, crate::lock::BRIEF)
             .with_context(|| format!("lock {}", path.display()))?;
         let mut text = String::new();
@@ -587,10 +583,16 @@ fn read_regular(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+#[cfg(windows)]
+fn open_plain(_: &Path, _: &mut OpenOptions) -> Result<fs::File> {
+    Err(crate::platform::unsupported("a mark file").into())
+}
+
 /// Opens `path` with `options`, refusing a symlink, a FIFO, a hard link or
 /// anything else but a plain file, without blocking on a FIFO.
+#[cfg(unix)]
 fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = options
         .mode(MARK_MODE)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -605,6 +607,12 @@ fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
     Ok(file)
 }
 
+#[cfg(windows)]
+fn stamp(_: &Path) -> Result<Option<Stamp>> {
+    Err(crate::platform::unsupported("a mark's stamp").into())
+}
+
+#[cfg(unix)]
 fn stamp(path: &Path) -> Result<Option<Stamp>> {
     use std::os::unix::fs::MetadataExt;
     match fs::metadata(path) {
@@ -746,8 +754,15 @@ fn lock_mailbox(path: &Path) -> Result<Lock> {
     Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
 }
 
+#[cfg(windows)]
+fn ends_in_newline(_: &mut fs::File) -> std::io::Result<bool> {
+    Err(crate::platform::unsupported("reading a file at an offset"))
+}
+
 /// True for an empty file too.
+#[cfg(unix)]
 fn ends_in_newline(file: &mut fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
     let len = file.metadata()?.len();
     if len == 0 {
         return Ok(true);
@@ -1480,7 +1495,7 @@ impl Offsets {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::ledger::{AgentRecord, MemLedger};

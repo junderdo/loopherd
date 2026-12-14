@@ -9,11 +9,15 @@
 //! brokers don't serve on. Production never sets it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
 use std::fs::OpenOptions;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -875,11 +879,12 @@ const LEASH_ENV: &str = "LOOPHERD_BROKER_LEASH_PID";
 
 /// The pid `LOOPHERD_BROKER_LEASH_PID` names; unset, empty or not a pid is no leash.
 pub fn leash() -> Option<u32> {
-    let pid: libc::pid_t = std::env::var(LEASH_ENV).ok()?.parse().ok()?;
+    let pid: i32 = std::env::var(LEASH_ENV).ok()?.parse().ok()?;
     u32::try_from(pid).ok().filter(|&pid| pid > 0)
 }
 
 /// Requests bigger than this are refused unread.
+#[cfg(unix)]
 const MAX_REQUEST: u64 = 1 << 20;
 /// A reply nobody read by now belongs to a client that gave up.
 const REPLY_KEPT: Duration = Duration::from_secs(600);
@@ -998,7 +1003,8 @@ pub struct Host<'a> {
     /// Moves the broker onto a reinstalled loopherd; `None` keeps it on its own.
     pub follow: Option<Follow<'a>>,
     /// A process whose exit stops the broker as its lead's retirement does;
-    /// a request still running [`LEASH_GRACE`] later makes [`serve`] exit the process.
+    /// a request still running [`LEASH_GRACE`] later makes [`serve`] exit the process, with
+    /// status [`LEASH_ABANDONED`].
     pub leash: Option<u32>,
 }
 
@@ -1028,8 +1034,8 @@ pub struct Follow<'a> {
 /// While its lead reads retired it refuses every request it hasn't started,
 /// and returns once none is in flight. Once its leash dies, it does the same,
 /// but past [`LEASH_GRACE`] answers any request still in flight as failed and
-/// exits the process from here, skipping callers' destructors: its lanes may be
-/// stuck in a herdr call, which nothing bounds.
+/// exits the process from here with status [`LEASH_ABANDONED`], skipping callers'
+/// destructors: its lanes may be stuck in a herdr call, which nothing bounds.
 ///
 /// `inherited` is the lock a broker it replaced handed it across `exec`.
 /// When `host.follow` finds a new loopherd installed while no request is in
@@ -1166,7 +1172,7 @@ pub fn serve<A: Authority + Clone + Send>(
                     }
                     // The scope would join a lane still waiting on its request, so leave without it.
                     let _ = std::fs::remove_file(pid_file(paths, lead));
-                    std::process::exit(0);
+                    std::process::exit(LEASH_ABANDONED);
                 }
                 return Ok(Served::Retired);
             }
@@ -1240,7 +1246,8 @@ fn abandon<'n>(requests: &Dir, replies: &Path, names: impl Iterator<Item = &'n S
             // Lanes start nothing once the leash is dead, so a mark missing now stays missing.
             let started = replies.join(format!("{id}.started")).exists();
             let reply = if started { &failed } else { &refused };
-            let partial = replies.join(format!(".{id}.part"));
+            // Not the lane's own temp name, which a lane still answering would rename over the reply.
+            let partial = replies.join(format!(".{id}.abandoned.part"));
             if std::fs::write(&partial, serde_json::to_vec(reply).unwrap_or_default()).is_ok() {
                 // A link, unlike a rename, never replaces a reply the lane wrote meanwhile.
                 let _ = std::fs::hard_link(&partial, replies.join(name));
@@ -1337,6 +1344,10 @@ const LANE_WAITING: usize = 8;
 /// How long requests in flight when its leash dies get to be answered before the
 /// broker exits without them: nothing bounds a herdr call, and their requester is gone.
 const LEASH_GRACE: Duration = Duration::from_secs(5);
+
+/// The status a broker exits with past [`LEASH_GRACE`]: not 0, so a test that leashes an
+/// in-process broker and leaves it past the grace fails rather than ends green.
+const LEASH_ABANDONED: i32 = 70;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lane {
@@ -1439,7 +1450,6 @@ impl LockRecord {
     /// mix the old and new changed line or end on a fragment, so readers use
     /// `read_record`.
     fn write(&self) {
-        use std::os::unix::fs::FileExt;
         let Ok(file) = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1451,7 +1461,11 @@ impl LockRecord {
         let old = file.metadata().map_or(0, |m| m.len());
         let mut bytes = self.text.clone().into_bytes();
         bytes.resize(bytes.len().max(old as usize), b'\n');
-        if file.write_all_at(&bytes, 0).is_ok() {
+        #[cfg(unix)]
+        let written = std::os::unix::fs::FileExt::write_all_at(&file, &bytes, 0);
+        #[cfg(windows)]
+        let written: std::io::Result<()> = Err(crate::platform::unsupported("a broker's lock"));
+        if written.is_ok() {
             let _ = file.set_len(self.text.len() as u64);
         }
     }
@@ -1795,8 +1809,34 @@ impl Broker<'_> {
 
 /// A folder opened one part at a time without following symlinks, so a
 /// lead that can write the parts can't point the broker anywhere else.
+#[cfg(unix)]
 struct Dir(OwnedFd);
 
+#[cfg(windows)]
+struct Dir;
+
+#[cfg(windows)]
+impl Dir {
+    fn open(_: &Path, _: &[&str]) -> std::io::Result<Dir> {
+        Err(crate::platform::unsupported("a broker's request folder"))
+    }
+
+    fn names(&self) -> Vec<String> {
+        vec![]
+    }
+
+    fn read_request(&self, _: &str) -> Result<Op> {
+        Err(crate::platform::unsupported("a broker's request folder").into())
+    }
+
+    fn has(&self, _: &str) -> bool {
+        false
+    }
+
+    fn remove(&self, _: &str) {}
+}
+
+#[cfg(unix)]
 impl Dir {
     /// Opens `root`/`parts`…, creating missing parts; `root` is trusted.
     fn open(root: &Path, parts: &[&str]) -> std::io::Result<Dir> {
@@ -1997,6 +2037,10 @@ impl Client {
         let given_up = Instant::now() + answer_within;
         let note = held_note(&self.replies, id);
         loop {
+            // Both before the reply, which a broker writes before freeing its lock; the stop
+            // before the lock, which a restart's new broker holds before the stop goes.
+            let restarting = live_stop(&self.stop, &self.restart).is_some();
+            let stopped = !restarting && !held(&self.lock);
             if let Ok(text) = std::fs::read(&reply) {
                 let _ = std::fs::remove_file(&note);
                 let reply = serde_json::from_slice(&text).with_context(|| {
@@ -2022,9 +2066,7 @@ impl Client {
                     Reply::Failed(why) => Err(anyhow!("{why}")),
                 };
             }
-            // Read first: a restart removes its stop only once the new broker holds the lock.
-            let restarting = live_stop(&self.stop, &self.restart).is_some();
-            if !restarting && !held(&self.lock) {
+            if stopped {
                 bail!(
                     "{lead}'s broker stopped before answering {}: \
                      the shepherd's loopherd revive --name {lead} starts it again",
@@ -2152,6 +2194,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// a broker already serves `lead`, and waits until it serves. Fails, naming
 /// the holder, when the lock stays held with nothing recorded in it.
 pub fn start(paths: &Paths, lead: &str) -> Result<bool> {
+    crate::platform::refuse_lead_on_windows("a lead's broker")?;
     let exe = runnable_exe().with_context(|| {
         format!("{lead}'s broker can't start; run loopherd revive --name {lead} to try again")
     })?;
@@ -2210,6 +2253,12 @@ pub fn origin() -> Option<Origin> {
     })
 }
 
+#[cfg(windows)]
+fn moved_from(_: &std::ffi::OsStr) -> Option<Origin> {
+    None
+}
+
+#[cfg(unix)]
 fn moved_from(passed: &std::ffi::OsStr) -> Option<Origin> {
     use std::os::unix::ffi::OsStrExt;
     let mut fields = passed.as_bytes().splitn(3, |&b| b == b' ');
@@ -2311,7 +2360,6 @@ enum Started {
 
 /// Starts `loopherd broker <lead>` detached and waits until it, or another, serves.
 fn spawn(paths: &Paths, lead: &str, exe: &Path) -> Result<Started> {
-    use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(exe);
     command
         .args(["broker", lead])
@@ -2321,8 +2369,9 @@ fn spawn(paths: &Paths, lead: &str, exe: &Path) -> Result<Started> {
         .stderr(std::process::Stdio::null());
     // SAFETY: setsid is async-signal-safe. A session of its own outlives the
     // shell that started it.
+    #[cfg(unix)]
     unsafe {
-        command.pre_exec(|| match libc::setsid() {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || match libc::setsid() {
             -1 => Err(std::io::Error::last_os_error()),
             _ => Ok(()),
         });
@@ -2372,6 +2421,7 @@ fn serving_once_started(
 pub const LOCK_FD_ENV: &str = "LOOPHERD_BROKER_LOCK_FD";
 
 /// How long a new install has to pass its startup check before a broker moves onto it.
+#[cfg(unix)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Replaces this process with `exe` serving `lead`, handing it `lock` so no
@@ -2380,6 +2430,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// config leaves this one serving. `exe` gets `outer_env` back as this
 /// broker was started with it, unset where it was unset. Returns only when
 /// `exe` couldn't take over.
+#[cfg(unix)]
 pub fn reexec(
     exe: &Path,
     lead: &str,
@@ -2426,6 +2477,16 @@ pub fn reexec(
     anyhow!(e).context(format!("exec {}", exe.display()))
 }
 
+#[cfg(windows)]
+pub fn reexec(
+    _: &Path,
+    _: &str,
+    _: &Lock,
+    _: &[(String, Option<std::ffi::OsString>)],
+) -> anyhow::Error {
+    crate::platform::unsupported("a broker's re-exec").into()
+}
+
 /// An install replaced while it was probed, which the next look probes afresh.
 #[derive(Debug)]
 struct ChangedDuringCheck(PathBuf);
@@ -2455,6 +2516,7 @@ impl std::fmt::Display for Vanished {
 
 impl std::error::Error for Vanished {}
 
+#[cfg(unix)]
 fn probe(exe: &Path, lead: &str) -> Result<()> {
     let mut child = std::process::Command::new(exe)
         .args(["broker", lead, "--check"])
@@ -2506,6 +2568,7 @@ fn probe(exe: &Path, lead: &str) -> Result<()> {
 /// The lock file the broker that re-execed this process handed it, named
 /// by [`LOCK_FD_ENV`], which this removes so nothing it starts sees it.
 /// Call before any thread starts.
+#[cfg(unix)]
 pub fn inherited_lock() -> Option<std::fs::File> {
     let fd: i32 = std::env::var(LOCK_FD_ENV).ok()?.parse().ok()?;
     // SAFETY: no thread runs yet to read the environment.
@@ -2520,11 +2583,15 @@ pub fn inherited_lock() -> Option<std::fs::File> {
     Some(file)
 }
 
+#[cfg(windows)]
+pub fn inherited_lock() -> Option<std::fs::File> {
+    None
+}
+
 /// `file` as `lead`'s lock, when it is that lock file and holds its flock.
 fn adopt_lock(paths: &Paths, lead: &str, file: std::fs::File) -> Option<Lock> {
-    let held = file.metadata().ok()?;
-    let lock = std::fs::metadata(lock_file(paths, lead)).ok()?;
-    if (held.dev(), held.ino()) != (lock.dev(), lock.ino()) {
+    let held = FileId::of_meta(&file.metadata().ok()?)?;
+    if Some(held) != FileId::of(&lock_file(paths, lead)) {
         return None;
     }
     Lock::try_take(file).ok().flatten()
@@ -2544,6 +2611,7 @@ pub fn restart_broker(
     within: Duration,
     sink: &mut dyn Sink,
 ) -> Result<()> {
+    crate::platform::refuse_lead_on_windows("a lead's broker")?;
     let path = std::env::var_os("PATH");
     restart_broker_with(
         paths,
@@ -2716,7 +2784,7 @@ fn on_path(name: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
         .map(|dir| dir.join(name))
         .find(|file| {
             file.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .is_ok_and(|m| m.is_file() && crate::platform::executable(&m))
         })
 }
 
@@ -2760,6 +2828,12 @@ fn not_a_broker(recorded: Option<u32>, lead: &str) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(windows)]
+fn alive(_: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
@@ -2772,6 +2846,7 @@ fn alive(pid: u32) -> bool {
 }
 
 /// Whether `/proc` shows `pid` exited and waiting to be reaped, which signal 0 can't tell.
+#[cfg(unix)]
 fn zombie(pid: libc::pid_t) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         stat.rfind(')')
@@ -2843,11 +2918,21 @@ pub struct FileId {
 impl FileId {
     /// The file at `path`, following links.
     pub fn of(path: &Path) -> Option<FileId> {
-        let meta = std::fs::metadata(path).ok()?;
+        FileId::of_meta(&std::fs::metadata(path).ok()?)
+    }
+
+    #[cfg(unix)]
+    fn of_meta(meta: &std::fs::Metadata) -> Option<FileId> {
         Some(FileId {
             dev: meta.dev(),
             ino: meta.ino(),
         })
+    }
+
+    /// `None`: std has no stable file id on Windows.
+    #[cfg(windows)]
+    fn of_meta(_: &std::fs::Metadata) -> Option<FileId> {
+        None
     }
 }
 
@@ -2943,8 +3028,14 @@ const RECORD_SETTLES_WITHIN: Duration = Duration::from_millis(100);
 /// A record whose reads still disagree this long is taken as last read.
 const RECORD_GIVEN_UP: Duration = Duration::from_secs(1);
 
+#[cfg(windows)]
+fn restarting(_: &Path) -> bool {
+    false
+}
+
 /// Whether a restart holds `restart` exclusively. Probed shared, so probes
 /// running at once never mistake each other for a restart.
+#[cfg(unix)]
 fn restarting(restart: &Path) -> bool {
     let Ok(file) = std::fs::File::open(restart) else {
         return false;
@@ -3221,8 +3312,14 @@ fn files(dir: &Path, suffix: &str) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+#[cfg(windows)]
+fn read_small<T: serde::de::DeserializeOwned>(_: &Path) -> Option<T> {
+    None
+}
+
 /// A plain file of at most [`MAX_REQUEST`] bytes, parsed. Checked once open,
 /// as the lead can swap in a link, a fifo or a growing file between steps.
+#[cfg(unix)]
 fn read_small<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = OpenOptions::new()
@@ -3323,6 +3420,12 @@ pub fn restart_owed(paths: &Paths, lead: &str) -> bool {
     owed_file(paths, lead).exists()
 }
 
+/// Names the pid of the broker `broker-restart` is stopping; in the config
+/// dir, so a lead can read it but not write it.
+fn stop_file(paths: &Paths, lead: &str) -> PathBuf {
+    dir(paths).join(format!("{lead}.stop"))
+}
+
 #[cfg(test)]
 pub mod testing {
     /// Leaves `lead` a restart owed, as one that failed does.
@@ -3332,13 +3435,7 @@ pub mod testing {
     }
 }
 
-/// Names the pid of the broker `broker-restart` is stopping; in the config
-/// dir, so a lead can read it but not write it.
-fn stop_file(paths: &Paths, lead: &str) -> PathBuf {
-    dir(paths).join(format!("{lead}.stop"))
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, Sender};
@@ -7119,6 +7216,36 @@ mod tests {
         assert_eq!(second, first);
     }
 
+    #[test]
+    fn abandoning_a_request_a_lane_is_answering_keeps_the_lanes_answer() {
+        let (requests, replies) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(requests.path().join("1-1-0.json"), "{}").unwrap();
+        std::fs::write(replies.path().join("1-1-0.started"), "").unwrap();
+        let done = Reply::Done {
+            out: "served".into(),
+            err: String::new(),
+            code: 0,
+        };
+        let lanes_partial = replies.path().join(".1-1-0.part");
+        std::fs::write(&lanes_partial, serde_json::to_vec(&done).unwrap()).unwrap();
+
+        let requests_dir = Dir::open(requests.path(), &[]).unwrap();
+        abandon(
+            &requests_dir,
+            replies.path(),
+            ["1-1-0.json".to_string()].iter(),
+        );
+        std::fs::rename(&lanes_partial, replies.path().join("1-1-0.json")).unwrap();
+
+        let answer: Reply =
+            serde_json::from_slice(&std::fs::read(replies.path().join("1-1-0.json")).unwrap())
+                .unwrap();
+        assert!(
+            matches!(&answer, Reply::Done { out, .. } if out == "served"),
+            "{answer:?}"
+        );
+    }
+
     /// Herd `c` on a GitHub repo, whose lead `lead-c` guards merges by
     /// credentials, with its deploy key and `token`, if any.
     fn credentials_herd(world: &World, token: Option<&str>) {
@@ -7896,7 +8023,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("loopherd");
         std::fs::write(&exe, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
         let file = FileId::of(&exe).unwrap();
         (dir, file)
     }
