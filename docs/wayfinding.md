@@ -256,6 +256,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D247](decisions/D247.md) | Amends D228. A restart whose ledger update fails after the handoff is set aside warns and still sends the resume prompt; once the 2 s mark-clearing budget is spent, the remaining marks get one non-blocking try, so free ones are cleared and only held ones are counted in the warning (LH-864). |
 | [D248](decisions/D248.md) | Amends D89, D107, D131 for Windows. Native Windows is supported without leads in v1: trusted herds with no sandbox, herdr over its named pipe, herd commands and hooks through Git Bash, `%APPDATA%`/`%LOCALAPPDATA%` with explicit DACLs, shared LFS store for member clones, Windows PR CI and `install.ps1`, in eight slices ending with the Unreal live test (LH-747). |
 | [D249](decisions/D249.md) | Amends D91, D82. The Stop hook arms the shepherd's self-restart on its first stop after a handoff newer than the record, once per record; `restart --self` stays for re-arming after a cancel (a second arming is a no-op). Arming labels the pane; refusals label it and, for a missing prompt hook or the 30-minute guard, notify; no handoff 30 minutes after the record notifies once; `all drained` stays manual (LH-820). |
+| [D250](decisions/D250.md) | Amends D193. Past 100 ms the lock-record reader compares back-to-back reads, with its millisecond wait between pairs, so a busy writer no longer pushes it to the unchecked one-second read (LH-879). |
 
 ## Emerging model
 
