@@ -10,7 +10,9 @@ after `loopherd init` is the skill's "Setting up a project".
 
 Start with `loopherd doctor`, as the skill's Shepherd section says, and relay
 any failure to the human with the fix it names. `scripts/install` also runs it
-last, so a failure there is the same report.
+last, so a failure there is the same report. A `release` warning means a newer
+loopherd is out: recommend the human run `loopherd update`, then `herdr plugin
+update loopherd`, and restart any open `loopherd view`; don't run them yourself.
 
 ## Feed
 

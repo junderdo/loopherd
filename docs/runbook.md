@@ -26,7 +26,8 @@ a dashboard to check.
 ## Feed
 
 - How the project installs and updates loopherd (`loopherd update`, or
-  its own script), and what to restart after.
+  its own script), and what to restart after; doctor's `release` warning
+  says when a newer loopherd is out.
 - The feed commands with the herd's name filled in:
 
   ```bash
