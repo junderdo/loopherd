@@ -1,29 +1,144 @@
-//! herdr's `events.subscribe`, over the socket [`super::Herdr::socket`] names.
-//! Uses only std, serde_json and anyhow, so the live tests can include it.
+//! herdr's socket API, over the socket [`super::Herdr::socket`] names: a Unix
+//! socket on Unix, herdr's named pipe on Windows. Uses only std, interprocess,
+//! serde_json and anyhow, so the live tests can include it.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::Shutdown;
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use interprocess::local_socket::{GenericFilePath, Stream, ToFsName, prelude::*};
 use serde_json::{Value, json};
 
-#[cfg(unix)]
-pub type Stream = std::os::unix::net::UnixStream;
-/// Never connected: see [`connect`].
-#[cfg(windows)]
-pub type Stream = std::net::TcpStream;
+/// The local-socket name herdr serves `socket` under: the path itself on
+/// Unix, `\\.\pipe\<path>` on Windows, where the path is only a marker file.
+fn local_name(socket: &Path) -> OsString {
+    if cfg!(windows) {
+        let mut pipe = OsString::from(r"\\.\pipe\");
+        pipe.push(socket);
+        pipe
+    } else {
+        socket.into()
+    }
+}
 
-/// A connection to herdr's socket at `socket`; herdr's named pipe on Windows isn't built yet.
-pub fn connect(socket: &Path) -> Result<Stream> {
+/// A connection to herdr's socket at `socket`.
+fn connect(socket: &Path) -> Result<Stream> {
+    local_name(socket)
+        .to_fs_name::<GenericFilePath>()
+        .and_then(Stream::connect)
+        .map_err(|e| connect_failed(socket, e))
+}
+
+fn connect_failed(socket: &Path, e: io::Error) -> anyhow::Error {
+    let denied = e.kind() == ErrorKind::PermissionDenied;
+    let e = anyhow::Error::new(e).context(format!("connect to herdr at {}", socket.display()));
+    match denied {
+        true => {
+            e.context("herdr refused the connection: run herdr and loopherd at the same elevation")
+        }
+        false => e,
+    }
+}
+
+/// Sends `request` to herdr at `socket` and reads its first reply line,
+/// waiting up to `timeout`. Returns the line and the connection, now reading
+/// without blocking.
+pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<(String, Lines)> {
+    let method = request["method"].as_str().unwrap_or("the request");
+    let mut stream = connect(socket)?;
+    writeln!(stream, "{request}").with_context(|| format!("send {method}"))?;
     #[cfg(unix)]
-    return Stream::connect(socket).with_context(|| format!("connect to {}", socket.display()));
-    #[cfg(windows)]
-    bail!(
-        "connecting to herdr at {} isn't supported on Windows yet",
-        socket.display()
-    );
+    stream
+        .set_nonblocking(true)
+        .context("make the connection nonblocking")?;
+    let mut lines = Lines(BufReader::new(Polled(stream)));
+    let never = AtomicBool::new(false);
+    match lines.next(Some(Instant::now() + timeout), &never) {
+        Got::Line(line) => Ok((line, lines)),
+        Got::TimedOut => bail!("herdr didn't answer {method} within {timeout:?}"),
+        Got::Ended => bail!("herdr closed the connection before answering {method}"),
+    }
+}
+
+/// How often a read with nothing to read looks again.
+const POLL: Duration = Duration::from_millis(25);
+
+/// Reply lines from herdr, read without blocking.
+pub struct Lines(BufReader<Polled>);
+
+/// A connection whose reads fail with `WouldBlock` rather than wait. Pipes
+/// have no read timeout, and their nonblocking mode is a legacy one that
+/// fails once a request is written, so on Windows a read first peeks, as
+/// herdr's own client does.
+pub struct Polled(Stream);
+
+impl Read for Polled {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        if waiting(&self.0)? == 0 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.0.read(buf)
+    }
+}
+
+/// Bytes ready to read from the pipe; fails once herdr has closed it and
+/// every byte is read.
+#[cfg(windows)]
+fn waiting(stream: &Stream) -> io::Result<u32> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    let Stream::NamedPipe(pipe) = stream;
+    let mut available = 0;
+    // SAFETY: the handle is open for the borrow, and only `available` is written.
+    let peeked = unsafe {
+        windows_sys::Win32::System::Pipes::PeekNamedPipe(
+            pipe.as_handle().as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut available,
+            std::ptr::null_mut(),
+        )
+    };
+    match peeked {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(available),
+    }
+}
+
+enum Got {
+    Line(String),
+    /// Closed, failed, stopped, or a line over [`MAX_LINE`] bytes.
+    Ended,
+    TimedOut,
+}
+
+impl Lines {
+    /// The next line, polling until `deadline` or until `stop` is set.
+    fn next(&mut self, deadline: Option<Instant>, stop: &AtomicBool) -> Got {
+        let mut line = Vec::new();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Got::Ended;
+            }
+            let room = (MAX_LINE + 1 - line.len()) as u64;
+            match self.0.by_ref().take(room).read_until(b'\n', &mut line) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => return Got::Ended,
+                Ok(_) if line.is_empty() => return Got::Ended,
+                Ok(_) if line.last() != Some(&b'\n') && line.len() > MAX_LINE => return Got::Ended,
+                Ok(_) => return Got::Line(String::from_utf8_lossy(&line).into_owned()),
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Got::TimedOut;
+            }
+            std::thread::sleep(POLL);
+        }
+    }
 }
 
 /// How long herdr gets to acknowledge a subscription.
@@ -114,62 +229,39 @@ impl SocketSubscriber {
 impl Subscriber for SocketSubscriber {
     fn subscribe(&self, subscriptions: &[Subscription], on_push: OnPush) -> Result<Connection> {
         let socket = self.socket.as_ref().context("herdr named no socket")?;
-        let (stream, reader) = start(socket, subscriptions)?;
+        let mut lines = start(socket, subscriptions)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         std::thread::spawn(move || {
-            let mut reader = reader;
             // Every line after the acknowledgment is an event, except the
             // error (`events_lost`) herdr sends before closing.
-            while let Some(line) = read_line(&mut reader) {
+            while let Got::Line(line) = lines.next(None, &stopped) {
                 match parse(&line) {
                     Line::Error(_) => break,
                     _ => on_push(Pushed::Event),
                 }
             }
+            // Closes the connection before saying so.
+            drop(lines);
             on_push(Pushed::Ended);
         });
-        Ok(Connection::new(move || {
-            let _ = stream.shutdown(Shutdown::Both);
-        }))
+        Ok(Connection::new(move || stop.store(true, Ordering::Relaxed)))
     }
 }
 
-fn start(socket: &Path, subscriptions: &[Subscription]) -> Result<(Stream, BufReader<Stream>)> {
-    let mut stream = connect(socket)?;
+fn start(socket: &Path, subscriptions: &[Subscription]) -> Result<Lines> {
     let request = json!({
         "id": "loopherd",
         "method": "events.subscribe",
         "params": {"subscriptions": subscriptions.iter().map(Subscription::json).collect::<Vec<_>>()},
     });
-    writeln!(stream, "{request}")
-        .and_then(|()| stream.set_read_timeout(Some(ACK_TIMEOUT)))
-        .context("send events.subscribe")?;
-    let mut reader = BufReader::new(stream.try_clone().context("clone socket")?);
-    let ack = read_line(&mut reader).context("read the events.subscribe reply")?;
+    let (ack, lines) = call(socket, &request, ACK_TIMEOUT)?;
     match parse(&ack) {
-        Line::Started => {}
+        Line::Started => Ok(lines),
         Line::Error(code) if code == "pane_not_found" => bail!(PaneNotFound),
         Line::Error(code) => bail!("herdr refused events.subscribe: {code}"),
         _ => bail!("unexpected events.subscribe reply: {}", ack.trim()),
     }
-    stream
-        .set_read_timeout(None)
-        .context("clear the read timeout")?;
-    Ok((stream, reader))
-}
-
-/// The next line, or `None` once the stream ends, fails, or sends a line
-/// over [`MAX_LINE`] bytes.
-fn read_line(reader: &mut BufReader<Stream>) -> Option<String> {
-    let mut line = Vec::new();
-    let read = reader
-        .take(MAX_LINE as u64 + 1)
-        .read_until(b'\n', &mut line)
-        .ok()?;
-    let ended = line.last() == Some(&b'\n');
-    if read == 0 || (!ended && line.len() > MAX_LINE) {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&line).into_owned())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -197,13 +289,20 @@ fn parse(line: &str) -> Line {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
     use std::sync::mpsc::{self, Receiver};
 
+    use interprocess::local_socket::{Listener, ListenerOptions};
+
     use super::*;
+
+    /// Listens where herdr would for `socket`.
+    fn listen(socket: &Path) -> Listener {
+        let name = local_name(socket).to_fs_name::<GenericFilePath>().unwrap();
+        ListenerOptions::new().name(name).create_sync().unwrap()
+    }
 
     const STARTED: &str = r#"{"id":"loopherd","result":{"type":"subscription_started"}}"#;
 
@@ -213,16 +312,16 @@ mod tests {
     fn server(lines: &'static [&'static str]) -> (tempfile::TempDir, PathBuf, Receiver<String>) {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("herdr.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = listen(&socket);
         let (seen, saw) = mpsc::channel();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let stream = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
             let mut request = String::new();
             reader.read_line(&mut request).unwrap();
-            seen.send(request).unwrap();
+            let _ = seen.send(request);
             for line in lines {
-                writeln!(stream, "{line}").unwrap();
+                writeln!(&stream, "{line}").unwrap();
             }
             let mut rest = String::new();
             while reader.read_line(&mut rest).unwrap_or(0) > 0 {}
@@ -233,7 +332,12 @@ mod tests {
 
     fn pushes() -> (OnPush, Receiver<Pushed>) {
         let (tx, rx) = mpsc::channel();
-        (Box::new(move |p| tx.send(p).unwrap()), rx)
+        (
+            Box::new(move |p| {
+                let _ = tx.send(p);
+            }),
+            rx,
+        )
     }
 
     fn next(rx: &Receiver<Pushed>) -> Pushed {
@@ -303,6 +407,46 @@ mod tests {
     }
 
     #[test]
+    fn the_local_name_is_herdrs_pipe_on_windows_and_the_path_elsewhere() {
+        let socket = Path::new(r"C:\Users\me\AppData\Roaming\herdr\herdr.sock");
+        let expected = match cfg!(windows) {
+            true => r"\\.\pipe\C:\Users\me\AppData\Roaming\herdr\herdr.sock",
+            false => r"C:\Users\me\AppData\Roaming\herdr\herdr.sock",
+        };
+        assert_eq!(local_name(socket), expected);
+    }
+
+    #[test]
+    fn an_access_denied_connect_says_to_match_elevation() {
+        let denied = io::Error::from(ErrorKind::PermissionDenied);
+        let e = connect_failed(Path::new("herdr.sock"), denied);
+        assert!(format!("{e:#}").contains("same elevation"), "{e:#}");
+        let missing = io::Error::from(ErrorKind::NotFound);
+        let e = connect_failed(Path::new("herdr.sock"), missing);
+        assert!(!format!("{e:#}").contains("elevation"), "{e:#}");
+    }
+
+    #[test]
+    fn an_unanswered_subscribe_times_out_rather_than_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("herdr.sock");
+        let listener = listen(&socket);
+        let (held, hold) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _stream = listener.accept().unwrap();
+            let _ = hold.recv();
+        });
+        let request = json!({"id": "loopherd", "method": "events.subscribe"});
+        let started = Instant::now();
+        let e = call(&socket, &request, Duration::from_millis(200))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("didn't answer"), "{e:#}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop(held);
+    }
+
+    #[test]
     fn a_missing_socket_fails() {
         let (on_push, _rx) = pushes();
         let dir = tempfile::tempdir().unwrap();
@@ -356,13 +500,13 @@ mod tests {
     fn herdr_hanging_up_ends_the_pushes() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("herdr.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = listen(&socket);
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            BufReader::new(stream.try_clone().unwrap())
+            let stream = listener.accept().unwrap();
+            BufReader::new(&stream)
                 .read_line(&mut String::new())
                 .unwrap();
-            writeln!(stream, "{STARTED}").unwrap();
+            writeln!(&stream, "{STARTED}").unwrap();
         });
         let (on_push, rx) = pushes();
         let _connection = SocketSubscriber::new(Some(socket))
