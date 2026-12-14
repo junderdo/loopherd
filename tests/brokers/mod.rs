@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// Names the process whose exit stops a broker, so one a killed test started doesn't outlive it.
@@ -88,14 +88,22 @@ impl Broker {
     /// Whether it exits within `within`.
     #[allow(dead_code)] // Not every test file that starts a broker waits on it.
     pub fn wait_exited(&mut self, within: Duration) -> bool {
+        self.exit_within(within).is_some()
+    }
+
+    /// How it exits, if it does within `within`.
+    #[allow(dead_code)] // Not every test file that starts a broker waits on it.
+    pub fn exit_within(&mut self, within: Duration) -> Option<ExitStatus> {
         let given_up = Instant::now() + within;
-        while self.0.try_wait().unwrap().is_none() {
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return Some(status);
+            }
             if Instant::now() >= given_up {
-                return false;
+                return None;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        true
     }
 }
 

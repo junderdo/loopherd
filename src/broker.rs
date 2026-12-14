@@ -1003,7 +1003,8 @@ pub struct Host<'a> {
     /// Moves the broker onto a reinstalled loopherd; `None` keeps it on its own.
     pub follow: Option<Follow<'a>>,
     /// A process whose exit stops the broker as its lead's retirement does;
-    /// a request still running [`LEASH_GRACE`] later makes [`serve`] exit the process.
+    /// a request still running [`LEASH_GRACE`] later makes [`serve`] exit the process, with
+    /// status [`LEASH_ABANDONED`].
     pub leash: Option<u32>,
 }
 
@@ -1033,8 +1034,8 @@ pub struct Follow<'a> {
 /// While its lead reads retired it refuses every request it hasn't started,
 /// and returns once none is in flight. Once its leash dies, it does the same,
 /// but past [`LEASH_GRACE`] answers any request still in flight as failed and
-/// exits the process from here, skipping callers' destructors: its lanes may be
-/// stuck in a herdr call, which nothing bounds.
+/// exits the process from here with status [`LEASH_ABANDONED`], skipping callers'
+/// destructors: its lanes may be stuck in a herdr call, which nothing bounds.
 ///
 /// `inherited` is the lock a broker it replaced handed it across `exec`.
 /// When `host.follow` finds a new loopherd installed while no request is in
@@ -1171,7 +1172,7 @@ pub fn serve<A: Authority + Clone + Send>(
                     }
                     // The scope would join a lane still waiting on its request, so leave without it.
                     let _ = std::fs::remove_file(pid_file(paths, lead));
-                    std::process::exit(0);
+                    std::process::exit(LEASH_ABANDONED);
                 }
                 return Ok(Served::Retired);
             }
@@ -1245,7 +1246,8 @@ fn abandon<'n>(requests: &Dir, replies: &Path, names: impl Iterator<Item = &'n S
             // Lanes start nothing once the leash is dead, so a mark missing now stays missing.
             let started = replies.join(format!("{id}.started")).exists();
             let reply = if started { &failed } else { &refused };
-            let partial = replies.join(format!(".{id}.part"));
+            // Not the lane's own temp name, which a lane still answering would rename over the reply.
+            let partial = replies.join(format!(".{id}.abandoned.part"));
             if std::fs::write(&partial, serde_json::to_vec(reply).unwrap_or_default()).is_ok() {
                 // A link, unlike a rename, never replaces a reply the lane wrote meanwhile.
                 let _ = std::fs::hard_link(&partial, replies.join(name));
@@ -1342,6 +1344,10 @@ const LANE_WAITING: usize = 8;
 /// How long requests in flight when its leash dies get to be answered before the
 /// broker exits without them: nothing bounds a herdr call, and their requester is gone.
 const LEASH_GRACE: Duration = Duration::from_secs(5);
+
+/// The status a broker exits with past [`LEASH_GRACE`]: not 0, so a test that leashes an
+/// in-process broker and leaves it past the grace fails rather than ends green.
+const LEASH_ABANDONED: i32 = 70;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lane {
@@ -2031,6 +2037,10 @@ impl Client {
         let given_up = Instant::now() + answer_within;
         let note = held_note(&self.replies, id);
         loop {
+            // Both before the reply, which a broker writes before freeing its lock; the stop
+            // before the lock, which a restart's new broker holds before the stop goes.
+            let restarting = live_stop(&self.stop, &self.restart).is_some();
+            let stopped = !restarting && !held(&self.lock);
             if let Ok(text) = std::fs::read(&reply) {
                 let _ = std::fs::remove_file(&note);
                 let reply = serde_json::from_slice(&text).with_context(|| {
@@ -2056,9 +2066,7 @@ impl Client {
                     Reply::Failed(why) => Err(anyhow!("{why}")),
                 };
             }
-            // Read first: a restart removes its stop only once the new broker holds the lock.
-            let restarting = live_stop(&self.stop, &self.restart).is_some();
-            if !restarting && !held(&self.lock) {
+            if stopped {
                 bail!(
                     "{lead}'s broker stopped before answering {}: \
                      the shepherd's loopherd revive --name {lead} starts it again",
@@ -7194,6 +7202,36 @@ mod tests {
 
         assert_eq!(first, ["a.json", "b.json"]);
         assert_eq!(second, first);
+    }
+
+    #[test]
+    fn abandoning_a_request_a_lane_is_answering_keeps_the_lanes_answer() {
+        let (requests, replies) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(requests.path().join("1-1-0.json"), "{}").unwrap();
+        std::fs::write(replies.path().join("1-1-0.started"), "").unwrap();
+        let done = Reply::Done {
+            out: "served".into(),
+            err: String::new(),
+            code: 0,
+        };
+        let lanes_partial = replies.path().join(".1-1-0.part");
+        std::fs::write(&lanes_partial, serde_json::to_vec(&done).unwrap()).unwrap();
+
+        let requests_dir = Dir::open(requests.path(), &[]).unwrap();
+        abandon(
+            &requests_dir,
+            replies.path(),
+            ["1-1-0.json".to_string()].iter(),
+        );
+        std::fs::rename(&lanes_partial, replies.path().join("1-1-0.json")).unwrap();
+
+        let answer: Reply =
+            serde_json::from_slice(&std::fs::read(replies.path().join("1-1-0.json")).unwrap())
+                .unwrap();
+        assert!(
+            matches!(&answer, Reply::Done { out, .. } if out == "served"),
+            "{answer:?}"
+        );
     }
 
     /// Herd `c` on a GitHub repo, whose lead `lead-c` guards merges by
