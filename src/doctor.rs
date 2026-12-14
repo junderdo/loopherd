@@ -14,10 +14,11 @@ use anyhow::{Result, bail};
 use crate::authority::{Authority, EmbeddedAuthority, Paused};
 use crate::herd::MergeGuard;
 use crate::herd::Paths;
-use crate::herdr::{Herdr, Server};
+use crate::herdr::{Agent, Herdr, Server};
 use crate::ledger::AgentRecord;
 use crate::merge_guard::{DEFAULT_BRANCH_RULESET, FORCE_PUSH_RULESET};
 use crate::pause::Reading;
+use crate::process::Procs;
 use crate::report::{Mailboxes, local};
 use crate::sandbox::{SandboxMode, Sockets, Unavailable};
 use crate::worker_sandbox::WorkerSandbox;
@@ -82,6 +83,7 @@ pub fn checks(
     setup: &Result<Setup>,
     herd: Option<&str>,
     herdr: &dyn Herdr,
+    procs: &dyn Procs,
 ) -> Result<Vec<Check>> {
     if let (Some(herd), Ok(setup)) = (herd, setup) {
         crate::herd::require(&setup.paths, herd)?;
@@ -96,8 +98,19 @@ pub fn checks(
         Ok(setup) => {
             checks.extend(config_checks(&setup.paths, install));
             // An unreadable ledger fails in state_checks.
-            let ledger = setup.authority.ledger().entries().unwrap_or_default();
-            checks.extend(herd_checks(&setup.paths, herd, &ledger));
+            let ledger = setup.authority.ledger().entries().ok();
+            let unretired: Vec<&AgentRecord> = (ledger.iter().flat_map(|l| l.values()))
+                .filter(|r| !r.retired && herd.is_none_or(|h| r.herd.as_deref() == Some(h)))
+                .collect();
+            let listed =
+                (answered && !unretired.is_empty()).then(|| listed_agents(herdr, &unretired));
+            let runs = Runs {
+                ledger: ledger.as_ref(),
+                procs,
+                here: here.as_deref(),
+                agents: listed.as_ref().and_then(|l| l.as_deref().ok()),
+            };
+            checks.extend(herd_checks(&setup.paths, herd, &runs));
             checks.extend(upgrade_checks(&setup.paths, herd));
             if !install.native_windows {
                 checks.extend(unix_socket_checks(install, &setup.paths, herd));
@@ -105,7 +118,7 @@ pub fn checks(
             checks.extend(state_checks(
                 setup,
                 herd,
-                answered.then_some(herdr),
+                listed,
                 here.as_deref(),
                 retire_from.as_deref(),
                 &BrokersOwn::of(install),
@@ -496,11 +509,7 @@ fn self_restart_checks(set: Option<bool>, config: &Path, install: &Install) -> V
     checks
 }
 
-fn herd_checks(
-    paths: &Paths,
-    only: Option<&str>,
-    ledger: &BTreeMap<String, AgentRecord>,
-) -> Vec<Check> {
+fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
     let herds = match only {
         Some(herd) => vec![herd.to_string()],
         None => match paths.definitions.names() {
@@ -590,7 +599,7 @@ fn herd_checks(
             ));
         }
         checks.extend(loosened_checks(paths, &herd));
-        checks.extend(exposure_checks(paths, &herd, ledger));
+        checks.extend(exposure_checks(paths, &herd, runs));
         checks.extend(lead_arg_checks(paths, &herd));
         if let Ok(wanted) = crate::herd::lead_mcp_servers(paths, &herd) {
             let check = format!("herd {herd} mcp_servers");
@@ -771,26 +780,77 @@ fn loosened_checks(paths: &Paths, herd: &str) -> Vec<Check> {
     finding_checks(paths, herd, "sandbox settings", lines, "remove it")
 }
 
+/// What tells whether a lead's Claude still runs.
+struct Runs<'a> {
+    /// `None` when it can't be read.
+    ledger: Option<&'a BTreeMap<String, AgentRecord>>,
+    procs: &'a dyn Procs,
+    here: Option<&'a Path>,
+    /// `None` when herdr didn't list them.
+    agents: Option<&'a [Agent]>,
+}
+
+/// Whether a lead's Claude runs under the settings its file pins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeadRun {
+    Sandboxed,
+    Unknown,
+    NotSandboxed,
+}
+
+impl Runs<'_> {
+    fn lead(&self, paths: &Paths, name: &str) -> LeadRun {
+        let Some(ledger) = self.ledger else {
+            return LeadRun::Unknown;
+        };
+        let Some(lead) = ledger.get(name).filter(|lead| {
+            !lead.retired
+                && lead.is_lead()
+                && lead.unsandboxed.is_none()
+                && crate::sandbox::launched_with_settings(paths, name, &lead.claude_args)
+        }) else {
+            return LeadRun::NotSandboxed;
+        };
+        if crate::process::live(self.procs, lead.process).is_some() {
+            return LeadRun::Sandboxed;
+        }
+        // A sandbox's own pid namespace hides the lead's Claude, but not its herdr agent.
+        match self.agents {
+            Some(agents) if !elsewhere(self.here, lead) => {
+                match crate::matching::live_agent(lead, agents) {
+                    Some(_) => LeadRun::Sandboxed,
+                    None => LeadRun::NotSandboxed,
+                }
+            }
+            _ => LeadRun::Unknown,
+        }
+    }
+}
+
 /// A lead whose worktree sits where Claude Code's sandbox opens writes, failing
 /// where that keeps it from starting.
 /// One running sandboxed is judged by the temp dirs its settings pin, and
-/// warned where this env would pin others.
-fn exposure_checks(
-    paths: &Paths,
-    herd: &str,
-    ledger: &BTreeMap<String, AgentRecord>,
-) -> Vec<Check> {
+/// warned where this env would pin others; one that may be, by its pin alone.
+fn exposure_checks(paths: &Paths, herd: &str, runs: &Runs) -> Vec<Check> {
     let Ok(name) = crate::lead::lead_name(herd) else {
         return vec![];
     };
-    let running_sandboxed = ledger.get(&name).is_some_and(|lead| {
-        !lead.retired
-            && lead.is_lead()
-            && lead.unsandboxed.is_none()
-            && crate::sandbox::launched_with_settings(paths, &name, &lead.claude_args)
-    });
+    let run = runs.lead(paths, &name);
+    if run == LeadRun::Unknown && !crate::sandbox::pins_temp_dir(paths, &name) {
+        return vec![Check {
+            name: format!("herd {herd} sandbox repo"),
+            status: Status::Info,
+            detail: format!(
+                "not checked: doctor can't tell whether {name} runs, and its settings pin no \
+                 temp dir to judge it by"
+            ),
+            fix: None,
+        }];
+    }
+    let running_sandboxed = run == LeadRun::Sandboxed;
     let mut checks = vec![];
-    if let Ok(Some(line)) = crate::sandbox::exposed(paths, &name, herd, running_sandboxed) {
+    let by_pin = run != LeadRun::NotSandboxed;
+    if let Ok(Some(line)) = crate::sandbox::exposed(paths, &name, herd, by_pin) {
         checks = finding_checks(
             paths,
             herd,
@@ -1104,12 +1164,12 @@ fn disagreements(repo: &Path, leads: &[RepoLead], found: &[Value]) -> Vec<(Strin
 }
 
 /// The ledger, pause files and mailboxes, each lead's broker against
-/// `binary`, and, when `herdr` answered, each unretired member's pane on `here`.
+/// `binary`, and, when herdr was `listed`, each unretired member's pane on `here`.
 /// A fix naming `retire` runs it where `retire_from`'s herdr sees the member.
 fn state_checks(
     setup: &Setup,
     only: Option<&str>,
-    herdr: Option<&dyn Herdr>,
+    listed: Option<Result<Vec<Agent>, Check>>,
     here: Option<&Path>,
     retire_from: Option<&Path>,
     binary: &BrokersOwn,
@@ -1184,9 +1244,9 @@ fn state_checks(
             .filter(|lead| here.is_none_or(|here| !elsewhere(Some(here), lead)))
             .filter_map(|lead| broker_check(&setup.paths, &lead.name, binary)),
     );
-    if let Some(herdr) = herdr {
+    if let Some(listed) = listed {
         let unretired: Vec<_> = members.iter().filter(|r| !r.retired).collect();
-        checks.extend(pane_checks(herdr, here, &unretired));
+        checks.extend(pane_checks(listed, here, &unretired));
     }
     checks
 }
@@ -1452,16 +1512,10 @@ fn elsewhere(here: Option<&Path>, record: &crate::ledger::AgentRecord) -> bool {
     !record.on_herdr(here)
 }
 
-/// Each member on `here`'s herdr whose pane is gone warns; those on another
-/// socket are counted, not checked.
-fn pane_checks(
-    herdr: &dyn Herdr,
-    here: Option<&Path>,
-    members: &[&crate::ledger::AgentRecord],
-) -> Vec<Check> {
-    if members.is_empty() {
-        return vec![];
-    }
+/// herdr's agents, each following the session Claude continued `members`' in,
+/// or the failure to list them.
+fn listed_agents(herdr: &dyn Herdr, members: &[&AgentRecord]) -> Result<Vec<Agent>, Check> {
+    let restart = || "restart herdr's server".to_string();
     let mut agents = match herdr.agents_within(HERDR_TIMEOUT) {
         Ok(Some(agents)) => agents,
         Ok(None) => {
@@ -1469,17 +1523,28 @@ fn pane_checks(
                 "herdr didn't list its agents within {}",
                 humantime::format_duration(HERDR_TIMEOUT)
             );
-            return vec![failure("members", detail, "restart herdr's server".into())];
+            return Err(failure("members", detail, restart()));
         }
-        Err(e) => {
-            return vec![failure(
-                "members",
-                message(&e),
-                "restart herdr's server".into(),
-            )];
-        }
+        Err(e) => return Err(failure("members", message(&e), restart())),
     };
     crate::matching::follow_continued(herdr, &mut agents, members.iter().copied());
+    Ok(agents)
+}
+
+/// Each member on `here`'s herdr whose pane is gone warns; those on another
+/// socket are counted, not checked.
+fn pane_checks(
+    listed: Result<Vec<Agent>, Check>,
+    here: Option<&Path>,
+    members: &[&crate::ledger::AgentRecord],
+) -> Vec<Check> {
+    if members.is_empty() {
+        return vec![];
+    }
+    let agents = match listed {
+        Ok(agents) => agents,
+        Err(failed) => return vec![failed],
+    };
     let on = here.map_or("herdr's default socket".into(), |s| s.display().to_string());
     let (other, local): (Vec<_>, Vec<_>) =
         members.iter().copied().partition(|r| elsewhere(here, r));
@@ -2037,6 +2102,7 @@ mod tests {
         dir: tempfile::TempDir,
         install: Install,
         setup: Result<Setup>,
+        procs: crate::process::FakeProcs,
     }
 
     impl Machine {
@@ -2081,7 +2147,7 @@ mod tests {
         }
 
         fn checks(&self, herd: Option<&str>, herdr: &FakeHerdr) -> Result<Vec<Check>> {
-            checks(&self.install, &self.setup, herd, herdr)
+            checks(&self.install, &self.setup, herd, herdr, &self.procs)
         }
     }
 
@@ -2131,6 +2197,7 @@ mod tests {
                 broker_move_grace: Duration::ZERO,
             },
             setup: Ok(setup),
+            procs: crate::process::FakeProcs::pane(),
             dir,
         }
     }
@@ -2648,7 +2715,7 @@ mod tests {
     #[test]
     fn verbose_lists_every_check() {
         let m = machine(&ALL);
-        let checks = checks(&m.install, &m.setup, None, &herdr()).unwrap();
+        let checks = m.checks(None, &herdr()).unwrap();
         let exe = m.install.running.display();
         let dir = m.dir.path().display();
         let settings = m.install.settings.display();
@@ -2684,7 +2751,7 @@ mod tests {
     #[test]
     fn json_gives_every_check_and_the_counts() {
         let m = machine(&without("UserPromptSubmit"));
-        let checks = checks(&m.install, &m.setup, None, &herdr()).unwrap();
+        let checks = m.checks(None, &herdr()).unwrap();
         let data: Value = serde_json::from_str(&json(&checks)).unwrap();
         assert_eq!(
             (&data["ok"], &data["warnings"], &data["failures"]),
@@ -4565,6 +4632,7 @@ mod tests {
         let mut lead_record = member("lead-h", "h", "w1:p1", None);
         lead_record.role = Some(crate::ledger::Role::Lead);
         lead_record.claude_args = vec!["--settings".into(), settings.display().to_string()];
+        lead_record.process = Some(PANE_CLAUDE);
         m.ledger(std::slice::from_ref(&lead_record));
         let found = problems(&m, &herdr());
         assert!(
@@ -4669,6 +4737,167 @@ mod tests {
             found.contains(&format!(
                 "warning herd h sandbox repo: {exposed}; fix: move its repo out of it"
             )),
+            "{found:?}"
+        );
+    }
+
+    /// The Claude [`crate::process::FakeProcs::pane`] runs.
+    const PANE_CLAUDE: crate::ledger::Process = crate::ledger::Process {
+        pid: 30,
+        start: 300,
+    };
+
+    /// A `prefer` herd `h` whose repo sits in the Claude temp dir `m`'s env
+    /// gives, and lead-h's settings pinning `pin`; returns the lead's record,
+    /// running sandboxed in [`PANE_CLAUDE`], and the repo's exposure line.
+    fn pinned_lead(m: &mut Machine, pin: &Path) -> (AgentRecord, String) {
+        m.setup.as_mut().unwrap().paths.env = crate::test_fakes::claude_tmpdir_env(m.dir.path());
+        let root = m.dir.path().join(crate::test_fakes::claude_uid_dir());
+        let repo = root.join("proj");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\nsandbox = \"prefer\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        let settings = m.dir.path().join("config/sandbox/lead-h.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let pin = pin.display().to_string();
+        std::fs::write(
+            &settings,
+            format!(r#"{{"env": {{"CLAUDE_CODE_TMPDIR": {pin:?}}}}}"#),
+        )
+        .unwrap();
+        let mut lead = member("lead-h", "h", "w1:p1", None);
+        lead.role = Some(crate::ledger::Role::Lead);
+        lead.claude_args = vec!["--settings".into(), settings.display().to_string()];
+        lead.process = Some(PANE_CLAUDE);
+        let exposed = format!(
+            "warning herd h sandbox repo: its worktree {} is inside {}, which Claude Code's \
+             sandbox opens to writes, so the herd's other worktrees and main checkout there are \
+             writable; fix: move its repo out of it",
+            root.join("proj-worktrees/lead-h").display(),
+            root.display()
+        );
+        (lead, exposed)
+    }
+
+    #[test]
+    fn a_leads_pin_judges_it_only_while_its_claimed_claude_lives() {
+        let mut m = machine(&ALL);
+        let (lead, exposed) = pinned_lead(&mut m, Path::new("/srv/elsewhere"));
+        let pin_warned = |found: &[String]| found.iter().any(|p| p.contains("sandbox temp dir"));
+
+        m.ledger(std::slice::from_ref(&lead));
+        let found = problems(&m, &herdr());
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(pin_warned(&found), "{found:?}");
+
+        // A Claude that exited unretired: the next revive pins this env.
+        let mut dead = lead.clone();
+        dead.process = Some(crate::ledger::Process {
+            pid: 30,
+            start: 999,
+        });
+        m.ledger(&[dead]);
+        let found = problems(&m, &herdr());
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(!pin_warned(&found), "{found:?}");
+
+        // No Claude claimed, nor herdr's agent in its pane: dead too.
+        let mut unclaimed = lead.clone();
+        unclaimed.process = None;
+        m.ledger(&[unclaimed]);
+        let found = problems(&m, &herdr());
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(!pin_warned(&found), "{found:?}");
+
+        // A Claude this process can't see, as from a sandbox's own pid
+        // namespace, still runs while herdr lists its agent.
+        let mut hidden = lead.clone();
+        hidden.process = Some(crate::ledger::Process {
+            pid: 77,
+            start: 700,
+        });
+        m.ledger(&[hidden.clone()]);
+        let running = herdr().with_live_agent(Some("lead-h"), None, "w1:p1");
+        let found = problems(&m, &running);
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(pin_warned(&found), "{found:?}");
+
+        // Where herdr doesn't answer, it may still run under its pin.
+        let mut silent = herdr();
+        silent.unreachable = true;
+        let found = problems(&m, &silent);
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(!pin_warned(&found), "{found:?}");
+    }
+
+    #[test]
+    fn a_pin_for_a_lead_the_ledger_lacks_is_judged_by_this_env() {
+        let mut m = machine(&ALL);
+        let (_, exposed) = pinned_lead(&mut m, Path::new("/srv/elsewhere"));
+        let found = problems(&m, &herdr());
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(
+            !found.iter().any(|p| p.contains("sandbox temp dir")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_ledger_judges_a_lead_by_its_pin() {
+        let mut m = machine(&ALL);
+        let root = m.dir.path().join(crate::test_fakes::claude_uid_dir());
+        let (_, exposed) = pinned_lead(&mut m, &root);
+        let elsewhere = tempfile::tempdir().unwrap();
+        m.setup.as_mut().unwrap().paths.env =
+            crate::test_fakes::claude_tmpdir_env(elsewhere.path());
+        std::fs::create_dir_all(m.state()).unwrap();
+        std::fs::write(m.state().join("ledger.json"), "not json").unwrap();
+
+        let found = problems(&m, &herdr());
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(
+            !found.iter().any(|p| p.contains("sandbox temp dir")),
+            "{found:?}"
+        );
+
+        // Without a pin, it is left unjudged rather than judged by this env.
+        let settings = m.dir.path().join("config/sandbox/lead-h.json");
+        std::fs::write(&settings, r#"{"env": {}}"#).unwrap();
+        m.setup.as_mut().unwrap().paths.env = crate::test_fakes::claude_tmpdir_env(m.dir.path());
+        let checks = m.checks(None, &herdr()).unwrap();
+        let lines: Vec<_> = text(&checks, true).lines().map(str::to_string).collect();
+        assert!(
+            lines.contains(
+                &"info herd h sandbox repo: not checked: doctor can't tell whether lead-h runs, \
+                  and its settings pin no temp dir to judge it by"
+                    .to_string()
+            ),
+            "{lines:?}"
+        );
+        assert!(!lines.contains(&exposed), "{lines:?}");
+    }
+
+    #[test]
+    fn a_pin_through_a_symlink_to_this_envs_temp_dir_is_no_mismatch() {
+        let mut m = machine(&ALL);
+        let link = m.dir.path().join("link");
+        std::os::unix::fs::symlink(m.dir.path(), &link).unwrap();
+        let (lead, _) = pinned_lead(&mut m, &link);
+        m.ledger(&[lead]);
+
+        let found = problems(&m, &herdr());
+        let through_link = format!(
+            "inside {}, which",
+            link.join(crate::test_fakes::claude_uid_dir()).display()
+        );
+        assert!(found.iter().any(|p| p.contains(&through_link)), "{found:?}");
+        assert!(
+            !found.iter().any(|p| p.contains("sandbox temp dir")),
             "{found:?}"
         );
     }
@@ -5453,7 +5682,7 @@ mod tests {
         Mailboxes::at(&reports)
             .append("old", &stop(Some(opus)))
             .unwrap();
-        let checks = checks(&m.install, &m.setup, None, &herdr).unwrap();
+        let checks = m.checks(None, &herdr).unwrap();
         let shown: Vec<_> = text(&checks, true)
             .lines()
             .filter(|l| l.contains("context window"))
