@@ -39,6 +39,9 @@ pub struct Install {
     pub wsl_interop: bool,
     /// This is native Windows, where Claude Code has no sandbox to probe.
     pub native_windows: bool,
+    /// Whether Windows lets programs use paths over `MAX_PATH`
+    /// (`LongPathsEnabled`); `None` off Windows, or when unreadable.
+    pub long_paths: Option<bool>,
     /// Where Git Bash is, or why it wasn't found; `None` off Windows, which needs none.
     pub git_bash: Option<Result<PathBuf, String>>,
     /// Where `install-hook` puts the skill for these settings; `None` without `HOME`.
@@ -47,6 +50,8 @@ pub struct Install {
     pub in_broker_of: Option<String>,
     /// How long a broker not yet on the loopherd on PATH gets to move onto it.
     pub broker_move_grace: Duration,
+    /// Asks for the latest release's tag; `None` keeps doctor offline.
+    pub latest_release: Option<Box<dyn Fn() -> Result<String>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -94,6 +99,10 @@ pub fn checks(
     checks.push(running_binary(install));
     checks.push(sandbox_check(install, setup));
     checks.extend(install.git_bash.as_ref().map(git_bash_check));
+    checks.extend(release_check(install, setup));
+    if install.long_paths == Some(false) {
+        checks.push(long_paths_off());
+    }
     let (herdr_checks, answered, here, retire_from) = herdr_checks(herdr);
     checks.extend(herdr_checks);
     match setup {
@@ -114,8 +123,9 @@ pub fn checks(
             };
             checks.extend(herd_checks(&setup.paths, herd, &runs));
             checks.extend(upgrade_checks(&setup.paths, herd));
-            if !install.native_windows {
-                checks.extend(unix_socket_checks(install, &setup.paths, herd));
+            match install.native_windows {
+                true => checks.extend(worktree_root_checks(&setup.paths, herd)),
+                false => checks.extend(unix_socket_checks(install, &setup.paths, herd)),
             }
             checks.extend(state_checks(
                 setup,
@@ -137,6 +147,30 @@ pub fn checks(
     Ok(checks)
 }
 
+/// Only ever warns, and says nothing when the lookup fails, so an offline
+/// doctor stays clean. Skipped on native Windows, where `update` can't run.
+fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {
+    let lookup = install.latest_release.as_ref()?;
+    let config = setup
+        .as_ref()
+        .ok()
+        .map(|s| crate::herd::config_file(&s.paths));
+    if install.native_windows || config.is_some_and(|c| !crate::config::release_check(&c)) {
+        return None;
+    }
+    let latest = lookup().ok()?;
+    let ours = env!("CARGO_PKG_VERSION");
+    let (theirs, mine) = (numbers(latest.trim_start_matches('v'))?, numbers(ours)?);
+    Some(match theirs > mine {
+        true => warning(
+            "release",
+            format!("loopherd {latest} is out, this is {ours}"),
+            "loopherd update, then herdr plugin update loopherd".into(),
+        ),
+        false => ok("release", format!("{ours}, latest release {latest}")),
+    })
+}
+
 fn git_bash_check(found: &Result<PathBuf, String>) -> Check {
     match found {
         Ok(bash) => ok("git bash", bash.display().to_string()),
@@ -148,6 +182,54 @@ fn git_bash_check(found: &Result<PathBuf, String>) -> Check {
                 .into(),
         ),
     }
+}
+
+fn long_paths_off() -> Check {
+    warning(
+        "long paths",
+        "Windows refuses paths over 260 characters (LongPathsEnabled is 0), which a member's \
+         clone can reach"
+            .into(),
+        r"set HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled to 1 (as an administrator), then restart herdr"
+            .into(),
+    )
+}
+
+/// The longest worktrees root, in characters, doctor lets pass on Windows:
+/// a member's folder (about 40) and the repo's own deepest paths must fit
+/// under the 260 that MSVC, Unreal's build tools and Git Bash still keep.
+const LONG_WORKTREES_ROOT: usize = 80;
+
+/// Warns about each herd whose members' clones would sit under a long root.
+fn worktree_root_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
+    let herds = match only {
+        Some(herd) => vec![herd.to_string()],
+        // Unlistable herd files already failed in herd_checks.
+        None => paths.definitions.names().unwrap_or_default(),
+    };
+    herds
+        .into_iter()
+        .filter_map(|herd| {
+            let repo = crate::herd::checked_repo(paths, &herd).ok()?;
+            let slot = crate::worktree::worktree_path(&repo, "member");
+            let root = slot.parent()?.display().to_string();
+            let length = root.chars().count();
+            (length > LONG_WORKTREES_ROOT).then(|| {
+                warning(
+                    &format!("herd {herd} worktrees"),
+                    format!(
+                        "{root} is {length} characters, over {LONG_WORKTREES_ROOT}: its \
+                         members' clones sit under it, and Windows tools such as MSVC, \
+                         Unreal's build tools and Git Bash stop at 260"
+                    ),
+                    format!(
+                        "move the repo to a shorter path, then loopherd herd set {herd} repo \
+                         '\"<path>\"'"
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 /// Fails only while some herd has a lead to run in the sandbox, or, for a
@@ -2205,10 +2287,12 @@ mod tests {
                 sandbox: Ok(Sockets::Blocked),
                 wsl_interop: false,
                 native_windows: false,
+                long_paths: None,
                 git_bash: None,
                 skill: Some(skill.clone()),
                 in_broker_of: None,
                 broker_move_grace: Duration::ZERO,
+                latest_release: None,
             },
             setup: Ok(setup),
             procs: crate::process::FakeProcs::pane(),
@@ -2934,6 +3018,126 @@ mod tests {
         }
     }
 
+    /// Doctor's checks with the latest release looked up as `latest`, and
+    /// how many times it was asked.
+    fn with_release(m: &mut Machine, latest: Result<&str, &str>) -> (Vec<Check>, usize) {
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (latest, counter) = (
+            latest.map(String::from).map_err(String::from),
+            asked.clone(),
+        );
+        m.install.latest_release = Some(Box::new(move || {
+            counter.set(counter.get() + 1);
+            latest.clone().map_err(anyhow::Error::msg)
+        }));
+        let checks = m.checks(None, &herdr()).unwrap();
+        (checks, asked.get())
+    }
+
+    fn release_line(checks: &[Check]) -> Option<String> {
+        let all = text(checks, true);
+        all.lines()
+            .find(|l| l.contains(" release: "))
+            .map(String::from)
+    }
+
+    #[test]
+    fn a_newer_release_warns_naming_both_versions_and_the_update() {
+        let mut m = machine(&ALL);
+        let (checks, _) = with_release(&mut m, Ok("v999.0.0"));
+        assert_eq!(
+            release_line(&checks).unwrap(),
+            format!(
+                "warning release: loopherd v999.0.0 is out, this is {VERSION}; \
+                 fix: loopherd update, then herdr plugin update loopherd"
+            )
+        );
+        assert!(text(&checks, false).ends_with("doctor: 20 ok, 1 warnings, 0 failures\n"));
+        assert_eq!(exit_code(&checks), 0);
+        let data: Value = serde_json::from_str(&json(&checks)).unwrap();
+        let release = data["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "release")
+            .unwrap();
+        assert_eq!(release["status"], "warning");
+        assert_eq!(
+            release["fix"],
+            "loopherd update, then herdr plugin update loopherd"
+        );
+    }
+
+    #[test]
+    fn the_same_or_an_older_release_is_ok() {
+        for latest in [format!("v{VERSION}"), "v0.0.1".into()] {
+            let mut m = machine(&ALL);
+            let (checks, _) = with_release(&mut m, Ok(&latest));
+            assert_eq!(
+                release_line(&checks).unwrap(),
+                format!("ok release: {VERSION}, latest release {latest}")
+            );
+            assert_eq!(
+                text(&checks, false),
+                "doctor: 21 ok, 0 warnings, 0 failures\n"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_release_lookup_says_nothing() {
+        let mut m = machine(&ALL);
+        let (checks, asked) = with_release(&mut m, Err("curl: (6) Could not resolve host"));
+        assert_eq!(asked, 1);
+        assert_eq!(release_line(&checks), None);
+        assert_eq!(
+            text(&checks, false),
+            "doctor: 20 ok, 0 warnings, 0 failures\n"
+        );
+    }
+
+    #[test]
+    fn release_check_false_skips_the_lookup_even_in_a_config_that_fails_to_load() {
+        for rest in ["", "[shepherd]\nbogus = 1\n"] {
+            let mut m = machine(&ALL);
+            std::fs::write(
+                m.config(),
+                format!("{CONFIG}[doctor]\nrelease_check = false\n{rest}"),
+            )
+            .unwrap();
+            let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
+            assert_eq!(asked, 0, "{rest}");
+            assert_eq!(release_line(&checks), None);
+        }
+    }
+
+    #[test]
+    fn native_windows_makes_no_lookup_since_update_cant_run_there() {
+        let mut m = machine(&ALL);
+        m.install.native_windows = true;
+        let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
+        assert_eq!(asked, 0);
+        assert_eq!(release_line(&checks), None);
+    }
+
+    #[test]
+    fn a_source_install_is_compared_by_its_cargo_version() {
+        let mut m = machine(&ALL);
+        std::fs::write(
+            m.dir.path().join("config/install.toml"),
+            "kind = \"source\"\ncheckout = \"/src/loopherd\"\n",
+        )
+        .unwrap();
+        let (checks, _) = with_release(&mut m, Ok("v999.0.0"));
+        assert_eq!(
+            release_line(&checks).unwrap(),
+            format!(
+                "warning release: loopherd v999.0.0 is out, this is {VERSION}; \
+                 fix: loopherd update, then herdr plugin update loopherd"
+            )
+        );
+    }
+
     #[test]
     fn a_sound_plugin_is_listed_only_with_verbose() {
         let (out, _) = with_plugin(plugin(true, VERSION, None), true);
@@ -3207,6 +3411,64 @@ mod tests {
               credentials"
             ]
         );
+    }
+
+    #[test]
+    fn on_native_windows_doctor_warns_while_long_paths_are_off() {
+        let mut m = machine(&ALL);
+        m.install.native_windows = true;
+        m.install.sandbox = Err(crate::sandbox::no_windows_sandbox());
+        m.install.long_paths = Some(false);
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                "warning long paths: Windows refuses paths over 260 characters \
+                 (LongPathsEnabled is 0), which a member's clone can reach; fix: set \
+                 HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\LongPathsEnabled \
+                 to 1 (as an administrator), then restart herdr"
+            ]
+        );
+
+        m.install.long_paths = Some(true);
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn on_native_windows_doctor_warns_about_a_herd_whose_worktrees_root_is_long() {
+        let mut m = machine(&ALL);
+        m.install.native_windows = true;
+        m.install.sandbox = Err(crate::sandbox::no_windows_sandbox());
+        m.herd("short");
+        let deep = m.dir.path().join(format!("repos/{}", "d".repeat(80)));
+        std::fs::create_dir_all(deep.join(".git")).unwrap();
+        let shallow = std::fs::read_to_string(m.paths().herds_dir().join("short.toml")).unwrap();
+        let repo_line = shallow.lines().next().unwrap();
+        m.herd_file(
+            "deep",
+            &shallow.replacen(
+                repo_line,
+                &format!("repo = {:?}", deep.to_str().unwrap()),
+                1,
+            ),
+        );
+        let root = crate::worktree::worktree_path(&deep, "b");
+        let root = root.parent().unwrap().display().to_string();
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [format!(
+                "warning herd deep worktrees: {root} is {} characters, over 80: its members' \
+                 clones sit under it, and Windows tools such as MSVC, Unreal's build tools and \
+                 Git Bash stop at 260; fix: move the repo to a shorter path, then loopherd herd \
+                 set deep repo '\"<path>\"'",
+                root.chars().count()
+            )]
+        );
+
+        m.install.native_windows = false;
+        m.install.sandbox = Ok(Sockets::Blocked);
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
     }
 
     #[test]

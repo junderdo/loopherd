@@ -176,8 +176,8 @@ enum Command {
     /// `shepherd.context_limit`, each a number of tokens (`250000`, `250k`,
     /// `1.5M`), the two limits also a percentage of the window (`65%`),
     /// `lead_defaults.review_rounds`, each lead's review-round limit,
-    /// `shepherd.self_restart` or `herdr_plugin.revive_on_startup` (`true` or
-    /// `false`), `shepherd.self_restart_quiet`, the minutes the self-restart
+    /// `shepherd.self_restart`, `herdr_plugin.revive_on_startup` or
+    /// `doctor.release_check` (`true` or `false`), `shepherd.self_restart_quiet`, the minutes the self-restart
     /// waits for no prompt (1 to 25, default 5; a pause of over 30 seconds in
     /// its checks, such as a sleep, restarts them, so a long window may run
     /// past the 30-minute give-up), `view.theme`, `loopherd view`'s palette: `purple-orange`,
@@ -532,7 +532,9 @@ enum Command {
     /// Check this machine's loopherd setup: loopherd's hooks in Claude's
     /// settings, the binary they call against the `loopherd` on PATH, herdr's
     /// server and version, whether loopherd's herdr plugin is installed,
-    /// enabled and at loopherd's version (warnings only), config.toml, herd
+    /// enabled and at loopherd's version (warnings only), whether a newer
+    /// loopherd release is out (a warning; silent when the lookup fails or
+    /// `doctor.release_check = false`), config.toml, herd
     /// files and their repos, the ledger, pause files, mailboxes and members'
     /// panes, and with `--trackers` each herd's `source` and `backlog`. Only
     /// reads. Prints each warning and failure with the command that fixes
@@ -2975,9 +2977,7 @@ fn run_update(check: bool, version: Option<String>) -> Result<i32> {
             paths: Paths::from_env()?,
             installed: home.join(".local/bin/loopherd"),
             running: std::env::current_exe().context("find this binary")?,
-            base: std::env::var("LOOPHERD_RELEASE_BASE")
-                .ok()
-                .filter(|base| !base.is_empty()),
+            base: release_base(),
         })
     })();
     let places = match places {
@@ -3020,12 +3020,32 @@ fn doctor_install(
         wsl_interop: sandbox::wsl_interop(),
         native_windows: cfg!(windows),
         #[cfg(windows)]
+        long_paths: platform::long_paths_enabled(),
+        #[cfg(unix)]
+        long_paths: None,
+        #[cfg(windows)]
         git_bash: Some(shell::git_bash().map_err(|e| format!("{e:#}"))),
         #[cfg(unix)]
         git_bash: None,
         in_broker_of: std::env::var(broker::BROKER_ENV).ok(),
         broker_move_grace: Duration::from_secs(3),
+        latest_release: std::env::var_os(update::DOCTOR_OFFLINE).is_none().then(
+            || -> Box<dyn Fn() -> Result<String>> {
+                Box::new(|| {
+                    let base = release_base();
+                    let on_path = |name: &str| on_path(name).is_some();
+                    update::latest_release(base.as_deref(), &on_path, update::DOCTOR_LOOKUP_TIMEOUT)
+                })
+            },
+        ),
     })
+}
+
+/// `$LOOPHERD_RELEASE_BASE`, when set, in place of GitHub's releases.
+fn release_base() -> Option<String> {
+    std::env::var("LOOPHERD_RELEASE_BASE")
+        .ok()
+        .filter(|base| !base.is_empty())
 }
 
 /// The `name` a shell would run: the first executable file of that name on PATH.

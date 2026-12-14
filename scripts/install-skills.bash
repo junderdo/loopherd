@@ -85,13 +85,14 @@ offer_skills() {
     read -r -p "Install the $skills_plugin plugin ($skills_id)$where? [y/N] " answer || answer=
     [[ "$answer" == [yY]* ]] || { echo "skipped the $skills_plugin plugin"; return 0; }
   fi
+  # Neither call asks anything, and Bun on macOS fails on a terminal stdin (kqueue EINVAL).
   if [[ -z "$(skills_marketplace_dir)" ]]; then
-    claude plugin marketplace add "$skills_marketplace_repo" || {
+    claude plugin marketplace add "$skills_marketplace_repo" </dev/null || {
       echo "install: could not add the $skills_marketplace_repo marketplace" >&2
       return 1
     }
   fi
-  claude plugin install "$skills_id" || {
+  claude plugin install "$skills_id" </dev/null || {
     echo "install: claude plugin install $skills_id failed" >&2
     return 1
   }

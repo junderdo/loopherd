@@ -119,6 +119,14 @@ esac
 case "$*" in
   "plugin list --json") cat '{stub_dir}/installed.json' 2>/dev/null || echo '[]' ;;
   "plugin marketplace list --json") cat '{stub_dir}/marketplaces.json' 2>/dev/null || echo '[]' ;;
+  "plugin marketplace add"* | "plugin install"*)
+    [ ! -e '{stub_dir}/records-stdin' ] || {{
+      if [ -t 0 ]; then echo "stdin of $2 $3: terminal"
+      elif read -r _; then echo "stdin of $2 $3: data"
+      else echo "stdin of $2 $3: eof"; fi >> '{stub_dir}/log'
+    }} ;;
+esac
+case "$*" in
   "plugin marketplace add"*) [ ! -e '{stub_dir}/add-fails' ] || exit 1 ;;
   "plugin install"*) [ ! -e '{stub_dir}/install-fails' ] || exit 1 ;;
 esac
@@ -991,4 +999,60 @@ fn on_a_terminal_a_claude_opening_the_terminal_cannot_hang_the_offers() {
         "{out}"
     );
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+fn stdin_records(sandbox: &Sandbox) -> Vec<String> {
+    sandbox
+        .log()
+        .into_iter()
+        .filter(|l| l.starts_with("stdin of "))
+        .collect()
+}
+
+#[test]
+fn on_a_terminal_the_marketplace_add_and_plugin_install_get_no_terminal_for_stdin() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.stub.join("records-stdin"), "").unwrap();
+
+    let Some(out) = sandbox.install_on_terminal(&[], "\ny\n") else {
+        return;
+    };
+
+    assert!(
+        out.contains("installed the mattpocock-skills plugin"),
+        "{out}"
+    );
+    assert_eq!(
+        stdin_records(&sandbox),
+        [
+            "stdin of marketplace add: eof",
+            &format!("stdin of install {PLUGIN}: eof"),
+        ]
+    );
+}
+
+#[test]
+fn the_marketplace_add_and_plugin_install_never_read_the_callers_stdin() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.stub.join("records-stdin"), "").unwrap();
+    let mut cmd = sandbox.command(&sandbox.root.join("scripts/install"), &sandbox.path());
+    let mut child = cmd
+        .arg("--with-skills")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"y\ny\ny\n").unwrap();
+
+    let out = child.wait_with_output().unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        stdin_records(&sandbox),
+        [
+            "stdin of marketplace add: eof",
+            &format!("stdin of install {PLUGIN}: eof"),
+        ]
+    );
 }

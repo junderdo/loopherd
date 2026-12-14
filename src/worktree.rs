@@ -167,7 +167,8 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
         "-c",
         &marker,
     ];
-    for setting in &carried {
+    let own = windows_settings(Path::new(reference));
+    for setting in carried.iter().chain(&own) {
         args.extend(["-c", setting]);
     }
     args.extend([url.as_str(), path_str]);
@@ -178,10 +179,29 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
         .iter()
         .try_for_each(|args| clone_git(path, args).map(drop));
     if let Err(e) = checked_out {
-        let _ = std::fs::remove_dir_all(path);
+        let _ = remove_clone(path);
         return Err(e);
     }
     Ok(())
+}
+
+/// A clone on Windows reads paths past `MAX_PATH`, and keeps any LFS objects
+/// in the main checkout's store, `common`'s `lfs`, so members share one
+/// download. Nothing may prune that store from a clone, which knows only its
+/// own refs.
+#[cfg(windows)]
+fn windows_settings(common: &Path) -> Vec<String> {
+    // git-lfs reads a relative store as inside the clone's own `.git`.
+    let common = std::path::absolute(common).unwrap_or_else(|_| common.to_path_buf());
+    vec![
+        "core.longpaths=true".to_string(),
+        format!("lfs.storage={}", common.join("lfs").display()),
+    ]
+}
+
+#[cfg(unix)]
+fn windows_settings(_: &Path) -> Vec<String> {
+    Vec::new()
 }
 
 /// Fast-forwards the worktree at `path` to origin's `branch` when that is
@@ -394,8 +414,11 @@ pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
         if let Some(reason) = clone.unmerged(repo)? {
             return Ok(Removal::Kept(reason));
         }
-        remove_clone(path)?;
-        return Ok(Removal::Removed);
+        return match remove_clone(path).map_err(anyhow::Error::downcast::<Held>) {
+            Ok(()) => Ok(Removal::Removed),
+            Err(Ok(Held(reason))) => Ok(Removal::Kept(reason)),
+            Err(Err(e)) => Err(e),
+        };
     }
     let path_str = path.to_str().context("worktree path is not UTF-8")?;
     if !is_linked_worktree(repo, path)? {
@@ -535,7 +558,7 @@ impl Clearing {
                 if let Some(why) = clone.unclean()? {
                     bail!("{} now has {why}", path.display());
                 }
-                remove_clone(path)?;
+                remove_clone(path).with_context(|| format!("remove {}", path.display()))?;
                 continue;
             }
             let path = path.to_str().context("worktree path is not UTF-8")?;
@@ -1021,8 +1044,27 @@ fn git_fed(repo: &Path, dir: &Path, args: &[&str], input: Vec<u8>) -> Result<std
     Ok(out)
 }
 
+#[cfg(windows)]
+mod removal;
+
+/// A clone left whole because something still holds it, and what.
+#[derive(Debug)]
+struct Held(String);
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Held {}
+
 /// Deletes a clone's directory; a symlink at `path` is refused, not followed.
+/// On Windows a clone something holds is kept whole, failing with [`Held`].
 fn remove_clone(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    return removal::remove(path);
+    #[cfg(unix)]
     std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
 }
 
@@ -5960,7 +6002,7 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::testing::git;
+    use super::testing::{git, *};
     use super::*;
 
     #[test]
@@ -5989,6 +6031,154 @@ mod windows_tests {
         let setting = no_hooks().unwrap()[1];
         let folder = Path::new(setting.strip_prefix("core.hooksPath=").unwrap());
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+    }
+
+    fn s(p: &Path) -> &str {
+        p.to_str().unwrap()
+    }
+
+    #[test]
+    fn a_clone_reads_paths_past_max_path() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        let longpaths = git(&wt, &["config", "--get", "core.longpaths"]).unwrap();
+        assert_eq!(longpaths.trim(), "true");
+    }
+
+    /// Opens `file` as a program that doesn't share deleting it does.
+    fn hold(file: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(file)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_clone_a_process_holds_is_kept_whole_naming_that_process() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let _held = hold(&wt.join(".git/HEAD"));
+
+        let removal = remove_if_merged(&repo, &wt).unwrap();
+
+        let Removal::Kept(reason) = removal else {
+            panic!("removed a held clone");
+        };
+        assert!(reason.starts_with("still in use after 6 tries"), "{reason}");
+        assert!(
+            reason.contains(&format!("(pid {})", std::process::id())),
+            "{reason}"
+        );
+        assert_eq!(current_branch(&wt), "feat/x");
+        let siblings = std::fs::read_dir(wt.parent().unwrap()).unwrap().count();
+        assert_eq!(siblings, 1, "a removal left something beside the clone");
+    }
+
+    #[test]
+    fn a_clone_let_go_of_while_removal_waits_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let held = hold(&wt.join(".git/HEAD"));
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            drop(held);
+        });
+
+        let removal = remove_if_merged(&repo, &wt).unwrap();
+
+        letting_go.join().unwrap();
+        assert_eq!(removal, Removal::Removed);
+        assert!(!wt.exists());
+        assert_eq!(std::fs::read_dir(wt.parent().unwrap()).unwrap().count(), 0);
+    }
+
+    /// sha256 of the asset the LFS test stores, `a large asset\n`.
+    const ASSET_OID: &str = "7542321c4048ee487cb90ff3a97cdbe5037fe1261a52951bb1cc4e01c0460620";
+
+    /// git-lfs's last log and the files under origin's LFS store, for a failed run.
+    fn lfs_diagnostics(repo: &Path, origin: &Path) -> String {
+        let log = git(repo, &["lfs", "logs", "last"]).unwrap_or_else(|e| format!("{e:#}"));
+        let mut stored = Vec::new();
+        let mut dirs = vec![origin.join("lfs")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    dirs.push(entry.path());
+                } else {
+                    stored.push(entry.path().display().to_string());
+                }
+            }
+        }
+        format!("origin's lfs store: {stored:?}\ngit lfs logs last:\n{log}")
+    }
+
+    #[test]
+    fn in_an_lfs_repo_clones_download_nothing_the_main_checkout_fetched() {
+        let root = tempfile::tempdir().unwrap();
+        let (origin, seed, repo) = (
+            root.path().join("origin.git"),
+            root.path().join("seed"),
+            root.path().join("proj/proj"),
+        );
+        git(
+            root.path(),
+            &["init", "--quiet", "--bare", "-b", "main", s(&origin)],
+        )
+        .unwrap();
+        git(root.path(), &["init", "--quiet", "-b", "main", s(&seed)]).unwrap();
+        std::fs::write(
+            seed.join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        std::fs::write(seed.join("asset.bin"), "a large asset\n").unwrap();
+        git(&seed, &["add", "."]).unwrap();
+        commit(&seed, "asset");
+        git(&seed, &["remote", "add", "origin", s(&origin)]).unwrap();
+        git(&seed, &["push", "--quiet", "origin", "main"]).unwrap();
+        // Where git-lfs reads a local origin's objects; set by hand, since
+        // `git` runs no pre-push hook to upload it.
+        let stored = origin.join("lfs/objects/75/42").join(ASSET_OID);
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "a large asset\n").unwrap();
+        std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
+        let main_clone = Command::new("git")
+            .args(["clone", "--quiet", s(&origin), s(&repo)])
+            .output()
+            .unwrap();
+        assert!(
+            main_clone.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&main_clone.stderr),
+            lfs_diagnostics(&repo, &origin)
+        );
+        // From here a download would fail. git-lfs can't be shown fetching into
+        // the shared store from a local origin: it takes the clone's GIT_DIR
+        // as the remote's.
+        std::fs::remove_dir_all(origin.join("lfs")).unwrap();
+
+        let first = ensure_worktree(&repo, "feat/first").unwrap();
+        let second = ensure_worktree(&repo, "feat/second").unwrap();
+
+        for clone in [&first, &second] {
+            assert_eq!(
+                std::fs::read_to_string(clone.join("asset.bin")).unwrap(),
+                "a large asset\n"
+            );
+        }
+        let storage = git(&second, &["config", "--get", "lfs.storage"]).unwrap();
+        assert!(
+            same_dir(Path::new(storage.trim()), &repo.join(".git/lfs")),
+            "{storage}"
+        );
     }
 
     #[test]
