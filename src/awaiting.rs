@@ -679,6 +679,22 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn a_fifo_planted_at_either_mailbox_file_doesn_t_block_the_wait() {
+        for mailbox in ["lead-h/mailbox.jsonl", "lead-h.jsonl"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("lead-h")).unwrap();
+            plant_fifo(&dir.path().join(mailbox));
+            mark(&Mailboxes::at(dir.path()), "p-lead", "lead-h").unwrap();
+            let path = dir.path().to_path_buf();
+
+            let found = within_a_second(move || wait(&Mailboxes::at(&path), "lead-h"));
+
+            assert_eq!(found, None, "{mailbox}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_fifo_planted_at_a_mark_doesn_t_block_a_start() {
         let dir = tempfile::tempdir().unwrap();
         plant_fifo(&mark_path(dir.path(), "p-fifo"));

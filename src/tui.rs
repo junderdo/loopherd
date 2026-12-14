@@ -2133,7 +2133,7 @@ max = 3
         let path = mail.path().join("old/mailbox.jsonl");
         let path = path.display();
         let warning = format!(
-            "warning: old: unreadable {path}: Is a directory (os error 21); \
+            "warning: old: unreadable {path}: isn't a plain file; \
              fix: make {path} readable"
         );
         assert!(shown.contains(&warning), "{shown:#?}");
@@ -2149,7 +2149,7 @@ max = 3
         let shown = text(&render_at(&app, now, 400, 30));
         let flat = flat.display();
         let warning = format!(
-            "warning: old: unreadable {flat}: Is a directory (os error 21); \
+            "warning: old: unreadable {flat}: isn't a plain file; \
              fix: make {flat} readable"
         );
         assert!(shown.contains(&warning), "{shown:#?}");
@@ -2172,7 +2172,7 @@ max = 3
         let path = local.path().join("old/mailbox.jsonl");
         let path = path.display();
         let warning = format!(
-            "warning: old: unreadable {path}: Is a directory (os error 21); \
+            "warning: old: unreadable {path}: isn't a plain file; \
              fix: make {path} readable"
         );
         assert!(shown.contains(&warning), "{shown:#?}");
@@ -2189,7 +2189,7 @@ max = 3
         let shown = text(&render_at(&app, now, 400, 30));
         let flat = flat.display();
         let warning = format!(
-            "warning: old: unreadable {flat}: Is a directory (os error 21); \
+            "warning: old: unreadable {flat}: isn't a plain file; \
              fix: make {flat} readable"
         );
         assert!(shown.contains(&warning), "{shown:#?}");

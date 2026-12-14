@@ -244,6 +244,7 @@ pub fn watch(
             failing: HashSet::new(),
             unlisted: None,
             bad_stalled_after: HashMap::new(),
+            unreadable_fired: HashSet::new(),
         }),
         _ => None,
     };
@@ -994,6 +995,8 @@ struct Unled<'a> {
     unlisted: Option<String>,
     /// Why each herd's `stalled_after` was last unreadable, warned once.
     bad_stalled_after: HashMap<String, Option<String>>,
+    /// Why retired leads' fired marks couldn't be read, each warned once.
+    unreadable_fired: HashSet<String>,
 }
 
 /// Whether `herd` has an open member that `is`.
@@ -1103,7 +1106,16 @@ impl Unled<'_> {
             for lead in
                 (entries.values()).filter(|e| e.is_lead() && e.herd.as_deref() == Some(&herd))
             {
-                said |= Fired::lead_holds(self.mailboxes, lead, &event.key)?;
+                match Fired::lead_holds(self.mailboxes, lead, &event.key) {
+                    Ok(holds) => said |= holds,
+                    // A retired lead could have left a link or FIFO there.
+                    Err(e) => {
+                        let warning = format!("warning: {e:#}");
+                        if self.unreadable_fired.insert(warning.clone()) {
+                            warn(&warning);
+                        }
+                    }
+                }
             }
             if !said {
                 events.push(event);
@@ -2376,7 +2388,7 @@ mod tests {
         assert_eq!(
             warnings,
             [format!(
-                "warning: could not read {}: Is a directory (os error 21)",
+                "warning: could not read {}: isn't a plain file",
                 unreadable.display()
             )]
         );
@@ -7104,6 +7116,38 @@ mod tests {
         world.retire("lh-1");
         world.open_groom();
         assert_eq!(world.once("w9:p0").unwrap(), [STARVED]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_a_retired_leads_fired_mark_warns_and_the_unled_check_keeps_running() {
+        let world = Checked::unled();
+        let dir = world.config.path().join("reports");
+        fs::create_dir_all(&dir).unwrap();
+        let target = world.config.path().join("settings.json");
+        fs::write(&target, "lead cards\n").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("watch-lead-cards.fired")).unwrap();
+        let mut warnings = vec![];
+        let watch_once = |warnings: &mut Vec<String>| {
+            watch(
+                &world.herdr,
+                &world.ledger,
+                &Mailboxes::at(&dir),
+                &WatchLocks::in_dir(&dir),
+                &world.shepherd_request(),
+                &mut steps(|_| {}),
+                &mut |w| warnings.push(w.to_string()),
+            )
+            .unwrap()
+            .map(printed)
+        };
+
+        assert_eq!(watch_once(&mut warnings).unwrap(), ["cards out of work"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("watch-lead-cards.fired"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
