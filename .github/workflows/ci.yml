@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A main push falls back to run_id, not ref: a shared group would cancel a queued pending run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     runs-on: ubuntu-latest
