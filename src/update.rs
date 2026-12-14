@@ -514,8 +514,8 @@ impl Fetch {
                 wget.args(["-S", "--spider", "--max-redirect=0"]);
                 // wget's timeout is per phase (DNS, connect, read), so a third each.
                 if let Some(timeout) = timeout {
-                    let phase = (timeout.as_secs() / 3).max(1);
-                    wget.args([format!("--timeout={phase}"), "--tries=1".into()]);
+                    let phase = timeout.as_secs_f64() / 3.0;
+                    wget.args([format!("--timeout={phase:.1}"), "--tries=1".into()]);
                 }
                 wget
             }

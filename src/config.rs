@@ -105,6 +105,17 @@ fn check_quiet(minutes: Option<u64>) -> Result<()> {
     }
 }
 
+/// Whether doctor looks up the latest release; on unless set false, which
+/// holds even when another key keeps `config` from loading.
+pub fn release_check(config: &Path) -> bool {
+    let Ok(file) = read_text(config).and_then(|text| Ok(toml::from_str::<toml::Table>(&text)?))
+    else {
+        return true;
+    };
+    let set = file.get("doctor").and_then(|d| d.get("release_check"));
+    set.and_then(toml::Value::as_bool) != Some(false)
+}
+
 /// Whether the herdr plugin's startup hook runs revive; off unless set.
 pub fn revive_on_startup(config: &Path) -> Result<bool> {
     Ok(read(config)?

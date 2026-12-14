@@ -141,18 +141,14 @@ pub fn checks(
 }
 
 /// Only ever warns, and says nothing when the lookup fails, so an offline
-/// doctor stays clean. `doctor.release_check = false` skips the lookup.
+/// doctor stays clean. Skipped on native Windows, where `update` can't run.
 fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {
     let lookup = install.latest_release.as_ref()?;
     let config = setup
         .as_ref()
         .ok()
         .map(|s| crate::herd::config_file(&s.paths));
-    let turned_off = config
-        .and_then(|c| crate::config::read(&c).ok())
-        .and_then(|file| file.doctor?.release_check)
-        == Some(false);
-    if turned_off {
+    if install.native_windows || config.is_some_and(|c| !crate::config::release_check(&c)) {
         return None;
     }
     let latest = lookup().ok()?;
@@ -3045,13 +3041,24 @@ mod tests {
     }
 
     #[test]
-    fn release_check_false_skips_the_lookup() {
+    fn release_check_false_skips_the_lookup_even_in_a_config_that_fails_to_load() {
+        for rest in ["", "[shepherd]\nbogus = 1\n"] {
+            let mut m = machine(&ALL);
+            std::fs::write(
+                m.config(),
+                format!("{CONFIG}[doctor]\nrelease_check = false\n{rest}"),
+            )
+            .unwrap();
+            let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
+            assert_eq!(asked, 0, "{rest}");
+            assert_eq!(release_line(&checks), None);
+        }
+    }
+
+    #[test]
+    fn native_windows_makes_no_lookup_since_update_cant_run_there() {
         let mut m = machine(&ALL);
-        std::fs::write(
-            m.config(),
-            format!("{CONFIG}[doctor]\nrelease_check = false\n"),
-        )
-        .unwrap();
+        m.install.native_windows = true;
         let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
         assert_eq!(asked, 0);
         assert_eq!(release_line(&checks), None);

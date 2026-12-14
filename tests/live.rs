@@ -53,6 +53,7 @@ fn dev(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.env("HERDR_SOCKET_PATH", dev_socket())
         .env("LOOPHERD_CONFIG_DIR", config.path())
+        .env("LOOPHERD_DOCTOR_OFFLINE", "1")
         .env_remove("CLAUDE_PID");
     for var in HERDR_IDS {
         cmd.env_remove(var);
@@ -629,7 +630,6 @@ impl Drop for RemoveWorktree {
 fn sandbox_can_start(state: &Path, config: &Path, herd: &str) -> bool {
     let doctor = dev(env!("CARGO_BIN_EXE_loopherd"))
         .args(["doctor", "--json", herd])
-        .env("LOOPHERD_DOCTOR_OFFLINE", "1")
         .env("XDG_STATE_HOME", state)
         .env("LOOPHERD_CONFIG_DIR", config)
         .output()
@@ -834,6 +834,7 @@ fn a_sandboxed_lead_can_reach_herdr_s_socket_only_when_its_herd_opens_unix_socke
     }
     let doctor = Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .args(["doctor", "--json"])
+        .env("LOOPHERD_DOCTOR_OFFLINE", "1")
         .env("XDG_STATE_HOME", tempfile::tempdir().unwrap().path())
         .env("LOOPHERD_CONFIG_DIR", tempfile::tempdir().unwrap().path())
         .output()
