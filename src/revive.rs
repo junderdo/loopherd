@@ -533,9 +533,12 @@ fn rearm_lead(
                             let problem = format!("{error:#}");
                             taken = Some(waiting_or(Rearm::Failed(error), problem, &mut warnings));
                         }
-                        Err(error) => warnings.push(format!(
-                            "can't judge who took its watch lock, so prompting: {error:#}"
-                        )),
+                        // herdr is read only once something holds the lock, so a prompt would bail on it.
+                        Err(error) => {
+                            let error = error.context("can't judge who took its watch lock");
+                            let problem = format!("{error:#}");
+                            taken = Some(waiting_or(Rearm::Failed(error), problem, &mut warnings));
+                        }
                     }
                 }
                 Err(error) => watching = Err(error),
@@ -3311,7 +3314,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_read_error_judging_the_lock_after_a_stale_end_still_prompts() {
+    fn a_shell_read_error_judging_the_lock_after_a_stale_end_fails_unprompted() {
         let state = tempfile::tempdir().unwrap();
         run_watch(state.path(), "lead-h", 4242);
         let mut herdr = lead_herdr(Some(20));
@@ -3334,13 +3337,14 @@ mod tests {
         assert_eq!(
             (out.as_str(), code),
             (
-                "warning lead-h: can't judge who took its watch lock, so prompting: \
-                 can't read pane w1:p1's shell: herdr pane process-info failed\n\
-                 alive lead-h w1:p1 (ended stale watch pid 4242; prompted to re-arm its watch)",
-                0
+                "alive lead-h w1:p1 (ended stale watch pid 4242; re-arm failed: \
+                 can't judge who took its watch lock: can't read pane w1:p1's shell: \
+                 herdr pane process-info failed; run loopherd revive --name lead-h)",
+                1
             )
         );
-        assert_eq!(herdr.prompts(), rearmed("lead-h"));
+        assert!(req.watch_locks.running("lead-h").unwrap());
+        assert!(herdr.prompts().is_empty());
     }
 
     #[test]
