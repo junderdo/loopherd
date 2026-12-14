@@ -1222,7 +1222,7 @@ merge = false # the human merges
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| n != "h.toml" && !n.starts_with('.'))
             .collect();
-        assert_eq!(backups, ["h.toml.bak-2026-11-24T10:00:00Z"]);
+        assert_eq!(backups, ["h.toml.bak-2026-11-24T10-00-00Z"]);
         let kept = fs::read_to_string(paths.herds_dir().join(&backups[0])).unwrap();
         assert_eq!(kept, before);
         assert!(text(&paths).contains("follow_ups_ready = false"));
@@ -1247,8 +1247,8 @@ merge = false # the human merges
         assert_eq!(
             backups,
             [
-                "h.toml.bak-2026-11-24T10:00:00Z",
-                "h.toml.bak-2026-11-24T10:00:00Z-1"
+                "h.toml.bak-2026-11-24T10-00-00Z",
+                "h.toml.bak-2026-11-24T10-00-00Z-1"
             ]
         );
         let first = fs::read_to_string(paths.herds_dir().join(&backups[0])).unwrap();
@@ -2157,9 +2157,9 @@ merge = false # the human merges
             files,
             [
                 "h-lead.md",
-                "h-lead.md.bak-2026-11-24T10:00:00Z",
+                "h-lead.md.bak-2026-11-24T10-00-00Z",
                 "h.toml",
-                "h.toml.bak-2026-11-24T10:00:00Z"
+                "h.toml.bak-2026-11-24T10-00-00Z"
             ]
         );
         let kept = fs::read_to_string(paths.herds_dir().join(&files[1])).unwrap();
@@ -2364,13 +2364,13 @@ merge = false # the human merges
         let edited = fs::read_to_string(dir.join("h.toml")).unwrap();
         assert!(edited.contains("follow_ups_ready = false"), "{edited}");
         assert!(edited.contains("declined = [\"merged-repo\"]"), "{edited}");
-        let backup = dir.join("h.toml.bak-2026-11-24T10:00:00Z");
+        let backup = dir.join("h.toml.bak-2026-11-24T10-00-00Z");
         assert_eq!(fs::read_to_string(backup).unwrap(), before);
 
         let (_prompt_dir, paths) = led_by_file(&old_lead_prompt());
         let (paths, dir) = through_definitions(paths);
         answered(&paths, Some("h"), "y\nn\n", &[]);
-        let backup = dir.join("h-lead.md.bak-2026-11-24T10:00:00Z");
+        let backup = dir.join("h-lead.md.bak-2026-11-24T10-00-00Z");
         assert_eq!(fs::read_to_string(backup).unwrap(), old_lead_prompt());
         assert_ne!(
             fs::read_to_string(dir.join("h-lead.md")).unwrap(),
