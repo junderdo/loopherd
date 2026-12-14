@@ -491,6 +491,7 @@ fn rearm_lead(
     let running = || req.watch_locks.running(name);
     let mut watching = running();
     let mut stale = None;
+    let mut taken = None;
     if let (Ok(true), Some(judged_in)) = (&watching, &judged_in) {
         match stale_watch(herdr, procs, req, name, judged_in.as_deref()) {
             Ok(Holder::Live) => {}
@@ -516,22 +517,44 @@ fn rearm_lead(
                 Ok(signalled) => {
                     stale = signalled.then_some(pid);
                     // Only the lead's own watch is a fresh one; a probe or any other writer isn't.
-                    watching = stale_watch(herdr, procs, req, name, pane)
-                        .map(|holder| matches!(holder, Holder::Live));
+                    watching = Ok(false);
+                    match stale_watch(herdr, procs, req, name, pane) {
+                        Ok(Holder::Live) => watching = Ok(true),
+                        Ok(Holder::Unnamed) => {}
+                        // The lead's re-armed watch would only bail on the held lock.
+                        Ok(Holder::NotAWatch(holder)) => {
+                            let problem = not_a_watch(holder);
+                            taken =
+                                Some(waiting_or(Rearm::NotAWatch(holder), problem, &mut warnings));
+                        }
+                        Ok(Holder::Stale(holder)) => {
+                            let error =
+                                anyhow!("its watch lock passed to stale watch pid {holder}");
+                            let problem = format!("{error:#}");
+                            taken = Some(waiting_or(Rearm::Failed(error), problem, &mut warnings));
+                        }
+                        // herdr is read only once something holds the lock, so a prompt would bail on it.
+                        Err(error) => {
+                            let error = error.context("can't judge who took its watch lock");
+                            let problem = format!("{error:#}");
+                            taken = Some(waiting_or(Rearm::Failed(error), problem, &mut warnings));
+                        }
+                    }
                 }
                 Err(error) => watching = Err(error),
             },
             Err(error) => warnings.push(format!("left its watch alone: {error:#}")),
         }
     }
-    let then = match watching {
-        Ok(true) => Rearm::WatchRunning,
-        Ok(false) if handoff_waiting(&mut warnings) => Rearm::HandoffWaiting {
+    let then = match (taken, watching) {
+        (Some(taken), _) => taken,
+        (None, Ok(true)) => Rearm::WatchRunning,
+        (None, Ok(false)) if handoff_waiting(&mut warnings) => Rearm::HandoffWaiting {
             lead: true,
             would: req.dry_run,
         },
-        Ok(false) if stale.is_none() && handed_off(&mut warnings) => Rearm::HandedOff,
-        Ok(false) => match pane.map(main_view).transpose() {
+        (None, Ok(false)) if stale.is_none() && handed_off(&mut warnings) => Rearm::HandedOff,
+        (None, Ok(false)) => match pane.map(main_view).transpose() {
             Err(error) if error.is::<ShowsSubagentView>() => Rearm::SubagentView,
             Err(error) if req.dry_run => Rearm::Unchecked(error),
             Err(error) => Rearm::Failed(error),
@@ -544,7 +567,7 @@ fn rearm_lead(
                 Err(error) => Rearm::Failed(error),
             },
         },
-        Err(error) => {
+        (None, Err(error)) => {
             let problem = format!("its watch couldn't be checked: {error:#}");
             waiting_or(Rearm::Failed(error), problem, &mut warnings)
         }
@@ -3231,7 +3254,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_taken_from_an_ended_stale_watch_by_a_non_watch_still_gets_a_prompt() {
+    fn a_lock_taken_from_an_ended_stale_watch_by_a_non_watch_fails_unprompted() {
         let state = tempfile::tempdir().unwrap();
         run_watch(state.path(), "lead-h", 4242);
         let herdr = lead_herdr(Some(20));
@@ -3252,11 +3275,77 @@ mod tests {
         assert_eq!(
             (out.as_str(), code),
             (
-                "alive lead-h w1:p1 (ended stale watch pid 4242; prompted to re-arm its watch)",
-                0
+                "alive lead-h w1:p1 (ended stale watch pid 4242; not prompted to re-arm: \
+                 its watch lock names pid 5000, which isn't a loopherd watch, so revive left it alone)",
+                1
             )
         );
-        assert_eq!(herdr.prompts(), rearmed("lead-h"));
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_lock_taken_from_an_ended_stale_watch_by_another_stale_watch_fails_unprompted() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let mut procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        procs.add(5000, "/home/u/.local/bin/loopherd", 1, 500);
+        procs.set_cmdline(5000, &["loopherd", "watch", "h"]);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
+            terminate: terminate_and_rewatch,
+            ..request()
+        };
+        let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; re-arm failed: \
+                 its watch lock passed to stale watch pid 5000; run loopherd revive --name lead-h)",
+                1
+            )
+        );
+        assert_eq!(terminated(), [4242]);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_shell_read_error_judging_the_lock_after_a_stale_end_fails_unprompted() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let mut herdr = lead_herdr(Some(20));
+        // Once to see the pane started, once to judge the stale watch.
+        herdr.fail_shell_pid_of = Some(("w1:p1".into(), 2));
+        let mut procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        procs.add(5000, "/usr/bin/vim", 1, 500);
+        procs.set_cmdline(5000, &["vim"]);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            mailboxes: Mailboxes::at(state.path()),
+            watch_locks: WatchLocks::in_dir(state.path()),
+            terminate: terminate_and_rewatch,
+            ..request()
+        };
+        let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; re-arm failed: \
+                 can't judge who took its watch lock: can't read pane w1:p1's shell: \
+                 herdr pane process-info failed; run loopherd revive --name lead-h)",
+                1
+            )
+        );
+        assert!(req.watch_locks.running("lead-h").unwrap());
+        assert!(herdr.prompts().is_empty());
     }
 
     #[test]
@@ -5363,7 +5452,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let mut herdr = alive_lead_herdr();
         let procs = shell_under(&herdr, 1, 50);
-        herdr.fail_shell_pid_of = Some("w1:p1".into());
+        herdr.fail_shell_pid_of = Some(("w1:p1".into(), 1));
 
         let out = run_startup(&herdr, &procs, lead("lead-h", cwd.path()), state.path());
 
