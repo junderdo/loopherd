@@ -2964,6 +2964,10 @@ fn run_doctor(
 }
 
 fn run_update(check: bool, version: Option<String>) -> Result<i32> {
+    // The installer it runs is install.sh, which has no Windows release to fetch.
+    if !check && cfg!(windows) {
+        return Err(platform::unsupported("update").into());
+    }
     let places = (|| -> Result<update::Places> {
         let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
         Ok(update::Places {

@@ -134,3 +134,17 @@ fn doctor_runs_and_states_there_is_no_sandbox() {
         "{stdout}"
     );
 }
+
+#[test]
+fn update_refuses_before_fetching_anything() {
+    let profile = tempfile::tempdir().unwrap();
+
+    let out = on_windows(profile.path(), &["update"]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!succeeded(&out), "{stderr}");
+    assert!(
+        stderr.contains("update isn't supported on Windows yet"),
+        "{stderr}"
+    );
+}

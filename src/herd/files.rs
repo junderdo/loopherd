@@ -152,7 +152,10 @@ impl Herds for FileHerds {
         let key = file.clone().into_os_string();
         backups.once(key, |now| {
             let backed_up = || format!("back up {}", file.display());
-            let stamp = humantime::format_rfc3339_seconds(now);
+            // Windows refuses a `:` in a file name; `-` keeps the stamps sorting by time.
+            let stamp = humantime::format_rfc3339_seconds(now)
+                .to_string()
+                .replace(':', "-");
             // A run in the same second as another adds a suffix, never overwriting its backup.
             for n in 0.. {
                 let mut name = file.as_os_str().to_owned();
