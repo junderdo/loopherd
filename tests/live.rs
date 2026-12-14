@@ -3,6 +3,8 @@
 //! `scripts/herdr-dev --start`, then run through it:
 //! `LOOPHERD_LIVE=1 scripts/herdr-dev cargo test --test live`.
 
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -12,10 +14,6 @@ use serde_json::Value;
 #[allow(dead_code)]
 #[path = "../src/herdr/events.rs"]
 mod events;
-
-#[allow(dead_code)]
-#[path = "../src/lock.rs"]
-mod lock;
 
 mod brokers;
 mod fakes;
@@ -1761,13 +1759,15 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
     }
 }
 
-/// The pids `/proc/locks` lists holding a flock on `file`, read as loopherd reads
-/// it; none when the file is gone. Reading it never takes the lock.
-fn flock_holders(file: &Path) -> Vec<u32> {
-    match lock::flock_holders(file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        holders => holders.unwrap(),
+/// The pid `file` records as its holder while its lock is held; none when it
+/// is free or gone. A probe that finds it free holds it for an instant.
+fn lock_holder(file: &Path) -> Option<u32> {
+    let probe = std::fs::File::open(file).ok()?;
+    if probe.try_lock_shared().is_ok() {
+        return None;
     }
+    let record = std::fs::read_to_string(file).ok()?;
+    record.split_whitespace().next()?.parse().ok()
 }
 
 #[test]
@@ -1853,7 +1853,7 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
     let lock = state
         .path()
         .join(format!("loopherd/reports/watch-{name}.lock"));
-    let holding = || watch_pid().is_some_and(|pid| flock_holders(&lock) == [pid]);
+    let holding = || watch_pid().is_some_and(|pid| lock_holder(&lock) == Some(pid));
     wait_until("the lead's watch never took its lock", 180, &holding);
     // Past the watch's 2s poll, so one that picked the wrong Claude has already ended.
     std::thread::sleep(std::time::Duration::from_secs(5));
@@ -1889,7 +1889,7 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
     wait_until("the lead's watch outlived its killed Claude", 15, &|| {
         watch_pid().is_none()
     });
-    assert_eq!(flock_holders(&lock), [] as [u32; 0], "{}", lock.display());
+    assert_eq!(lock_holder(&lock), None, "{}", lock.display());
     let out = loopherd()
         .args(["revive", "--name", &name])
         .output()
@@ -4508,36 +4508,39 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
             arm.display()
         ),
     ]);
-    let screen = || {
-        let out = dev("herdr")
-            .args([
-                "pane", "read", &pane, "--source", "visible", "--format", "text",
-            ])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
+    // Failure messages only: a spawn error goes into the message rather than replacing it.
+    let screen = || match dev("herdr")
+        .args([
+            "pane", "read", &pane, "--source", "visible", "--format", "text",
+        ])
+        .output()
+    {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Err(e) => format!("herdr pane read {pane} failed to spawn: {e}"),
     };
+    let last_get = std::cell::RefCell::new(None::<std::io::Result<Output>>);
     // Read tolerantly: a busy socket or a cut-off reply under full-suite load reads as Null.
     let agent = || {
-        let out = dev("herdr").args(["agent", "get", &name]).output().unwrap();
-        out.status
-            .success()
-            .then(|| serde_json::from_slice::<Value>(&out.stdout).ok())
-            .flatten()
-            .map_or(Value::Null, |v| v["result"]["agent"].clone())
+        let out = dev("herdr").args(["agent", "get", &name]).output();
+        let agent = out
+            .as_ref()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
+            .map_or(Value::Null, |v| v["result"]["agent"].clone());
+        *last_get.borrow_mut() = Some(out);
+        agent
     };
-    // For failure messages: what `agent()` reads as Null, with herdr's own words.
-    let agent_or_herdr_output = || {
-        let out = dev("herdr").args(["agent", "get", &name]).output().unwrap();
-        match serde_json::from_slice::<Value>(&out.stdout) {
-            Ok(v) if out.status.success() => v["result"]["agent"].to_string(),
-            _ => format!(
-                "herdr agent get {name} ({}): {}{}",
-                out.status,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        }
+    // For failure messages: the last poll's raw reply, so a Null status comes with herdr's own words.
+    let last_agent_get = || match &*last_get.borrow() {
+        None => format!("herdr agent get {name}: never polled"),
+        Some(Err(e)) => format!("herdr agent get {name} failed to spawn: {e}"),
+        Some(Ok(out)) => format!(
+            "herdr agent get {name} ({}): {}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
     };
     // The turn's end, not a guess at its length: a dialog never ends it, so a blocked agent fails now.
     // `no stop (status idle)` with the prompt still in the input box means it was never submitted.
@@ -4566,7 +4569,7 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
         assert!(
             std::time::Instant::now() < deadline,
             "no stop (status {status}): {record}\n{}\n{}",
-            agent_or_herdr_output(),
+            last_agent_get(),
             screen()
         );
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -4595,10 +4598,11 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
         if attempt == "restarted" {
             break;
         }
+        agent();
         assert!(
             std::time::Instant::now() < deadline,
             "no self-restart: {record}\n{}\n{}",
-            agent_or_herdr_output(),
+            last_agent_get(),
             screen()
         );
         std::thread::sleep(std::time::Duration::from_secs(1));

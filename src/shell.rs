@@ -1,16 +1,31 @@
 //! Running a child process with a time limit.
 
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::{Child, Stdio};
+use std::process::{Command, Output};
+#[cfg(unix)]
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
-use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
+
+#[cfg(windows)]
+pub fn run_within(_: &mut Command, _: Duration) -> Result<Option<Output>> {
+    Err(crate::platform::unsupported("running a command with a time limit").into())
+}
 
 /// Runs `command` with no stdin in its own process group, capturing its
 /// output. Returns `None` if it, or anything holding its output open, outlives
 /// `timeout`. Whatever is left of the group is killed either way.
+#[cfg(unix)]
 pub fn run_within(command: &mut Command, timeout: Duration) -> Result<Option<Output>> {
     let mut child = command
         .stdin(Stdio::null())
@@ -51,10 +66,12 @@ pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
+#[cfg(unix)]
 const POLL: Duration = Duration::from_millis(20);
 
 /// Whether `child` has exited, leaving it unreaped so its pid, which is also
 /// its group's id, can't be reused before the group is killed.
+#[cfg(unix)]
 fn exited(child: &Child) -> Result<bool> {
     // SAFETY: waitid writes only into `info`; WNOWAIT leaves the child to be reaped by wait.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -66,6 +83,7 @@ fn exited(child: &Child) -> Result<bool> {
     Ok(unsafe { info.si_pid() } != 0)
 }
 
+#[cfg(unix)]
 fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -76,6 +94,7 @@ fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Ve
     })
 }
 
+#[cfg(unix)]
 fn kill_group(child: &Child) {
     let group = child.id() as libc::pid_t;
     // SAFETY: killpg only sends a signal; the group is the child's own, made by
@@ -83,7 +102,7 @@ fn kill_group(child: &Child) {
     unsafe { libc::killpg(group, libc::SIGKILL) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

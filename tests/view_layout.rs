@@ -1,5 +1,7 @@
 //! `loopherd view --beside-shepherd` against a `herdr` stub on PATH that logs
 //! each call and answers it, with a socket standing in for herdr's.
+
+#![cfg(unix)]
 #![cfg(unix)]
 
 mod fakes;

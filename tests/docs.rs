@@ -1,5 +1,7 @@
 //! `loopherd docs` and the references `install-hook` writes beside the skill.
 
+#![cfg(unix)]
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};

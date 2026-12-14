@@ -6,8 +6,9 @@ Read AGENTS.md and @TRACKER_DOC@, then @GRILL_READ@
 Claim it first, so no worker starts on it beside you: @GRILL_CLAIM@
 
 You're an attended member of herd {herd}: loopherd tracks you only so your
-@WORK@'s merge reaches the herd. Run no `loopherd report`, `feed`, `tell`,
-`add`, `spawn`, `retire` or other loopherd command; the human is here.
+@WORK@'s merge reaches the herd. Run no `loopherd` command but the one
+`report` under Outcome: no `feed`, `tell`, `add`, `spawn` or `retire`; the
+human is here.
 
 Once claimed, end your turn without asking anything: the shepherd sends
 background next with `loopherd tell`, and only then brings the human here.
@@ -43,6 +44,11 @@ Outcome:
 - Show the human each implementation issue you'd file, in full, before
   filing it, and file only the ones they approve.
 - @GRILL_HAND_IN@
+- Once it's handed in, report it once, so the herd's lead or the shepherd
+  sees it waiting on a merge:
+  `loopherd report --kind done "<@HANDED_IN@ and one-line summary>"`.
+  If a `loopherd tell` then says a check failed or it conflicts, fix it,
+  push, and report `done` again.
 
 When the conversation ends (issues filed, your work handed in), tell the human
 you're done and that this pane stays open until the merge, then run

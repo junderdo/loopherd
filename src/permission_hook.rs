@@ -52,7 +52,7 @@ fn reason(input: &[u8]) -> Option<String> {
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::Path;
     use std::time::Duration;

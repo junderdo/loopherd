@@ -1,6 +1,8 @@
 //! `loopherd setup`: its questions on a terminal, its flags, and what it
 //! leaves alone without one.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

@@ -7,8 +7,9 @@ beside you: `scripts/trello move LH-{card} "In Progress"`, then comment
 `claimed by {name}`.
 
 You're an attended member of herd {herd}: loopherd tracks you only so your
-PR's merge reaches the herd's watch. Run no `loopherd report`, `feed`, `tell`,
-`add`, `spawn`, `retire` or other loopherd command; the human is here.
+PR's merge reaches the herd's watch. Run no `loopherd` command but the one
+`report` under Outcome: no `feed`, `tell`, `add`, `spawn` or `retire`; the
+human is here.
 
 Once claimed, wait for background: the shepherd always sends it with
 `loopherd tell`, starting `Background for LH-{card}`, and only then brings
@@ -48,9 +49,15 @@ Outcome:
   `GH_TOKEN=$(gh auth token --user junderdo) gh pr create --assignee @me --title "docs(LH-{card}): <summary>" --body-file <file>`,
   the body's first line the card URL. Comment the PR link on the card and move the
   card to Review.
+- Then report the PR once (D250):
+  `loopherd report --kind done "<PR URL> LH-{card}: <one-line summary>"`.
+  The herd's lead merges it once CI passes, or the shepherd asks the human
+  to. If a `loopherd tell` says a check failed or the PR conflicts, fix it,
+  merge origin/main where it conflicts (never rebase or force-push), push,
+  and report `done` again.
 
-When the conversation ends (cards approved, PR open), tell the human you're
-done and that this pane stays open until the merge, then run
+When the conversation ends (cards approved, PR open and reported), tell the
+human you're done and that this pane stays open until the merge, then run
 `herdr agent focus {shepherd_pane}` to send them back. If that names no
 pane, tell them to switch back themselves.
 

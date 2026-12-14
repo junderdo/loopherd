@@ -353,12 +353,7 @@ fn replace(file: &Path, text: &str) -> Result<()> {
 fn lock(file: &Path) -> Result<Lock> {
     let name = file.file_name().context("herd file has no name")?;
     let path = file.with_file_name(format!(".{}.lock", name.to_string_lossy()));
-    let opened = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
+    let opened = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
     Lock::wait(opened, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
 }
 

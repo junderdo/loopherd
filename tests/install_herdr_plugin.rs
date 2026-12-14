@@ -2,6 +2,8 @@
 //! question on a terminal, and when it isn't asked, driven against a stub
 //! `herdr` so no test touches the human's herdr.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

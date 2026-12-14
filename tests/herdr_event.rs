@@ -1,6 +1,8 @@
 //! `loopherd herdr-event-hook`, as the herdr plugin's event hooks run it,
 //! with herdr off PATH except a fake that answers a move's shell lookup.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use std::fs;

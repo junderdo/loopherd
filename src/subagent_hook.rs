@@ -118,7 +118,7 @@ fn meta_path(transcript: &Path, id: &str) -> PathBuf {
     transcript.with_extension("").join("subagents").join(file)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs;
     use std::time::Duration;

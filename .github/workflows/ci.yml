@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      # Tests compare bytes against the checked-in files, so keep LF on Windows too.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --no-fail-fast
+      - run: cargo run -q --locked -- --version
+      - name: Live smoke test against herdr's Windows build
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HERDR_SESSION: loopherd-ci
+          LOOPHERD_LIVE: "1"
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP herdr-windows-x86_64.zip
+          $dir = Join-Path $env:RUNNER_TEMP herdr
+          gh release download v0.9.5 -R herdrdev/herdr -p herdr-windows-x86_64.zip -D $env:RUNNER_TEMP
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'd2c6c9c971c43a0bfdde8c692a9a1a7a45c3e4807cd01ae45662b4734fac1cbf') {
+            throw "herdr zip checksum mismatch"
+          }
+          Expand-Archive $zip -DestinationPath $dir
+          $env:PATH = "$dir;$env:PATH"
+          Start-Process -FilePath (Join-Path $dir herdr.exe) -ArgumentList server -WindowStyle Hidden
+          $running = $false
+          for ($i = 0; $i -lt 100 -and -not $running; $i++) {
+            Start-Sleep -Milliseconds 200
+            $running = (herdr status server --json | ConvertFrom-Json).running
+          }
+          if (-not $running) { throw "herdr server did not start" }
+          cargo test --locked --test windows_live -- --nocapture

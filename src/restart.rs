@@ -555,8 +555,14 @@ pub fn schedule_member(
     })
 }
 
+#[cfg(windows)]
+pub fn adopt_claim(_: &Path, _: &str, _: i32) -> Result<Lock> {
+    Err(crate::platform::unsupported("restart --self's claim").into())
+}
+
 /// Takes over the self-restart claim for `name` that `restart --self` passed
 /// down as `fd`, refusing any descriptor that isn't that held lock file.
+#[cfg(unix)]
 pub fn adopt_claim(state: &Path, name: &str, fd: std::os::fd::RawFd) -> Result<Lock> {
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::MetadataExt;
@@ -589,7 +595,7 @@ pub fn take(state: &Path, name: &str, kind: &str) -> Result<Option<Lock>> {
     let dir = state.join("restarts");
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join(format!("{name}.{kind}.lock"));
-    let file = std::fs::File::create(&path).with_context(|| format!("open {}", path.display()))?;
+    let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
     Lock::try_take(file).with_context(|| format!("lock {}", path.display()))
 }
 
@@ -649,7 +655,7 @@ fn wait_for_new_session(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;

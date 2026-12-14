@@ -154,12 +154,8 @@ impl Trust {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
-        let opened = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&file)
-            .with_context(|| format!("open {}", file.display()))?;
+        let opened =
+            crate::lock::open(&file).with_context(|| format!("open {}", file.display()))?;
         Lock::wait(opened, BRIEF).with_context(|| format!("lock {}", file.display()))
     }
 }
@@ -227,7 +223,7 @@ fn write_json(file: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::cell::Cell;
@@ -365,6 +361,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_dir_reached_through_a_symlink_is_keyed_by_its_real_path_until_and_after_removal() {
         let root = tempfile::tempdir().unwrap();
         let real = root.path().join("real");
@@ -387,6 +384,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_symlinked_config_is_written_through_the_link() {
         let root = tempfile::tempdir().unwrap();
         let dotfiles = root.path().join("dotfiles");

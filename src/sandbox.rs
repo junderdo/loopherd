@@ -2,7 +2,6 @@
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -52,6 +51,14 @@ pub enum Sockets {
 
 pub type Probe = fn() -> Result<Sockets, Unavailable>;
 
+/// Why a member has no sandbox on native Windows, and where it would have one.
+pub fn no_windows_sandbox() -> Unavailable {
+    Unavailable {
+        why: "Claude Code has no sandbox on native Windows".into(),
+        fix: "run the herd in WSL2 to sandbox its members".into(),
+    }
+}
+
 /// Older Claude Code prompts where these settings deny, or lets a repo's
 /// settings loosen the sandbox.
 const MIN_CLAUDE: [u64; 3] = [2, 1, 319];
@@ -64,6 +71,9 @@ const MIN_CLAUDE: [u64; 3] = [2, 1, 319];
 /// Claude Code has no way to run its own check short of starting a session,
 /// so this tries what that check needs.
 pub fn probe() -> Result<Sockets, Unavailable> {
+    if cfg!(windows) {
+        return Err(no_windows_sandbox());
+    }
     let version = output_within(
         std::process::Command::new("claude").arg("--version"),
         PROBE_SECS,
@@ -176,7 +186,11 @@ fn socket_filter(filters: impl Iterator<Item = Filter>) -> Sockets {
         return open("no temp dir to try its seccomp filter in".into(), tmp_fix());
     };
     let socket = dir.path().join("probe.sock");
-    let Ok(_listener) = std::os::unix::net::UnixListener::bind(&socket) else {
+    #[cfg(unix)]
+    let bound = std::os::unix::net::UnixListener::bind(&socket);
+    #[cfg(windows)]
+    let bound: std::io::Result<()> = Err(crate::platform::unsupported("a Unix socket"));
+    let Ok(_listener) = bound else {
         return open(
             "no Unix socket to try its seccomp filter on".into(),
             tmp_fix(),
@@ -508,11 +522,19 @@ fn path_walk(dir: &Path) -> Option<Vec<PathBuf>> {
 }
 
 /// Whether a dir anyone may write holds `dir`.
+#[cfg(unix)]
 fn under_world_writable(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     dir.ancestors().any(|d| {
         d.metadata()
             .is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
     })
+}
+
+/// Windows has no mode bits to read; its ACLs are a later check.
+#[cfg(windows)]
+fn under_world_writable(_: &Path) -> bool {
+    false
 }
 
 /// The sandbox dir and lead name a lead's settings file `file` names.
@@ -1392,9 +1414,15 @@ fn os_temp_base(env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
         .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
+#[cfg(unix)]
 fn current_uid() -> u32 {
     // SAFETY: getuid can't fail and touches no memory.
     unsafe { libc::getuid() }
+}
+
+#[cfg(windows)]
+fn current_uid() -> u32 {
+    0
 }
 
 /// A sandboxed Claude Code command gets the resolved root itself as its base.
@@ -1968,15 +1996,10 @@ fn absolute(path: &str, home: &Path) -> Option<PathBuf> {
 
 /// A credentials lead's settings hold its token, so only the human reads them.
 pub fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut open = std::fs::OpenOptions::new();
-    let created = open
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(file)?;
-    created.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    open.write(true).create(true).truncate(true);
+    let created = crate::platform::open_with_mode(&mut open, file, 0o600)?;
+    crate::platform::set_mode(file, 0o600)?;
     std::io::Write::write_all(&mut &created, text.as_bytes())
 }
 
@@ -2212,25 +2235,8 @@ pub fn create_state(paths: &Paths, name: &str) -> Result<()> {
         .into_iter()
         .chain(leads.iter().map(|lead| broker.join(lead)))
     {
-        create_private_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
-    }
-    Ok(())
-}
-
-/// Makes `dir` with mode 0700, as the broker makes its own, and tightens it
-/// to 0700 if it is already our directory: older installs made these 0755.
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
-        Err(e) => return Err(e),
-    }
-    let meta = std::fs::symlink_metadata(dir)?;
-    // SAFETY: geteuid has no preconditions.
-    if meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } {
-        // The umask can strip owner bits from a new folder too.
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        crate::platform::create_private_dir(&dir)
+            .with_context(|| format!("create {}", dir.display()))?;
     }
     Ok(())
 }
@@ -2553,7 +2559,7 @@ pub fn file_rule(file: &Path) -> String {
     format!("Edit(/{})", file.display())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::ledger::Role;
@@ -3740,5 +3746,13 @@ mod tests {
         )
         .unwrap();
         assert!(wsl_interop_in(binfmt.path()));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    #[test]
+    fn the_probe_on_windows_says_there_is_no_sandbox_without_running_claude() {
+        assert_eq!(super::probe(), Err(super::no_windows_sandbox()));
     }
 }

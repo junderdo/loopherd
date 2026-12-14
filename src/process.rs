@@ -1,5 +1,5 @@
-//! Claude processes, read from `/proc`, or `proc_pidinfo` and `sysctl` on
-//! macOS. A hook's `$CLAUDE_PID` names the Claude that fired it; the ledger
+//! Claude processes, read from `/proc`, `proc_pidinfo` and `sysctl` on
+//! macOS, or process handles on Windows. A hook's `$CLAUDE_PID` names the Claude that fired it; the ledger
 //! remembers which one is the member's.
 
 use std::path::{Path, PathBuf};
@@ -12,17 +12,12 @@ pub trait Procs {
     fn exe(&self, pid: u32) -> Option<PathBuf>;
     fn parent(&self, pid: u32) -> Option<u32>;
     /// When `pid` started: clock ticks since boot on Linux, microseconds since
-    /// the epoch on macOS, so only comparable with another start on this machine.
+    /// the epoch on macOS, 100ns ticks since 1601 on Windows, so only
+    /// comparable with another start on this machine. `None` once it has ended.
     fn start(&self, pid: u32) -> Option<u64>;
     fn cmdline(&self, pid: u32) -> Option<Vec<String>>;
     /// `path` as `pid` would open it: relative to its cwd, symlinks followed.
     fn resolve(&self, pid: u32, path: &str) -> Option<PathBuf>;
-    /// The pids holding a flock on `path` through a descriptor open for
-    /// writing, as a watch holds its lock and a read-only probe doesn't;
-    /// `None` where the system doesn't list flock holders.
-    fn flock_writers(&self, _path: &Path) -> Option<Vec<u32>> {
-        None
-    }
 }
 
 pub struct ProcFs;
@@ -47,18 +42,142 @@ impl Procs for ProcFs {
     fn resolve(&self, pid: u32, path: &str) -> Option<PathBuf> {
         std::fs::canonicalize(os::cwd(pid)?.join(path)).ok()
     }
+}
 
-    #[cfg(target_os = "linux")]
-    fn flock_writers(&self, path: &Path) -> Option<Vec<u32>> {
-        let holders = crate::lock::flock_holders(path).unwrap_or_default();
-        let writers = holders.into_iter().filter(|pid| os::writes(*pid, path));
-        Some(writers.collect())
+/// Win32 process handles. An exited process still opens, and still reports
+/// its times, while any handle to it is open, so each lookup first waits on
+/// the handle and reads nothing from a process that has ended.
+#[cfg(windows)]
+mod os {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    };
+
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by this module and is closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// `pid`'s process while it runs, with `access` besides querying and waiting.
+    fn running(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<Handle> {
+        open(pid, access).ok().flatten()
+    }
+
+    /// `pid`'s process, `None` once it has ended, or why it can't be opened.
+    fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> std::io::Result<Option<Handle>> {
+        let rights = access | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+        // SAFETY: OpenProcess takes no pointers; a null return is a failure.
+        let handle = unsafe { OpenProcess(rights, 0, pid) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = Handle(handle);
+        // SAFETY: a zero wait on a handle this function holds open.
+        let runs = unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_TIMEOUT;
+        Ok(runs.then_some(handle))
+    }
+
+    pub fn exe(pid: u32) -> Option<PathBuf> {
+        let handle = running(pid, 0)?;
+        let mut buf = vec![0u16; 32 * 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` UTF-16 units, and the call writes back how many it used.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(handle.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+        };
+        (ok != 0).then(|| OsString::from_wide(&buf[..len as usize]).into())
+    }
+
+    /// `pid`'s parent, unless the parent's pid was reused by a process
+    /// started after `pid`, as Windows doesn't keep a dead parent's pid.
+    pub fn parent(pid: u32) -> Option<u32> {
+        let parent = listed_parent(pid)?;
+        (start(parent)? <= start(pid)?).then_some(parent)
+    }
+
+    fn listed_parent(pid: u32) -> Option<u32> {
+        // SAFETY: CreateToolhelp32Snapshot takes no pointers.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let snapshot = Handle(snapshot);
+        // SAFETY: PROCESSENTRY32W is plain data, valid all zeroes.
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        // SAFETY: `entry` is sized as the walk requires, and `snapshot` is open.
+        let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
+        while more {
+            if entry.th32ProcessID == pid {
+                return Some(entry.th32ParentProcessID);
+            }
+            // SAFETY: as for Process32FirstW.
+            more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+        }
+        None
+    }
+
+    /// When `pid` started, in 100ns ticks since 1601.
+    pub fn start(pid: u32) -> Option<u64> {
+        let handle = running(pid, 0)?;
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: four FILETIMEs for the call to fill, and an open handle.
+        let ok =
+            unsafe { GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user) };
+        (ok != 0)
+            .then(|| u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    }
+
+    /// Another process's command line lives in its memory; not read.
+    pub fn cmdline(_: u32) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Another process's cwd lives in its memory; not read.
+    pub fn cwd(_: u32) -> Option<PathBuf> {
+        None
+    }
+
+    /// Ends `pid` at once: Windows has no signal to ask it to stop.
+    pub fn terminate(pid: u32) -> std::io::Result<()> {
+        let handle = open(pid, PROCESS_TERMINATE)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no process {pid} runs"),
+            )
+        })?;
+        // SAFETY: TerminateProcess on a handle opened with PROCESS_TERMINATE.
+        if unsafe { TerminateProcess(handle.0, 1) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod os {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     pub fn exe(pid: u32) -> Option<PathBuf> {
         std::fs::read_link(format!("/proc/{pid}/exe")).ok()
@@ -83,25 +202,6 @@ mod os {
 
     pub fn cwd(pid: u32) -> Option<PathBuf> {
         Some(PathBuf::from(format!("/proc/{pid}/cwd")))
-    }
-
-    /// `pid` has `path` open for writing.
-    pub fn writes(pid: u32, path: &Path) -> bool {
-        let Ok(target) = std::fs::canonicalize(path) else {
-            return false;
-        };
-        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-            return false;
-        };
-        fds.flatten().any(|fd| {
-            let fdinfo = format!("/proc/{pid}/fdinfo/{}", fd.file_name().to_string_lossy());
-            let flags = std::fs::read_to_string(fdinfo).ok().and_then(|info| {
-                let octal = info.lines().find_map(|l| l.strip_prefix("flags:"))?;
-                i32::from_str_radix(octal.trim(), 8).ok()
-            });
-            std::fs::read_link(fd.path()).is_ok_and(|link| link == target)
-                && flags.is_some_and(|f| f & libc::O_ACCMODE != libc::O_RDONLY)
-        })
     }
 
     /// Field `index` of `/proc/<pid>/stat` counted from the state (0); the command name
@@ -363,7 +463,8 @@ pub fn claim(
     })
 }
 
-/// Sends SIGTERM to `pid`, refusing where [`signalable`] does.
+/// Sends SIGTERM to `pid`, or on Windows ends it at once, refusing where
+/// [`signalable`] does.
 pub fn terminate(pid: u32) -> Result<()> {
     signalable()?;
     kill(pid)
@@ -398,6 +499,12 @@ fn signalable_with(proc: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn kill(pid: u32) -> Result<()> {
+    Ok(os::terminate(pid)?)
+}
+
+#[cfg(unix)]
 fn kill(pid: u32) -> Result<()> {
     let pid = libc::pid_t::try_from(pid)?;
     // SAFETY: kill takes no pointers.
@@ -409,7 +516,10 @@ fn kill(pid: u32) -> Result<()> {
 
 pub fn is_herdr(exe: &Path) -> bool {
     let name = exe.file_name().and_then(|n| n.to_str());
-    name.is_some_and(|n| n.strip_suffix(" (deleted)").unwrap_or(n) == "herdr")
+    name.is_some_and(|n| {
+        let n = n.strip_suffix(" (deleted)").unwrap_or(n);
+        n == "herdr" || (cfg!(windows) && n.eq_ignore_ascii_case("herdr.exe"))
+    })
 }
 
 const CLAUDE_CODE_PACKAGE: &str = "@anthropic-ai/claude-code/";
@@ -417,7 +527,15 @@ const CLAUDE_CODE_PACKAGE: &str = "@anthropic-ai/claude-code/";
 /// A native install runs from `…/claude/versions/`; an npm install is `node`
 /// running the package's `cli.js`, often through npm's `bin/claude` symlink.
 fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
-    if exe.to_string_lossy().contains("/claude/versions/") {
+    let dirs: Vec<_> = exe
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .collect();
+    if dirs
+        .windows(2)
+        .any(|w| w[0].as_os_str() == "claude" && w[1].as_os_str() == "versions")
+    {
         return true;
     }
     let is_node = exe
@@ -449,14 +567,12 @@ mod fake {
 
     use super::*;
 
-    /// pid → (exe, parent, start), pid → cmdline, path → resolved path, and
-    /// lock file → the pids holding it open for writing.
+    /// pid → (exe, parent, start), pid → cmdline, and path → resolved path.
     #[derive(Default)]
     pub struct FakeProcs(
         pub BTreeMap<u32, (PathBuf, u32, u64)>,
         pub BTreeMap<u32, Vec<String>>,
         pub BTreeMap<String, PathBuf>,
-        pub BTreeMap<PathBuf, Vec<u32>>,
     );
 
     /// The shell of [`FakeProcs::pane`].
@@ -523,9 +639,6 @@ mod fake {
         fn resolve(&self, _pid: u32, path: &str) -> Option<PathBuf> {
             self.2.get(path).cloned()
         }
-        fn flock_writers(&self, path: &Path) -> Option<Vec<u32>> {
-            self.3.get(path).cloned()
-        }
     }
 }
 
@@ -533,21 +646,6 @@ mod fake {
 mod tests {
 
     use super::*;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_flock_held_for_writing_names_its_holder_and_a_read_only_one_doesnt() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("watch.lock");
-        std::fs::write(&path, "").unwrap();
-        let read_only = std::fs::File::open(&path).unwrap();
-        let probe = crate::lock::Lock::try_take(read_only).unwrap().unwrap();
-        assert_eq!(ProcFs.flock_writers(&path), Some(vec![]));
-        drop(probe);
-        let writable = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        let _watch = crate::lock::Lock::try_take(writable).unwrap().unwrap();
-        assert_eq!(ProcFs.flock_writers(&path), Some(vec![std::process::id()]));
-    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -567,6 +665,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn terminate_sends_sigterm() {
         use std::os::unix::process::ExitStatusExt;
         let mut child = std::process::Command::new("sleep")
@@ -577,7 +676,73 @@ mod tests {
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
     }
 
+    /// `cmd /c pause`, waiting on a pipe until it is closed or the child ended.
+    #[cfg(windows)]
+    fn paused_child() -> std::process::Child {
+        std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
     #[test]
+    #[cfg(windows)]
+    fn a_running_child_is_read_with_its_parent_exe_and_start() {
+        let mut child = paused_child();
+        let me = std::process::id();
+
+        let (parent, exe, start) = (
+            ProcFs.parent(child.id()),
+            ProcFs.exe(child.id()),
+            ProcFs.start(child.id()),
+        );
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(parent, Some(me));
+        let exe = exe.unwrap();
+        assert!(exe.ends_with("cmd.exe"), "{}", exe.display());
+        assert!(start.unwrap() >= ProcFs.start(me).unwrap());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_ended_child_reads_as_gone_while_its_handle_is_still_open() {
+        let mut child = paused_child();
+
+        terminate(child.id()).unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(ProcFs.start(child.id()), None);
+        assert_eq!(ProcFs.exe(child.id()), None);
+        assert!(terminate(child.id()).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn this_process_reads_its_own_start_exe_and_parent() {
+        let me = std::process::id();
+
+        assert!(ProcFs.start(me).is_some());
+        assert!(ProcFs.exe(me).is_some());
+        assert!(crate::platform::parent_id().is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_native_claude_and_herdr_are_recognised_by_their_windows_paths() {
+        let procs = FakeProcs::default();
+        let claude = Path::new(r"C:\Users\u\.local\share\claude\versions\2.1.316.exe");
+
+        assert!(is_claude(&procs, 1, claude));
+        assert!(is_herdr(Path::new(r"C:\Program Files\herdr\herdr.exe")));
+        assert!(!is_herdr(Path::new(r"C:\tools\herdr-dev.exe")));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn the_real_proc_reads_this_process() {
         let me = std::process::id();
         assert!(ProcFs.start(me).is_some());

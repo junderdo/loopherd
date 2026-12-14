@@ -70,6 +70,7 @@ mod tests {
     ]"#;
 
     #[test]
+    #[cfg(unix)]
     fn claude_off_path_is_run_from_the_native_install_dir() {
         assert_eq!(
             claude(None, Some("/home/u".into())),
@@ -111,6 +112,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_listing_that_answers_in_time_is_read() {
         let held = held_by(
             Command::new("printf").arg(LISTING),

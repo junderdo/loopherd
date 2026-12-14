@@ -3,12 +3,13 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
+
+use crate::platform;
 
 struct Hook {
     event: &'static str,
@@ -103,31 +104,44 @@ pub fn default_settings() -> Result<PathBuf> {
     Ok(claude_dir()?.join("settings.json"))
 }
 
-/// `$CLAUDE_CONFIG_DIR`, defaulting to `~/.claude`.
+/// Claude Code's config dir, as [`crate::dirs::claude`] finds it.
 pub fn claude_dir() -> Result<PathBuf> {
-    Ok(
-        match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-            Some(dir) => PathBuf::from(dir),
-            None => {
-                let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
-                PathBuf::from(home.context("HOME is not set")?).join(".claude")
-            }
-        },
-    )
+    crate::dirs::claude(crate::dirs::env)
+        .with_context(|| format!("{} is not set", crate::dirs::HOME))
 }
 
 /// The hook's shell command. `|| true` because exit 2 blocks: a Stop or
 /// SubagentStop hook keeps Claude from stopping, a PreToolUse hook the tool call, a
 /// UserPromptSubmit hook the prompt, and a missing or old binary must never
-/// do that. tool-hook blocks with JSON instead.
+/// do that. tool-hook blocks with JSON instead. On Windows Git Bash runs it
+/// (see [`hook_entry`]), which takes the exe path with forward slashes.
 pub fn hook_command(exe: &Path, subcommand: &str) -> Result<String> {
     let path = exe
         .to_str()
         .ok_or_else(|| anyhow!("{} is not UTF-8", exe.display()))?;
+    let path = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    };
     Ok(format!(
         "'{}' {subcommand} || true",
         path.replace('\'', r"'\''")
     ))
+}
+
+/// One of loopherd's hooks as the settings hold it, run by bash on Windows
+/// so its `|| true` still holds there.
+fn hook_entry(exe: &Path, hook: &Hook) -> Result<Value> {
+    let mut entry = json!({
+        "type": "command",
+        "command": hook_command(exe, hook.subcommand)?,
+        "timeout": hook.timeout,
+    });
+    if cfg!(windows) {
+        entry["shell"] = "bash".into();
+    }
+    Ok(entry)
 }
 
 /// Adds or updates loopherd's hooks, calling `exe` from each.
@@ -135,11 +149,7 @@ pub fn install(settings: &Path, exe: &Path, now: SystemTime) -> Result<Outcome> 
     edit(settings, now, |root| {
         let hooks = object_at(root, "hooks", "settings")?;
         for hook in &HOOKS {
-            let ours = json!({
-                "type": "command",
-                "command": hook_command(exe, hook.subcommand)?,
-                "timeout": hook.timeout,
-            });
+            let ours = hook_entry(exe, hook)?;
             let groups = array_at(hooks, hook.event)?;
             // Ours under another matcher, or none, moves to the one right group.
             if let Some(matcher) = hook.matcher {
@@ -305,17 +315,24 @@ fn edit(
 
 pub(crate) fn back_up(settings: &Path, bytes: &[u8], now: SystemTime) -> Result<PathBuf> {
     let mut name = settings.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.bak", humantime::format_rfc3339_nanos(now)));
+    let stamp = humantime::format_rfc3339_nanos(now).to_string();
+    // Windows refuses a `:` in a file name.
+    let stamp = if cfg!(windows) {
+        stamp.replace(':', "-")
+    } else {
+        stamp
+    };
+    name.push(format!(".{stamp}.bak"));
     let backup = settings.with_file_name(name);
     // Settings can hold API keys in `env`; the copy keeps the original's mode.
-    let mode = fs::metadata(settings)?.permissions().mode();
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&backup)
-        .with_context(|| format!("back up to {}", backup.display()))?;
-    fs::set_permissions(&backup, fs::Permissions::from_mode(mode))?;
+    let mode = platform::mode_of(settings)?;
+    let mut file = platform::open_with_mode(
+        fs::OpenOptions::new().write(true).create_new(true),
+        &backup,
+        mode,
+    )
+    .with_context(|| format!("back up to {}", backup.display()))?;
+    platform::set_mode(&backup, mode)?;
     file.write_all(bytes)
         .with_context(|| format!("back up to {}", backup.display()))?;
     Ok(backup)
@@ -345,15 +362,18 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     name.push(format!(".{}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
     // Mode set before any byte lands, so a private file is never briefly readable.
-    let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode());
+    let mode = match fs::metadata(path) {
+        Ok(_) => platform::mode_of(path)?,
+        Err(_) => 0o644,
+    };
     let _ = fs::remove_file(&tmp);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)
-        .with_context(|| format!("create {}", tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    let mut file = platform::open_with_mode(
+        fs::OpenOptions::new().write(true).create_new(true),
+        &tmp,
+        mode,
+    )
+    .with_context(|| format!("create {}", tmp.display()))?;
+    platform::set_mode(&tmp, mode)?;
     file.write_all(bytes)
         .with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
@@ -462,7 +482,10 @@ fn our_binary(hook: &Value, subcommand: &str) -> Option<PathBuf> {
         .and_then(|c| c.strip_suffix(&format!(" {subcommand}")))
         .and_then(unquote)
         .map(PathBuf::from)
-        .filter(|path| path.file_name().is_some_and(|n| n == "loopherd"))
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|n| n == "loopherd" || n == "loopherd.exe")
+        })
 }
 
 /// The word a single-quoted shell string spells, `'\''` escapes included.
@@ -485,8 +508,9 @@ fn unquote(quoted: &str) -> Option<String> {
     rest.is_empty().then_some(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     use super::*;
@@ -1041,5 +1065,85 @@ mod tests {
                 .is_symlink()
         );
         assert!(read(&dir.path().join("dotfiles/settings.json"))["hooks"]["Stop"].is_array());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    const EXE: &str = r"C:\Program Files\loop herd\loopherd.exe";
+
+    fn now() -> SystemTime {
+        humantime::parse_rfc3339("2026-11-02T09:00:00Z").unwrap()
+    }
+
+    fn read(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn each_hook_runs_the_exe_by_its_forward_slash_path_under_bash() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+
+        install(&settings, Path::new(EXE), now()).unwrap();
+
+        let root = read(&settings);
+        assert_eq!(
+            root["hooks"]["Stop"],
+            json!([{"hooks": [{
+                "type": "command",
+                "command": "'C:/Program Files/loop herd/loopherd.exe' stop-hook || true",
+                "timeout": 10,
+                "shell": "bash",
+            }]}])
+        );
+        for hook in &HOOKS {
+            let entry = our_hooks(&root, hook.event, hook.matcher)
+                .find(|h| is_ours(h, hook.subcommand))
+                .unwrap_or_else(|| panic!("no {} hook", hook.event));
+            assert_eq!(entry["shell"], "bash", "{}", hook.event);
+        }
+    }
+
+    #[test]
+    fn owner_only_settings_stay_owner_only_and_so_does_their_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        fs::write(&settings, "{}").unwrap();
+        platform::set_mode(&settings, 0o600).unwrap();
+
+        let outcome = install(&settings, Path::new(EXE), now()).unwrap();
+
+        let Outcome::Changed {
+            backup: Some(backup),
+        } = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(
+            backup,
+            dir.path()
+                .join("settings.json.2026-11-02T09-00-00.000000000Z.bak")
+        );
+        assert_eq!(platform::mode_of(&settings).unwrap(), 0o600);
+        assert_eq!(platform::mode_of(&backup).unwrap(), 0o600);
+    }
+
+    #[test]
+    fn installing_again_finds_its_own_hooks_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        install(&settings, Path::new(EXE), now()).unwrap();
+
+        assert_eq!(
+            install(&settings, Path::new(EXE), now()).unwrap(),
+            Outcome::Unchanged
+        );
+        assert_eq!(
+            hooks(&settings).unwrap()[0].binaries,
+            [PathBuf::from("C:/Program Files/loop herd/loopherd.exe")]
+        );
     }
 }

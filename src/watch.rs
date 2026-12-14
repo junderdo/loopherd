@@ -4,8 +4,8 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -302,16 +302,11 @@ pub fn watch(
             .collect();
         let (members, own, led_members) = in_scope(read.view, req, &reader)?;
         let names: Vec<String> = members.iter().map(|m| m.name.clone()).collect();
-        // The human is in an attended member's pane: only its `gone` wakes the watch.
+        // The human is in an attended member's pane: only its `gone` and `done` wake the watch.
         let attended: HashSet<&str> = members
             .iter()
             .filter(|m| m.attended)
             .map(|m| m.name.as_str())
-            .collect();
-        let reported: Vec<String> = names
-            .iter()
-            .filter(|n| !attended.contains(n.as_str()))
-            .cloned()
             .collect();
         let mut lines = vec![];
         let mut waiting = vec![];
@@ -385,17 +380,20 @@ pub fn watch(
             (wakes, wakes_read) = mailboxes.unread_wakes(&names)?;
             pending.push(wakes_read);
         }
-        if !reported.is_empty() {
-            let (read, reports_read) = mailboxes.peek_reports(
+        if !names.is_empty() {
+            let (mut read, reports_read) = mailboxes.peek_reports(
                 ledger,
                 &Filter {
-                    names: &reported,
+                    names: &names,
                     herd: None,
                     all: false,
                     since: None,
                     tail: None,
                 },
             )?;
+            read.retain(|name, entry| {
+                !attended.contains(name) || matches!(entry.body, Body::Done { .. })
+            });
             for w in read.warnings.iter().filter(|w| !warned.contains(*w)) {
                 warn(&format!("warning: {w}"));
             }
@@ -1778,8 +1776,8 @@ fn lead_watch_running(dir: &Path, lead: &str) -> Result<bool> {
     Ok(free.is_none())
 }
 
-/// Holds the reader's lock in `dir`, with this process's PID in it, or
-/// fails naming the lock and its holder while another watch has it.
+/// Holds the reader's lock in `dir`, which records this process, or fails
+/// naming the lock and its holder while another watch has it.
 fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
     // A liveness lock, held for the watch's life, so it stays host-local (D221).
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -1787,26 +1785,13 @@ fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
         Reader::Shepherd => dir.join("watch.lock"),
         Reader::Lead { name, .. } => lead_lock_path(dir, name),
     };
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let Some(mut lock) =
-        Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?
+    let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+    let Some(lock) = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?
     else {
-        let holder = fs::read_to_string(&path).unwrap_or_default();
-        let holder = match holder.trim() {
-            "" => String::new(),
-            pid => format!(" (pid {pid})"),
-        };
+        let holder =
+            crate::lock::live_holder(&path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
         bail!("another watch{holder} holds {}", path.display());
     };
-    lock.set_len(0)
-        .and_then(|()| writeln!(lock, "{}", std::process::id()))
-        .with_context(|| format!("write {}", path.display()))?;
     Ok(lock)
 }
 
@@ -1973,7 +1958,7 @@ fn own_questions(
         .collect())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::authority::MemShepherd;
@@ -6608,6 +6593,18 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_over_other_herds_reports_no_down_lead_outside_them() {
+        let (mut world, notifier, _) = guarded("", vec![]);
+        let prs = ["prs".to_string()];
+        assert_eq!(world.shepherd_polls_over(&prs, &notifier, &DOWN), None);
+        assert!(notifier.sent().is_empty(), "{:?}", notifier.sent());
+        assert_eq!(
+            world.shepherd_polls(&notifier, &DOWN).unwrap(),
+            ["lead-cards no broker"]
+        );
+    }
+
+    #[test]
     fn a_broker_back_then_down_again_wakes_the_shepherd_again() {
         let (mut world, notifier, _) = guarded("", vec![]);
         assert_eq!(
@@ -6812,6 +6809,48 @@ mod tests {
             self.touch("tasks", "2\n");
             self
         }
+    }
+
+    #[test]
+    fn a_leads_watch_prints_an_attended_members_done_and_nothing_else_it_reports() {
+        let world = Checked::new().attended(true);
+        let dir = world.config.path().join("reports");
+        send(&world.ledger, &dir, "lh-1", Kind::Question, "which DB?");
+        send(
+            &world.ledger,
+            &dir,
+            "lh-1",
+            Kind::Done,
+            "PR https://x/pull/7",
+        );
+
+        assert_eq!(
+            world.once("w9:p0").unwrap(),
+            [
+                "lh-1 done 2026-11-01 09:00 UTC PR https://x/pull/7",
+                "lh-2 claimable"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_shepherd_prints_an_unled_herds_attended_members_done() {
+        let world = Checked::new().attended(false);
+        let dir = world.config.path().join("reports");
+        send(&world.ledger, &dir, "lh-1", Kind::Note, "claimed");
+        send(
+            &world.ledger,
+            &dir,
+            "lh-1",
+            Kind::Done,
+            "PR https://x/pull/7",
+        );
+
+        assert_eq!(
+            world.shepherd().unwrap(),
+            ["lh-1 done 2026-11-01 09:00 UTC PR https://x/pull/7"]
+        );
+        assert_eq!(world.shepherd(), None, "printed it twice");
     }
 
     #[test]

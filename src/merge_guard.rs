@@ -168,12 +168,8 @@ fn same_key(listed: &str, public: &str) -> bool {
 }
 
 fn make_key(key: &Path, herd: &str, slug: &str) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     let dir = key.parent().context("credentials dir")?;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
+    crate::platform::create_private_dir_all(dir)
         .with_context(|| format!("create {}", dir.display()))?;
     let comment = format!("loopherd lead-{herd} {slug}");
     let made = Command::new("ssh-keygen")

@@ -93,7 +93,7 @@ fn started_within(mailboxes: &Mailboxes, lead: &str, budget: Duration) -> Option
             break;
         }
     }
-    // A timed-out wait reads all of /proc/locks for its holder, so the rest only try the lock.
+    // Past the deadline the rest only try the lock, naming no holder.
     let mut still_held = 0;
     for pane in panes {
         match mailboxes.marks().try_hold("", &kind(pane)) {
@@ -174,7 +174,7 @@ fn hold(mailboxes: &Mailboxes, pane: &str) -> Result<Held> {
     mailboxes.marks().hold("", &kind(pane), LOCK_TIMEOUT)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::{Path, PathBuf};
 
@@ -644,6 +644,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn plant_fifo(path: &Path) {
         let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         // SAFETY: mkfifo on a path this test owns.
@@ -659,6 +660,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_fifo_planted_at_a_mark_doesn_t_block_the_wait_or_hide_it() {
         let dir = tempfile::tempdir().unwrap();
         plant_fifo(&mark_path(dir.path(), "p-fifo"));
@@ -676,6 +678,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_fifo_planted_at_a_mark_doesn_t_block_a_start() {
         let dir = tempfile::tempdir().unwrap();
         plant_fifo(&mark_path(dir.path(), "p-fifo"));
@@ -689,6 +692,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_fifo_planted_at_the_prompted_pane_s_mark_is_refused_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         plant_fifo(&mark_path(dir.path(), "p-lead"));

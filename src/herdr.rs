@@ -1,7 +1,6 @@
 //! herdr, reached only through the [`Herdr`] trait.
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -210,7 +209,9 @@ pub trait Herdr {
     /// The plugin `id` in the reached herdr's registry; `None` when neither
     /// installed nor linked. Gives up after `timeout`.
     fn plugin(&self, id: &str, timeout: Duration) -> Result<Option<Plugin>>;
-    /// The socket of the herdr these calls reach; `None` when herdr can't say.
+    /// The socket of the herdr these calls reach: the one herdr reports.
+    /// When herdr can't be asked, `$HERDR_SOCKET_PATH`, and on Windows where
+    /// herdr would put it; `None` when that leaves nothing.
     fn socket(&self) -> Option<PathBuf>;
     /// The server as `herdr status server` reports it, giving up after `timeout`.
     fn server(&self, timeout: Duration) -> Result<Server>;
@@ -517,19 +518,12 @@ impl CliHerdr {
     /// moving to a neighbor.
     fn focus_pane(&self, pane: &str) -> Result<()> {
         let socket = self.socket().context("herdr named no socket")?;
-        let mut stream = UnixStream::connect(&socket)
-            .with_context(|| format!("connect to {}", socket.display()))?;
-        stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
         let request = serde_json::json!({
             "id": "loopherd",
             "method": "pane.focus",
             "params": {"pane_id": pane},
         });
-        writeln!(stream, "{request}").context("send pane.focus")?;
-        let mut line = String::new();
-        BufReader::new(&stream)
-            .read_line(&mut line)
-            .context("read the pane.focus reply")?;
+        let (line, _) = events::call(&socket, &request, SOCKET_TIMEOUT)?;
         let reply: Value =
             serde_json::from_str(&line).with_context(|| MalformedReply("pane.focus".into()))?;
         match reply["error"]["code"].as_str() {
@@ -1216,14 +1210,15 @@ impl Herdr for CliHerdr {
     }
 
     fn socket(&self) -> Option<PathBuf> {
-        socket_from_env().or_else(|| {
-            let out = self
-                .command(&["status", "server", "--json"])
-                .output()
-                .ok()?;
-            let status: Value = serde_json::from_slice(&out.stdout).ok()?;
-            status["socket"].as_str().map(PathBuf::from)
-        })
+        socket_from_env().or_else(
+            || match self.command(&["status", "server", "--json"]).output() {
+                Ok(out) if out.status.success() => {
+                    let status: Value = serde_json::from_slice(&out.stdout).ok()?;
+                    status["socket"].as_str().map(PathBuf::from)
+                }
+                _ => unasked_socket(|name| std::env::var_os(name)),
+            },
+        )
     }
 
     fn server(&self, timeout: Duration) -> Result<Server> {
@@ -1238,7 +1233,7 @@ impl Herdr for CliHerdr {
             Err(e) => return Err(e.context("run herdr status server --json")),
             Ok(None) => {
                 return Ok(Server::NoAnswer {
-                    socket: socket_from_env(),
+                    socket: unasked_socket(|name| std::env::var_os(name)),
                 });
             }
             Ok(Some(out)) => out,
@@ -1265,6 +1260,40 @@ impl Herdr for CliHerdr {
     }
 }
 
+/// The socket when herdr can't be asked. Only Windows, where herdr names no
+/// socket in a pane's environment, guesses one: on Unix a guessed default could
+/// match a record's socket and pass for a herdr that may well be running.
+fn unasked_socket(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    match cfg!(windows) {
+        true => herdr_socket(var),
+        false => var("HERDR_SOCKET_PATH")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    }
+}
+
+/// The socket herdr itself would pick:
+/// `$HERDR_SOCKET_PATH`, then `$HERDR_SESSION`'s, then the default, under
+/// `$XDG_CONFIG_HOME`, else `%APPDATA%` on Windows and `~/.config` elsewhere.
+/// On Windows the path names a marker file, which says nothing about whether
+/// the server is up: only connecting does.
+fn herdr_socket(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let var = |name: &str| var(name).filter(|v| !v.is_empty());
+    if let Some(socket) = var("HERDR_SOCKET_PATH") {
+        return Some(socket.into());
+    }
+    let config = match var("XDG_CONFIG_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None if cfg!(windows) => PathBuf::from(var("APPDATA")?),
+        None => PathBuf::from(var("HOME")?).join(".config"),
+    }
+    .join("herdr");
+    Some(match var("HERDR_SESSION") {
+        Some(session) => config.join("sessions").join(session).join("herdr.sock"),
+        None => config.join("herdr.sock"),
+    })
+}
+
 /// `$HERDR_SOCKET_PATH`, which herdr sets in its panes.
 pub fn socket_from_env() -> Option<PathBuf> {
     std::env::var_os("HERDR_SOCKET_PATH")
@@ -1276,6 +1305,72 @@ pub fn socket_from_env() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use fake::FakeHerdr;
+
+    fn socket_with(vars: &[(&str, &str)]) -> Option<PathBuf> {
+        herdr_socket(|name| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| OsString::from(v))
+        })
+    }
+
+    #[test]
+    fn herdr_socket_is_found_in_herdrs_order() {
+        let home = if cfg!(windows) { "APPDATA" } else { "HOME" };
+        let config = if cfg!(windows) {
+            PathBuf::from("/home/me/AppData/Roaming/herdr")
+        } else {
+            PathBuf::from("/home/me/.config/herdr")
+        };
+        let root = if cfg!(windows) {
+            "/home/me/AppData/Roaming"
+        } else {
+            "/home/me"
+        };
+        let all = [
+            ("HERDR_SOCKET_PATH", "/run/env.sock"),
+            ("HERDR_SESSION", "dev"),
+            (home, root),
+        ];
+        assert_eq!(socket_with(&all), Some("/run/env.sock".into()));
+        assert_eq!(
+            socket_with(&all[1..]),
+            Some(config.join("sessions").join("dev").join("herdr.sock"))
+        );
+        assert_eq!(
+            socket_with(&[("HERDR_SOCKET_PATH", ""), (home, root)]),
+            Some(config.join("herdr.sock"))
+        );
+        assert_eq!(
+            socket_with(&[("XDG_CONFIG_HOME", "/xdg"), (home, root)]),
+            Some(PathBuf::from("/xdg/herdr/herdr.sock"))
+        );
+        assert_eq!(socket_with(&[]), None);
+    }
+
+    #[test]
+    fn an_unasked_herdr_s_socket_is_guessed_only_on_windows() {
+        let home = if cfg!(windows) { "APPDATA" } else { "HOME" };
+        let unasked = |vars: &[(&str, &str)]| {
+            unasked_socket(|name| {
+                vars.iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| OsString::from(v))
+            })
+        };
+        let session = [("HERDR_SESSION", "dev"), (home, "/home/me")];
+        let guessed = socket_with(&session);
+        assert!(guessed.is_some());
+        match cfg!(windows) {
+            true => assert_eq!(unasked(&session), guessed),
+            false => assert_eq!(unasked(&session), None),
+        }
+        assert_eq!(unasked(&[(home, "/home/me")]).is_some(), cfg!(windows));
+        assert_eq!(
+            unasked(&[("HERDR_SOCKET_PATH", "/run/env.sock"), (home, "/home/me")]),
+            Some(PathBuf::from("/run/env.sock"))
+        );
+    }
 
     #[test]
     fn a_split_shrinks_the_new_pane_from_half_by_growing_its_target_toward_it() {

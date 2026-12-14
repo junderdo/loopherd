@@ -216,7 +216,11 @@ fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str) -> Result<()> {
     if ours == theirs || !is_ancestor(repo, &ours, &theirs)? {
         return Ok(());
     }
-    let merge = [&NO_HOOKS[..], &["merge", "--quiet", "--ff-only", &theirs]].concat();
+    let merge = [
+        &no_hooks()?[..],
+        &["merge", "--quiet", "--ff-only", &theirs],
+    ]
+    .concat();
     if let Err(e) = git_at(repo, path, &merge) {
         return leave(format!("{e:#}"));
     }
@@ -277,7 +281,7 @@ fn catch_up_clone(
         &["merge", "--quiet", "--ff-only", &theirs],
     ];
     for step in steps {
-        let args = [&NO_HOOKS[..], &["-c", "core.fsmonitor=false"], step].concat();
+        let args = [&no_hooks()?[..], &["-c", "core.fsmonitor=false"], step].concat();
         if let Err(e) = clone_git(path, &args) {
             return leave(format!("{e:#}"));
         }
@@ -753,7 +757,7 @@ pub fn plan_clear(
     let unpushed = heads.iter().any(|h| !has_commit(repo, h));
     let in_base = match unpushed {
         true => InBase::Not,
-        false => all_in(repo, &heads, &base)?,
+        false => all_in(repo, &[], &heads, &base)?,
     };
     let ahead = match in_base {
         InBase::All => 0,
@@ -813,7 +817,7 @@ fn remote_branch_head(repo: &Path, branch: &str) -> Result<Option<String>> {
 fn unmerged(repo: &Path, branch: &str, head: &str) -> Result<Option<String>> {
     fetch(repo)?;
     let base = default_branch(repo)?;
-    Ok(match all_in(repo, &[head], &base)? {
+    Ok(match all_in(repo, &[], &[head], &base)? {
         InBase::All => None,
         InBase::Not => Some(format!("{branch}'s changes aren't all in {base}")),
         InBase::Unknown(why) => Some(format!(
@@ -833,17 +837,17 @@ enum InBase {
 
 /// Whether every change each of `heads` makes is already in `base`: the head
 /// is an ancestor of it, or merging it into `base` leaves `base`'s tree, as
-/// after a squash merge.
-fn all_in(repo: &Path, heads: &[&str], base: &str) -> Result<InBase> {
+/// after a squash merge. git also reads commits from `objects`, clones' object dirs.
+fn all_in(repo: &Path, objects: &[PathBuf], heads: &[&str], base: &str) -> Result<InBase> {
     let base_tree = git(repo, &["rev-parse", &format!("{base}^{{tree}}")])?;
     for head in heads {
-        if is_ancestor(repo, head, base)? {
-            continue;
-        }
-        let Some(fork) = merge_base(repo, base, head)? else {
+        let Some(fork) = merge_base(repo, objects, base, head)? else {
             return Ok(InBase::Not);
         };
-        let out = git_command(repo, repo)?
+        if fork == git_seeing(repo, objects, &["rev-parse", head])?.trim() {
+            continue;
+        }
+        let out = git_seeing_command(repo, objects)?
             .args([
                 "-c",
                 "merge.renormalize=false",
@@ -872,15 +876,15 @@ fn all_in(repo: &Path, heads: &[&str], base: &str) -> Result<InBase> {
                 )));
             }
         }
-        if !driven_paths_match(repo, &fork, base, head)? {
+        if !driven_paths_match(repo, objects, &fork, base, head)? {
             return Ok(InBase::Not);
         }
     }
     Ok(InBase::All)
 }
 
-fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
-    let out = git_command(repo, repo)?
+fn merge_base(repo: &Path, objects: &[PathBuf], a: &str, b: &str) -> Result<Option<String>> {
+    let out = git_seeing_command(repo, objects)?
         .args(["merge-base", a, b])
         .output()
         .context("run git")?;
@@ -898,9 +902,16 @@ fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
 /// deleting such a path, that a merge driver may merge is the same in `base`
 /// and `head`: a driver such as "keep ours" can drop the head's side, even
 /// across a rename, and still yield `base`'s tree.
-fn driven_paths_match(repo: &Path, fork: &str, base: &str, head: &str) -> Result<bool> {
-    let changed = git(
+fn driven_paths_match(
+    repo: &Path,
+    objects: &[PathBuf],
+    fork: &str,
+    base: &str,
+    head: &str,
+) -> Result<bool> {
+    let changed = git_seeing(
         repo,
+        objects,
         &["diff", "--name-only", "-z", "--no-renames", fork, head],
     )?;
     let mut paths: BTreeSet<&str> = changed.split('\0').filter(|p| !p.is_empty()).collect();
@@ -951,8 +962,9 @@ fn driven_paths_match(repo: &Path, fork: &str, base: &str, head: &str) -> Result
     if driven.is_empty() {
         return Ok(true);
     }
-    let differing = git(
+    let differing = git_seeing(
         repo,
+        objects,
         &["diff", "--name-only", "-z", "--no-renames", base, head],
     )?;
     let differing: BTreeSet<&str> = differing.split('\0').collect();
@@ -1037,12 +1049,8 @@ impl Borrowed {
             .env("GIT_DIR", self.dir.path())
             .env("GIT_WORK_TREE", &self.clone)
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-            ])
+            .args(["-c", "core.fsmonitor=false"])
+            .args(no_hooks()?)
             .args(NO_SUBMODULES)
             .args(args);
         output(command, args)
@@ -1099,12 +1107,18 @@ impl Borrowed {
         fetch(repo)?;
         let base = default_branch(repo)?;
         for (branch, head) in branches {
-            // The main checkout has every pushed commit once fetched.
-            if !has_commit(repo, &head) {
-                return Ok(Some(format!("{branch} has commits not pushed to origin")));
-            }
-            match all_in(repo, &[&head], &base)? {
+            // The main checkout has every commit still on origin once fetched;
+            // one it lacks may be a squash-merged branch origin has since deleted.
+            let pushed = has_commit(repo, &head);
+            let objects = match pushed {
+                true => vec![],
+                false => vec![std::path::absolute(self.clone.join(".git/objects"))?],
+            };
+            match all_in(repo, &objects, &[&head], &base)? {
                 InBase::All => {}
+                InBase::Not if !pushed => {
+                    return Ok(Some(format!("{branch} has commits not pushed to origin")));
+                }
                 InBase::Not => {
                     return Ok(Some(format!("{branch}'s changes aren't all in {base}")));
                 }
@@ -1507,7 +1521,34 @@ fn sparse_cone<'a>(
 }
 
 /// Turns off the hooks in the shared `.git`, which a lead can write.
-const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+fn no_hooks() -> Result<[&'static str; 2]> {
+    Ok(["-c", hooks_path_off()?])
+}
+
+#[cfg(unix)]
+fn hooks_path_off() -> Result<&'static str> {
+    Ok("core.hooksPath=/dev/null")
+}
+
+/// Windows has no `/dev/null` for git to read as a folder, so hooks are
+/// looked for in an empty one under the temp dir instead.
+#[cfg(windows)]
+fn hooks_path_off() -> Result<&'static str> {
+    static SETTING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(setting) = SETTING.get() {
+        return Ok(setting);
+    }
+    let dir = std::env::temp_dir().join("loopherd-no-hooks");
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let listed = std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))?;
+    if listed.count() > 0 {
+        bail!(
+            "{} holds files, which git would run as hooks; empty it",
+            dir.display()
+        );
+    }
+    Ok(SETTING.get_or_init(|| format!("core.hooksPath={}", dir.display())))
+}
 
 /// Keeps git out of a member's submodules, whose config the member writes. A
 /// status still needs `--ignore-submodules=all`: `.gitmodules` can override
@@ -1525,7 +1566,7 @@ const NO_SUBMODULES: [&str; 6] = [
 /// branches origin lists; `None` when it names no commit there. Prunes no
 /// ref, so a branch gone from origin keeps its tracking ref.
 pub fn pushed_commit(repo: &Path, rev: &str) -> Result<Option<String>> {
-    let fetch = [&NO_HOOKS[..], &["fetch", "--quiet", "origin"]].concat();
+    let fetch = [&no_hooks()?[..], &["fetch", "--quiet", "origin"]].concat();
     match remote_git(repo, &fetch) {
         Err(e) if lost_ref_lock_race(&e) => remote_git(repo, &fetch)?,
         result => result?,
@@ -1640,7 +1681,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
         let add = [
             "worktree", "add", "--quiet", "--detach", path_str, &base_sha,
         ];
-        git(repo, &[&NO_HOOKS[..], &add].concat())?;
+        git(repo, &[&no_hooks()?[..], &add].concat())?;
     } else if let Some(branch) = checked_out_branch(repo, &path)? {
         bail!(
             "refused: {} has branch {branch} checked out, so it isn't a gate's",
@@ -1649,7 +1690,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
     }
     // Gates run one at a time per lead, so a lock left here is a dead broker's.
     let _ = std::fs::remove_file(git_dir(&path)?.join("index.lock"));
-    let in_worktree = |args: &[&str]| git_at(repo, &path, &[&NO_HOOKS[..], args].concat());
+    let in_worktree = |args: &[&str]| git_at(repo, &path, &[&no_hooks()?[..], args].concat());
     in_worktree(&["reset", "--quiet", "--hard"])?;
     // Cleaned again after the checkout and the merge: a file the old
     // checkout ignored is untracked, not ignored, once the new one doesn't.
@@ -2266,13 +2307,18 @@ pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String> {
 /// [`git`] that can also read the commits in each of `objects`, a clone's
 /// object dir, without running git in the clone.
 fn git_seeing(repo: &Path, objects: &[PathBuf], args: &[&str]) -> Result<String> {
+    let mut command = git_seeing_command(repo, objects)?;
+    command.args(args);
+    output(command, args)
+}
+
+fn git_seeing_command(repo: &Path, objects: &[PathBuf]) -> Result<Command> {
     let mut command = git_command(repo, repo)?;
     if !objects.is_empty() {
         let joined = std::env::join_paths(objects).context("a clone's path holds a ':'")?;
         command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", joined);
     }
-    command.args(args);
-    output(command, args)
+    Ok(command)
 }
 
 fn git_at(repo: &Path, dir: &Path, args: &[&str]) -> Result<String> {
@@ -2375,6 +2421,7 @@ pub mod testing {
 
     /// Routes the origin of [`repo_with_origin`] through a script that logs a
     /// line per call, returning a function that counts those calls.
+    #[cfg(unix)]
     pub fn count_origin_calls(root: &Path, repo: &Path) -> impl Fn() -> usize + use<> {
         let log = root.join("origin-calls");
         let script = root.join("origin-logging");
@@ -2558,7 +2605,7 @@ pub mod testing {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::Instant;
 
@@ -2722,6 +2769,38 @@ mod tests {
     }
 
     #[test]
+    fn a_squash_merged_clone_whose_remote_branch_was_deleted_unfetched_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        commit_file(&wt, "f", "one\n");
+        push_head(&wt, "feat/x");
+        land_on_origin(root.path(), "feat/x", "--squash");
+        git_in(&wt, &["push", "--quiet", "origin", "--delete", "feat/x"]);
+
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_clone_whose_commit_is_on_no_branch_of_origin_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        commit_file(&wt, "f", "one\n");
+        push_head(&wt, "feat/x");
+        land_on_origin(root.path(), "feat/x", "--squash");
+        git_in(&wt, &["push", "--quiet", "origin", "--delete", "feat/x"]);
+        commit_file(&wt, "g", "two\n");
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x has commits not pushed to origin".into())
+        );
+        assert!(wt.exists());
+    }
+
+    #[test]
     fn a_clone_with_an_unpushed_commit_is_kept() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -2790,7 +2869,7 @@ mod tests {
         let repo = repo_with_origin(root.path());
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
         git_in(&wt, &["checkout", "--quiet", "--detach"]);
-        commit(&wt, "detached work no branch holds");
+        commit_file(&wt, "detached", "work no branch holds\n");
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
@@ -2805,7 +2884,20 @@ mod tests {
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
         git_in(&wt, &["checkout", "--quiet", "--detach"]);
         commit(&wt, "tagged");
-        git_in(&wt, &["tag", "-a", "-m", "mine", "v1"]);
+        git_in(
+            &wt,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "tag",
+                "-a",
+                "-m",
+                "mine",
+                "v1",
+            ],
+        );
         git_in(&wt, &["checkout", "--quiet", "feat/x"]);
 
         assert_eq!(
@@ -5513,5 +5605,39 @@ mod tests {
             refused.contains("refused: origin's feature/existing is at"),
             "{refused}"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::testing::git;
+    use super::*;
+
+    #[test]
+    fn hooks_are_off_through_an_empty_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "--quiet"]).unwrap();
+        std::fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "x",
+        ];
+        assert!(
+            git(repo, &commit).is_err(),
+            "the hook runs without no_hooks"
+        );
+
+        git(repo, &[&no_hooks().unwrap()[..], &commit].concat()).unwrap();
+
+        let setting = no_hooks().unwrap()[1];
+        let folder = Path::new(setting.strip_prefix("core.hooksPath=").unwrap());
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
     }
 }

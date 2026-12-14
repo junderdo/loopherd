@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write};
 use std::num::NonZeroUsize;
-use std::os::unix::fs::{FileExt, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::lock::Lock;
+use crate::platform::open_with_mode;
 use crate::usage::Usage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -357,12 +357,9 @@ impl Marks<'_> {
     pub fn create_new(&self, member: &str, kind: &str) -> Result<bool> {
         self.create_dir()?;
         let path = self.path(member, kind);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(MARK_MODE)
-            .open(&path)
-        {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        match open_with_mode(&mut options, &path, MARK_MODE) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
@@ -490,14 +487,13 @@ impl Marks<'_> {
     pub fn add_lines(&self, member: &str, kind: &str, lines: &[String]) -> Result<usize> {
         self.create_dir()?;
         let path = self.path(member, kind);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(MARK_MODE)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
-        let mut held = Lock::wait(file, crate::lock::BRIEF)
+        let file = open_with_mode(
+            OpenOptions::new().create(true).read(true).append(true),
+            &path,
+            MARK_MODE,
+        )
+        .with_context(|| format!("open {}", path.display()))?;
+        let mut held = Lock::wait_keeping_contents(file, &path, crate::lock::BRIEF)
             .with_context(|| format!("lock {}", path.display()))?;
         let mut text = String::new();
         held.read_to_string(&mut text)
@@ -562,11 +558,16 @@ impl Held {
 /// Every mark, lock and staging file is made owner-only, whichever call makes it.
 const MARK_MODE: u32 = 0o600;
 
-/// Opens or creates `path` to write, refusing what [`open_plain`] refuses.
+/// Opens or creates `path` to write, and to read a lock's holder from, refusing
+/// what [`open_plain`] refuses.
 fn open_regular(path: &Path) -> Result<fs::File> {
     open_plain(
         path,
-        OpenOptions::new().write(true).create(true).truncate(false),
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
     )
 }
 
@@ -587,10 +588,33 @@ fn read_regular(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+/// Opens `path` with `options`, refusing a symlink or junction, a hard link or
+/// anything else but a plain file.
+#[cfg(windows)]
+fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let file = open_with_mode(
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
+        path,
+        MARK_MODE,
+    )
+    .with_context(|| format!("open {}", path.display()))?;
+    let plain = file
+        .metadata()
+        .map(|meta| meta.is_file())
+        .and_then(|is_file| Ok(is_file && crate::platform::file_id(&file)?.links == 1));
+    if !plain.with_context(|| format!("stat {}", path.display()))? {
+        bail!("{} isn't a plain file", path.display());
+    }
+    Ok(file)
+}
+
 /// Opens `path` with `options`, refusing a symlink, a FIFO, a hard link or
 /// anything else but a plain file, without blocking on a FIFO.
+#[cfg(unix)]
 fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = options
         .mode(MARK_MODE)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -605,6 +629,33 @@ fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
     Ok(file)
 }
 
+#[cfg(windows)]
+fn stamp(path: &Path) -> Result<Option<Stamp>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    // Access 0 reads metadata only, so no writer's sharing mode refuses it.
+    let opened = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+    };
+    let stat = || format!("stat {}", path.display());
+    Ok(Some(Stamp {
+        inode: crate::platform::file_id(&file).with_context(stat)?.index,
+        modified: file
+            .metadata()
+            .and_then(|m| m.modified())
+            .with_context(stat)?,
+    }))
+}
+
+#[cfg(unix)]
 fn stamp(path: &Path) -> Result<Option<Stamp>> {
     use std::os::unix::fs::MetadataExt;
     match fs::metadata(path) {
@@ -743,7 +794,8 @@ fn lock_mailbox(path: &Path) -> Result<Lock> {
         .append(true)
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
-    Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+    Lock::wait_keeping_contents(file, path, crate::lock::BRIEF)
+        .with_context(|| format!("lock {}", path.display()))
 }
 
 /// True for an empty file too.
@@ -753,7 +805,7 @@ fn ends_in_newline(file: &mut fs::File) -> std::io::Result<bool> {
         return Ok(true);
     }
     let mut last = [0];
-    file.read_exact_at(&mut last, len - 1)?;
+    crate::platform::read_exact_at(file, &mut last, len - 1)?;
     Ok(last[0] == b'\n')
 }
 
@@ -810,6 +862,16 @@ pub struct Read {
     pub warnings: Vec<String>,
     /// The entries behind `lines`, each with its member's name.
     pub entries: Vec<(String, Entry)>,
+}
+
+impl Read {
+    /// Keeps only the entries `keep` passes, and their lines.
+    pub fn retain(&mut self, keep: impl Fn(&str, &Entry) -> bool) {
+        self.entries.retain(|(name, entry)| keep(name, entry));
+        self.lines = (self.entries.iter())
+            .flat_map(|(name, entry)| render(name, entry))
+            .collect();
+    }
 }
 
 pub struct Filter<'a> {
@@ -1445,12 +1507,7 @@ impl Cursor {
     /// Held across load and save, so concurrent readers never move it back.
     fn lock(self, dir: &Path) -> Result<Lock> {
         let path = dir.join(format!("{}.lock", self.file()));
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
+        let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
         Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
     }
 
@@ -1481,6 +1538,31 @@ impl Offsets {
 }
 
 #[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn a_marks_stamp_holds_while_it_is_unchanged_and_moves_when_it_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let marks = mailboxes.marks();
+        marks.write("lh-1", "merges", "one").unwrap();
+
+        let first = marks.stamp("lh-1", "merges").unwrap();
+        let again = marks.stamp("lh-1", "merges").unwrap();
+        marks.write("lh-1", "merges", "one").unwrap();
+        let rewritten = marks.stamp("lh-1", "merges").unwrap();
+        marks.remove("lh-1", "merges").unwrap();
+        let removed = marks.stamp("lh-1", "merges").unwrap();
+
+        assert!(first.is_some());
+        assert_eq!(again, first);
+        assert_ne!(rewritten, first);
+        assert_eq!(removed, None);
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::ledger::{AgentRecord, MemLedger};
@@ -2560,6 +2642,7 @@ mod tests {
             names,
             [
                 "lh-1.added",
+                "lh-1.added.holder.lock",
                 "lh-1.appended",
                 "lh-1.created",
                 "lh-1.touched",

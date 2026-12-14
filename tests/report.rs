@@ -176,8 +176,10 @@ fn a_stray_pane_is_refused_and_nothing_is_written() {
 fn concurrent_reports_from_two_processes_do_not_interleave() {
     let state = tempfile::tempdir().unwrap();
     write_ledger(state.path());
-    // Large bodies, so an unsynchronised writer would split them across writes.
-    let bodies: Vec<String> = ["a", "b"].iter().map(|c| c.repeat(100 * 1024)).collect();
+    // Large bodies, so an unsynchronised writer would split them across
+    // writes; Windows caps a command line at 32K characters.
+    let size = if cfg!(windows) { 30 * 1000 } else { 100 * 1024 };
+    let bodies: Vec<String> = ["a", "b"].iter().map(|c| c.repeat(size)).collect();
 
     let children: Vec<_> = (0..8)
         .flat_map(|_| bodies.iter())
@@ -411,8 +413,8 @@ fn past_its_limit_the_stop_hook_prints_one_block_decision_and_files_nothing() {
     )
     .unwrap();
     let input = format!(
-        r#"{{"hook_event_name":"Stop","session_id":"s1","transcript_path":"{}","background_tasks":[],"session_crons":[]}}"#,
-        transcript.display()
+        r#"{{"hook_event_name":"Stop","session_id":"s1","transcript_path":{},"background_tasks":[],"session_crons":[]}}"#,
+        serde_json::to_string(&transcript).unwrap()
     );
     let hook = || {
         let mut cmd = loopherd_in(state.path(), Some(("w1:p2", SOCKET)), &["stop-hook"]);
@@ -429,7 +431,7 @@ fn past_its_limit_the_stop_hook_prints_one_block_decision_and_files_nothing() {
     let decision: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(decision["decision"], "block");
     let reason = decision["reason"].as_str().unwrap();
-    let handoff = state.path().join("loopherd/handoffs/lh-2/handoff.md");
+    let handoff = handoff_of(state.path());
     assert!(
         reason.contains("20005 tokens, past your limit of 10000"),
         "{reason}"
@@ -459,8 +461,8 @@ fn stop_at(state: &Path, config: &Path, session: &str, tokens: u64) -> Output {
     )
     .unwrap();
     let input = format!(
-        r#"{{"hook_event_name":"Stop","session_id":"{session}","transcript_path":"{}","background_tasks":[],"session_crons":[]}}"#,
-        transcript.display()
+        r#"{{"hook_event_name":"Stop","session_id":"{session}","transcript_path":{},"background_tasks":[],"session_crons":[]}}"#,
+        serde_json::to_string(&transcript).unwrap()
     );
     let mut child = loopherd_in(state, Some(("w1:p2", SOCKET)), &["stop-hook"])
         .env("LOOPHERD_CONFIG_DIR", config)
@@ -544,6 +546,8 @@ fn an_unparseable_herd_file_falls_back_to_the_built_in_limit_and_notes_it() {
     );
 }
 
+// Matches Linux's error text.
+#[cfg(unix)]
 #[test]
 fn an_unreadable_mailbox_warns_and_every_other_members_reports_still_print() {
     let state = tempfile::tempdir().unwrap();
@@ -568,6 +572,8 @@ fn an_unreadable_mailbox_warns_and_every_other_members_reports_still_print() {
     }
 }
 
+// Takes read access away with a Unix mode.
+#[cfg(unix)]
 #[test]
 fn an_unreadable_mailboxs_reports_are_read_once_it_is_readable_again() {
     use std::os::unix::fs::PermissionsExt;
@@ -605,6 +611,8 @@ fn an_unreadable_mailboxs_reports_are_read_once_it_is_readable_again() {
     assert!(stdout.ends_with(" two\n"), "{stdout}");
 }
 
+// Matches Linux's error text.
+#[cfg(unix)]
 #[test]
 fn watch_warns_about_an_unreadable_mailbox_and_wakes_on_another_members_report() {
     let state = tempfile::tempdir().unwrap();
@@ -834,7 +842,7 @@ fn a_member_writes_its_handoff_from_stdin_into_its_own_handoff_dir() {
 
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
     assert_eq!(out.status.code(), Some(0));
-    let handoff = state.path().join("loopherd/handoffs/lh-2/handoff.md");
+    let handoff = handoff_of(state.path());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         format!("wrote {}\n", handoff.display())
@@ -898,7 +906,7 @@ fn an_empty_handoff_is_refused_and_leaves_the_one_there() {
     use std::io::Write;
     let state = tempfile::tempdir().unwrap();
     write_ledger(state.path());
-    let handoff = state.path().join("loopherd/handoffs/lh-2/handoff.md");
+    let handoff = handoff_of(state.path());
     fs::create_dir_all(handoff.parent().unwrap()).unwrap();
     fs::write(&handoff, "## State\nat step 3\n").unwrap();
 
@@ -927,4 +935,11 @@ fn an_empty_handoff_is_refused_and_leaves_the_one_there() {
             "## State\nat step 3\n"
         );
     }
+}
+
+/// lh-2's handoff under `state`, joined a part at a time as loopherd prints it.
+fn handoff_of(state: &Path) -> std::path::PathBuf {
+    ["loopherd", "handoffs", "lh-2", "handoff.md"]
+        .iter()
+        .fold(state.to_path_buf(), |path, part| path.join(part))
 }

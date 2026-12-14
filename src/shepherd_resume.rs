@@ -138,7 +138,7 @@ fn record(
 fn lock(state: &Path) -> Result<Lock> {
     let path = state.join("shepherd.json.lock");
     fs::create_dir_all(state).with_context(|| format!("create {}", state.display()))?;
-    let file = fs::File::create(&path).with_context(|| format!("open {}", path.display()))?;
+    let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
     Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
 }
 
@@ -433,7 +433,7 @@ fn parse(input: &[u8]) -> Option<(String, String)> {
     (!session.is_empty()).then(|| (source.to_string(), session.to_string()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::Duration;
 

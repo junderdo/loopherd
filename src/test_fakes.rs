@@ -46,12 +46,13 @@ pub(crate) fn fake_env(vars: &[(&'static str, &Path)]) -> fn(&str) -> Option<std
 }
 
 /// `claude-<uid>`, the dir Claude Code makes for this user in its temp base.
+#[cfg(unix)]
 pub(crate) fn claude_uid_dir() -> String {
     // SAFETY: getuid can't fail and touches no memory.
     format!("claude-{}", unsafe { libc::getuid() })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
