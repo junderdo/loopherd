@@ -207,7 +207,8 @@ pub struct NoConfigDir;
 
 impl std::fmt::Display for NoConfigDir {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "no config dir (set HOME or XDG_CONFIG_HOME)")
+        let home = if cfg!(windows) { "APPDATA" } else { "HOME" };
+        write!(f, "no config dir (set {home} or XDG_CONFIG_HOME)")
     }
 }
 
