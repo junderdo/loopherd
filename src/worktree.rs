@@ -5989,7 +5989,7 @@ mod windows_tests {
     }
 
     #[test]
-    fn in_an_lfs_repo_a_second_clone_downloads_nothing_the_first_fetched() {
+    fn in_an_lfs_repo_clones_download_nothing_the_main_checkout_fetched() {
         let root = tempfile::tempdir().unwrap();
         let (origin, seed, repo) = (
             root.path().join("origin.git"),
@@ -6020,24 +6020,28 @@ mod windows_tests {
         std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
         let main_clone = Command::new("git")
             .args(["clone", "--quiet", s(&origin), s(&repo)])
-            .env("GIT_LFS_SKIP_SMUDGE", "1")
-            .status()
+            .output()
             .unwrap();
-        assert!(main_clone.success());
-        let first = ensure_worktree(&repo, "feat/first")
-            .unwrap_or_else(|e| panic!("{e:#}\n{}", lfs_diagnostics(&repo, &origin)));
-        assert_eq!(
-            std::fs::read_to_string(first.join("asset.bin")).unwrap(),
-            "a large asset\n"
+        assert!(
+            main_clone.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&main_clone.stderr),
+            lfs_diagnostics(&repo, &origin)
         );
+        // From here a download would fail. git-lfs can't be shown fetching into
+        // the shared store from a local origin: it takes the clone's GIT_DIR
+        // as the remote's.
         std::fs::remove_dir_all(origin.join("lfs")).unwrap();
 
+        let first = ensure_worktree(&repo, "feat/first").unwrap();
         let second = ensure_worktree(&repo, "feat/second").unwrap();
 
-        assert_eq!(
-            std::fs::read_to_string(second.join("asset.bin")).unwrap(),
-            "a large asset\n"
-        );
+        for clone in [&first, &second] {
+            assert_eq!(
+                std::fs::read_to_string(clone.join("asset.bin")).unwrap(),
+                "a large asset\n"
+            );
+        }
         let storage = git(&second, &["config", "--get", "lfs.storage"]).unwrap();
         assert!(
             same_dir(Path::new(storage.trim()), &repo.join(".git/lfs")),
