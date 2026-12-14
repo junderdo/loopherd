@@ -11,6 +11,7 @@ fn loopherd(args: &[&str]) -> Output {
         .args(args)
         .env("LOOPHERD_CONFIG_DIR", dir.path().join("config"))
         .env("XDG_STATE_HOME", dir.path().join("state"))
+        .env("HOME", dir.path())
         .env_remove("HERDR_PANE_ID")
         .output()
         .unwrap()
