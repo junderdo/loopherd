@@ -629,6 +629,7 @@ impl Drop for RemoveWorktree {
 fn sandbox_can_start(state: &Path, config: &Path, herd: &str) -> bool {
     let doctor = dev(env!("CARGO_BIN_EXE_loopherd"))
         .args(["doctor", "--json", herd])
+        .env("LOOPHERD_DOCTOR_OFFLINE", "1")
         .env("XDG_STATE_HOME", state)
         .env("LOOPHERD_CONFIG_DIR", config)
         .output()

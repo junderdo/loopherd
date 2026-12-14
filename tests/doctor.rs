@@ -47,6 +47,15 @@ fn sandbox_with(status: &str) -> Sandbox {
     for program in ["bwrap", "socat"] {
         executable(&bin.join(program), "#!/bin/sh\n");
     }
+    // Answers the releases/latest redirect from `latest`, failing as offline without it.
+    executable(
+        &bin.join("curl"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{dir}/curl.log'\n[ -f '{dir}/latest' ] || exit 6\n\
+             printf 'https://github.com/junderdo/loopherd/releases/tag/%s' \"$(cat '{dir}/latest')\"\n",
+            dir = dir.path().display()
+        ),
+    );
     executable(
         &bin.join("claude"),
         "#!/bin/sh\necho '2.1.319 (Claude Code)'\n",
@@ -134,6 +143,8 @@ impl Sandbox {
             .env("CLAUDE_CONFIG_DIR", self.dir.path().join("claude"))
             .env_remove("HERDR_SOCKET_PATH")
             .env_remove("LOOPHERD_BROKER_OF")
+            .env_remove("LOOPHERD_DOCTOR_OFFLINE")
+            .env_remove("LOOPHERD_RELEASE_BASE")
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()));
         command
     }
@@ -158,6 +169,16 @@ impl Sandbox {
         let mut all = vec!["doctor", "--settings", settings];
         all.extend(args);
         self.loopherd(&all)
+    }
+}
+
+impl Sandbox {
+    fn latest(&self, tag: &str) {
+        fs::write(self.dir.path().join("latest"), tag).unwrap();
+    }
+
+    fn curl_log(&self) -> String {
+        fs::read_to_string(self.dir.path().join("curl.log")).unwrap_or_default()
     }
 }
 
@@ -754,4 +775,50 @@ fn json_gives_pending_upgrades_the_info_status() {
         .find(|c| c["name"] == "herd h upgrade")
         .unwrap();
     assert_eq!(upgrade["status"], "info");
+}
+
+#[test]
+fn a_newer_release_warns_and_names_the_update() {
+    let s = sandbox(Some("0.9.5"));
+    s.install_hooks();
+    s.latest("v999.0.0");
+    let out = s.doctor(&[]);
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "warning release: loopherd v999.0.0 is out, this is {VERSION}; \
+             fix: loopherd update, then herdr plugin update loopherd\n\
+             doctor: 20 ok, 1 warnings, 0 failures\n"
+        )
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(s.curl_log().contains("--max-time 5"), "{}", s.curl_log());
+}
+
+#[test]
+fn an_unreachable_release_lookup_leaves_doctor_clean() {
+    let s = sandbox(Some("0.9.5"));
+    s.install_hooks();
+    let out = s.doctor(&[]);
+    assert_eq!(stdout(&out), "doctor: 20 ok, 0 warnings, 0 failures\n");
+    assert!(s.curl_log().contains("/latest"), "{}", s.curl_log());
+}
+
+#[test]
+fn doctor_offline_and_release_check_false_make_no_lookup() {
+    let s = sandbox(Some("0.9.5"));
+    s.install_hooks();
+    s.latest("v999.0.0");
+    let settings = s.settings.to_str().unwrap();
+    let out = s
+        .command(&["doctor", "--settings", settings])
+        .env("LOOPHERD_DOCTOR_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "doctor: 20 ok, 0 warnings, 0 failures\n");
+    let set = s.loopherd(&["config", "set", "doctor.release_check", "false"]);
+    assert!(set.status.success(), "{set:?}");
+    let out = s.doctor(&[]);
+    assert_eq!(stdout(&out), "doctor: 20 ok, 0 warnings, 0 failures\n");
+    assert_eq!(s.curl_log(), "");
 }

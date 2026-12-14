@@ -36,7 +36,7 @@ impl Releases {
             &releases.fake_loopherd(),
             format!(
                 "#!/bin/sh\ncase \"$1 $2\" in\n\
-                 'doctor --json') /bin/cat '{dir}/doctor.json' ;;\n\
+                 'doctor --json') echo \"$LOOPHERD_DOCTOR_OFFLINE\" > '{dir}/doctor-offline'; /bin/cat '{dir}/doctor.json' ;;\n\
                  'herd upgrade') echo \"herd upgrade$3\" >> '{dir}/upgrades'; \
                  /bin/cat '{dir}/upgrade-says' 2>/dev/null; exit $(/bin/cat '{dir}/upgrade-exit' 2>/dev/null || echo 0) ;;\n\
                  esac\n",
@@ -599,6 +599,20 @@ fn an_older_herdr_plugin_is_named_with_its_update_command_not_run() {
     let said = stdout(&releases.run(&[]));
 
     assert!(said.contains("herdr plugin update loopherd"), "{said}");
+}
+
+#[test]
+fn the_installed_doctor_runs_offline() {
+    let releases = Releases::new();
+    releases.installed_at("v0.1.0");
+    releases.latest("v0.2.0");
+    releases.publish("v0.2.0");
+    releases.doctor_says(PLUGIN_CURRENT);
+
+    releases.run(&[]);
+
+    let offline = fs::read_to_string(releases.dir.path().join("doctor-offline")).unwrap();
+    assert_eq!(offline, "1\n");
 }
 
 #[test]
