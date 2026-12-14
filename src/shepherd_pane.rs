@@ -241,17 +241,16 @@ fn start_in(
         .map_or(START_PROMPT, |r| &r.prompt)
         .to_string();
     let deadline = Instant::now() + START_TIMEOUT;
-    let unprompted = match herdr.start_claude(SHEPHERD, pane, START_TIMEOUT, &[]) {
-        Ok(StartOutcome::Ready(_)) => match herdr.prompt(SHEPHERD, &prompt) {
-            Ok(()) => None,
-            Err(e) if !listed(herdr) => {
-                let e = e.context("the shepherd's agent is gone after its prompt failed");
-                return Err(give_back(shepherd, resume, e));
-            }
-            Err(_) if prompt::delivered(herdr, SHEPHERD, pane, &prompt) => None,
-            Err(e) => Some(format!("its prompt failed: {e:#}")),
+    let prompted = match herdr.start_claude(SHEPHERD, pane, START_TIMEOUT, &[]) {
+        Ok(StartOutcome::Ready(_)) => send_prompt(herdr, pane, &prompt, ""),
+        Ok(StartOutcome::Blocked) => match wait_out_dialog(herdr, pane, deadline) {
+            Ok(None) => send_prompt(herdr, pane, &prompt, " after a dialog"),
+            uncleared => uncleared,
         },
-        Ok(StartOutcome::Blocked) => prompt_once_unblocked(herdr, pane, &prompt, deadline),
+        Err(e) => Err(e),
+    };
+    let unprompted = match prompted {
+        Ok(unprompted) => unprompted,
         Err(e) => return Err(give_back(shepherd, resume, e)),
     };
     let Some(unprompted) = unprompted else {
@@ -280,6 +279,20 @@ fn start_in(
     )))
 }
 
+/// Prompts the shepherd; `Some` says why it got no prompt. A failed call
+/// that reached Claude anyway counts as prompted, and one that leaves the
+/// agent gone is an error, as the pane holds only a shell then.
+fn send_prompt(herdr: &dyn Herdr, pane: &str, prompt: &str, after: &str) -> Result<Option<String>> {
+    match herdr.prompt(SHEPHERD, prompt) {
+        Ok(()) => Ok(None),
+        Err(e) if !listed(herdr) => Err(e.context(format!(
+            "the shepherd's agent is gone after its prompt failed{after}"
+        ))),
+        Err(e) if prompt::delivered(herdr, SHEPHERD, pane, prompt, &e) => Ok(None),
+        Err(e) => Ok(Some(format!("its prompt failed{after}: {e:#}"))),
+    }
+}
+
 /// Whether herdr still lists the shepherd's agent; a Claude that exited, or
 /// a herdr that stopped answering, leaves only a shell in its pane.
 fn listed(herdr: &dyn Herdr) -> bool {
@@ -300,30 +313,25 @@ fn give_back(
     }
 }
 
-/// Shows the dialog a blocked start waits on, and prompts the shepherd if the
-/// human clears it before `deadline`; `Some` says why it got no prompt. The
-/// pane stays either way: the human may be answering in it.
-fn prompt_once_unblocked(
-    herdr: &dyn Herdr,
-    pane: &str,
-    prompt: &str,
-    deadline: Instant,
-) -> Option<String> {
+/// Shows the dialog a blocked start waits on, and waits for the human to
+/// clear it before `deadline`; `Some` says why it wasn't cleared. The pane
+/// stays while herdr lists the agent: the human may be answering in it.
+fn wait_out_dialog(herdr: &dyn Herdr, pane: &str, deadline: Instant) -> Result<Option<String>> {
     let _ = herdr.focus(pane);
     let remaining = deadline.saturating_duration_since(Instant::now());
-    Some(
+    Ok(Some(
         match herdr.wait(SHEPHERD, &[AgentStatus::Idle], remaining) {
-            Ok(WaitOutcome::Reached) => match herdr.prompt(SHEPHERD, prompt) {
-                Ok(()) => return None,
-                Err(e) => format!("its prompt failed after a dialog: {e:#}"),
-            },
+            Ok(WaitOutcome::Reached) => return Ok(None),
             Ok(WaitOutcome::TimedOut) => format!(
                 "it still waited on a dialog after {}s",
                 START_TIMEOUT.as_secs()
             ),
+            Err(e) if !listed(herdr) => {
+                return Err(e.context("the shepherd's agent is gone after its dialog"));
+            }
             Err(e) => format!("waiting on its dialog failed: {e:#}"),
         },
-    )
+    ))
 }
 
 #[cfg(all(test, unix))]
@@ -1017,6 +1025,133 @@ mod tests {
         assert!(why.contains("prompt refused"), "{why}");
         assert!(why.contains("`loopherd --skill`"), "{why}");
         assert!(herdr.has_pane(&split.pane));
+    }
+
+    #[test]
+    fn a_prompt_delivered_after_a_dialog_before_its_call_failed_keeps_the_handoff_used() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.startup = Startup::BlockedThenIdle;
+        herdr.fail_prompt_after_delivery = true;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(summoned, Summoned::Started(split.pane));
+        assert!(!handoff.exists());
+    }
+
+    #[test]
+    fn a_shepherd_gone_after_a_dialog_and_a_failed_prompt_closes_its_pane_and_gives_back_the_handoff()
+     {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.startup = Startup::BlockedThenIdle;
+        herdr.exit_on_prompt = true;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let failed = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap_err();
+
+        assert!(format!("{failed:#}").contains("gone"), "{failed:#}");
+        let [split] = herdr.splits().try_into().unwrap();
+        assert!(!herdr.has_pane(&split.pane));
+        assert!(handoff.exists());
+    }
+
+    #[test]
+    fn a_shepherd_that_exits_from_its_dialog_closes_its_pane_and_gives_back_the_handoff() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.startup = Startup::BlockedThenExits;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let failed = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap_err();
+
+        assert!(format!("{failed:#}").contains("gone"), "{failed:#}");
+        let [split] = herdr.splits().try_into().unwrap();
+        assert!(!herdr.has_pane(&split.pane));
+        assert!(handoff.exists());
+    }
+
+    #[test]
+    fn a_prompt_whose_first_tool_call_opens_a_dialog_before_its_call_failed_keeps_the_handoff_used()
+    {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.fail_prompt_after_delivery = true;
+        herdr.prompt_opens_dialog = true;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(summoned, Summoned::Started(split.pane));
+        assert!(!handoff.exists());
+    }
+
+    #[test]
+    fn a_prompt_herdr_refuses_as_blocked_by_a_dialog_gives_back_the_handoff() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.dialog_before_prompt = true;
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        let Summoned::Unprompted(pane, why) = summoned else {
+            panic!("{summoned:?}");
+        };
+        assert_eq!(pane, split.pane);
+        assert!(why.contains("blocked"), "{why}");
+        assert!(herdr.has_pane(&split.pane));
+        assert!(handoff.exists());
     }
 
     #[test]

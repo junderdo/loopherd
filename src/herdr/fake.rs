@@ -9,12 +9,12 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 
-use super::AgentNotReady;
 use super::events::{Connection, OnPush, PaneNotFound, Pushed, Subscriber, Subscription};
 use super::{
     Agent, AgentStatus, Herdr, Landed, MalformedReply, MoveTo, Moved, NewTab, Pane, Placement,
     Plugin, Server, Side, StartOutcome, Tab, WaitOutcome, Workspace,
 };
+use super::{AgentBlocked, AgentNotReady};
 
 /// How a Claude agent started by the fake behaves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,9 @@ pub enum Startup {
     ReadyThenExits,
     /// Blocked at startup, then idle once waited on.
     BlockedThenIdle,
+    /// Blocked at startup, then Claude exits, as when the human picks a
+    /// dialog's exit option, and its agent is gone.
+    BlockedThenExits,
     BlockedForever,
     /// Never becomes ready and isn't blocked.
     Hangs,
@@ -273,6 +276,12 @@ pub struct FakeHerdr {
     pub fail_prompt: bool,
     /// `prompt` delivers its text, then fails, as a remote failure can.
     pub fail_prompt_after_delivery: bool,
+    /// A delivered prompt's first tool call opens a dialog, leaving the agent blocked.
+    pub prompt_opens_dialog: bool,
+    /// A dialog opens just before `prompt`, which herdr then refuses.
+    pub dialog_before_prompt: bool,
+    /// Claude exits as `prompt` arrives, which fails with its agent gone.
+    pub exit_on_prompt: bool,
     pub fail_focus: bool,
     /// `focus` fails for this one pane.
     pub fail_focus_of: Option<String>,
@@ -342,6 +351,9 @@ impl FakeHerdr {
             fail_close_tab: false,
             fail_prompt: false,
             fail_prompt_after_delivery: false,
+            prompt_opens_dialog: false,
+            dialog_before_prompt: false,
+            exit_on_prompt: false,
             fail_focus: false,
             fail_focus_of: None,
             unmoved: None,
@@ -1195,7 +1207,7 @@ impl Herdr for FakeHerdr {
                 Ok(StartOutcome::Ready(agent))
             }
 
-            Startup::BlockedThenIdle | Startup::BlockedForever => {
+            Startup::BlockedThenIdle | Startup::BlockedThenExits | Startup::BlockedForever => {
                 self.set_status(name, AgentStatus::Blocked);
                 Ok(StartOutcome::Blocked)
             }
@@ -1214,6 +1226,9 @@ impl Herdr for FakeHerdr {
         {
             self.set_status(name, AgentStatus::Idle);
         }
+        if self.startup == Startup::BlockedThenExits {
+            self.remove_agent(name);
+        }
         let status = self.find(name)?.status;
         Ok(if until.contains(&status) {
             WaitOutcome::Reached
@@ -1228,10 +1243,19 @@ impl Herdr for FakeHerdr {
         if let Some(on_prompt) = &self.on_prompt {
             on_prompt(text);
         }
+        if self.dialog_before_prompt {
+            self.set_status(name, AgentStatus::Blocked);
+        }
+        if self.exit_on_prompt {
+            self.remove_agent(name);
+            bail!("agent {name} exited");
+        }
         let agent = self.find(name)?;
         self.state.lock().unwrap().prompt_runtime(&agent.pane_id)?;
         if agent.status == AgentStatus::Blocked {
-            bail!("agent {name} is blocked");
+            return Err(
+                anyhow::Error::new(AgentBlocked).context(format!("agent {name} is blocked"))
+            );
         }
         if self.fail_prompt {
             bail!("prompt refused");
@@ -1242,6 +1266,9 @@ impl Herdr for FakeHerdr {
             .prompts
             .push((name.to_string(), text.to_string()));
         self.enter(name, text)?;
+        if self.prompt_opens_dialog {
+            self.set_status(name, AgentStatus::Blocked);
+        }
         let next = self.state.lock().unwrap().screen_on_prompt.take();
         if let Some((pane, screen)) = next {
             self.set_screen(&pane, &screen);

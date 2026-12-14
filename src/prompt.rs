@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::herdr::{AgentStatus, Herdr, WaitOutcome};
+use crate::herdr::{AgentBlocked, AgentStatus, Herdr, WaitOutcome};
 use crate::ledger::Ledger;
 use crate::sandbox::Guard;
 use crate::subagent_view::{
@@ -89,13 +89,29 @@ impl std::fmt::Display for Unsubmitted {
 
 impl std::error::Error for Unsubmitted {}
 
-/// Whether `text`, whose `herdr agent prompt` call failed, reached `name`
-/// anyway: a failed call doesn't prove nothing was typed. It did when the
-/// agent went to work, or the text sits in its input box.
-pub fn delivered(herdr: &dyn Herdr, name: &str, pane: &str, text: &str) -> bool {
+/// Whether `text`, whose `herdr agent prompt` call failed with `error`,
+/// reached `name` anyway: a failed call doesn't prove nothing was typed. It
+/// didn't when herdr refused a blocked agent. It did when the agent went to
+/// work, or blocked on a dialog its prompt raised, or the text sits in its
+/// input box.
+pub fn delivered(
+    herdr: &dyn Herdr,
+    name: &str,
+    pane: &str,
+    text: &str,
+    error: &anyhow::Error,
+) -> bool {
+    if error.is::<AgentBlocked>() {
+        return false;
+    }
+    // herdr refuses a blocked agent, so a block now came after the text was typed.
     let worked = herdr.wait(
         name,
-        &[AgentStatus::Working, AgentStatus::Done],
+        &[
+            AgentStatus::Working,
+            AgentStatus::Done,
+            AgentStatus::Blocked,
+        ],
         TAKEN_TIMEOUT,
     );
     if matches!(worked, Ok(WaitOutcome::Reached)) {

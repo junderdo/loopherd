@@ -122,6 +122,18 @@ impl std::fmt::Display for AgentNotReady {
 
 impl std::error::Error for AgentNotReady {}
 
+/// herdr refused a prompt because the agent waits on a dialog; it typed nothing.
+#[derive(Debug)]
+pub struct AgentBlocked;
+
+impl std::fmt::Display for AgentBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the agent is blocked on a dialog")
+    }
+}
+
+impl std::error::Error for AgentBlocked {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitOutcome {
     Reached,
@@ -184,7 +196,8 @@ pub trait Herdr {
     ) -> Result<StartOutcome>;
     fn wait(&self, name: &str, until: &[AgentStatus], timeout: Duration) -> Result<WaitOutcome>;
     /// Submits `text` without waiting for the agent's turn. Fails with
-    /// [`AgentNotReady`], sending nothing, while the agent isn't running.
+    /// [`AgentNotReady`], sending nothing, while the agent isn't running, and
+    /// with [`AgentBlocked`], sending nothing, while it waits on a dialog.
     fn prompt(&self, name: &str, text: &str) -> Result<()>;
     /// Presses Enter in the agent's input box, submitting whatever it holds.
     fn submit(&self, name: &str) -> Result<()>;
@@ -1017,6 +1030,8 @@ impl Herdr for CliHerdr {
         let args = ["agent", "prompt", name, text];
         match self.call(&args)? {
             Err(e) if e.code == "agent_not_ready" => Err(anyhow::Error::new(AgentNotReady)
+                .context(format!("herdr agent prompt: {}", e.message))),
+            Err(e) if e.code == "agent_blocked" => Err(anyhow::Error::new(AgentBlocked)
                 .context(format!("herdr agent prompt: {}", e.message))),
             reply => ok_reply(&args, reply).map(drop),
         }
