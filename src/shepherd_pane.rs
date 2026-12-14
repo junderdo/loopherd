@@ -1125,6 +1125,35 @@ mod tests {
     }
 
     #[test]
+    fn a_long_prompt_left_collapsed_in_the_box_after_its_call_failed_keeps_the_handoff_used() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("a-long-state-directory-name".repeat(4));
+        recorded_at(&state, "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        let handoff = handed_off(&state, "2026-11-19T09:05:00Z");
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.fail_prompt_after_delivery = true;
+        herdr.swallow_enters(1);
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(&state).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [(_, prompt)] = herdr.prompts().try_into().unwrap();
+        assert!(prompt.chars().count() > 800, "{}", prompt.len());
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(summoned, Summoned::Started(split.pane));
+        assert_eq!(herdr.submits(), vec!["shepherd"]);
+        assert!(!handoff.exists());
+        assert!(state.join("handoffs/shepherd/prev.md").exists());
+    }
+
+    #[test]
     fn a_refused_prompt_under_a_menu_dialog_is_not_taken_as_delivered() {
         let state = tempfile::tempdir().unwrap();
         recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");

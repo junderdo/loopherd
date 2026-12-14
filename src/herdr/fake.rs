@@ -255,10 +255,17 @@ impl State {
 /// An opened plugin pane's entrypoint, placement and env, sorted by key.
 pub type PluginPane = (String, Placement, Vec<(String, String)>);
 
-/// Claude's prompt box holding `typed`.
+/// Claude's prompt box holding `typed`, collapsed to a placeholder as Claude
+/// shows a paste over 800 characters or three lines.
 fn input_box(typed: &str) -> String {
     let rule = "─".repeat(40);
-    format!("{rule}\n❯ {typed}\n{rule}\n").replace("❯ \n", "❯\n")
+    let lines = typed.lines().count();
+    let shown = if typed.chars().count() > 800 || lines > 3 {
+        format!("[Pasted text #1 +{} lines]", lines.saturating_sub(1))
+    } else {
+        typed.to_string()
+    };
+    format!("{rule}\n❯ {shown}\n{rule}\n").replace("❯ \n", "❯\n")
 }
 
 pub const FAKE_SOCKET: &str = "/run/fake/herdr.sock";
