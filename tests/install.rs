@@ -8,6 +8,7 @@ use common::feed_stdin;
 use fakes::{copied, executable};
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -777,6 +778,14 @@ fn pty(shell: &str) -> Option<Command> {
         .env_remove("COLUMNS")
         .env_remove("LINES")
         .stdin(Stdio::null());
+    // The splash reads the inherited SIGINT disposition, and a backgrounded
+    // `cargo test` starts with it ignored. SAFETY: signal is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
     Some(cmd)
 }
 
