@@ -265,6 +265,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D256](decisions/D256.md) | Extends D242 to linked worktrees. Every pinned git call pins submodule recursion off; a linked worktree holding a populated gitlink or `modules` dir is left by catch-up, kept by removal and clearing, refused on detached reuse; a planted `commondir` or `config.worktree` was already ignored or refused (LH-926). |
 | [D257](decisions/D257.md) | Amends D201, D248. Revive still leaves a stale watch from a lead's sandbox as `(watch running)`; the human finds its host pid with `fuser -v` on `watch-<lead>.lock`, ends it and revives again. A lock holder clears its record before unlocking, and a startless record names no one (LH-981). |
 | [D258](decisions/D258.md) | Amends D225. After a failed shepherd `s` prompt, herdr's `agent_blocked` refusal is undelivered and a Blocked agent after any other failure is delivered; the dialog path applies the Ready path's delivered and still-listed checks, closing the pane when the agent is gone (LH-891). |
+| [D259](decisions/D259.md) | `loopherd doctor`'s `release` check warns (never fails) when a newer loopherd release is out, naming `loopherd update, then herdr plugin update loopherd`; silent when the 5s lookup fails, skipped by `doctor.release_check = false`, `LOOPHERD_DOCTOR_OFFLINE` (which `update` sets) or native Windows; the shepherd recommends the update and doesn't run it (LH-1000). |
 
 ## Emerging model
 

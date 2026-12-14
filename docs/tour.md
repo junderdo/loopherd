@@ -14,12 +14,12 @@ walks a repo's setup.
 | `herd get\|set\|unset <herd> <key>` | Read or edit one value in a herd file, keeping its comments (`queue.max`, `lead.merge`). |
 | `herd remove <herd>` | Delete a finished herd's file, the prompt files it alone names in the herds dir, and every run of it in the ledger; a name holding another herd's run keeps that run and its files. |
 | `lead-defaults` | Show `config.toml`'s lead switches, on or off, for herds whose `[lead]` doesn't set them; `--set` writes them. |
-| `config get\|set\|unset <key>` | Read or edit `context_window`, `context_windows.<model>`, `default_context_limit`, `shepherd.context_limit`, `shepherd.self_restart`, `shepherd.self_restart_quiet`, `herdr_plugin.revive_on_startup`, `lead_defaults.review_rounds`, `view.theme` or `view.layout`. Token counts take `250k` or `1.5M`; the two limits also a percentage of the window (`65%`). |
+| `config get\|set\|unset <key>` | Read or edit `context_window`, `context_windows.<model>`, `default_context_limit`, `shepherd.context_limit`, `shepherd.self_restart`, `shepherd.self_restart_quiet`, `herdr_plugin.revive_on_startup`, `doctor.release_check`, `lead_defaults.review_rounds`, `view.theme` or `view.layout`. `doctor.release_check = false` stops doctor asking GitHub for the latest release. Token counts take `250k` or `1.5M`; the two limits also a percentage of the window (`65%`). |
 | `merge-guard <herd>` | Set up the split credentials of a herd whose lead has `merge_guard = "credentials"`: its deploy key and the rulesets, then how to make its token. |
 | `install-hook` | Add loopherd's Claude hooks and skill, with these docs as its `references/` (`--remove` takes them out). |
 | `docs [<topic>]` | Print one of these docs (`tour`, `setup`, `install`, `glossary`, `herd-file`, `runbook`); with no topic, list them. |
 | `install-herdr-keys` | Bind `prefix+m` and `prefix+shift+m` to the herdr plugin's views (`--remove` takes them out). |
-| `doctor [<herd>]` | Check this machine's loopherd setup and print the warnings and failures, plus an info line per herd with new features from `herd upgrade` (`--verbose`, `--json`, `--trackers`, `--settings`, `--skills-dir`). |
+| `doctor [<herd>]` | Check this machine's loopherd setup and print the warnings and failures, plus an info line per herd with new features from `herd upgrade` (`--verbose`, `--json`, `--trackers`, `--settings`, `--skills-dir`). Its `release` check warns when a newer loopherd release is out, naming `loopherd update, then herdr plugin update loopherd`; it gives up after 5s and says nothing when the lookup fails, `doctor.release_check = false` in `config.toml` turns it off, and native Windows skips it. |
 | `update` | Update loopherd the way it was installed, then run its `herd upgrade`, skipped for a `--version` older than v0.2.1, the first release with it (`--check` to only look and count herds' new features, `--version vX.Y.Z` for a release install). |
 
 ## Run

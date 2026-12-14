@@ -56,6 +56,7 @@ fn on_windows(profile: &Path, args: &[&str]) -> Output {
         .env_remove("XDG_STATE_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("HERDR_PANE_ID")
+        .env("LOOPHERD_DOCTOR_OFFLINE", "1")
         .stdin(Stdio::null())
         .output()
         .unwrap()
