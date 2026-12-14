@@ -672,6 +672,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn resume_tells_a_led_herd_its_leads_watch_sees_claimable_tasks_within_60s() {
         let s = Setup::new(&["prs"]);
         pause(&s.paths(), Herds::One("prs"), None, SystemTime::now()).unwrap();
