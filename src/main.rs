@@ -2927,7 +2927,13 @@ fn run_doctor(
         })
     });
     let checks = doctor_install(settings, skills_dir).and_then(|install| {
-        let mut checks = doctor::checks(&install, &setup, herd.as_deref(), &CliHerdr)?;
+        let mut checks = doctor::checks(
+            &install,
+            &setup,
+            herd.as_deref(),
+            &CliHerdr,
+            &process::ProcFs,
+        )?;
         if let Ok(paths) = Paths::from_env() {
             let rules = github::GhCli::default();
             checks.extend(doctor::ruleset_checks(&paths, herd.as_deref(), &rules));
@@ -3008,6 +3014,10 @@ fn doctor_install(
         sandbox: sandbox::probe(),
         wsl_interop: sandbox::wsl_interop(),
         native_windows: cfg!(windows),
+        #[cfg(windows)]
+        git_bash: Some(shell::git_bash().map_err(|e| format!("{e:#}"))),
+        #[cfg(unix)]
+        git_bash: None,
         in_broker_of: std::env::var(broker::BROKER_ENV).ok(),
         broker_move_grace: Duration::from_secs(3),
     })
