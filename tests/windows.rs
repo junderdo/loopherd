@@ -219,7 +219,12 @@ fn release(base: &Path, tag: &str, with_extras: bool) {
 
 fn powershell(script: &str) -> String {
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", script])
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!("$ErrorActionPreference = 'Stop'; {script}"),
+        ])
+        .env_remove("PSModulePath")
         .stdin(Stdio::null())
         .output()
         .unwrap();

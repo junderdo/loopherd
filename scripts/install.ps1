@@ -42,7 +42,14 @@ function Test-Checksum([string]$Dir, [string]$File) {
         } |
         Select-Object -First 1
     if (-not $expected) { Fail "SHA256SUMS lists no $File" }
-    $actual = (Get-FileHash -LiteralPath (Join-Path $Dir $File) -Algorithm SHA256).Hash.ToLowerInvariant()
+    # .NET, not Get-FileHash: under a PowerShell 7 parent's PSModulePath, 5.1 can't load that cmdlet.
+    $stream = [IO.File]::OpenRead((Join-Path $Dir $File))
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $actual = ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+    }
     if ($actual -ne $expected.ToLowerInvariant()) {
         Fail "checksum mismatch for $File (expected $expected, got $actual); installed nothing"
     }
@@ -178,7 +185,12 @@ function Install-Loopherd {
         Get-Download "$url/SHA256SUMS" (Join-Path $work "SHA256SUMS")
         Test-Checksum $work $zip
         $unpacked = Join-Path $work "unpacked"
-        try { Expand-Archive -LiteralPath (Join-Path $work $zip) -DestinationPath $unpacked } catch { Fail "could not unpack ${zip}: $_" }
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $work $zip), $unpacked)
+        } catch {
+            Fail "could not unpack ${zip}: $_"
+        }
         $exe = Join-Path $unpacked "loopherd.exe"
         if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Fail "$zip holds no loopherd.exe" }
 

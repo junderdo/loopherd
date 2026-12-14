@@ -421,6 +421,8 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
     fetch.download(&format!("{base}/download/{tag}/{name}"), &script)?;
     let status = Command::new(shell)
         .args(shell_args)
+        // PowerShell 7's module path, inherited, hides cmdlets from Windows PowerShell 5.1.
+        .env_remove("PSModulePath")
         .arg(&script)
         .env("LOOPHERD_VERSION", tag)
         // An env var, not a flag: current installers refuse any argument.
