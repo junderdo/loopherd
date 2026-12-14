@@ -10344,6 +10344,76 @@ fn a_rerun_adding_a_lead_with_merge_has_squash_merge_declined() {
 }
 
 #[test]
+fn a_rerun_adding_a_lead_with_merge_keeps_one_squash_merge_in_declined() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--no-lead"]));
+    fixture.allow_merges(false, true);
+    let file = fixture.herds().join("widgets.toml");
+    let herd = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        format!("declined = [\"grill\", \"squash-merge\"]\n{herd}"),
+    )
+    .unwrap();
+    let typed = [
+        "",  // repo
+        "",  // checks
+        "",  // max
+        "y", // lead
+        "",  // merge_guard
+        "y", // apply
+        "",  // limit
+        "",  // account
+        "",  // branch
+        "n", // groom
+        "n", // wayfinding
+        "n", // grill-batch
+    ];
+
+    let rerun = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));
+
+    assert_ok(&rerun);
+    assert!(lead_merge_line(&fixture).contains(" --merge --match-head-commit"));
+    let declined = herd_toml(&fixture)["declined"].as_array().cloned().unwrap();
+    let squash_merges = declined.iter().filter(|id| *id == &"squash-merge".into());
+    assert_eq!(squash_merges.count(), 1, "{declined:?}");
+}
+
+#[test]
+fn a_rerun_adding_a_lead_with_merge_keeps_a_crlf_herd_files_line_endings_in_its_diff() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--no-lead"]));
+    fixture.allow_merges(false, true);
+    let file = fixture.herds().join("widgets.toml");
+    let herd = fs::read_to_string(&file).unwrap().replace('\n', "\r\n");
+    fs::write(&file, &herd).unwrap();
+    // A CRLF herd file reads as hand-edited, so init skips checks, account and branch.
+    let typed = [
+        "",  // repo
+        "",  // max
+        "y", // lead
+        "",  // merge_guard
+        "y", // apply
+        "",  // limit
+        "n", // groom
+        "n", // wayfinding
+        "n", // grill-batch
+    ];
+
+    let rerun = fixture.on_terminal(&[], &(typed.join("\n") + "\n"));
+
+    assert_ok(&rerun);
+    let now = fs::read_to_string(&file).unwrap();
+    assert!(!now.replace("\r\n", "").contains('\n'), "{now:?}");
+    assert!(lead_merge_line(&fixture).contains(" --merge --match-head-commit"));
+    let shown = text(&rerun.stdout);
+    let removed = shown
+        .lines()
+        .filter(|line| line.starts_with('-') && !line.starts_with("---"));
+    assert_eq!(removed.count(), 0, "{shown}");
+}
+
+#[test]
 fn a_herd_init_writes_with_squash_declines_nothing() {
     let fixture = Fixture::new(&["acme"]);
     fixture.allow_merges(true, false);
