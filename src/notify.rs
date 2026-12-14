@@ -395,8 +395,10 @@ pub fn forget_marks(mailboxes: &Mailboxes, member: &str) -> Vec<String> {
         BLOCK_RECORDED,
         BLOCK_REASON,
         "block-reason.lock",
+        "block-reason.new",
         "merges",
         "merges.lock",
+        "merges.new",
     ]
     .iter()
     .filter_map(|kind| mailboxes.marks().remove(member, kind).err())

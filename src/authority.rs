@@ -1393,44 +1393,99 @@ mod tests {
     ];
 
     #[test]
-    fn only_the_embedded_modules_name_mark_files() {
+    fn only_the_mark_store_names_mark_files() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut strays = vec![];
         for path in rust_files(&src) {
             let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
-            if !MAILBOX_MODULES.contains(&file) {
-                strays.extend(mark_file_strays(file, &fs::read_to_string(&path).unwrap()));
-            }
+            strays.extend(mark_file_strays(file, &fs::read_to_string(&path).unwrap()));
         }
         assert_eq!(strays, Vec::<String>::new());
     }
 
+    /// The one module that builds a mark's file name from its kind.
+    const MARK_STORE: &str = "report.rs";
+
     fn mark_file_strays(file: &str, text: &str) -> Vec<String> {
+        if file == MARK_STORE {
+            return vec![];
+        }
+        let bound = kind_bindings(text);
         let mut comments = Comments::default();
         production_lines(text)
             .filter(|line| {
-                comments.strip(line);
+                let code = comments.strip(line);
+                let literals: Vec<&str> = comments.literals.split('\n').collect();
+                let dotted = literals.iter().any(|l| *l == "." || l.contains(".{"));
+                let reaches_kind = literals.iter().any(|l| is_mark_kind(l))
+                    || bound.iter().any(|name| holds_word(&code, name));
                 MARK_FILES
                     .iter()
                     .any(|name| comments.literals.contains(name))
+                    || (dotted && reaches_kind)
             })
             .map(|line| format!("{file}: {}", line.trim()))
             .collect()
     }
 
+    /// Whether `literal` is a mark's kind, or starts one's sibling such as
+    /// `merges.lock`, as named in `MARK_FILES`.
+    fn is_mark_kind(literal: &str) -> bool {
+        MARK_FILES.iter().any(|name| {
+            let kind = &name[1..];
+            match kind.strip_suffix('-') {
+                Some(_) => literal.starts_with(kind),
+                None => {
+                    literal == kind
+                        || literal
+                            .strip_prefix(kind)
+                            .is_some_and(|rest| rest.starts_with('.'))
+                }
+            }
+        })
+    }
+
+    /// Names `text` binds to a mark kind with `let`, `const` or `static`.
+    fn kind_bindings(text: &str) -> Vec<String> {
+        let mut comments = Comments::default();
+        production_lines(text)
+            .filter_map(|line| {
+                let code = comments.strip(line);
+                if !comments.literals.split('\n').any(is_mark_kind) {
+                    return None;
+                }
+                let code = code.trim_start().trim_start_matches("pub ");
+                let rest = ["let mut ", "let ", "const ", "static "]
+                    .iter()
+                    .find_map(|keyword| code.strip_prefix(keyword))?;
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                (!name.is_empty()).then_some(name)
+            })
+            .collect()
+    }
+
+    fn holds_word(code: &str, word: &str) -> bool {
+        let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+        code.match_indices(word).any(|(at, _)| {
+            !code[..at].ends_with(is_ident) && !code[at + word.len()..].starts_with(is_ident)
+        })
+    }
+
     #[test]
     fn the_mark_file_check_catches_a_planted_write_but_not_a_kind() {
-        let text = "fn retire(dir: &Path, name: &str, spawned: &Spawned) {
-    std::fs::write(dir.join(format!(\"{name}.blocked\")), \"\");
-    let lock = dir.join(\"lead.merges.lock\");
-    let failed = dir.join(\".notify-herdr.failed\");
-    marks.create_new(name, \"blocked\");
-    marks.remove(name, \"merges.lock\");
-    let kind = \"notify-herdr.failed\";
-    if spawned.blocked {}
-    // a comment naming lead.merges
-}
-";
+        let text = "fn retire(dir: &Path, name: &str, spawned: &Spawned) {\n\
+                std::fs::write(dir.join(format!(\"{name}.blocked\")), \"\");\n\
+                let lock = dir.join(\"lead.merges.lock\");\n\
+                let failed = dir.join(\".notify-herdr.failed\");\n\
+                marks.create_new(name, \"blocked\");\n\
+                marks.remove(name, \"merges.lock\");\n\
+                let kind = \"notify-herdr.failed\";\n\
+                if spawned.blocked {}\n\
+                // a comment naming lead.merges\n\
+            }\n";
 
         assert_eq!(
             mark_file_strays("retire.rs", text),
@@ -1438,6 +1493,45 @@ mod tests {
                 "retire.rs: std::fs::write(dir.join(format!(\"{name}.blocked\")), \"\");",
                 "retire.rs: let lock = dir.join(\"lead.merges.lock\");",
                 "retire.rs: let failed = dir.join(\".notify-herdr.failed\");",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_holds_the_ledger_to_it_too() {
+        let text = "fn mark(dir: &Path, name: &str) {\n\
+                std::fs::write(dir.join(format!(\"{name}.blocked\")), \"\");\n\
+            }\n";
+
+        assert_eq!(
+            mark_file_strays("ledger.rs", text),
+            ["ledger.rs: std::fs::write(dir.join(format!(\"{name}.blocked\")), \"\");"]
+        );
+        assert_eq!(mark_file_strays("report.rs", text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_mark_file_check_catches_a_built_mark_name() {
+        let text = "fn retire(dir: &Path, name: &str, x: &str) {\n\
+                let a = dir.join(format!(\"{name}.{}\", \"blocked\"));\n\
+                let b = dir.join(name.to_owned() + \".\" + \"notified\");\n\
+                let c = dir.join(concat!(\"lead\", \".\", \"merges\"));\n\
+                let kind = \"no-broker\";\n\
+                let d = dir.join(format!(\"{name}.{kind}\"));\n\
+                let e = dir.join(\".\".to_owned() + \"notify-\" + x + \".failed\");\n\
+                let status = \"blocked\";\n\
+                let f = dir.join(format!(\"{name}.{}.tmp\", std::process::id()));\n\
+                let g = Path::new(\".\");\n\
+            }\n";
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            [
+                "retire.rs: let a = dir.join(format!(\"{name}.{}\", \"blocked\"));",
+                "retire.rs: let b = dir.join(name.to_owned() + \".\" + \"notified\");",
+                "retire.rs: let c = dir.join(concat!(\"lead\", \".\", \"merges\"));",
+                "retire.rs: let d = dir.join(format!(\"{name}.{kind}\"));",
+                "retire.rs: let e = dir.join(\".\".to_owned() + \"notify-\" + x + \".failed\");",
             ]
         );
     }
