@@ -56,7 +56,9 @@ for yourself. The herds run themselves in between.
   `stalled_after` minutes (30 by default).
 - `status` and the view show a worker that reported `done` and has stopped
   as `in review`, not herdr's `done`. The view's `PR` column shows each
-  member's PR, and a lead's reviewer row names the member it's reviewing.
+  member's PR. A lead's reviewer row names the member whose PR its
+  description names (as `PR <n>`), when only that member holds it, and
+  that member's status adds `· reviewer running`.
 - A member blocked on a permission prompt says why (`permission: <tool>
   <target>`) in `watch`, its notification and the view, through the new
   `PermissionRequest` hook that `install-hook` adds.
