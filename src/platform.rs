@@ -57,7 +57,12 @@ pub fn long_paths_enabled() -> Option<bool> {
             &mut bytes,
         )
     };
-    (status == 0).then_some(data != 0)
+    // A missing value is Windows's default: long paths off.
+    match status {
+        0 => Some(data != 0),
+        windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND => Some(false),
+        _ => None,
+    }
 }
 
 /// This process's parent; on Windows `None` once it has ended.
