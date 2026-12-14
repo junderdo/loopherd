@@ -64,17 +64,27 @@ pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<(String
 }
 
 /// How often a read with nothing to read looks again, on Windows.
-#[cfg(windows)]
 const POLL: Duration = Duration::from_millis(25);
 
 /// Reply lines from herdr.
 pub struct Lines(BufReader<Polled>);
 
-/// A connection whose reads on Windows fail with `WouldBlock` rather than
-/// wait; on Unix they block, bounded by a receive timeout. Pipes have no read timeout, and their nonblocking mode is a legacy one that
-/// fails once a request is written, so on Windows a read first peeks, as
-/// herdr's own client does.
+/// herdr's connection. On Unix reads block, for at most the receive timeout
+/// if one is set. Pipes have no read timeout, and their nonblocking mode is a
+/// legacy one that fails once a request is written, so on Windows a read
+/// first peeks, as herdr's own client does, and fails with `WouldBlock`
+/// rather than wait.
 pub struct Polled(Stream);
+
+/// Shuts the socket down, not just this descriptor: the stop handle from
+/// [`Lines::closer`] holds a clone that would keep herdr's end open.
+#[cfg(unix)]
+impl Drop for Polled {
+    fn drop(&mut self) {
+        let Stream::UdSocket(socket) = &self.0;
+        let _ = socket.inner().shutdown(std::net::Shutdown::Both);
+    }
+}
 
 impl Read for Polled {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -118,7 +128,7 @@ enum Got {
 }
 
 impl Lines {
-    /// The next line, polling until `deadline` or until `stop` is set.
+    /// The next line, waiting until `deadline` or until `stop` is set.
     fn next(&mut self, deadline: Option<Instant>, stop: &AtomicBool) -> Got {
         let mut line = Vec::new();
         loop {
@@ -135,19 +145,31 @@ impl Lines {
                     return Got::Ended;
                 }
             }
-            let room = (MAX_LINE + 1 - line.len()) as u64;
-            match self.0.by_ref().take(room).read_until(b'\n', &mut line) {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            // One read a pass, so a reply trickling in can't outrun the deadline.
+            let idle = match self.0.fill_buf() {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => true,
                 Err(_) => return Got::Ended,
-                Ok(_) if line.is_empty() => return Got::Ended,
-                Ok(_) if line.last() != Some(&b'\n') && line.len() > MAX_LINE => return Got::Ended,
-                Ok(_) => return Got::Line(String::from_utf8_lossy(&line).into_owned()),
-            }
+                Ok([]) if line.is_empty() => return Got::Ended,
+                Ok([]) => return Got::Line(String::from_utf8_lossy(&line).into_owned()),
+                Ok(read) => {
+                    let read = &read[..read.len().min(MAX_LINE + 1 - line.len())];
+                    let end = read.iter().position(|&b| b == b'\n');
+                    let taken = end.map_or(read.len(), |i| i + 1);
+                    line.extend_from_slice(&read[..taken]);
+                    self.0.consume(taken);
+                    match end {
+                        Some(_) => return Got::Line(String::from_utf8_lossy(&line).into_owned()),
+                        None if line.len() > MAX_LINE => return Got::Ended,
+                        None => false,
+                    }
+                }
+            };
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Got::TimedOut;
             }
-            #[cfg(windows)]
-            std::thread::sleep(POLL);
+            if idle && cfg!(windows) {
+                std::thread::sleep(POLL);
+            }
         }
     }
 
@@ -483,6 +505,34 @@ mod tests {
             .unwrap();
         assert!(e.to_string().contains("didn't answer"), "{e:#}");
         assert!(started.elapsed() < Duration::from_secs(3));
+        drop(held);
+    }
+
+    #[test]
+    fn a_reply_trickled_without_a_newline_still_times_out_on_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("herdr.sock");
+        let listener = listen(&socket);
+        let (held, hold) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap();
+            while hold.recv_timeout(Duration::from_millis(50)).is_err() {
+                if stream.write_all(b"x").is_err() {
+                    return;
+                }
+            }
+        });
+        let request = json!({"id": "loopherd", "method": "events.subscribe"});
+        let started = Instant::now();
+        let e = call(&socket, &request, Duration::from_millis(200))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("didn't answer"), "{e:#}");
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "{:?}",
+            started.elapsed()
+        );
         drop(held);
     }
 

@@ -1375,7 +1375,7 @@ mod tests {
     const UNASKED_HOME: &str = "LOOPHERD_TEST_UNASKED_HOME";
 
     #[test]
-    fn cli_herdr_with_no_herdr_to_ask_guesses_no_socket_on_unix() {
+    fn cli_herdr_with_no_herdr_to_ask_guesses_a_socket_only_on_windows() {
         let home = tempfile::tempdir().unwrap();
         let no_herdr = home.path().join("bin");
         std::fs::create_dir(&no_herdr).unwrap();
