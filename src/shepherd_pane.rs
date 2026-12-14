@@ -255,7 +255,7 @@ fn start_in(
     };
     let Some(unprompted) = unprompted else {
         // The prompt is in its input box, so the handoff stays used.
-        let unsubmitted = prompt::ensure_submitted(herdr, SHEPHERD, pane, &prompt).err();
+        let unsubmitted = prompt::ensure_submitted(herdr, SHEPHERD, pane, &prompt, false).err();
         return Ok(unsubmitted.map(|e| format!("{e:#}")));
     };
     let Some(resume) = resume else {

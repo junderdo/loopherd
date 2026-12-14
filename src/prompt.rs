@@ -17,16 +17,24 @@ const RESUBMITS: usize = 3;
 const TAKEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Makes sure `text`, just sent to `name` in `pane`, was submitted: the
-/// agent went to work on it, or its input box, once seen holding it, is empty.
+/// agent went to work on it, or finished it when `done_before` is false, or
+/// its input box, once seen holding it, is empty. `done_before` is whether
+/// `name` read `done`, or may have, before the prompt.
 /// herdr writes the paste and its Enter together, and a Claude that has only
 /// just started can take that Enter as part of the paste, so Enter is pressed
 /// again a few times, but only while the box visibly holds `text`: an Enter
 /// into a dialog would pick its default option.
-pub fn ensure_submitted(herdr: &dyn Herdr, name: &str, pane: &str, text: &str) -> Result<()> {
+pub fn ensure_submitted(
+    herdr: &dyn Herdr,
+    name: &str,
+    pane: &str,
+    text: &str,
+    done_before: bool,
+) -> Result<()> {
     let mut seen_holding = false;
     let mut enters = 0;
     for check in 0..=RESUBMITS {
-        if started(herdr, name)? {
+        if started(herdr, name, done_before)? {
             return Ok(());
         }
         let screen = herdr
@@ -122,11 +130,18 @@ pub fn delivered(
         .is_ok_and(|screen| input_box_holds(&screen, text))
 }
 
-fn started(herdr: &dyn Herdr, name: &str) -> Result<bool> {
-    // Not Done: a member already done before the prompt would read as having taken it.
-    let started = [AgentStatus::Working, AgentStatus::Blocked];
+fn started(herdr: &dyn Herdr, name: &str, done_before: bool) -> Result<bool> {
+    let started: &[AgentStatus] = if done_before {
+        &[AgentStatus::Working, AgentStatus::Blocked]
+    } else {
+        &[
+            AgentStatus::Working,
+            AgentStatus::Blocked,
+            AgentStatus::Done,
+        ]
+    };
     let outcome = herdr
-        .wait(name, &started, TAKEN_TIMEOUT)
+        .wait(name, started, TAKEN_TIMEOUT)
         .with_context(|| format!("wait for {name} to take its prompt"))?;
     Ok(outcome == WaitOutcome::Reached)
 }
@@ -178,7 +193,8 @@ pub fn prompt(
         record.prompt_sent = true;
         Ok(())
     })?;
-    ensure_submitted(herdr, name, &agent.pane_id, &text)
+    let done_before = agent.status == AgentStatus::Done;
+    ensure_submitted(herdr, name, &agent.pane_id, &text, done_before)
 }
 
 #[cfg(test)]
@@ -358,7 +374,7 @@ mod tests {
         let herdr = FakeHerdr::new(&[]).with_agent_in("a", AgentStatus::Idle);
         herdr.set_screen("w9:p9", &box_showing("[Pasted text #1 +40 lines]"));
 
-        let err = ensure_submitted(&herdr, "a", "w9:p9", "start work").unwrap_err();
+        let err = ensure_submitted(&herdr, "a", "w9:p9", "start work", false).unwrap_err();
 
         assert_eq!(
             format!("{err:#}"),
@@ -379,7 +395,7 @@ mod tests {
             let herdr = FakeHerdr::new(&[]).with_agent_in("a", AgentStatus::Idle);
             herdr.set_screen("w9:p9", &screen);
 
-            let err = ensure_submitted(&herdr, "a", "w9:p9", "start work").unwrap_err();
+            let err = ensure_submitted(&herdr, "a", "w9:p9", "start work", false).unwrap_err();
 
             assert_eq!(
                 format!("{err:#}"),
@@ -489,6 +505,40 @@ mod tests {
              press Enter in pane w9:p9"
         );
         assert_eq!(herdr.submits().len(), 3);
+    }
+
+    #[test]
+    fn force_on_an_idle_member_that_finishes_inside_the_wait_takes_its_done_as_the_prompt_taken() {
+        let herdr = FakeHerdr::new(&[]).with_agent_in("a", AgentStatus::Idle);
+        herdr.set_done_on_prompt();
+        herdr.set_screen_on_prompt("w9:p9", &box_showing("Try \"fix lint errors\""));
+        let mut ledger = ledger_with(AgentRecord {
+            prompt_sent: true,
+            ..record("a")
+        });
+
+        prompt(&herdr, &mut ledger, "a", true, &no_lead()).unwrap();
+
+        assert!(herdr.submits().is_empty());
+    }
+
+    #[test]
+    fn force_on_a_done_member_that_finishes_inside_the_wait_falls_to_its_box_and_gets_no_enter() {
+        let herdr = FakeHerdr::new(&[]).with_agent_in("a", AgentStatus::Done);
+        herdr.set_done_on_prompt();
+        herdr.set_screen_on_prompt("w9:p9", &box_showing("Try \"fix lint errors\""));
+        let mut ledger = ledger_with(AgentRecord {
+            prompt_sent: true,
+            ..record("a")
+        });
+
+        let err = prompt(&herdr, &mut ledger, "a", true, &no_lead()).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("isn't confirmed submitted"),
+            "{err:#}"
+        );
+        assert!(herdr.submits().is_empty());
     }
 
     #[test]
