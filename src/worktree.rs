@@ -179,7 +179,7 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
         .iter()
         .try_for_each(|args| clone_git(path, args).map(drop));
     if let Err(e) = checked_out {
-        let _ = std::fs::remove_dir_all(path);
+        let _ = remove_clone(path);
         return Err(e);
     }
     Ok(())
@@ -191,6 +191,8 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
 /// own refs.
 #[cfg(windows)]
 fn windows_settings(common: &Path) -> Vec<String> {
+    // git-lfs reads a relative store as inside the clone's own `.git`.
+    let common = std::path::absolute(common).unwrap_or_else(|_| common.to_path_buf());
     vec![
         "core.longpaths=true".to_string(),
         format!("lfs.storage={}", common.join("lfs").display()),
@@ -403,8 +405,11 @@ pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
         if let Some(reason) = clone.unmerged(repo)? {
             return Ok(Removal::Kept(reason));
         }
-        remove_clone(path)?;
-        return Ok(Removal::Removed);
+        return match remove_clone(path).map_err(anyhow::Error::downcast::<Held>) {
+            Ok(()) => Ok(Removal::Removed),
+            Err(Ok(Held(reason))) => Ok(Removal::Kept(reason)),
+            Err(Err(e)) => Err(e),
+        };
     }
     let path_str = path.to_str().context("worktree path is not UTF-8")?;
     if !is_linked_worktree(repo, path)? {
@@ -544,7 +549,7 @@ impl Clearing {
                 if let Some(why) = clone.unclean()? {
                     bail!("{} now has {why}", path.display());
                 }
-                remove_clone(path)?;
+                remove_clone(path).with_context(|| format!("remove {}", path.display()))?;
                 continue;
             }
             let path = path.to_str().context("worktree path is not UTF-8")?;
@@ -1009,8 +1014,27 @@ fn git_fed(repo: &Path, dir: &Path, args: &[&str], input: Vec<u8>) -> Result<std
     Ok(out)
 }
 
+#[cfg(windows)]
+mod removal;
+
+/// A clone left whole because something still holds it, and what.
+#[derive(Debug)]
+struct Held(String);
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Held {}
+
 /// Deletes a clone's directory; a symlink at `path` is refused, not followed.
+/// On Windows a clone something holds is kept whole, failing with [`Held`].
 fn remove_clone(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    return removal::remove(path);
+    #[cfg(unix)]
     std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
 }
 
@@ -5672,6 +5696,58 @@ mod windows_tests {
 
         let longpaths = git(&wt, &["config", "--get", "core.longpaths"]).unwrap();
         assert_eq!(longpaths.trim(), "true");
+    }
+
+    /// Opens `file` as a program that doesn't share deleting it does.
+    fn hold(file: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(file)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_clone_a_process_holds_is_kept_whole_naming_that_process() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let _held = hold(&wt.join(".git/HEAD"));
+
+        let removal = remove_if_merged(&repo, &wt).unwrap();
+
+        let Removal::Kept(reason) = removal else {
+            panic!("removed a held clone");
+        };
+        assert!(reason.starts_with("still in use after 6 tries"), "{reason}");
+        assert!(
+            reason.contains(&format!("(pid {})", std::process::id())),
+            "{reason}"
+        );
+        assert_eq!(current_branch(&wt), "feat/x");
+        let siblings = std::fs::read_dir(wt.parent().unwrap()).unwrap().count();
+        assert_eq!(siblings, 1, "a removal left something beside the clone");
+    }
+
+    #[test]
+    fn a_clone_let_go_of_while_removal_waits_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let held = hold(&wt.join(".git/HEAD"));
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            drop(held);
+        });
+
+        let removal = remove_if_merged(&repo, &wt).unwrap();
+
+        letting_go.join().unwrap();
+        assert_eq!(removal, Removal::Removed);
+        assert!(!wt.exists());
+        assert_eq!(std::fs::read_dir(wt.parent().unwrap()).unwrap().count(), 0);
     }
 
     #[test]

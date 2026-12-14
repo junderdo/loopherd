@@ -239,8 +239,17 @@ pub fn retire_and_close(
         }
         TabFate::Ours { tab_id, pane_id } => {
             out.extend(return_focus(herdr, procs, shepherd, &record, &pane_id));
+            // On Windows what the pane started can outlive its tab, holding the clone.
+            #[cfg(windows)]
+            let started = herdr
+                .shell_pid(&pane_id)
+                .ok()
+                .flatten()
+                .map(crate::process::tree);
             herdr.close_tab(&tab_id)?;
             out.push(format!("closed tab {tab_id}"));
+            #[cfg(windows)]
+            crate::process::stop_tree(&started.unwrap_or_default());
             None
         }
         TabFate::Kept { tab_id, reason } | TabFate::Taken { tab_id, reason } => {
