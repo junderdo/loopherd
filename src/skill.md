@@ -1056,6 +1056,16 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
 - The ledger stores absolute paths: moving a repo means editing
   `ledger.json` with `jq`, and moving the main checkout needs `git worktree
   repair`.
+- On Windows a member's clone keeps its LFS objects in the main checkout's
+  `.git/lfs`, shared by every member. Never run `git lfs prune` there or in
+  any member's clone while members exist: each knows only its own refs and
+  can delete another member's unpushed asset.
+- On Windows a clone something still holds (an editor, a shell, a virus
+  scan) is kept whole when retired or released; the `kept` line or the
+  error names the process where Windows can say. Retire stops what the
+  member's pane started while it still runs, but not a process that
+  outlived its launcher (a detached dev server, MSBuild's reused nodes), nor
+  anything once the tab is already gone. Close it, then rerun.
 
 ## Lead
 
