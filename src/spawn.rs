@@ -354,7 +354,7 @@ pub fn spawn(
     // The member is recorded and running, so a failed check is reported, not
     // returned, letting callers finish their bookkeeping for it.
     let unconfirmed = prompt.as_ref().and_then(|text| {
-        let done_before = agent.status == AgentStatus::Done;
+        let done_before = agent.status != AgentStatus::Idle;
         ensure_submitted(herdr, &req.name, &tab.pane_id, text, done_before)
             .with_context(|| format!("checking {}'s prompt was submitted", req.name))
             .err()

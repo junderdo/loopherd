@@ -134,7 +134,8 @@ struct State {
     /// A prompted agent stays as it was, rather than going `working` as
     /// Claude does on any prompt but a slash command.
     idle_on_prompt: bool,
-    /// A prompted agent finishes its turn before a wait sees it `working`.
+    /// A prompted agent reads `done` before a wait sees it `working`, as when
+    /// it takes the prompt and finishes, or its turn ends as the paste lands.
     done_on_prompt: bool,
     /// Submissions (a prompt's own Enter, or a later one) left to swallow,
     /// leaving the text in the input box and the agent idle.
@@ -428,7 +429,6 @@ impl FakeHerdr {
             return Ok(());
         }
         let working = !state.idle_on_prompt && !text.starts_with('/');
-        let done = state.done_on_prompt;
         let was_typed = state
             .screens
             .iter()
@@ -438,12 +438,7 @@ impl FakeHerdr {
             self.set_screen(&pane, &input_box(""));
         }
         if working {
-            let status = if done {
-                AgentStatus::Done
-            } else {
-                AgentStatus::Working
-            };
-            self.set_status(name, status);
+            self.set_status(name, AgentStatus::Working);
         }
         Ok(())
     }
@@ -1285,6 +1280,9 @@ impl Herdr for FakeHerdr {
             .prompts
             .push((name.to_string(), text.to_string()));
         self.enter(name, text)?;
+        if self.state.lock().unwrap().done_on_prompt {
+            self.set_status(name, AgentStatus::Done);
+        }
         if self.prompt_opens_dialog {
             self.set_status(name, AgentStatus::Blocked);
         }

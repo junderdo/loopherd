@@ -193,7 +193,7 @@ pub fn prompt(
         record.prompt_sent = true;
         Ok(())
     })?;
-    let done_before = agent.status == AgentStatus::Done;
+    let done_before = agent.status != AgentStatus::Idle;
     ensure_submitted(herdr, name, &agent.pane_id, &text, done_before)
 }
 
@@ -539,6 +539,23 @@ mod tests {
             "{err:#}"
         );
         assert!(herdr.submits().is_empty());
+    }
+
+    #[test]
+    fn force_on_a_member_not_read_idle_doesnt_take_a_later_done_for_a_prompt_left_in_its_box() {
+        for before in [AgentStatus::Working, AgentStatus::Unknown] {
+            let herdr = FakeHerdr::new(&[]).with_agent_in("a", before);
+            herdr.set_done_on_prompt();
+            herdr.swallow_enters(1);
+            let mut ledger = ledger_with(AgentRecord {
+                prompt_sent: true,
+                ..record("a")
+            });
+
+            prompt(&herdr, &mut ledger, "a", true, &no_lead()).unwrap();
+
+            assert_eq!(herdr.submits().len(), 1, "{before:?}");
+        }
     }
 
     #[test]
