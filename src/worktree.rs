@@ -2806,7 +2806,20 @@ mod tests {
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
         git_in(&wt, &["checkout", "--quiet", "--detach"]);
         commit(&wt, "tagged");
-        git_in(&wt, &["tag", "-a", "-m", "mine", "v1"]);
+        git_in(
+            &wt,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "tag",
+                "-a",
+                "-m",
+                "mine",
+                "v1",
+            ],
+        );
         git_in(&wt, &["checkout", "--quiet", "feat/x"]);
 
         assert_eq!(
