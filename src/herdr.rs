@@ -209,9 +209,9 @@ pub trait Herdr {
     /// The plugin `id` in the reached herdr's registry; `None` when neither
     /// installed nor linked. Gives up after `timeout`.
     fn plugin(&self, id: &str, timeout: Duration) -> Result<Option<Plugin>>;
-    /// The socket of the herdr these calls reach: the one herdr reports, else
-    /// where herdr would put it when it can't be run. `None` when herdr runs
-    /// but names none, or no config dir is known.
+    /// The socket of the herdr these calls reach: the one herdr reports.
+    /// When herdr can't be asked, `$HERDR_SOCKET_PATH`, and on Windows where
+    /// herdr would put it; `None` when that leaves nothing.
     fn socket(&self) -> Option<PathBuf>;
     /// The server as `herdr status server` reports it, giving up after `timeout`.
     fn server(&self, timeout: Duration) -> Result<Server>;
@@ -1216,7 +1216,7 @@ impl Herdr for CliHerdr {
                     let status: Value = serde_json::from_slice(&out.stdout).ok()?;
                     status["socket"].as_str().map(PathBuf::from)
                 }
-                _ => herdr_socket(|name| std::env::var_os(name)),
+                _ => unasked_socket(|name| std::env::var_os(name)),
             },
         )
     }
@@ -1233,7 +1233,7 @@ impl Herdr for CliHerdr {
             Err(e) => return Err(e.context("run herdr status server --json")),
             Ok(None) => {
                 return Ok(Server::NoAnswer {
-                    socket: herdr_socket(|name| std::env::var_os(name)),
+                    socket: unasked_socket(|name| std::env::var_os(name)),
                 });
             }
             Ok(Some(out)) => out,
@@ -1260,7 +1260,19 @@ impl Herdr for CliHerdr {
     }
 }
 
-/// The socket herdr itself would pick when it can't be asked:
+/// The socket when herdr can't be asked. Only Windows, where herdr names no
+/// socket in a pane's environment, guesses one: on Unix a guessed default could
+/// match a record's socket and pass for a herdr that may well be running.
+fn unasked_socket(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    match cfg!(windows) {
+        true => herdr_socket(var),
+        false => var("HERDR_SOCKET_PATH")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    }
+}
+
+/// The socket herdr itself would pick:
 /// `$HERDR_SOCKET_PATH`, then `$HERDR_SESSION`'s, then the default, under
 /// `$XDG_CONFIG_HOME`, else `%APPDATA%` on Windows and `~/.config` elsewhere.
 /// On Windows the path names a marker file, which says nothing about whether
@@ -1334,6 +1346,30 @@ mod tests {
             Some(PathBuf::from("/xdg/herdr/herdr.sock"))
         );
         assert_eq!(socket_with(&[]), None);
+    }
+
+    #[test]
+    fn an_unasked_herdr_s_socket_is_guessed_only_on_windows() {
+        let home = if cfg!(windows) { "APPDATA" } else { "HOME" };
+        let unasked = |vars: &[(&str, &str)]| {
+            unasked_socket(|name| {
+                vars.iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| OsString::from(v))
+            })
+        };
+        let session = [("HERDR_SESSION", "dev"), (home, "/home/me")];
+        let guessed = socket_with(&session);
+        assert!(guessed.is_some());
+        match cfg!(windows) {
+            true => assert_eq!(unasked(&session), guessed),
+            false => assert_eq!(unasked(&session), None),
+        }
+        assert_eq!(unasked(&[(home, "/home/me")]).is_some(), cfg!(windows));
+        assert_eq!(
+            unasked(&[("HERDR_SOCKET_PATH", "/run/env.sock"), (home, "/home/me")]),
+            Some(PathBuf::from("/run/env.sock"))
+        );
     }
 
     #[test]
