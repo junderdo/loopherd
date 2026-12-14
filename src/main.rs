@@ -618,6 +618,9 @@ enum Command {
         #[arg(long)]
         remove: bool,
     },
+    /// Print the oldest herdr loopherd supports, for the installer's herdr offers.
+    #[command(hide = true)]
+    MinHerdr,
     /// Block until a member needs the shepherd, print what happened, and exit:
     /// an unread report (marked read), a stop from the Stop hook that leaves a
     /// member paused, finished or failed, or one going blocked or gone in
@@ -1072,6 +1075,10 @@ fn main() -> ExitCode {
         Command::Update { check, version } => ("update", run_update(check, version)),
         Command::InstallHerdrKeys { remove } => {
             ("install-herdr-keys", run_install_herdr_keys(remove))
+        }
+        Command::MinHerdr => {
+            println!("{}", doctor::MIN_HERDR);
+            ("min-herdr", Ok(0))
         }
     };
     match result {
