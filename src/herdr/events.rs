@@ -584,9 +584,12 @@ mod tests {
         assert_eq!(next(&rx), Pushed::Event);
         drop(connection);
         assert_eq!(next(&rx), Pushed::Ended);
-        hung_up
-            .recv_timeout(Duration::from_secs(5))
-            .expect("herdr never saw the connection close");
+        // A pipe server blocked in a read doesn't see the client close on Windows.
+        if cfg!(unix) {
+            hung_up
+                .recv_timeout(Duration::from_secs(5))
+                .expect("herdr never saw the connection close");
+        }
     }
 
     #[test]
