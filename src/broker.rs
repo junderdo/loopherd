@@ -3117,8 +3117,9 @@ fn prune(replies: &Path, in_flight: &HashMap<String, Lane>) {
 struct HeldNotes {
     replies: PathBuf,
     round: AtomicU64,
-    /// Also guards the notes' files. A request withdrawn while held keeps its entry until a
-    /// round reads the ledger, so the map stays bounded by the requests.
+    /// Also serializes the lanes' and the sweep's writes of the notes' files; `prune` and
+    /// the client remove notes without it. A request withdrawn while held keeps its entry
+    /// until a round reads the ledger, so the map stays bounded by the requests.
     written_in: Mutex<HashMap<String, u64>>,
 }
 
@@ -3137,10 +3138,14 @@ impl HeldNotes {
     }
 
     fn hold(&self, id: &str, why: &str) {
+        self.hold_with(id, why, write_replacing);
+    }
+
+    fn hold_with(&self, id: &str, why: &str, write: impl FnOnce(&Path, &str) -> Result<()>) {
         // Written under the lock, so a sweep never drops the record of a note yet to land.
         let mut written_in = self.written_in.lock().unwrap();
         written_in.insert(id.into(), self.round.load(Ordering::SeqCst));
-        let _ = write_replacing(&held_note(&self.replies, id), why);
+        let _ = write(&held_note(&self.replies, id), why);
     }
 
     fn clear(&self, id: &str) {
@@ -5716,6 +5721,36 @@ mod tests {
             std::fs::read_to_string(held_note(dir.path(), "fresh")).unwrap(),
             "ledger unreadable"
         );
+    }
+
+    #[test]
+    fn clearing_a_held_note_drops_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = HeldNotes::new(dir.path().into());
+        notes.hold("a", "ledger unreadable");
+
+        notes.clear("a");
+
+        assert!(!held_note(dir.path(), "a").exists());
+        assert!(!notes.written_in.lock().unwrap().contains_key("a"));
+    }
+
+    #[test]
+    fn a_held_note_is_written_under_the_lock_the_sweep_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = HeldNotes::new(dir.path().into());
+        let mut locked_while_written = None;
+
+        notes.hold_with("a", "ledger unreadable", |path, why| {
+            locked_while_written = Some(matches!(
+                notes.written_in.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            write_replacing(path, why)
+        });
+
+        assert_eq!(locked_while_written, Some(true));
+        assert!(held_note(dir.path(), "a").exists());
     }
 
     #[test]
