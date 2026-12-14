@@ -6608,6 +6608,18 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_over_other_herds_reports_no_down_lead_outside_them() {
+        let (mut world, notifier, _) = guarded("", vec![]);
+        let prs = ["prs".to_string()];
+        assert_eq!(world.shepherd_polls_over(&prs, &notifier, &DOWN), None);
+        assert!(notifier.sent().is_empty(), "{:?}", notifier.sent());
+        assert_eq!(
+            world.shepherd_polls(&notifier, &DOWN).unwrap(),
+            ["lead-cards no broker"]
+        );
+    }
+
+    #[test]
     fn a_broker_back_then_down_again_wakes_the_shepherd_again() {
         let (mut world, notifier, _) = guarded("", vec![]);
         assert_eq!(
