@@ -1598,6 +1598,26 @@ mod windows_tests {
     }
 
     #[test]
+    fn the_junction_reaches_the_skill_when_the_claude_dir_is_itself_a_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles/claude");
+        fs::create_dir_all(&dotfiles).unwrap();
+        junction::create(&dotfiles, dir.path().join(".claude")).unwrap();
+
+        install(&linked(dir.path())).unwrap();
+
+        let at = dir.path().join(".claude/skills/loopherd");
+        assert_eq!(fs::read_to_string(at.join("SKILL.md")).unwrap(), SKILL);
+        assert_eq!(
+            link_state(
+                &dir.path().join(".agents/skills"),
+                &dir.path().join(".claude/skills")
+            ),
+            Link::Ours
+        );
+    }
+
+    #[test]
     fn installing_again_keeps_the_junction() {
         let dir = tempfile::tempdir().unwrap();
         install(&linked(dir.path())).unwrap();
