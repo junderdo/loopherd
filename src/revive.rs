@@ -250,20 +250,14 @@ pub fn revive(
             }
         }
         warnings.extend(handoff_warnings);
-        let path_changed = kept_path() != path_before;
-        let restart = path_changed || broker::restart_owed(&req.paths, &record.name);
+        let restart = kept_path() != path_before || broker::restart_owed(&req.paths, &record.name);
         if record.is_lead()
             && !record.retired
             && !req.dry_run
             && !elsewhere(here.as_deref(), &record)
             && (!req.brokers_only || matches!(outcome, Outcome::Alive { .. }))
             && let Err(e) = match restart {
-                // Owed before the restart, which may fail before it marks one owed itself.
-                true => match path_changed {
-                    true => broker::owe_restart(&req.paths, &record.name),
-                    false => Ok(()),
-                }
-                .and_then(|()| (req.restart_broker)(&req.paths, &record.name, RESTART_WITHIN)),
+                true => (req.restart_broker)(&req.paths, &record.name, RESTART_WITHIN),
                 false => (req.broker)(&req.paths, &record.name).map(|_| ()),
             }
         {
@@ -4289,6 +4283,69 @@ mod tests {
         let (out, code) = run(&herdr, &mut ledger, &req);
 
         assert_eq!(code, 1, "{out}");
+        assert!(broker::restart_owed(&own_paths(), "lead-old"));
+    }
+
+    /// A ledger whose update panics, as a revive killed just after relaunching a member.
+    struct KilledOnUpdate(MemLedger);
+
+    impl Ledger for KilledOnUpdate {
+        fn entries(&self) -> Result<std::collections::BTreeMap<String, AgentRecord>> {
+            self.0.entries()
+        }
+        fn record(&mut self, record: AgentRecord) -> Result<()> {
+            self.0.record(record)
+        }
+        fn update(
+            &mut self,
+            _: &str,
+            _: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
+        ) -> Result<AgentRecord> {
+            panic!("killed");
+        }
+        fn remove_herd(
+            &mut self,
+            herd: &str,
+            before: &mut dyn FnMut(&[String]) -> Result<()>,
+        ) -> Result<crate::ledger::RemovedHerd> {
+            self.0.remove_herd(herd, before)
+        }
+        fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
+            self.0.started(name, at, resumed)
+        }
+    }
+
+    #[test]
+    fn a_revive_killed_after_keeping_a_changed_path_leaves_the_restart_owed() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = KilledOnUpdate(ledger([lead("lead-old", cwd.path())]));
+        let old = sandbox::Lead {
+            herd: "h".into(),
+            args: vec![],
+            path: None,
+        };
+        std::fs::write(
+            own_paths().config_dir().join("sandbox/lead-old.lead.json"),
+            serde_json::to_string(&old).unwrap(),
+        )
+        .unwrap();
+        let req = ReviveRequest {
+            restart_broker: |_, _, _| panic!("the broker step is never reached"),
+            ..request()
+        };
+
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| {
+                s.to_string()
+            })
+        }));
+
+        assert!(killed.is_err());
+        let kept = sandbox::Lead::kept(&own_paths(), "lead-old")
+            .unwrap()
+            .unwrap();
+        assert!(kept.path.is_some(), "revive kept the new PATH");
         assert!(broker::restart_owed(&own_paths(), "lead-old"));
     }
 

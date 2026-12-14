@@ -3434,8 +3434,7 @@ pub fn restart_owed(paths: &Paths, lead: &str) -> bool {
     !restarting(&restart) && owed_file(paths, lead).exists() && !restarting(&restart)
 }
 
-/// Marks a restart of `lead`'s broker owed, for a caller that may fail before
-/// [`restart_broker`] marks it.
+/// Marks a restart of `lead`'s broker owed, as keeping a lead's changed `PATH` does.
 pub fn owe_restart(paths: &Paths, lead: &str) -> Result<()> {
     validate_name(lead)?;
     let owed = owed_file(paths, lead);

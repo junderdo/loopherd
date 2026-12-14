@@ -1061,6 +1061,12 @@ fn start(
             path: recorded_path(path, &[worktree.as_path(), paths.state.as_path()]),
             ..lead.clone()
         };
+        let set = |path: &Option<String>| path.clone().filter(|p| !p.is_empty());
+        let before = Lead::kept(paths, name)?;
+        // Owed before the new PATH is kept, so a caller killed before restarting the broker still owes it.
+        if before.is_some_and(|before| set(&before.path) != set(&kept.path)) {
+            crate::broker::owe_restart(paths, name)?;
+        }
         let file = lead_file(paths, name);
         std::fs::write(&file, serde_json::to_string_pretty(&kept)? + "\n")
             .with_context(|| format!("write {}", file.display()))?;
