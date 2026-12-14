@@ -2276,12 +2276,10 @@ fn c() {}
     fn state_path_strays(file: &str, text: &str) -> Vec<String> {
         let mut strays = vec![];
         let mut function = String::new();
-        let mut comments = Comments::default();
-        for line in chains_joined(text) {
-            if line.ends_with("mod tests {") {
+        for (code, defined) in chains_joined(text) {
+            if code.ends_with("mod tests {") {
                 break;
             }
-            let (code, defined) = comments.strip_naming(&line);
             if let Some(name) = defined {
                 function = name;
             }
@@ -2291,25 +2289,54 @@ fn c() {}
             // `local_paths()`'s callers are capped by their own test.
             let read = code.replace("local_paths().state", "local_paths()");
             if STATE_PATHS.iter().any(|name| read.contains(name)) && !allowed {
-                strays.push(format!("{file}: {function}: {line}"));
+                strays.push(format!("{file}: {function}: {code}"));
             }
         }
         strays
     }
 
-    /// `text`'s trimmed lines, each with the `.`-led lines rustfmt split
-    /// its method chain onto appended.
-    fn chains_joined(text: &str) -> Vec<String> {
-        let mut lines: Vec<String> = vec![];
-        for line in text.lines().map(str::trim) {
+    /// `text`'s lines as trimmed code without comments, each with the
+    /// `.`-led lines rustfmt split its method chain onto appended, and the
+    /// function its first line defines.
+    fn chains_joined(text: &str) -> Vec<(String, Option<String>)> {
+        let mut comments = Comments::default();
+        let mut lines: Vec<(String, Option<String>)> = vec![];
+        for line in text.lines() {
+            let (code, defined) = comments.strip_naming(line);
+            let code = code.trim();
             match lines.last_mut() {
-                Some(head) if line.starts_with('.') && !line.starts_with("..") => {
-                    head.push_str(line)
+                _ if code.is_empty() => {}
+                Some((head, _)) if code.starts_with('.') && !code.starts_with("..") => {
+                    head.push_str(code)
                 }
-                _ => lines.push(line.to_string()),
+                _ => lines.push((code.to_string(), defined)),
             }
         }
         lines
+    }
+
+    #[test]
+    fn the_state_path_check_sees_a_chain_past_a_comment_on_its_links() {
+        let text = "fn run_other(paths: &Paths) -> PathBuf {
+    paths // the state dir
+        .state
+        .join(\"ledger.json\")
+}
+fn run_more(paths: &Paths) -> PathBuf {
+    paths
+        .state
+        // the pauses
+        .join(\"paused\")
+}
+";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            [
+                "main.rs: run_other: paths.state.join(\"ledger.json\")",
+                "main.rs: run_more: paths.state.join(\"paused\")",
+            ]
+        );
     }
 
     #[test]
