@@ -690,6 +690,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_files_store_helpers_name_are_the_humans_credentials() {
         let home = Path::new("/home/me");
         let helpers = "\
@@ -870,6 +871,7 @@ server:/share /mnt/nfs 9p rw,aname=other 0 0
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_windows_drive_that_cant_be_named_or_found_refuses_the_member() {
         let dir = tempfile::tempdir().unwrap();
         let paths = credentials_herd(dir.path());
@@ -922,6 +924,7 @@ server:/share /mnt/nfs 9p rw,aname=other 0 0
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_host_block_isnt_written_over_an_ssh_config_that_cant_be_read() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {

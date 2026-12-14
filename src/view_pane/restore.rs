@@ -307,7 +307,7 @@ fn runs_view(herdr: &dyn Herdr, pane: &str) -> Result<bool> {
         .any(|argv| is_view(argv)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};

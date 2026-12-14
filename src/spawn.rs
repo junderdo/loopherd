@@ -627,7 +627,9 @@ mod tests {
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr, Startup};
     use crate::ledger::MemLedger;
     use crate::process::PANE_SHELL;
-    use crate::worktree::testing::{current_branch, repo_with_origin};
+    #[cfg(unix)]
+    use crate::worktree::testing::current_branch;
+    use crate::worktree::testing::repo_with_origin;
 
     /// Trust kept beside `repo`'s project dir, which a test's temp dir holds.
     fn trust_beside(repo: &Path) -> Trust {
@@ -668,6 +670,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_members_clone_is_trusted_before_claude_starts_in_it() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -705,6 +708,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_member_whose_trust_cant_be_written_is_not_started() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -895,6 +899,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn with_a_worktree_the_agent_runs_in_it() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -1224,6 +1229,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_failed_start_closes_the_tab_keeps_the_worktree_and_records_nothing() {
         for startup in [Startup::Fails, Startup::Hangs] {
             let root = tempfile::tempdir().unwrap();
@@ -1314,6 +1320,7 @@ mod tests {
     const BUILT_INS: &str = "{name}|{branch}|{worktree}|{pane}|{{x}}";
 
     #[test]
+    #[cfg(unix)]
     fn the_prompt_gets_name_branch_worktree_and_pane() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());

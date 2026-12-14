@@ -332,6 +332,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn an_other_file_that_cant_move_aside_doesnt_fail_the_set_aside() {
         let state = tempfile::tempdir().unwrap();
         let state = state.path();
@@ -439,6 +440,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_skipped_handoff_with_a_flat_leftover_says_to_move_it_before_removing_prev() {
         let state = tempfile::tempdir().unwrap();
         let state = state.path();

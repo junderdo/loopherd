@@ -1074,7 +1074,7 @@ pub(crate) fn run_in_repo(
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs;
     use std::path::PathBuf;

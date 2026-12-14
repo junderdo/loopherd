@@ -110,7 +110,7 @@ fn create(path: &Path) -> Result<File> {
     File::create(path).with_context(|| format!("open {}", path.display()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

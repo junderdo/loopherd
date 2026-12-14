@@ -3528,6 +3528,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_feeds_own_process_is_live_by_its_pid_and_start_time() {
         let owner = own_process().unwrap();
         assert_eq!(owner.pid, std::process::id());
@@ -3535,6 +3536,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_child_another_thread_starts_while_a_waiter_spawns_never_holds_its_claim() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();

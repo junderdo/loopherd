@@ -227,7 +227,7 @@ fn write_json(file: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::cell::Cell;

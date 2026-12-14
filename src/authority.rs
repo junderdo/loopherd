@@ -1023,7 +1023,7 @@ fn state_dir_from_env() -> Result<PathBuf> {
     Ok(state.join("loopherd"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;

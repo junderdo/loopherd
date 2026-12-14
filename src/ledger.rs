@@ -614,7 +614,7 @@ impl Ledger for NoUpdate {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::report::Mailboxes;

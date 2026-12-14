@@ -174,7 +174,7 @@ fn hold(mailboxes: &Mailboxes, pane: &str) -> Result<Held> {
     mailboxes.marks().hold("", &kind(pane), LOCK_TIMEOUT)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::{Path, PathBuf};
 

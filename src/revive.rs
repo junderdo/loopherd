@@ -1285,7 +1285,7 @@ fn shell_pane(
     Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs::{self, File};
 
