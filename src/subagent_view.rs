@@ -107,10 +107,28 @@ pub fn input_box_holds(screen: &str, text: &str) -> bool {
     !typed.is_empty() && (text.trim_start().starts_with(typed) || typed.starts_with("[Pasted text"))
 }
 
+/// Whether the latest prompt Claude's transcript on `screen` shows, the
+/// lowest `❯` line above its live box, begins `text`: Claude echoes a
+/// submitted prompt there.
+pub fn prompt_echoed(screen: &str, text: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(unboxed).collect();
+    let Some(bottom) = lines.iter().rposition(is_rule) else {
+        return false;
+    };
+    let Some(top) = lines[..bottom].iter().rposition(is_rule) else {
+        return false;
+    };
+    lines[..top]
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix('❯'))
+        .map(str::trim)
+        .is_some_and(|echoed| !echoed.is_empty() && text.trim_start().starts_with(echoed))
+}
+
 /// Claude's live prompt box (between the last two rules) and the footer
 /// below it; without that box, the lowest `❯` line and what follows it.
 fn prompt_box<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], &'a [&'a str])> {
-    let is_rule = |line: &&str| !line.is_empty() && line.chars().all(|c| c == '─');
     let rules = lines.iter().rposition(is_rule).and_then(|bottom| {
         let top = lines[..bottom].iter().rposition(is_rule)?;
         Some((top, bottom))
@@ -122,6 +140,10 @@ fn prompt_box<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], &'a [&'a str])
             Some((&lines[at..=at], &lines[at..]))
         }
     }
+}
+
+fn is_rule(line: &&str) -> bool {
+    !line.is_empty() && line.chars().all(|c| c == '─')
 }
 
 /// `(selected, entry)` for an agent picker line, `◯ entry` or `● entry`.
@@ -230,6 +252,21 @@ mod tests {
         ));
         assert!(!input_box_holds("● done\n❯ \n", text));
         assert!(!input_box_holds("● done\n", text));
+    }
+
+    #[test]
+    fn only_the_latest_prompt_above_the_box_counts_as_echoed() {
+        let text = "line one of the ask, then more\nline two";
+        let echoed = format!("❯ line one of the ask,\n  then more\n● ok\n\n{MAIN_VIEW}");
+        assert!(prompt_echoed(&echoed, text));
+        let older = format!("❯ line one of the ask\n● ok\n❯ another ask\n● ok\n{MAIN_VIEW}");
+        assert!(!prompt_echoed(&older, text));
+        assert!(!prompt_echoed(MAIN_VIEW, text));
+        assert!(!prompt_echoed(
+            &MAIN_VIEW.replace("❯ \n", "❯ line one\n"),
+            text
+        ));
+        assert!(!prompt_echoed("❯ line one of the ask\n", text));
     }
 
     #[test]
