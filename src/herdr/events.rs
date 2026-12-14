@@ -583,8 +583,10 @@ mod tests {
             .unwrap();
         assert_eq!(next(&rx), Pushed::Event);
         drop(connection);
-        hung_up.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(next(&rx), Pushed::Ended);
+        hung_up
+            .recv_timeout(Duration::from_secs(5))
+            .expect("herdr never saw the connection close");
     }
 
     #[test]
