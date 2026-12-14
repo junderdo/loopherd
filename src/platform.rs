@@ -33,6 +33,33 @@ pub fn executable(meta: &std::fs::Metadata) -> bool {
     return meta.is_file();
 }
 
+/// Whether Windows lets programs use paths over `MAX_PATH`, as its
+/// `LongPathsEnabled` value says; `None` when it can't be read.
+#[cfg(windows)]
+pub fn long_paths_enabled() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"SYSTEM\CurrentControlSet\Control\FileSystem");
+    let value = wide("LongPathsEnabled");
+    let mut data = 0u32;
+    let mut bytes = std::mem::size_of::<u32>() as u32;
+    // SAFETY: both names are NUL-terminated, and `data` holds `bytes` bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut data).cast(),
+            &mut bytes,
+        )
+    };
+    (status == 0).then_some(data != 0)
+}
+
 /// This process's parent; on Windows `None` once it has ended.
 pub fn parent_id() -> Option<u32> {
     #[cfg(unix)]
