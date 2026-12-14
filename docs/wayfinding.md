@@ -259,6 +259,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D250](decisions/D250.md) | Amends D145, D112. An attended grill reports its PR as `done`, which the watch prints; a lead with merge on merges it with no reviewer, checking only CI and mergeability, and `tell`s the grill back on a failure; otherwise the human merges. A squash-merged clone is judged by content through its objects, so the reap removes it (LH-966). |
 | [D251](decisions/D251.md) | Amends D193. Past 100 ms the lock-record reader compares back-to-back reads, with its millisecond wait between pairs, so a busy writer no longer pushes it to the unchecked one-second read (LH-879). |
 | [D252](decisions/D252.md) | Amends D248. herdr's socket API runs over one `interprocess` helper with polled reads (a peek first on Windows), no read timeout; the socket is herdr's report, else on Windows resolved in herdr's order; access denied names elevation; Windows CI smoke-tests a real herdr (LH-952). |
+| [D253](decisions/D253.md) | Amends D122. `scripts/install` run from a linked worktree records the main checkout (git common dir's parent), and from a member clone its `loopherd.checkout` when that is a checkout with the same origin, else the clone with a warning; `commit` stays the tree's `HEAD`, which D185's comparison already handles; one line names the recorded checkout when it differs (LH-520). |
 
 ## Emerging model
 

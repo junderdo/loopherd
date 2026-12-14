@@ -178,7 +178,9 @@ enum Command {
     /// `lead_defaults.review_rounds`, each lead's review-round limit,
     /// `shepherd.self_restart` or `herdr_plugin.revive_on_startup` (`true` or
     /// `false`), `shepherd.self_restart_quiet`, the minutes the self-restart
-    /// waits for no prompt (1 to 25, default 5), `view.theme`, `loopherd view`'s palette: `purple-orange`,
+    /// waits for no prompt (1 to 25, default 5; a pause of over 30 seconds in
+    /// its checks, such as a sleep, restarts them, so a long window may run
+    /// past the 30-minute give-up), `view.theme`, `loopherd view`'s palette: `purple-orange`,
     /// `phosphor` or `catppuccin`, or `view.layout`, how the view and the
     /// shepherd share a tab: `side-by-side` (the default) or `stacked`.
     Config {
