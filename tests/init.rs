@@ -6881,10 +6881,10 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
              commits or edits to <path>\" >&2; false)) && `\nand end it, before any `# <reason>`, \
              with ` && git push -q origin HEAD:main`"
         ),
-        "- mark ready: `(awk -v value=' ready-for-agent' '{{".into(),
-        "<path> > <path>.tmp && cat <path>.tmp > <path> && rm <path>.tmp || {{ rm -f <path>.tmp; false; }}) && git commit -qm \"Mark <path> ready\" -- <path>`".into(),
-        "- close: `(awk -v value=' closed' -v replace=1 '{{".into(),
-        "<path> > <path>.tmp && cat <path>.tmp > <path> && rm <path>.tmp || {{ rm -f <path>.tmp; false; }}) && git commit -qm \"Close <path>\" -- <path>  # <reason>`".into(),
+        "- mark ready: `(cp -p <path> <path>.tmp && awk -v value=' ready-for-agent' '{{".into(),
+        "<path> > <path>.tmp && mv <path>.tmp <path> || {{ rm -f <path>.tmp; false; }}) && git commit -qm \"Mark <path> ready\" -- <path>`".into(),
+        "- close: `(cp -p <path> <path>.tmp && awk -v value=' closed' -v replace=1 '{{".into(),
+        "<path> > <path>.tmp && mv <path>.tmp <path> || {{ rm -f <path>.tmp; false; }}) && git commit -qm \"Close <path>\" -- <path>  # <reason>`".into(),
         "Never change a Status: line".into(),
     ] {
         assert!(
@@ -7310,6 +7310,10 @@ fn local_mark_ready_and_close_lines_keep_the_issue_files_mode() {
             0o755,
             "{form}"
         );
+        assert!(
+            !fixture.repo().join(format!("{LOGIN}.tmp")).exists(),
+            "{form}"
+        );
         let summary = git_command(&fixture.repo())
             .args(["show", "--summary", "--format=", "HEAD"])
             .output()
@@ -7332,6 +7336,79 @@ fn a_failed_local_mark_ready_or_close_line_leaves_no_tmp_file() {
             "{form}"
         );
         assert!(!fixture.repo().join(missing).exists(), "{form}");
+    }
+}
+
+/// The parenthesised Status rewrite of the local groom `form` line for
+/// `path`, without the checkout guard or the commit around it.
+fn local_rewrite_step(fixture: &Fixture, form: &str, path: &str) -> String {
+    let line = local_groom_line(fixture, form, path);
+    let from = line.find("(cp -p ").unwrap() + 1;
+    let to = line.find(") && git commit").unwrap();
+    line[from..to].to_string()
+}
+
+fn run_in_repo(fixture: &Fixture, step: &str, path_var: &str) -> Output {
+    Command::new("sh")
+        .args(["-c", step])
+        .current_dir(fixture.repo())
+        .env("PATH", path_var)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_local_rewrite_whose_write_back_fails_leaves_the_issue_file_as_it_was() {
+    let failing = TempDir::new().unwrap();
+    for name in ["cat", "mv"] {
+        executable(&failing.path().join(name), "#!/bin/sh\nexit 1\n");
+    }
+    let path_var = format!(
+        "{}:{}",
+        failing.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    for form in ["mark ready", "close"] {
+        let fixture = local_groom_fixture(LOCAL_ISSUES);
+        let issue = fixture.repo().join(LOGIN);
+        let before = fs::read_to_string(&issue).unwrap();
+
+        let out = run_in_repo(
+            &fixture,
+            &local_rewrite_step(&fixture, form, LOGIN),
+            &path_var,
+        );
+
+        assert!(!out.status.success(), "{form}");
+        assert_eq!(fs::read_to_string(&issue).unwrap(), before, "{form}");
+        assert!(
+            !fixture.repo().join(format!("{LOGIN}.tmp")).exists(),
+            "{form}"
+        );
+    }
+}
+
+#[test]
+fn a_local_rewrite_of_an_unreadable_issue_file_alone_exits_non_zero() {
+    for form in ["mark ready", "close"] {
+        let fixture = local_groom_fixture(LOCAL_ISSUES);
+        let issue = fixture.repo().join(LOGIN);
+        let before = fs::read_to_string(&issue).unwrap();
+        fs::set_permissions(&issue, fs::Permissions::from_mode(0o200)).unwrap();
+
+        let out = run_in_repo(
+            &fixture,
+            &local_rewrite_step(&fixture, form, LOGIN),
+            &std::env::var("PATH").unwrap(),
+        );
+
+        fs::set_permissions(&issue, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!out.status.success(), "{form}");
+        assert_eq!(fs::read_to_string(&issue).unwrap(), before, "{form}");
+        assert!(
+            !fixture.repo().join(format!("{LOGIN}.tmp")).exists(),
+            "{form}"
+        );
     }
 }
 
