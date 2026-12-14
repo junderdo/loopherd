@@ -43,7 +43,8 @@ pub fn parent_id() -> Option<u32> {
 
 /// Opens `path` with `options`, a file it creates getting Unix `mode`. On
 /// Windows an owner-only `mode` gives a file it creates the owner-only DACL
-/// just after, before the caller writes to it; a file that can't get it is removed.
+/// through its handle just after, before the caller writes to it; a file
+/// that can't get it is removed.
 pub fn open_with_mode(options: &mut OpenOptions, path: &Path, mode: u32) -> io::Result<File> {
     #[cfg(unix)]
     return std::os::unix::fs::OpenOptionsExt::mode(options, mode).open(path);
@@ -51,7 +52,11 @@ pub fn open_with_mode(options: &mut OpenOptions, path: &Path, mode: u32) -> io::
     {
         let existed = std::fs::symlink_metadata(path).is_ok();
         let file = options.open(path)?;
-        if !existed && let Err(e) = set_mode(path, mode) {
+        let owner_only = mode & 0o077 == 0;
+        if !existed
+            && owner_only
+            && let Err(e) = acl::protect_file(&file)
+        {
             drop(file);
             let _ = std::fs::remove_file(path);
             return Err(e);
@@ -247,6 +252,22 @@ mod windows_tests {
 
         assert_eq!(dacl_of(&file), owner_only_file());
         assert_eq!(mode_of(&file).unwrap(), 0o600);
+    }
+
+    #[test]
+    fn the_owner_only_dacl_goes_to_the_open_file_not_what_its_path_names_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let opened = dir.path().join("opened");
+        let moved = dir.path().join("moved");
+        let file = File::create(&opened).unwrap();
+        std::fs::rename(&opened, &moved).unwrap();
+        std::fs::write(&opened, "planted").unwrap();
+        let planted = dacl_of(&opened);
+
+        acl::protect_file(&file).unwrap();
+
+        assert_eq!(dacl_of(&moved), owner_only_file());
+        assert_eq!(dacl_of(&opened), planted);
     }
 
     #[test]

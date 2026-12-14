@@ -1,15 +1,19 @@
 //! Owner-only files and folders on Windows: a protected DACL granting this
 //! user and SYSTEM alone, set explicitly rather than inherited.
 
+use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorControl,
@@ -17,16 +21,17 @@ use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
     TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    READ_CONTROL, ReOpenFile, WRITE_DAC,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// Gives `path` the owner-only DACL, replacing whatever it inherited. It
 /// names the user rather than the object's owner, which is Administrators
 /// for what an elevated run makes, so elevated and plain runs share files.
 pub fn protect(path: &Path) -> io::Result<()> {
-    let user = user_sid_string()?;
-    let inherit = if path.is_dir() { "OICI" } else { "" };
-    let sddl = format!("D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;{user})");
-    let descriptor = Descriptor::from_sddl(&sddl)?;
+    let descriptor = owner_only(path.is_dir())?;
     let dacl = descriptor.dacl()?;
     let name = wide(path);
     // SAFETY: name is NUL-terminated and dacl points into descriptor, alive for the call.
@@ -42,6 +47,46 @@ pub fn protect(path: &Path) -> io::Result<()> {
         )
     };
     win32(status)
+}
+
+/// Gives the open plain file `file` the owner-only DACL, as [`protect`]
+/// does, through its handle, so a path swapped for a link can't redirect it.
+pub fn protect_file(file: &File) -> io::Result<()> {
+    let descriptor = owner_only(false)?;
+    let dacl = descriptor.dacl()?;
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // std opens without WRITE_DAC; reopening the handle reaches the same file, never its
+    // path, and a handle to a link stays on the link.
+    let (access, flags) = (WRITE_DAC | READ_CONTROL, FILE_FLAG_OPEN_REPARSE_POINT);
+    // SAFETY: `file` keeps its handle open for the call.
+    let reopened = unsafe { ReOpenFile(file.as_raw_handle(), access, share, flags) };
+    if reopened == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ReOpenFile returned a new handle this function alone owns.
+    let reopened = unsafe { OwnedHandle::from_raw_handle(reopened) };
+    // SAFETY: the handle is open, and dacl points into descriptor, alive for the call.
+    let status = unsafe {
+        SetSecurityInfo(
+            reopened.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null(),
+        )
+    };
+    win32(status)
+}
+
+/// The owner-only descriptor: this user and SYSTEM, inherited by what a dir holds.
+fn owner_only(dir: bool) -> io::Result<Descriptor> {
+    let user = user_sid_string()?;
+    let inherit = if dir { "OICI" } else { "" };
+    Descriptor::from_sddl(&format!(
+        "D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;{user})"
+    ))
 }
 
 /// Whether `path`'s DACL is protected from inheritance, as [`protect`] leaves it.
