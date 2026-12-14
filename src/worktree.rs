@@ -216,7 +216,11 @@ fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str) -> Result<()> {
     if ours == theirs || !is_ancestor(repo, &ours, &theirs)? {
         return Ok(());
     }
-    let merge = [&NO_HOOKS[..], &["merge", "--quiet", "--ff-only", &theirs]].concat();
+    let merge = [
+        &no_hooks()?[..],
+        &["merge", "--quiet", "--ff-only", &theirs],
+    ]
+    .concat();
     if let Err(e) = git_at(repo, path, &merge) {
         return leave(format!("{e:#}"));
     }
@@ -277,7 +281,7 @@ fn catch_up_clone(
         &["merge", "--quiet", "--ff-only", &theirs],
     ];
     for step in steps {
-        let args = [&NO_HOOKS[..], &["-c", "core.fsmonitor=false"], step].concat();
+        let args = [&no_hooks()?[..], &["-c", "core.fsmonitor=false"], step].concat();
         if let Err(e) = clone_git(path, &args) {
             return leave(format!("{e:#}"));
         }
@@ -1045,12 +1049,8 @@ impl Borrowed {
             .env("GIT_DIR", self.dir.path())
             .env("GIT_WORK_TREE", &self.clone)
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-            ])
+            .args(["-c", "core.fsmonitor=false"])
+            .args(no_hooks()?)
             .args(NO_SUBMODULES)
             .args(args);
         output(command, args)
@@ -1521,7 +1521,34 @@ fn sparse_cone<'a>(
 }
 
 /// Turns off the hooks in the shared `.git`, which a lead can write.
-const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+fn no_hooks() -> Result<[&'static str; 2]> {
+    Ok(["-c", hooks_path_off()?])
+}
+
+#[cfg(unix)]
+fn hooks_path_off() -> Result<&'static str> {
+    Ok("core.hooksPath=/dev/null")
+}
+
+/// Windows has no `/dev/null` for git to read as a folder, so hooks are
+/// looked for in an empty one under the temp dir instead.
+#[cfg(windows)]
+fn hooks_path_off() -> Result<&'static str> {
+    static SETTING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(setting) = SETTING.get() {
+        return Ok(setting);
+    }
+    let dir = std::env::temp_dir().join("loopherd-no-hooks");
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let listed = std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))?;
+    if listed.count() > 0 {
+        bail!(
+            "{} holds files, which git would run as hooks; empty it",
+            dir.display()
+        );
+    }
+    Ok(SETTING.get_or_init(|| format!("core.hooksPath={}", dir.display())))
+}
 
 /// Keeps git out of a member's submodules, whose config the member writes. A
 /// status still needs `--ignore-submodules=all`: `.gitmodules` can override
@@ -1539,7 +1566,7 @@ const NO_SUBMODULES: [&str; 6] = [
 /// branches origin lists; `None` when it names no commit there. Prunes no
 /// ref, so a branch gone from origin keeps its tracking ref.
 pub fn pushed_commit(repo: &Path, rev: &str) -> Result<Option<String>> {
-    let fetch = [&NO_HOOKS[..], &["fetch", "--quiet", "origin"]].concat();
+    let fetch = [&no_hooks()?[..], &["fetch", "--quiet", "origin"]].concat();
     match remote_git(repo, &fetch) {
         Err(e) if lost_ref_lock_race(&e) => remote_git(repo, &fetch)?,
         result => result?,
@@ -1654,7 +1681,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
         let add = [
             "worktree", "add", "--quiet", "--detach", path_str, &base_sha,
         ];
-        git(repo, &[&NO_HOOKS[..], &add].concat())?;
+        git(repo, &[&no_hooks()?[..], &add].concat())?;
     } else if let Some(branch) = checked_out_branch(repo, &path)? {
         bail!(
             "refused: {} has branch {branch} checked out, so it isn't a gate's",
@@ -1663,7 +1690,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
     }
     // Gates run one at a time per lead, so a lock left here is a dead broker's.
     let _ = std::fs::remove_file(git_dir(&path)?.join("index.lock"));
-    let in_worktree = |args: &[&str]| git_at(repo, &path, &[&NO_HOOKS[..], args].concat());
+    let in_worktree = |args: &[&str]| git_at(repo, &path, &[&no_hooks()?[..], args].concat());
     in_worktree(&["reset", "--quiet", "--hard"])?;
     // Cleaned again after the checkout and the merge: a file the old
     // checkout ignored is untracked, not ignored, once the new one doesn't.
@@ -5578,5 +5605,39 @@ mod tests {
             refused.contains("refused: origin's feature/existing is at"),
             "{refused}"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::testing::git;
+    use super::*;
+
+    #[test]
+    fn hooks_are_off_through_an_empty_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "--quiet"]).unwrap();
+        std::fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "x",
+        ];
+        assert!(
+            git(repo, &commit).is_err(),
+            "the hook runs without no_hooks"
+        );
+
+        git(repo, &[&no_hooks().unwrap()[..], &commit].concat()).unwrap();
+
+        let setting = no_hooks().unwrap()[1];
+        let folder = Path::new(setting.strip_prefix("core.hooksPath=").unwrap());
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
     }
 }
