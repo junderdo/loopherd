@@ -91,7 +91,7 @@ pub fn can_write(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Creates `dir` and its parents, `dir` itself owner-only (0700).
+/// Creates `dir` and any missing parents, each owner-only (0700).
 pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     return std::os::unix::fs::DirBuilderExt::mode(
