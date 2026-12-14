@@ -1,5 +1,7 @@
 //! `loopherd herd get|set|unset` through the binary.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

@@ -2,6 +2,8 @@
 //! the current binary, refused from the lead's own pane; and brokers that
 //! move onto a reinstalled loopherd by themselves.
 
+#![cfg(unix)]
+
 mod brokers;
 mod fakes;
 
@@ -155,6 +157,16 @@ fn pid_in(text: &str, before: &str) -> u32 {
 
 fn exited(pid: u32) -> bool {
     !Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// How many entries in `dir` are whole, not a dotted temp file still being written.
+fn ready_entries(dir: &Path) -> usize {
+    fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .count()
+    })
 }
 
 fn wait_with_timeout(mut child: Child, within: Duration) -> Output {
@@ -708,6 +720,45 @@ impl World {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap()
+    }
+
+    /// Waits until `count` requests sit in the broker's queue, then until the broker has
+    /// handed each to a lane: a status asked after another was answered is listed in a
+    /// later round than the first, which began after those requests were written.
+    fn wait_handed_to_lanes(&self, count: usize) {
+        let requests = self
+            .root
+            .path()
+            .join("state/loopherd/broker/lead-k/requests");
+        let given_up = Instant::now() + Duration::from_secs(10);
+        while ready_entries(&requests) < count {
+            assert!(
+                Instant::now() < given_up,
+                "the requests never reached the broker"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for _ in 0..2 {
+            let status = self.run(Some("w1:p1"), &["status"]);
+            assert!(status.status.success(), "{status:?}");
+        }
+    }
+
+    /// Waits until the broker, its leash dead, refuses new requests, by asking for status
+    /// until it is refused.
+    fn wait_refusing(&self) {
+        let given_up = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = self.run(Some("w1:p1"), &["status"]);
+            if String::from_utf8_lossy(&status.stderr).contains("takes no new requests") {
+                return;
+            }
+            assert!(
+                Instant::now() < given_up,
+                "the broker never refused: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -1370,7 +1421,7 @@ fn a_request_in_flight_when_the_leash_dies_is_answered_before_the_broker_exits()
     let in_flight = world.read_in_flight(&started);
 
     leash.kill();
-    std::thread::sleep(Duration::from_millis(300));
+    world.wait_refusing();
     assert!(
         !broker.wait_exited(Duration::ZERO),
         "exited with a request in flight"
@@ -1408,7 +1459,10 @@ fn a_request_abandoned_at_the_leash_grace_is_answered_as_failed_and_not_left_to_
 
     leash.kill();
 
-    assert!(broker.wait_exited(Duration::from_secs(10)));
+    let exit = broker
+        .exit_within(Duration::from_secs(10))
+        .expect("the broker kept serving");
+    assert!(!exit.success(), "{exit:?}");
     let read = wait_with_timeout(in_flight, Duration::from_secs(10));
     assert!(!read.status.success());
     let stderr = String::from_utf8_lossy(&read.stderr);
@@ -1428,10 +1482,10 @@ fn a_request_queued_behind_one_in_flight_when_the_leash_dies_is_refused_unstarte
     let mut broker = world.broker_leashed_to(&leash);
     let in_flight = world.read_in_flight(&started);
     let queued = world.start_read();
-    std::thread::sleep(Duration::from_millis(300));
+    world.wait_handed_to_lanes(2);
 
     leash.kill();
-    std::thread::sleep(Duration::from_millis(300));
+    world.wait_refusing();
     fs::remove_file(&started).unwrap();
     fs::write(&release, "").unwrap();
 
@@ -1454,7 +1508,7 @@ fn a_request_queued_behind_one_that_hangs_past_the_leash_grace_is_refused_unstar
     let mut broker = world.broker_leashed_to(&leash);
     let in_flight = world.read_in_flight(&started);
     let queued = world.start_read();
-    std::thread::sleep(Duration::from_millis(300));
+    world.wait_handed_to_lanes(2);
 
     leash.kill();
 

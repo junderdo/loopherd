@@ -1021,7 +1021,7 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
     Ok(settings)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

@@ -672,6 +672,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn resume_tells_a_led_herd_its_leads_watch_sees_claimable_tasks_within_60s() {
         let s = Setup::new(&["prs"]);
         pause(&s.paths(), Herds::One("prs"), None, SystemTime::now()).unwrap();
@@ -743,6 +744,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn resume_names_the_restart_for_a_lead_whose_watch_is_down_and_handoff_is_waiting() {
         let (s, ledger) = paused_with_lead();
         hand_off(&s, "lead-prs", true);
@@ -750,6 +752,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn resume_tells_a_lead_that_has_not_stopped_since_its_handoff_to_re_arm() {
         let (s, ledger) = paused_with_lead();
         hand_off(&s, "lead-prs", false);
@@ -757,6 +760,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn resume_gives_both_steps_and_a_warning_when_the_leads_mailbox_cant_be_read() {
         let (s, ledger) = paused_with_lead();
         hand_off(&s, "lead-prs", true);
@@ -1027,6 +1031,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_pause_file_that_cannot_be_read_warns_of_the_read_not_a_parse() {
         use std::os::unix::fs::PermissionsExt;
         let s = Setup::new(&["prs"]);

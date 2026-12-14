@@ -242,7 +242,7 @@ fn parse(input: &[u8]) -> Stop {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::PathBuf;
 

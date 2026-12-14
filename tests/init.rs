@@ -1,5 +1,7 @@
 //! `loopherd init` through the binary, against a temp repo and a fake `gh`.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

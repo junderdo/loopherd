@@ -2,6 +2,8 @@
 //! herdr's `config.toml` under a temp `XDG_CONFIG_HOME`, against a stub
 //! `herdr` that serves herdr 0.9.5's default config.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

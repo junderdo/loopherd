@@ -376,7 +376,6 @@ impl FileLedger {
     /// Whether the ledger lock, or the nearest folder above it that exists,
     /// may be written. Creates nothing, so a dry run leaves no trace.
     fn writable(&self) -> Result<bool> {
-        use std::os::unix::ffi::OsStrExt;
         let lock = self.path.with_extension("lock");
         let probe = lock
             .ancestors()
@@ -389,12 +388,10 @@ impl FileLedger {
                 Err(e) => e,
             }
         } else {
-            let c_path = std::ffi::CString::new(probe.as_os_str().as_bytes())?;
-            // SAFETY: access only reads a C string the call borrows.
-            if unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } == 0 {
-                return Ok(true);
+            match crate::platform::can_write(probe) {
+                Ok(()) => return Ok(true),
+                Err(e) => e,
             }
-            io::Error::last_os_error()
         };
         match e.kind() {
             io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied => Ok(false),
@@ -617,7 +614,7 @@ impl Ledger for NoUpdate {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::report::Mailboxes;

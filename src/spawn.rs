@@ -231,7 +231,7 @@ impl Spawned {
 
 enum Readiness {
     /// With why herdr gave no session, if it didn't.
-    Ready(Agent, Option<String>),
+    Ready(Box<Agent>, Option<String>),
     Blocked,
 }
 
@@ -341,7 +341,7 @@ pub fn spawn(
                 unconfirmed: None,
             });
         }
-        Readiness::Ready(agent, no_session) => (agent, no_session),
+        Readiness::Ready(agent, no_session) => (*agent, no_session),
     };
     record.session_id = agent.session_id.clone();
     let sent = match &prompt {
@@ -597,18 +597,18 @@ fn with_session(herdr: &dyn Herdr, name: &str, mut agent: Agent, deadline: Insta
                 "herdr reported no session within {}s",
                 limit.as_millis().div_ceil(1000)
             );
-            return Readiness::Ready(agent, Some(why));
+            return Readiness::Ready(Box::new(agent), Some(why));
         }
         std::thread::sleep(SESSION_POLL);
         match herdr.agent(name) {
             Ok(read) => agent = read,
             Err(e) => {
                 let why = format!("could not read its session from herdr: {e:#}");
-                return Readiness::Ready(agent, Some(why));
+                return Readiness::Ready(Box::new(agent), Some(why));
             }
         }
     }
-    Readiness::Ready(agent, None)
+    Readiness::Ready(Box::new(agent), None)
 }
 
 fn close_after_failure(herdr: &dyn Herdr, tab: &NewTab, err: anyhow::Error) -> anyhow::Error {
@@ -627,7 +627,9 @@ mod tests {
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr, Startup};
     use crate::ledger::MemLedger;
     use crate::process::PANE_SHELL;
-    use crate::worktree::testing::{current_branch, repo_with_origin};
+    #[cfg(unix)]
+    use crate::worktree::testing::current_branch;
+    use crate::worktree::testing::repo_with_origin;
 
     /// Trust kept beside `repo`'s project dir, which a test's temp dir holds.
     fn trust_beside(repo: &Path) -> Trust {
@@ -668,6 +670,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_members_clone_is_trusted_before_claude_starts_in_it() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -705,6 +708,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_member_whose_trust_cant_be_written_is_not_started() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -895,6 +899,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn with_a_worktree_the_agent_runs_in_it() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -1224,6 +1229,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_failed_start_closes_the_tab_keeps_the_worktree_and_records_nothing() {
         for startup in [Startup::Fails, Startup::Hangs] {
             let root = tempfile::tempdir().unwrap();
@@ -1314,6 +1320,7 @@ mod tests {
     const BUILT_INS: &str = "{name}|{branch}|{worktree}|{pane}|{{x}}";
 
     #[test]
+    #[cfg(unix)]
     fn the_prompt_gets_name_branch_worktree_and_pane() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());

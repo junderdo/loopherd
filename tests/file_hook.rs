@@ -1,6 +1,8 @@
 //! `loopherd file-hook`, the hook a credentials member's settings run before
 //! each Read and Grep.
 
+#![cfg(unix)]
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 

@@ -756,7 +756,7 @@ fn pane_use(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::PathBuf;
     use std::time::Duration;

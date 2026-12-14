@@ -1,6 +1,8 @@
 //! `loopherd merge-guard`: a credentials lead's deploy key and rulesets, set
 //! up through a stub `gh` that logs each call and what it read.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use std::fs;

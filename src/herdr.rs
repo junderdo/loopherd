@@ -1,7 +1,6 @@
 //! herdr, reached only through the [`Herdr`] trait.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -517,8 +516,7 @@ impl CliHerdr {
     /// moving to a neighbor.
     fn focus_pane(&self, pane: &str) -> Result<()> {
         let socket = self.socket().context("herdr named no socket")?;
-        let mut stream = UnixStream::connect(&socket)
-            .with_context(|| format!("connect to {}", socket.display()))?;
+        let mut stream = events::connect(&socket)?;
         stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
         let request = serde_json::json!({
             "id": "loopherd",

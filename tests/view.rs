@@ -1,5 +1,7 @@
 //! `loopherd view` through the binary on a pty, run as the herdr plugin's
 //! popup runs it, with no `HERDR_PANE_ID` (D65). Needs util-linux `script`.
+
+#![cfg(unix)]
 #![cfg(target_os = "linux")]
 
 mod fakes;

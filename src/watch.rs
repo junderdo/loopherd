@@ -1971,7 +1971,7 @@ fn own_questions(
         .collect())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::authority::MemShepherd;
@@ -6603,6 +6603,18 @@ mod tests {
             "the ongoing outage was reported again"
         );
         assert_eq!(notifier.sent(), [no_broker_sent()]);
+    }
+
+    #[test]
+    fn a_watch_over_other_herds_reports_no_down_lead_outside_them() {
+        let (mut world, notifier, _) = guarded("", vec![]);
+        let prs = ["prs".to_string()];
+        assert_eq!(world.shepherd_polls_over(&prs, &notifier, &DOWN), None);
+        assert!(notifier.sent().is_empty(), "{:?}", notifier.sent());
+        assert_eq!(
+            world.shepherd_polls(&notifier, &DOWN).unwrap(),
+            ["lead-cards no broker"]
+        );
     }
 
     #[test]

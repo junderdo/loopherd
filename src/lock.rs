@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,7 @@ impl Lock {
 
     /// The locked file, still locked: whoever holds it, or a process it is
     /// passed to, keeps the lock until every copy closes.
+    #[cfg(unix)]
     pub fn into_file(self) -> File {
         let lock = std::mem::ManuallyDrop::new(self);
         // SAFETY: `lock` is never dropped, so the file is read out exactly once.
@@ -57,6 +59,7 @@ impl Lock {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Lock {
     fn drop(&mut self) {
         // Unlock before close: a child forked by another thread shares this open
@@ -65,6 +68,7 @@ impl Drop for Lock {
     }
 }
 
+#[cfg(unix)]
 fn try_flock(file: &File) -> io::Result<bool> {
     match flock(file, libc::LOCK_EX | libc::LOCK_NB) {
         Ok(()) => Ok(true),
@@ -81,6 +85,11 @@ const PROC_LOCKS_READS: usize = 5;
 /// `; held by …` naming the process holding `file`'s lock, where the system lists it.
 pub fn holder(file: &File) -> String {
     held_by(file, read_proc_locks)
+}
+
+#[cfg(windows)]
+fn try_flock(_: &File) -> io::Result<bool> {
+    Err(crate::platform::unsupported("locking a file"))
 }
 
 fn read_proc_locks() -> io::Result<String> {
@@ -191,6 +200,7 @@ fn named(listed: io::Result<Vec<u32>>, inode: u64) -> String {
     }
 }
 
+#[cfg(unix)]
 fn flock(file: &File, op: libc::c_int) -> io::Result<()> {
     // SAFETY: flock on a descriptor `file` keeps open for the call.
     match unsafe { libc::flock(file.as_raw_fd(), op) } {
@@ -213,7 +223,7 @@ impl DerefMut for Lock {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

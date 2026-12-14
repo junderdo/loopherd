@@ -3,12 +3,28 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+
+#[cfg(unix)]
+pub type Stream = std::os::unix::net::UnixStream;
+/// Never connected: see [`connect`].
+#[cfg(windows)]
+pub type Stream = std::net::TcpStream;
+
+/// A connection to herdr's socket at `socket`; herdr's named pipe on Windows isn't built yet.
+pub fn connect(socket: &Path) -> Result<Stream> {
+    #[cfg(unix)]
+    return Stream::connect(socket).with_context(|| format!("connect to {}", socket.display()));
+    #[cfg(windows)]
+    bail!(
+        "connecting to herdr at {} isn't supported on Windows yet",
+        socket.display()
+    );
+}
 
 /// How long herdr gets to acknowledge a subscription.
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -117,12 +133,8 @@ impl Subscriber for SocketSubscriber {
     }
 }
 
-fn start(
-    socket: &Path,
-    subscriptions: &[Subscription],
-) -> Result<(UnixStream, BufReader<UnixStream>)> {
-    let mut stream =
-        UnixStream::connect(socket).with_context(|| format!("connect to {}", socket.display()))?;
+fn start(socket: &Path, subscriptions: &[Subscription]) -> Result<(Stream, BufReader<Stream>)> {
+    let mut stream = connect(socket)?;
     let request = json!({
         "id": "loopherd",
         "method": "events.subscribe",
@@ -147,7 +159,7 @@ fn start(
 
 /// The next line, or `None` once the stream ends, fails, or sends a line
 /// over [`MAX_LINE`] bytes.
-fn read_line(reader: &mut BufReader<UnixStream>) -> Option<String> {
+fn read_line(reader: &mut BufReader<Stream>) -> Option<String> {
     let mut line = Vec::new();
     let read = reader
         .take(MAX_LINE as u64 + 1)
@@ -185,7 +197,7 @@ fn parse(line: &str) -> Line {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;

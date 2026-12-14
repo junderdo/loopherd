@@ -139,7 +139,7 @@ fn parse_key(key: &str) -> Result<Vec<Key>> {
     Key::parse(key).with_context(|| format!("{key:?} is not a dotted key"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::herd::Paths;

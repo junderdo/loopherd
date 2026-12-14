@@ -56,7 +56,33 @@ impl Procs for ProcFs {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Reads no process yet: each lookup finds nothing.
+#[cfg(windows)]
+mod os {
+    use std::path::PathBuf;
+
+    pub fn exe(_: u32) -> Option<PathBuf> {
+        None
+    }
+
+    pub fn parent(_: u32) -> Option<u32> {
+        None
+    }
+
+    pub fn start(_: u32) -> Option<u64> {
+        None
+    }
+
+    pub fn cmdline(_: u32) -> Option<Vec<String>> {
+        None
+    }
+
+    pub fn cwd(_: u32) -> Option<PathBuf> {
+        None
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 mod os {
     use std::path::{Path, PathBuf};
 
@@ -398,6 +424,12 @@ fn signalable_with(proc: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn kill(_: u32) -> Result<()> {
+    Err(crate::platform::unsupported("stopping a process").into())
+}
+
+#[cfg(unix)]
 fn kill(pid: u32) -> Result<()> {
     let pid = libc::pid_t::try_from(pid)?;
     // SAFETY: kill takes no pointers.
@@ -567,6 +599,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn terminate_sends_sigterm() {
         use std::os::unix::process::ExitStatusExt;
         let mut child = std::process::Command::new("sleep")
@@ -578,6 +611,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_real_proc_reads_this_process() {
         let me = std::process::id();
         assert!(ProcFs.start(me).is_some());

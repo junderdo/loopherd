@@ -804,7 +804,7 @@ fn last_turn(transcript: &Path) -> Option<Turn> {
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::ledger::Role;
@@ -2033,7 +2033,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod shepherd_tests {
     use super::*;
     use crate::authority::{Authority, EmbeddedAuthority};
