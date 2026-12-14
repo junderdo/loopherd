@@ -75,11 +75,7 @@ impl Gates for FileGates {
         let dir = &self.dir;
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let lock_path = self.lock(herd);
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
+        let lock_file = crate::lock::open(&lock_path)
             .with_context(|| format!("open {}", lock_path.display()))?;
         // Two brokers can gate in one herd; unlocked, one's rotation renames the
         // other's fresh live file over the rotated runs.

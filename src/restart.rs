@@ -595,7 +595,7 @@ pub fn take(state: &Path, name: &str, kind: &str) -> Result<Option<Lock>> {
     let dir = state.join("restarts");
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join(format!("{name}.{kind}.lock"));
-    let file = std::fs::File::create(&path).with_context(|| format!("open {}", path.display()))?;
+    let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
     Lock::try_take(file).with_context(|| format!("lock {}", path.display()))
 }
 

@@ -254,11 +254,11 @@ fn a_second_concurrent_watch_exits_naming_the_lock() {
         .spawn()
         .unwrap();
 
-    // The lock holds the holder's PID once taken.
+    // The lock records the holder's PID once taken.
     let lock = reports.join("watch.lock");
     let pid = first.id().to_string();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while fs::read_to_string(&lock).unwrap_or_default().trim() != pid {
+    while recorded_pid(&lock).as_deref() != Some(pid.as_str()) {
         assert!(
             Instant::now() < deadline,
             "the first watch never took the lock"
@@ -324,7 +324,7 @@ fn a_leads_watch_runs_beside_the_shepherds() {
     let lock = state.join("reports/watch.lock");
     let pid = shepherd.id().to_string();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while fs::read_to_string(&lock).unwrap_or_default().trim() != pid {
+    while recorded_pid(&lock).as_deref() != Some(pid.as_str()) {
         assert!(
             Instant::now() < deadline,
             "the shepherd's watch never took the lock"
@@ -1253,4 +1253,10 @@ fn a_leads_watch_runs_its_checks_under_its_recorded_path_not_the_one_it_inherits
         !planted.join("ran").exists(),
         "the gh earlier on its PATH ran"
     );
+}
+
+/// The pid `lock` records first, before its holder's start.
+fn recorded_pid(lock: &std::path::Path) -> Option<String> {
+    let record = fs::read_to_string(lock).ok()?;
+    record.split_whitespace().next().map(str::to_string)
 }

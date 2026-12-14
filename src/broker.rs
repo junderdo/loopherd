@@ -1461,11 +1461,7 @@ impl LockRecord {
         let old = file.metadata().map_or(0, |m| m.len());
         let mut bytes = self.text.clone().into_bytes();
         bytes.resize(bytes.len().max(old as usize), b'\n');
-        #[cfg(unix)]
-        let written = std::os::unix::fs::FileExt::write_all_at(&file, &bytes, 0);
-        #[cfg(windows)]
-        let written: std::io::Result<()> = Err(crate::platform::unsupported("a broker's lock"));
-        if written.is_ok() {
+        if crate::platform::write_all_at(&file, &bytes, 0).is_ok() {
             let _ = file.set_len(self.text.len() as u64);
         }
     }
@@ -2594,7 +2590,7 @@ fn adopt_lock(paths: &Paths, lead: &str, file: std::fs::File) -> Option<Lock> {
     if Some(held) != FileId::of(&lock_file(paths, lead)) {
         return None;
     }
-    Lock::try_take(file).ok().flatten()
+    Lock::try_take_keeping_contents(file).ok().flatten()
 }
 
 /// Stops lead `lead`'s broker once its request in flight is answered, then
@@ -3038,9 +3034,11 @@ fn restarting(restart: &Path) -> bool {
     let Ok(file) = std::fs::File::open(restart) else {
         return false;
     };
-    // SAFETY: flock on a descriptor `file` keeps open; closing it drops a shared lock taken here.
-    let probed = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
-    probed != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+    // Closing `file` drops a shared lock taken here.
+    matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
 }
 
 fn held(lock: &Path) -> bool {
@@ -3048,7 +3046,7 @@ fn held(lock: &Path) -> bool {
     let Ok(file) = std::fs::File::open(lock) else {
         return false;
     };
-    matches!(Lock::try_take(file), Ok(None))
+    matches!(Lock::try_take_keeping_contents(file), Ok(None))
 }
 
 /// How long a starting broker retries its lock: a probe holds it for an instant.
@@ -3073,7 +3071,8 @@ fn take_lock_at(path: &Path) -> Result<Option<Lock>> {
         let attempt = file
             .try_clone()
             .with_context(|| format!("open {}", path.display()))?;
-        let lock = Lock::try_take(attempt).with_context(|| format!("lock {}", path.display()))?;
+        let lock = Lock::try_take_keeping_contents(attempt)
+            .with_context(|| format!("lock {}", path.display()))?;
         if lock.is_some() || Instant::now() >= given_up {
             return Ok(lock);
         }

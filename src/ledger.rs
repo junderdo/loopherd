@@ -405,12 +405,7 @@ impl FileLedger {
         let dir = self.path.parent().context("ledger path has no parent")?;
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let path = self.path.with_extension("lock");
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
+        let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
         Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
     }
 

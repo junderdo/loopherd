@@ -493,7 +493,7 @@ impl Marks<'_> {
         )?
         .open(&path)
         .with_context(|| format!("open {}", path.display()))?;
-        let mut held = Lock::wait(file, crate::lock::BRIEF)
+        let mut held = Lock::wait_keeping_contents(file, crate::lock::BRIEF)
             .with_context(|| format!("lock {}", path.display()))?;
         let mut text = String::new();
         held.read_to_string(&mut text)
@@ -558,11 +558,16 @@ impl Held {
 /// Every mark, lock and staging file is made owner-only, whichever call makes it.
 const MARK_MODE: u32 = 0o600;
 
-/// Opens or creates `path` to write, refusing what [`open_plain`] refuses.
+/// Opens or creates `path` to write, and to read a lock's holder from, refusing
+/// what [`open_plain`] refuses.
 fn open_regular(path: &Path) -> Result<fs::File> {
     open_plain(
         path,
-        OpenOptions::new().write(true).create(true).truncate(false),
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
     )
 }
 
@@ -751,24 +756,18 @@ fn lock_mailbox(path: &Path) -> Result<Lock> {
         .append(true)
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
-    Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
-}
-
-#[cfg(windows)]
-fn ends_in_newline(_: &mut fs::File) -> std::io::Result<bool> {
-    Err(crate::platform::unsupported("reading a file at an offset"))
+    Lock::wait_keeping_contents(file, crate::lock::BRIEF)
+        .with_context(|| format!("lock {}", path.display()))
 }
 
 /// True for an empty file too.
-#[cfg(unix)]
 fn ends_in_newline(file: &mut fs::File) -> std::io::Result<bool> {
-    use std::os::unix::fs::FileExt;
     let len = file.metadata()?.len();
     if len == 0 {
         return Ok(true);
     }
     let mut last = [0];
-    file.read_exact_at(&mut last, len - 1)?;
+    crate::platform::read_exact_at(file, &mut last, len - 1)?;
     Ok(last[0] == b'\n')
 }
 
@@ -1460,12 +1459,7 @@ impl Cursor {
     /// Held across load and save, so concurrent readers never move it back.
     fn lock(self, dir: &Path) -> Result<Lock> {
         let path = dir.join(format!("{}.lock", self.file()));
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
+        let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
         Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
     }
 
