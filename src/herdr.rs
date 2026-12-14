@@ -1372,6 +1372,47 @@ mod tests {
         );
     }
 
+    const UNASKED_HOME: &str = "LOOPHERD_TEST_UNASKED_HOME";
+
+    #[test]
+    fn cli_herdr_with_no_herdr_to_ask_guesses_a_socket_only_on_windows() {
+        let home = tempfile::tempdir().unwrap();
+        let no_herdr = home.path().join("bin");
+        std::fs::create_dir(&no_herdr).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "herdr::tests::print_cli_herdrs_socket_in_child",
+            ])
+            .env(UNASKED_HOME, home.path())
+            .env("PATH", &no_herdr)
+            .env("HOME", home.path())
+            .env("APPDATA", home.path())
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_SESSION")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let socket = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("socket=").map(str::to_string));
+        let guessed = home.path().join("herdr").join("herdr.sock");
+        let expected = match cfg!(windows) {
+            true => format!("{:?}", Some(guessed)),
+            false => "None".to_string(),
+        };
+        assert_eq!(socket.as_deref(), Some(expected.as_str()), "{out:?}");
+    }
+
+    #[test]
+    fn print_cli_herdrs_socket_in_child() {
+        if std::env::var_os(UNASKED_HOME).is_some() {
+            println!("socket={:?}", CliHerdr.socket());
+        }
+    }
+
     #[test]
     fn a_split_shrinks_the_new_pane_from_half_by_growing_its_target_toward_it() {
         for (side, toward_new) in [
