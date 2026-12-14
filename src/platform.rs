@@ -43,14 +43,20 @@ pub fn parent_id() -> Option<u32> {
 }
 
 /// Opens `path` with `options`, a file it creates getting Unix `mode`. On
-/// Windows an owner-only `mode` gives the file the owner-only DACL instead.
+/// Windows an owner-only `mode` gives a file it creates the owner-only DACL
+/// just after, before the caller writes to it; a file that can't get it is removed.
 pub fn open_with_mode(options: &mut OpenOptions, path: &Path, mode: u32) -> io::Result<File> {
     #[cfg(unix)]
     return std::os::unix::fs::OpenOptionsExt::mode(options, mode).open(path);
     #[cfg(windows)]
     {
+        let existed = std::fs::symlink_metadata(path).is_ok();
         let file = options.open(path)?;
-        set_mode(path, mode)?;
+        if !existed && let Err(e) = set_mode(path, mode) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
         Ok(file)
     }
 }
@@ -110,7 +116,9 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     .create(dir);
     #[cfg(windows)]
     {
-        let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
+        let missing: Vec<&Path> = (dir.ancestors())
+            .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+            .collect();
         for made in missing.into_iter().rev() {
             match std::fs::create_dir(made) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && made.is_dir() => {}
@@ -193,8 +201,14 @@ pub fn link_dir(target: &Path, at: &Path) -> io::Result<()> {
     return std::os::unix::fs::symlink(target, at);
     #[cfg(windows)]
     {
-        let folder = at.parent().unwrap_or(Path::new("."));
-        junction::create(folder.join(target), at)
+        // A relative target counts from the folder's physical path, as on Unix.
+        let folder = std::fs::canonicalize(at.parent().unwrap_or(Path::new(".")))?;
+        let made = junction::create(folder.join(target), at);
+        if made.is_err() {
+            // The crate makes the folder before the junction in it.
+            let _ = std::fs::remove_dir(at);
+        }
+        made
     }
 }
 
@@ -209,11 +223,16 @@ pub fn remove_dir_link(at: &Path) -> io::Result<()> {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use acl::tests::dacl_of;
+    use acl::tests::{dacl_of, whoami_sid};
 
     // Windows marks a DACL it set as auto-inherited (`AI`) when it reads it back.
-    const OWNER_ONLY_FILE: &str = "D:PAI(A;;FA;;;SY)(A;;FA;;;OW)";
-    const OWNER_ONLY_DIR: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)";
+    fn owner_only_file() -> String {
+        format!("D:PAI(A;;FA;;;SY)(A;;FA;;;{})", whoami_sid())
+    }
+
+    fn owner_only_dir() -> String {
+        format!("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;{})", whoami_sid())
+    }
 
     fn create(path: &Path, mode: u32) {
         open_with_mode(OpenOptions::new().write(true).create_new(true), path, mode).unwrap();
@@ -226,7 +245,7 @@ mod windows_tests {
 
         create(&file, 0o600);
 
-        assert_eq!(dacl_of(&file), OWNER_ONLY_FILE);
+        assert_eq!(dacl_of(&file), owner_only_file());
         assert_eq!(mode_of(&file).unwrap(), 0o600);
     }
 
@@ -242,6 +261,18 @@ mod windows_tests {
     }
 
     #[test]
+    fn a_file_that_already_exists_keeps_its_dacl_as_on_unix_it_keeps_its_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mark");
+        std::fs::write(&file, "").unwrap();
+        let before = dacl_of(&file);
+
+        open_with_mode(OpenOptions::new().append(true).create(true), &file, 0o600).unwrap();
+
+        assert_eq!(dacl_of(&file), before);
+    }
+
+    #[test]
     fn private_dirs_and_their_missing_parents_get_the_protected_dacl() {
         let dir = tempfile::tempdir().unwrap();
         let top = dir.path().join("a");
@@ -249,8 +280,8 @@ mod windows_tests {
 
         create_private_dir_all(&leaf).unwrap();
 
-        assert_eq!(dacl_of(&top), OWNER_ONLY_DIR);
-        assert_eq!(dacl_of(&leaf), OWNER_ONLY_DIR);
+        assert_eq!(dacl_of(&top), owner_only_dir());
+        assert_eq!(dacl_of(&leaf), owner_only_dir());
         assert!(!dacl_of(dir.path()).starts_with("D:P"));
     }
 
@@ -262,7 +293,7 @@ mod windows_tests {
 
         create_private_dir(&existing).unwrap();
 
-        assert_eq!(dacl_of(&existing), OWNER_ONLY_DIR);
+        assert_eq!(dacl_of(&existing), owner_only_dir());
     }
 
     #[test]
