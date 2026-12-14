@@ -583,7 +583,7 @@ fn open_regular(path: &Path) -> Result<fs::File> {
 
 /// `path`'s text, or `None` when there is none, refusing what [`open_plain`] refuses.
 fn read_regular(path: &Path) -> Result<Option<String>> {
-    let mut file = match open_plain(path, OpenOptions::new().read(true)) {
+    let mut file = match open_plain_to_read(path) {
         Err(e)
             if e.downcast_ref::<std::io::Error>().map(std::io::Error::kind)
                 == Some(ErrorKind::NotFound) =>
@@ -598,18 +598,35 @@ fn read_regular(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-/// Opens `path` with `options`, refusing a symlink or junction, a hard link or
-/// anything else but a plain file.
+/// Opens `path` with `options`, which create a missing file, refusing a
+/// symlink or junction, a hard link or anything else but a plain file.
 #[cfg(windows)]
 fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    let file = open_with_mode(
+    let opened = open_with_mode(
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
         path,
         MARK_MODE,
-    )
-    .with_context(|| format!("open {}", path.display()))?;
+    );
+    refuse_unless_plain(path, opened)
+}
+
+/// Opens `path` to read, making nothing, refusing what [`open_plain`] refuses.
+#[cfg(windows)]
+fn open_plain_to_read(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    refuse_unless_plain(path, opened)
+}
+
+#[cfg(windows)]
+fn refuse_unless_plain(path: &Path, opened: std::io::Result<fs::File>) -> Result<fs::File> {
+    let file = opened.with_context(|| format!("open {}", path.display()))?;
     let plain = file
         .metadata()
         .map(|meta| meta.is_file())
@@ -618,6 +635,11 @@ fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
         bail!("{} isn't a plain file", path.display());
     }
     Ok(file)
+}
+
+#[cfg(unix)]
+fn open_plain_to_read(path: &Path) -> Result<fs::File> {
+    open_plain(path, OpenOptions::new().read(true))
 }
 
 /// Opens `path` with `options`, refusing a symlink, a FIFO, a hard link or

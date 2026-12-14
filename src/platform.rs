@@ -41,27 +41,28 @@ pub fn parent_id() -> Option<u32> {
     return crate::process::Procs::parent(&crate::process::ProcFs, std::process::id());
 }
 
-/// Opens `path` with `options`, a file it creates getting Unix `mode`. On
-/// Windows an owner-only `mode` gives a file it creates the owner-only DACL
-/// through its handle just after, before the caller writes to it; a file
-/// that can't get it is removed.
+/// Opens `path` with `options`, which must create a missing file (a plain
+/// open goes through `options.open`), a file it creates getting Unix `mode`. On Windows an owner-only `mode` creates the
+/// file with the owner-only DACL, before anyone else can open it.
 pub fn open_with_mode(options: &mut OpenOptions, path: &Path, mode: u32) -> io::Result<File> {
     #[cfg(unix)]
     return std::os::unix::fs::OpenOptionsExt::mode(options, mode).open(path);
     #[cfg(windows)]
     {
-        let existed = std::fs::symlink_metadata(path).is_ok();
-        let file = options.open(path)?;
-        let owner_only = mode & 0o077 == 0;
-        if !existed
-            && owner_only
-            && let Err(e) = acl::protect_file(&file)
-        {
-            drop(file);
-            let _ = std::fs::remove_file(path);
-            return Err(e);
+        if mode & 0o077 != 0 {
+            return options.open(path);
         }
-        Ok(file)
+        let made = match acl::create_file(path) {
+            Ok(made) => made,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return options.open(path),
+            Err(e) => return Err(e),
+        };
+        let reopened = options.clone().create_new(false).create(false).open(path);
+        drop(made);
+        if reopened.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        reopened
     }
 }
 
@@ -122,11 +123,12 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
             .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
             .collect();
         for made in missing.into_iter().rev() {
-            match std::fs::create_dir(made) {
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && made.is_dir() => {}
+            match acl::create_dir(made) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && made.is_dir() => {
+                    acl::protect(made)?;
+                }
                 other => other?,
             }
-            acl::protect(made)?;
         }
         Ok(())
     }
@@ -139,7 +141,7 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     let made =
         std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir);
     #[cfg(windows)]
-    let made = std::fs::create_dir(dir);
+    let made = acl::create_dir(dir);
     match made {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
@@ -151,6 +153,15 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
         set_mode(dir, 0o700)?;
     }
     Ok(())
+}
+
+/// Whether `dir` is an owner-only folder owned by this user, or by
+/// Administrators as an elevated run of theirs leaves it.
+#[cfg(windows)]
+pub fn is_private_dir_of_mine(dir: &Path) -> io::Result<bool> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    let mine = owned_by_me(dir, &meta)? || acl::owned_by_administrators(dir)?;
+    Ok(meta.is_dir() && mine && mode_of(dir)? & 0o077 == 0)
 }
 
 /// Whether this process's user owns `path`: its uid, or its owner SID on Windows.
@@ -206,8 +217,12 @@ pub fn link_dir(target: &Path, at: &Path) -> io::Result<()> {
         // A relative target counts from the folder's physical path, as on Unix.
         let folder = std::fs::canonicalize(at.parent().unwrap_or(Path::new(".")))?;
         let made = junction::create(folder.join(target), at);
-        if made.is_err() {
-            // The crate makes the folder before the junction in it.
+        // The crate makes the folder before the junction in it; AlreadyExists
+        // means it made nothing, and what is at `at` belongs to someone else.
+        if made
+            .as_ref()
+            .is_err_and(|e| e.kind() != io::ErrorKind::AlreadyExists)
+        {
             let _ = std::fs::remove_dir(at);
         }
         made
@@ -227,16 +242,21 @@ mod windows_tests {
     use super::*;
     use acl::tests::{canonical, dacl_of, whoami_sid};
 
-    // Windows marks a DACL it set as auto-inherited (`AI`) when it reads it back.
     fn owner_only_file() -> String {
-        canonical(&format!("D:PAI(A;;FA;;;SY)(A;;FA;;;{})", whoami_sid()))
+        canonical(&format!("D:P(A;;FA;;;SY)(A;;FA;;;{})", whoami_sid()))
     }
 
     fn owner_only_dir() -> String {
         canonical(&format!(
-            "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;{})",
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{})",
             whoami_sid()
         ))
+    }
+
+    /// `path`'s DACL, less the auto-inherited flag (`AI`) that Windows adds
+    /// to a DACL set after the create but not to one set by it.
+    fn dacl(path: &Path) -> String {
+        dacl_of(path).replacen("D:PAI(", "D:P(", 1)
     }
 
     fn create(path: &Path, mode: u32) {
@@ -250,24 +270,8 @@ mod windows_tests {
 
         create(&file, 0o600);
 
-        assert_eq!(dacl_of(&file), owner_only_file());
+        assert_eq!(dacl(&file), owner_only_file());
         assert_eq!(mode_of(&file).unwrap(), 0o600);
-    }
-
-    #[test]
-    fn the_owner_only_dacl_goes_to_the_open_file_not_what_its_path_names_now() {
-        let dir = tempfile::tempdir().unwrap();
-        let opened = dir.path().join("opened");
-        let moved = dir.path().join("moved");
-        let file = File::create(&opened).unwrap();
-        std::fs::rename(&opened, &moved).unwrap();
-        std::fs::write(&opened, "planted").unwrap();
-        let planted = dacl_of(&opened);
-
-        acl::protect_file(&file).unwrap();
-
-        assert_eq!(dacl_of(&moved), owner_only_file());
-        assert_eq!(dacl_of(&opened), planted);
     }
 
     #[test]
@@ -301,8 +305,8 @@ mod windows_tests {
 
         create_private_dir_all(&leaf).unwrap();
 
-        assert_eq!(dacl_of(&top), owner_only_dir());
-        assert_eq!(dacl_of(&leaf), owner_only_dir());
+        assert_eq!(dacl(&top), owner_only_dir());
+        assert_eq!(dacl(&leaf), owner_only_dir());
         assert!(!dacl_of(dir.path()).starts_with("D:P"));
     }
 
@@ -314,7 +318,7 @@ mod windows_tests {
 
         create_private_dir(&existing).unwrap();
 
-        assert_eq!(dacl_of(&existing), owner_only_dir());
+        assert_eq!(dacl(&existing), owner_only_dir());
     }
 
     #[test]
@@ -331,6 +335,58 @@ mod windows_tests {
             std::fs::read_to_string(at.join("SKILL.md")).unwrap(),
             "skill"
         );
+    }
+
+    #[test]
+    fn a_link_that_finds_another_in_its_place_leaves_that_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (theirs, ours) = (dir.path().join("theirs"), dir.path().join("ours"));
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(theirs.join("SKILL.md"), "theirs").unwrap();
+        std::fs::create_dir(&ours).unwrap();
+        let at = dir.path().join("link");
+        link_dir(&theirs, &at).unwrap();
+
+        let err = link_dir(&ours, &at).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(at.join("SKILL.md")).unwrap(),
+            "theirs"
+        );
+    }
+
+    #[test]
+    fn creating_an_owner_only_file_over_one_that_exists_fails_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("taken");
+        std::fs::write(&file, "theirs").unwrap();
+        let before = dacl_of(&file);
+
+        let err = open_with_mode(
+            OpenOptions::new().write(true).create_new(true),
+            &file,
+            0o600,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+        assert_eq!(dacl_of(&file), before);
+    }
+
+    #[test]
+    fn an_owner_only_file_opened_to_append_writes_at_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lines");
+        let open =
+            || open_with_mode(OpenOptions::new().create(true).append(true), &file, 0o600).unwrap();
+
+        std::io::Write::write_all(&mut open(), b"one\n").unwrap();
+        std::io::Write::write_all(&mut open(), b"two\n").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
+        assert_eq!(dacl(&file), owner_only_file());
     }
 }
 

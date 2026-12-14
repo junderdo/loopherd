@@ -118,7 +118,7 @@ pub fn link_state(real: &Path, link: &Path) -> Link {
             (Ok(a), Ok(b)) => a == b,
             // The skill is gone, so judge the link by the target install-hook writes.
             _ if fs::symlink_metadata(&real).is_err() => {
-                target == relative(&resolved(link.parent().unwrap()), &resolved(&real))
+                targets(&target, link.parent().unwrap(), &real)
             }
             _ => false,
         };
@@ -133,6 +133,18 @@ pub fn link_state(real: &Path, link: &Path) -> Link {
     match holds_only_our_skill(&link) {
         true => Link::OldCopy,
         false => Link::Foreign("holds files that aren't loopherd's SKILL.md".into()),
+    }
+}
+
+/// Whether `target`, read from a link in `dir`, is what `place_link` writes
+/// for `real`: a relative path on Unix, the junction's absolute one on Windows.
+fn targets(target: &Path, dir: &Path, real: &Path) -> bool {
+    #[cfg(unix)]
+    return target == relative(&resolved(dir), &resolved(real));
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        resolved(target) == resolved(real)
     }
 }
 
@@ -1656,6 +1668,22 @@ mod windows_tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(leftovers, ["loopherd"]);
+    }
+
+    #[test]
+    fn our_junction_dangling_after_the_skill_is_deleted_is_still_ours_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = linked(dir.path());
+        install(&layout).unwrap();
+        fs::remove_dir_all(dir.path().join(".agents/skills/loopherd")).unwrap();
+        let (real, link) = (
+            dir.path().join(".agents/skills"),
+            dir.path().join(".claude/skills"),
+        );
+
+        assert_eq!(link_state(&real, &link), Link::Ours);
+        assert!(uninstall(&layout).unwrap().link);
+        assert!(fs::symlink_metadata(link.join("loopherd")).is_err());
     }
 
     #[test]
