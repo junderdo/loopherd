@@ -921,6 +921,7 @@ pub const SQUASH_MERGE: &str = "squash-merge";
 
 pub fn add_declined(doc: &mut DocumentMut, id: &str) {
     match doc.get_mut("declined").and_then(Item::as_array_mut) {
+        Some(declined) if declined.iter().any(|d| d.as_str() == Some(id)) => {}
         Some(declined) => declined.push(id),
         None => {
             let mut declined = Array::new();
