@@ -772,6 +772,7 @@ fn unless_self_restart_is_set_off_the_shepherd_arms_its_own_restart_and_warns_th
         "Self-restart is on unless `config.toml` sets `[shepherd] self_restart = false`",
         "first run `loopherd restart --self` in this turn",
         "you restart yourself in this pane in the minutes its output names (`[shepherd] self_restart_quiet`, 1 to 25, default 5), and any prompt here stops that",
+        "A sleep or other pause of over 30 seconds in the waiter's checks restarts those minutes, so a long window may run past the 30-minute give-up",
         "When it refuses, give the human its reason",
         "`self_restart` notification",
         "ask whether to re-arm",
