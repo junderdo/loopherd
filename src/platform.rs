@@ -211,8 +211,9 @@ mod windows_tests {
     use super::*;
     use acl::tests::dacl_of;
 
-    const OWNER_ONLY_FILE: &str = "D:P(A;;FA;;;SY)(A;;FA;;;OW)";
-    const OWNER_ONLY_DIR: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)";
+    // Windows marks a DACL it set as auto-inherited (`AI`) when it reads it back.
+    const OWNER_ONLY_FILE: &str = "D:PAI(A;;FA;;;SY)(A;;FA;;;OW)";
+    const OWNER_ONLY_DIR: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)";
 
     fn create(path: &Path, mode: u32) {
         open_with_mode(OpenOptions::new().write(true).create_new(true), path, mode).unwrap();
