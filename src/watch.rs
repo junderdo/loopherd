@@ -3242,6 +3242,26 @@ mod tests {
     }
 
     #[test]
+    fn a_leads_unhooked_block_beside_a_note_it_cant_read_does_not_wake_a_later_shepherds_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr) = quiet_led_world();
+        std::fs::create_dir(dir.path().join("lead-cards.block-reason")).unwrap();
+        let notifier = Notifier::new(dir.path());
+        let blocks = |poll| {
+            if poll == 1 {
+                herdr.set_status("lead-cards", AgentStatus::Blocked);
+            }
+        };
+        notifier.lead(&herdr, &ledger, &mut steps(blocks));
+        assert_eq!(notifier.sent(), [sent_for("lead-cards", "blocked")]);
+        herdr.set_status("lead-cards", AgentStatus::Working);
+
+        let wake = run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
+
+        assert_eq!(wake, None);
+    }
+
+    #[test]
     fn a_lead_going_blocked_is_sent_once_by_both_watches_and_again_once_unblocked() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr) = quiet_led_world();
