@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::lock::Lock;
-use crate::platform::with_mode;
+use crate::platform::open_with_mode;
 use crate::usage::Usage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -359,7 +359,7 @@ impl Marks<'_> {
         let path = self.path(member, kind);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        match with_mode(&mut options, MARK_MODE)?.open(&path) {
+        match open_with_mode(&mut options, &path, MARK_MODE) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
@@ -487,11 +487,11 @@ impl Marks<'_> {
     pub fn add_lines(&self, member: &str, kind: &str, lines: &[String]) -> Result<usize> {
         self.create_dir()?;
         let path = self.path(member, kind);
-        let file = with_mode(
+        let file = open_with_mode(
             OpenOptions::new().create(true).read(true).append(true),
+            &path,
             MARK_MODE,
-        )?
-        .open(&path)
+        )
         .with_context(|| format!("open {}", path.display()))?;
         let mut held = Lock::wait(file, crate::lock::BRIEF)
             .with_context(|| format!("lock {}", path.display()))?;

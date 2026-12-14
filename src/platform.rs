@@ -1,8 +1,11 @@
-//! What native Windows doesn't run yet (D248).
+//! Where Unix and native Windows differ, and what Windows doesn't run yet (D248).
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
+
+#[cfg(windows)]
+mod acl;
 
 /// The error a path not yet built for Windows returns.
 #[cfg(windows)]
@@ -39,36 +42,42 @@ pub fn parent_id() -> Option<u32> {
     return None;
 }
 
-/// `options` creating its file with Unix `mode`; Windows's owner-only DACL isn't built yet.
-pub fn with_mode(options: &mut OpenOptions, mode: u32) -> io::Result<&mut OpenOptions> {
+/// Opens `path` with `options`, a file it creates getting Unix `mode`. On
+/// Windows an owner-only `mode` gives the file the owner-only DACL instead.
+pub fn open_with_mode(options: &mut OpenOptions, path: &Path, mode: u32) -> io::Result<File> {
     #[cfg(unix)]
-    return Ok(std::os::unix::fs::OpenOptionsExt::mode(options, mode));
+    return std::os::unix::fs::OpenOptionsExt::mode(options, mode).open(path);
     #[cfg(windows)]
     {
-        let _ = (options, mode);
-        Err(unsupported("a file with Unix permissions"))
+        let file = options.open(path)?;
+        set_mode(path, mode)?;
+        Ok(file)
     }
 }
 
-/// `meta`'s Unix mode bits, which Windows doesn't have.
-pub fn mode_of(meta: &std::fs::Metadata) -> io::Result<u32> {
+/// `path`'s Unix mode bits; on Windows 0o600 for an owner-only DACL, else 0o644.
+pub fn mode_of(path: &Path) -> io::Result<u32> {
     #[cfg(unix)]
-    return Ok(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()));
+    return Ok(std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(path)?.permissions(),
+    ));
     #[cfg(windows)]
-    {
-        let _ = meta;
-        Err(unsupported("a file's Unix permissions"))
-    }
+    return Ok(if acl::is_protected(path)? {
+        0o600
+    } else {
+        0o644
+    });
 }
 
-/// Sets `path`'s Unix mode bits, past the umask.
+/// Sets `path`'s Unix mode bits, past the umask. On Windows an owner-only
+/// `mode` sets the owner-only DACL, and any other leaves the DACL as it is.
 pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     #[cfg(unix)]
     return std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode));
     #[cfg(windows)]
-    {
-        let _ = (path, mode);
-        Err(unsupported("a file's Unix permissions"))
+    match mode & 0o077 {
+        0 => acl::protect(path),
+        _ => Ok(()),
     }
 }
 
@@ -101,9 +110,68 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     .create(dir);
     #[cfg(windows)]
     {
-        let _ = dir;
-        Err(unsupported("making a private folder"))
+        let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
+        for made in missing.into_iter().rev() {
+            match std::fs::create_dir(made) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && made.is_dir() => {}
+                other => other?,
+            }
+            acl::protect(made)?;
+        }
+        Ok(())
     }
+}
+
+/// Makes `dir` owner-only (0700), and tightens it to that if it is already
+/// this user's directory: older installs made such folders 0755.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let made =
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir);
+    #[cfg(windows)]
+    let made = std::fs::create_dir(dir);
+    match made {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.is_dir() && owned_by_me(dir, &meta)? {
+        // The umask can strip owner bits from a new folder too.
+        set_mode(dir, 0o700)?;
+    }
+    Ok(())
+}
+
+/// Whether this process's user owns `path`: its uid, or its owner SID on Windows.
+fn owned_by_me(path: &Path, meta: &std::fs::Metadata) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        // SAFETY: geteuid has no preconditions.
+        Ok(std::os::unix::fs::MetadataExt::uid(meta) == unsafe { libc::geteuid() })
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        acl::owned_by_me(path)
+    }
+}
+
+/// The controlling terminal to read answers from and write questions to:
+/// `/dev/tty`, or the console on Windows; `None` without one.
+pub fn terminal() -> Option<(File, File)> {
+    #[cfg(unix)]
+    let (input, output) = ("/dev/tty", "/dev/tty");
+    #[cfg(windows)]
+    let (input, output) = ("CONIN$", "CONOUT$");
+    let input = OpenOptions::new().read(true).write(true).open(input).ok()?;
+    let output = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(output)
+        .ok()?;
+    Some((input, output))
 }
 
 /// Whether `meta` is a character device, as `/dev/null` mounted over a file is.
@@ -117,13 +185,98 @@ pub fn is_char_device(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// A symlink at `at` to `target`; Windows's junction isn't built yet.
-pub fn symlink(target: &Path, at: &Path) -> io::Result<()> {
+/// A link at `at` to the folder `target`, which may be relative to `at`'s
+/// folder: a symlink, or on Windows a junction, which needs neither Developer
+/// Mode nor a privilege but only takes an absolute target.
+pub fn link_dir(target: &Path, at: &Path) -> io::Result<()> {
     #[cfg(unix)]
     return std::os::unix::fs::symlink(target, at);
     #[cfg(windows)]
     {
-        let _ = (target, at);
-        Err(unsupported("linking a folder"))
+        let folder = at.parent().unwrap_or(Path::new("."));
+        junction::create(folder.join(target), at)
+    }
+}
+
+/// Removes a link [`link_dir`] made, leaving its target alone.
+pub fn remove_dir_link(at: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::fs::remove_file(at);
+    #[cfg(windows)]
+    return std::fs::remove_dir(at);
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use acl::tests::dacl_of;
+
+    const OWNER_ONLY_FILE: &str = "D:P(A;;FA;;;SY)(A;;FA;;;OW)";
+    const OWNER_ONLY_DIR: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)";
+
+    fn create(path: &Path, mode: u32) {
+        open_with_mode(OpenOptions::new().write(true).create_new(true), path, mode).unwrap();
+    }
+
+    #[test]
+    fn an_owner_only_file_gets_a_protected_dacl_for_its_owner_and_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secret");
+
+        create(&file, 0o600);
+
+        assert_eq!(dacl_of(&file), OWNER_ONLY_FILE);
+        assert_eq!(mode_of(&file).unwrap(), 0o600);
+    }
+
+    #[test]
+    fn a_file_others_may_read_keeps_the_dacl_it_inherits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain");
+
+        create(&file, 0o644);
+
+        assert!(!dacl_of(&file).starts_with("D:P"), "{}", dacl_of(&file));
+        assert_eq!(mode_of(&file).unwrap(), 0o644);
+    }
+
+    #[test]
+    fn private_dirs_and_their_missing_parents_get_the_protected_dacl() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("a");
+        let leaf = top.join("b");
+
+        create_private_dir_all(&leaf).unwrap();
+
+        assert_eq!(dacl_of(&top), OWNER_ONLY_DIR);
+        assert_eq!(dacl_of(&leaf), OWNER_ONLY_DIR);
+        assert!(!dacl_of(dir.path()).starts_with("D:P"));
+    }
+
+    #[test]
+    fn an_existing_folder_of_this_users_is_tightened() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("broker");
+        std::fs::create_dir(&existing).unwrap();
+
+        create_private_dir(&existing).unwrap();
+
+        assert_eq!(dacl_of(&existing), OWNER_ONLY_DIR);
+    }
+
+    #[test]
+    fn a_junction_links_to_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("SKILL.md"), "skill").unwrap();
+        let at = dir.path().join("link");
+
+        link_dir(&target, &at).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(at.join("SKILL.md")).unwrap(),
+            "skill"
+        );
     }
 }

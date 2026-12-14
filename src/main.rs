@@ -10,6 +10,7 @@ mod config;
 mod context;
 mod continuation;
 mod credentials;
+mod dirs;
 mod doctor;
 mod feed;
 mod file_hook;
@@ -1294,14 +1295,8 @@ fn run_config(action: ConfigAction) -> Result<i32> {
 
 fn run_setup(args: SetupArgs) -> Result<i32> {
     let config = config_path()?;
-    let tty = std::fs::File::options()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .ok();
-    let mut terminal = tty
-        .map(|tty| -> Result<_> { Ok((std::io::BufReader::new(tty.try_clone()?), tty)) })
-        .transpose()?;
+    let mut terminal =
+        platform::terminal().map(|(input, output)| (std::io::BufReader::new(input), output));
     let lines = setup::setup(
         setup::Request {
             config: &config,
@@ -3010,6 +3005,7 @@ fn doctor_install(
         running: std::env::current_exe().context("find this binary")?,
         sandbox: sandbox::probe(),
         wsl_interop: sandbox::wsl_interop(),
+        native_windows: cfg!(windows),
         in_broker_of: std::env::var(broker::BROKER_ENV).ok(),
         broker_move_grace: Duration::from_secs(3),
     })
@@ -3031,9 +3027,7 @@ fn skill_layout(
     skills_dir: Option<PathBuf>,
     settings: Option<&Path>,
 ) -> Result<Option<skill::Layout>> {
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let home = dirs::home(dirs::env);
     skill::Layout::resolve(skills_dir, settings, home, install_hook::claude_dir().ok())
 }
 
@@ -3127,7 +3121,7 @@ fn run_install_hook(
     // First, so a skill that can't be written leaves the settings untouched.
     match &layout {
         Some(layout) => install_or_remove_skill(remove, layout, settings_given, &settings)?,
-        None => println!("HOME is not set, so the skill was left out"),
+        None => println!("{} is not set, so the skill was left out", dirs::HOME),
     }
     let outcome = match remove {
         true => install_hook::remove(&settings, SystemTime::now())?,

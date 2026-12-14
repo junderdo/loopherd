@@ -1012,15 +1012,8 @@ impl ShepherdRecord for MemShepherd {
     }
 }
 
-/// `$XDG_STATE_HOME/loopherd`, defaulting to `~/.local/state/loopherd`.
 fn state_dir_from_env() -> Result<PathBuf> {
-    let state = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local/state")
-        }
-    };
-    Ok(state.join("loopherd"))
+    crate::dirs::state(crate::dirs::env).context(crate::dirs::state_unset())
 }
 
 #[cfg(all(test, unix))]

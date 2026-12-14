@@ -37,6 +37,8 @@ pub struct Install {
     pub sandbox: Result<Sockets, Unavailable>,
     /// WSL2 lets this machine run Windows programs.
     pub wsl_interop: bool,
+    /// This is native Windows, where Claude Code has no sandbox to probe.
+    pub native_windows: bool,
     /// Where `install-hook` puts the skill for these settings; `None` without `HOME`.
     pub skill: Option<crate::skill::Layout>,
     /// The lead whose broker runs this doctor, as an `after_merge` of its feed.
@@ -97,7 +99,9 @@ pub fn checks(
             let ledger = setup.authority.ledger().entries().unwrap_or_default();
             checks.extend(herd_checks(&setup.paths, herd, &ledger));
             checks.extend(upgrade_checks(&setup.paths, herd));
-            checks.extend(unix_socket_checks(install, &setup.paths, herd));
+            if !install.native_windows {
+                checks.extend(unix_socket_checks(install, &setup.paths, herd));
+            }
             checks.extend(state_checks(
                 setup,
                 herd,
@@ -121,6 +125,15 @@ pub fn checks(
 /// Fails only while some herd has a lead to run in the sandbox, or, for a
 /// filter that can't block Unix sockets, a lead it would refuse.
 fn sandbox_check(install: &Install, setup: &Result<Setup>) -> Check {
+    if install.native_windows {
+        return Check {
+            name: "sandbox".into(),
+            status: Status::Info,
+            detail: "no Claude Code sandbox on native Windows; members run with your credentials"
+                .into(),
+            fix: None,
+        };
+    }
     let (why, fix) = match &install.sandbox {
         Ok(Sockets::Blocked) => return ok("sandbox", "can start".into()),
         Ok(Sockets::Open(Unavailable { why, fix })) => {
@@ -2112,6 +2125,7 @@ mod tests {
                 running: exe,
                 sandbox: Ok(Sockets::Blocked),
                 wsl_interop: false,
+                native_windows: false,
                 skill: Some(skill.clone()),
                 in_broker_of: None,
                 broker_move_grace: Duration::ZERO,
@@ -3084,6 +3098,33 @@ mod tests {
         assert_eq!(
             problems(&m, &herdr()),
             ["failure sandbox: can't start: bubblewrap not installed; fix: install bubblewrap"]
+        );
+    }
+
+    #[test]
+    fn on_native_windows_the_sandbox_probes_give_way_to_one_fact() {
+        let mut m = machine(&ALL);
+        m.install.native_windows = true;
+        m.install.sandbox = Err(crate::sandbox::no_windows_sandbox());
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\nunix_sockets = \"all\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        let (out, _) = run(&m, &herdr());
+
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+        let sandbox: Vec<&str> = out.lines().filter(|l| l.contains(" sandbox:")).collect();
+        assert_eq!(
+            sandbox,
+            [
+                "info sandbox: no Claude Code sandbox on native Windows; members run with your \
+              credentials"
+            ]
         );
     }
 
