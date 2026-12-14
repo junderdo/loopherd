@@ -152,13 +152,14 @@ fn a_first_setup_asks_the_lead_switches_then_the_limits_but_not_the_window() {
     assert_eq!(on(&values, "blocked_dialogs"), Some(false));
     assert_eq!(int(&values, "context_window"), None);
     assert_eq!(int(&values, "default_context_limit"), Some(500_000));
-    assert_eq!(int(&values, "shepherd.context_limit"), None);
+    assert_eq!(int(&values, "shepherd.context_limit"), Some(500_000));
+    assert!(out.contains("set shepherd.context_limit = 500000"), "{out}");
     let text = config.text().unwrap();
     assert!(text.starts_with("# mine\n"), "{text}");
 }
 
 #[test]
-fn enter_keeps_each_context_value_and_writes_nothing() {
+fn enter_saves_each_unset_limit_shown_but_not_the_window() {
     let text = "[lead_defaults]\nmerge = true\n\n[herdr_plugin]\nrevive_on_startup = false\n";
     let config = Config::new(Some(text));
 
@@ -167,12 +168,60 @@ fn enter_keeps_each_context_value_and_writes_nothing() {
     };
 
     assert!(!out.contains("merge a PR"), "{out}");
-    assert!(out.contains("default_context_limit: "), "{out}");
     assert!(
-        out.contains("[250000]") && out.contains("= 250,000 tokens"),
+        out.contains("default_context_limit: ")
+            && out.contains("[250000]")
+            && out.contains("= 250,000 tokens"),
         "{out}"
     );
-    assert_eq!(config.text().unwrap(), text);
+    assert!(
+        out.contains("set default_context_limit = 250000")
+            && out.contains("set shepherd.context_limit = 250000"),
+        "{out}"
+    );
+    let values = config.values();
+    assert_eq!(int(&values, "context_window"), None);
+    assert_eq!(int(&values, "default_context_limit"), Some(250_000));
+    assert_eq!(int(&values, "shepherd.context_limit"), Some(250_000));
+    assert_eq!(on(&values, "merge"), Some(true));
+}
+
+#[test]
+fn enter_keeps_a_limit_already_set_and_saves_only_the_unset_one() {
+    let text = "default_context_limit = 300000\n\n[lead_defaults]\nmerge = true\n\n\
+                [herdr_plugin]\nrevive_on_startup = false\n";
+    let config = Config::new(Some(text));
+
+    let Some(out) = config.setup_on_terminal(&["--context"], "\n\n") else {
+        return;
+    };
+
+    assert!(!out.contains("set default_context_limit"), "{out}");
+    assert!(out.contains("set shepherd.context_limit = 300000"), "{out}");
+    let values = config.values();
+    assert_eq!(int(&values, "context_window"), None);
+    assert_eq!(int(&values, "default_context_limit"), Some(300_000));
+    assert_eq!(int(&values, "shepherd.context_limit"), Some(300_000));
+}
+
+#[test]
+fn after_a_first_setup_taking_every_default_doctor_finds_the_context_limits_set() {
+    let config = Config::new(None);
+    let Some(out) = config.setup_on_terminal(&[], &"\n".repeat(20)) else {
+        return;
+    };
+    assert!(out.contains("set default_context_limit = 250000"), "{out}");
+
+    let settings = config.dir.join("settings.json");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_loopherd"));
+    cmd.args(["doctor", "--verbose", "--settings"])
+        .arg(&settings)
+        .env("HOME", &config.dir);
+    config.env(&mut cmd);
+    let doctor = String::from_utf8_lossy(&cmd.output().unwrap().stdout).into_owned();
+
+    assert!(doctor.contains("ok context limits: set in "), "{doctor}");
+    assert!(!doctor.contains("context limits: unset"), "{doctor}");
 }
 
 #[test]
@@ -200,7 +249,12 @@ fn once_every_group_is_set_setup_asks_nothing_until_again() {
     assert_eq!(on(&values, "merge"), Some(true));
     assert_eq!(on(&values, "rebase"), Some(true));
     assert_eq!(int(&values, "context_window"), Some(1_000_000));
-    assert_eq!(int(&values, "default_context_limit"), None);
+    assert_eq!(
+        values
+            .get("default_context_limit")
+            .and_then(toml::Value::as_str),
+        Some("25%")
+    );
     assert_eq!(int(&values, "shepherd.context_limit"), Some(300_000));
 }
 
@@ -292,7 +346,11 @@ fn a_bare_group_flag_asks_just_that_group() {
 
     assert!(!out.contains("merge a PR"), "{out}");
     assert!(out.contains("over the cap of 800000"), "{out}");
-    assert_eq!(config.text(), None);
+    let values = config.values();
+    assert_eq!(
+        values.keys().collect::<Vec<_>>(),
+        ["default_context_limit", "shepherd"]
+    );
 }
 
 #[test]

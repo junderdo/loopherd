@@ -186,7 +186,13 @@ fn once_lead_defaults_exist_a_plain_install_asks_nothing_about_them() {
     };
 
     assert!(!out.contains("merge a PR"), "{out}");
-    assert_eq!(sandbox.read_config().unwrap(), text);
+    let config = sandbox.read_config().unwrap();
+    assert!(
+        config.contains(
+            "[lead_defaults]\nmerge = true\n\n[herdr_plugin]\nrevive_on_startup = false\n"
+        ),
+        "{config}"
+    );
 }
 
 #[test]

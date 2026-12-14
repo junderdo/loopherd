@@ -364,7 +364,7 @@ fn percent_shown(limit: Option<Limit>, fallback: u64, window: u64) -> (Limit, u6
 }
 
 fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> {
-    term.say("Handoffs: past its handoff limit, a member, lead or the shepherd writes a handoff and starts a fresh session. Give tokens as 250000, 250k or 1.5M, and a limit also as a percentage of the window like 65%. Enter keeps the value shown.")?;
+    term.say("Handoffs: past its handoff limit, a member, lead or the shepherd writes a handoff and starts a fresh session. Give tokens as 250000, 250k or 1.5M, and a limit also as a percentage of the window like 65%. Enter keeps the value shown, saving a limit not yet set.")?;
     // Unset, the window comes from each session's model.
     let window = match file.context_window {
         Some(current) => ask(
@@ -405,7 +405,8 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
             capped: true,
             parse: context::limit,
         },
-    )?;
+    )?
+    .or(file.default_context_limit.is_none().then_some(shown));
     let effective_limit = limit.or(file.default_context_limit);
     let (shown, kept) = shown_for(shepherd(file).or(effective_limit));
     let shepherd = ask(
@@ -419,7 +420,8 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
             capped: true,
             parse: context::limit,
         },
-    )?;
+    )?
+    .or(shepherd(file).is_none().then_some(shown));
     Ok(Limits {
         window,
         limit,
