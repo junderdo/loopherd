@@ -21,13 +21,18 @@ pub fn posix(script: &str) -> Result<Command> {
 }
 
 /// `path` as a [`posix`] shell takes it: forward slashes on Windows, where a
-/// backslash is bash's escape.
-pub fn posix_path(path: &std::path::Path) -> String {
-    let path = path.to_string_lossy();
-    if cfg!(windows) {
-        path.replace('\\', "/")
-    } else {
-        path.into_owned()
+/// backslash is bash's escape; unchanged elsewhere.
+pub fn posix_path(path: &std::path::Path) -> std::ffi::OsString {
+    #[cfg(unix)]
+    return path.as_os_str().to_owned();
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let slash = u16::from(b'/');
+        let wide: Vec<u16> = (path.as_os_str().encode_wide())
+            .map(|c| if c == u16::from(b'\\') { slash } else { c })
+            .collect();
+        std::ffi::OsString::from_wide(&wide)
     }
 }
 
@@ -153,11 +158,24 @@ mod registry {
     }
 }
 
-/// Runs `command` with no stdin in a group of its own, a process group or on
-/// Windows a Job Object, capturing its output. Returns `None` if it, or
-/// anything holding its output open, outlives `timeout`. Whatever is left of
-/// the group is killed either way.
+/// Runs `command`, as [`run_tree_within`] does on Unix. Windows refuses it:
+/// a Job Object there would also kill the daemons these callers' programs
+/// start, such as an autostarted herdr server or git's fsmonitor.
+#[cfg(unix)]
 pub fn run_within(command: &mut Command, timeout: Duration) -> Result<Option<Output>> {
+    run_tree_within(command, timeout)
+}
+
+#[cfg(windows)]
+pub fn run_within(_: &mut Command, _: Duration) -> Result<Option<Output>> {
+    Err(crate::platform::unsupported("running a command with a time limit").into())
+}
+
+/// Runs a herd command from [`posix`] with no stdin in a group of its own, a
+/// process group or on Windows a Job Object, capturing its output. Returns
+/// `None` if it, or anything holding its output open, outlives `timeout`.
+/// Whatever is left of the group is killed either way.
+pub fn run_tree_within(command: &mut Command, timeout: Duration) -> Result<Option<Output>> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -495,6 +513,15 @@ mod lookup_tests {
         assert_eq!(found, None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_path_a_posix_shell_takes_is_unchanged_on_unix_even_when_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/t\xff/log"));
+
+        assert_eq!(posix_path(path), path.as_os_str());
+    }
+
     #[test]
     fn a_path_a_posix_shell_takes_has_forward_slashes_on_windows() {
         let expected = if cfg!(windows) {
@@ -511,7 +538,7 @@ mod tests {
     use super::*;
 
     fn posix_sh(script: &str, timeout: Duration) -> Option<Output> {
-        run_within(&mut posix(script).unwrap(), timeout).unwrap()
+        run_tree_within(&mut posix(script).unwrap(), timeout).unwrap()
     }
 
     #[test]
@@ -533,6 +560,36 @@ mod tests {
         assert_eq!(out.stdout, b"out\n");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_herd_command_redirects_to_a_log_whose_path_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(std::ffi::OsStr::from_bytes(b"t\xff"));
+        std::fs::create_dir(&folder).unwrap();
+        let log = folder.join("log");
+        let mut sh = posix("exec >\"$LOG\" 2>&1\necho out").unwrap();
+        sh.env("LOG", posix_path(&log));
+
+        let out = run_tree_within(&mut sh, Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "out\n");
+    }
+
+    /// Only herd commands get a Job Object, which would kill the daemons other callers start.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_only_herd_commands_run_with_a_time_limit() {
+        let refused = run_within(&mut posix("exit 0").unwrap(), Duration::from_secs(10));
+        assert!(refused.is_err());
+
+        let ran = posix_sh("exit 0", Duration::from_secs(10)).unwrap();
+        assert!(ran.status.success());
+    }
+
     /// A pid the test process can check, which on Windows is the Windows pid
     /// behind the MSYS one `$!` gives.
     const LAST_BACKGROUND_PID: &str = if cfg!(windows) {
@@ -550,10 +607,11 @@ mod tests {
     fn a_hung_command_and_the_shells_grandchild_are_killed_at_the_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = posix_path(&dir.path().join("pid"));
+        let pid_file = pid_file.to_str().unwrap();
         // The subshell's sleep is a grandchild of the shell.
         let script = format!(
             "(sleep 30 & echo {LAST_BACKGROUND_PID} > {}; wait) & wait",
-            quote(&pid_file)
+            quote(pid_file)
         );
         let started = Instant::now();
 
