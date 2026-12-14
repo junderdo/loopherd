@@ -149,6 +149,7 @@ impl Sandbox {
             format!(
                 r#"#!/bin/sh
 echo "herdr $*" >> '{stub_dir}/log'
+[ ! -t 0 ] || echo "herdr $*" >> '{stub_dir}/read-the-terminal'
 case "$*" in
   "--version")
     [ ! -e '{stub_dir}/version-fails' ] || exit 1
@@ -1327,4 +1328,26 @@ fn a_settings_run_checks_no_herdr_version() {
             .herdr_calls()
             .contains(&"herdr --version".to_string())
     );
+}
+
+#[test]
+fn on_a_terminal_herdr_runs_that_ask_nothing_get_no_terminal_for_stdin() {
+    for (installed, run) in [(None, INSTALL), (Some("0.2.9"), UPDATE)] {
+        let sandbox = Sandbox::new();
+        if let Some(version) = installed {
+            sandbox.installed(version, "github");
+        }
+
+        let Some(_) = sandbox.on_terminal_with_path(&sandbox.path(), &["--with-herdr-plugin"], "")
+        else {
+            return;
+        };
+
+        assert_eq!(sandbox.changes(), [format!("{run} --yes")]);
+        assert_eq!(
+            fs::read_to_string(sandbox.stub.join("read-the-terminal")).unwrap_or_default(),
+            "",
+            "{run}"
+        );
+    }
 }
