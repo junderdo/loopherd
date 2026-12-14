@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::herdr::{AgentBlocked, AgentStatus, Herdr, WaitOutcome};
+use crate::herdr::{AgentBlocked, AgentNotReady, AgentStatus, Herdr, WaitOutcome};
 use crate::ledger::Ledger;
 use crate::sandbox::Guard;
 use crate::subagent_view::{
@@ -91,7 +91,7 @@ impl std::error::Error for Unsubmitted {}
 
 /// Whether `text`, whose `herdr agent prompt` call failed with `error`,
 /// reached `name` anyway: a failed call doesn't prove nothing was typed. It
-/// didn't when herdr refused a blocked agent. It did when the agent went to
+/// didn't when herdr refused the agent as blocked or not yet running. It did when the agent went to
 /// work, or blocked on a dialog its prompt raised, or the text sits in its
 /// input box.
 pub fn delivered(
@@ -101,10 +101,10 @@ pub fn delivered(
     text: &str,
     error: &anyhow::Error,
 ) -> bool {
-    if error.is::<AgentBlocked>() {
+    if error.is::<AgentBlocked>() || error.is::<AgentNotReady>() {
         return false;
     }
-    // herdr refuses a blocked agent, so a block now came after the text was typed.
+    // herdr refuses a blocked agent, so a block now is taken as raised by the text.
     let worked = herdr.wait(
         name,
         &[
@@ -188,6 +188,33 @@ mod tests {
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{AgentRecord, MemLedger};
     use crate::subagent_view::screens::{MAIN_VIEW, SUBAGENT_PICKER, SUBAGENT_PROMPT};
+
+    #[test]
+    fn a_prompt_herdr_typed_nothing_for_is_not_delivered_though_a_dialog_shows_after() {
+        let herdr = FakeHerdr::new(&[]).with_agent_in("lh-1", AgentStatus::Blocked);
+        for refusal in [
+            anyhow::Error::new(AgentBlocked),
+            anyhow::Error::new(AgentNotReady),
+        ] {
+            assert!(
+                !delivered(&herdr, "lh-1", "w9:p9", "go", &refusal),
+                "{refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dialog_after_any_other_failed_prompt_counts_as_delivered() {
+        let herdr = FakeHerdr::new(&[]).with_agent_in("lh-1", AgentStatus::Blocked);
+
+        assert!(delivered(
+            &herdr,
+            "lh-1",
+            "w9:p9",
+            "go",
+            &anyhow!("prompt timed out")
+        ));
+    }
 
     fn record(name: &str) -> AgentRecord {
         AgentRecord {

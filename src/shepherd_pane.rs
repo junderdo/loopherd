@@ -319,19 +319,20 @@ fn give_back(
 fn wait_out_dialog(herdr: &dyn Herdr, pane: &str, deadline: Instant) -> Result<Option<String>> {
     let _ = herdr.focus(pane);
     let remaining = deadline.saturating_duration_since(Instant::now());
-    Ok(Some(
-        match herdr.wait(SHEPHERD, &[AgentStatus::Idle], remaining) {
-            Ok(WaitOutcome::Reached) => return Ok(None),
-            Ok(WaitOutcome::TimedOut) => format!(
-                "it still waited on a dialog after {}s",
-                START_TIMEOUT.as_secs()
-            ),
-            Err(e) if !listed(herdr) => {
-                return Err(e.context("the shepherd's agent is gone after its dialog"));
-            }
-            Err(e) => format!("waiting on its dialog failed: {e:#}"),
-        },
-    ))
+    let why = match herdr.wait(SHEPHERD, &[AgentStatus::Idle], remaining) {
+        Ok(WaitOutcome::Reached) => return Ok(None),
+        Ok(WaitOutcome::TimedOut) => format!(
+            "it still waited on a dialog after {}s",
+            START_TIMEOUT.as_secs()
+        ),
+        Err(e) => format!("waiting on its dialog failed: {e:#}"),
+    };
+    if !listed(herdr) {
+        return Err(anyhow!(
+            "the shepherd's agent is gone after its dialog: {why}"
+        ));
+    }
+    Ok(Some(why))
 }
 
 #[cfg(all(test, unix))]
