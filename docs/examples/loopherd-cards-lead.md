@@ -24,6 +24,14 @@ its batch on the card under `need-human` and stops, and feed reaps it. Never
 answer a batch, or drop its `need-human`, for the human; silence is never a
 yes, whatever your merge switch.
 
+An attended `grill-<n>` reports `done` with its PR once it opens it
+(D250). The human approved its decision and cards in the grill, so start no
+reviewer and run no gate. With merge on, check that CI passes and the PR is
+mergeable (`gh pr view <n> --json mergeable,statusCheckRollup`), merge it
+with `--squash` as you would a worker's, then run the after-merge steps
+below. Send a failing check or a conflict back to the grill with `loopherd
+tell`, as for a worker. With merge off, relay it as a merge question.
+
 Start now:
 1. `loopherd status` and `loopherd reports --all`, to see where the herd is.
 2. `loopherd feed {herd} --dry-run`, then `loopherd feed {herd}` if it reads right.
