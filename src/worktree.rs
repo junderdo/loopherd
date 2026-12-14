@@ -167,7 +167,8 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
         "-c",
         &marker,
     ];
-    for setting in &carried {
+    let own = windows_settings(Path::new(reference));
+    for setting in carried.iter().chain(&own) {
         args.extend(["-c", setting]);
     }
     args.extend([url.as_str(), path_str]);
@@ -182,6 +183,23 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// A clone on Windows reads paths past `MAX_PATH`, and keeps any LFS objects
+/// in the main checkout's store, `common`'s `lfs`, so members share one
+/// download. Nothing may prune that store from a clone, which knows only its
+/// own refs.
+#[cfg(windows)]
+fn windows_settings(common: &Path) -> Vec<String> {
+    vec![
+        "core.longpaths=true".to_string(),
+        format!("lfs.storage={}", common.join("lfs").display()),
+    ]
+}
+
+#[cfg(unix)]
+fn windows_settings(_: &Path) -> Vec<String> {
+    Vec::new()
 }
 
 /// Fast-forwards the worktree at `path` to origin's `branch` when that is
@@ -5610,7 +5628,7 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::testing::git;
+    use super::testing::{git, *};
     use super::*;
 
     #[test]
@@ -5639,5 +5657,72 @@ mod windows_tests {
         let setting = no_hooks().unwrap()[1];
         let folder = Path::new(setting.strip_prefix("core.hooksPath=").unwrap());
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+    }
+
+    fn s(p: &Path) -> &str {
+        p.to_str().unwrap()
+    }
+
+    #[test]
+    fn a_clone_reads_paths_past_max_path() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+
+        let longpaths = git(&wt, &["config", "--get", "core.longpaths"]).unwrap();
+        assert_eq!(longpaths.trim(), "true");
+    }
+
+    #[test]
+    fn in_an_lfs_repo_a_second_clone_downloads_nothing_the_first_fetched() {
+        let root = tempfile::tempdir().unwrap();
+        let (origin, seed, repo) = (
+            root.path().join("origin.git"),
+            root.path().join("seed"),
+            root.path().join("proj/proj"),
+        );
+        git(
+            root.path(),
+            &["init", "--quiet", "--bare", "-b", "main", s(&origin)],
+        )
+        .unwrap();
+        git(root.path(), &["init", "--quiet", "-b", "main", s(&seed)]).unwrap();
+        std::fs::write(
+            seed.join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        std::fs::write(seed.join("asset.bin"), "a large asset\n").unwrap();
+        git(&seed, &["add", "."]).unwrap();
+        commit(&seed, "asset");
+        git(&seed, &["remote", "add", "origin", s(&origin)]).unwrap();
+        git(&seed, &["push", "--quiet", "origin", "main"]).unwrap();
+        git(&seed, &["lfs", "push", "origin", "main"]).unwrap();
+        std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
+        let main_clone = Command::new("git")
+            .args(["clone", "--quiet", s(&origin), s(&repo)])
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .status()
+            .unwrap();
+        assert!(main_clone.success());
+        let first = ensure_worktree(&repo, "feat/first").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(first.join("asset.bin")).unwrap(),
+            "a large asset\n"
+        );
+        std::fs::remove_dir_all(origin.join("lfs")).unwrap();
+
+        let second = ensure_worktree(&repo, "feat/second").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(second.join("asset.bin")).unwrap(),
+            "a large asset\n"
+        );
+        let storage = git(&second, &["config", "--get", "lfs.storage"]).unwrap();
+        assert!(
+            same_dir(Path::new(storage.trim()), &repo.join(".git/lfs")),
+            "{storage}"
+        );
     }
 }
