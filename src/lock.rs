@@ -50,7 +50,7 @@ impl Lock {
     /// opened read-only is locked but not written, so it names no new holder.
     pub fn wait(file: File, bound: Duration) -> io::Result<Lock> {
         let lock = poll(file, bound, held_by)?;
-        lock.record();
+        write_record(&lock.0);
         Ok(lock)
     }
 
@@ -59,15 +59,20 @@ impl Lock {
     pub fn try_take(file: File) -> io::Result<Option<Lock>> {
         let taken = Lock::try_take_keeping_contents(file)?;
         if let Some(lock) = &taken {
-            lock.record();
+            write_record(&lock.0);
         }
         Ok(taken)
     }
 
-    /// [`Lock::wait`] on a file with data of its own, which stays as it is;
-    /// its timeout names no holder.
-    pub fn wait_keeping_contents(file: File, bound: Duration) -> io::Result<Lock> {
-        poll(file, bound, |_| String::new())
+    /// [`Lock::wait`] on `file`, open at `path`, whose data stays as it is:
+    /// the holder records itself beside it in `<path>.holder.lock` instead.
+    pub fn wait_keeping_contents(file: File, path: &Path, bound: Duration) -> io::Result<Lock> {
+        let beside = holder_beside(path);
+        let lock = poll(file, bound, |_| named(live_holder(&beside)))?;
+        if let Ok(record) = open_beside(&beside, &lock.0) {
+            write_record(&record);
+        }
+        Ok(lock)
     }
 
     /// [`Lock::try_take`] on a file with data of its own, which stays as it is.
@@ -83,21 +88,43 @@ impl Lock {
         // SAFETY: `lock` is never dropped, so the file is read out exactly once.
         unsafe { std::ptr::read(&lock.0) }
     }
+}
 
-    fn record(&self) {
-        static RECORD: OnceLock<String> = OnceLock::new();
-        let record = RECORD.get_or_init(|| {
-            let me = std::process::id();
-            match crate::process::ProcFs.start(me) {
-                Some(start) => format!("{me} {start}\n"),
-                None => format!("{me}\n"),
-            }
-        });
-        // Written over the old record before trimming it, so a reader never
-        // sees the file empty; readers take only the first line.
-        if crate::platform::write_all_at(&self.0, record.as_bytes(), 0).is_ok() {
-            let _ = self.0.set_len(record.len() as u64);
+/// Opens `beside` as [`open`] does, made with `like`'s mode on Unix, so a
+/// record beside an owner-only file is owner-only too.
+fn open_beside(beside: &Path, like: &File) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(like.metadata()?.permissions().mode() & 0o777);
+    }
+    #[cfg(windows)]
+    let _ = like;
+    options.open(beside)
+}
+
+/// Where a file locked with its data kept records its holder.
+fn holder_beside(path: &Path) -> std::path::PathBuf {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".holder.lock");
+    beside.into()
+}
+
+fn write_record(file: &File) {
+    static RECORD: OnceLock<String> = OnceLock::new();
+    let record = RECORD.get_or_init(|| {
+        let me = std::process::id();
+        match crate::process::ProcFs.start(me) {
+            Some(start) => format!("{me} {start}\n"),
+            None => format!("{me}\n"),
         }
+    });
+    // Written over the old record before trimming it, so a reader never
+    // sees the file empty; readers take only the first line.
+    if crate::platform::write_all_at(file, record.as_bytes(), 0).is_ok() {
+        let _ = file.set_len(record.len() as u64);
     }
 }
 
@@ -146,7 +173,11 @@ fn held_by(file: &File) -> String {
             Ok(n) => read += n,
         }
     }
-    match parse(&String::from_utf8_lossy(&text[..read])).and_then(still_running) {
+    named(parse(&String::from_utf8_lossy(&text[..read])).and_then(still_running))
+}
+
+fn named(holder: Option<u32>) -> String {
+    match holder {
         Some(pid) => format!(" by pid {pid}"),
         None => "; holder not recorded".to_string(),
     }
@@ -405,29 +436,33 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_kept_with_its_contents_leaves_them_readable_and_unchanged() {
+    fn a_lock_kept_with_its_contents_leaves_them_unchanged_and_records_its_holder_beside() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mailbox");
         std::fs::write(&path, "line one\n").unwrap();
 
-        let _held = Lock::wait_keeping_contents(open_at(&path), BRIEF).unwrap();
+        let _held = Lock::wait_keeping_contents(open_at(&path), &path, BRIEF).unwrap();
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "line one\n");
-        assert_eq!(recorded_holder(&path), None);
+        let beside = dir.path().join("mailbox.holder.lock");
+        let me = std::process::id();
+        let start = crate::process::ProcFs.start(me);
+        assert_eq!(recorded_holder(&beside), Some(Holder { pid: me, start }));
     }
 
     #[test]
-    fn a_wait_on_a_file_kept_with_its_contents_names_no_holder() {
+    fn a_wait_on_a_file_kept_with_its_contents_names_its_holder() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mailbox");
-        std::fs::write(&path, "4242 99\n").unwrap();
-        let _held = Lock::try_take_keeping_contents(open_at(&path))
-            .unwrap()
-            .unwrap();
+        std::fs::write(&path, "line one\n").unwrap();
+        let _held = Lock::wait_keeping_contents(open_at(&path), &path, BRIEF).unwrap();
 
-        let e = Lock::wait_keeping_contents(open_at(&path), Duration::from_millis(50)).unwrap_err();
+        let e = Lock::wait_keeping_contents(open_at(&path), &path, Duration::from_millis(50))
+            .unwrap_err();
 
-        assert_eq!(e.to_string(), "held past 50ms");
+        let expected = format!("held past 50ms by pid {}", std::process::id());
+        assert_eq!(e.to_string(), expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "line one\n");
     }
 
     #[test]

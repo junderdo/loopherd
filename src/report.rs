@@ -493,7 +493,7 @@ impl Marks<'_> {
         )?
         .open(&path)
         .with_context(|| format!("open {}", path.display()))?;
-        let mut held = Lock::wait_keeping_contents(file, crate::lock::BRIEF)
+        let mut held = Lock::wait_keeping_contents(file, &path, crate::lock::BRIEF)
             .with_context(|| format!("lock {}", path.display()))?;
         let mut text = String::new();
         held.read_to_string(&mut text)
@@ -792,7 +792,7 @@ fn lock_mailbox(path: &Path) -> Result<Lock> {
         .append(true)
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
-    Lock::wait_keeping_contents(file, crate::lock::BRIEF)
+    Lock::wait_keeping_contents(file, path, crate::lock::BRIEF)
         .with_context(|| format!("lock {}", path.display()))
 }
 
@@ -2630,6 +2630,7 @@ mod tests {
             names,
             [
                 "lh-1.added",
+                "lh-1.added.holder.lock",
                 "lh-1.appended",
                 "lh-1.created",
                 "lh-1.touched",
