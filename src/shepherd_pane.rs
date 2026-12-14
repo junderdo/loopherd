@@ -255,7 +255,7 @@ fn start_in(
     };
     let Some(unprompted) = unprompted else {
         // The prompt may have been taken, so the handoff stays used.
-        let Err(e) = prompt::ensure_submitted(herdr, SHEPHERD, pane, &prompt) else {
+        let Err(e) = prompt::ensure_submitted(herdr, SHEPHERD, pane, &prompt, false) else {
             return Ok(None);
         };
         if e.downcast_ref::<Unsubmitted>()

@@ -134,6 +134,9 @@ struct State {
     /// A prompted agent stays as it was, rather than going `working` as
     /// Claude does on any prompt but a slash command.
     idle_on_prompt: bool,
+    /// A prompted agent reads `done` before a wait sees it `working`, as when
+    /// it takes the prompt and finishes, or its turn ends as the paste lands.
+    done_on_prompt: bool,
     /// Submissions (a prompt's own Enter, or a later one) left to swallow,
     /// leaving the text in the input box and the agent idle.
     enters_to_swallow: u32,
@@ -397,6 +400,10 @@ impl FakeHerdr {
 
     pub fn set_idle_on_prompt(&self) {
         self.state.lock().unwrap().idle_on_prompt = true;
+    }
+
+    pub fn set_done_on_prompt(&self) {
+        self.state.lock().unwrap().done_on_prompt = true;
     }
 
     /// The next `count` submissions leave the text unsubmitted in the agent's
@@ -1273,6 +1280,9 @@ impl Herdr for FakeHerdr {
             .prompts
             .push((name.to_string(), text.to_string()));
         self.enter(name, text)?;
+        if self.state.lock().unwrap().done_on_prompt {
+            self.set_status(name, AgentStatus::Done);
+        }
         if self.prompt_opens_dialog {
             self.set_status(name, AgentStatus::Blocked);
         }
