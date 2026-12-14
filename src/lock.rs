@@ -34,13 +34,32 @@ pub struct Holder {
 
 /// Opens `path` as a lock file: created if missing, never truncated, so a
 /// holder's record survives another opener, and readable for that record.
+/// Refuses a symlink and anything but a plain file, since a holder writes
+/// into it.
 pub fn open(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    let file = unfollowed(&mut options).open(path)?;
+    if !file.metadata()?.is_file() {
+        let plain = format!("{} isn't a plain file", path.display());
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, plain));
+    }
+    Ok(file)
+}
+
+/// `options` opening a symlink or reparse point itself, never its target,
+/// and a FIFO without waiting for a writer.
+fn unfollowed(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    return std::os::unix::fs::OpenOptionsExt::custom_flags(
+        options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
+    return std::os::windows::fs::OpenOptionsExt::custom_flags(
+        options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
 }
 
 impl Lock {
@@ -96,7 +115,7 @@ fn open_beside(beside: &Path, like: &Path) -> io::Result<File> {
     let mode = crate::platform::mode_of(like)?;
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
-    crate::platform::open_with_mode(&mut options, beside, mode)
+    crate::platform::open_with_mode(unfollowed(&mut options), beside, mode)
 }
 
 /// Where a file locked with its data kept records its holder.
@@ -106,7 +125,13 @@ fn holder_beside(path: &Path) -> std::path::PathBuf {
     beside.into()
 }
 
+/// Writes this process's record into `file`, unless it is anything but a
+/// plain file with one name: a lock file in a dir a worker can write may be
+/// a link to a file of the human's.
 fn write_record(file: &File) {
+    if !single_plain_file(file) {
+        return;
+    }
     static RECORD: OnceLock<String> = OnceLock::new();
     let record = RECORD.get_or_init(|| {
         let me = std::process::id();
@@ -120,6 +145,17 @@ fn write_record(file: &File) {
     if crate::platform::write_all_at(file, record.as_bytes(), 0).is_ok() {
         let _ = file.set_len(record.len() as u64);
     }
+}
+
+fn single_plain_file(file: &File) -> bool {
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    let links = std::os::unix::fs::MetadataExt::nlink(&meta);
+    #[cfg(windows)]
+    let links = crate::platform::file_id(file).map_or(0, |id| id.links);
+    meta.is_file() && links == 1
 }
 
 fn poll(file: File, bound: Duration, holder: impl Fn(&File) -> String) -> io::Result<Lock> {
@@ -457,6 +493,69 @@ mod tests {
         let expected = format!("held past 50ms by pid {}", std::process::id());
         assert_eq!(e.to_string(), expected);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "line one\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_holder_file_linked_elsewhere_is_left_unwritten_and_the_lock_still_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        std::fs::write(&target, "{\"keep\": true}\n").unwrap();
+        let path = dir.path().join("mailbox");
+        std::fs::write(&path, "line one\n").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("mailbox.holder.lock")).unwrap();
+
+        let held = Lock::wait_keeping_contents(open_at(&path), &path, BRIEF);
+
+        assert!(held.is_ok());
+        let kept = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(kept, "{\"keep\": true}\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_linked_elsewhere_is_refused_and_its_target_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        std::fs::write(&target, "{\"keep\": true}\n").unwrap();
+        let path = dir.path().join("x.lock");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let opened = open(&path);
+
+        assert!(opened.is_err());
+        let kept = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(kept, "{\"keep\": true}\n");
+    }
+
+    #[test]
+    fn a_hard_linked_lock_file_is_locked_but_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        std::fs::write(&target, "{\"keep\": true}\n").unwrap();
+        let path = dir.path().join("x.lock");
+        std::fs::hard_link(&target, &path).unwrap();
+
+        let held = Lock::try_take(open_at(&path)).unwrap();
+
+        assert!(held.is_some());
+        let kept = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(kept, "{\"keep\": true}\n");
+    }
+
+    #[test]
+    fn a_hard_linked_holder_file_is_left_unwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        std::fs::write(&target, "{\"keep\": true}\n").unwrap();
+        let path = dir.path().join("mailbox");
+        std::fs::write(&path, "line one\n").unwrap();
+        std::fs::hard_link(&target, dir.path().join("mailbox.holder.lock")).unwrap();
+
+        let _held = Lock::wait_keeping_contents(open_at(&path), &path, BRIEF).unwrap();
+
+        let kept = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(kept, "{\"keep\": true}\n");
     }
 
     #[test]
