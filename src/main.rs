@@ -2927,7 +2927,13 @@ fn run_doctor(
         })
     });
     let checks = doctor_install(settings, skills_dir).and_then(|install| {
-        let mut checks = doctor::checks(&install, &setup, herd.as_deref(), &CliHerdr)?;
+        let mut checks = doctor::checks(
+            &install,
+            &setup,
+            herd.as_deref(),
+            &CliHerdr,
+            &process::ProcFs,
+        )?;
         if let Ok(paths) = Paths::from_env() {
             let rules = github::GhCli::default();
             checks.extend(doctor::ruleset_checks(&paths, herd.as_deref(), &rules));
