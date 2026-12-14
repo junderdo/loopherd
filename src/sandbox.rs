@@ -1281,7 +1281,8 @@ pub fn exposed(
 pub fn pin_mismatch(paths: &Paths, name: &str) -> Option<String> {
     let pinned = pinned_bases(paths, Some(&kept_settings(paths, name)?))?.open_roots();
     let current = claude_temp_bases(paths)?.open_roots();
-    if pinned == current {
+    let real = |roots: &[PathBuf]| roots.iter().map(|root| real_path(root)).collect::<Vec<_>>();
+    if real(&pinned) == real(&current) {
         return None;
     }
     let show = |roots: &[PathBuf]| {
@@ -1297,6 +1298,11 @@ pub fn pin_mismatch(paths: &Paths, name: &str) -> Option<String> {
         show(&pinned),
         show(&current)
     ))
+}
+
+/// Lead `name`'s settings pin the temp dirs its sandbox opens.
+pub fn pins_temp_dir(paths: &Paths, name: &str) -> bool {
+    pinned_bases(paths, kept_settings(paths, name).as_ref()).is_some()
 }
 
 fn kept_settings(paths: &Paths, name: &str) -> Option<Value> {
@@ -1357,7 +1363,7 @@ const MAX_COMMAND_TEMP_DIR: usize = 44;
 
 impl TempBases {
     fn open_roots(&self) -> Vec<PathBuf> {
-        // Measured with `.` and doubled slashes collapsed, as `/a/./b` names `/a/b`.
+        // Claude Code (2.1.347) measures it with `.` and doubled slashes collapsed (D155).
         let root: PathBuf = temp_root_in(self.claude.clone(), current_uid())
             .components()
             .collect();
