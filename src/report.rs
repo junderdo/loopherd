@@ -827,6 +827,16 @@ pub struct Read {
     pub entries: Vec<(String, Entry)>,
 }
 
+impl Read {
+    /// Keeps only the entries `keep` passes, and their lines.
+    pub fn retain(&mut self, keep: impl Fn(&str, &Entry) -> bool) {
+        self.entries.retain(|(name, entry)| keep(name, entry));
+        self.lines = (self.entries.iter())
+            .flat_map(|(name, entry)| render(name, entry))
+            .collect();
+    }
+}
+
 pub struct Filter<'a> {
     pub names: &'a [String],
     pub herd: Option<&'a str>,

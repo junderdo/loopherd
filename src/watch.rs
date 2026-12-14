@@ -302,16 +302,11 @@ pub fn watch(
             .collect();
         let (members, own, led_members) = in_scope(read.view, req, &reader)?;
         let names: Vec<String> = members.iter().map(|m| m.name.clone()).collect();
-        // The human is in an attended member's pane: only its `gone` wakes the watch.
+        // The human is in an attended member's pane: only its `gone` and `done` wake the watch.
         let attended: HashSet<&str> = members
             .iter()
             .filter(|m| m.attended)
             .map(|m| m.name.as_str())
-            .collect();
-        let reported: Vec<String> = names
-            .iter()
-            .filter(|n| !attended.contains(n.as_str()))
-            .cloned()
             .collect();
         let mut lines = vec![];
         let mut waiting = vec![];
@@ -385,17 +380,20 @@ pub fn watch(
             (wakes, wakes_read) = mailboxes.unread_wakes(&names)?;
             pending.push(wakes_read);
         }
-        if !reported.is_empty() {
-            let (read, reports_read) = mailboxes.peek_reports(
+        if !names.is_empty() {
+            let (mut read, reports_read) = mailboxes.peek_reports(
                 ledger,
                 &Filter {
-                    names: &reported,
+                    names: &names,
                     herd: None,
                     all: false,
                     since: None,
                     tail: None,
                 },
             )?;
+            read.retain(|name, entry| {
+                !attended.contains(name) || matches!(entry.body, Body::Done { .. })
+            });
             for w in read.warnings.iter().filter(|w| !warned.contains(*w)) {
                 warn(&format!("warning: {w}"));
             }
@@ -6824,6 +6822,48 @@ mod tests {
             self.touch("tasks", "2\n");
             self
         }
+    }
+
+    #[test]
+    fn a_leads_watch_prints_an_attended_members_done_and_nothing_else_it_reports() {
+        let world = Checked::new().attended(true);
+        let dir = world.config.path().join("reports");
+        send(&world.ledger, &dir, "lh-1", Kind::Question, "which DB?");
+        send(
+            &world.ledger,
+            &dir,
+            "lh-1",
+            Kind::Done,
+            "PR https://x/pull/7",
+        );
+
+        assert_eq!(
+            world.once("w9:p0").unwrap(),
+            [
+                "lh-1 done 2026-11-01 09:00 UTC PR https://x/pull/7",
+                "lh-2 claimable"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_shepherd_prints_an_unled_herds_attended_members_done() {
+        let world = Checked::new().attended(false);
+        let dir = world.config.path().join("reports");
+        send(&world.ledger, &dir, "lh-1", Kind::Note, "claimed");
+        send(
+            &world.ledger,
+            &dir,
+            "lh-1",
+            Kind::Done,
+            "PR https://x/pull/7",
+        );
+
+        assert_eq!(
+            world.shepherd().unwrap(),
+            ["lh-1 done 2026-11-01 09:00 UTC PR https://x/pull/7"]
+        );
+        assert_eq!(world.shepherd(), None, "printed it twice");
     }
 
     #[test]

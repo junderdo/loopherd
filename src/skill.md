@@ -185,7 +185,7 @@ Init never launches an agent.
 
    | Line | Means |
    |---|---|
-   | `<member> done <time> <text>` | A finished member's report, usually with its output's link. Verify it. |
+   | `<member> done <time> <text>` | A finished member's report, usually with its output's link. Verify it. An attended member's `done` is the only report a watch prints for it: a grill's PR, whose outcome the human approved in the grill, so it needs no reviewer. A lead with `merge` on merges it (see Lead); in an unled herd, or relayed as a lead's question, give the human the PR link and ask them to merge it (D250). |
    | `<member> question <time> <text>` | It stopped on a question. Relay it to the human; a lead relays it with its own question report, unless it's a design question and `design_escalation` is on. A lead's question waits until a prompt reaches its pane (yours by `tell`, or the human typing), which `reports --all` records as `<lead> answered <time>`; until then `status` shows `question waiting <age>` on its row (D143). |
    | `<member> note <time> <text>` | Information only, except a `self-restart …` note: that member's handoff is still waiting on a restart (see Handoffs), and a lead's note naming a follow-up it filed ready: tell the human, who may veto it; on a veto, drop the task's ready label, or retire its worker once one claimed it. |
    | `<lead> gate <time> <text>` | A lead's gate request, for a herd whose shepherd runs its gates: run the gate on the named PR and sha and send the lead the result. Until a prompt reaches its pane, `status` shows `gate waiting <age>` on its row. |
@@ -514,7 +514,7 @@ model isn't in the table, have the human set its `context_windows.<model>`. When
    waiting on what, leaving out the ones you answered. Do this whether or not a
    watch is armed. The next shepherd's watch prints, on its first poll,
    unread reports from members who aren't attended, but never two kinds:
-   reports from an attended member, and reports an earlier wake already
+   reports from an attended member other than its `done`, and reports an earlier wake already
    printed (so marked read) that you never acted on. `reports --all`
    marks nothing read, so it takes nothing from the next watch.
 3. Write your handoff to `$XDG_STATE_HOME/loopherd/handoffs/shepherd/handoff.md`
@@ -687,8 +687,9 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   null without a `backlog`, with `claimable_error` or `unready_error` beside
   a failed one (D60, D61). A member of an `attended = true` template, one
   the human sits in, reads `(attended)` and `--json` gives it `attended`:
-  it holds no slot, and a watch wakes on its `gone` alone, and on its
-  `merged` the lead's watch, or the shepherd's for an unled herd (D112).
+  it holds no slot, and a watch wakes on its `gone` and its `done` (a
+  grill's PR, D250) alone, and on its `merged` the lead's watch, or the
+  shepherd's for an unled herd (D112).
   `--json` gives each member `subagents`, its running subagents oldest
   first, each with `id`, `type`, `description` (null until Claude writes
   it) and `started`; `view` shows each as a dim `↳ <type>  <description>
@@ -1103,7 +1104,7 @@ Shepherd section has the detail):
    comment <n> --body-file <scratch>/pr<n>/review-<round>-blocking.md`),
    then `loopherd tell` the member to read it. Keep the files until the PR
    merges or closes.
-   Before you merge a passing PR or ask to, run `loopherd gate <full head
+   Before you merge a passing PR or ask to, except a grill's (D250), run `loopherd gate <full head
    sha>` when your herd file sets `[lead] gate`: your broker runs those
    checks outside your sandbox on that head merged with origin's default
    branch, sockets and all. For a PR into another branch (a stacked PR's
@@ -1184,10 +1185,19 @@ What differs from the shepherd:
   that ping for merges the human makes, but not for an attended member's
   (D140). Grilling is always the human's, but for a batch grill (D132),
   which your prompt describes when your herd has one.
-- **Attended members** are the human's (D112). Your broker refuses `tell`,
+- **Attended members** are the human's (D112). Your broker refuses
   `prompt`, `restart`, `retire` and `release` on one, and `add` of an
-  attended template; your watch shows only its `merged` and `gone`. After
-  its merge, move its card to Done and run `feed`, which reaps it.
+  attended template; your watch shows only its `done`, `merged` and `gone`.
+  A grill's `done` carries its PR (D250). Start no reviewer and run no gate
+  for it: the human approved its outcome in the grill. `tell` a grill only
+  after its `done`, since it replaces what the human may be typing there. With `merge` on, check that CI
+  passes and it is mergeable (`gh pr view <n> --json
+  mergeable,statusCheckRollup`), merge with `--squash` as for a worker's
+  PR, then run the after-merge steps. Send a failing check or a conflict
+  back to the grill with `loopherd tell`, the one command your broker lets
+  through to it. With `merge` off, relay it as a `question` carrying the
+  merge line for the head whose CI you checked. After its merge, move its card to Done and run `feed`, which
+  reaps it.
 - **Sandbox.** Your Claude runs in the Claude Code sandbox, from
   settings loopherd writes for you to `<config dir>/sandbox/<you>.json`
   (D89, building D83; D97, D111). Bash can write only to your own
