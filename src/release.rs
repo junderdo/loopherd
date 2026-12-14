@@ -1274,17 +1274,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let paths = crate::herd::Paths {
-            env: |_| None,
-            credential_helpers: |_| String::new(),
-            definitions: crate::herd::Paths::definitions_at(&herds),
-            definitions_dir: herds.clone(),
-            config: herds.parent().unwrap().to_path_buf(),
-            home: PathBuf::from("/home/me"),
-            claude_json: s.root.path().join("claude.json"),
-            state: s.root.path().to_path_buf(),
-            paused: s.root.path().join("paused"),
-        };
+        let paths = crate::herd::Paths::under(s.root.path());
         let queue = crate::herd::queue(&paths, "prs").unwrap();
         crate::feed::claimable(&s.ledger, &paths, &queue, "prs", 0, "1\n").unwrap()
     }

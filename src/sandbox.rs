@@ -3599,14 +3599,8 @@ mod tests {
         let root = dir.path().join(crate::test_fakes::claude_uid_dir());
         let paths = |base: &Path| Paths {
             env: crate::test_fakes::fake_env(&[("CLAUDE_CODE_TMPDIR", base), ("TMPDIR", base)]),
-            credential_helpers: |_| String::new(),
-            definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
-            definitions_dir: dir.path().join("config/herds"),
-            config: dir.path().join("config"),
             home: dir.path().join("home"),
-            claude_json: dir.path().join("state").join("claude.json"),
-            state: dir.path().join("state"),
-            paused: dir.path().join("state/paused"),
+            ..Paths::configured(&dir.path().join("config"), &dir.path().join("state"))
         };
 
         for base in [dir.path(), &root] {
@@ -3622,15 +3616,8 @@ mod tests {
     fn a_pinned_temp_dir_is_no_switch() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
-            env: |_| None,
-            credential_helpers: |_| String::new(),
-            definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
-            definitions_dir: dir.path().join("config/herds"),
-            config: dir.path().join("config"),
             home: dir.path().join("home"),
-            claude_json: dir.path().join("state").join("claude.json"),
-            state: dir.path().join("state"),
-            paused: dir.path().join("state/paused"),
+            ..Paths::configured(&dir.path().join("config"), &dir.path().join("state"))
         };
         let pinned = serde_json::json!({"env": {"CLAUDE_CODE_TMPDIR": "/tmp", "GH_TOKEN": "t"}});
         let elsewhere = serde_json::json!({"env": {"CLAUDE_CODE_TMPDIR": "/srv", "GH_TOKEN": "t"}});

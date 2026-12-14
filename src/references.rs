@@ -308,18 +308,12 @@ mod tests {
             .map(|(toml, _)| toml)
             .expect("a toml block");
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("my-app.toml"), toml).unwrap();
         let paths = crate::herd::Paths {
-            env: |_| None,
-            credential_helpers: |_| String::new(),
-            definitions: crate::herd::Paths::definitions_at(dir.path()),
-            definitions_dir: dir.path().to_path_buf(),
-            config: dir.path().parent().unwrap().to_path_buf(),
             home: dir.path().to_path_buf(),
-            claude_json: dir.path().join("claude.json"),
-            state: dir.path().to_path_buf(),
-            paused: dir.path().join("paused"),
+            ..crate::herd::Paths::under(dir.path())
         };
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
+        std::fs::write(paths.herds_dir().join("my-app.toml"), toml).unwrap();
         let outline = crate::herd::outline(&paths, "my-app").unwrap();
         assert_eq!(outline.max, Some(3));
         assert!(outline.switches.is_some());

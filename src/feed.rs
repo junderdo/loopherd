@@ -1231,17 +1231,7 @@ mod tests {
         }
 
         fn paths(&self) -> Paths {
-            Paths {
-                env: |_| None,
-                credential_helpers: |_| String::new(),
-                definitions: crate::herd::Paths::definitions_at(&self.config.path().join("herds")),
-                definitions_dir: self.config.path().join("herds"),
-                config: self.config.path().to_path_buf(),
-                home: PathBuf::from("/home/me"),
-                claude_json: self.config.path().join("claude.json"),
-                state: self.config.path().to_path_buf(),
-                paused: self.config.path().join("paused"),
-            }
+            Paths::under(self.config.path())
         }
 
         fn feed(&self, herdr: &FakeHerdr, ledger: &mut MemLedger, dry_run: bool) -> Result<Fed> {
@@ -2533,17 +2523,7 @@ mod tests {
             );
             fs::write(config.path().join("herds/prs.toml"), herd).unwrap();
         };
-        let paths = Paths {
-            env: |_| None,
-            credential_helpers: |_| String::new(),
-            definitions: crate::herd::Paths::definitions_at(&config.path().join("herds")),
-            definitions_dir: config.path().join("herds"),
-            config: config.path().to_path_buf(),
-            home: PathBuf::from("/home/me"),
-            claude_json: config.path().join("claude.json"),
-            state: config.path().to_path_buf(),
-            paused: config.path().join("paused"),
-        };
+        let paths = Paths::under(config.path());
         let req = FeedRequest {
             shepherd: &crate::authority::MemShepherd::default(),
             herd: "prs".into(),

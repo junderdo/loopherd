@@ -1337,17 +1337,7 @@ mod tests {
             format!("repo = {:?}\n[lead]\nprompt = \"go\"\n", own_repo()),
         )
         .unwrap();
-        Paths {
-            env: |_| None,
-            credential_helpers: |_| String::new(),
-            definitions: crate::herd::Paths::definitions_at(&herds),
-            definitions_dir: herds.clone(),
-            config: herds.parent().unwrap().to_path_buf(),
-            home: PathBuf::from("/home/me"),
-            claude_json: root.join("state").join("claude.json"),
-            state: root.join("state"),
-            paused: root.join("state/paused"),
-        }
+        Paths::configured(&root.join("config"), &root.join("state"))
     }
 
     /// An empty dir for this test's thread, removed when the thread ends.

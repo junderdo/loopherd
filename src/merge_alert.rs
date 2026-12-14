@@ -335,17 +335,7 @@ mod tests {
             fs::create_dir(&herds).unwrap();
             let herd = "repo = \"/repo\"\n[lead]\nprompt = \"go\"\n";
             fs::write(herds.join("cards.toml"), herd).unwrap();
-            let paths = Paths {
-                env: |_| None,
-                credential_helpers: |_| String::new(),
-                definitions: crate::herd::Paths::definitions_at(&herds),
-                definitions_dir: herds.clone(),
-                config: herds.parent().unwrap().to_path_buf(),
-                home: PathBuf::from("/home/me"),
-                claude_json: dir.path().join("claude.json"),
-                state: dir.path().to_path_buf(),
-                paused: dir.path().join("paused"),
-            };
+            let paths = Paths::under(dir.path());
             World { dir, paths }
         }
 
