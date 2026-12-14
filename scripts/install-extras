@@ -64,8 +64,11 @@ run_offers() {
   local status=0
   case "$agents" in yes) agents=--with-agents ;; no) agents=--no-extras ;; update) agents=--update ;; esac
   offer_agents "$agents" "$root/agents" "$claude_dir/agents" "${XDG_STATE_HOME:-$HOME/.local/state}/loopherd/agents.sha256"
+  local check_herdr=
+  [[ -n "$settings" || ("$herdr_plugin$herdr_keys" == nono && "$agents" != --update) ]] || check_herdr=1
   # The other offers read what's installed through jq; without it they'd misreport.
   if ! command -v jq >/dev/null; then
+    [[ -z "$check_herdr" ]] || herdr_below_minimum "$loopherd" || :
     [[ "$skills$herdr_plugin$herdr_keys" == nonono ]] ||
       echo "skipped the mattpocock-skills plugin and the herdr offers: they need jq; install it, then run this installer again"
     return 0
@@ -77,9 +80,41 @@ run_offers() {
   else
     offer_skills "$skills" "$claude_dir" || status=1
   fi
+  if [[ -n "$check_herdr" ]] && herdr_below_minimum "$loopherd"; then
+    [[ "$agents" == --update ]] || say_herdr_offers_skipped
+    return "$status"
+  fi
   offer_herdr_plugin "$herdr_plugin" "$root/herdr-plugin/herdr-plugin.toml" "$settings"
   offer_herdr_keys "$herdr_keys" "$loopherd" "$settings"
   return "$status"
+}
+
+# Usage: herdr_below_minimum <installed loopherd>
+# True, having warned, when the herdr on PATH is older than the oldest that
+# loopherd supports or its version can't be read. False when there's no herdr,
+# or the loopherd is too old to name its minimum.
+herdr_below_minimum() {
+  local min said have h1 h2 h3 m1 m2 m3
+  command -v herdr >/dev/null || return 1
+  min=$("$1" min-herdr </dev/null 2>/dev/null) || return 1
+  [[ "$min" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  said=$(run_read_only herdr --version | head -n 1) || said=
+  have=$(sed -n 's/^herdr \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' <<<"$said")
+  if [[ -n "$have" ]]; then
+    # In bash, not sort -V: older macOS sort lacks -V.
+    IFS=. read -r h1 h2 h3 <<<"$have"
+    IFS=. read -r m1 m2 m3 <<<"$min"
+    ((10#$h1 != 10#$m1 ? 10#$h1 < 10#$m1 : 10#$h2 != 10#$m2 ? 10#$h2 < 10#$m2 : 10#$h3 < 10#$m3)) || return 1
+    echo "warning: herdr $have is older than $min, the oldest loopherd supports; fix: upgrade herdr to $min or later and restart its server"
+  else
+    echo "warning: can't read herdr's version from herdr --version${said:+ (\"$said\")}; loopherd needs $min or later; fix: upgrade herdr to $min or later and restart its server"
+  fi
+}
+
+say_herdr_offers_skipped() {
+  local again="run scripts/install --with-herdr-plugin --with-herdr-keys"
+  [[ -z "${LOOPHERD_EXTRAS_RELEASE:-}" ]] || again="run this installer again"
+  echo "skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then $again"
 }
 
 case "${1:-}" in

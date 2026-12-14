@@ -40,3 +40,20 @@ fn version_prints_the_version_and_the_commit_it_was_built_from() {
     };
     assert_eq!(printed.trim(), expected);
 }
+
+#[test]
+fn min_herdr_prints_the_oldest_herdr_loopherd_supports_as_a_bare_version() {
+    let out = Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .arg("min-herdr")
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+    let printed = String::from_utf8(out.stdout).unwrap();
+    let parts: Vec<&str> = printed.trim_end().split('.').collect();
+    assert_eq!(parts.len(), 3, "{printed:?}");
+    assert!(
+        parts.iter().all(|p| p.parse::<u64>().is_ok()),
+        "{printed:?}"
+    );
+}

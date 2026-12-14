@@ -191,7 +191,8 @@ enum Command {
     /// handoff limits (the window comes from each session's model), then whether herdr's startup
     /// hook resumes members. On a terminal (/dev/tty, so it
     /// works under `curl … | sh`) it asks each group while config.toml leaves
-    /// it unset, current values as defaults, Enter keeping a value. Without
+    /// it unset, current values as defaults, Enter keeping a value or saving
+    /// an unset handoff limit's default. Without
     /// one it asks nothing and names the flags for whatever is unset. Naming
     /// a group's flag handles just that group: set with a value, asked without.
     Setup(SetupArgs),
@@ -617,6 +618,9 @@ enum Command {
         #[arg(long)]
         remove: bool,
     },
+    /// Print the oldest herdr loopherd supports, for the installer's herdr offers.
+    #[command(hide = true)]
+    MinHerdr,
     /// Block until a member needs the shepherd, print what happened, and exit:
     /// an unread report (marked read), a stop from the Stop hook that leaves a
     /// member paused, finished or failed, or one going blocked or gone in
@@ -1071,6 +1075,10 @@ fn main() -> ExitCode {
         Command::Update { check, version } => ("update", run_update(check, version)),
         Command::InstallHerdrKeys { remove } => {
             ("install-herdr-keys", run_install_herdr_keys(remove))
+        }
+        Command::MinHerdr => {
+            println!("{}", doctor::MIN_HERDR);
+            ("min-herdr", Ok(0))
         }
     };
     match result {
