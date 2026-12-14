@@ -1,0 +1,235 @@
+# irm https://github.com/junderdo/loopherd/releases/latest/download/install.ps1 | iex
+#
+# Installs a released loopherd on Windows: unpacks the release into
+# %LOCALAPPDATA%\Programs\loopherd\<tag>, points the bin junction beside it
+# at that folder, puts bin on the user Path, then, like install.sh, installs
+# the Claude hooks and skill, offers the extras through Git Bash, runs
+# `loopherd setup` and, last, `loopherd doctor`. Each release has its own
+# folder, so a running loopherd.exe is never overwritten.
+# LOOPHERD_NO_SPLASH=1 skips the splash. LOOPHERD_UPDATE=1, set by `loopherd
+# update`, asks none of the offers. LOOPHERD_VERSION=vX.Y.Z pins a release;
+# LOOPHERD_RELEASE_BASE replaces https://github.com/junderdo/loopherd/releases.
+# Unless it does, the installed tag is recorded in <config dir>\install.toml
+# for `loopherd update`.
+
+# A script block, so `irm | iex` leaves the caller's session as it was.
+& {
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+
+# A release's copy carries its tag, so it installs that release, not the latest.
+$releaseTag = ''
+
+$target = "x86_64-pc-windows-msvc"
+$zip = "loopherd-$target.zip"
+
+function Say([string]$Message) { Write-Host "install: $Message" }
+
+# A throw, not exit, which under `iex` would close the caller's PowerShell.
+function Fail([string]$Message) { throw "install: $Message" }
+
+function Get-Download([string]$Url, [string]$To) {
+    & curl.exe -fsSL -o $To $Url
+    if ($LASTEXITCODE -ne 0) { Fail "could not download $Url" }
+}
+
+function Test-Checksum([string]$Dir, [string]$File) {
+    $expected = Get-Content -LiteralPath (Join-Path $Dir "SHA256SUMS") |
+        ForEach-Object {
+            $fields = $_ -split '\s+', 2
+            if ($fields.Count -eq 2 -and $fields[1].TrimStart('*') -eq $File) { $fields[0] }
+        } |
+        Select-Object -First 1
+    if (-not $expected) { Fail "SHA256SUMS lists no $File" }
+    $actual = (Get-FileHash -LiteralPath (Join-Path $Dir $File) -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected.ToLowerInvariant()) {
+        Fail "checksum mismatch for $File (expected $expected, got $actual); installed nothing"
+    }
+}
+
+# Moving a folder fails while a program inside it runs, so a release in use is never touched.
+function Remove-Unused([string]$Dir) {
+    $aside = Join-Path (Split-Path -Parent $Dir) ".old.$([Guid]::NewGuid().ToString('N'))"
+    try { Move-Item -LiteralPath $Dir -Destination $aside } catch { return $false }
+    Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue
+    return $true
+}
+
+function Set-Junction([string]$Link, [string]$To) {
+    if (Test-Path -LiteralPath $Link) {
+        $item = Get-Item -LiteralPath $Link -Force
+        if ($item.LinkType -ne "Junction") { Fail "$Link isn't the junction this installer makes; move it away and run it again" }
+        # Not Remove-Item -Recurse, which can follow a junction into its target.
+        [IO.Directory]::Delete($Link, $false)
+    }
+    New-Item -ItemType Junction -Path $Link -Target $To | Out-Null
+}
+
+function Add-UserPath([string]$Dir) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    try {
+        $current = $key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $entries = @($current -split ';' | Where-Object { $_ })
+        $listed = $entries | Where-Object {
+            [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $Dir.TrimEnd('\')
+        }
+        if ($listed) { return $false }
+        $key.SetValue("Path", (@($Dir) + $entries) -join ';', [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    } finally {
+        $key.Dispose()
+    }
+    Publish-EnvironmentChange
+    return $true
+}
+
+# WM_SETTINGCHANGE, so Explorer and the programs it starts read the new Path.
+function Publish-EnvironmentChange {
+    if (-not ("Loopherd.Environment" -as [type])) {
+        Add-Type -Namespace Loopherd -Name Environment -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint msg, System.UIntPtr wParam, string lParam, uint flags, uint timeout, out System.UIntPtr result);
+'@
+    }
+    $result = [UIntPtr]::Zero
+    [Loopherd.Environment]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, "Environment", 2, 1000, [ref]$result) | Out-Null
+}
+
+function Get-ConfigDir {
+    if ($env:LOOPHERD_CONFIG_DIR) { return $env:LOOPHERD_CONFIG_DIR }
+    if ($env:XDG_CONFIG_HOME) { return Join-Path $env:XDG_CONFIG_HOME "loopherd" }
+    return Join-Path $env:APPDATA "loopherd"
+}
+
+function Save-InstallRecord([string]$Tag) {
+    if ($env:LOOPHERD_RELEASE_BASE -or -not $Tag) { return }
+    $config = Get-ConfigDir
+    $record = Join-Path $config "install.toml"
+    try {
+        New-Item -ItemType Directory -Force -Path $config | Out-Null
+        [IO.File]::WriteAllText("$record.tmp", "kind = `"release`"`ntag = `"$Tag`"`n")
+        Move-Item -LiteralPath "$record.tmp" -Destination $record -Force
+    } catch {
+        # An older record left behind would have update act on the wrong install.
+        Remove-Item -LiteralPath $record -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $record) {
+            Say "couldn't record the install in $record, which still names an earlier install that loopherd update would act on; fix the permissions on $config and run this installer again"
+        } else {
+            Say "couldn't record the install in $record; loopherd update will refuse"
+        }
+    }
+}
+
+# Git Bash by absolute path, never a bare bash, which may be WSL's.
+function Find-GitBash {
+    $candidates = @($env:CLAUDE_CODE_GIT_BASH_PATH)
+    foreach ($hive in "HKCU:", "HKLM:") {
+        $installed = Get-ItemProperty -Path "$hive\Software\GitForWindows" -Name InstallPath -ErrorAction SilentlyContinue
+        if ($installed) { $candidates += Join-Path $installed.InstallPath "bin\bash.exe" }
+    }
+    $git = Get-Command git.exe -ErrorAction SilentlyContinue
+    if ($git) { $candidates += Join-Path (Split-Path -Parent (Split-Path -Parent $git.Source)) "bin\bash.exe" }
+    $candidates += "C:\Program Files\Git\bin\bash.exe"
+    return $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+}
+
+function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$Loopherd) {
+    $updating = $env:LOOPHERD_UPDATE -eq "1"
+    if ($What -eq "splash" -and ($env:LOOPHERD_NO_SPLASH -eq "1" -or $updating)) { return }
+    $extras = Join-Path $Release "scripts\install-extras"
+    if (-not (Test-Path -LiteralPath $extras -PathType Leaf)) { return }
+    $bash = Find-GitBash
+    if (-not $bash) {
+        if ($What -ne "splash") { Say "skipped the extras: they need Git Bash (Git for Windows)" }
+        return
+    }
+    $slashed = { param([string]$Path) $Path -replace '\\', '/' }
+    if ($What -eq "splash") {
+        & $bash (& $slashed $extras) splash
+    } elseif ($updating) {
+        & $bash (& $slashed $extras) offers update update no no (& $slashed $Loopherd)
+        if ($LASTEXITCODE -ne 0) { Say "an extra failed to update (said above); the rest of the install is unaffected" }
+    } else {
+        $env:LOOPHERD_EXTRAS_NO_TERMINAL = "run this installer again in a terminal to be asked"
+        $env:LOOPHERD_EXTRAS_RELEASE = $Tag
+        try {
+            & $bash (& $slashed $extras) offers ask ask ask ask (& $slashed $Loopherd)
+            if ($LASTEXITCODE -ne 0) { Say "an extra failed to install (said above); the rest of the install is unaffected" }
+        } finally {
+            Remove-Item Env:LOOPHERD_EXTRAS_NO_TERMINAL, Env:LOOPHERD_EXTRAS_RELEASE -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Install-Loopherd {
+    if ($env:OS -ne "Windows_NT") { Fail "install.ps1 is for Windows; use install.sh on Linux or macOS" }
+    if ($env:LOOPHERD_UPDATE -eq "1") {
+        Say "updating without offering the extras (LOOPHERD_UPDATE=1); for a fresh install's offers, run without it"
+    }
+    $base = if ($env:LOOPHERD_RELEASE_BASE) { $env:LOOPHERD_RELEASE_BASE } else { "https://github.com/junderdo/loopherd/releases" }
+    $version = if ($env:LOOPHERD_VERSION) { $env:LOOPHERD_VERSION } else { $releaseTag }
+    $url = if (-not $version) { "$base/latest/download" } else { "$base/download/v$($version.TrimStart('v'))" }
+
+    $work = Join-Path ([IO.Path]::GetTempPath()) "loopherd-install-$([Guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $work | Out-Null
+    try {
+        Say "downloading $zip from $url"
+        Get-Download "$url/$zip" (Join-Path $work $zip)
+        Get-Download "$url/SHA256SUMS" (Join-Path $work "SHA256SUMS")
+        Test-Checksum $work $zip
+        $unpacked = Join-Path $work "unpacked"
+        try { Expand-Archive -LiteralPath (Join-Path $work $zip) -DestinationPath $unpacked } catch { Fail "could not unpack ${zip}: $_" }
+        $exe = Join-Path $unpacked "loopherd.exe"
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Fail "$zip holds no loopherd.exe" }
+
+        $tag = $version
+        if (-not $tag) { $tag = ((& $exe --version) -split ' ')[1] }
+        if (-not $tag) { Fail "loopherd.exe in $zip doesn't say its version" }
+        $tag = "v$($tag.TrimStart('v'))"
+        Invoke-Extras $unpacked "splash" $tag ""
+
+        $root = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Programs\loopherd"))
+        $release = Join-Path $root $tag
+        $bin = Join-Path $root "bin"
+        New-Item -ItemType Directory -Force -Path $root | Out-Null
+        Get-ChildItem -LiteralPath $root -Directory -Force -Filter ".old.*" |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        if ((Test-Path -LiteralPath $release) -and -not (Remove-Unused $release)) {
+            Say "kept $release as it is: a loopherd.exe in it is running"
+        } else {
+            Move-Item -LiteralPath $unpacked -Destination $release
+        }
+        Set-Junction $bin $release
+        Get-ChildItem -LiteralPath $root -Directory -Force |
+            Where-Object { $_.Name -notin @($tag, "bin") -and -not $_.Name.StartsWith(".") } |
+            ForEach-Object { [void](Remove-Unused $_.FullName) }
+        $loopherd = Join-Path $bin "loopherd.exe"
+        Say "installed $loopherd"
+        if (Add-UserPath $bin) { Say "added $bin to your Path; open a new terminal to run loopherd by name" }
+        if (-not (($env:Path -split ';') -contains $bin)) { $env:Path = "$bin;$env:Path" }
+
+        & $loopherd install-hook
+        if ($LASTEXITCODE -ne 0) { Fail "loopherd install-hook failed" }
+        Invoke-Extras $release "offers" $tag $loopherd
+        # Only once the hooks are in, so a failed install leaves the old record and update retries it.
+        Save-InstallRecord $tag
+        & $loopherd setup
+        if ($LASTEXITCODE -ne 0) { Say "setup failed; run loopherd setup once config.toml is fixed" }
+
+        foreach ($tool in "herdr", "claude") {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+                Say "warning: $tool isn't on PATH; loopherd needs it to run a herd"
+            }
+        }
+        Say "next: loopherd herds"
+        # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
+        & $loopherd doctor
+        $global:LASTEXITCODE = 0
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Called on the last line, so `irm | iex` runs nothing from a cut-off download.
+Install-Loopherd
+}

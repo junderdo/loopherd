@@ -96,6 +96,19 @@ from a checkout. Pin a release with `LOOPHERD_VERSION=v0.2.1` in front of
 `sh`. Update with
 `loopherd update` (0.2.1 or later).
 
+On Windows, in PowerShell (needs [Git for Windows](https://git-scm.com/downloads/win)):
+
+```powershell
+irm https://github.com/junderdo/loopherd/releases/latest/download/install.ps1 | iex
+```
+
+It unpacks each release into its own folder under
+`%LOCALAPPDATA%\Programs\loopherd` and puts that folder's `bin` junction,
+which points at the current release, on your user `Path`. Then it does
+what `install.sh` does, running the extras' offers through Git Bash.
+`loopherd update` runs it too. Windows herds run without leads
+([D248](docs/decisions/D248.md)).
+
 From source (needs `git`, [Rust](https://rustup.rs/) and
 [`jq`](https://jqlang.github.io/jq/download/)):
 

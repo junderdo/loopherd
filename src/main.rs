@@ -2964,15 +2964,18 @@ fn run_doctor(
 }
 
 fn run_update(check: bool, version: Option<String>) -> Result<i32> {
-    // The installer it runs is install.sh, which has no Windows release to fetch.
-    if !check && cfg!(windows) {
-        return Err(platform::unsupported("update").into());
-    }
     let places = (|| -> Result<update::Places> {
-        let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+        let installed = match cfg!(windows) {
+            true => {
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?)
+                    .join(r"Programs\loopherd\bin\loopherd.exe")
+            }
+            false => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+                .join(".local/bin/loopherd"),
+        };
         Ok(update::Places {
             paths: Paths::from_env()?,
-            installed: home.join(".local/bin/loopherd"),
+            installed,
             running: std::env::current_exe().context("find this binary")?,
             base: std::env::var("LOOPHERD_RELEASE_BASE")
                 .ok()
