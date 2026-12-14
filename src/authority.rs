@@ -207,7 +207,8 @@ pub struct NoConfigDir;
 
 impl std::fmt::Display for NoConfigDir {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "no config dir (set HOME or XDG_CONFIG_HOME)")
+        let home = if cfg!(windows) { "APPDATA" } else { "HOME" };
+        write!(f, "no config dir (set {home} or XDG_CONFIG_HOME)")
     }
 }
 
@@ -1012,15 +1013,8 @@ impl ShepherdRecord for MemShepherd {
     }
 }
 
-/// `$XDG_STATE_HOME/loopherd`, defaulting to `~/.local/state/loopherd`.
 fn state_dir_from_env() -> Result<PathBuf> {
-    let state = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local/state")
-        }
-    };
-    Ok(state.join("loopherd"))
+    crate::dirs::state(crate::dirs::env).context(crate::dirs::state_unset())
 }
 
 #[cfg(all(test, unix))]

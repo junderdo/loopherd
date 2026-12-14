@@ -154,7 +154,9 @@ pub fn install(layout: &Layout) -> Result<Outcome> {
     };
     refuse_a_symlinked_skill_dir(real)?;
     fs::create_dir_all(link).with_context(|| format!("create {}", link.display()))?;
-    // Concurrent installs would each see the other's half-made link.
+    // Concurrent installs would each see the other's half-made link. Windows
+    // can't lock a folder, so there they go unguarded.
+    #[cfg(unix)]
     let _lock = fs::File::open(link)
         .and_then(|dir| crate::lock::Lock::wait(dir, crate::lock::BRIEF))
         .with_context(|| format!("lock {}", link.display()))?;
@@ -179,9 +181,8 @@ fn place_link(real: &Path, link: &Path, state: Link) -> Result<bool> {
     let target = relative(&from, &to);
     let placed = match state {
         Link::OldCopy => replace_old_copy(&target, &at, exchange),
-        _ => {
-            crate::platform::symlink(&target, &at).with_context(|| format!("link {}", at.display()))
-        }
+        _ => crate::platform::link_dir(&target, &at)
+            .with_context(|| format!("link {}", at.display())),
     };
     match placed {
         Ok(()) => Ok(true),
@@ -199,7 +200,7 @@ fn replace_old_copy(
     exchange: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<()> {
     let tmp = at.with_file_name(format!(".{NAME}.{}.tmp", unique()));
-    crate::platform::symlink(target, &tmp).with_context(|| format!("link {}", tmp.display()))?;
+    crate::platform::link_dir(target, &tmp).with_context(|| format!("link {}", tmp.display()))?;
     let exchanged = exchange(&tmp, at).is_ok();
     // A filesystem can report an error for an exchange it made; the renames
     // would then undo it.
@@ -209,7 +210,7 @@ fn replace_old_copy(
     }
     let aside = at.with_file_name(format!(".{NAME}.{}.old", unique()));
     let swapped = swap_by_renames(&tmp, at, &aside, |from, to| fs::rename(from, to));
-    let _ = fs::remove_file(&tmp);
+    let _ = crate::platform::remove_dir_link(&tmp);
     swapped?;
     remove_old_copy(&aside);
     Ok(())
@@ -295,7 +296,7 @@ fn sweep_leftovers(link: &Path) {
             continue;
         };
         if rest.ends_with(".tmp") && meta.is_symlink() {
-            let _ = fs::remove_file(&path);
+            let _ = crate::platform::remove_dir_link(&path);
         } else if (rest.ends_with(".old") || rest.ends_with(".tmp")) && meta.is_dir() {
             if holds_only_our_skill(&path) {
                 let _ = fs::remove_file(path.join("SKILL.md"));
@@ -316,7 +317,8 @@ pub fn uninstall(layout: &Layout) -> Result<Outcome> {
     let mut outcome = direct(false);
     match link_state(real, link) {
         Link::Ours => {
-            fs::remove_file(&at).with_context(|| format!("remove {}", at.display()))?;
+            crate::platform::remove_dir_link(&at)
+                .with_context(|| format!("remove {}", at.display()))?;
             outcome.link = true;
         }
         Link::OldCopy => outcome.link = remove(link)?,
@@ -1558,5 +1560,100 @@ pub(crate) mod tests {
             resolve(Some(&claude.join("settings.json")), None, Some(claude)),
             None
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn linked(dir: &Path) -> Layout {
+        Layout::Linked {
+            real: dir.join(".agents/skills"),
+            link: dir.join(".claude/skills"),
+        }
+    }
+
+    fn is_junction(at: &Path) -> bool {
+        junction::exists(at).unwrap()
+    }
+
+    #[test]
+    fn the_skill_installs_as_a_junction_that_reads_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join(".claude/skills/loopherd");
+
+        let outcome = install(&linked(dir.path())).unwrap();
+
+        assert!(outcome.link);
+        assert!(is_junction(&at));
+        assert_eq!(fs::read_to_string(at.join("SKILL.md")).unwrap(), SKILL);
+        assert_eq!(
+            link_state(
+                &dir.path().join(".agents/skills"),
+                &dir.path().join(".claude/skills")
+            ),
+            Link::Ours
+        );
+    }
+
+    #[test]
+    fn the_junction_reaches_the_skill_when_the_claude_dir_is_itself_a_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles/claude");
+        fs::create_dir_all(&dotfiles).unwrap();
+        junction::create(&dotfiles, dir.path().join(".claude")).unwrap();
+
+        install(&linked(dir.path())).unwrap();
+
+        let at = dir.path().join(".claude/skills/loopherd");
+        assert_eq!(fs::read_to_string(at.join("SKILL.md")).unwrap(), SKILL);
+        assert_eq!(
+            link_state(
+                &dir.path().join(".agents/skills"),
+                &dir.path().join(".claude/skills")
+            ),
+            Link::Ours
+        );
+    }
+
+    #[test]
+    fn installing_again_keeps_the_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        install(&linked(dir.path())).unwrap();
+
+        let again = install(&linked(dir.path())).unwrap();
+
+        assert!(!again.link);
+        assert!(is_junction(&dir.path().join(".claude/skills/loopherd")));
+    }
+
+    #[test]
+    fn an_old_copy_is_replaced_by_the_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join(".claude/skills/loopherd");
+        fs::create_dir_all(&at).unwrap();
+        fs::write(at.join("SKILL.md"), "---\nname: loopherd\n---\nold\n").unwrap();
+
+        install(&linked(dir.path())).unwrap();
+
+        assert!(is_junction(&at));
+        assert_eq!(fs::read_to_string(at.join("SKILL.md")).unwrap(), SKILL);
+        let leftovers: Vec<_> = fs::read_dir(dir.path().join(".claude/skills"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, ["loopherd"]);
+    }
+
+    #[test]
+    fn uninstalling_removes_the_junction_and_the_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        install(&linked(dir.path())).unwrap();
+
+        uninstall(&linked(dir.path())).unwrap();
+
+        assert!(fs::symlink_metadata(dir.path().join(".claude/skills/loopherd")).is_err());
+        assert!(!dir.path().join(".agents/skills/loopherd/SKILL.md").exists());
     }
 }

@@ -269,25 +269,15 @@ fn yes() -> bool {
     true
 }
 
-/// loopherd's config dir: `$LOOPHERD_CONFIG_DIR`, else
-/// `$XDG_CONFIG_HOME/loopherd`, else `~/.config/loopherd`; `None` when it
-/// needs `$HOME` and that is unset.
+/// loopherd's config dir, as [`crate::dirs::config`] finds it; `None` when
+/// the variable it falls back on is unset.
 pub fn config_dir_from_env() -> Option<PathBuf> {
-    config_dir_in(env_var)
+    config_dir_in(crate::dirs::env)
 }
 
 fn config_dir_in(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let dir = match (var("LOOPHERD_CONFIG_DIR"), var("XDG_CONFIG_HOME")) {
-        (Some(dir), _) => PathBuf::from(dir),
-        (None, Some(xdg)) => PathBuf::from(xdg).join("loopherd"),
-        (None, None) => PathBuf::from(var("HOME")?).join(".config/loopherd"),
-    };
     // As a component list, so the sandbox rules get one spelling of each path under it.
-    Some(dir.components().collect())
-}
-
-fn env_var(name: &str) -> Option<std::ffi::OsString> {
-    std::env::var_os(name).filter(|v| !v.is_empty())
+    Some(crate::dirs::config(var)?.components().collect())
 }
 
 /// Where herd files live, the home a leading `~` expands to, loopherd's
@@ -344,15 +334,16 @@ impl Paths {
 
     /// The config dir from [`config_dir_from_env`].
     pub fn from_env() -> Result<Paths> {
-        let home = PathBuf::from(env_var("HOME").context("HOME is not set")?);
+        let unset = || format!("{} is not set", crate::dirs::HOME);
+        let home = crate::dirs::home(crate::dirs::env).with_context(unset)?;
         let authority = crate::authority::EmbeddedAuthority::from_env()?;
         let local = authority.local_paths();
         let state = local.state.to_path_buf();
-        let definitions_dir = local.definitions.context("HOME is not set")?;
+        let definitions_dir = local.definitions.with_context(unset)?;
         Ok(Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
-            config: config_dir_from_env().context("HOME is not set")?,
+            config: config_dir_from_env().with_context(unset)?,
             definitions_dir: definitions_dir.to_path_buf(),
             definitions: authority.shared_herds(),
             claude_json: crate::credentials::claude_json(&home, &|name| std::env::var_os(name)),

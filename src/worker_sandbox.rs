@@ -1466,6 +1466,44 @@ mod tests {
     }
 
     #[test]
+    fn on_native_windows_require_refuses_a_worker_naming_wsl2_and_prefer_flags_it_unsandboxed() {
+        let windows = || Err(crate::sandbox::no_windows_sandbox());
+        let h = herd("sandbox = \"require\"");
+        let worktree = h.repo.parent().unwrap().join("worktrees/feat-x");
+
+        let err = prepare(
+            &h.paths,
+            "w1",
+            &member(Some(&worktree)),
+            ArgsFrom::Fresh,
+            &windows,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "w1 can't start sandboxed: its sandbox can't start: Claude Code has no sandbox on \
+             native Windows; run the herd in WSL2 to sandbox its members, or set [worker] \
+             sandbox = \"prefer\" in herd h to start it unsandboxed"
+        );
+
+        let h = herd("sandbox = \"prefer\"");
+        let launch = prepare(
+            &h.paths,
+            "w1",
+            &member(Some(&worktree)),
+            ArgsFrom::Fresh,
+            &windows,
+        )
+        .unwrap();
+
+        assert_eq!(
+            launch.unsandboxed(),
+            Some("Claude Code has no sandbox on native Windows")
+        );
+    }
+
+    #[test]
     fn a_sandbox_that_cant_block_sockets_is_refused_under_require_and_warned_under_prefer() {
         let h = herd("sandbox = \"require\"");
         let worktree = h.repo.parent().unwrap().join("worktrees/feat-x");
