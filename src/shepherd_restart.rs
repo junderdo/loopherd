@@ -1005,6 +1005,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn human_text_between_two_finished_subagents_cancels_it() {
         let w = World::new();
         w.arm();

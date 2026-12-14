@@ -1,3 +1,6 @@
+// Tests gated to Unix leave some test helpers unused on Windows.
+#![cfg_attr(all(test, windows), allow(dead_code))]
+
 mod authority;
 mod awaiting;
 mod background;
@@ -32,6 +35,7 @@ mod pane_event;
 mod pane_label;
 mod pause;
 mod permission_hook;
+mod platform;
 mod pr_link;
 mod process;
 mod prompt;
@@ -77,9 +81,6 @@ mod worktree;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::num::NonZeroUsize;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
@@ -874,6 +875,12 @@ fn main() -> ExitCode {
             )
             .exit();
     };
+    if let Some(name) = lead_only(&command)
+        && let Err(e) = platform::refuse_lead_on_windows(&format!("loopherd {name}"))
+    {
+        eprintln!("loopherd {name}: {e:#}");
+        return ExitCode::FAILURE;
+    }
     let authority = EmbeddedAuthority::from_env().context("ledger");
     if let Some((name, why)) = refused_to_leads(&command)
         && let Ok(authority) = &authority
@@ -1067,6 +1074,18 @@ fn main() -> ExitCode {
             eprintln!("loopherd {command}: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The commands that exist only for leads, named: native Windows refuses them (D248).
+fn lead_only(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Lead(_) => Some("lead"),
+        Command::Broker { .. } => Some("broker"),
+        Command::BrokerRestart { .. } => Some("broker-restart"),
+        Command::RestartWait { .. } => Some("restart-wait"),
+        Command::Restart { own: true, .. } => Some("restart --self"),
+        _ => None,
     }
 }
 
@@ -1425,7 +1444,7 @@ fn run_revive(
         watch_locks: authority.watch_locks(),
         lock_timeout: Duration::from_secs(600),
         locks: authority.shared_locks(),
-        server: startup.is_some().then(std::os::unix::process::parent_id),
+        server: startup.as_ref().and(platform::parent_id()),
         startup,
         paths: Paths::from_env()?,
         sandbox: sandbox::probe,
@@ -1468,7 +1487,9 @@ fn run_revive(
 /// handoff leaves them running.
 fn reopen_views(state: &Path, socket: &Path) {
     let mut warnings = vec![];
-    let server = std::os::unix::process::parent_id();
+    let Some(server) = platform::parent_id() else {
+        return;
+    };
     let layout = config_path().map_or(Default::default(), |c| config::view_layout(&c).0);
     let prompt = Duration::from_secs(10);
     let lines = view_pane::restore::reopen(&CliHerdr, state, socket, layout, prompt, &mut || {
@@ -1639,8 +1660,14 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
 /// A view stopped by SIGHUP or SIGTERM, as herdr going down stops it, leaves
 /// its record for a restart to reopen. Any other exit leaves its pane to the
 /// human, so a reused shell isn't replaced at the next restart.
+#[cfg(unix)]
 fn view_record_outlives(exit: &std::thread::Result<Result<i32>>) -> bool {
     matches!(exit, Ok(Ok(code)) if [libc::SIGHUP, libc::SIGTERM].map(|s| 128 + s).contains(code))
+}
+
+#[cfg(windows)]
+fn view_record_outlives(_: &std::thread::Result<Result<i32>>) -> bool {
+    false
 }
 
 /// Records a view running in a pane, so a herdr restart reopens it.
@@ -1973,10 +2000,18 @@ fn arm_shepherd(
     )
 }
 
+#[cfg(windows)]
+fn spawn_waiter(_: &str, _: lock::Lock) -> Result<()> {
+    Err(platform::unsupported("restart --self's waiter").into())
+}
+
 /// Starts `restart-wait <name>` in a session of its own, handing it `waiter`.
 /// Closes this process's copy, since a broker lives on: the claim lasts as
 /// long as the waiter runs, and no longer.
+#[cfg(unix)]
 fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
     let file = waiter.into_file();
     let fd = file.as_raw_fd();
     let exe = broker::runnable_exe()?;
@@ -2086,7 +2121,7 @@ fn installed_as(exe: &Path) -> Option<PathBuf> {
             *path == exe
                 || path
                     .metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    .is_ok_and(|m| m.is_file() && platform::executable(&m))
         })?;
     (installed == exe).then_some(installed)
 }
@@ -2164,7 +2199,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
     Ok(0)
 }
 
-fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: std::os::fd::RawFd) -> Result<i32> {
+fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
     let state = authority.local_paths().state;
     let mailboxes = authority.mailboxes();
     let config_file = Paths::from_env().map(|p| p.config_dir().join("config.toml"));
@@ -2495,16 +2530,18 @@ fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &report
             notify::Sender::Herdr => "herdr",
             notify::Sender::Command => "command",
         };
-        let spawned = std::process::Command::new(&exe)
+        let mut command = std::process::Command::new(&exe);
+        command
             .args(["notify-run", "--member", &launch.member, "--sender", sender])
             .arg("--")
             .args(&launch.args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            // Its own group, so ending the watch's task leaves it running.
-            .process_group(0)
-            .spawn();
+            .stderr(std::process::Stdio::null());
+        // Its own group, so ending the watch's task leaves it running.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let spawned = command.spawn();
         match spawned {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -2984,7 +3021,7 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .map(|dir| dir.join(name))
         .find(|path| {
             path.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .is_ok_and(|m| m.is_file() && platform::executable(&m))
         })
 }
 
@@ -3421,6 +3458,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn only_a_view_stopped_by_sighup_or_sigterm_keeps_its_record() {
         let panicked: std::thread::Result<Result<i32>> = Err(Box::new("boom"));
         let cases = [

@@ -648,7 +648,7 @@ pub fn aligned(row: &[String], widths: &[usize]) -> String {
     cells.join("  ").trim_end().to_string()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::herdr::fake::FakeHerdr;

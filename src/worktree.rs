@@ -2375,6 +2375,7 @@ pub mod testing {
 
     /// Routes the origin of [`repo_with_origin`] through a script that logs a
     /// line per call, returning a function that counts those calls.
+    #[cfg(unix)]
     pub fn count_origin_calls(root: &Path, repo: &Path) -> impl Fn() -> usize + use<> {
         let log = root.join("origin-calls");
         let script = root.join("origin-logging");
@@ -2558,7 +2559,7 @@ pub mod testing {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::Instant;
 

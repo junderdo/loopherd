@@ -1027,6 +1027,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_pause_file_that_cannot_be_read_warns_of_the_read_not_a_parse() {
         use std::os::unix::fs::PermissionsExt;
         let s = Setup::new(&["prs"]);

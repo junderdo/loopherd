@@ -708,8 +708,7 @@ fn mcp_server_checks(
     }
     let file = crate::sandbox::user_mcp_file(paths);
     // A credentials member's sandbox mounts /dev/null over the file, hiding the tokens it holds.
-    use std::os::unix::fs::FileTypeExt;
-    if std::fs::metadata(&file).is_ok_and(|meta| meta.file_type().is_char_device()) {
+    if std::fs::metadata(&file).is_ok_and(|meta| crate::platform::is_char_device(&meta)) {
         return vec![warning(
             check,
             format!(
@@ -2001,7 +2000,7 @@ pub fn exit_code(checks: &[Check]) -> i32 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::herdr::Plugin;

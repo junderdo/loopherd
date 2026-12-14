@@ -2407,7 +2407,6 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
 
 /// Refuses a new file whose nearest existing directory init can't write in.
 fn refuse_unwritable(new_files: impl IntoIterator<Item = PathBuf>) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
     for path in new_files {
         // A relative path's walk ends at "", the cwd.
         let cwd_for_empty = |dir: &Path| match dir.as_os_str().is_empty() {
@@ -2428,12 +2427,7 @@ fn refuse_unwritable(new_files: impl IntoIterator<Item = PathBuf>) -> Result<()>
                 dir.display()
             );
         }
-        let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-        // SAFETY: c_dir is a valid NUL-terminated path for the call's duration.
-        if unsafe { libc::access(c_dir.as_ptr(), libc::W_OK) } != 0 {
-            let e = std::io::Error::last_os_error();
-            return Err(e).with_context(|| format!("write {}", path.display()));
-        }
+        crate::platform::can_write(&dir).with_context(|| format!("write {}", path.display()))?;
     }
     Ok(())
 }

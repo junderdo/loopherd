@@ -570,6 +570,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_handoff_newer_than_the_record_is_resumed_from_once() {
         let state = tempfile::tempdir().unwrap();
         recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");

@@ -365,6 +365,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_dir_reached_through_a_symlink_is_keyed_by_its_real_path_until_and_after_removal() {
         let root = tempfile::tempdir().unwrap();
         let real = root.path().join("real");
@@ -387,6 +388,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_symlinked_config_is_written_through_the_link() {
         let root = tempfile::tempdir().unwrap();
         let dotfiles = root.path().join("dotfiles");

@@ -855,7 +855,7 @@ fn read(paths: &Paths, herd: &str) -> Result<DocumentMut> {
     Ok(paths.definitions.read(herd)?.parse()?)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

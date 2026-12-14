@@ -2011,6 +2011,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_preferred_worker_whose_worktree_is_in_claudes_temp_dir_has_the_warning_in_its_mailbox() {
         // SAFETY: getuid can't fail and touches no memory.
         let uid_dir = format!("claude-{}", unsafe { libc::getuid() });

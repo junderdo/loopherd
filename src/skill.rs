@@ -179,8 +179,9 @@ fn place_link(real: &Path, link: &Path, state: Link) -> Result<bool> {
     let target = relative(&from, &to);
     let placed = match state {
         Link::OldCopy => replace_old_copy(&target, &at, exchange),
-        _ => std::os::unix::fs::symlink(&target, &at)
-            .with_context(|| format!("link {}", at.display())),
+        _ => {
+            crate::platform::symlink(&target, &at).with_context(|| format!("link {}", at.display()))
+        }
     };
     match placed {
         Ok(()) => Ok(true),
@@ -198,7 +199,7 @@ fn replace_old_copy(
     exchange: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<()> {
     let tmp = at.with_file_name(format!(".{NAME}.{}.tmp", unique()));
-    std::os::unix::fs::symlink(target, &tmp).with_context(|| format!("link {}", tmp.display()))?;
+    crate::platform::symlink(target, &tmp).with_context(|| format!("link {}", tmp.display()))?;
     let exchanged = exchange(&tmp, at).is_ok();
     // A filesystem can report an error for an exchange it made; the renames
     // would then undo it.
@@ -537,7 +538,7 @@ fn refuse_a_directory_at_our_names(skills_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use crate::report::Kind;
