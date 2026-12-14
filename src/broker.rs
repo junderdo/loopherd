@@ -1745,7 +1745,11 @@ impl Broker<'_> {
             None => Some(format!("{target} is in no herd; {reach}")),
             Some(other) if other != herd => Some(format!("{target} is in herd {other}; {reach}")),
             Some(_) if record.is_lead() => Some(format!("{target} is a lead; {reach}")),
-            Some(_) if record.attended.is_some() && !matches!(op, Op::Read { .. }) => {
+            // A tell is how the lead sends a grill's failing PR back to it (D250).
+            Some(_)
+                if record.attended.is_some()
+                    && !matches!(op, Op::Read { .. } | Op::Tell { .. }) =>
+            {
                 let what_remains = if record.retired {
                     "it is retired, so its release is the shepherd's or the human's"
                 } else {
@@ -3855,7 +3859,6 @@ mod tests {
                    the human retires it (D112)";
 
         for op in [
-            tell("grill-1", "hi"),
             Op::Prompt {
                 name: "grill-1".into(),
                 force: false,
@@ -3891,6 +3894,21 @@ mod tests {
         world.retire("lead-h");
         let (_, herdr) = serving.join().unwrap();
         assert_eq!(herdr.calls(), 0);
+    }
+
+    #[test]
+    fn a_lead_s_broker_tells_an_attended_member_what_holds_up_its_pr() {
+        let world = World::new();
+        with_grill(&world);
+        world.add(grill("lh-1"));
+        let serving = world.serve(telling_herdr());
+
+        let told = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+
+        assert_eq!(told.unwrap().2, 0);
+        world.retire("lead-h");
+        let (_, herdr) = serving.join().unwrap();
+        assert!(herdr.calls() > 0);
     }
 
     #[test]

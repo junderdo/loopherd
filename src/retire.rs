@@ -1551,7 +1551,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
-        commit(&wt, "unpushed");
+        commit_file(&wt, "f", "unpushed");
         git_in(&wt, &["checkout", "--quiet", "--detach"]);
 
         let out = close(&herdr, &mut ledger);
@@ -1565,7 +1565,7 @@ mod tests {
         let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         git_in(&wt, &["checkout", "--quiet", "--detach"]);
-        commit(&wt, "detached work no branch holds");
+        commit_file(&wt, "detached", "work no branch holds");
 
         let out = close(&herdr, &mut ledger);
 
@@ -1625,7 +1625,7 @@ mod tests {
         let wt = root.path().join("proj/worktrees/feat-new");
         let key = wt.to_str().unwrap();
         assert_eq!(trusted_projects(&repo)[key]["hasTrustDialogAccepted"], true);
-        commit(&wt, "unpushed");
+        commit_file(&wt, "f", "unpushed");
 
         close_trusting(&herdr, &mut ledger, &repo);
         assert_eq!(trusted_projects(&repo)[key]["hasTrustDialogAccepted"], true);
