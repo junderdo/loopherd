@@ -234,17 +234,18 @@ fn record(mailboxes: &Mailboxes, name: &str, now: SystemTime, at_start: bool) ->
     Ok(true)
 }
 
-/// Whether `note` was made after `name`'s last `blocked` entry, or it has none.
+/// Whether `note` was made after `name`'s last `blocked` entry, or it has
+/// none. A note or mailbox it can't read counts as not later.
 fn noted_since_last_block(mailboxes: &Mailboxes, name: &str, note: &str) -> bool {
     let at = |at: &str| humantime::parse_rfc3339(at).ok();
     let Some(noted) = serde_json::from_str::<Entry>(note)
         .ok()
         .and_then(|n| at(&n.at))
     else {
-        return true;
+        return false;
     };
     let Ok((entries, _)) = mailboxes.history(name) else {
-        return true;
+        return false;
     };
     entries
         .iter()
@@ -307,10 +308,10 @@ fn fresh(entry: &Entry, now: SystemTime) -> bool {
         .is_ok_and(|at| now.duration_since(at).unwrap_or_default() < DIALOG_GRACE)
 }
 
-/// Whether `name` has a reason noted and not yet taken, however old: its
-/// dialog may have shown while no watch ran.
+/// Whether `name` has a readable reason noted and not yet taken, however
+/// old: its dialog may have shown while no watch ran.
 pub fn block_noted(mailboxes: &Mailboxes, name: &str) -> bool {
-    mailboxes.marks().exists(name, BLOCK_REASON)
+    matches!(mailboxes.marks().read(name, BLOCK_REASON), Ok(Some(_)))
 }
 
 /// The reason in `note`, if it is under [`DIALOG_GRACE`] old at `now`.
@@ -888,6 +889,19 @@ mod tests {
 
         let at_start =
             record_blocked_at_start(&mailboxes, "lh-1", then + Duration::from_secs(60)).unwrap();
+
+        assert!(!at_start);
+        assert_eq!(kinds(dir.path()), [r#""blocked""#]);
+    }
+
+    #[test]
+    fn a_note_that_doesnt_parse_beside_a_recorded_block_is_not_recorded_at_a_watchs_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        record_blocked(&mailboxes, "lh-1", SystemTime::now()).unwrap();
+        fs::write(dir.path().join("lh-1.block-reason"), "").unwrap();
+
+        let at_start = record_blocked_at_start(&mailboxes, "lh-1", SystemTime::now()).unwrap();
 
         assert!(!at_start);
         assert_eq!(kinds(dir.path()), [r#""blocked""#]);
