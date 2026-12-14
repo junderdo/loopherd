@@ -204,6 +204,35 @@ mod tests {
     }
 
     #[test]
+    fn an_input_box_holds_the_text_however_claude_draws_its_first_line() {
+        let text = "start work on LH-1 and report back when the PR is open";
+        let boxed = "│ ● done\n│ ───────\n│ ❯ start work on LH-1 │\n│ ───────\n";
+        assert!(input_box_holds(boxed, text));
+        let wrapped = MAIN_VIEW.replace("❯ \n", "❯ start work on LH-1 and\n  report back\n");
+        assert!(input_box_holds(&wrapped, text));
+        let pasted = MAIN_VIEW.replace("❯ \n", "❯ [Pasted text #1 +0 lines]\n");
+        assert!(input_box_holds(&pasted, text));
+        assert!(input_box_holds("● done\n❯ start work\n", text));
+        assert!(input_box_holds(
+            "● done\n❯ [Pasted text #2 +3 lines]\n",
+            text
+        ));
+    }
+
+    #[test]
+    fn an_input_box_showing_a_suggestion_or_nothing_doesnt_hold_the_text() {
+        let text = "start work on LH-1";
+        let suggestion = MAIN_VIEW.replace("❯ \n", "❯ Try \"refactor prompt.rs\"\n");
+        assert!(!input_box_holds(&suggestion, text));
+        assert!(!input_box_holds(
+            "● done\n❯ Try \"fix lint errors\"\n",
+            text
+        ));
+        assert!(!input_box_holds("● done\n❯ \n", text));
+        assert!(!input_box_holds("● done\n", text));
+    }
+
+    #[test]
     fn quoted_rules_and_prompts_above_the_box_dont_count() {
         let screen = format!("❯ an old prompt\n─────\n❯ quoted\n─────\n\n{MAIN_VIEW}");
         assert!(input_box_empty(&screen));

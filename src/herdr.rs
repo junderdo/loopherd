@@ -122,6 +122,18 @@ impl std::fmt::Display for AgentNotReady {
 
 impl std::error::Error for AgentNotReady {}
 
+/// herdr refused a prompt because the agent waits on a dialog; it typed nothing.
+#[derive(Debug)]
+pub struct AgentBlocked;
+
+impl std::fmt::Display for AgentBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the agent is blocked on a dialog")
+    }
+}
+
+impl std::error::Error for AgentBlocked {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitOutcome {
     Reached,
@@ -184,7 +196,8 @@ pub trait Herdr {
     ) -> Result<StartOutcome>;
     fn wait(&self, name: &str, until: &[AgentStatus], timeout: Duration) -> Result<WaitOutcome>;
     /// Submits `text` without waiting for the agent's turn. Fails with
-    /// [`AgentNotReady`], sending nothing, while the agent isn't running.
+    /// [`AgentNotReady`], sending nothing, while the agent isn't running, and
+    /// with [`AgentBlocked`], sending nothing, while it waits on a dialog.
     fn prompt(&self, name: &str, text: &str) -> Result<()>;
     /// Presses Enter in the agent's input box, submitting whatever it holds.
     fn submit(&self, name: &str) -> Result<()>;
@@ -1018,6 +1031,8 @@ impl Herdr for CliHerdr {
         match self.call(&args)? {
             Err(e) if e.code == "agent_not_ready" => Err(anyhow::Error::new(AgentNotReady)
                 .context(format!("herdr agent prompt: {}", e.message))),
+            Err(e) if e.code == "agent_blocked" => Err(anyhow::Error::new(AgentBlocked)
+                .context(format!("herdr agent prompt: {}", e.message))),
             reply => ok_reply(&args, reply).map(drop),
         }
     }
@@ -1370,6 +1385,47 @@ mod tests {
             unasked(&[("HERDR_SOCKET_PATH", "/run/env.sock"), (home, "/home/me")]),
             Some(PathBuf::from("/run/env.sock"))
         );
+    }
+
+    const UNASKED_HOME: &str = "LOOPHERD_TEST_UNASKED_HOME";
+
+    #[test]
+    fn cli_herdr_with_no_herdr_to_ask_guesses_a_socket_only_on_windows() {
+        let home = tempfile::tempdir().unwrap();
+        let no_herdr = home.path().join("bin");
+        std::fs::create_dir(&no_herdr).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "herdr::tests::print_cli_herdrs_socket_in_child",
+            ])
+            .env(UNASKED_HOME, home.path())
+            .env("PATH", &no_herdr)
+            .env("HOME", home.path())
+            .env("APPDATA", home.path())
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_SESSION")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let socket = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("socket=").map(str::to_string));
+        let guessed = home.path().join("herdr").join("herdr.sock");
+        let expected = match cfg!(windows) {
+            true => format!("{:?}", Some(guessed)),
+            false => "None".to_string(),
+        };
+        assert_eq!(socket.as_deref(), Some(expected.as_str()), "{out:?}");
+    }
+
+    #[test]
+    fn print_cli_herdrs_socket_in_child() {
+        if std::env::var_os(UNASKED_HOME).is_some() {
+            println!("socket={:?}", CliHerdr.socket());
+        }
     }
 
     #[test]

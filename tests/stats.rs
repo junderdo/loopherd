@@ -709,7 +709,7 @@ fn an_unreadable_mailbox_warns_and_its_row_keeps_the_ledger_columns() {
     assert_eq!(
         stderr,
         format!(
-            "loopherd stats: warning: could not read {}: Is a directory (os error 21)\n",
+            "loopherd stats: warning: could not read {}: isn't a plain file\n",
             unreadable.display()
         )
     );

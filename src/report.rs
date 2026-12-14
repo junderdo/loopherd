@@ -485,15 +485,23 @@ impl Marks<'_> {
     /// two calls never split a set of lines between them. Returns how many
     /// it appended.
     pub fn add_lines(&self, member: &str, kind: &str, lines: &[String]) -> Result<usize> {
+        self.add_lines_within(member, kind, lines, crate::lock::BRIEF)
+    }
+
+    fn add_lines_within(
+        &self,
+        member: &str,
+        kind: &str,
+        lines: &[String],
+        wait: Duration,
+    ) -> Result<usize> {
         self.create_dir()?;
         let path = self.path(member, kind);
-        let file = open_with_mode(
-            OpenOptions::new().create(true).read(true).append(true),
+        let file = open_plain(
             &path,
-            MARK_MODE,
-        )
-        .with_context(|| format!("open {}", path.display()))?;
-        let mut held = Lock::wait_keeping_contents(file, &path, crate::lock::BRIEF)
+            OpenOptions::new().create(true).read(true).append(true),
+        )?;
+        let mut held = Lock::wait_keeping_contents(file, &path, wait)
             .with_context(|| format!("lock {}", path.display()))?;
         let mut text = String::new();
         held.read_to_string(&mut text)
@@ -571,16 +579,11 @@ fn open_regular(path: &Path) -> Result<fs::File> {
     )
 }
 
-/// `path`'s text, or `None` when there is none, refusing what [`open_plain`] refuses.
+/// `path`'s text, or `None` when there is none, refusing what [`plain_file`] refuses.
 fn read_regular(path: &Path) -> Result<Option<String>> {
-    let mut file = match open_plain_to_read(path) {
-        Err(e)
-            if e.downcast_ref::<std::io::Error>().map(std::io::Error::kind)
-                == Some(ErrorKind::NotFound) =>
-        {
-            return Ok(None);
-        }
-        file => file?,
+    let mut file = match plain_file_to_read(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        file => file.with_context(|| format!("open {}", path.display()))?,
     };
     let mut text = String::new();
     file.read_to_string(&mut text)
@@ -588,67 +591,67 @@ fn read_regular(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-/// Opens `path` with `options`, which create a missing file, refusing a
-/// symlink or junction, a hard link or anything else but a plain file.
-#[cfg(windows)]
+/// Opens `path` with `options`, which create a missing file, refusing what
+/// [`plain_file`] refuses.
 fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
+    plain_file(path, options).with_context(|| format!("open {}", path.display()))
+}
+
+/// Opens `path` with `options`, refusing a symlink or junction, a FIFO, a hard
+/// link or anything else but a plain file, without blocking on a FIFO.
+#[cfg(windows)]
+fn plain_file(path: &Path, options: &mut OpenOptions) -> std::io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    let opened = open_with_mode(
+    let file = open_with_mode(
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
         path,
         MARK_MODE,
-    );
-    refuse_unless_plain(path, opened)
+    )?;
+    refuse_unless_plain(file)
 }
 
-/// Opens `path` to read, making nothing, refusing what [`open_plain`] refuses.
+/// Opens `path` to read, making nothing, refusing what [`plain_file`] refuses.
 #[cfg(windows)]
-fn open_plain_to_read(path: &Path) -> Result<fs::File> {
+fn plain_file_to_read(path: &Path) -> std::io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    let opened = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path);
-    refuse_unless_plain(path, opened)
+        .open(path)?;
+    refuse_unless_plain(file)
 }
 
 #[cfg(windows)]
-fn refuse_unless_plain(path: &Path, opened: std::io::Result<fs::File>) -> Result<fs::File> {
-    let file = opened.with_context(|| format!("open {}", path.display()))?;
-    let plain = file
-        .metadata()
-        .map(|meta| meta.is_file())
-        .and_then(|is_file| Ok(is_file && crate::platform::file_id(&file)?.links == 1));
-    if !plain.with_context(|| format!("stat {}", path.display()))? {
-        bail!("{} isn't a plain file", path.display());
+fn refuse_unless_plain(file: fs::File) -> std::io::Result<fs::File> {
+    if !file.metadata()?.is_file() || crate::platform::file_id(&file)?.links != 1 {
+        return Err(not_plain());
     }
     Ok(file)
 }
 
 #[cfg(unix)]
-fn open_plain_to_read(path: &Path) -> Result<fs::File> {
-    open_plain(path, OpenOptions::new().read(true))
+fn plain_file_to_read(path: &Path) -> std::io::Result<fs::File> {
+    plain_file(path, OpenOptions::new().read(true))
 }
 
-/// Opens `path` with `options`, refusing a symlink, a FIFO, a hard link or
-/// anything else but a plain file, without blocking on a FIFO.
 #[cfg(unix)]
-fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
+fn plain_file(path: &Path, options: &mut OpenOptions) -> std::io::Result<fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = options
         .mode(MARK_MODE)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let meta = file
-        .metadata()
-        .with_context(|| format!("stat {}", path.display()))?;
+        .open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() > 1 {
-        bail!("{} isn't a plain file", path.display());
+        return Err(not_plain());
     }
     Ok(file)
+}
+
+fn not_plain() -> std::io::Error {
+    std::io::Error::other("isn't a plain file")
 }
 
 #[cfg(windows)]
@@ -762,7 +765,7 @@ fn open_mailbox(dir: &Path, name: &str) -> Result<(PathBuf, Lock)> {
     let path = mailbox_path(dir, name);
     let parent = dir.join(name);
     fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
-    let file = lock_mailbox(&path)?;
+    let file = lock_mailbox(&path, crate::lock::BRIEF)?;
     Ok((path, file))
 }
 
@@ -807,16 +810,16 @@ fn append_locked(file: &mut fs::File, path: &Path, entry: &Entry) -> Result<()> 
     Ok(())
 }
 
-/// Opens `path` for append, locked so no other writer is mid-copy while we
-/// read the last byte.
-fn lock_mailbox(path: &Path) -> Result<Lock> {
+/// Opens `path` for append, locked within `wait` so no other writer is
+/// mid-copy while we read the last byte.
+fn lock_mailbox(path: &Path, wait: Duration) -> Result<Lock> {
     let file = OpenOptions::new()
         .create(true)
         .read(true)
         .append(true)
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
-    Lock::wait_keeping_contents(file, path, crate::lock::BRIEF)
+    Lock::wait_keeping_contents(file, path, wait)
         .with_context(|| format!("lock {}", path.display()))
 }
 
@@ -1277,11 +1280,14 @@ struct Segment {
 /// readable, the read error.
 fn segments(dir: &Path, name: &str) -> Result<(Vec<Segment>, Option<anyhow::Error>)> {
     let read = |path: &Path, key: String, file: MailboxFile| {
-        let mut bytes = fs::read(path).map_err(|source| Unreadable {
-            file,
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let mut bytes = vec![];
+        plain_file_to_read(path)
+            .and_then(|mut f| f.read_to_end(&mut bytes))
+            .map_err(|source| Unreadable {
+                file,
+                path: path.to_path_buf(),
+                source,
+            })?;
         bytes.truncate(bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
         anyhow::Ok(Segment { key, bytes })
     };
@@ -1655,12 +1661,44 @@ mod tests {
     fn dropping_the_mailbox_lock_frees_it_while_a_spawning_thread_holds_a_copy() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("zpr-1.jsonl");
-        let held = lock_mailbox(&path).unwrap();
+        let held = lock_mailbox(&path, crate::lock::BRIEF).unwrap();
         assert!(!is_free(&path));
         // A child forked by another test thread holds this copy until it execs.
         let _inherited = held.try_clone().unwrap();
         drop(held);
         assert!(is_free(&path));
+    }
+
+    #[test]
+    fn a_mailbox_lock_that_times_out_names_its_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailbox.jsonl");
+        let _held = lock_mailbox(&path, crate::lock::BRIEF).unwrap();
+
+        let e = lock_mailbox(&path, Duration::from_millis(50)).unwrap_err();
+
+        let said = format!("{e:#}");
+        let by = format!("held past 50ms by pid {}", std::process::id());
+        assert!(said.ends_with(&by), "{said}");
+    }
+
+    #[test]
+    fn adding_lines_to_a_mark_that_stays_locked_names_its_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let marks = mailboxes.marks();
+        let line = ["line".to_string()];
+        marks.add_lines("lh-1", "notified", &line).unwrap();
+        let path = marks.path("lh-1", "notified");
+        let file = fs::File::options().read(true).open(&path).unwrap();
+        let _held = Lock::wait_keeping_contents(file, &path, crate::lock::BRIEF).unwrap();
+
+        let e = (marks.add_lines_within("lh-1", "notified", &line, Duration::from_millis(50)))
+            .unwrap_err();
+
+        let said = format!("{e:#}");
+        let by = format!("held past 50ms by pid {}", std::process::id());
+        assert!(said.ends_with(&by), "{said}");
     }
 
     #[test]
@@ -2637,8 +2675,78 @@ mod tests {
     }
 
     #[test]
+    fn adding_lines_to_a_mark_refuses_a_symlink_and_writes_nothing_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        fs::write(&target, "the human's settings").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("lh-1.notified")).unwrap();
+
+        let err = Mailboxes::at(dir.path())
+            .marks()
+            .add_lines("lh-1", "notified", &["merged".to_string()])
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("lh-1.notified"), "{err:#}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
+    }
+
+    #[test]
+    fn adding_lines_to_a_mark_refuses_a_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lh-1.notified");
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo on a path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let reports = dir.path().to_path_buf();
+        let added = within_a_second(move || {
+            Mailboxes::at(&reports)
+                .marks()
+                .add_lines("lh-1", "notified", &["merged".to_string()])
+                .map_err(|e| format!("{e:#}"))
+        });
+
+        let err = added.unwrap_err();
+        assert!(err.contains("isn't a plain file"), "{err}");
+    }
+
+    /// `f`'s result, failing the test rather than hanging when `f` blocks.
+    fn within_a_second<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(f()));
+        receive
+            .recv_timeout(Duration::from_secs(1))
+            .expect("blocked on the FIFO")
+    }
+
+    const UNDER_UMASK_022: &str = "LOOPHERD_TEST_UNDER_UMASK_022";
+
+    #[test]
     fn every_way_of_making_a_mark_leaves_it_and_its_siblings_owner_only() {
         use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os(UNDER_UMASK_022).is_none() {
+            // Under the runner's umask 077 a path that drops MARK_MODE still makes 0600.
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "report::tests::every_way_of_making_a_mark_leaves_it_and_its_siblings_owner_only",
+                ])
+                .env(UNDER_UMASK_022, "1");
+            // SAFETY: umask is async-signal-safe and touches only the child.
+            unsafe {
+                child.pre_exec(|| {
+                    libc::umask(0o022);
+                    Ok(())
+                });
+            }
+            let out = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let mailboxes = Mailboxes::at(dir.path());
         let marks = mailboxes.marks();
