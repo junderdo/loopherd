@@ -753,7 +753,7 @@ pub fn plan_clear(
     let unpushed = heads.iter().any(|h| !has_commit(repo, h));
     let in_base = match unpushed {
         true => InBase::Not,
-        false => all_in(repo, &heads, &base)?,
+        false => all_in(repo, &[], &heads, &base)?,
     };
     let ahead = match in_base {
         InBase::All => 0,
@@ -813,7 +813,7 @@ fn remote_branch_head(repo: &Path, branch: &str) -> Result<Option<String>> {
 fn unmerged(repo: &Path, branch: &str, head: &str) -> Result<Option<String>> {
     fetch(repo)?;
     let base = default_branch(repo)?;
-    Ok(match all_in(repo, &[head], &base)? {
+    Ok(match all_in(repo, &[], &[head], &base)? {
         InBase::All => None,
         InBase::Not => Some(format!("{branch}'s changes aren't all in {base}")),
         InBase::Unknown(why) => Some(format!(
@@ -833,17 +833,17 @@ enum InBase {
 
 /// Whether every change each of `heads` makes is already in `base`: the head
 /// is an ancestor of it, or merging it into `base` leaves `base`'s tree, as
-/// after a squash merge.
-fn all_in(repo: &Path, heads: &[&str], base: &str) -> Result<InBase> {
+/// after a squash merge. git also reads commits from `objects`, clones' object dirs.
+fn all_in(repo: &Path, objects: &[PathBuf], heads: &[&str], base: &str) -> Result<InBase> {
     let base_tree = git(repo, &["rev-parse", &format!("{base}^{{tree}}")])?;
     for head in heads {
-        if is_ancestor(repo, head, base)? {
-            continue;
-        }
-        let Some(fork) = merge_base(repo, base, head)? else {
+        let Some(fork) = merge_base(repo, objects, base, head)? else {
             return Ok(InBase::Not);
         };
-        let out = git_command(repo, repo)?
+        if fork == git_seeing(repo, objects, &["rev-parse", head])?.trim() {
+            continue;
+        }
+        let out = git_seeing_command(repo, objects)?
             .args([
                 "-c",
                 "merge.renormalize=false",
@@ -872,15 +872,15 @@ fn all_in(repo: &Path, heads: &[&str], base: &str) -> Result<InBase> {
                 )));
             }
         }
-        if !driven_paths_match(repo, &fork, base, head)? {
+        if !driven_paths_match(repo, objects, &fork, base, head)? {
             return Ok(InBase::Not);
         }
     }
     Ok(InBase::All)
 }
 
-fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
-    let out = git_command(repo, repo)?
+fn merge_base(repo: &Path, objects: &[PathBuf], a: &str, b: &str) -> Result<Option<String>> {
+    let out = git_seeing_command(repo, objects)?
         .args(["merge-base", a, b])
         .output()
         .context("run git")?;
@@ -898,9 +898,16 @@ fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
 /// deleting such a path, that a merge driver may merge is the same in `base`
 /// and `head`: a driver such as "keep ours" can drop the head's side, even
 /// across a rename, and still yield `base`'s tree.
-fn driven_paths_match(repo: &Path, fork: &str, base: &str, head: &str) -> Result<bool> {
-    let changed = git(
+fn driven_paths_match(
+    repo: &Path,
+    objects: &[PathBuf],
+    fork: &str,
+    base: &str,
+    head: &str,
+) -> Result<bool> {
+    let changed = git_seeing(
         repo,
+        objects,
         &["diff", "--name-only", "-z", "--no-renames", fork, head],
     )?;
     let mut paths: BTreeSet<&str> = changed.split('\0').filter(|p| !p.is_empty()).collect();
@@ -951,8 +958,9 @@ fn driven_paths_match(repo: &Path, fork: &str, base: &str, head: &str) -> Result
     if driven.is_empty() {
         return Ok(true);
     }
-    let differing = git(
+    let differing = git_seeing(
         repo,
+        objects,
         &["diff", "--name-only", "-z", "--no-renames", base, head],
     )?;
     let differing: BTreeSet<&str> = differing.split('\0').collect();
@@ -1099,12 +1107,18 @@ impl Borrowed {
         fetch(repo)?;
         let base = default_branch(repo)?;
         for (branch, head) in branches {
-            // The main checkout has every pushed commit once fetched.
-            if !has_commit(repo, &head) {
-                return Ok(Some(format!("{branch} has commits not pushed to origin")));
-            }
-            match all_in(repo, &[&head], &base)? {
+            // The main checkout has every commit still on origin once fetched;
+            // one it lacks may be a squash-merged branch origin has since deleted.
+            let pushed = has_commit(repo, &head);
+            let objects = match pushed {
+                true => vec![],
+                false => vec![self.clone.join(".git/objects")],
+            };
+            match all_in(repo, &objects, &[&head], &base)? {
                 InBase::All => {}
+                InBase::Not if !pushed => {
+                    return Ok(Some(format!("{branch} has commits not pushed to origin")));
+                }
                 InBase::Not => {
                     return Ok(Some(format!("{branch}'s changes aren't all in {base}")));
                 }
@@ -2266,13 +2280,18 @@ pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String> {
 /// [`git`] that can also read the commits in each of `objects`, a clone's
 /// object dir, without running git in the clone.
 fn git_seeing(repo: &Path, objects: &[PathBuf], args: &[&str]) -> Result<String> {
+    let mut command = git_seeing_command(repo, objects)?;
+    command.args(args);
+    output(command, args)
+}
+
+fn git_seeing_command(repo: &Path, objects: &[PathBuf]) -> Result<Command> {
     let mut command = git_command(repo, repo)?;
     if !objects.is_empty() {
         let joined = std::env::join_paths(objects).context("a clone's path holds a ':'")?;
         command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", joined);
     }
-    command.args(args);
-    output(command, args)
+    Ok(command)
 }
 
 fn git_at(repo: &Path, dir: &Path, args: &[&str]) -> Result<String> {
@@ -2722,6 +2741,38 @@ mod tests {
     }
 
     #[test]
+    fn a_squash_merged_clone_whose_remote_branch_was_deleted_unfetched_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        commit_file(&wt, "f", "one\n");
+        push_head(&wt, "feat/x");
+        land_on_origin(root.path(), "feat/x", "--squash");
+        git_in(&wt, &["push", "--quiet", "origin", "--delete", "feat/x"]);
+
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_clone_whose_commit_is_on_no_branch_of_origin_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        commit_file(&wt, "f", "one\n");
+        push_head(&wt, "feat/x");
+        land_on_origin(root.path(), "feat/x", "--squash");
+        git_in(&wt, &["push", "--quiet", "origin", "--delete", "feat/x"]);
+        commit_file(&wt, "g", "two\n");
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x has commits not pushed to origin".into())
+        );
+        assert!(wt.exists());
+    }
+
+    #[test]
     fn a_clone_with_an_unpushed_commit_is_kept() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -2790,7 +2841,7 @@ mod tests {
         let repo = repo_with_origin(root.path());
         let wt = ensure_worktree(&repo, "feat/x").unwrap();
         git_in(&wt, &["checkout", "--quiet", "--detach"]);
-        commit(&wt, "detached work no branch holds");
+        commit_file(&wt, "detached", "work no branch holds\n");
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
