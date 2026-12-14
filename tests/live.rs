@@ -15,10 +15,6 @@ use serde_json::Value;
 #[path = "../src/herdr/events.rs"]
 mod events;
 
-#[allow(dead_code)]
-#[path = "../src/lock.rs"]
-mod lock;
-
 mod brokers;
 mod fakes;
 
@@ -1763,13 +1759,15 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
     }
 }
 
-/// The pids `/proc/locks` lists holding a flock on `file`, read as loopherd reads
-/// it; none when the file is gone. Reading it never takes the lock.
-fn flock_holders(file: &Path) -> Vec<u32> {
-    match lock::flock_holders(file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        holders => holders.unwrap(),
+/// The pid `file` records as its holder while its lock is held; none when it
+/// is free or gone. A probe that finds it free holds it for an instant.
+fn lock_holder(file: &Path) -> Option<u32> {
+    let probe = std::fs::File::open(file).ok()?;
+    if probe.try_lock_shared().is_ok() {
+        return None;
     }
+    let record = std::fs::read_to_string(file).ok()?;
+    record.split_whitespace().next()?.parse().ok()
 }
 
 #[test]
@@ -1855,7 +1853,7 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
     let lock = state
         .path()
         .join(format!("loopherd/reports/watch-{name}.lock"));
-    let holding = || watch_pid().is_some_and(|pid| flock_holders(&lock) == [pid]);
+    let holding = || watch_pid().is_some_and(|pid| lock_holder(&lock) == Some(pid));
     wait_until("the lead's watch never took its lock", 180, &holding);
     // Past the watch's 2s poll, so one that picked the wrong Claude has already ended.
     std::thread::sleep(std::time::Duration::from_secs(5));
@@ -1891,7 +1889,7 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
     wait_until("the lead's watch outlived its killed Claude", 15, &|| {
         watch_pid().is_none()
     });
-    assert_eq!(flock_holders(&lock), [] as [u32; 0], "{}", lock.display());
+    assert_eq!(lock_holder(&lock), None, "{}", lock.display());
     let out = loopherd()
         .args(["revive", "--name", &name])
         .output()

@@ -3350,12 +3350,6 @@ fn run_feed(
     run_routed(authority, &op)
 }
 
-#[cfg(windows)]
-fn own_process() -> Result<Process> {
-    Err(platform::unsupported("reading this process's start time").into())
-}
-
-#[cfg(unix)]
 fn own_process() -> Result<Process> {
     let pid = std::process::id();
     let start = process::ProcFs

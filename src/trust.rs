@@ -154,12 +154,8 @@ impl Trust {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
-        let opened = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&file)
-            .with_context(|| format!("open {}", file.display()))?;
+        let opened =
+            crate::lock::open(&file).with_context(|| format!("open {}", file.display()))?;
         Lock::wait(opened, BRIEF).with_context(|| format!("lock {}", file.display()))
     }
 }

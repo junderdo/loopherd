@@ -93,7 +93,7 @@ fn started_within(mailboxes: &Mailboxes, lead: &str, budget: Duration) -> Option
             break;
         }
     }
-    // A timed-out wait reads all of /proc/locks for its holder, so the rest only try the lock.
+    // Past the deadline the rest only try the lock, naming no holder.
     let mut still_held = 0;
     for pane in panes {
         match mailboxes.marks().try_hold("", &kind(pane)) {

@@ -107,7 +107,7 @@ fn create(path: &Path) -> Result<File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
-    File::create(path).with_context(|| format!("open {}", path.display()))
+    crate::lock::open(path).with_context(|| format!("open {}", path.display()))
 }
 
 #[cfg(all(test, unix))]

@@ -4,8 +4,8 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1776,8 +1776,8 @@ fn lead_watch_running(dir: &Path, lead: &str) -> Result<bool> {
     Ok(free.is_none())
 }
 
-/// Holds the reader's lock in `dir`, with this process's PID in it, or
-/// fails naming the lock and its holder while another watch has it.
+/// Holds the reader's lock in `dir`, which records this process, or fails
+/// naming the lock and its holder while another watch has it.
 fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
     // A liveness lock, held for the watch's life, so it stays host-local (D221).
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -1785,26 +1785,13 @@ fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
         Reader::Shepherd => dir.join("watch.lock"),
         Reader::Lead { name, .. } => lead_lock_path(dir, name),
     };
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let Some(mut lock) =
-        Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?
+    let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+    let Some(lock) = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?
     else {
-        let holder = fs::read_to_string(&path).unwrap_or_default();
-        let holder = match holder.trim() {
-            "" => String::new(),
-            pid => format!(" (pid {pid})"),
-        };
+        let holder =
+            crate::lock::live_holder(&path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
         bail!("another watch{holder} holds {}", path.display());
     };
-    lock.set_len(0)
-        .and_then(|()| writeln!(lock, "{}", std::process::id()))
-        .with_context(|| format!("write {}", path.display()))?;
     Ok(lock)
 }
 
