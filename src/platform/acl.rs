@@ -1,12 +1,17 @@
 //! Owner-only files and folders on Windows: a protected DACL granting this
 //! user and SYSTEM alone, set explicitly rather than inherited.
 
+use std::fs::File;
 use std::io;
+use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::FromRawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
@@ -15,18 +20,18 @@ use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-    TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+    SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner,
+    TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-/// Gives `path` the owner-only DACL, replacing whatever it inherited. It
-/// names the user rather than the object's owner, which is Administrators
-/// for what an elevated run makes, so elevated and plain runs share files.
+/// Gives `path` the owner-only DACL, replacing whatever it inherited.
 pub fn protect(path: &Path) -> io::Result<()> {
-    let user = user_sid_string()?;
-    let inherit = if path.is_dir() { "OICI" } else { "" };
-    let sddl = format!("D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;{user})");
-    let descriptor = Descriptor::from_sddl(&sddl)?;
+    let descriptor = owner_only(path.is_dir())?;
     let dacl = descriptor.dacl()?;
     let name = wide(path);
     // SAFETY: name is NUL-terminated and dacl points into descriptor, alive for the call.
@@ -42,6 +47,54 @@ pub fn protect(path: &Path) -> io::Result<()> {
         )
     };
     win32(status)
+}
+
+/// Creates the folder `path` with the owner-only DACL, so it never exists
+/// with the one it would inherit.
+pub fn create_dir(path: &Path) -> io::Result<()> {
+    let descriptor = owner_only(true)?;
+    let name = wide(path);
+    // SAFETY: name is NUL-terminated and the attributes point into descriptor, alive for the call.
+    match unsafe { CreateDirectoryW(name.as_ptr(), &descriptor.attributes()) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Creates the file `path` with the owner-only DACL, failing if any name is
+/// there, symlinks included. While the handle is open nobody can rename or
+/// delete the file, so reopening `path` reaches this one; the share mode only
+/// binds because the handle can read.
+pub fn create_file(path: &Path) -> io::Result<File> {
+    let descriptor = owner_only(false)?;
+    let name = wide(path);
+    // SAFETY: as in create_dir; a valid handle is owned by the File made from it.
+    unsafe {
+        let handle = CreateFileW(
+            name.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &descriptor.attributes(),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(File::from_raw_handle(handle))
+    }
+}
+
+/// The protected DACL granting this user and SYSTEM alone. It names the
+/// user rather than the object's owner, which is Administrators for what an
+/// elevated run makes, so elevated and plain runs share files.
+fn owner_only(dir: bool) -> io::Result<Descriptor> {
+    let user = user_sid_string()?;
+    let inherit = if dir { "OICI" } else { "" };
+    Descriptor::from_sddl(&format!(
+        "D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;{user})"
+    ))
 }
 
 /// Whether `path`'s DACL is protected from inheritance, as [`protect`] leaves it.
@@ -78,14 +131,32 @@ pub fn owned_by_me(path: &Path) -> io::Result<bool> {
     Ok(mine.iter().any(|&sid| unsafe { EqualSid(owner, sid) } != 0))
 }
 
+/// Whether `path` is owned by Administrators, as what an elevated run makes is.
+pub fn owned_by_administrators(path: &Path) -> io::Result<bool> {
+    let mut owner: PSID = null_mut();
+    let _descriptor = Descriptor::of(path, OWNER_SECURITY_INFORMATION, &mut owner)?;
+    if owner.is_null() {
+        return Ok(false);
+    }
+    // SAFETY: owner points into _descriptor, alive here.
+    Ok(unsafe { sid_string(owner) }? == "S-1-5-32-544")
+}
+
 /// This process's user SID as SDDL text, such as `S-1-5-21-…-1001`.
 fn user_sid_string() -> io::Result<String> {
     let user = token_info(TokenUser)?;
+    // SAFETY: the buffer holds a TOKEN_USER whose SID points into it.
+    unsafe { sid_string((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+}
+
+/// `sid` as SDDL text.
+///
+/// # Safety
+/// `sid` must point to a valid SID for the call.
+unsafe fn sid_string(sid: PSID) -> io::Result<String> {
     let mut text: windows_sys::core::PWSTR = null_mut();
-    // SAFETY: the buffer holds a TOKEN_USER whose SID points into it; text
-    // receives a LocalAlloc'd, NUL-terminated string, freed once copied.
+    // SAFETY: text receives a LocalAlloc'd, NUL-terminated string, freed once copied.
     unsafe {
-        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         if ConvertSidToStringSidW(sid, &mut text) == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -166,6 +237,14 @@ impl Descriptor {
         };
         win32(status)?;
         Ok(Descriptor(descriptor))
+    }
+
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
     }
 
     fn dacl(&self) -> io::Result<*const ACL> {

@@ -1531,16 +1531,19 @@ fn hooks_path_off() -> Result<&'static str> {
 }
 
 /// Windows has no `/dev/null` for git to read as a folder, so hooks are
-/// looked for in an empty one under the temp dir instead.
+/// looked for in an empty owner-only one under the temp dir instead, checked
+/// empty on every call and made again if a temp cleaner removed it.
 #[cfg(windows)]
 fn hooks_path_off() -> Result<&'static str> {
     static SETTING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    if let Some(setting) = SETTING.get() {
-        return Ok(setting);
-    }
     let dir = std::env::temp_dir().join("loopherd-no-hooks");
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let listed = std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))?;
+    let listed = match std::fs::read_dir(&dir) {
+        Ok(listed) if SETTING.get().is_some() => listed,
+        _ => {
+            make_no_hooks_dir(&dir)?;
+            std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))?
+        }
+    };
     if listed.count() > 0 {
         bail!(
             "{} holds files, which git would run as hooks; empty it",
@@ -1548,6 +1551,19 @@ fn hooks_path_off() -> Result<&'static str> {
         );
     }
     Ok(SETTING.get_or_init(|| format!("core.hooksPath={}", dir.display())))
+}
+
+#[cfg(windows)]
+fn make_no_hooks_dir(dir: &Path) -> Result<()> {
+    crate::platform::create_private_dir(dir)
+        .with_context(|| format!("create {}", dir.display()))?;
+    if !crate::platform::is_private_dir_of_mine(dir)? {
+        bail!(
+            "{} isn't an owner-only folder of this user's, so others could put hooks in it; remove it",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// Keeps git out of a member's submodules, whose config the member writes. A
@@ -5639,5 +5655,14 @@ mod windows_tests {
         let setting = no_hooks().unwrap()[1];
         let folder = Path::new(setting.strip_prefix("core.hooksPath=").unwrap());
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn hooks_are_looked_for_in_an_owner_only_folder_of_this_users() {
+        let setting = hooks_path_off().unwrap();
+
+        let dir = Path::new(setting.strip_prefix("core.hooksPath=").unwrap());
+        assert!(crate::platform::is_private_dir_of_mine(dir).unwrap());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
     }
 }
