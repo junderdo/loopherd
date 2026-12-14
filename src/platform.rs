@@ -84,11 +84,9 @@ pub fn can_write(path: &Path) -> io::Result<()> {
             _ => Err(io::Error::last_os_error()),
         }
     }
+    // Windows has no access(2); creating a file there, deleted on close, is the test.
     #[cfg(windows)]
-    {
-        let _ = path;
-        Err(unsupported("checking a folder is writable"))
-    }
+    tempfile::tempfile_in(path).map(drop)
 }
 
 /// Creates `dir` and any missing parents, each owner-only (0700).
@@ -125,5 +123,18 @@ pub fn symlink(target: &Path, at: &Path) -> io::Result<()> {
     {
         let _ = (target, at);
         Err(unsupported("linking a folder"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_is_writable_and_a_missing_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        can_write(dir.path()).unwrap();
+        assert!(can_write(&dir.path().join("missing")).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
