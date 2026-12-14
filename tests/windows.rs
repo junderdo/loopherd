@@ -61,6 +61,7 @@ fn windows_command(profile: &Path) -> Command {
         .env_remove("XDG_STATE_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("HERDR_PANE_ID")
+        .env("LOOPHERD_DOCTOR_OFFLINE", "1")
         .stdin(Stdio::null());
     command
 }
@@ -276,6 +277,7 @@ fn install_ps1(profile: &Path, releases: &Path, envs: &[(&str, &str)]) -> Output
         .env("LOCALAPPDATA", profile.join("AppData/Local"))
         .env("LOOPHERD_RELEASE_BASE", file_url(releases))
         .env("LOOPHERD_NO_SPLASH", "1")
+        .env("LOOPHERD_DOCTOR_OFFLINE", "1")
         .env_remove("HOME")
         .env_remove("LOOPHERD_CONFIG_DIR")
         .env_remove("LOOPHERD_VERSION")

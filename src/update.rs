@@ -5,6 +5,7 @@
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -13,6 +14,10 @@ use crate::herd::Paths;
 
 const RELEASES: &str = "https://github.com/junderdo/loopherd/releases";
 const RESTART_VIEW: &str = "restart any open `loopherd view`: a running view keeps the old binary";
+/// Set, `doctor` makes no release lookup; `update` sets it on the doctor it runs.
+pub const DOCTOR_OFFLINE: &str = "LOOPHERD_DOCTOR_OFFLINE";
+/// How long doctor waits for the latest release before giving up silently.
+pub const DOCTOR_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The first release whose binary has `herd upgrade`.
 const FIRST_HERD_UPGRADE: [u64; 3] = [0, 2, 1];
 
@@ -166,7 +171,7 @@ fn update_release(
             tag
         }
         want => {
-            let latest = fetch.latest_tag(base)?;
+            let latest = fetch.latest_tag(base, None)?;
             if !newer(&latest, &current)? {
                 writeln!(out, "loopherd is up to date ({current})")?;
                 return Ok(0);
@@ -436,7 +441,11 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
 
 /// Whether the new binary's doctor names `herdr plugin update` as the fix.
 fn herdr_plugin_older(installed: &Path) -> bool {
-    let Ok(output) = Command::new(installed).args(["doctor", "--json"]).output() else {
+    let doctor = Command::new(installed)
+        .args(["doctor", "--json"])
+        .env(DOCTOR_OFFLINE, "1")
+        .output();
+    let Ok(output) = doctor else {
         return false;
     };
     let Ok(doctor) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
@@ -447,6 +456,16 @@ fn herdr_plugin_older(installed: &Path) -> bool {
             check["name"] == "herdr plugin" && check["fix"] == "herdr plugin update loopherd"
         })
     })
+}
+
+/// The latest release's tag from `base`, or GitHub's releases, giving up
+/// after about `timeout`.
+pub fn latest_release(
+    base: Option<&str>,
+    on_path: &dyn Fn(&str) -> bool,
+    timeout: Duration,
+) -> Result<String> {
+    Fetch::find(on_path)?.latest_tag(base.unwrap_or(RELEASES), Some(timeout))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -487,27 +506,35 @@ impl Fetch {
     }
 
     /// The tag `<base>/latest` redirects to, without following it.
-    fn latest_tag(&self, base: &str) -> Result<String> {
+    fn latest_tag(&self, base: &str, timeout: Option<Duration>) -> Result<String> {
         let url = format!("{base}/latest");
-        let output = match self {
+        let mut command = match self {
             // -q, first, skips a ~/.curlrc whose `location` would follow the redirect.
-            Fetch::Curl => Command::new("curl")
-                .args([
-                    "-q",
-                    "-fsS",
-                    "-o",
-                    if cfg!(windows) { "NUL" } else { "/dev/null" },
-                    "-w",
-                    "%{redirect_url}",
-                    &url,
-                ])
-                .output(),
+            Fetch::Curl => {
+                let mut curl = Command::new("curl");
+                let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+                curl.args(["-q", "-fsS", "-o", null, "-w", "%{redirect_url}"]);
+                if let Some(timeout) = timeout {
+                    curl.args(["--max-time", &timeout.as_secs().max(1).to_string()]);
+                }
+                curl
+            }
             // wget exits nonzero on the redirect it was told not to follow.
-            Fetch::Wget => Command::new("wget")
-                .args(["-S", "--spider", "--max-redirect=0", &url])
-                .output(),
-        }
-        .with_context(|| format!("ask {url} for the latest release"))?;
+            Fetch::Wget => {
+                let mut wget = Command::new("wget");
+                wget.args(["-S", "--spider", "--max-redirect=0"]);
+                // wget's timeout is per phase (DNS, connect, read), so a third each.
+                if let Some(timeout) = timeout {
+                    let phase = timeout.as_secs_f64() / 3.0;
+                    wget.args([format!("--timeout={phase:.1}"), "--tries=1".into()]);
+                }
+                wget
+            }
+        };
+        let output = command
+            .arg(&url)
+            .output()
+            .with_context(|| format!("ask {url} for the latest release"))?;
         let location = match self {
             Fetch::Curl => String::from_utf8_lossy(&output.stdout).trim().to_string(),
             Fetch::Wget => String::from_utf8_lossy(&output.stderr)
