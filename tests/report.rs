@@ -546,7 +546,6 @@ fn an_unparseable_herd_file_falls_back_to_the_built_in_limit_and_notes_it() {
     );
 }
 
-// Matches Linux's error text.
 #[cfg(unix)]
 #[test]
 fn an_unreadable_mailbox_warns_and_every_other_members_reports_still_print() {
@@ -556,7 +555,7 @@ fn an_unreadable_mailbox_warns_and_every_other_members_reports_still_print() {
     let unreadable = state.path().join("loopherd/reports/lh-2/mailbox.jsonl");
     fs::create_dir_all(&unreadable).unwrap();
     let warning = format!(
-        "warning: could not read {}: Is a directory (os error 21)\n",
+        "warning: could not read {}: isn't a plain file\n",
         unreadable.display()
     );
 
@@ -611,7 +610,6 @@ fn an_unreadable_mailboxs_reports_are_read_once_it_is_readable_again() {
     assert!(stdout.ends_with(" two\n"), "{stdout}");
 }
 
-// Matches Linux's error text.
 #[cfg(unix)]
 #[test]
 fn watch_warns_about_an_unreadable_mailbox_and_wakes_on_another_members_report() {
@@ -627,7 +625,7 @@ fn watch_warns_about_an_unreadable_mailbox_and_wakes_on_another_members_report()
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains(&format!(
-            "warning: could not read {}: Is a directory (os error 21)\n",
+            "warning: could not read {}: isn't a plain file\n",
             unreadable.display()
         )),
         "{stderr}"
