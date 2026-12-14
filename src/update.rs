@@ -77,6 +77,10 @@ pub fn update(
     out: &mut dyn Write,
 ) -> Result<i32> {
     if !matches!(want, Want::Check) {
+        // The installer it runs is install.sh, which has no Windows release to fetch.
+        if cfg!(windows) {
+            return Err(crate::platform::unsupported("update").into());
+        }
         let lacks_upgrade = match &want {
             Want::Version(version) => parse_tag(version)
                 .filter(|v| *v < FIRST_HERD_UPGRADE)
