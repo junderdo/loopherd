@@ -1,7 +1,5 @@
 //! `loopherd report` and `loopherd reports` through the binary.
 
-#![cfg(unix)]
-
 mod common;
 
 use common::feed_stdin;
@@ -546,6 +544,8 @@ fn an_unparseable_herd_file_falls_back_to_the_built_in_limit_and_notes_it() {
     );
 }
 
+// Matches Linux's error text.
+#[cfg(unix)]
 #[test]
 fn an_unreadable_mailbox_warns_and_every_other_members_reports_still_print() {
     let state = tempfile::tempdir().unwrap();
@@ -570,6 +570,8 @@ fn an_unreadable_mailbox_warns_and_every_other_members_reports_still_print() {
     }
 }
 
+// Takes read access away with a Unix mode.
+#[cfg(unix)]
 #[test]
 fn an_unreadable_mailboxs_reports_are_read_once_it_is_readable_again() {
     use std::os::unix::fs::PermissionsExt;
@@ -607,6 +609,8 @@ fn an_unreadable_mailboxs_reports_are_read_once_it_is_readable_again() {
     assert!(stdout.ends_with(" two\n"), "{stdout}");
 }
 
+// Matches Linux's error text.
+#[cfg(unix)]
 #[test]
 fn watch_warns_about_an_unreadable_mailbox_and_wakes_on_another_members_report() {
     let state = tempfile::tempdir().unwrap();

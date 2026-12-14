@@ -588,9 +588,24 @@ fn read_regular(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+/// Opens `path` with `options`, refusing a symlink or junction, a hard link or
+/// anything else but a plain file.
 #[cfg(windows)]
-fn open_plain(_: &Path, _: &mut OpenOptions) -> Result<fs::File> {
-    Err(crate::platform::unsupported("a mark file").into())
+fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let file = options
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let plain = file
+        .metadata()
+        .map(|meta| meta.is_file())
+        .and_then(|is_file| Ok(is_file && crate::platform::file_id(&file)?.links == 1));
+    if !plain.with_context(|| format!("stat {}", path.display()))? {
+        bail!("{} isn't a plain file", path.display());
+    }
+    Ok(file)
 }
 
 /// Opens `path` with `options`, refusing a symlink, a FIFO, a hard link or
@@ -613,8 +628,29 @@ fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
 }
 
 #[cfg(windows)]
-fn stamp(_: &Path) -> Result<Option<Stamp>> {
-    Err(crate::platform::unsupported("a mark's stamp").into())
+fn stamp(path: &Path) -> Result<Option<Stamp>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    // Access 0 reads metadata only, so no writer's sharing mode refuses it.
+    let opened = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+    };
+    let stat = || format!("stat {}", path.display());
+    Ok(Some(Stamp {
+        inode: crate::platform::file_id(&file).with_context(stat)?.index,
+        modified: file
+            .metadata()
+            .and_then(|m| m.modified())
+            .with_context(stat)?,
+    }))
 }
 
 #[cfg(unix)]
@@ -1486,6 +1522,31 @@ impl Cursor {
 impl Offsets {
     fn read_to(&self, name: &str) -> usize {
         self.0.get(name).copied().unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn a_marks_stamp_holds_while_it_is_unchanged_and_moves_when_it_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let marks = mailboxes.marks();
+        marks.write("lh-1", "merges", "one").unwrap();
+
+        let first = marks.stamp("lh-1", "merges").unwrap();
+        let again = marks.stamp("lh-1", "merges").unwrap();
+        marks.write("lh-1", "merges", "one").unwrap();
+        let rewritten = marks.stamp("lh-1", "merges").unwrap();
+        marks.remove("lh-1", "merges").unwrap();
+        let removed = marks.stamp("lh-1", "merges").unwrap();
+
+        assert!(first.is_some());
+        assert_eq!(again, first);
+        assert_ne!(rewritten, first);
+        assert_eq!(removed, None);
     }
 }
 

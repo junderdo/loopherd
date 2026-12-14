@@ -31,12 +31,12 @@ pub fn executable(meta: &std::fs::Metadata) -> bool {
     return meta.is_file();
 }
 
-/// This process's parent, which Windows doesn't keep yet.
+/// This process's parent; on Windows `None` once it has ended.
 pub fn parent_id() -> Option<u32> {
     #[cfg(unix)]
     return Some(std::os::unix::process::parent_id());
     #[cfg(windows)]
-    return None;
+    return crate::process::Procs::parent(&crate::process::ProcFs, std::process::id());
 }
 
 /// `options` creating its file with Unix `mode`; Windows's owner-only DACL isn't built yet.
@@ -164,4 +164,30 @@ pub fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<
     return std::os::unix::fs::FileExt::read_at(file, buf, offset);
     #[cfg(windows)]
     return std::os::windows::fs::FileExt::seek_read(file, buf, offset);
+}
+
+/// Where a file sits on its volume, and how many names it has there.
+#[cfg(windows)]
+pub struct FileId {
+    pub index: u64,
+    pub links: u64,
+}
+
+/// `file`'s [`FileId`], from its file index, which Windows's std metadata lacks.
+#[cfg(windows)]
+pub fn file_id(file: &std::fs::File) -> io::Result<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: plain data, valid all zeroes.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` keeps its handle open for the call, which fills `info`.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileId {
+        index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+        links: u64::from(info.nNumberOfLinks),
+    })
 }
