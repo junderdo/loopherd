@@ -154,10 +154,9 @@ pub fn install(layout: &Layout) -> Result<Outcome> {
     };
     refuse_a_symlinked_skill_dir(real)?;
     fs::create_dir_all(link).with_context(|| format!("create {}", link.display()))?;
-    // Concurrent installs would each see the other's half-made link. Beside
-    // the link's dir, since Windows can't lock a dir.
-    let lock = link.with_file_name(".loopherd-skill.lock");
-    let _lock = crate::lock::open(&lock)
+    // Concurrent installs would each see the other's half-made link.
+    let (lock, file) = skill_lock(link);
+    let _lock = file
         .and_then(|file| crate::lock::Lock::wait(file, crate::lock::BRIEF))
         .with_context(|| format!("lock {}", lock.display()))?;
     sweep_leftovers(link);
@@ -168,6 +167,19 @@ pub fn install(layout: &Layout) -> Result<Outcome> {
         state => outcome.link = place_link(real, link, state)?,
     }
     Ok(outcome)
+}
+
+/// The file installs into `link` lock, opened: the dir itself on Unix, as
+/// older releases lock it, and a file beside it on Windows, which can't lock a dir.
+fn skill_lock(link: &Path) -> (PathBuf, std::io::Result<fs::File>) {
+    #[cfg(unix)]
+    return (link.to_path_buf(), fs::File::open(link));
+    #[cfg(windows)]
+    {
+        let lock = link.with_file_name(".loopherd-skill.lock");
+        let file = crate::lock::open(&lock);
+        (lock, file)
+    }
 }
 
 /// Links `<link>/loopherd` to the skill in place of a `Missing` or `OldCopy`
@@ -1670,9 +1682,9 @@ mod lock_tests {
             real: dir.path().join(".agents/skills"),
             link: dir.path().join(".claude/skills"),
         };
-        let path = dir.path().join(".claude/.loopherd-skill.lock");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let held = crate::lock::Lock::try_take(crate::lock::open(&path).unwrap())
+        let link = dir.path().join(".claude/skills");
+        fs::create_dir_all(&link).unwrap();
+        let held = crate::lock::Lock::try_take(skill_lock(&link).1.unwrap())
             .unwrap()
             .expect("nothing else holds the lock");
 
@@ -1689,5 +1701,30 @@ mod lock_tests {
             fs::read_to_string(dir.path().join(".claude/skills/loopherd/SKILL.md")).unwrap(),
             SKILL
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_install_waits_while_an_older_release_holds_the_link_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::Linked {
+            real: dir.path().join(".agents/skills"),
+            link: dir.path().join(".claude/skills"),
+        };
+        let link = dir.path().join(".claude/skills");
+        fs::create_dir_all(&link).unwrap();
+        let held = crate::lock::Lock::try_take(fs::File::open(&link).unwrap())
+            .unwrap()
+            .expect("nothing else holds the lock");
+
+        std::thread::scope(|s| {
+            let run = s.spawn(|| install(&layout));
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!run.is_finished(), "install ran past a held link dir");
+
+            drop(held);
+            assert!(run.join().unwrap().unwrap().link);
+        });
+        assert!(!dir.path().join(".claude/.loopherd-skill.lock").exists());
     }
 }
