@@ -262,6 +262,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D253](decisions/D253.md) | Amends D122. `scripts/install` run from a linked worktree records the main checkout (git common dir's parent), and from a member clone its `loopherd.checkout` when that is a checkout with the same origin, else the clone with a warning; `commit` stays the tree's `HEAD`, which D185's comparison already handles; one line names the recorded checkout when it differs (LH-520). |
 | [D254](decisions/D254.md) | Amends D248. A PR touching only `*.md` files runs the Linux CI leg and skips the Windows leg and live smoke, decided by a first job diffing the merge commit against its base; a push to `main` runs both; the skipped check reads `SKIPPED`, which the lead counts as passing (LH-982). |
 | [D255](decisions/D255.md) | Amends D157. `herd upgrade` backup names write the stamp's `:` as `-` on every platform, so Windows can write them; older `:` backups are left as they are (LH-977). |
+| [D256](decisions/D256.md) | Amends D201, D248. Revive still leaves a stale watch from a lead's sandbox as `(watch running)`; the human finds its host pid with `fuser -v` on `watch-<lead>.lock`, ends it and revives again. A lock holder clears its record before unlocking, and a startless record names no one (LH-981). |
 
 ## Emerging model
 
