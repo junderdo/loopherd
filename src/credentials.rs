@@ -782,17 +782,7 @@ git-credential-store --file=/srv/bare-store-gets-credential-prefixed
 
     /// Herd `h` on a GitHub repo, with its deploy key and token, kept under `root`.
     fn credentials_herd(root: &Path) -> Paths {
-        let paths = Paths {
-            env: |_| None,
-            credential_helpers: |_| String::new(),
-            definitions: crate::herd::Paths::definitions_at(&root.join("config/herds")),
-            definitions_dir: root.join("config/herds"),
-            config: root.join("config"),
-            home: PathBuf::from("/home/me"),
-            claude_json: root.join("claude.json"),
-            state: root.to_path_buf(),
-            paused: root.join("paused"),
-        };
+        let paths = Paths::configured(&root.join("config"), root);
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         crate::worktree::testing::git(&repo, &["init", "--quiet"]).unwrap();
@@ -919,15 +909,8 @@ server:/share /mnt/nfs 9p rw,aname=other 0 0
     fn a_host_block_isnt_written_over_an_ssh_config_that_cant_be_read() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
-            env: |_| None,
-            credential_helpers: |_| String::new(),
-            definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
-            definitions_dir: dir.path().join("config/herds"),
-            config: dir.path().join("config"),
             home: dir.path().to_path_buf(),
-            claude_json: dir.path().join("claude.json"),
-            state: dir.path().to_path_buf(),
-            paused: dir.path().join("paused"),
+            ..Paths::configured(&dir.path().join("config"), dir.path())
         };
         let file = ssh_config(&paths);
         std::fs::create_dir_all(&file).unwrap();

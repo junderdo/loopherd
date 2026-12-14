@@ -4573,17 +4573,7 @@ mod tests {
             );
             fs::write(config.path().join("herds/cards.toml"), herd).unwrap();
             fs::write(repo.path().join("tasks"), "").unwrap();
-            let paths = crate::herd::Paths {
-                env: |_| None,
-                credential_helpers: |_| String::new(),
-                definitions: crate::herd::Paths::definitions_at(&config.path().join("herds")),
-                definitions_dir: config.path().join("herds"),
-                config: config.path().to_path_buf(),
-                home: PathBuf::from("/home/me"),
-                claude_json: config.path().join("claude.json"),
-                state: config.path().to_path_buf(),
-                paused: config.path().join("paused"),
-            };
+            let paths = crate::herd::Paths::under(config.path());
             let worker = AgentRecord {
                 template: Some("card".into()),
                 params: Some([("n".to_string(), "1".to_string())].into()),
