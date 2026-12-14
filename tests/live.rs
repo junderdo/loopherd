@@ -432,11 +432,12 @@ impl Drop for StopBackground {
 }
 
 /// Whether `claude agents` stops listing every session `matches` within 50
-/// listings of up to 5 seconds each: about 4 minutes at worst.
+/// listings of up to 6 seconds each (SIGKILL 1s after SIGTERM, so a listing
+/// that ignores SIGTERM still ends): about 5 minutes at worst.
 fn unlisted_by_claude_agents(matches: impl Fn(&Value) -> bool) -> bool {
     for _ in 0..50 {
         let out = Command::new("timeout")
-            .args(["5", "claude", "agents", "--json"])
+            .args(["-k", "1", "5", "claude", "agents", "--json"])
             .output()
             .unwrap();
         let listed = !out.status.success()
