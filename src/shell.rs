@@ -158,8 +158,10 @@ mod registry {
     }
 }
 
-/// Runs `command`, as [`run_tree_within`] does on Unix. Windows refuses it:
-/// a Job Object there would also kill the daemons these callers' programs
+/// Runs `command` with no stdin, capturing its output; `None` if it, or
+/// anything holding its output open, outlives `timeout`. On Unix this is
+/// [`run_tree_within`]. On Windows only the command is killed at the
+/// timeout: a Job Object would also kill the daemons these callers' programs
 /// start, such as an autostarted herdr server or git's fsmonitor.
 #[cfg(unix)]
 pub fn run_within(command: &mut Command, timeout: Duration) -> Result<Option<Output>> {
@@ -167,8 +169,27 @@ pub fn run_within(command: &mut Command, timeout: Duration) -> Result<Option<Out
 }
 
 #[cfg(windows)]
-pub fn run_within(_: &mut Command, _: Duration) -> Result<Option<Output>> {
-    Err(crate::platform::unsupported("running a command with a time limit").into())
+pub fn run_within(command: &mut Command, timeout: Duration) -> Result<Option<Output>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = read_in_background(child.stdout.take());
+    let stderr = read_in_background(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().context("wait")? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(POLL);
+    };
+    Ok(collect_by(deadline, status, stdout, stderr))
 }
 
 /// Runs a herd command from [`posix`] with no stdin in a group of its own, a
@@ -195,17 +216,27 @@ pub fn run_tree_within(command: &mut Command, timeout: Duration) -> Result<Optio
     // Background children would otherwise hold the pipes open past the exit.
     group.kill();
     let status = child.wait().context("wait")?;
+    Ok(collect_by(deadline, status, stdout, stderr))
+}
+
+/// The output read by `deadline`, or `None` if something still holds it open then.
+fn collect_by(
+    deadline: Instant,
+    status: std::process::ExitStatus,
+    stdout: JoinHandle<Vec<u8>>,
+    stderr: JoinHandle<Vec<u8>>,
+) -> Option<Output> {
     while !(stdout.is_finished() && stderr.is_finished()) {
         if Instant::now() >= deadline {
-            return Ok(None);
+            return None;
         }
         std::thread::sleep(POLL);
     }
-    Ok(Some(Output {
+    Some(Output {
         status,
         stdout: stdout.join().unwrap_or_default(),
         stderr: stderr.join().unwrap_or_default(),
-    }))
+    })
 }
 
 /// `value` as one single-quoted shell word.
@@ -579,15 +610,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "out\n");
     }
 
-    /// Only herd commands get a Job Object, which would kill the daemons other callers start.
-    #[cfg(windows)]
     #[test]
-    fn on_windows_only_herd_commands_run_with_a_time_limit() {
-        let refused = run_within(&mut posix("exit 0").unwrap(), Duration::from_secs(10));
-        assert!(refused.is_err());
+    fn run_within_captures_a_command_and_gives_up_on_one_that_hangs() {
+        let ran = run_within(
+            &mut posix("echo out; exit 3").unwrap(),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ran.status.code(), Some(3));
+        assert_eq!(ran.stdout, b"out\n");
 
-        let ran = posix_sh("exit 0", Duration::from_secs(10)).unwrap();
-        assert!(ran.status.success());
+        let started = Instant::now();
+        let hung = run_within(&mut posix("sleep 30").unwrap(), Duration::from_secs(1)).unwrap();
+        assert!(hung.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     /// A pid the test process can check, which on Windows is the Windows pid

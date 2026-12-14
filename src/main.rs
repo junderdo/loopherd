@@ -3019,6 +3019,10 @@ fn doctor_install(
         wsl_interop: sandbox::wsl_interop(),
         native_windows: cfg!(windows),
         #[cfg(windows)]
+        long_paths: platform::long_paths_enabled(),
+        #[cfg(unix)]
+        long_paths: None,
+        #[cfg(windows)]
         git_bash: Some(shell::git_bash().map_err(|e| format!("{e:#}"))),
         #[cfg(unix)]
         git_bash: None,
