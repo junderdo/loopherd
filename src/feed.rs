@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -16,7 +16,7 @@ use crate::process::{Procs, live};
 use crate::report::{Body, Entry, Mailboxes};
 use crate::retire::retire_and_close;
 use crate::sandbox::{self, Guard};
-use crate::shell::run_within;
+use crate::shell::{posix, posix_path, run_tree_within};
 use crate::spawn::BLOCKED_EXIT;
 use crate::tool_hook::{Pane, Switch, lead_in, needs};
 
@@ -874,17 +874,15 @@ pub(crate) fn run_commands(
         Err(e) => return Some((format!("could not create its log: {e}"), String::new())),
     };
     for command in commands {
-        let mut sh = Command::new("sh");
-        sh.arg("-c")
-            .arg(format!(
-                "exec >\"$LOOPHERD_AFTER_MERGE_LOG\" 2>&1\n{command}"
-            ))
-            .env("LOOPHERD_AFTER_MERGE_LOG", log.path())
-            .current_dir(repo);
-        for name in unset {
-            sh.env_remove(name);
-        }
-        let ran = run_within(&mut sh, timeout);
+        let script = format!("exec >\"$LOOPHERD_AFTER_MERGE_LOG\" 2>&1\n{command}");
+        let ran = posix(&script).and_then(|mut sh| {
+            sh.env("LOOPHERD_AFTER_MERGE_LOG", posix_path(log.path()))
+                .current_dir(repo);
+            for name in unset {
+                sh.env_remove(name);
+            }
+            run_tree_within(&mut sh, timeout)
+        });
         let why = match ran {
             Ok(Some(output)) if output.status.success() => continue,
             Ok(Some(output)) => match output.status.code() {
@@ -943,10 +941,7 @@ fn is_retired(ledger: &dyn Ledger, name: &str) -> bool {
 /// Whether `command` reports its member finished: exit 0 yes, exit 1 no,
 /// anything else an error describing what happened.
 pub(crate) fn run_check(command: &str, repo: &Path, timeout: Duration) -> Result<bool, String> {
-    let ran = run_within(
-        Command::new("sh").arg("-c").arg(command).current_dir(repo),
-        timeout,
-    );
+    let ran = posix(command).and_then(|mut sh| run_tree_within(sh.current_dir(repo), timeout));
     let output = match ran {
         Ok(Some(output)) => output,
         Ok(None) => {
@@ -1044,23 +1039,21 @@ pub(crate) fn run_source(queue: &Queue, timeout: Duration) -> Result<(String, St
     run_in_repo(&queue.source, &queue.repo, timeout)
 }
 
-/// `command`'s stdout and stderr, run by `sh` in `repo`; fails like [`run_source`].
+/// `command`'s stdout and stderr, run by a POSIX shell in `repo`; fails like [`run_source`].
 pub(crate) fn run_in_repo(
     command: &str,
     repo: &Path,
     timeout: Duration,
 ) -> Result<(String, String)> {
-    let output = run_within(
-        Command::new("sh").arg("-c").arg(command).current_dir(repo),
-        timeout,
-    )
-    .with_context(|| format!("run in {}", repo.display()))?
-    .with_context(|| {
-        format!(
-            "{command:?} timed out after {}",
-            humantime::format_duration(timeout)
-        )
-    })?;
+    let output = posix(command)
+        .and_then(|mut sh| run_tree_within(sh.current_dir(repo), timeout))
+        .with_context(|| format!("run in {}", repo.display()))?
+        .with_context(|| {
+            format!(
+                "{command:?} timed out after {}",
+                humantime::format_duration(timeout)
+            )
+        })?;
     if !output.status.success() {
         let failed = format!("{command:?} failed ({})", output.status);
         match String::from_utf8_lossy(&output.stderr).trim() {
@@ -1072,6 +1065,38 @@ pub(crate) fn run_in_repo(
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     ))
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn an_after_merge_commands_output_goes_to_its_log_and_a_failure_keeps_its_tail() {
+        let repo = tempfile::tempdir().unwrap();
+        let commands = ["true".to_string(), "echo out; echo err >&2; exit 4".into()];
+
+        let failed = run_commands(&commands, repo.path(), &[], Duration::from_secs(20));
+
+        assert_eq!(
+            failed,
+            Some((
+                "`echo out; echo err >&2; exit 4` exit 4".to_string(),
+                "\nout\nerr".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_check_runs_in_the_repo_and_its_exit_says_whether_the_member_finished() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("done"), "").unwrap();
+        let check = |command: &str| run_check(command, repo.path(), Duration::from_secs(20));
+
+        assert_eq!(check("test -e done"), Ok(true));
+        assert_eq!(check("test -e missing"), Ok(false));
+        assert_eq!(check("echo broke >&2; exit 2"), Err("exit 2: broke".into()));
+    }
 }
 
 #[cfg(all(test, unix))]

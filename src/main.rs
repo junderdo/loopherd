@@ -3008,6 +3008,10 @@ fn doctor_install(
         sandbox: sandbox::probe(),
         wsl_interop: sandbox::wsl_interop(),
         native_windows: cfg!(windows),
+        #[cfg(windows)]
+        git_bash: Some(shell::git_bash().map_err(|e| format!("{e:#}"))),
+        #[cfg(unix)]
+        git_bash: None,
         in_broker_of: std::env::var(broker::BROKER_ENV).ok(),
         broker_move_grace: Duration::from_secs(3),
     })
