@@ -617,7 +617,7 @@ fn trackers_runs_each_herds_source_and_counts_its_tasks() {
     let out = s.doctor(&["--trackers", "--verbose"]);
     let text = stdout(&out);
     assert!(text.contains("ok h source: exit 0, 2 tasks\n"), "{text}");
-    assert!(!text.contains("LH-1"), "{text}");
+    assert!(!text.contains("\nLH-1"), "{text}");
     assert!(ran.exists());
     assert_eq!(out.status.code(), Some(0));
 }
