@@ -223,15 +223,18 @@ pub fn remove_dir_link(at: &Path) -> io::Result<()> {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use acl::tests::{dacl_of, whoami_sid};
+    use acl::tests::{canonical, dacl_of, whoami_sid};
 
     // Windows marks a DACL it set as auto-inherited (`AI`) when it reads it back.
     fn owner_only_file() -> String {
-        format!("D:PAI(A;;FA;;;SY)(A;;FA;;;{})", whoami_sid())
+        canonical(&format!("D:PAI(A;;FA;;;SY)(A;;FA;;;{})", whoami_sid()))
     }
 
     fn owner_only_dir() -> String {
-        format!("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;{})", whoami_sid())
+        canonical(&format!(
+            "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;{})",
+            whoami_sid()
+        ))
     }
 
     fn create(path: &Path, mode: u32) {

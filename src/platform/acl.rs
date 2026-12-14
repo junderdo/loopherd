@@ -220,7 +220,16 @@ pub mod tests {
 
     /// `path`'s DACL as SDDL, read back from the file system.
     pub fn dacl_of(path: &Path) -> String {
-        let descriptor = Descriptor::of(path, DACL_SECURITY_INFORMATION, &mut null_mut()).unwrap();
+        sddl_of(&Descriptor::of(path, DACL_SECURITY_INFORMATION, &mut null_mut()).unwrap())
+    }
+
+    /// `sddl` as Windows prints it back, which writes some SIDs as aliases
+    /// (the built-in Administrator's as `LA`).
+    pub fn canonical(sddl: &str) -> String {
+        sddl_of(&Descriptor::from_sddl(sddl).unwrap())
+    }
+
+    fn sddl_of(descriptor: &Descriptor) -> String {
         let mut text: windows_sys::core::PWSTR = null_mut();
         let mut len = 0u32;
         // SAFETY: descriptor is valid; text receives a LocalAlloc'd string.
