@@ -561,6 +561,9 @@ mod tests {
         assert_eq!(next(&rx), Pushed::Ended);
     }
 
+    /// Unix only: on Windows a pipe server blocked in a read never sees this
+    /// close, and its stuck thread stalls other pipe tests in the process.
+    #[cfg(unix)]
     #[test]
     fn an_event_pushed_after_a_quiet_spell_arrives_and_stopping_still_ends_the_pushes() {
         let dir = tempfile::tempdir().unwrap();
@@ -584,12 +587,9 @@ mod tests {
         assert_eq!(next(&rx), Pushed::Event);
         drop(connection);
         assert_eq!(next(&rx), Pushed::Ended);
-        // A pipe server blocked in a read doesn't see the client close on Windows.
-        if cfg!(unix) {
-            hung_up
-                .recv_timeout(Duration::from_secs(5))
-                .expect("herdr never saw the connection close");
-        }
+        hung_up
+            .recv_timeout(Duration::from_secs(5))
+            .expect("herdr never saw the connection close");
     }
 
     #[test]
