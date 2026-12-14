@@ -1,4 +1,5 @@
-//! Native Windows runs herds without leads (D248): the lead-only commands refuse.
+//! Native Windows runs herds without leads (D248): the lead-only commands refuse,
+//! and paths not built for Windows yet say so.
 
 #![cfg(windows)]
 
@@ -30,6 +31,25 @@ fn the_lead_only_commands_refuse_naming_the_decision() {
         assert!(!out.status.success(), "{args:?} succeeded");
         assert!(
             stderr.contains("isn't available on native Windows") && stderr.contains("(D248)"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn the_routed_commands_say_reading_a_process_is_unsupported() {
+    for args in [
+        &["feed", "h"][..],
+        &["tell", "lh-1", "hi"],
+        &["prompt", "lh-1"],
+        &["gate", "HEAD"],
+    ] {
+        let out = loopherd(args);
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} succeeded");
+        assert!(
+            stderr.contains("reading this process's start time isn't supported on Windows yet"),
             "{args:?}: {stderr}"
         );
     }
