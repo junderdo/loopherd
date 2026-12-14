@@ -39,6 +39,9 @@ pub struct Install {
     pub wsl_interop: bool,
     /// This is native Windows, where Claude Code has no sandbox to probe.
     pub native_windows: bool,
+    /// Whether Windows lets programs use paths over `MAX_PATH`
+    /// (`LongPathsEnabled`); `None` off Windows, or when unreadable.
+    pub long_paths: Option<bool>,
     /// Where Git Bash is, or why it wasn't found; `None` off Windows, which needs none.
     pub git_bash: Option<Result<PathBuf, String>>,
     /// Where `install-hook` puts the skill for these settings; `None` without `HOME`.
@@ -97,6 +100,9 @@ pub fn checks(
     checks.push(sandbox_check(install, setup));
     checks.extend(install.git_bash.as_ref().map(git_bash_check));
     checks.extend(release_check(install, setup));
+    if install.long_paths == Some(false) {
+        checks.push(long_paths_off());
+    }
     let (herdr_checks, answered, here, retire_from) = herdr_checks(herdr);
     checks.extend(herdr_checks);
     match setup {
@@ -117,8 +123,9 @@ pub fn checks(
             };
             checks.extend(herd_checks(&setup.paths, herd, &runs));
             checks.extend(upgrade_checks(&setup.paths, herd));
-            if !install.native_windows {
-                checks.extend(unix_socket_checks(install, &setup.paths, herd));
+            match install.native_windows {
+                true => checks.extend(worktree_root_checks(&setup.paths, herd)),
+                false => checks.extend(unix_socket_checks(install, &setup.paths, herd)),
             }
             checks.extend(state_checks(
                 setup,
@@ -175,6 +182,54 @@ fn git_bash_check(found: &Result<PathBuf, String>) -> Check {
                 .into(),
         ),
     }
+}
+
+fn long_paths_off() -> Check {
+    warning(
+        "long paths",
+        "Windows refuses paths over 260 characters (LongPathsEnabled is 0), which a member's \
+         clone can reach"
+            .into(),
+        r"set HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled to 1 (as an administrator), then restart herdr"
+            .into(),
+    )
+}
+
+/// The longest worktrees root, in characters, doctor lets pass on Windows:
+/// a member's folder (about 40) and the repo's own deepest paths must fit
+/// under the 260 that MSVC, Unreal's build tools and Git Bash still keep.
+const LONG_WORKTREES_ROOT: usize = 80;
+
+/// Warns about each herd whose members' clones would sit under a long root.
+fn worktree_root_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
+    let herds = match only {
+        Some(herd) => vec![herd.to_string()],
+        // Unlistable herd files already failed in herd_checks.
+        None => paths.definitions.names().unwrap_or_default(),
+    };
+    herds
+        .into_iter()
+        .filter_map(|herd| {
+            let repo = crate::herd::checked_repo(paths, &herd).ok()?;
+            let slot = crate::worktree::worktree_path(&repo, "member");
+            let root = slot.parent()?.display().to_string();
+            let length = root.chars().count();
+            (length > LONG_WORKTREES_ROOT).then(|| {
+                warning(
+                    &format!("herd {herd} worktrees"),
+                    format!(
+                        "{root} is {length} characters, over {LONG_WORKTREES_ROOT}: its \
+                         members' clones sit under it, and Windows tools such as MSVC, \
+                         Unreal's build tools and Git Bash stop at 260"
+                    ),
+                    format!(
+                        "move the repo to a shorter path, then loopherd herd set {herd} repo \
+                         '\"<path>\"'"
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 /// Fails only while some herd has a lead to run in the sandbox, or, for a
@@ -2232,6 +2287,7 @@ mod tests {
                 sandbox: Ok(Sockets::Blocked),
                 wsl_interop: false,
                 native_windows: false,
+                long_paths: None,
                 git_bash: None,
                 skill: Some(skill.clone()),
                 in_broker_of: None,
@@ -3355,6 +3411,64 @@ mod tests {
               credentials"
             ]
         );
+    }
+
+    #[test]
+    fn on_native_windows_doctor_warns_while_long_paths_are_off() {
+        let mut m = machine(&ALL);
+        m.install.native_windows = true;
+        m.install.sandbox = Err(crate::sandbox::no_windows_sandbox());
+        m.install.long_paths = Some(false);
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                "warning long paths: Windows refuses paths over 260 characters \
+                 (LongPathsEnabled is 0), which a member's clone can reach; fix: set \
+                 HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\LongPathsEnabled \
+                 to 1 (as an administrator), then restart herdr"
+            ]
+        );
+
+        m.install.long_paths = Some(true);
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn on_native_windows_doctor_warns_about_a_herd_whose_worktrees_root_is_long() {
+        let mut m = machine(&ALL);
+        m.install.native_windows = true;
+        m.install.sandbox = Err(crate::sandbox::no_windows_sandbox());
+        m.herd("short");
+        let deep = m.dir.path().join(format!("repos/{}", "d".repeat(80)));
+        std::fs::create_dir_all(deep.join(".git")).unwrap();
+        let shallow = std::fs::read_to_string(m.paths().herds_dir().join("short.toml")).unwrap();
+        let repo_line = shallow.lines().next().unwrap();
+        m.herd_file(
+            "deep",
+            &shallow.replacen(
+                repo_line,
+                &format!("repo = {:?}", deep.to_str().unwrap()),
+                1,
+            ),
+        );
+        let root = crate::worktree::worktree_path(&deep, "b");
+        let root = root.parent().unwrap().display().to_string();
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [format!(
+                "warning herd deep worktrees: {root} is {} characters, over 80: its members' \
+                 clones sit under it, and Windows tools such as MSVC, Unreal's build tools and \
+                 Git Bash stop at 260; fix: move the repo to a shorter path, then loopherd herd \
+                 set deep repo '\"<path>\"'",
+                root.chars().count()
+            )]
+        );
+
+        m.install.native_windows = false;
+        m.install.sandbox = Ok(Sockets::Blocked);
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
     }
 
     #[test]
