@@ -1696,23 +1696,20 @@ fn c() {}
         let (mut function, mut closing) = (String::new(), String::new());
         let mut comments = Comments::default();
         for line in production_lines(text) {
-            let code = comments.strip(line);
-            if let Some(name) = function_named(&code) {
+            let (code, defined) = comments.strip_naming(line);
+            if let Some(name) = defined {
                 let indent = &line[..line.len() - line.trim_start().len()];
                 closing = if code.trim_end().ends_with(['}', ';']) {
                     line.to_string()
                 } else {
                     format!("{indent}}}")
                 };
-                function = name.to_string();
+                function = name;
             }
             let allowed = REPORT_LOCAL_CALLERS
                 .iter()
                 .any(|&(f, func)| f == file && func == function);
-            if !line.trim_start().starts_with("//")
-                && (line.contains("local::") || line.contains("local as "))
-                && !allowed
-            {
+            if (code.contains("local::") || code.contains("local as ")) && !allowed {
                 strays.push(format!("{file}: {function}: {}", line.trim()));
             }
             if line == closing {
@@ -1745,6 +1742,19 @@ fn c() {}
             [
                 "main.rs: : static PROBE: fn(&Path) -> PathBuf = report::local::dir;",
                 "main.rs: : const DIR: fn(&Path) -> PathBuf = report::local::dir;",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_report_local_check_skips_comments_but_not_strings() {
+        let text = "fn run_other(dir: &Path) {\n    /*\nfn run_view() {\n    */\n    let path = report::local::mailbox(dir, name);\n    let u = \"https://x\"; let flat = report::local::dir(dir);\n    let x = 1; // as report::local::dir does\n}\n";
+
+        assert_eq!(
+            report_local_strays("main.rs", text),
+            [
+                "main.rs: run_other: let path = report::local::mailbox(dir, name);",
+                "main.rs: run_other: let u = \"https://x\"; let flat = report::local::dir(dir);",
             ]
         );
     }
@@ -2259,46 +2269,68 @@ fn c() {}
 
     fn state_path_strays(file: &str, text: &str) -> Vec<String> {
         let mut strays = vec![];
-        let mut function = "";
-        let lines = chains_joined(text);
-        for line in &lines {
-            if line.ends_with("mod tests {") {
+        let mut function = String::new();
+        for (code, defined) in chains_joined(text) {
+            if code.ends_with("mod tests {") {
                 break;
             }
-            let code = line
-                .split_once("//")
-                .map_or(line.as_str(), |(code, _)| code);
-            if let Some(name) = function_named(code) {
+            if let Some(name) = defined {
                 function = name;
             }
             let allowed = STATE_PATH_CALLERS
                 .iter()
                 .any(|&(f, func)| f == file && func == function);
             // `local_paths()`'s callers are capped by their own test.
-            let read = line.replace("local_paths().state", "local_paths()");
-            if !line.starts_with("//")
-                && STATE_PATHS.iter().any(|name| read.contains(name))
-                && !allowed
-            {
-                strays.push(format!("{file}: {function}: {line}"));
+            let read = code.replace("local_paths().state", "local_paths()");
+            if STATE_PATHS.iter().any(|name| read.contains(name)) && !allowed {
+                strays.push(format!("{file}: {function}: {code}"));
             }
         }
         strays
     }
 
-    /// `text`'s trimmed lines, each with the `.`-led lines rustfmt split
-    /// its method chain onto appended.
-    fn chains_joined(text: &str) -> Vec<String> {
-        let mut lines: Vec<String> = vec![];
-        for line in text.lines().map(str::trim) {
+    /// `text`'s lines as trimmed code without comments, each with the
+    /// `.`-led lines rustfmt split its method chain onto appended, and the
+    /// function its first line defines.
+    fn chains_joined(text: &str) -> Vec<(String, Option<String>)> {
+        let mut comments = Comments::default();
+        let mut lines: Vec<(String, Option<String>)> = vec![];
+        for line in text.lines() {
+            let (code, defined) = comments.strip_naming(line);
+            let code = code.trim();
             match lines.last_mut() {
-                Some(head) if line.starts_with('.') && !line.starts_with("..") => {
-                    head.push_str(line)
+                _ if code.is_empty() => {}
+                Some((head, _)) if code.starts_with('.') && !code.starts_with("..") => {
+                    head.push_str(code)
                 }
-                _ => lines.push(line.to_string()),
+                _ => lines.push((code.to_string(), defined)),
             }
         }
         lines
+    }
+
+    #[test]
+    fn the_state_path_check_sees_a_chain_past_a_comment_on_its_links() {
+        let text = "fn run_other(paths: &Paths) -> PathBuf {
+    paths // the state dir
+        .state
+        .join(\"ledger.json\")
+}
+fn run_more(paths: &Paths) -> PathBuf {
+    paths
+        .state
+        // the pauses
+        .join(\"paused\")
+}
+";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            [
+                "main.rs: run_other: paths.state.join(\"ledger.json\")",
+                "main.rs: run_more: paths.state.join(\"paused\")",
+            ]
+        );
     }
 
     #[test]
@@ -2337,6 +2369,19 @@ fn c() {}
                 "main.rs: run_other: let lock = p.state.join(\"shepherd.json.lock\");",
                 "main.rs: run_other: let ledger = format!(\"{}/ledger.json\", p.state.display());",
                 "main.rs: run_other: paths.state.as_path().join(\"broker\").join(lead)",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_skips_comments_but_not_strings() {
+        let text = "fn run_other(paths: &Paths) {\n    /*\nfn from_env() {\n    */\n    let ledger = paths.state.join(\"ledger.json\");\n    let u = \"https://x\"; let pauses = paths.state.join(\"paused\");\n    let x = 1; // the \"ledger.json\" file\n}\n";
+
+        assert_eq!(
+            state_path_strays("herd.rs", text),
+            [
+                "herd.rs: run_other: let ledger = paths.state.join(\"ledger.json\");",
+                "herd.rs: run_other: let u = \"https://x\"; let pauses = paths.state.join(\"paused\");",
             ]
         );
     }
@@ -2413,9 +2458,9 @@ fn c() {}
             if line.trim_start().ends_with("mod tests {") {
                 break;
             }
-            let code = comments.strip(line);
-            if let Some(name) = function_named(&code) {
-                function = name.to_string();
+            let (code, defined) = comments.strip_naming(line);
+            if let Some(name) = defined {
+                function = name;
             }
             let allowed = LOCAL_PATHS_CALLERS
                 .iter()
@@ -2446,6 +2491,17 @@ fn c() {}
     }
 
     impl Comments {
+        /// `line` stripped, and the function it defines, if it began outside a string.
+        fn strip_naming(&mut self, line: &str) -> (String, Option<String>) {
+            let in_string = self.string.is_some();
+            let code = self.strip(line);
+            let defined = (!in_string)
+                .then(|| function_named(&code))
+                .flatten()
+                .map(str::to_string);
+            (code, defined)
+        }
+
         fn strip(&mut self, line: &str) -> String {
             let chars: Vec<char> = line.chars().collect();
             let mut code = String::new();
@@ -2646,6 +2702,16 @@ fn c() {}
         let text = "fn run_other() {\n    let s = \"fn run_view\";\n    let state = authority.local_paths();\n}\n";
 
         assert_eq!(local_paths_strays("main.rs", text), ["main.rs: run_other"]);
+    }
+
+    #[test]
+    fn a_line_inside_a_multi_line_string_names_no_function() {
+        let text = "fn run_other() {\n    let s = \"\nfn run_view() {\";\n    let p = authority.local_paths();\n    let r = r#\"\nfn run_view() {\"#;\n    let q = authority.local_paths();\n}\n";
+
+        assert_eq!(
+            local_paths_strays("main.rs", text),
+            ["main.rs: run_other"; 2]
+        );
     }
 
     #[test]
