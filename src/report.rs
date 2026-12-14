@@ -2719,9 +2719,34 @@ mod tests {
             .expect("blocked on the FIFO")
     }
 
+    const UNDER_UMASK_022: &str = "LOOPHERD_TEST_UNDER_UMASK_022";
+
     #[test]
     fn every_way_of_making_a_mark_leaves_it_and_its_siblings_owner_only() {
         use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os(UNDER_UMASK_022).is_none() {
+            // Under the runner's umask 077 a path that drops MARK_MODE still makes 0600.
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "report::tests::every_way_of_making_a_mark_leaves_it_and_its_siblings_owner_only",
+                ])
+                .env(UNDER_UMASK_022, "1");
+            // SAFETY: umask is async-signal-safe and touches only the child.
+            unsafe {
+                child.pre_exec(|| {
+                    libc::umask(0o022);
+                    Ok(())
+                });
+            }
+            let out = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let mailboxes = Mailboxes::at(dir.path());
         let marks = mailboxes.marks();
