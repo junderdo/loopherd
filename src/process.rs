@@ -77,15 +77,21 @@ mod os {
 
     /// `pid`'s process while it runs, with `access` besides querying and waiting.
     fn running(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<Handle> {
+        open(pid, access).ok().flatten()
+    }
+
+    /// `pid`'s process, `None` once it has ended, or why it can't be opened.
+    fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> std::io::Result<Option<Handle>> {
         let rights = access | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
         // SAFETY: OpenProcess takes no pointers; a null return is a failure.
         let handle = unsafe { OpenProcess(rights, 0, pid) };
         if handle.is_null() {
-            return None;
+            return Err(std::io::Error::last_os_error());
         }
         let handle = Handle(handle);
         // SAFETY: a zero wait on a handle this function holds open.
-        (unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_TIMEOUT).then_some(handle)
+        let runs = unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_TIMEOUT;
+        Ok(runs.then_some(handle))
     }
 
     pub fn exe(pid: u32) -> Option<PathBuf> {
@@ -155,7 +161,7 @@ mod os {
 
     /// Ends `pid` at once: Windows has no signal to ask it to stop.
     pub fn terminate(pid: u32) -> std::io::Result<()> {
-        let handle = running(pid, PROCESS_TERMINATE).ok_or_else(|| {
+        let handle = open(pid, PROCESS_TERMINATE)?.ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("no process {pid} runs"),

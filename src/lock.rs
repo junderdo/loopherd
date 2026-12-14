@@ -46,8 +46,8 @@ pub fn open(path: &Path) -> io::Result<File> {
 impl Lock {
     /// Waits up to `bound` for `file`'s lock, then records this process in
     /// it; `file` holds nothing else. Gives up with a `TimedOut` error naming
-    /// the holder the file records. A file opened read-only is locked but
-    /// not written, and its waiters can't name it.
+    /// the holder the file records, while that process still runs. A file
+    /// opened read-only is locked but not written, so it names no new holder.
     pub fn wait(file: File, bound: Duration) -> io::Result<Lock> {
         let lock = poll(file, bound, held_by)?;
         lock.record();
@@ -146,9 +146,27 @@ fn held_by(file: &File) -> String {
             Ok(n) => read += n,
         }
     }
-    match parse(&String::from_utf8_lossy(&text[..read])) {
-        Some(holder) => format!(" by pid {}", holder.pid),
+    match parse(&String::from_utf8_lossy(&text[..read])).and_then(still_running) {
+        Some(pid) => format!(" by pid {pid}"),
         None => "; holder not recorded".to_string(),
+    }
+}
+
+/// The pid `path` records, while that process still runs: a record outlives
+/// its holder, and a holder that couldn't write leaves its predecessor's.
+pub fn live_holder(path: &Path) -> Option<u32> {
+    recorded_holder(path).and_then(still_running)
+}
+
+/// `holder`'s pid if it still has its recorded start; a record from before
+/// starts were recorded can't be checked, so its pid stands.
+fn still_running(holder: Holder) -> Option<u32> {
+    match holder.start {
+        Some(start) => {
+            let now = crate::process::ProcFs.start(holder.pid);
+            (now == Some(start)).then_some(holder.pid)
+        }
+        None => Some(holder.pid),
     }
 }
 
@@ -308,18 +326,38 @@ mod tests {
         assert_eq!(e.to_string(), expected);
     }
 
+    /// Holds `path` without recording, as a holder that wrote `record` would.
+    fn held_as(path: &Path, record: &str) -> Lock {
+        std::fs::write(path, record).unwrap();
+        Lock::try_take_keeping_contents(File::open(path).unwrap())
+            .unwrap()
+            .unwrap()
+    }
+
     #[test]
     fn a_wait_past_its_bound_names_the_pid_the_holder_recorded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.lock");
-        std::fs::write(&path, "4242 99\n").unwrap();
-        let _held = Lock::try_take_keeping_contents(File::open(&path).unwrap())
-            .unwrap()
-            .unwrap();
+        let me = std::process::id();
+        let start = crate::process::ProcFs.start(me).unwrap();
+        let _held = held_as(&path, &format!("{me} {start}\n"));
 
         let e = Lock::wait(open_at(&path), Duration::from_millis(50)).unwrap_err();
 
-        assert_eq!(e.to_string(), "held past 50ms by pid 4242");
+        assert_eq!(e.to_string(), format!("held past 50ms by pid {me}"));
+    }
+
+    #[test]
+    fn a_record_left_by_an_ended_holder_names_no_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let me = std::process::id();
+        let start = crate::process::ProcFs.start(me).unwrap();
+        let _held = held_as(&path, &format!("{me} {}\n", start + 1));
+
+        let e = Lock::wait(open_at(&path), Duration::from_millis(50)).unwrap_err();
+
+        assert_eq!(e.to_string(), "held past 50ms; holder not recorded");
     }
 
     #[test]

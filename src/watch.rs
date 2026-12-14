@@ -1790,8 +1790,8 @@ fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
     let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
     let Some(lock) = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?
     else {
-        let holder = crate::lock::recorded_holder(&path)
-            .map_or_else(String::new, |holder| format!(" (pid {})", holder.pid));
+        let holder =
+            crate::lock::live_holder(&path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
         bail!("another watch{holder} holds {}", path.display());
     };
     Ok(lock)

@@ -154,10 +154,12 @@ pub fn install(layout: &Layout) -> Result<Outcome> {
     };
     refuse_a_symlinked_skill_dir(real)?;
     fs::create_dir_all(link).with_context(|| format!("create {}", link.display()))?;
-    // Concurrent installs would each see the other's half-made link.
-    let _lock = fs::File::open(link)
-        .and_then(|dir| crate::lock::Lock::wait(dir, crate::lock::BRIEF))
-        .with_context(|| format!("lock {}", link.display()))?;
+    // Concurrent installs would each see the other's half-made link. Beside
+    // the link's dir, since Windows can't lock a dir.
+    let lock = link.with_file_name(".loopherd-skill.lock");
+    let _lock = crate::lock::open(&lock)
+        .and_then(|file| crate::lock::Lock::wait(file, crate::lock::BRIEF))
+        .with_context(|| format!("lock {}", lock.display()))?;
     sweep_leftovers(link);
     let mut outcome = direct(write(real)?);
     match link_state(real, link) {
