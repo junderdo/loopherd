@@ -1,5 +1,5 @@
-//! Owner-only files and folders on Windows: a protected DACL granting the
-//! owner and SYSTEM alone, set explicitly rather than inherited.
+//! Owner-only files and folders on Windows: a protected DACL granting this
+//! user and SYSTEM alone, set explicitly rather than inherited.
 
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -8,26 +8,25 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
-    SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-    TOKEN_OWNER, TOKEN_QUERY, TokenOwner,
+    TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-/// Full access for SYSTEM and whoever owns the object (`OW`, as herdr's pipe has it).
-const FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;OW)";
-/// The same, inherited by everything made inside the folder.
-const DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)";
-
-/// Gives `path` the owner-only DACL, replacing whatever it inherited.
+/// Gives `path` the owner-only DACL, replacing whatever it inherited. It
+/// names the user rather than the object's owner, which is Administrators
+/// for what an elevated run makes, so elevated and plain runs share files.
 pub fn protect(path: &Path) -> io::Result<()> {
-    let sddl = if path.is_dir() { DIR_SDDL } else { FILE_SDDL };
-    let descriptor = Descriptor::from_sddl(sddl)?;
+    let user = user_sid_string()?;
+    let inherit = if path.is_dir() { "OICI" } else { "" };
+    let sddl = format!("D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;{user})");
+    let descriptor = Descriptor::from_sddl(&sddl)?;
     let dacl = descriptor.dacl()?;
     let name = wide(path);
     // SAFETY: name is NUL-terminated and dacl points into descriptor, alive for the call.
@@ -57,18 +56,48 @@ pub fn is_protected(path: &Path) -> io::Result<bool> {
     Ok(control & SE_DACL_PROTECTED != 0)
 }
 
-/// Whether `path`'s owner is the owner this process gives what it makes.
+/// Whether `path` is owned by this user, or by the owner this process
+/// gives what it makes (Administrators, when elevated).
 pub fn owned_by_me(path: &Path) -> io::Result<bool> {
     let mut owner: PSID = null_mut();
     let _descriptor = Descriptor::of(path, OWNER_SECURITY_INFORMATION, &mut owner)?;
-    let mine = default_owner()?;
-    let sid = mine.as_ptr().cast::<TOKEN_OWNER>();
-    // SAFETY: owner points into _descriptor, and sid into mine, both alive here.
-    Ok(unsafe { EqualSid(owner, (*sid).Owner) } != 0)
+    if owner.is_null() {
+        return Ok(false);
+    }
+    let user = token_info(TokenUser)?;
+    let default = token_info(TokenOwner)?;
+    // SAFETY: owner points into _descriptor; each buffer holds the struct its
+    // class names, whose SID points into the same buffer.
+    let mine = unsafe {
+        [
+            (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+            (*default.as_ptr().cast::<TOKEN_OWNER>()).Owner,
+        ]
+    };
+    // SAFETY: as above, all three SIDs are alive here.
+    Ok(mine.iter().any(|&sid| unsafe { EqualSid(owner, sid) } != 0))
 }
 
-/// This process token's `TokenOwner`, as its raw bytes.
-fn default_owner() -> io::Result<Vec<u64>> {
+/// This process's user SID as SDDL text, such as `S-1-5-21-…-1001`.
+fn user_sid_string() -> io::Result<String> {
+    let user = token_info(TokenUser)?;
+    let mut text: windows_sys::core::PWSTR = null_mut();
+    // SAFETY: the buffer holds a TOKEN_USER whose SID points into it; text
+    // receives a LocalAlloc'd, NUL-terminated string, freed once copied.
+    unsafe {
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        if ConvertSidToStringSidW(sid, &mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let string = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Ok(string)
+    }
+}
+
+/// This process token's `class` information, as its raw bytes.
+fn token_info(class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     let mut token: HANDLE = null_mut();
     // SAFETY: GetCurrentProcess's pseudo-handle needs no closing; token is closed below.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -76,14 +105,14 @@ fn default_owner() -> io::Result<Vec<u64>> {
     }
     let mut needed = 0u32;
     // SAFETY: a null buffer of length 0 only asks for the size.
-    unsafe { GetTokenInformation(token, TokenOwner, null_mut(), 0, &mut needed) };
-    // u64s keep the TOKEN_OWNER pointer inside aligned.
+    unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut needed) };
+    // u64s keep the pointers inside the struct aligned.
     let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
     // SAFETY: buffer holds at least `needed` bytes.
     let got = unsafe {
         GetTokenInformation(
             token,
-            TokenOwner,
+            class,
             buffer.as_mut_ptr().cast(),
             needed,
             &mut needed,
@@ -146,8 +175,10 @@ impl Descriptor {
         // SAFETY: self.0 is a valid security descriptor.
         let got =
             unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) };
-        match got {
-            0 => Err(io::Error::last_os_error()),
+        match (got, present) {
+            (0, _) => Err(io::Error::last_os_error()),
+            // A missing DACL would grant everyone everything.
+            (_, 0) => Err(io::Error::other("the descriptor has no DACL")),
             _ => Ok(dacl),
         }
     }
@@ -174,6 +205,17 @@ fn win32(status: u32) -> io::Result<()> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// This user's SID as `whoami` prints it, independent of the code under test.
+    pub fn whoami_sid() -> String {
+        let out = std::process::Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        let line = String::from_utf8_lossy(&out.stdout);
+        let sid = line.trim().rsplit(',').next().unwrap();
+        sid.trim_matches('"').to_string()
+    }
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
 
     /// `path`'s DACL as SDDL, read back from the file system.
