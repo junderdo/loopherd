@@ -420,6 +420,7 @@ impl Rerun<'_> {
             herd::add_declined(&mut doc, herd::SQUASH_MERGE);
             now = doc.to_string();
         }
+        let now = LineEnding::of(&was).apply(&now);
         let edits = vec![
             Edit {
                 path: lead_file.to_path_buf(),
