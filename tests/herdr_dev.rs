@@ -1,6 +1,8 @@
 //! `scripts/herdr-dev`, run against a stub `herdr` that reports the dev server
 //! running on the dev socket, so no test reaches a real herdr.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

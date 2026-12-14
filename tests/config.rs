@@ -1,5 +1,7 @@
 //! `loopherd config get|set|unset` through the binary.
 
+#![cfg(unix)]
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};

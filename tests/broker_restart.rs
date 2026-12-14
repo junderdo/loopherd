@@ -2,6 +2,8 @@
 //! the current binary, refused from the lead's own pane; and brokers that
 //! move onto a reinstalled loopherd by themselves.
 
+#![cfg(unix)]
+
 mod brokers;
 mod fakes;
 

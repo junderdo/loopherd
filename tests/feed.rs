@@ -1,5 +1,7 @@
 //! `loopherd feed` through the binary.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

@@ -2,6 +2,8 @@
 //! terminal, `--lead-defaults` and `--context`, and when `config.toml` is
 //! left alone.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

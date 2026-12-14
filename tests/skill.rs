@@ -1,5 +1,7 @@
 //! `loopherd --skill` and the skill `install-hook` installs, through the binary.
 
+#![cfg(unix)]
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;

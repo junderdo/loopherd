@@ -1,6 +1,8 @@
 //! `scripts/install` with a fake cargo, and `install-hook`'s hook command run
 //! the way Claude runs it.
 
+#![cfg(unix)]
+
 mod common;
 mod fakes;
 
