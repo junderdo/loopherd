@@ -60,6 +60,7 @@ mod os {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -154,6 +155,17 @@ mod os {
             unsafe { GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user) };
         (ok != 0)
             .then(|| u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    }
+
+    /// Now, as the coarse system clock that stamps a process's start reads it.
+    pub fn now() -> u64 {
+        let mut now = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        // SAFETY: GetSystemTimeAsFileTime only writes the FILETIME it is given.
+        unsafe { GetSystemTimeAsFileTime(&mut now) };
+        u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)
     }
 
     /// Another process's command line lives in its memory; not read.
@@ -510,11 +522,30 @@ fn signalable_with(proc: &Path) -> Result<()> {
 /// [`stop_tree`] later ends none whose pid was reused.
 #[cfg(windows)]
 pub fn tree(pid: u32) -> Vec<Process> {
-    let listed = os::listed();
-    let Some(start) = os::start(pid) else {
+    // Read before the snapshot: a pid reused after it belongs to a process
+    // started at or after this, on the clock process starts are stamped by.
+    let listed_from = os::now();
+    tree_of(pid, &os::listed(), os::start, listed_from)
+}
+
+/// `root` and its descendants in `listed`, as (pid, parent pid) pairs, each
+/// with its `start`. A process started at or after `listed_from` is left
+/// out with all below it: its pid was reused after `listed` was taken.
+#[cfg(any(windows, test))]
+fn tree_of(
+    root: u32,
+    listed: &[(u32, u32)],
+    start: impl Fn(u32) -> Option<u64>,
+    listed_from: u64,
+) -> Vec<Process> {
+    let as_listed = |pid| {
+        let start = start(pid).filter(|&start| start < listed_from)?;
+        Some(Process { pid, start })
+    };
+    let Some(root) = as_listed(root) else {
         return vec![];
     };
-    let mut tree = vec![Process { pid, start }];
+    let mut tree = vec![root];
     let mut next = 0;
     while let Some(&parent) = tree.get(next) {
         next += 1;
@@ -523,12 +554,7 @@ pub fn tree(pid: u32) -> Vec<Process> {
         let children = listed
             .iter()
             .filter(|&&(child, of)| of == parent.pid && child != parent.pid)
-            .filter_map(|&(child, _)| {
-                Some(Process {
-                    pid: child,
-                    start: os::start(child)?,
-                })
-            })
+            .filter_map(|&(child, _)| as_listed(child))
             .filter(|child| child.start >= parent.start && !tree.contains(child));
         tree.extend(children.collect::<Vec<_>>());
     }
@@ -692,6 +718,35 @@ mod fake {
 mod tests {
 
     use super::*;
+
+    /// (pid, parent pid) pairs for [`tree_of`]: 10 started 20 and 30, and 20 started 40.
+    const LISTED: [(u32, u32); 4] = [(10, 1), (20, 10), (30, 10), (40, 20)];
+
+    fn pids(tree: &[Process]) -> Vec<u32> {
+        tree.iter().map(|p| p.pid).collect()
+    }
+
+    #[test]
+    fn a_tree_holds_the_root_and_everything_started_under_it() {
+        let started = |pid| Some(u64::from(pid));
+
+        assert_eq!(pids(&tree_of(10, &LISTED, started, 100)), [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn a_pid_reused_after_the_listing_is_left_out_with_what_it_started() {
+        // 20 ended after the listing, and a process started at 100 took its pid.
+        let started = |pid| Some(if pid == 20 { 100 } else { u64::from(pid) });
+
+        assert_eq!(pids(&tree_of(10, &LISTED, started, 100)), [10, 30]);
+    }
+
+    #[test]
+    fn a_root_whose_pid_was_reused_after_the_listing_has_no_tree() {
+        let started = |pid| Some(if pid == 10 { 150 } else { u64::from(pid) });
+
+        assert!(tree_of(10, &LISTED, started, 100).is_empty());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
