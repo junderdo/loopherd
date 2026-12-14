@@ -319,7 +319,7 @@ mod tests {
             let mut reader = BufReader::new(&stream);
             let mut request = String::new();
             reader.read_line(&mut request).unwrap();
-            seen.send(request).unwrap();
+            let _ = seen.send(request);
             for line in lines {
                 writeln!(&stream, "{line}").unwrap();
             }
@@ -332,7 +332,12 @@ mod tests {
 
     fn pushes() -> (OnPush, Receiver<Pushed>) {
         let (tx, rx) = mpsc::channel();
-        (Box::new(move |p| tx.send(p).unwrap()), rx)
+        (
+            Box::new(move |p| {
+                let _ = tx.send(p);
+            }),
+            rx,
+        )
     }
 
     fn next(rx: &Receiver<Pushed>) -> Pushed {
