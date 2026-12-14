@@ -250,14 +250,20 @@ pub fn revive(
             }
         }
         warnings.extend(handoff_warnings);
-        let restart = kept_path() != path_before || broker::restart_owed(&req.paths, &record.name);
+        let path_changed = kept_path() != path_before;
+        let restart = path_changed || broker::restart_owed(&req.paths, &record.name);
         if record.is_lead()
             && !record.retired
             && !req.dry_run
             && !elsewhere(here.as_deref(), &record)
             && (!req.brokers_only || matches!(outcome, Outcome::Alive { .. }))
             && let Err(e) = match restart {
-                true => (req.restart_broker)(&req.paths, &record.name, RESTART_WITHIN),
+                // Owed before the restart, which may fail before it marks one owed itself.
+                true => match path_changed {
+                    true => broker::owe_restart(&req.paths, &record.name),
+                    false => Ok(()),
+                }
+                .and_then(|()| (req.restart_broker)(&req.paths, &record.name, RESTART_WITHIN)),
                 false => (req.broker)(&req.paths, &record.name).map(|_| ()),
             }
         {
@@ -4261,6 +4267,32 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_onto_a_changed_path_that_fails_before_starting_is_still_owed() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-old", cwd.path())]);
+        let old = sandbox::Lead {
+            herd: "h".into(),
+            args: vec![],
+            path: None,
+        };
+        std::fs::write(
+            own_paths().config_dir().join("sandbox/lead-old.lead.json"),
+            serde_json::to_string(&old).unwrap(),
+        )
+        .unwrap();
+        let req = ReviveRequest {
+            restart_broker: |_, _, _| anyhow::bail!("find the loopherd binary"),
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 1, "{out}");
+        assert!(broker::restart_owed(&own_paths(), "lead-old"));
+    }
+
+    #[test]
     fn a_lead_whose_broker_restart_is_owed_has_it_restarted_though_its_path_is_unchanged() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
@@ -4282,6 +4314,27 @@ mod tests {
                  alive lead-h w1:p4 (prompted to re-arm its watch)",
                 1
             )
+        );
+    }
+
+    #[test]
+    fn a_lead_whose_broker_restart_is_under_way_is_not_restarted_again() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        crate::broker::testing::owe_restart(&own_paths(), "lead-h");
+        let _restarting = crate::broker::testing::hold_restart(&own_paths(), "lead-h");
+        let req = ReviveRequest {
+            broker: |_, _| Ok(false),
+            restart_broker: |_, lead, _| anyhow::bail!("another loopherd broker-restart {lead}"),
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p4 (prompted to re-arm its watch)", 0)
         );
     }
 

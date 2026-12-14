@@ -1091,6 +1091,8 @@ pub fn serve<A: Authority + Clone + Send>(
     };
     record.write();
     write_replacing(&pid_file(paths, lead), &std::process::id().to_string())?;
+    // Its process took on the lead's PATH as it started, which is what a restart owed is for.
+    let _ = std::fs::remove_file(owed_file(paths, lead));
     let _pid = RemovedOnExit(pid_file(paths, lead));
     let herd = sandbox::Lead::kept(paths, lead)?
         .ok_or_else(|| anyhow!("{lead} has no launch record, so its broker has no herd"))?
@@ -2601,7 +2603,8 @@ fn adopt_lock(paths: &Paths, lead: &str, file: std::fs::File) -> Option<Lock> {
 /// starts one from this loopherd's binary; with none running, just starts one.
 /// Requests still queued wait for the new broker. Gives up, leaving the old
 /// one running, after `within`, or at once when a new one couldn't take on the
-/// lead's environment. Until one succeeds, a restart is [owed](restart_owed).
+/// lead's environment. Until one succeeds or a broker starts, a restart is
+/// [owed](restart_owed) once this one ends.
 /// `exe` is resolved by the caller up front, since a reinstall during the wait
 /// renames over it.
 pub fn restart_broker(
@@ -3423,9 +3426,23 @@ fn owed_file(paths: &Paths, lead: &str) -> PathBuf {
     dir(paths).join(format!("{lead}.restart-owed"))
 }
 
-/// Whether a restart of `lead`'s broker failed, or is under way, with none succeeding since.
+/// Whether a restart of `lead`'s broker failed, or never began, with no broker
+/// serving since; not while a restart is under way.
 pub fn restart_owed(paths: &Paths, lead: &str) -> bool {
-    owed_file(paths, lead).exists()
+    let restart = restart_file(paths, lead);
+    // Probed on both sides, so a restart that ends or begins around the read isn't counted owed.
+    !restarting(&restart) && owed_file(paths, lead).exists() && !restarting(&restart)
+}
+
+/// Marks a restart of `lead`'s broker owed, for a caller that may fail before
+/// [`restart_broker`] marks it.
+pub fn owe_restart(paths: &Paths, lead: &str) -> Result<()> {
+    validate_name(lead)?;
+    let owed = owed_file(paths, lead);
+    if let Some(dir) = owed.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    write_replacing(&owed, "")
 }
 
 /// Names the pid of the broker `broker-restart` is stopping; in the config
@@ -3438,8 +3455,14 @@ fn stop_file(paths: &Paths, lead: &str) -> PathBuf {
 pub mod testing {
     /// Leaves `lead` a restart owed, as one that failed does.
     pub fn owe_restart(paths: &crate::herd::Paths, lead: &str) {
-        std::fs::create_dir_all(super::dir(paths)).unwrap();
-        super::write_replacing(&super::owed_file(paths, lead), "").unwrap();
+        super::owe_restart(paths, lead).unwrap();
+    }
+
+    /// Holds `lead`'s restart lock, as a `broker-restart` under way does.
+    pub fn hold_restart(paths: &crate::herd::Paths, lead: &str) -> crate::lock::Lock {
+        super::take_lock_at(&super::restart_file(paths, lead))
+            .unwrap()
+            .unwrap()
     }
 }
 
@@ -8212,6 +8235,7 @@ mod tests {
                  run loopherd broker-restart lead-h again once its request is answered"
             )
         );
+        assert!(restart_owed(&world.paths, "lead-h"));
         drop(open);
         assert_eq!(in_flight.join().unwrap().unwrap().0, "old");
         std::thread::sleep(Duration::from_millis(100));
@@ -8284,6 +8308,34 @@ mod tests {
         assert!(why.contains("run loopherd broker-restart lead-h"), "{why}");
         assert_eq!(serving.join().unwrap().0.unwrap(), Served::Stopped);
         assert!(restart_owed(&world.paths, "lead-h"));
+    }
+
+    #[test]
+    fn a_restart_under_way_is_not_owed_until_it_ends() {
+        let world = World::new();
+        testing::owe_restart(&world.paths, "lead-h");
+        let restarting = testing::hold_restart(&world.paths, "lead-h");
+
+        assert!(!restart_owed(&world.paths, "lead-h"));
+        drop(restarting);
+        assert!(restart_owed(&world.paths, "lead-h"));
+    }
+
+    #[test]
+    fn a_broker_that_starts_serving_pays_off_a_restart_owed() {
+        let world = World::new();
+        testing::owe_restart(&world.paths, "lead-h");
+
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        // `serve` clears it just after taking the lock `world.serve` waits on.
+        let given_up = Instant::now() + Duration::from_secs(5);
+        while restart_owed(&world.paths, "lead-h") {
+            assert!(Instant::now() < given_up, "the restart is still owed");
+            std::thread::sleep(POLL);
+        }
+        world.retire("lead-h");
+        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
     }
 
     #[test]
