@@ -148,6 +148,8 @@ impl Lines {
             // One read a pass, so a reply trickling in can't outrun the deadline.
             let idle = match self.0.fill_buf() {
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => true,
+                // A read with a receive timeout fails on any signal, SA_RESTART or not.
+                Err(e) if e.kind() == ErrorKind::Interrupted => false,
                 Err(_) => return Got::Ended,
                 Ok([]) if line.is_empty() => return Got::Ended,
                 Ok([]) => return Got::Line(String::from_utf8_lossy(&line).into_owned()),
@@ -534,6 +536,45 @@ mod tests {
             started.elapsed()
         );
         drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_interrupting_the_wait_for_an_answer_doesnt_end_the_call() {
+        use std::os::unix::thread::JoinHandleExt;
+        extern "C" fn ignore(_: libc::c_int) {}
+        // SAFETY: a zeroed sigaction with only a handler set is valid, and
+        // SIGURG is otherwise ignored, so a no-op handler changes nothing else.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            assert_eq!(
+                libc::sigaction(libc::SIGURG, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("herdr.sock");
+        let listener = listen(&socket);
+        std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            reader.read_line(&mut String::new()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            writeln!(&stream, "{STARTED}").unwrap();
+            while reader.read_line(&mut String::new()).unwrap_or(0) > 0 {}
+        });
+        let request = json!({"id": "loopherd", "method": "events.subscribe"});
+        let caller = std::thread::spawn(move || {
+            call(&socket, &request, Duration::from_secs(5)).map(|(line, _)| line)
+        });
+        while !caller.is_finished() {
+            // SAFETY: the thread isn't joined until below, so its id stays valid.
+            unsafe { libc::pthread_kill(caller.as_pthread_t(), libc::SIGURG) };
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let answer = caller.join().unwrap().unwrap();
+        assert_eq!(answer.trim(), STARTED);
     }
 
     #[test]
