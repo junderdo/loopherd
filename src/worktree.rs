@@ -5991,8 +5991,10 @@ mod windows_tests {
         git(&seed, &["add", "."]).unwrap();
         commit(&seed, "asset");
         git(&seed, &["remote", "add", "origin", s(&origin)]).unwrap();
-        git(&seed, &["push", "--quiet", "origin", "main"]).unwrap();
+        // Before the push: `git` runs no pre-push hook, and once origin/main
+        // exists `lfs push` counts its objects as already there.
         git(&seed, &["lfs", "push", "origin", "main"]).unwrap();
+        git(&seed, &["push", "--quiet", "origin", "main"]).unwrap();
         std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
         let main_clone = Command::new("git")
             .args(["clone", "--quiet", s(&origin), s(&repo)])
