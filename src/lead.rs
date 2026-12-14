@@ -405,17 +405,7 @@ mod tests {
         }
 
         fn paths(&self) -> Paths {
-            Paths {
-                env: |_| None,
-                credential_helpers: |_| String::new(),
-                definitions: crate::herd::Paths::definitions_at(&self.root.join("config/herds")),
-                definitions_dir: self.root.join("config/herds"),
-                config: self.root.join("config"),
-                home: PathBuf::from("/home/me"),
-                claude_json: self.root.join("state").join("claude.json"),
-                state: self.root.join("state"),
-                paused: self.root.join("state/paused"),
-            }
+            Paths::configured(&self.root.join("config"), &self.root.join("state"))
         }
 
         fn worktree(&self) -> PathBuf {
