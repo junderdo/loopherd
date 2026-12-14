@@ -36,25 +36,24 @@ fn connect(socket: &Path) -> Result<Stream> {
 fn connect_failed(socket: &Path, e: io::Error) -> anyhow::Error {
     let denied = e.kind() == ErrorKind::PermissionDenied;
     let e = anyhow::Error::new(e).context(format!("connect to herdr at {}", socket.display()));
-    match denied {
-        true => {
+    match (denied, cfg!(windows)) {
+        (true, true) => {
             e.context("herdr refused the connection: run herdr and loopherd at the same elevation")
         }
-        false => e,
+        (true, false) => e.context(format!(
+            "herdr's socket refused the connection: check the permissions on {} and its directory",
+            socket.display()
+        )),
+        (false, _) => e,
     }
 }
 
 /// Sends `request` to herdr at `socket` and reads its first reply line,
-/// waiting up to `timeout`. Returns the line and the connection, now reading
-/// without blocking.
+/// waiting up to `timeout`. Returns the line and the connection.
 pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<(String, Lines)> {
     let method = request["method"].as_str().unwrap_or("the request");
     let mut stream = connect(socket)?;
     writeln!(stream, "{request}").with_context(|| format!("send {method}"))?;
-    #[cfg(unix)]
-    stream
-        .set_nonblocking(true)
-        .context("make the connection nonblocking")?;
     let mut lines = Lines(BufReader::new(Polled(stream)));
     let never = AtomicBool::new(false);
     match lines.next(Some(Instant::now() + timeout), &never) {
@@ -64,14 +63,15 @@ pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<(String
     }
 }
 
-/// How often a read with nothing to read looks again.
+/// How often a read with nothing to read looks again, on Windows.
+#[cfg(windows)]
 const POLL: Duration = Duration::from_millis(25);
 
-/// Reply lines from herdr, read without blocking.
+/// Reply lines from herdr.
 pub struct Lines(BufReader<Polled>);
 
-/// A connection whose reads fail with `WouldBlock` rather than wait. Pipes
-/// have no read timeout, and their nonblocking mode is a legacy one that
+/// A connection whose reads on Windows fail with `WouldBlock` rather than
+/// wait; on Unix they block, bounded by a receive timeout. Pipes have no read timeout, and their nonblocking mode is a legacy one that
 /// fails once a request is written, so on Windows a read first peeks, as
 /// herdr's own client does.
 pub struct Polled(Stream);
@@ -125,9 +125,19 @@ impl Lines {
             if stop.load(Ordering::Relaxed) {
                 return Got::Ended;
             }
+            #[cfg(unix)]
+            {
+                let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+                if left == Some(Duration::ZERO) {
+                    return Got::TimedOut;
+                }
+                if self.0.get_ref().0.set_recv_timeout(left).is_err() {
+                    return Got::Ended;
+                }
+            }
             let room = (MAX_LINE + 1 - line.len()) as u64;
             match self.0.by_ref().take(room).read_until(b'\n', &mut line) {
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
                 Err(_) => return Got::Ended,
                 Ok(_) if line.is_empty() => return Got::Ended,
                 Ok(_) if line.last() != Some(&b'\n') && line.len() > MAX_LINE => return Got::Ended,
@@ -136,8 +146,24 @@ impl Lines {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Got::TimedOut;
             }
+            #[cfg(windows)]
             std::thread::sleep(POLL);
         }
+    }
+
+    /// Ends a blocked read from another thread: on Unix by shutting the
+    /// socket down; on Windows the reader sees `stop` at its next poll.
+    fn closer(&self) -> Result<impl FnOnce() + Send + 'static> {
+        #[cfg(unix)]
+        {
+            let Stream::UdSocket(socket) = &self.0.get_ref().0;
+            let socket = socket.inner().try_clone().context("clone the connection")?;
+            Ok(move || {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            })
+        }
+        #[cfg(windows)]
+        Ok(|| {})
     }
 }
 
@@ -230,6 +256,7 @@ impl Subscriber for SocketSubscriber {
     fn subscribe(&self, subscriptions: &[Subscription], on_push: OnPush) -> Result<Connection> {
         let socket = self.socket.as_ref().context("herdr named no socket")?;
         let mut lines = start(socket, subscriptions)?;
+        let close = lines.closer()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         std::thread::spawn(move || {
@@ -245,7 +272,10 @@ impl Subscriber for SocketSubscriber {
             drop(lines);
             on_push(Pushed::Ended);
         });
-        Ok(Connection::new(move || stop.store(true, Ordering::Relaxed)))
+        Ok(Connection::new(move || {
+            stop.store(true, Ordering::Relaxed);
+            close();
+        }))
     }
 }
 
@@ -417,13 +447,23 @@ mod tests {
     }
 
     #[test]
-    fn an_access_denied_connect_says_to_match_elevation() {
+    fn an_access_denied_connect_says_to_match_elevation_on_windows_else_to_check_permissions() {
+        let socket = Path::new("/run/herdr/herdr.sock");
         let denied = io::Error::from(ErrorKind::PermissionDenied);
-        let e = connect_failed(Path::new("herdr.sock"), denied);
-        assert!(format!("{e:#}").contains("same elevation"), "{e:#}");
+        let e = format!("{:#}", connect_failed(socket, denied));
+        assert_eq!(e.contains("same elevation"), cfg!(windows), "{e}");
+        if cfg!(unix) {
+            assert!(
+                e.contains("check the permissions on /run/herdr/herdr.sock"),
+                "{e}"
+            );
+        }
         let missing = io::Error::from(ErrorKind::NotFound);
-        let e = connect_failed(Path::new("herdr.sock"), missing);
-        assert!(!format!("{e:#}").contains("elevation"), "{e:#}");
+        let e = format!("{:#}", connect_failed(socket, missing));
+        assert!(
+            !e.contains("elevation") && !e.contains("permissions on"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -468,6 +508,32 @@ mod tests {
         saw.recv().unwrap();
         drop(connection);
         assert_eq!(saw.recv_timeout(Duration::from_secs(5)).unwrap(), "closed");
+        assert_eq!(next(&rx), Pushed::Ended);
+    }
+
+    #[test]
+    fn an_event_pushed_after_a_quiet_spell_arrives_and_stopping_still_ends_the_pushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("herdr.sock");
+        let listener = listen(&socket);
+        let (closed, hung_up) = mpsc::channel();
+        std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            reader.read_line(&mut String::new()).unwrap();
+            writeln!(&stream, "{STARTED}").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            writeln!(&stream, r#"{{"data":{{}},"event":"pane.closed"}}"#).unwrap();
+            while reader.read_line(&mut String::new()).unwrap_or(0) > 0 {}
+            let _ = closed.send(());
+        });
+        let (on_push, rx) = pushes();
+        let connection = SocketSubscriber::new(Some(socket))
+            .subscribe(&[Subscription::PaneClosed], on_push)
+            .unwrap();
+        assert_eq!(next(&rx), Pushed::Event);
+        drop(connection);
+        hung_up.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(next(&rx), Pushed::Ended);
     }
 
