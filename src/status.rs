@@ -1851,17 +1851,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         std::fs::create_dir(&herds).unwrap();
         let herd = "repo = \"/r\"\nstalled_after = 5\nafter_merg = \"x\"\n";
         std::fs::write(herds.join("prs.toml"), herd).unwrap();
-        let paths = Paths {
-            env: |_| None,
-            credential_helpers: |_| String::new(),
-            definitions: crate::herd::Paths::definitions_at(&herds),
-            definitions_dir: herds.clone(),
-            config: herds.parent().unwrap().to_path_buf(),
-            home: "/home/me".into(),
-            claude_json: config.path().join("claude.json"),
-            state: config.path().to_path_buf(),
-            paused: config.path().join("paused"),
-        };
+        let paths = Paths::under(config.path());
         let queues = Queues {
             paths: &paths,
             timeout: Duration::from_secs(5),

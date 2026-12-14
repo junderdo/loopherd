@@ -1067,15 +1067,8 @@ mod tests {
         fn paths(&self) -> Paths {
             let config = self.state.path().join("config");
             Paths {
-                env: |_| None,
-                credential_helpers: |_| String::new(),
-                definitions: crate::herd::Paths::definitions_at(&config.join("herds")),
-                definitions_dir: config.join("herds"),
-                config: config.to_path_buf(),
                 home: self.state.path().join("home"),
-                claude_json: config.join("claude.json"),
-                state: config.clone(),
-                paused: config.join("paused"),
+                ..Paths::under(&config)
             }
         }
 

@@ -2095,15 +2095,8 @@ mod tests {
         crate::skill::install(&skill).unwrap();
         let setup = Setup {
             paths: Paths {
-                env: |_| None,
-                credential_helpers: |_| String::new(),
-                definitions: crate::herd::Paths::definitions_at(&dir.path().join("config/herds")),
-                definitions_dir: dir.path().join("config/herds"),
-                config: dir.path().join("config"),
                 home: dir.path().to_path_buf(),
-                claude_json: dir.path().join("state").join("claude.json"),
-                state: dir.path().join("state"),
-                paused: dir.path().join("state/paused"),
+                ..Paths::configured(&dir.path().join("config"), &dir.path().join("state"))
             },
             authority: EmbeddedAuthority::new(
                 &dir.path().join("state"),
@@ -6068,15 +6061,8 @@ mod tests {
 
         fn paths(&self) -> crate::herd::Paths {
             crate::herd::Paths {
-                env: |_| None,
-                credential_helpers: |_| String::new(),
-                definitions: crate::herd::Paths::definitions_at(&self.dir.path().join("herds")),
-                definitions_dir: self.dir.path().join("herds"),
-                config: self.dir.path().to_path_buf(),
                 home: self.dir.path().to_path_buf(),
-                claude_json: self.dir.path().join("claude.json"),
-                state: self.dir.path().to_path_buf(),
-                paused: self.dir.path().join("paused"),
+                ..crate::herd::Paths::under(self.dir.path())
             }
         }
 

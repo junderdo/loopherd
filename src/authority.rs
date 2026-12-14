@@ -2243,8 +2243,8 @@ fn c() {}
         // sandboxed lead is denied.
         ("herd.rs", "from_env"),
         ("herd.rs", "locks_dir"),
-        // A test's `Paths`, under a temp dir.
-        ("herd.rs", "under"),
+        // A test's `Paths`, under temp dirs.
+        ("herd.rs", "configured"),
         // The clones this host's `.claude.json` was told to trust.
         ("trust.rs", "of"),
         ("herd.rs", "locks"),

@@ -273,13 +273,17 @@ fn yes() -> bool {
 /// `$XDG_CONFIG_HOME/loopherd`, else `~/.config/loopherd`; `None` when it
 /// needs `$HOME` and that is unset.
 pub fn config_dir_from_env() -> Option<PathBuf> {
-    Some(
-        match (env_var("LOOPHERD_CONFIG_DIR"), env_var("XDG_CONFIG_HOME")) {
-            (Some(dir), _) => PathBuf::from(dir),
-            (None, Some(xdg)) => PathBuf::from(xdg).join("loopherd"),
-            (None, None) => PathBuf::from(env_var("HOME")?).join(".config/loopherd"),
-        },
-    )
+    config_dir_in(env_var)
+}
+
+fn config_dir_in(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let dir = match (var("LOOPHERD_CONFIG_DIR"), var("XDG_CONFIG_HOME")) {
+        (Some(dir), _) => PathBuf::from(dir),
+        (None, Some(xdg)) => PathBuf::from(xdg).join("loopherd"),
+        (None, None) => PathBuf::from(var("HOME")?).join(".config/loopherd"),
+    };
+    // As a component list, so the sandbox rules get one spelling of each path under it.
+    Some(dir.components().collect())
 }
 
 fn env_var(name: &str) -> Option<std::ffi::OsString> {
@@ -348,11 +352,7 @@ impl Paths {
         Ok(Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
-            // As a component list, so a trailing slash doesn't reach the sandbox rules.
-            config: config_dir_from_env()
-                .context("HOME is not set")?
-                .components()
-                .collect(),
+            config: config_dir_from_env().context("HOME is not set")?,
             definitions_dir: definitions_dir.to_path_buf(),
             definitions: authority.shared_herds(),
             claude_json: crate::credentials::claude_json(&home, &|name| std::env::var_os(name)),
@@ -367,33 +367,35 @@ impl Paths {
 impl Paths {
     /// Herd files, the state, pauses and `.claude.json` under `root`; home is `/home/me`.
     pub fn under(root: &Path) -> Paths {
-        let definitions = crate::authority::EmbeddedAuthority::at(root).shared_herds();
+        Paths::configured(root, root)
+    }
+
+    /// Herd files in `config`'s `herds/`, read as the embedded authority reads
+    /// them; the state, pauses and `.claude.json` under `state`; home is `/home/me`.
+    pub fn configured(config: &Path, state: &Path) -> Paths {
+        let definitions =
+            crate::authority::EmbeddedAuthority::new(state, Some(config)).shared_herds();
         Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
-            config: root.to_path_buf(),
+            config: config.to_path_buf(),
             definitions_dir: definitions.folder().to_path_buf(),
             definitions,
             home: PathBuf::from("/home/me"),
-            claude_json: root.join("claude.json"),
-            state: root.to_path_buf(),
-            paused: crate::pause::dir_in(root),
+            claude_json: state.join("claude.json"),
+            state: state.to_path_buf(),
+            paused: crate::pause::dir_in(state),
         }
     }
 
     /// The herds dir the test store keeps definitions in.
     pub fn herds_dir(&self) -> PathBuf {
-        self.definitions_dir.clone()
+        self.definitions.folder().to_path_buf()
     }
 
     /// loopherd's state dir, holding the ledger.
     pub fn state_dir(&self) -> &Path {
         &self.state
-    }
-
-    /// Herd definitions in a test's herds dir `herds`.
-    pub fn definitions_at(herds: &Path) -> std::sync::Arc<dyn Herds> {
-        std::sync::Arc::new(FileHerds::in_dir(herds))
     }
 
     /// The brief locks in the state dir, as the embedded authority keeps them.
@@ -1787,6 +1789,43 @@ mod tests {
     }
     use crate::ledger::MemLedger;
 
+    #[test]
+    fn a_configured_paths_herds_dir_is_where_its_definitions_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::configured(&dir.path().join("config"), &dir.path().join("state"));
+        fs::create_dir_all(paths.herds_dir()).unwrap();
+        fs::write(paths.herds_dir().join("h.toml"), "repo = \"/r\"\n").unwrap();
+
+        assert_eq!(paths.herds_dir(), dir.path().join("config/herds"));
+        assert_eq!(paths.definitions_dir, paths.herds_dir());
+        assert_eq!(paths.definitions.names().unwrap(), ["h"]);
+    }
+
+    #[test]
+    fn the_config_dir_drops_doubled_slashes_dot_steps_and_a_trailing_slash() {
+        let config = |dir: &'static str| {
+            config_dir_in(move |name| (name == "LOOPHERD_CONFIG_DIR").then(|| dir.into()))
+                .map(PathBuf::into_os_string)
+        };
+
+        assert_eq!(config("/x//y/"), Some("/x/y".into()));
+        assert_eq!(config("/x/./y"), Some("/x/y".into()));
+    }
+
+    #[test]
+    fn the_herd_definitions_sit_in_the_normalized_config_dir() {
+        let authority = crate::authority::EmbeddedAuthority::new(
+            Path::new("/s"),
+            config_dir_in(|name| (name == "LOOPHERD_CONFIG_DIR").then(|| "/x//./y".into()))
+                .as_deref(),
+        );
+
+        assert_eq!(
+            authority.local_paths().definitions.map(Path::as_os_str),
+            Some(std::ffi::OsStr::new("/x/y/herds"))
+        );
+    }
+
     const PR_HERD: &str = r#"
 repo = "/src/repo"
 args = ["--permission-mode", "auto"]
@@ -1813,17 +1852,7 @@ args = ["--model", "opus"]
         }
 
         fn paths(&self) -> Paths {
-            Paths {
-                env: |_| None,
-                credential_helpers: |_| String::new(),
-                definitions: crate::herd::Paths::definitions_at(&self.dir.path().join("herds")),
-                definitions_dir: self.dir.path().join("herds"),
-                config: self.dir.path().to_path_buf(),
-                home: PathBuf::from("/home/me"),
-                claude_json: self.dir.path().join("claude.json"),
-                state: self.dir.path().to_path_buf(),
-                paused: self.dir.path().join("paused"),
-            }
+            Paths::under(self.dir.path())
         }
 
         fn path(&self) -> &Path {
@@ -3600,12 +3629,7 @@ args = ["--model", "opus"]
         let config = Config::with(&[]);
         fs::write(config.path().join("herds/notes.md"), "").unwrap();
         fs::write(config.path().join("herds/.draft.toml"), "repo = ").unwrap();
-        let missing = Paths {
-            definitions: Paths::definitions_at(&config.path().join("nope/herds")),
-            definitions_dir: config.path().join("nope/herds"),
-            config: config.path().join("nope"),
-            ..config.paths()
-        };
+        let missing = Paths::configured(&config.path().join("nope"), config.path());
         for paths in [config.paths(), missing] {
             let (report, code) = herds(&paths, &config.settings()).unwrap();
             assert_eq!(
