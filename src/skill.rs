@@ -1657,3 +1657,37 @@ mod windows_tests {
         assert!(!dir.path().join(".agents/skills/loopherd/SKILL.md").exists());
     }
 }
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn an_install_waits_while_another_holds_the_skill_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::Linked {
+            real: dir.path().join(".agents/skills"),
+            link: dir.path().join(".claude/skills"),
+        };
+        let path = dir.path().join(".claude/.loopherd-skill.lock");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let held = crate::lock::Lock::try_take(crate::lock::open(&path).unwrap())
+            .unwrap()
+            .expect("nothing else holds the lock");
+
+        std::thread::scope(|s| {
+            let run = s.spawn(|| install(&layout));
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!run.is_finished(), "install ran past a held lock");
+            assert!(!dir.path().join(".agents/skills/loopherd").exists());
+
+            drop(held);
+            assert!(run.join().unwrap().unwrap().link);
+        });
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".claude/skills/loopherd/SKILL.md")).unwrap(),
+            SKILL
+        );
+    }
+}

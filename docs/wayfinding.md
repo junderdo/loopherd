@@ -261,6 +261,8 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D252](decisions/D252.md) | Amends D248. herdr's socket API runs over one `interprocess` helper with polled reads (a peek first on Windows), no read timeout; the socket is herdr's report, else on Windows resolved in herdr's order; access denied names elevation; Windows CI smoke-tests a real herdr (LH-952). |
 | [D253](decisions/D253.md) | Amends D122. `scripts/install` run from a linked worktree records the main checkout (git common dir's parent), and from a member clone its `loopherd.checkout` when that is a checkout with the same origin, else the clone with a warning; `commit` stays the tree's `HEAD`, which D185's comparison already handles; one line names the recorded checkout when it differs (LH-520). |
 | [D254](decisions/D254.md) | Amends D248. A PR touching only `*.md` files runs the Linux CI leg and skips the Windows leg and live smoke, decided by a first job diffing the merge commit against its base; a push to `main` runs both; the skipped check reads `SKIPPED`, which the lead counts as passing (LH-982). |
+| [D255](decisions/D255.md) | Amends D157. `herd upgrade` backup names write the stamp's `:` as `-` on every platform, so Windows can write them; older `:` backups are left as they are (LH-977). |
+| [D256](decisions/D256.md) | Extends D242 to linked worktrees. Every pinned git call pins submodule recursion off; a linked worktree holding a populated gitlink or `modules` dir is left by catch-up, kept by removal and clearing, refused on detached reuse; a planted `commondir` or `config.worktree` was already ignored or refused (LH-926). |
 
 ## Emerging model
 

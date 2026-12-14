@@ -560,7 +560,7 @@ fn write_fakes(bin: &Path) {
         format!(
             "#!/bin/sh\n\
              case \"$*\" in\n\
-             *ls-remote*|*fetch*|*push*) {log}; echo 'fatal: offline' >&2; exit 128 ;;\n\
+             *\" ls-remote \"*|*\" fetch \"*|*\" push \"*) {log}; echo 'fatal: offline' >&2; exit 128 ;;\n\
              esac\n\
              exec {real_git} \"$@\"\n"
         ),
