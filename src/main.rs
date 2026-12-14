@@ -876,7 +876,7 @@ fn main() -> ExitCode {
             .exit();
     };
     if let Some(name) = lead_only(&command)
-        && let Err(e) = platform::refuse_lead_on_windows(&format!("loopherd {name}"))
+        && let Err(e) = platform::refuse_lead_on_windows(name)
     {
         eprintln!("loopherd {name}: {e:#}");
         return ExitCode::FAILURE;
