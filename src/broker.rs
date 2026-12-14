@@ -3002,8 +3002,8 @@ fn read_record(lock: &Path) -> Option<String> {
 }
 
 /// Reads until two reads agree on whole lines. Past [`RECORD_SETTLES_WITHIN`]
-/// two agreeing reads suffice, whole or not, and it reads a millisecond apart;
-/// past [`RECORD_GIVEN_UP`] the last read does, unchecked.
+/// two agreeing back-to-back reads suffice, whole or not, with a millisecond
+/// between pairs; past [`RECORD_GIVEN_UP`] the last read does, unchecked.
 fn read_until_settled(mut read: impl FnMut() -> Option<String>) -> Option<String> {
     let started = Instant::now();
     let mut text = read()?;
@@ -3016,10 +3016,12 @@ fn read_until_settled(mut read: impl FnMut() -> Option<String>) -> Option<String
         if (agree && (whole || waited >= RECORD_SETTLES_WITHIN)) || waited >= RECORD_GIVEN_UP {
             return Some(again);
         }
-        if waited >= RECORD_SETTLES_WITHIN {
+        text = if waited >= RECORD_SETTLES_WITHIN {
             std::thread::sleep(Duration::from_millis(1));
-        }
-        text = again;
+            read()?
+        } else {
+            again
+        };
     }
 }
 
@@ -6085,6 +6087,16 @@ mod tests {
         });
         let ledger = world.ledger();
         let mailboxes = world.paths.state_dir().join("reports");
+        let vanished = || -> Vec<String> {
+            let (entries, _) = Mailboxes::at(&mailboxes).history("lead-h").unwrap();
+            entries
+                .into_iter()
+                .filter_map(|e| match e.body {
+                    Body::Note { text } if text.contains("vanished") => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
         std::thread::scope(|scope| {
             let serving = scope.spawn(|| {
                 serve(
@@ -6102,22 +6114,22 @@ mod tests {
             let client = world.client();
 
             for n in 0..4 {
-                moved.store(n >= 2, Ordering::SeqCst);
+                if n == 2 {
+                    while vanished().is_empty() {
+                        std::thread::sleep(POLL);
+                    }
+                    moved.store(true, Ordering::SeqCst);
+                }
                 assert_eq!(client.call(&tell("lh-1", &format!("hi {n}"))).unwrap().2, 0);
-                std::thread::sleep(POLL * 5);
+            }
+            while vanished().len() < 2 {
+                std::thread::sleep(POLL);
             }
 
             world.retire("lead-h");
             assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
         });
-        let (entries, _) = Mailboxes::at(&mailboxes).history("lead-h").unwrap();
-        let vanished: Vec<_> = entries
-            .iter()
-            .filter_map(|e| match &e.body {
-                Body::Note { text } if text.contains("vanished") => Some(text),
-                _ => None,
-            })
-            .collect();
+        let vanished = vanished();
         assert_eq!(vanished.len(), 2, "{vanished:?}");
         assert!(vanished[1].contains("loopherd-2"), "{vanished:?}");
     }
@@ -7575,17 +7587,45 @@ mod tests {
         );
     }
 
-    /// One whole `failed` line, then blank padding, then at most the tail of
-    /// the old line, as a read caught mid-copy while the record shrinks shows.
+    #[test]
+    fn a_reader_held_up_past_the_settle_bound_compares_back_to_back_reads() {
+        let reads = std::cell::RefCell::new(vec![]);
+        let changed = std::cell::Cell::new((0, Instant::now()));
+        // A writer that rewrites the record whenever the reader pauses.
+        let read = || {
+            if reads.borrow().len() == 1 {
+                std::thread::sleep(RECORD_SETTLES_WITHIN + Duration::from_millis(10));
+            }
+            let (mut version, last) = changed.get();
+            if last.elapsed() >= Duration::from_micros(500) {
+                version += 1;
+            }
+            changed.set((version, Instant::now()));
+            let text = format!("30\nfailed 1 {version}");
+            reads.borrow_mut().push(text.clone());
+            Some(text)
+        };
+
+        let settled = read_until_settled(read);
+
+        let reads = reads.into_inner();
+        assert_eq!(settled.as_ref(), reads.last());
+        assert_eq!(reads[reads.len() - 2], reads[reads.len() - 1], "{reads:?}");
+    }
+
+    /// One whole `failed` line, then what a read caught mid-copy while the
+    /// record shrinks shows: blank padding and the old line's tail, filling
+    /// the record out to the old line's length.
     fn whole_up_to_a_fragment(text: &str, failed: &std::collections::HashSet<String>) -> bool {
         text.strip_prefix("30\nmarks\nfile 1 2\n")
             .and_then(|rest| rest.split_once('\n'))
             .is_some_and(|(line, rest)| {
                 let tail = rest.trim_start_matches('\n');
                 failed.contains(line)
-                    && (tail.is_empty()
-                        || tail.strip_suffix('\n').is_some_and(|tail| {
-                            !tail.contains('\n') && failed.iter().any(|old| old.ends_with(tail))
+                    && (rest.is_empty()
+                        || failed.iter().any(|old| {
+                            line.len() + rest.len() == old.len()
+                                && format!("{old}\n").ends_with(tail)
                         }))
             })
     }
@@ -7601,10 +7641,18 @@ mod tests {
         let read = |rest: &str| format!("30\nmarks\nfile 1 2\n{FAILED}1 2\n{rest}");
 
         assert!(whole_up_to_a_fragment(&read(""), &failed));
-        assert!(whole_up_to_a_fragment(&read("\n\n"), &failed));
-        assert!(whole_up_to_a_fragment(&read("\n\n073709551614\n"), &failed));
+        assert!(whole_up_to_a_fragment(&read(&"\n".repeat(19)), &failed));
+        assert!(whole_up_to_a_fragment(
+            &read("\n\n\n\n\n\n073709551614\n"),
+            &failed
+        ));
         assert!(whole_up_to_a_fragment(
             &read("446744073709551614\n"),
+            &failed
+        ));
+        assert!(!whole_up_to_a_fragment(&read("\n\n"), &failed));
+        assert!(!whole_up_to_a_fragment(
+            &read("\n\n073709551614\n"),
             &failed
         ));
         assert!(!whole_up_to_a_fragment(&read("\n0737"), &failed));
