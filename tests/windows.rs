@@ -69,6 +69,7 @@ fn on_windows(profile: &Path, args: &[&str]) -> Output {
         .env("USERPROFILE", profile)
         .env("APPDATA", profile.join("AppData/Roaming"))
         .env("LOCALAPPDATA", profile.join("AppData/Local"))
+        .env("PATH", path_with_loopherd())
         .env_remove("HOME")
         .env_remove("LOOPHERD_CONFIG_DIR")
         .env_remove("XDG_CONFIG_HOME")
@@ -78,6 +79,15 @@ fn on_windows(profile: &Path, args: &[&str]) -> Output {
         .stdin(Stdio::null())
         .output()
         .unwrap()
+}
+
+/// PATH with the binary under test's folder first, as an install leaves it.
+fn path_with_loopherd() -> std::ffi::OsString {
+    let exe = Path::new(env!("CARGO_BIN_EXE_loopherd"));
+    let rest = std::env::var_os("PATH").unwrap_or_default();
+    let dirs =
+        std::iter::once(exe.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&rest));
+    std::env::join_paths(dirs).unwrap()
 }
 
 fn succeeded(out: &Output) -> bool {
@@ -135,6 +145,7 @@ fn doctor_runs_and_states_there_is_no_sandbox() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(stdout.contains("ok hook binary: hooks call "), "{stdout}");
     assert!(
         stdout.contains(
             "info sandbox: no Claude Code sandbox on native Windows; members run with your \

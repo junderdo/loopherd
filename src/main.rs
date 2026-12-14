@@ -3014,7 +3014,7 @@ fn doctor_install(
 /// The `name` a shell would run: the first executable file of that name on PATH.
 fn on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(name))
+        .map(|dir| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
         .find(|path| {
             path.metadata()
                 .is_ok_and(|m| m.is_file() && platform::executable(&m))
