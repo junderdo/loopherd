@@ -119,7 +119,6 @@ fn a_flat_mailbox_left_by_an_older_release_is_read_before_the_new_reports() {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "install-hook can't link the skill on Windows yet")]
 fn reports_and_watch_label_each_time_utc_and_keep_an_uncut_time_as_stored() {
     let state = tempfile::tempdir().unwrap();
     write_ledger(state.path());
@@ -228,7 +227,6 @@ fn a_bad_line_warns_on_stderr_and_does_not_jam_the_mailbox() {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "install-hook can't link the skill on Windows yet")]
 fn watch_wakes_on_an_unread_report_and_times_out_silently_once_read() {
     let state = tempfile::tempdir().unwrap();
     write_ledger(state.path());
@@ -247,7 +245,6 @@ fn watch_wakes_on_an_unread_report_and_times_out_silently_once_read() {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "install-hook can't link the skill on Windows yet")]
 fn a_handoff_report_wakes_watch_with_a_handoff_line() {
     let state = tempfile::tempdir().unwrap();
     write_ledger(state.path());
@@ -272,7 +269,6 @@ fn a_handoff_report_wakes_watch_with_a_handoff_line() {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "install-hook can't link the skill on Windows yet")]
 fn watch_warns_about_a_herd_with_no_herd_file() {
     let state = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();

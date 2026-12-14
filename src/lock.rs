@@ -69,7 +69,7 @@ impl Lock {
     pub fn wait_keeping_contents(file: File, path: &Path, bound: Duration) -> io::Result<Lock> {
         let beside = holder_beside(path);
         let lock = poll(file, bound, |_| named(live_holder(&beside)))?;
-        if let Ok(record) = open_beside(&beside, &lock.0) {
+        if let Ok(record) = open_beside(&beside, path) {
             write_record(&record);
         }
         Ok(lock)
@@ -90,19 +90,13 @@ impl Lock {
     }
 }
 
-/// Opens `beside` as [`open`] does, made with `like`'s mode on Unix, so a
-/// record beside an owner-only file is owner-only too.
-fn open_beside(beside: &Path, like: &File) -> io::Result<File> {
+/// Opens `beside` as [`open`] does, made with `like`'s mode, so a record
+/// beside an owner-only file is owner-only too.
+fn open_beside(beside: &Path, like: &Path) -> io::Result<File> {
+    let mode = crate::platform::mode_of(like)?;
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(like.metadata()?.permissions().mode() & 0o777);
-    }
-    #[cfg(windows)]
-    let _ = like;
-    options.open(beside)
+    crate::platform::open_with_mode(&mut options, beside, mode)
 }
 
 /// Where a file locked with its data kept records its holder.

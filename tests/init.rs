@@ -8371,6 +8371,26 @@ fn the_grill_prompt_claims_waits_grills_records_hands_in_and_focuses_the_shepher
 }
 
 #[test]
+fn the_grill_prompt_reports_its_handed_in_pr_as_its_one_loopherd_command() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+
+    let prompt = grill_prompt(&fixture);
+
+    assert_has(
+        &prompt,
+        &[
+            "Run no `loopherd` command but the one\n`report` under Outcome",
+            "loopherd report --kind done \"<PR link and one-line summary>\"",
+        ],
+    );
+    assert!(!prompt.contains("Run no `loopherd report`"), "{prompt}");
+    let hand_in = prompt.find("gh pr create").unwrap();
+    let report = prompt.find("loopherd report --kind done").unwrap();
+    assert!(hand_in < report, "{prompt}");
+}
+
+#[test]
 fn the_grill_fallback_is_at_most_four_lines() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
@@ -9405,6 +9425,23 @@ fn with_grill_batch_another_tracker_leaves_routing_and_done_to_fill_in() {
             "batch-grilling task {number}",
             "`Batch grill #{number}, round <k>`",
             "(fill in)",
+        ],
+    );
+}
+
+#[test]
+fn the_lead_merges_a_grills_reported_pr_without_a_reviewer_or_asks_with_merge_off() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+
+    let lead = fs::read_to_string(fixture.herds().join("widgets-lead.md")).unwrap();
+
+    assert_has(
+        &lead,
+        &[
+            "On a grill's `done`, start no reviewer",
+            "Send a failing check or a conflict back to the grill with\n`loopherd tell`",
+            "With merge off, relay it as a merge question.",
         ],
     );
 }

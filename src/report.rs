@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::lock::Lock;
-use crate::platform::with_mode;
+use crate::platform::open_with_mode;
 use crate::usage::Usage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -359,7 +359,7 @@ impl Marks<'_> {
         let path = self.path(member, kind);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        match with_mode(&mut options, MARK_MODE)?.open(&path) {
+        match open_with_mode(&mut options, &path, MARK_MODE) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
@@ -487,11 +487,11 @@ impl Marks<'_> {
     pub fn add_lines(&self, member: &str, kind: &str, lines: &[String]) -> Result<usize> {
         self.create_dir()?;
         let path = self.path(member, kind);
-        let file = with_mode(
+        let file = open_with_mode(
             OpenOptions::new().create(true).read(true).append(true),
+            &path,
             MARK_MODE,
-        )?
-        .open(&path)
+        )
         .with_context(|| format!("open {}", path.display()))?;
         let mut held = Lock::wait_keeping_contents(file, &path, crate::lock::BRIEF)
             .with_context(|| format!("lock {}", path.display()))?;
@@ -594,10 +594,12 @@ fn read_regular(path: &Path) -> Result<Option<String>> {
 fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    let file = options
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
+    let file = open_with_mode(
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
+        path,
+        MARK_MODE,
+    )
+    .with_context(|| format!("open {}", path.display()))?;
     let plain = file
         .metadata()
         .map(|meta| meta.is_file())
@@ -860,6 +862,16 @@ pub struct Read {
     pub warnings: Vec<String>,
     /// The entries behind `lines`, each with its member's name.
     pub entries: Vec<(String, Entry)>,
+}
+
+impl Read {
+    /// Keeps only the entries `keep` passes, and their lines.
+    pub fn retain(&mut self, keep: impl Fn(&str, &Entry) -> bool) {
+        self.entries.retain(|(name, entry)| keep(name, entry));
+        self.lines = (self.entries.iter())
+            .flat_map(|(name, entry)| render(name, entry))
+            .collect();
+    }
 }
 
 pub struct Filter<'a> {

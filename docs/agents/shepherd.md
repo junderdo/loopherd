@@ -183,6 +183,24 @@ A grill runs in one of two modes (D132), picked by the human with the
   Never restart it without the human's answer on the card. `loopherd stats`
   doesn't compare the two modes (D132).
 
+### Getting its PR merged
+
+Once the grill opens its PR, it reports it, and the herd's watch prints
+`grill-<n> done … <PR URL>` (D250). The human approved the decision and
+cards in the grill, so nobody reviews it again:
+
+- **Led herd, `[lead] merge = true`**: the lead checks CI and
+  mergeability, merges with `--squash`, and `tell`s the grill about a
+  failing check or a conflict. Nothing reaches you until its close-out note.
+- **Led herd, merge off**: the lead relays the PR as a `question`.
+- **Unled herd**: your watch prints the `done` itself.
+
+On either of the last two, give the human the PR link and ask them to
+merge it. When it reads failing or conflicting, tell the grill instead:
+`loopherd tell grill-<n> "PR <n>: <the failing check or conflict>"`.
+
+### After the merge
+
 After its PR merges, the herd's watch prints `grill-<n> merged`. The grill
 moves the card to Done, runs `scripts/trello unblock` and sends you
 `LH-<n> merged and closed out: …`, but only if it notices the merge first.
@@ -201,7 +219,8 @@ the human carry two edits from
 [examples/loopherd-cards-lead.md](../examples/loopherd-cards-lead.md) into
 that copy by hand (a copy-over drops their local edits): the "After-merge
 steps" paragraph, and item 3's `On <member> merged` sentence, which now
-points at it. A restart re-renders the prompt file, so then have the lead
+points at it. Once D250 lands, carry in its grill paragraph, just above
+"Start now", the same way. A restart re-renders the prompt file, so then have the lead
 restart onto it:
 
 ```bash
