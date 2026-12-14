@@ -27,7 +27,8 @@ yes, whatever your merge switch.
 An attended `grill-<n>` reports `done` with its PR once it opens it
 (D250). The human approved its decision and cards in the grill, so start no
 reviewer and run no gate. With merge on, check that CI passes and the PR is
-mergeable (`gh pr view <n> --json mergeable,statusCheckRollup`), merge it
+mergeable (`gh pr view <n> --json mergeable,statusCheckRollup`); a
+`SKIPPED` check passes, as the Windows leg is on a docs-only PR. Merge it
 with `--squash` as you would a worker's, then run the after-merge steps
 below. Send a failing check or a conflict back to the grill with `loopherd
 tell`, as for a worker, but only after its `done`: a tell replaces what the
