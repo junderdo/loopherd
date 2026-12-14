@@ -541,7 +541,9 @@ model isn't in the table, have the human set its `context_windows.<model>`. When
    `loopherd restart --self` in this turn. When it arms, tell the human in your last
    message, above the lines above: you restart yourself in this pane in the
    minutes its output names (`[shepherd] self_restart_quiet`, 1 to 25,
-   default 5), and any prompt here stops that. Then end your turn. A detached
+   default 5), and any prompt here stops that. A sleep or other pause of over
+   30 seconds in the waiter's checks restarts those minutes, so a long window
+   may run past the 30-minute give-up. Then end your turn. A detached
    waiter sends `/clear` and `go` once your turn has ended, herdr shows the
    pane idle, its input box is empty and the human sent nothing here for
    those minutes. When it refuses, give the human its reason with the lines
