@@ -1,6 +1,8 @@
 //! `scripts/install`'s optional agent types (D26): `--with-agents`, the
 //! question on a terminal, and the per-file hash rules.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::{copied, executable};

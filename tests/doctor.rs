@@ -1,6 +1,8 @@
 //! `loopherd doctor` through the binary, with a stub `herdr` on PATH and the
 //! binary under test installed on PATH by a symlink.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

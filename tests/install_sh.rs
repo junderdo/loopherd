@@ -1,6 +1,8 @@
 //! `scripts/install.sh`, the one-line installer, run against a fake release
 //! directory through `LOOPHERD_RELEASE_BASE`.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

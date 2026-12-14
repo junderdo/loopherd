@@ -1768,7 +1768,7 @@ fn validate(template: &TemplateFile) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};

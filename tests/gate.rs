@@ -1,6 +1,8 @@
 //! `loopherd gate` through a real broker process, whose own environment its
 //! gate commands must not inherit.
 
+#![cfg(unix)]
+
 mod brokers;
 mod fakes;
 

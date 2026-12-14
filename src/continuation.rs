@@ -327,6 +327,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_session_naming_a_path_has_no_transcript() {
         let c = Claude::new();
         c.transcript("a", None);

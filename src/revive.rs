@@ -1285,7 +1285,7 @@ fn shell_pane(
     Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs::{self, File};
 
@@ -2428,6 +2428,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn reuses_a_shell_pane_whose_cwd_is_a_symlink_to_the_entrys_dir() {
         let cwd = tempfile::tempdir().unwrap();
         let links = tempfile::tempdir().unwrap();
@@ -4637,6 +4638,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_socket_recorded_through_a_symlinked_dir_is_the_same_server() {
         let cwd = tempfile::tempdir().unwrap();
         let dirs = tempfile::tempdir().unwrap();

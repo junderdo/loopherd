@@ -511,13 +511,14 @@ pub mod fake {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
 
     use super::*;
 
+    #[cfg(unix)]
     fn output(code: i32, stdout: &str, stderr: &str) -> Output {
         Output {
             status: ExitStatus::from_raw(code << 8),

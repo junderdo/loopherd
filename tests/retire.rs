@@ -1,6 +1,8 @@
 //! `loopherd retire` without `--close`, through the binary.
 //! Without a stub `herdr` on PATH, herdr can't be reached and no member is at work.
 
+#![cfg(unix)]
+
 mod brokers;
 mod fakes;
 

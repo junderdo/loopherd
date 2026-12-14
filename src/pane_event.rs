@@ -443,7 +443,7 @@ pub fn record_gone_after(
         })
     })
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::cell::Cell;
     use std::fs;

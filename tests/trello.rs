@@ -2,6 +2,8 @@
 //! board and logs every write, so no test reaches the real Trello API. The
 //! board carries a stale duplicate `blocked` label ahead of the one cards use.
 
+#![cfg(unix)]
+
 mod fakes;
 
 use fakes::executable;

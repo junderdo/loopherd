@@ -1023,7 +1023,7 @@ fn state_dir_from_env() -> Result<PathBuf> {
     Ok(state.join("loopherd"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
@@ -1296,6 +1296,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_held_mark_refuses_a_link_planted_at_the_mark_or_its_lock() {
         for planted in [
             ".pane-label-p0",
@@ -1549,7 +1550,7 @@ mod tests {
         );
     }
 
-    /// `text`'s lines outside its `#[cfg(test)]` items, each with its
+    /// `text`'s lines outside its `#[cfg(test)]` and `#[cfg(all(test, unix))]` items, each with its
     /// attributes and comments. An item ends on its first line if that ends
     /// in `;`, `}` or `,` (a field, variant or arm), or else at the first line
     /// at its indent that opens with a closing bracket and ends in one of
@@ -1566,7 +1567,9 @@ mod tests {
             let code = comments.strip(line);
             let ends_item = code.trim_end().ends_with(['}', ';', ',']);
             match &skip {
-                Skip::No if line.trim() == "#[cfg(test)]" => skip = Skip::Attributes,
+                Skip::No if matches!(line.trim(), "#[cfg(test)]" | "#[cfg(all(test, unix))]") => {
+                    skip = Skip::Attributes
+                }
                 Skip::No => return true,
                 Skip::Attributes
                     if code.trim().is_empty() || code.trim_start().starts_with("#[") => {}
@@ -1590,7 +1593,7 @@ mod tests {
 
     #[test]
     fn production_lines_skip_each_cfg_test_item() {
-        let text = "fn a() {}\n#[cfg(test)]\nuse x::Y; // fakes\n#[cfg(test)]\n#[derive(Default)]\nstruct S {\n    f: u8,\n}\nfn b() {}\n#[cfg(test)]\nfn route(\n    x: u8,\n) {\n    x;\n}\n#[cfg(test)]\nmod key_tests {\n    mod inner {\n    }\n}\nfn c() {}\n#[cfg(test)]\nfn fake() {}\n#[cfg(test)]\nconst ALL: [&str; 1] = [\n    \"a\",\n];\n#[cfg(test)]\nuse x::{\n    A,\n};\n#[cfg(test)]\nstruct H(\n    u8,\n);\nfn d() {}\n#[cfg(test)]\n\nfn spaced() {\n}\nfn e() {}\n#[cfg(test)]\n/* a stand-in */\nfn commented() {\n}\nfn f() {}\n#[cfg(test)]\nconst URL: &str = \"http://x\";\nfn g() {}\n#[cfg(test)]\n/* a stand-in */ fn inline() {}\nfn h() {}\nfn i() {\n    #[cfg(test)]\n    *X.lock() = 1;\n    y();\n}\n";
+        let text = "fn a() {}\n#[cfg(test)]\nuse x::Y; // fakes\n#[cfg(test)]\n#[derive(Default)]\nstruct S {\n    f: u8,\n}\nfn b() {}\n#[cfg(test)]\nfn route(\n    x: u8,\n) {\n    x;\n}\n#[cfg(test)]\nmod key_tests {\n    mod inner {\n    }\n}\nfn c() {}\n#[cfg(test)]\nfn fake() {}\n#[cfg(test)]\nconst ALL: [&str; 1] = [\n    \"a\",\n];\n#[cfg(test)]\nuse x::{\n    A,\n};\n#[cfg(test)]\nstruct H(\n    u8,\n);\nfn d() {}\n#[cfg(test)]\n\nfn spaced() {\n}\nfn e() {}\n#[cfg(test)]\n/* a stand-in */\nfn commented() {\n}\nfn f() {}\n#[cfg(test)]\nconst URL: &str = \"http://x\";\nfn g() {}\n#[cfg(test)]\n/* a stand-in */ fn inline() {}\nfn h() {}\nfn i() {\n    #[cfg(test)]\n    *X.lock() = 1;\n    y();\n}\n#[cfg(all(test, unix))]\nmod unix_tests {\n    fn t() {}\n}\nfn j() {}\n";
 
         assert_eq!(
             production_lines(text).collect::<Vec<_>>(),
@@ -1606,6 +1609,7 @@ mod tests {
                 "fn i() {",
                 "    y();",
                 "}",
+                "fn j() {}",
             ]
         );
     }

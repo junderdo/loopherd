@@ -3,12 +3,13 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
+
+use crate::platform;
 
 struct Hook {
     event: &'static str,
@@ -308,14 +309,11 @@ pub(crate) fn back_up(settings: &Path, bytes: &[u8], now: SystemTime) -> Result<
     name.push(format!(".{}.bak", humantime::format_rfc3339_nanos(now)));
     let backup = settings.with_file_name(name);
     // Settings can hold API keys in `env`; the copy keeps the original's mode.
-    let mode = fs::metadata(settings)?.permissions().mode();
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
+    let mode = platform::mode_of(&fs::metadata(settings)?)?;
+    let mut file = platform::with_mode(fs::OpenOptions::new().write(true).create_new(true), mode)?
         .open(&backup)
         .with_context(|| format!("back up to {}", backup.display()))?;
-    fs::set_permissions(&backup, fs::Permissions::from_mode(mode))?;
+    platform::set_mode(&backup, mode)?;
     file.write_all(bytes)
         .with_context(|| format!("back up to {}", backup.display()))?;
     Ok(backup)
@@ -345,15 +343,15 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     name.push(format!(".{}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
     // Mode set before any byte lands, so a private file is never briefly readable.
-    let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode());
+    let mode = match fs::metadata(path) {
+        Ok(meta) => platform::mode_of(&meta)?,
+        Err(_) => 0o644,
+    };
     let _ = fs::remove_file(&tmp);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
+    let mut file = platform::with_mode(fs::OpenOptions::new().write(true).create_new(true), mode)?
         .open(&tmp)
         .with_context(|| format!("create {}", tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    platform::set_mode(&tmp, mode)?;
     file.write_all(bytes)
         .with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
@@ -485,8 +483,9 @@ fn unquote(quoted: &str) -> Option<String> {
     rest.is_empty().then_some(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     use super::*;

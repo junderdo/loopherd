@@ -155,7 +155,7 @@ fn ends_torn(file: &mut File) -> Result<bool> {
     Ok(last[0] != b'\n')
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

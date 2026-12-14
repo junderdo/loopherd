@@ -305,7 +305,7 @@ fn hold(mailboxes: &Mailboxes, pane: &str) -> Result<Held> {
     mailboxes.marks().hold("", &kind(pane), LOCK_TIMEOUT)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use std::fs;
     use std::os::unix::fs::OpenOptionsExt;

@@ -1,5 +1,7 @@
 //! `loopherd restart --self` through the binary.
 
+#![cfg(unix)]
+
 mod brokers;
 
 use brokers::{Broker, held};
