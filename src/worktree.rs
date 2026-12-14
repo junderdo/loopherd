@@ -5968,6 +5968,26 @@ mod windows_tests {
         assert_eq!(std::fs::read_dir(wt.parent().unwrap()).unwrap().count(), 0);
     }
 
+    /// sha256 of the asset the LFS test stores, `a large asset\n`.
+    const ASSET_OID: &str = "7542321c4048ee487cb90ff3a97cdbe5037fe1261a52951bb1cc4e01c0460620";
+
+    /// git-lfs's last log and the files under origin's LFS store, for a failed run.
+    fn lfs_diagnostics(repo: &Path, origin: &Path) -> String {
+        let log = git(repo, &["lfs", "logs", "last"]).unwrap_or_else(|e| format!("{e:#}"));
+        let mut stored = Vec::new();
+        let mut dirs = vec![origin.join("lfs")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    dirs.push(entry.path());
+                } else {
+                    stored.push(entry.path().display().to_string());
+                }
+            }
+        }
+        format!("origin's lfs store: {stored:?}\ngit lfs logs last:\n{log}")
+    }
+
     #[test]
     fn in_an_lfs_repo_a_second_clone_downloads_nothing_the_first_fetched() {
         let root = tempfile::tempdir().unwrap();
@@ -5991,10 +6011,12 @@ mod windows_tests {
         git(&seed, &["add", "."]).unwrap();
         commit(&seed, "asset");
         git(&seed, &["remote", "add", "origin", s(&origin)]).unwrap();
-        // Before the push: `git` runs no pre-push hook, and once origin/main
-        // exists `lfs push` counts its objects as already there.
-        git(&seed, &["lfs", "push", "origin", "main"]).unwrap();
         git(&seed, &["push", "--quiet", "origin", "main"]).unwrap();
+        // Where git-lfs reads a local origin's objects; set by hand, since
+        // `git` runs no pre-push hook to upload it.
+        let stored = origin.join("lfs/objects/75/42").join(ASSET_OID);
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "a large asset\n").unwrap();
         std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
         let main_clone = Command::new("git")
             .args(["clone", "--quiet", s(&origin), s(&repo)])
@@ -6002,7 +6024,8 @@ mod windows_tests {
             .status()
             .unwrap();
         assert!(main_clone.success());
-        let first = ensure_worktree(&repo, "feat/first").unwrap();
+        let first = ensure_worktree(&repo, "feat/first")
+            .unwrap_or_else(|e| panic!("{e:#}\n{}", lfs_diagnostics(&repo, &origin)));
         assert_eq!(
             std::fs::read_to_string(first.join("asset.bin")).unwrap(),
             "a large asset\n"
