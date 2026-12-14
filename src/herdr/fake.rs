@@ -287,8 +287,8 @@ pub struct FakeHerdr {
     pub fail_wait: bool,
     pub fail_visible_text: bool,
     pub fail_shell_pid: bool,
-    /// `shell_pid` fails for this one pane after answering it once.
-    pub fail_shell_pid_of: Option<String>,
+    /// `shell_pid` fails for this one pane after answering it this many times.
+    pub fail_shell_pid_of: Option<(String, u32)>,
     /// After `start_claude`, this many `agent` calls answer without the
     /// session, as herdr does before it has read it; a ready start's reply too.
     pub session_after_gets: u32,
@@ -910,11 +910,14 @@ impl Herdr for FakeHerdr {
     fn shell_pid(&self, pane_id: &str) -> Result<Option<u32>> {
         self.called();
         let mut state = self.state.lock().unwrap();
-        let flaky = self.fail_shell_pid_of.as_deref() == Some(pane_id);
-        if flaky {
+        let answers = match &self.fail_shell_pid_of {
+            Some((pane, answers)) if pane == pane_id => Some(*answers),
+            _ => None,
+        };
+        if answers.is_some() {
             state.shell_pid_reads += 1;
         }
-        if self.fail_shell_pid || (flaky && state.shell_pid_reads > 1) {
+        if self.fail_shell_pid || answers.is_some_and(|n| state.shell_pid_reads > n) {
             bail!("herdr pane process-info failed");
         }
         state.read_runtime(pane_id)?;
