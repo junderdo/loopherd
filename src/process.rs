@@ -60,6 +60,7 @@ mod os {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -113,25 +114,32 @@ mod os {
     }
 
     fn listed_parent(pid: u32) -> Option<u32> {
+        listed()
+            .into_iter()
+            .find(|&(listed, _)| listed == pid)
+            .map(|(_, parent)| parent)
+    }
+
+    /// Every process running now, with the parent it was started by.
+    pub fn listed() -> Vec<(u32, u32)> {
         // SAFETY: CreateToolhelp32Snapshot takes no pointers.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
-            return None;
+            return vec![];
         }
         let snapshot = Handle(snapshot);
         // SAFETY: PROCESSENTRY32W is plain data, valid all zeroes.
         let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut listed = vec![];
         // SAFETY: `entry` is sized as the walk requires, and `snapshot` is open.
         let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
         while more {
-            if entry.th32ProcessID == pid {
-                return Some(entry.th32ParentProcessID);
-            }
+            listed.push((entry.th32ProcessID, entry.th32ParentProcessID));
             // SAFETY: as for Process32FirstW.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
-        None
+        listed
     }
 
     /// When `pid` started, in 100ns ticks since 1601.
@@ -147,6 +155,17 @@ mod os {
             unsafe { GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user) };
         (ok != 0)
             .then(|| u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    }
+
+    /// Now, as the coarse system clock that stamps a process's start reads it.
+    pub fn now() -> u64 {
+        let mut now = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        // SAFETY: GetSystemTimeAsFileTime only writes the FILETIME it is given.
+        unsafe { GetSystemTimeAsFileTime(&mut now) };
+        u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)
     }
 
     /// Another process's command line lives in its memory; not read.
@@ -499,6 +518,59 @@ fn signalable_with(proc: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `pid` and every process started under it, each with its start, so
+/// [`stop_tree`] later ends none whose pid was reused.
+#[cfg(windows)]
+pub fn tree(pid: u32) -> Vec<Process> {
+    // Read before the snapshot: a pid reused after it belongs to a process
+    // started at or after this, on the clock process starts are stamped by.
+    let listed_from = os::now();
+    tree_of(pid, &os::listed(), os::start, listed_from)
+}
+
+/// `root` and its descendants in `listed`, as (pid, parent pid) pairs, each
+/// with its `start`. A process started at or after `listed_from` is left
+/// out with all below it: its pid was reused after `listed` was taken.
+#[cfg(any(windows, test))]
+fn tree_of(
+    root: u32,
+    listed: &[(u32, u32)],
+    start: impl Fn(u32) -> Option<u64>,
+    listed_from: u64,
+) -> Vec<Process> {
+    let as_listed = |pid| {
+        let start = start(pid).filter(|&start| start < listed_from)?;
+        Some(Process { pid, start })
+    };
+    let Some(root) = as_listed(root) else {
+        return vec![];
+    };
+    let mut tree = vec![root];
+    let mut next = 0;
+    while let Some(&parent) = tree.get(next) {
+        next += 1;
+        // Windows keeps a dead parent's pid in its children, so a child
+        // started before its listed parent belongs to an earlier process.
+        let children = listed
+            .iter()
+            .filter(|&&(child, of)| of == parent.pid && child != parent.pid)
+            .filter_map(|&(child, _)| as_listed(child))
+            .filter(|child| child.start >= parent.start && !tree.contains(child));
+        tree.extend(children.collect::<Vec<_>>());
+    }
+    tree
+}
+
+/// Ends each process of `tree` that still runs as itself.
+#[cfg(windows)]
+pub fn stop_tree(tree: &[Process]) {
+    for process in tree {
+        if os::start(process.pid) == Some(process.start) {
+            let _ = os::terminate(process.pid);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn kill(pid: u32) -> Result<()> {
     Ok(os::terminate(pid)?)
@@ -647,6 +719,35 @@ mod tests {
 
     use super::*;
 
+    /// (pid, parent pid) pairs for [`tree_of`]: 10 started 20 and 30, and 20 started 40.
+    const LISTED: [(u32, u32); 4] = [(10, 1), (20, 10), (30, 10), (40, 20)];
+
+    fn pids(tree: &[Process]) -> Vec<u32> {
+        tree.iter().map(|p| p.pid).collect()
+    }
+
+    #[test]
+    fn a_tree_holds_the_root_and_everything_started_under_it() {
+        let started = |pid| Some(u64::from(pid));
+
+        assert_eq!(pids(&tree_of(10, &LISTED, started, 100)), [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn a_pid_reused_after_the_listing_is_left_out_with_what_it_started() {
+        // 20 ended after the listing, and a process started at 100 took its pid.
+        let started = |pid| Some(if pid == 20 { 100 } else { u64::from(pid) });
+
+        assert_eq!(pids(&tree_of(10, &LISTED, started, 100)), [10, 30]);
+    }
+
+    #[test]
+    fn a_root_whose_pid_was_reused_after_the_listing_has_no_tree() {
+        let started = |pid| Some(if pid == 10 { 150 } else { u64::from(pid) });
+
+        assert!(tree_of(10, &LISTED, started, 100).is_empty());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn signalling_is_refused_when_proc_belongs_to_another_pid_namespace() {
@@ -718,6 +819,42 @@ mod tests {
         assert_eq!(ProcFs.start(child.id()), None);
         assert_eq!(ProcFs.exe(child.id()), None);
         assert!(terminate(child.id()).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn stopping_a_tree_ends_the_process_and_what_it_started() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 60 127.0.0.1 >NUL"])
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut found = tree(child.id());
+        while found.len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            found = tree(child.id());
+        }
+
+        stop_tree(&found);
+
+        child.wait().unwrap();
+        let pids: Vec<_> = found.iter().map(|p| p.pid).collect();
+        assert!(found.len() >= 2, "{pids:?}");
+        // TerminateProcess returns before the process has ended.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while found.iter().any(|p| ProcFs.start(p.pid).is_some())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        for process in &found {
+            assert_eq!(
+                ProcFs.start(process.pid),
+                None,
+                "{} still runs",
+                process.pid
+            );
+        }
     }
 
     #[test]

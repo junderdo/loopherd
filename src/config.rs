@@ -28,6 +28,7 @@ pub struct ConfigFile {
     pub lead_defaults: Option<SwitchValues>,
     pub herdr_plugin: Option<HerdrPluginConfig>,
     pub view: Option<ViewConfig>,
+    pub doctor: Option<DoctorConfig>,
     /// Read and checked by `notify`, so a broken table can't cost the rest.
     #[serde(rename = "notify")]
     _notify: Option<toml::Value>,
@@ -47,6 +48,13 @@ pub struct ShepherdConfig {
 #[serde(deny_unknown_fields)]
 pub struct HerdrPluginConfig {
     pub revive_on_startup: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorConfig {
+    /// Doctor asks GitHub for the latest release; on unless set false.
+    pub release_check: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -95,6 +103,17 @@ fn check_quiet(minutes: Option<u64>) -> Result<()> {
         ),
         _ => Ok(()),
     }
+}
+
+/// Whether doctor looks up the latest release; on unless set false, which
+/// holds even when another key keeps `config` from loading.
+pub fn release_check(config: &Path) -> bool {
+    let Ok(file) = read_text(config).and_then(|text| Ok(toml::from_str::<toml::Table>(&text)?))
+    else {
+        return true;
+    };
+    let set = file.get("doctor").and_then(|d| d.get("release_check"));
+    set.and_then(toml::Value::as_bool) != Some(false)
 }
 
 /// Whether the herdr plugin's startup hook runs revive; off unless set.
@@ -152,13 +171,14 @@ pub fn set_lead_defaults(config: &Path, on: &str) -> Result<()> {
 }
 
 /// The keys `config get`, `set` and `unset` take.
-pub const KEYS: [&str; 9] = [
+pub const KEYS: [&str; 10] = [
     "context_window",
     "default_context_limit",
     "shepherd.context_limit",
     "shepherd.self_restart",
     "shepherd.self_restart_quiet",
     "herdr_plugin.revive_on_startup",
+    "doctor.release_check",
     "lead_defaults.review_rounds",
     "view.theme",
     "view.layout",
@@ -188,6 +208,12 @@ pub fn get(config: &Path, key: &str) -> Result<Option<String>> {
             return Ok(file
                 .herdr_plugin
                 .and_then(|p| p.revive_on_startup)
+                .map(|on| on.to_string()));
+        }
+        "doctor.release_check" => {
+            return Ok(file
+                .doctor
+                .and_then(|d| d.release_check)
                 .map(|on| on.to_string()));
         }
         "context_window" => file.context_window,
@@ -220,7 +246,7 @@ pub fn set(config: &Path, key: &str, value: &str) -> Result<()> {
                 .map_err(anyhow::Error::msg)?
                 .name(),
         ),
-        "shepherd.self_restart" | "herdr_plugin.revive_on_startup" => {
+        "shepherd.self_restart" | "herdr_plugin.revive_on_startup" | "doctor.release_check" => {
             Value::from(switch(key, value)?)
         }
         "shepherd.self_restart_quiet" => Value::from(quiet_minutes(key, value)?),
@@ -854,6 +880,26 @@ mod key_tests {
         assert!(unset(&path, "shepherd.self_restart").unwrap());
         assert_eq!(get(&path, "shepherd.self_restart").unwrap(), None);
         assert!(self_restart(&path).unwrap());
+    }
+
+    #[test]
+    fn release_check_round_trips_through_set_get_and_unset_and_takes_only_a_boolean() {
+        let (_dir, path) = config_with("");
+        let key = "doctor.release_check";
+        assert_eq!(get(&path, key).unwrap(), None);
+        set(&path, key, "false").unwrap();
+        assert_eq!(get(&path, key).unwrap().as_deref(), Some("false"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[doctor]\nrelease_check = false\n"
+        );
+        assert!(set(&path, key, "no").is_err());
+        assert!(unset(&path, key).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+
+        let (_dir, path) = config_with("[doctor]\nrelease_check = \"off\"\n");
+        let error = format!("{:#}", read(&path).unwrap_err());
+        assert!(error.contains("release_check"), "{error}");
     }
 
     #[test]

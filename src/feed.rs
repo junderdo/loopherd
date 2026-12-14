@@ -4573,3 +4573,83 @@ mod tests {
         );
     }
 }
+
+/// Runs on every OS, Windows's CI included.
+#[cfg(test)]
+mod clone_tests {
+    use std::fs;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::herd::Paths;
+    use crate::herdr::fake::FakeHerdr;
+    use crate::ledger::MemLedger;
+    use crate::process::FakeProcs;
+
+    #[test]
+    fn feed_spawns_a_member_in_its_own_clone_and_its_done_check_retires_it_removing_the_clone() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let config = tempfile::tempdir().unwrap();
+        fs::create_dir(config.path().join("herds")).unwrap();
+        let herd = format!(
+            "repo = {:?}\n[template.pr]\nparams = [\"number\"]\nname = \"zpr-{{number}}\"\n\
+             branch = \"feat/{{number}}\"\nprompt = \"review {{number}}\"\n\
+             done = \"test -f done-{{number}}\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"cat tasks\"\nmax = 1\n",
+            repo.display().to_string(),
+        );
+        fs::write(config.path().join("herds/prs.toml"), herd).unwrap();
+        fs::write(repo.join("tasks"), "7\n").unwrap();
+        let owner = Process { pid: 7, start: 70 };
+        let mut procs = FakeProcs::default();
+        procs.add(owner.pid, "loopherd", 1, owner.start);
+        let req = FeedRequest {
+            shepherd: &crate::authority::MemShepherd::default(),
+            herd: "prs".into(),
+            dry_run: false,
+            ready_timeout: Duration::from_secs(60),
+            command_timeout: Duration::from_secs(10),
+            own_pane: None,
+            own_lineage: vec![],
+            own_socket: None,
+            mailboxes: Mailboxes::at(&config.path().join("reports")),
+            claude_dir: None,
+            after_merge_timeout: Duration::from_secs(5),
+            after_merge_wait: Duration::from_secs(5),
+            owner,
+            procs: &procs,
+            paused: &crate::authority::MemPaused::default(),
+            locks: &crate::authority::MemLocks::default(),
+            lead: None,
+            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+        };
+        let paths = Paths::under(config.path());
+        let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
+        let mut ledger = MemLedger::default();
+        let clone = crate::worktree::worktree_path(&repo, "feat/7");
+
+        let spawned = feed(&herdr, &mut ledger, &paths, &req, Some("w1")).unwrap();
+
+        assert!(
+            spawned
+                .lines
+                .iter()
+                .any(|l| l.ends_with("1 added, 0 skipped, 0 errors")),
+            "{:?}",
+            spawned.lines
+        );
+        assert!(clone.join(".git").is_dir(), "{:?}", spawned.lines);
+
+        fs::write(repo.join("done-7"), "").unwrap();
+        let retired = feed(&herdr, &mut ledger, &paths, &req, Some("w1")).unwrap();
+
+        assert!(
+            retired.lines[0].ends_with(&format!("; removed {}", clone.display())),
+            "{:?}",
+            retired.lines
+        );
+        assert!(!clone.exists());
+        assert!(ledger.entries().unwrap()["zpr-7"].retired);
+    }
+}

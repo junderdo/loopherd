@@ -63,12 +63,12 @@ offer_herdr_plugin() {
   local at_ref=
   if [[ -n "$release" ]]; then
     local install_help
-    install_help=$(herdr plugin install --help 2>/dev/null) || install_help=
+    install_help=$(herdr plugin install --help </dev/null 2>/dev/null) || install_help=
     [[ "$install_help" != *--ref* ]] || at_ref=1
   fi
   if [[ -n "$version" && -z "$at_ref" ]] && ! herdr_has_plugin_update; then
     local herdr_says
-    herdr_says=$(herdr --version 2>/dev/null | head -n 1) || herdr_says=
+    herdr_says=$(herdr --version </dev/null 2>/dev/null | head -n 1) || herdr_says=
     echo "loopherd's herdr plugin $version is older than $from's $ours, and ${herdr_says:-this herdr} has no plugin update (0.9.4 or later); reinstall it by hand: $herdr_plugin_reinstall"
     return 0
   fi
@@ -95,7 +95,7 @@ offer_herdr_plugin() {
     run+=(--ref "$release")
   elif [[ -n "$release" ]]; then
     local herdr_says
-    herdr_says=$(herdr --version 2>/dev/null | head -n 1) || herdr_says=
+    herdr_says=$(herdr --version </dev/null 2>/dev/null | head -n 1) || herdr_says=
     echo "${herdr_says:-this herdr} can't install a plugin at a ref, so loopherd's herdr plugin comes from GitHub's default branch, not $release"
   fi
   if [[ "$want" == ask ]]; then
@@ -113,7 +113,12 @@ offer_herdr_plugin() {
     run=(timeout "$herdr_plugin_timeout" "${run[@]}")
   fi
   local status=0
-  "${run[@]}" || status=$?
+  # Only the asked run lets herdr confirm its preview on the terminal.
+  if [[ "$want" == ask ]]; then
+    "${run[@]}" || status=$?
+  else
+    "${run[@]}" </dev/null || status=$?
+  fi
   if [[ -n "$timed" ]] && ((status == 124)); then
     echo "install: herdr plugin $verb timed out after ${herdr_plugin_timeout}s; the rest of the install is unaffected" >&2
   elif ((status != 0)); then
@@ -173,7 +178,7 @@ herdr_plugin_in_foreground() {
 # True when herdr is 0.9.4 or later, the first with `herdr plugin update`.
 herdr_has_plugin_update() {
   local have
-  have=$(herdr --version 2>/dev/null | sed -n 's/^herdr \([0-9][0-9.]*\).*/\1/p' | head -n 1)
+  have=$(herdr --version </dev/null 2>/dev/null | sed -n 's/^herdr \([0-9][0-9.]*\).*/\1/p' | head -n 1)
   [[ -n "$have" && "$(printf '%s\n' 0.9.4 "$have" | sort -V | head -n 1)" == 0.9.4 ]]
 }
 

@@ -43,7 +43,10 @@ its topic comes up. Without the files (this guide read from `loopherd
 
 At the start of each session, run `loopherd doctor` (with `--settings
 <file>` if you installed with it). It prints only problems; relay each
-failure to the human with the fix it names (D63).
+failure to the human with the fix it names (D63). When it warns that a
+newer loopherd release is out, recommend the human run `loopherd update`,
+then `herdr plugin update loopherd`, and restart any open `loopherd view`;
+don't run them yourself (D259).
 
 The human's shepherd only, never a lead or member: also at the start of
 each session, name your herdr agent so the herd view's `s` focuses you
@@ -351,7 +354,7 @@ window (`context_limit = "65%"`). `loopherd setup --context` sets
 `config.toml`, and `loopherd config get|set|unset <key>` reads or writes
 one key: `context_window`, `default_context_limit`, `shepherd.context_limit`,
 `shepherd.self_restart`, `shepherd.self_restart_quiet`,
-`herdr_plugin.revive_on_startup`, `lead_defaults.review_rounds`, `view.theme`, `view.layout` or
+`herdr_plugin.revive_on_startup`, `doctor.release_check`, `lead_defaults.review_rounds`, `view.theme`, `view.layout` or
 `context_windows.<model>`; change them only when the human says so. A
 broken `config.toml` or herd
 file falls back to 160000, and the hook leaves a `note` from the member once
@@ -653,7 +656,10 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   (fails), running a binary other than PATH's (warns), herdr unreachable
   on its socket, silent for 5s, or older than 0.9.5 (fails). The loopherd
   herdr plugin missing, disabled, or at another version than loopherd
-  warns only. A
+  warns only. A newer loopherd release than the running one warns, naming
+  `loopherd update, then herdr plugin update loopherd`; the lookup gives up
+  after 5s, says nothing when it fails, and is skipped with
+  `doctor.release_check = false` in `config.toml`. A
   `config.toml` or `[notify]` that doesn't load fails; unset lead
   defaults or limits warn, naming `loopherd setup`. An invalid herd file,
   or a herd `repo` missing or not a git repo, fails. An unparseable
@@ -1056,6 +1062,16 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
 - The ledger stores absolute paths: moving a repo means editing
   `ledger.json` with `jq`, and moving the main checkout needs `git worktree
   repair`.
+- On Windows a member's clone keeps its LFS objects in the main checkout's
+  `.git/lfs`, shared by every member. Never run `git lfs prune` there or in
+  any member's clone while members exist: each knows only its own refs and
+  can delete another member's unpushed asset.
+- On Windows a clone something still holds (an editor, a shell, a virus
+  scan) is kept whole when retired or released; the `kept` line or the
+  error names the process where Windows can say. Retire stops what the
+  member's pane started while it still runs, but not a process that
+  outlived its launcher (a detached dev server, MSBuild's reused nodes), nor
+  anything once the tab is already gone. Close it, then rerun.
 
 ## Lead
 
