@@ -8,7 +8,6 @@ use std::path::Path;
 mod acl;
 
 /// The error a path not yet built for Windows returns.
-#[cfg(windows)]
 pub fn unsupported(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
