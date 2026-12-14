@@ -3908,6 +3908,19 @@ mod tests {
     }
 
     #[test]
+    fn a_broker_whose_restart_is_under_way_is_not_warned_about() {
+        let mut m = machine(&ALL);
+        let (_held, lock, current) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, current).unwrap();
+        crate::broker::testing::owe_restart(m.paths(), "lead-h");
+        let _restarting = crate::broker::testing::hold_restart(m.paths(), "lead-h");
+
+        let brokers = broker_problems(&m);
+
+        assert_eq!(brokers, Vec::<String>::new());
+    }
+
+    #[test]
     fn brokers_on_earlier_builds_share_one_grace() {
         let mut m = machine(&ALL);
         let _brokers = leads_on_an_earlier_build(&mut m, &["h", "i", "j"]);
