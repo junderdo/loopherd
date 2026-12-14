@@ -62,9 +62,15 @@ pub fn no_record(path: &Path) -> (String, String) {
             "no install record at {}, so loopherd update can't tell how loopherd was installed",
             path.display()
         ),
-        "install it again with `curl -fsSL https://junderdo.dev/loopherd/install.sh | sh`, \
-         or `scripts/install` from a checkout"
-            .to_string(),
+        match cfg!(windows) {
+            true => "install it again with \
+                     `irm https://github.com/junderdo/loopherd/releases/latest/download/install.ps1 | iex`",
+            false => {
+                "install it again with `curl -fsSL https://junderdo.dev/loopherd/install.sh | sh`, \
+                 or `scripts/install` from a checkout"
+            }
+        }
+        .to_string(),
     )
 }
 

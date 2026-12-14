@@ -571,10 +571,11 @@ enum Command {
     },
     /// Bring loopherd up to date the way install.toml in the config dir says
     /// it was installed. A release install runs the target release's own
-    /// install.sh, never moving to an older release unless --version names
-    /// it. A source install fast-forwards its checkout's default branch and
-    /// runs scripts/install --update, refusing a dirty tree or another branch.
-    /// Either replaces ~/.local/bin/loopherd, then runs that binary's
+    /// install.sh, or install.ps1 on Windows, never moving to an older
+    /// release unless --version names it. A source install fast-forwards its
+    /// checkout's default branch and runs scripts/install --update, refusing
+    /// a dirty tree or another branch. Either replaces the installed loopherd
+    /// (~/.local/bin/loopherd, or on Windows the one on Path), then runs that binary's
     /// `loopherd herd upgrade`, which on a terminal offers each herd's new
     /// features and asks `Apply? [Y/n]`; skipped for a release older than
     /// v0.2.1, the first release with `herd upgrade`.

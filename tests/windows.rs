@@ -236,42 +236,45 @@ fn powershell(script: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// The user's `Path` as the registry holds it, put back when dropped; every
-/// install.ps1 run holds one, since each edits that one value.
-struct UserPath {
-    before: String,
-    _only_one: std::sync::MutexGuard<'static, ()>,
-}
+/// A throwaway HKCU key whose `Path` install.ps1 edits in place of the
+/// user's own, deleted when dropped.
+struct PathKey(String);
 
-const USER_PATH: &str = "[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)";
-
-impl UserPath {
-    fn hold() -> UserPath {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let only_one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        UserPath {
-            before: UserPath::read(),
-            _only_one: only_one,
-        }
+impl PathKey {
+    fn new() -> PathKey {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PathKey(format!(
+            "Software\\loopherd-tests\\{}-{n}",
+            std::process::id()
+        ))
     }
 
-    fn read() -> String {
+    fn path(&self) -> String {
         powershell(&format!(
-            "{USER_PATH}.GetValue('Path', '', 'DoNotExpandEnvironmentNames')"
+            "[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('{}').GetValue('Path', '', 'DoNotExpandEnvironmentNames')",
+            self.0
         ))
     }
 }
 
-impl Drop for UserPath {
+impl Drop for PathKey {
     fn drop(&mut self) {
-        powershell(&format!(
-            "{USER_PATH}.SetValue('Path', '{}', 'ExpandString')",
-            self.before.replace('\'', "''")
-        ));
+        let _ = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "[Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree('{}', $false)",
+                    self.0
+                ),
+            ])
+            .env_remove("PSModulePath")
+            .output();
     }
 }
 
-fn install_ps1(profile: &Path, releases: &Path, envs: &[(&str, &str)]) -> Output {
+fn install_ps1(profile: &Path, releases: &Path, key: &PathKey, envs: &[(&str, &str)]) -> Output {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.ps1");
     let mut command = Command::new("powershell.exe");
     command
@@ -283,6 +286,7 @@ fn install_ps1(profile: &Path, releases: &Path, envs: &[(&str, &str)]) -> Output
         .env("LOOPHERD_RELEASE_BASE", file_url(releases))
         .env("LOOPHERD_NO_SPLASH", "1")
         .env("LOOPHERD_DOCTOR_OFFLINE", "1")
+        .env("LOOPHERD_PATH_KEY", &key.0)
         .env_remove("HOME")
         .env_remove("LOOPHERD_CONFIG_DIR")
         .env_remove("LOOPHERD_VERSION")
@@ -307,9 +311,14 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
     let profile = tempfile::tempdir().unwrap();
     let releases = profile.path().join("releases");
     release(&releases, "v0.0.7", false);
-    let path = UserPath::hold();
+    let key = PathKey::new();
 
-    let out = install_ps1(profile.path(), &releases, &[("LOOPHERD_VERSION", "v0.0.7")]);
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -325,7 +334,7 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         std::fs::canonicalize(root.join("v0.0.7")).unwrap()
     );
     let bin = bin.display().to_string().replace('/', "\\");
-    assert_eq!(UserPath::read().split(';').next(), Some(bin.as_str()));
+    assert_eq!(key.path().split(';').next(), Some(bin.as_str()));
     let settings = std::fs::read_to_string(profile.path().join(".claude/settings.json")).unwrap();
     assert!(
         settings.contains("/Programs/loopherd/bin/loopherd.exe' stop-hook || true"),
@@ -338,7 +347,6 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
             .is_file(),
         "setup ran: {stdout}"
     );
-    drop(path);
 }
 
 #[test]
@@ -347,8 +355,13 @@ fn install_ps1_never_touches_a_release_whose_loopherd_exe_is_running() {
     let releases = profile.path().join("releases");
     release(&releases, "v0.0.7", false);
     release(&releases, "v0.0.8", false);
-    let _path = UserPath::hold();
-    let first = install_ps1(profile.path(), &releases, &[("LOOPHERD_VERSION", "v0.0.7")]);
+    let key = PathKey::new();
+    let first = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
     assert!(
         succeeded(&first),
         "{}",
@@ -365,8 +378,18 @@ fn install_ps1_never_touches_a_release_whose_loopherd_exe_is_running() {
         .spawn()
         .unwrap();
 
-    let again = install_ps1(profile.path(), &releases, &[("LOOPHERD_VERSION", "v0.0.7")]);
-    let next = install_ps1(profile.path(), &releases, &[("LOOPHERD_VERSION", "v0.0.8")]);
+    let again = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+    let next = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.8")],
+    );
 
     drop(running.stdin.take());
     running.wait().unwrap();
@@ -395,10 +418,20 @@ fn install_ps1_removes_an_older_release_nothing_runs() {
     let releases = profile.path().join("releases");
     release(&releases, "v0.0.7", false);
     release(&releases, "v0.0.8", false);
-    let _path = UserPath::hold();
-    install_ps1(profile.path(), &releases, &[("LOOPHERD_VERSION", "v0.0.7")]);
+    let key = PathKey::new();
+    install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
 
-    let out = install_ps1(profile.path(), &releases, &[("LOOPHERD_VERSION", "v0.0.8")]);
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.8")],
+    );
 
     assert!(succeeded(&out), "{}", String::from_utf8_lossy(&out.stderr));
     let root = programs(profile.path());
@@ -416,9 +449,14 @@ fn install_ps1_refuses_a_zip_whose_checksum_doesnt_match_and_installs_nothing() 
         format!("{}  loopherd-x86_64-pc-windows-msvc.zip\n", "0".repeat(64)),
     )
     .unwrap();
-    let _path = UserPath::hold();
+    let key = PathKey::new();
 
-    let out = install_ps1(profile.path(), &releases, &[("LOOPHERD_VERSION", "v0.0.7")]);
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!succeeded(&out), "{stderr}");
@@ -431,9 +469,14 @@ fn install_ps1_runs_the_bash_offers_under_git_bash() {
     let profile = tempfile::tempdir().unwrap();
     let releases = profile.path().join("releases");
     release(&releases, "v0.0.7", true);
-    let _path = UserPath::hold();
+    let key = PathKey::new();
 
-    let out = install_ps1(profile.path(), &releases, &[("LOOPHERD_VERSION", "v0.0.7")]);
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -454,11 +497,12 @@ fn install_ps1_under_update_refreshes_the_extras_without_asking() {
     let profile = tempfile::tempdir().unwrap();
     let releases = profile.path().join("releases");
     release(&releases, "v0.0.7", true);
-    let _path = UserPath::hold();
+    let key = PathKey::new();
 
     let out = install_ps1(
         profile.path(),
         &releases,
+        &key,
         &[("LOOPHERD_VERSION", "v0.0.7"), ("LOOPHERD_UPDATE", "1")],
     );
 
@@ -473,4 +517,31 @@ fn install_ps1_under_update_refreshes_the_extras_without_asking() {
         "{stdout}"
     );
     assert!(!stdout.contains("no terminal"), "{stdout}");
+}
+
+#[test]
+fn install_ps1_reinstalls_a_release_nothing_runs_in_place() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    let key = PathKey::new();
+    install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+    let root = programs(profile.path());
+    std::fs::write(root.join("v0.0.7/stray"), "").unwrap();
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+
+    assert!(succeeded(&out), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!root.join("v0.0.7/stray").exists());
+    assert!(root.join("bin/loopherd.exe").is_file());
 }
