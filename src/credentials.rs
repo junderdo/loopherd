@@ -195,7 +195,7 @@ pub fn write_host_block(paths: &Paths, herd: &str) -> Result<bool> {
     let temp = dir.join(format!(".config.{}", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    let mut out = crate::platform::with_mode(&mut options, 0o600)?.open(&temp)?;
+    let mut out = crate::platform::open_with_mode(&mut options, &temp, 0o600)?;
     out.write_all(blocks.concat().as_bytes())?;
     std::fs::rename(&temp, &file).with_context(|| format!("write {}", file.display()))?;
     Ok(true)
