@@ -1559,10 +1559,11 @@ pub fn ensure_detached_worktree(repo: &Path, slug: &str) -> Result<PathBuf> {
 /// [`ensure_detached_worktree`] reuses it.
 pub fn ensure_detached_clone(repo: &Path, slug: &str) -> Result<PathBuf> {
     let path = worktree_path(repo, slug);
-    if is_worktree(repo, &path)? {
+    // Before the worktree list, which still names a deleted worktree's path.
+    let reused = is_clone(repo, &path)?;
+    if !reused && is_worktree(repo, &path)? {
         return ensure_detached_worktree(repo, slug);
     }
-    let reused = is_clone(repo, &path)?;
     if reused {
         fetch(repo).with_context(|| {
             format!(
@@ -3891,6 +3892,31 @@ mod tests {
         let _ = ensure_detached_clone(&repo, "lead-h");
 
         assert!(!ran.exists(), "loopherd ran the clone's filter");
+    }
+
+    #[test]
+    fn a_kept_clone_where_a_deleted_linked_worktree_is_still_registered_gets_the_clone_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let linked = ensure_detached_worktree(&repo, "lead-h").unwrap();
+        std::fs::remove_dir_all(&linked).unwrap();
+        let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+        assert!(wt.join(".git").is_dir(), "{} isn't a clone", wt.display());
+        assert!(worktree_list(&repo).contains("lead-h"), "still registered");
+        let start = head(&wt);
+        advance_origin_main(root.path(), &repo);
+
+        let err = ensure_detached_clone(&repo, "lead-h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "{} isn't detached at origin/main's head; remove the clone so a new \
+                 one can start at origin/main",
+                wt.display()
+            )
+        );
+        assert_eq!(head(&wt), start);
     }
 
     #[test]
