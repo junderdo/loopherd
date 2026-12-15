@@ -2319,6 +2319,8 @@ fn c() {}
         ("restart.rs", "take"),
         // The view panes open on this host, for revive to reopen.
         ("view_pane/restore.rs", "dir"),
+        // Those views' panes, which revive must not resume a member in.
+        ("revive.rs", "view_panes"),
         // Which of this host's Claude sessions were asked to hand off or
         // told of a limit, so each is told once.
         ("context.rs", "ask"),
