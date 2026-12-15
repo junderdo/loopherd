@@ -609,11 +609,13 @@ impl Rerun<'_> {
                 continue;
             }
             let actual = self.text(path).unwrap_or_default();
-            match placed(was, now, &actual) {
+            // Init renders LF; git may have checked the file out with CRLF.
+            let ending = LineEnding::of(&actual);
+            match placed(was, now, &LineEnding::Lf.apply(&actual)) {
                 Some(placed) => edits.push(Edit {
                     path: path.clone(),
                     was: actual,
-                    now: placed,
+                    now: ending.apply(&placed),
                 }),
                 None => return Ok(None),
             }
