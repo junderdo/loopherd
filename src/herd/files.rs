@@ -100,9 +100,10 @@ impl Herds for FileHerds {
 
     fn update_prompt(&self, file: &Path, change: Change<'_>) -> Result<bool> {
         let path = self.prompt_location(file);
-        let original = self
-            .read_prompt(file)
-            .with_context(|| format!("read {}", path.display()))?;
+        let target = fs::canonicalize(&path).with_context(|| format!("read {}", path.display()))?;
+        let _lock = lock(&target)?;
+        let original =
+            fs::read_to_string(&target).with_context(|| format!("read {}", path.display()))?;
         match change(&original, &path)? {
             Some(text) => replace(&path, &text).map(|()| true),
             None => Ok(false),
@@ -129,8 +130,14 @@ impl Herds for FileHerds {
         write_new(&self.prompt_location(file), text)
     }
 
-    fn remove_prompt(&self, file: &Path) -> std::io::Result<()> {
-        fs::remove_file(self.prompt_location(file))
+    fn remove_prompt(&self, file: &Path, written: &str) -> Result<()> {
+        let path = self.prompt_location(file);
+        let read = || format!("read {}", path.display());
+        let _lock = lock(&fs::canonicalize(&path).with_context(read)?)?;
+        if fs::read_to_string(&path).with_context(read)? != written {
+            bail!("{}: changed since written", path.display());
+        }
+        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))
     }
 
     fn has_prompt(&self, file: &Path) -> bool {
@@ -354,7 +361,7 @@ fn replace(file: &Path, text: &str) -> Result<()> {
 
 /// Waits for the lock on `file`'s hidden `.<name>.lock` beside it.
 fn lock(file: &Path) -> Result<Lock> {
-    let name = file.file_name().context("herd file has no name")?;
+    let name = file.file_name().context("file has no name")?;
     let path = file.with_file_name(format!(".{}.lock", name.to_string_lossy()));
     let opened = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
     Lock::wait(opened, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
@@ -388,4 +395,58 @@ fn herd_files(dir: &Path) -> Result<Vec<PathBuf>> {
     }
     files.sort_by(|a, b| a.file_stem().cmp(&b.file_stem()));
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_update_waits_for_the_prompt_lock_and_reads_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let herds = FileHerds::new(dir.path());
+        let prompt = dir.path().join("herds/h-lead.md");
+        fs::create_dir(prompt.parent().unwrap()).unwrap();
+        fs::write(&prompt, "on main\n").unwrap();
+        let held = lock(&prompt).unwrap();
+
+        let updating = std::thread::spawn(move || {
+            herds.update_prompt(
+                Path::new("h-lead.md"),
+                Box::new(|original, _| Ok(Some(format!("{original}appended\n")))),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        fs::write(&prompt, "edited by hand\n").unwrap();
+        drop(held);
+
+        assert!(updating.join().unwrap().unwrap());
+        assert_eq!(
+            fs::read_to_string(&prompt).unwrap(),
+            "edited by hand\nappended\n"
+        );
+    }
+
+    #[test]
+    fn removing_a_prompt_that_no_longer_reads_as_written_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let herds = FileHerds::new(dir.path());
+        let prompt = dir.path().join("herds/h-lead.md");
+        fs::create_dir(prompt.parent().unwrap()).unwrap();
+        herds
+            .create_prompt(Path::new("h-lead.md"), "on trunk\n")
+            .unwrap();
+        fs::write(&prompt, "on trunk\nedited by hand\n").unwrap();
+
+        let err = herds
+            .remove_prompt(Path::new("h-lead.md"), "on trunk\n")
+            .unwrap_err();
+
+        assert!(err.to_string().contains("changed since written"), "{err}");
+        assert!(prompt.exists());
+        herds
+            .remove_prompt(Path::new("h-lead.md"), "on trunk\nedited by hand\n")
+            .unwrap();
+        assert!(!prompt.exists());
+    }
 }
