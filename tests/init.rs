@@ -4849,8 +4849,6 @@ impl Fixture {
     }
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn a_local_tracker_without_github_makes_no_gh_call_and_feeds_from_origin() {
     let fixture = Fixture::new(&["acme"]);
