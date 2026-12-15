@@ -275,6 +275,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D266](decisions/D266.md) | Amends D244. The later-round bar keeps D103's new-bug check on the fix diff and adds one clause: each previous blocking finding is fixed, or its pushback accepted on ground (a) or (b) (LH-931). |
 | [D267](decisions/D267.md) | Refines D237, D242 and D264. A template with `worktree =` starts its worker in a trusted clone detached at origin's default branch; a reused one moves to the base under a reused detached worktree's refusals, checked through a borrowed git dir; a linked worktree from before keeps working; the lead's clone still never moves (LH-924). |
 | [D269](decisions/D269.md) | From a batch grill accepted on LH-1037. `loopherd --skill` prints a short router, installed alone as `SKILL.md`; shepherd, lead and groom each read a core with `--section <role>`, held to a size budget by a test; handoffs, notify, commands, revive/`--force` rules and the merge guard move into `loopherd docs` topics; callers name their piece, and doctor flags a stale `SKILL.md`. |
+| [D270](decisions/D270.md) | From a batch grill accepted on LH-1036. `loopherd land <pr> <sha>` answers at once and starts a detached waiter that waits for every required check outside the broker lanes, gates through the Gate lane, and squash-merges with `--match-head-commit` only when the herd file's `[lead] merge` is on (else files the merge line as a question); it wakes the lead only on failure, conflict or a moved head, outlives lead and broker restarts, and stops on retirement. |
 
 ## Emerging model
 
