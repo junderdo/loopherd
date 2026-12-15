@@ -334,9 +334,17 @@ fn status_of(
 pub fn mark_lead_waits(view: &mut View, paths: Option<&Paths>, now: SystemTime) -> Vec<String> {
     let mut problems = vec![];
     for herd in &mut view.herds {
-        let (max_waiting, problem) =
-            paths.map_or((None, None), |paths| herd::max_waiting(paths, &herd.name));
-        problems.extend(problem);
+        let max_waiting = match paths.map(|paths| herd::max_waiting(paths, &herd.name)) {
+            Some(Ok(max_waiting)) => max_waiting,
+            Some(Err(e)) => {
+                problems.push(format!(
+                    "warning: {}'s max_waiting is unreadable, not saturating: {e:#}",
+                    herd.name
+                ));
+                None
+            }
+            None => None,
+        };
         herd.lead_wait = Some(lead_wait(&herd.members, max_waiting, now));
     }
     problems

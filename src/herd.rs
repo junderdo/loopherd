@@ -1649,31 +1649,20 @@ fn parse(text: &str) -> Result<HerdFile> {
     Ok(parsed)
 }
 
-/// A herd's `[queue] max_waiting`, or the warning for an unreadable one, which
-/// falls back to unset.
-pub fn max_waiting(paths: &Paths, herd: &str) -> (Option<usize>, Option<String>) {
-    let read = || -> Result<Option<usize>> {
-        if !paths.definitions.present(herd)? {
-            return Ok(None);
-        }
-        let file = load_unchecked(paths, herd)?;
-        let Some(waiting) = file.queue.and_then(|q| q.max_waiting) else {
-            return Ok(None);
-        };
-        if waiting < 1 {
-            bail!("max_waiting must be at least 1, got {waiting}");
-        }
-        Ok(Some(waiting as usize))
-    };
-    match read() {
-        Ok(waiting) => (waiting, None),
-        Err(e) => (
-            None,
-            Some(format!(
-                "warning: {herd}'s max_waiting is unreadable, not saturating: {e:#}"
-            )),
-        ),
+/// A herd's `[queue] max_waiting`, `None` when unset. A file that won't load
+/// is an error, which the herd's own warning reports.
+pub fn max_waiting(paths: &Paths, herd: &str) -> Result<Option<usize>> {
+    if !paths.definitions.present(herd)? {
+        return Ok(None);
     }
+    let file = load_unchecked(paths, herd)?;
+    let Some(waiting) = file.queue.and_then(|q| q.max_waiting) else {
+        return Ok(None);
+    };
+    if waiting < 1 {
+        bail!("max_waiting must be at least 1, got {waiting}");
+    }
+    Ok(Some(waiting as usize))
 }
 
 impl HerdFile {

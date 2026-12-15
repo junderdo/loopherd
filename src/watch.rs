@@ -3,7 +3,7 @@
 //! entries the herdr plugin's event hook or this watch's poll records.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use crate::context::ShepherdHandoff;
 use crate::feed::{claimable, claimable_count, run_check, run_in_repo, run_source};
 use crate::github::Merges;
 use crate::herd::{self, MemberCheck, MemberChecks, Paths, holds_slot, lead_checks};
-use crate::herd_view::{Member, Options, View, lead_wait};
+use crate::herd_view::{LeadWait, Member, Options, View, lead_wait};
 use crate::herdr::events::PaneNotFound;
 use crate::herdr::{AgentStatus, Herdr};
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Process};
@@ -233,7 +233,6 @@ pub fn watch(
             unreadable_pause: None,
             bad_stalled_after: None,
             unreadable_shepherd: None,
-            bad_max_waiting: None,
         }),
         _ => None,
     };
@@ -432,7 +431,9 @@ pub fn watch(
         let mut fired = None;
         if let Some(checks) = checks.as_mut().filter(|c| clock.elapsed() >= c.next) {
             let mut events = checks.run(ledger, warn)?;
-            events.extend(checks.saturation(ledger, mailboxes, &members, clock.now(), warn)?);
+            if agents_read && statuses_known(&members) {
+                events.extend(checks.saturation(ledger, mailboxes, &members, clock.now())?);
+            }
             let (after, problem) = herd::stalled_after(checks.paths, &checks.herd);
             warn_once(&mut checks.bad_stalled_after, problem, warn);
             let after = |_: &str| after;
@@ -506,6 +507,9 @@ pub fn watch(
                         .into_iter()
                         .filter(|e| !unled.fired.keys.contains(&e.key)),
                 );
+                if agents_read && statuses_known(&members) {
+                    events.extend(unled.saturation(ledger, mailboxes, &members, clock.now())?);
+                }
                 unled.next = clock.elapsed() + CHECK_EVERY;
                 lines.extend(events.iter().map(|e| e.line.clone()));
             }
@@ -801,8 +805,6 @@ struct Checks<'a> {
     bad_stalled_after: Option<String>,
     /// Why the shepherd's fired marks were last unreadable, warned once.
     unreadable_shepherd: Option<String>,
-    /// Why the herd's `max_waiting` was last unreadable, warned once.
-    bad_max_waiting: Option<String>,
 }
 
 impl Checks<'_> {
@@ -1008,39 +1010,50 @@ impl Checks<'_> {
 }
 
 impl Checks<'_> {
-    /// The `lead saturated` line when the herd's waiting members saturate it,
-    /// and its ` ended` key once they stop; the key clears on reload, so each
-    /// streak prints once.
+    /// The `lead saturated` streak for this lead's herd, from its workers.
     fn saturation(
         &mut self,
         ledger: &dyn Ledger,
         mailboxes: &Mailboxes,
         members: &[Member],
         now: SystemTime,
-        warn: &mut dyn FnMut(&str),
     ) -> Result<Vec<Event>> {
-        let (max_waiting, problem) = herd::max_waiting(self.paths, &self.herd);
-        warn_once(&mut self.bad_max_waiting, problem, warn);
+        let Ok(max_waiting) = herd::max_waiting(self.paths, &self.herd) else {
+            return Ok(vec![]);
+        };
         let mut marked = members.to_vec();
         status::mark_reviews_in(&mut marked, &ledger.entries()?, mailboxes);
         let wait = lead_wait(&marked, max_waiting, now);
-        let herd = &self.herd;
-        let key = format!("{herd} {}", line::SATURATED);
-        let open = self.fired.keys.contains(&key);
-        Ok(match (wait.saturated, open) {
-            (true, false) => vec![Event {
-                key: key.clone(),
-                line: format!("{key}  {}", wait.text()),
-                covers: None,
-            }],
-            (false, true) => vec![Event {
-                key: format!("{key}{ENDED}"),
-                line: format!("{herd} lead no longer saturated"),
-                covers: None,
-            }],
-            _ => vec![],
-        })
+        Ok(saturation_event(&self.fired, &self.herd, wait))
     }
+}
+
+/// The `lead saturated` line when `wait` saturates `herd`, and its ` ended`
+/// key once it stops; the key clears on reload, so each streak prints once.
+fn saturation_event(fired: &Fired, herd: &str, wait: LeadWait) -> Vec<Event> {
+    let key = format!("{herd} {}", line::SATURATED);
+    let open = fired.keys.contains(&key);
+    match (wait.saturated, open) {
+        (true, false) => vec![Event {
+            key: key.clone(),
+            line: format!("{key}  {}", wait.text()),
+            covers: None,
+        }],
+        (false, true) => vec![Event {
+            key: format!("{key}{ENDED}"),
+            line: format!("{herd} lead no longer saturated"),
+            covers: None,
+        }],
+        _ => vec![],
+    }
+}
+
+/// Whether every member's status is known. An unknown status is a herdr read
+/// that failed, not a member that stopped waiting, so a streak keeps its state.
+fn statuses_known(members: &[Member]) -> bool {
+    members
+        .iter()
+        .all(|m| m.gone || m.status != AgentStatus::Unknown)
 }
 
 /// The tail of a `running low` line for a herd with no open worker.
@@ -1089,6 +1102,48 @@ fn open(
 }
 
 impl Unled<'_> {
+    /// The `lead saturated` streak of each in-scope herd with no open lead,
+    /// from its members, so a herd whose members all left still ends its streak.
+    fn saturation(
+        &mut self,
+        ledger: &dyn Ledger,
+        mailboxes: &Mailboxes,
+        members: &[Member],
+        now: SystemTime,
+    ) -> Result<Vec<Event>> {
+        let entries = ledger.entries()?;
+        let mut marked = members.to_vec();
+        status::mark_reviews_in(&mut marked, &entries, mailboxes);
+        let herds: BTreeSet<String> = self
+            .paths
+            .definitions
+            .names()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut events = vec![];
+        for herd in herds {
+            if !(self.herds.is_empty() || self.herds.contains(&herd))
+                || open(&entries, &herd, |e| e.is_lead())
+            {
+                continue;
+            }
+            let Ok(max_waiting) = herd::max_waiting(self.paths, &herd) else {
+                continue;
+            };
+            let own: Vec<Member> = marked
+                .iter()
+                .filter(|m| {
+                    entries.get(&m.name).and_then(|e| e.herd.as_deref()) == Some(herd.as_str())
+                })
+                .cloned()
+                .collect();
+            let wait = lead_wait(&own, max_waiting, now);
+            events.extend(saturation_event(&self.fired, &herd, wait));
+        }
+        Ok(events)
+    }
+
     /// Each `out of work` event not fired before, nor by a retired lead of
     /// its herd, after its attended members' merged events. Any herd with a
     /// lead or worker open ends its streak, in scope or not. A paused herd
@@ -6215,6 +6270,54 @@ mod tests {
                 .append(name, &crate::report::Entry::new(at, done))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn an_unreadable_herdr_neither_ends_nor_restarts_a_saturation_streak() {
+        let world = Checked::new();
+        world.report_done("lh-1");
+        world.herdr.set_status("lh-1", AgentStatus::Done);
+        let lines = world.once("w9:p0").unwrap();
+        assert!(
+            lines.iter().any(|l| l.starts_with("cards lead saturated")),
+            "{lines:?}"
+        );
+
+        world.herdr.set_unreachable(true);
+        assert_eq!(world.once("w9:p0"), None, "ended on an unreadable poll");
+        world.herdr.set_unreachable(false);
+        assert_eq!(
+            world.once("w9:p0"),
+            None,
+            "restarted after an unreadable poll"
+        );
+    }
+
+    #[test]
+    fn the_shepherds_watch_says_when_an_unled_herd_saturates_and_when_it_stops() {
+        let mut world = Checked::new();
+        world.retire("lead-cards");
+        world.report_done("lh-1");
+        world.herdr.set_status("lh-1", AgentStatus::Done);
+
+        let done = world.shepherd().unwrap();
+        assert_eq!(done, ["lh-1 done 2026-11-01 08:00 UTC PR open"]);
+
+        let lines = world.shepherd().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("cards lead saturated  waiting on lead: 1, oldest ")),
+            "{lines:?}"
+        );
+        assert_eq!(world.shepherd(), None, "woke twice in one streak");
+
+        world.herdr.set_status("lh-1", AgentStatus::Working);
+        let lines = world.shepherd().unwrap();
+        assert!(
+            lines.contains(&"cards lead no longer saturated".to_string()),
+            "{lines:?}"
+        );
     }
 
     #[test]
