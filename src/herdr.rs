@@ -63,6 +63,17 @@ pub struct Tab {
     pub label: String,
 }
 
+/// A process in a pane's foreground, as `pane process-info` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ForegroundProcess {
+    /// The kernel's short name for it (comm), which herdr always sends.
+    #[serde(default)]
+    pub name: String,
+    /// Empty when herdr leaves it out, as for a process in state D, Z or X.
+    #[serde(default)]
+    pub argv: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pane {
     pub id: String,
@@ -159,8 +170,9 @@ pub trait Herdr {
     /// Fails with [`events::PaneNotFound`] for a pane herdr hasn't started,
     /// as one restored to resume its agent once a client attaches.
     fn shell_pid(&self, pane_id: &str) -> Result<Option<u32>>;
-    /// The argv of each process in `pane_id`'s foreground. Read-only.
-    fn foreground_argv(&self, pane_id: &str) -> Result<Vec<Vec<String>>>;
+    /// The processes in `pane_id`'s foreground. Read-only. Fails with
+    /// [`events::PaneNotFound`] when herdr has no such pane, or none running yet.
+    fn foreground_processes(&self, pane_id: &str) -> Result<Vec<ForegroundProcess>>;
     /// The pane's visible screen as plain text. Read-only.
     fn visible_text(&self, pane_id: &str) -> Result<String>;
     /// The agent in `pane_id`'s last `lines` lines of output, unwrapped, as plain text. Read-only.
@@ -804,24 +816,15 @@ impl Herdr for CliHerdr {
             .and_then(|p| p.try_into().ok()))
     }
 
-    fn foreground_argv(&self, pane_id: &str) -> Result<Vec<Vec<String>>> {
+    fn foreground_processes(&self, pane_id: &str) -> Result<Vec<ForegroundProcess>> {
         #[derive(Deserialize)]
         struct ProcessInfo {
             #[serde(default)]
-            foreground_processes: Vec<Process>,
+            foreground_processes: Vec<ForegroundProcess>,
         }
-        #[derive(Deserialize)]
-        struct Process {
-            #[serde(default)]
-            argv: Vec<String>,
-        }
-        let result = self.call_ok(&["pane", "process-info", "--pane", pane_id])?;
+        let result = self.call_pane(&["pane", "process-info", "--pane", pane_id])?;
         let info: ProcessInfo = parse(&result["process_info"], "pane process-info")?;
-        Ok(info
-            .foreground_processes
-            .into_iter()
-            .map(|p| p.argv)
-            .collect())
+        Ok(info.foreground_processes)
     }
 
     // `pane read` prints plain text, not a JSON envelope.
