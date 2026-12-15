@@ -915,7 +915,7 @@ fn main() -> ExitCode {
         Command::Spawn(args) => ("spawn", state().and_then(|mut a| run_spawn(&mut a, args))),
         Command::Add(args) => ("add", state().and_then(|mut a| run_add(&mut a, args))),
         Command::Init(args) => ("init", run_init(args, state())),
-        Command::MergeGuard { herd } => ("merge-guard", run_merge_guard(&herd)),
+        Command::MergeGuard { herd } => ("merge-guard", run_merge_guard(&herd, state())),
         Command::Herds { settings } => ("herds", state().and_then(|a| run_herds(&a, settings))),
         Command::Herd { action } => ("herd", run_herd(action, state())),
         Command::LeadDefaults { set } => ("lead-defaults", run_lead_defaults(set)),
@@ -1086,7 +1086,7 @@ fn main() -> ExitCode {
             run_install_hook(remove, settings, skills_dir),
         ),
         Command::Docs { topic } => ("docs", run_docs(topic)),
-        Command::Update { check, version } => ("update", run_update(check, version)),
+        Command::Update { check, version } => ("update", run_update(check, version, state())),
         Command::InstallHerdrKeys { remove } => {
             ("install-herdr-keys", run_install_herdr_keys(remove))
         }
@@ -1176,7 +1176,7 @@ fn refuse_from_lead(
     let ledger = authority.ledger();
     let lead = match by_pane {
         true => own_lead(authority),
-        false => Paths::from_env().ok().and_then(|paths| {
+        false => Paths::of(authority).ok().and_then(|paths| {
             broker::find_lead(
                 &paths,
                 ledger,
@@ -1202,7 +1202,7 @@ fn own_lead_installs(authority: &EmbeddedAuthority) -> bool {
             .remove(lead.lead())
             .and_then(|record| record.herd)
             .context("the lead's herd")?;
-        Ok(herd::lead_switches(&Paths::from_env()?, &herd)?.install)
+        Ok(herd::lead_switches(&Paths::of(authority)?, &herd)?.install)
     };
     installs().unwrap_or(false)
 }
@@ -1229,7 +1229,7 @@ fn by_pane(command: &Command) -> bool {
 }
 
 fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<i32> {
-    let paths = Paths::from_env()?;
+    let paths = paths_of(&authority)?;
     match action {
         HerdAction::Get { herd, key } => println!("{}", herd::get(&paths, &herd, &key)?),
         HerdAction::Set { herd, key, value } => {
@@ -1293,6 +1293,14 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
     Ok(0)
 }
 
+/// `authority`'s [`Paths`]; with no authority, why [`Paths::from_env`] fails.
+fn paths_of(authority: &Result<EmbeddedAuthority>) -> Result<Paths> {
+    match authority {
+        Ok(authority) => Paths::of(authority),
+        Err(_) => Paths::from_env(),
+    }
+}
+
 fn config_path() -> Result<PathBuf> {
     Ok(Paths::from_env()?.config_dir().join("config.toml"))
 }
@@ -1346,8 +1354,8 @@ fn run_setup(args: SetupArgs) -> Result<i32> {
     Ok(0)
 }
 
-fn run_merge_guard(herd: &str) -> Result<i32> {
-    let paths = Paths::from_env()?;
+fn run_merge_guard(herd: &str, authority: Result<EmbeddedAuthority>) -> Result<i32> {
+    let paths = paths_of(&authority)?;
     merge_guard::setup(&paths, herd)?
         .iter()
         .for_each(|line| println!("{line}"));
@@ -1366,7 +1374,7 @@ fn run_lead_defaults(set: Option<String>) -> Result<i32> {
 }
 
 fn run_pause(authority: &EmbeddedAuthority, herds: &HerdsArg, reason: Option<&str>) -> Result<i32> {
-    let paths = Paths::from_env().context("herd")?;
+    let paths = Paths::of(authority).context("herd")?;
     let paused = authority.paused();
     let done = pause::pause(&paths, paused, herds.herds(), reason, SystemTime::now())?;
     done.lines.iter().for_each(|line| println!("{line}"));
@@ -1374,7 +1382,7 @@ fn run_pause(authority: &EmbeddedAuthority, herds: &HerdsArg, reason: Option<&st
 }
 
 fn run_resume(authority: &EmbeddedAuthority, herds: &HerdsArg) -> Result<i32> {
-    let paths = Paths::from_env().context("herd")?;
+    let paths = Paths::of(authority).context("herd")?;
     let ledger = authority.ledger();
     let mailboxes = authority.mailboxes();
     let done = pause::resume(
@@ -1431,7 +1439,7 @@ fn run_revive(
     startup: bool,
 ) -> Result<i32> {
     let refusal = "refused: revive is the shepherd's or the human's, and a lead runs this loopherd";
-    let paths = Paths::from_env()?;
+    let paths = Paths::of(authority)?;
     let caller = sandbox::calling_lead(&paths, &process::ProcFs, std::process::id());
     if !dry_run && !matches!(caller, Ok(None)) {
         bail!(refusal);
@@ -1440,7 +1448,7 @@ fn run_revive(
     let startup = match startup {
         false => None,
         true => {
-            let config = herd::config_file(&Paths::from_env().context("config")?);
+            let config = herd::config_file(&Paths::of(authority).context("config")?);
             let full = config::revive_on_startup(&config)?;
             // Never herdr's own answer: outside a hook that is whichever server the CLI reaches.
             let socket = socket_from_env().context(
@@ -1469,7 +1477,7 @@ fn run_revive(
         locks: authority.shared_locks(),
         server: startup.as_ref().and(platform::parent_id()),
         startup,
-        paths: Paths::from_env()?,
+        paths: Paths::of(authority)?,
         sandbox: sandbox::probe,
         broker: broker::start,
         restart_broker: |paths, lead, within| {
@@ -1558,7 +1566,7 @@ fn run_status(
         herds: authority.herds(),
     };
     // Paths needs HOME; without it status counts no herd's tasks.
-    let paths = Paths::from_env().ok();
+    let paths = Paths::of(authority).ok();
     let timeout = remote_timeout().unwrap_or_else(|e| {
         let default = humantime::format_duration(REMOTE_TIMEOUT);
         eprintln!("loopherd status: warning: {e:#}; counting tasks with the default {default}");
@@ -1613,7 +1621,7 @@ fn run_stats(
         claude_dir: claude_dir.as_deref(),
         gates: Some(authority.gates()),
     };
-    require_known(ledger, herd.as_deref())?;
+    require_known(authority.herds(), ledger, herd.as_deref())?;
     let (herds, warnings) = stats::stats(ledger, authority.mailboxes(), &query)?;
     match json {
         true => println!(
@@ -1631,7 +1639,7 @@ fn run_stats(
 fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32> {
     let subscriber = SocketSubscriber::new(CliHerdr.socket());
     let (herds, state, config) = (
-        Paths::from_env()?,
+        Paths::of(&authority)?,
         authority.local_paths().state.to_path_buf(),
         config_path()?,
     );
@@ -1895,7 +1903,7 @@ fn run_op(
     client: Option<&broker::Client>,
     op: &broker::Op,
 ) -> Result<i32> {
-    let paths = Paths::from_env().context("herd")?;
+    let paths = Paths::of(authority).context("herd")?;
     // A second handle, since the ledger is borrowed mutably throughout.
     let shepherd = authority.clone();
     let mut ctx = broker::Ctx {
@@ -1949,7 +1957,7 @@ impl broker::Sink for Printed {
 
 /// The broker of the lead running this loopherd, if a lead runs it.
 fn own_broker(authority: &EmbeddedAuthority) -> Option<broker::Client> {
-    let paths = Paths::from_env().ok()?;
+    let paths = Paths::of(authority).ok()?;
     Some(broker::Client::for_lead(
         &paths,
         own_lead(authority)?.lead(),
@@ -1960,7 +1968,7 @@ fn own_broker(authority: &EmbeddedAuthority) -> Option<broker::Client> {
 /// carry a dead lead's old id after a herdr restart, so only a lead ancestor
 /// makes it a lead's.
 fn own_lead(authority: &EmbeddedAuthority) -> Option<broker::Found> {
-    let paths = Paths::from_env().ok()?;
+    let paths = Paths::of(authority).ok()?;
     let ledger = authority.ledger();
     let id = own_pane();
     let shepherd = || shepherd_here(authority.shepherd(), id.as_deref()).is_some();
@@ -1994,7 +2002,8 @@ fn run_restart(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Re
 const WAITER_FD: &str = "LOOPHERD_RESTART_WAITER_FD";
 
 fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
-    let caller = sandbox::calling_lead(&Paths::from_env()?, &process::ProcFs, std::process::id());
+    let caller =
+        sandbox::calling_lead(&Paths::of(authority)?, &process::ProcFs, std::process::id());
     if matches!(caller, Ok(None))
         && let Some(place) = shepherd_here(authority.shepherd(), own_pane().as_deref())
     {
@@ -2010,7 +2019,7 @@ fn arm_shepherd(
     authority: &EmbeddedAuthority,
     place: &shepherd_resume::Place,
 ) -> Result<shepherd_restart::Armed> {
-    let config = Paths::from_env()?.config_dir().join("config.toml");
+    let config = Paths::of(authority)?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
     let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
@@ -2032,7 +2041,7 @@ fn arm_shepherd_at_stop(
     authority: &EmbeddedAuthority,
     place: &shepherd_resume::Place,
 ) -> Result<()> {
-    let config = Paths::from_env()?.config_dir().join("config.toml");
+    let config = Paths::of(authority)?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
     let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
@@ -2165,7 +2174,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
     // Before anything slow: an install landing during startup renames over this image's path.
     let origin = broker::origin();
     let inherited = broker::inherited_lock();
-    let paths = Paths::from_env().context("herd")?;
+    let paths = paths_of(&authority).context("herd")?;
     let mut env =
         broker::lead_env(&paths, lead).with_context(|| format!("{lead}'s broker can't start"))?;
     if check {
@@ -2243,7 +2252,7 @@ fn run_broker_restart(authority: &EmbeddedAuthority, lead: &str) -> Result<i32> 
             "{lead}'s broker is left as it was; run loopherd broker-restart {lead} to try again"
         )
     })?;
-    let paths = Paths::from_env()?;
+    let paths = Paths::of(authority)?;
     let caller = sandbox::calling_lead(&paths, &process::ProcFs, std::process::id());
     let ledger = authority.ledger();
     // A broker, or a command its request runs, would wait on itself.
@@ -2279,7 +2288,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         return run_shepherd_wait(&authority, fd);
     }
     let _claim = restart::adopt_claim(&state, name, fd)?;
-    let paths = Paths::from_env().inspect_err(|e| {
+    let paths = Paths::of(&authority).inspect_err(|e| {
         let text = format!("self-restart failed: {e:#}");
         let note = report::Entry::new(SystemTime::now(), report::Body::Note { text });
         let _ = mailboxes.append(name, &note);
@@ -2312,7 +2321,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
 fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
     let state = authority.local_paths().state;
     let mailboxes = authority.mailboxes();
-    let config_file = Paths::from_env().map(|p| p.config_dir().join("config.toml"));
+    let config_file = Paths::of(authority).map(|p| p.config_dir().join("config.toml"));
     let mut notify = |text: &str| match &config_file {
         Ok(config_file) => notify_self_restart(text, config_file, mailboxes),
         Err(e) => eprintln!("loopherd restart-wait: warning: sent no notification: {e:#}"),
@@ -2421,7 +2430,7 @@ fn run_report(
         text,
         SystemTime::now(),
     )?;
-    let config = Paths::from_env().map(|p| p.config_dir().join("config.toml"));
+    let config = Paths::of(authority).map(|p| p.config_dir().join("config.toml"));
     let labels = config.is_ok_and(|config| notify::labels_panes(&config));
     if kind != Kind::Question || !labels {
         return Ok(0);
@@ -2482,7 +2491,7 @@ fn run_reports(
     tail: Option<NonZeroUsize>,
 ) -> Result<i32> {
     let ledger = authority.ledger();
-    require_known(ledger, herd.as_deref())?;
+    require_known(authority.herds(), ledger, herd.as_deref())?;
     let filter = Filter {
         names: &names,
         herd: herd.as_deref(),
@@ -2501,9 +2510,13 @@ fn run_reports(
 }
 
 /// Refuses a `--herd` naming no herd, so a typo isn't read as a quiet herd.
-fn require_known(ledger: &dyn Ledger, herd: Option<&str>) -> Result<()> {
+fn require_known(
+    herds: &dyn crate::authority::Herds,
+    ledger: &dyn Ledger,
+    herd: Option<&str>,
+) -> Result<()> {
     match herd {
-        Some(herd) if !herd::known(&*Paths::from_env()?.definitions, ledger, herd)? => {
+        Some(herd) if !herd::known(herds, ledger, herd)? => {
             bail!("no herd {herd}")
         }
         _ => Ok(()),
@@ -2516,7 +2529,7 @@ fn run_watch(
     timeout: Option<u64>,
     settings: Option<PathBuf>,
 ) -> Result<i32> {
-    let herd_paths = Paths::from_env().context("herd")?;
+    let herd_paths = Paths::of(authority).context("herd")?;
     let caller = sandbox::calling_lead(&herd_paths, &process::ProcFs, std::process::id())?;
     let settings = match (settings, &caller) {
         // Outside the sandbox, reading it would reach files the lead's sandbox denies.
@@ -2752,7 +2765,7 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     }
     let handoff = |member: &ledger::AgentRecord| {
         let limit = |model: Option<&str>| {
-            Paths::from_env().and_then(|paths| herd::context_limit(&paths, member, model))
+            Paths::of(&handoffs).and_then(|paths| herd::context_limit(&paths, member, model))
         };
         let note = |text| {
             let entry = report::Entry::new(SystemTime::now(), report::Body::Note { text });
@@ -2959,7 +2972,7 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let state = authority.local_paths().state.to_path_buf();
     if let Some(place) = shepherd_here(authority.shepherd(), Some(&pane)) {
         let mailboxes = authority.mailboxes();
-        let mut notify = |text: &str| match Paths::from_env() {
+        let mut notify = |text: &str| match Paths::of(&authority) {
             Ok(paths) => {
                 notify_self_restart(text, &paths.config_dir().join("config.toml"), mailboxes)
             }
@@ -3012,7 +3025,7 @@ fn run_tool_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         lineage: &own_lineage(),
         socket: Some(&socket),
     };
-    let switches = |herd: &str| herd::lead_switches(&Paths::from_env()?, herd);
+    let switches = |herd: &str| herd::lead_switches(&Paths::of(&authority)?, herd);
     if let Some(reason) = tool_hook::tool_hook(ledger, &pane, &input, &switches)? {
         println!("{}", tool_hook::deny(&reason));
     }
@@ -3040,7 +3053,7 @@ fn run_doctor(
     trackers: bool,
     herd: Option<String>,
 ) -> Result<i32> {
-    let setup = herd::Paths::from_env().and_then(|paths| {
+    let setup = paths_of(&authority).and_then(|paths| {
         Ok(doctor::Setup {
             paths,
             authority: authority?,
@@ -3054,18 +3067,18 @@ fn run_doctor(
             &CliHerdr,
             &process::ProcFs,
         )?;
-        if let Ok(paths) = Paths::from_env() {
+        if let Ok(setup) = &setup {
             let rules = github::GhCli::default();
-            checks.extend(doctor::ruleset_checks(&paths, herd.as_deref(), &rules));
+            checks.extend(doctor::ruleset_checks(
+                &setup.paths,
+                herd.as_deref(),
+                &rules,
+            ));
         }
         if trackers {
-            let paths = Paths::from_env()?;
+            let paths = &setup.as_ref().map_err(|e| anyhow!("{e:#}"))?.paths;
             let only = herd.as_deref();
-            checks.extend(doctor::tracker_checks(
-                &paths,
-                only,
-                doctor::TRACKER_TIMEOUT,
-            ));
+            checks.extend(doctor::tracker_checks(paths, only, doctor::TRACKER_TIMEOUT));
         }
         Ok(checks)
     });
@@ -3083,7 +3096,11 @@ fn run_doctor(
     Ok(doctor::exit_code(&checks))
 }
 
-fn run_update(check: bool, version: Option<String>) -> Result<i32> {
+fn run_update(
+    check: bool,
+    version: Option<String>,
+    authority: Result<EmbeddedAuthority>,
+) -> Result<i32> {
     let places = (|| -> Result<update::Places> {
         let installed = match cfg!(windows) {
             true => {
@@ -3094,7 +3111,7 @@ fn run_update(check: bool, version: Option<String>) -> Result<i32> {
                 .join(".local/bin/loopherd"),
         };
         Ok(update::Places {
-            paths: Paths::from_env()?,
+            paths: paths_of(&authority)?,
             installed,
             running: std::env::current_exe().context("find this binary")?,
             base: release_base(),
@@ -3457,12 +3474,12 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
         claude_args: args.claude_args,
         member_of: None,
     };
-    let ledger = authority.ledger_mut();
-    let inherited = inherited_workspace(ledger)?;
+    let inherited = inherited_workspace(authority.ledger())?;
     let trust = match &req.worktree {
-        Some(_) => Some(trust::Trust::of(&Paths::from_env()?)),
+        Some(_) => Some(trust::Trust::of(&Paths::of(authority)?)),
         None => None,
     };
+    let ledger = authority.ledger_mut();
     let spawned = spawn(
         &CliHerdr,
         ledger,
@@ -3489,7 +3506,7 @@ fn run_add(authority: &mut EmbeddedAuthority, args: AddArgs) -> Result<i32> {
 }
 
 fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
-    let paths = Paths::from_env().context("herd")?;
+    let paths = Paths::of(authority).context("herd")?;
     let req = LeadRequest {
         herd: args.herd,
         claude_args: args.claude_args,
@@ -3548,7 +3565,7 @@ fn run_init(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<i32>
 }
 
 fn init_or_diff(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<i32> {
-    let paths = Paths::from_env().context("herd")?;
+    let paths = paths_of(&authority).context("herd")?;
     let dir = std::env::current_dir().context("current directory")?;
     let req = init::Request {
         dir: &dir,
@@ -3605,7 +3622,7 @@ fn run_herds(authority: &EmbeddedAuthority, settings: Option<PathBuf>) -> Result
         Some(settings) => settings,
         None => install_hook::default_settings()?,
     };
-    let paths = Paths::from_env().context("herd")?;
+    let paths = Paths::of(authority).context("herd")?;
     let (report, code) = herds(&paths, authority.paused(), &settings)?;
     println!("{report}");
     Ok(code)

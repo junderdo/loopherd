@@ -1757,6 +1757,27 @@ fn c() {}
         );
     }
 
+    #[test]
+    fn production_lines_keep_code_after_a_cfg_test_raw_string_or_multi_line_comment() {
+        let drive =
+            "#[cfg(test)]\nconst DRIVE: &str = r\"C:\\\"; // a drive\nfn a() {\n    x();\n}\n";
+        let url = "#[cfg(test)]\nconst URL: &str = r#\"a \" // b\"#;\nfn b() {\n    x();\n}\n";
+        let comment =
+            "#[cfg(test)]\n/*\n * A stand-in.\n */\nfn fake() {}\nfn c() {\n    x();\n}\n";
+
+        for (text, function) in [
+            (drive, "fn a() {"),
+            (url, "fn b() {"),
+            (comment, "fn c() {"),
+        ] {
+            assert_eq!(
+                production_lines(text).collect::<Vec<_>>(),
+                [function, "    x();", "}"],
+                "{text}"
+            );
+        }
+    }
+
     /// Functions outside `report.rs` that may build a mailbox path through
     /// `report::local`, which takes any directory. Each takes its state dir
     /// from a `local_paths()` caller.
@@ -1800,7 +1821,7 @@ fn c() {}
             if let Some(name) = defined {
                 let indent = &line[..line.len() - line.trim_start().len()];
                 closing = if code.trim_end().ends_with(['}', ';']) {
-                    line.to_string()
+                    code.trim_end().to_string()
                 } else {
                     format!("{indent}}}")
                 };
@@ -1812,7 +1833,7 @@ fn c() {}
             if (code.contains("local::") || code.contains("local as ")) && !allowed {
                 strays.push(format!("{file}: {function}: {}", line.trim()));
             }
-            if line == closing {
+            if code.trim_end() == closing {
                 (function, closing) = (String::new(), String::new());
             }
         }
@@ -1836,6 +1857,19 @@ fn c() {}
     #[test]
     fn the_report_local_check_credits_no_item_after_a_pinned_function_to_it() {
         let text = "fn run_view(dir: &Path) {\n    let mailboxes = report::local::dir(dir);\n}\nstatic PROBE: fn(&Path) -> PathBuf = report::local::dir;\nfn run_herd() {}\nconst DIR: fn(&Path) -> PathBuf = report::local::dir;\n";
+
+        assert_eq!(
+            report_local_strays("main.rs", text),
+            [
+                "main.rs: : static PROBE: fn(&Path) -> PathBuf = report::local::dir;",
+                "main.rs: : const DIR: fn(&Path) -> PathBuf = report::local::dir;",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_report_local_check_ends_a_pinned_function_at_a_commented_closing_brace() {
+        let text = "fn run_view(dir: &Path) {\n    let mailboxes = report::local::dir(dir);\n} // run_view\nstatic PROBE: fn(&Path) -> PathBuf = report::local::dir;\nfn run_herd() {} // inline\nconst DIR: fn(&Path) -> PathBuf = report::local::dir;\n";
 
         assert_eq!(
             report_local_strays("main.rs", text),
@@ -2228,7 +2262,7 @@ fn c() {}
         // `Paths.state`: the sandbox rules, the broker's request dirs and
         // the broker's restart claims; `Paths.definitions_dir`: the lead
         // sandbox's rule letting a lead read the herd definitions.
-        ("herd.rs", "from_env"),
+        ("herd.rs", "of"),
         // Its definition, and the watch locks built from it.
         ("authority.rs", "local_paths"),
         ("authority.rs", "watch_locks"),
@@ -2352,7 +2386,7 @@ fn c() {}
         ("doctor.rs", "pause_checks"),
         // `Paths` filling its dirs from `local_paths()`, and the locks dir a
         // sandboxed lead is denied.
-        ("herd.rs", "from_env"),
+        ("herd.rs", "of"),
         ("herd.rs", "locks_dir"),
         // `Paths`' Debug output, which shows its dirs.
         ("herd.rs", "fmt"),
