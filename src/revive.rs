@@ -1496,6 +1496,42 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_in_its_clone_has_its_trust_given_again_before_it_resumes() {
+        let origin = tempfile::tempdir().unwrap();
+        crate::worktree::testing::repo_with_origin(origin.path());
+        std::fs::create_dir_all(own_repo().parent().unwrap()).unwrap();
+        crate::worktree::testing::git_in(
+            origin.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.path().join("origin.git").to_str().unwrap(),
+                own_repo().to_str().unwrap(),
+            ],
+        );
+        let clone = crate::worktree::ensure_detached_clone(&own_repo(), "lead-h").unwrap();
+        let herdr = herdr();
+        let req = request();
+        let mut ledger = ledger([AgentRecord {
+            repo: own_repo(),
+            ..lead("lead-h", &clone)
+        }]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&req.paths.claude_json).unwrap())
+                .unwrap();
+        let key = clone.canonicalize().unwrap();
+        assert_eq!(
+            config["projects"][key.to_str().unwrap()]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(herdr.tabs()[0].cwd, clone);
+    }
+
+    #[test]
     fn a_sandboxed_worker_resumes_in_and_may_write_its_kept_worktree_not_the_ledgers() {
         let cwd = tempfile::tempdir().unwrap();
         let claimed = tempfile::tempdir().unwrap();

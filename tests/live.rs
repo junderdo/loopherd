@@ -626,6 +626,71 @@ impl Drop for RemoveWorktree {
     }
 }
 
+/// Clones `repo`'s origin to `worktree` detached at origin's default branch,
+/// marked as `loopherd lead` marks the clone it makes for `repo`.
+fn lead_clone(repo: &Path, worktree: &Path) {
+    let read = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let origin = read(&["config", "--get", "remote.origin.url"]);
+    let common = read(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let marker = format!(
+        "loopherd.checkout={}",
+        repo.canonicalize().unwrap().display()
+    );
+    let cloned = Command::new("git")
+        .args(["clone", "--quiet", "--no-checkout", "--reference", &common])
+        .args(["--dissociate", "-c", &marker, &origin])
+        .arg(worktree)
+        .output()
+        .unwrap();
+    assert!(cloned.status.success(), "{cloned:?}");
+    let detached = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["checkout", "--quiet", "--detach", "origin/HEAD"])
+        .output()
+        .unwrap();
+    assert!(detached.status.success(), "{detached:?}");
+}
+
+/// Removes a lead's clone, then retires and closes it, which drops the trust
+/// `lead` gave the clone in the human's Claude config.
+struct RetireLead {
+    state: PathBuf,
+    config: PathBuf,
+    name: String,
+    worktree: PathBuf,
+}
+
+impl RetireLead {
+    fn new(state: &Path, config: &Path, name: &str, worktree: &Path) -> RetireLead {
+        RetireLead {
+            state: state.to_path_buf(),
+            config: config.to_path_buf(),
+            name: name.to_string(),
+            worktree: worktree.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for RetireLead {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.worktree);
+        let _ = retire_close(&self.state, &self.config, &self.name);
+        if let Some(container) = self.worktree.parent() {
+            let _ = std::fs::remove_dir(container);
+        }
+    }
+}
+
 /// Whether doctor finds the sandbox able to start and to block Unix sockets.
 fn sandbox_can_start(state: &Path, config: &Path, herd: &str) -> bool {
     let doctor = dev(env!("CARGO_BIN_EXE_loopherd"))
@@ -683,7 +748,7 @@ fn a_lead_starts_with_no_mcp_tools() {
     }
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
-    // This checkout is already trusted; a fresh repo would stop the lead at the trust dialog.
+    // The lead works in its own trusted clone of this checkout's origin.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let herd = format!("lh-live-mcp-{}", std::process::id());
     let name = format!("lead-{herd}");
@@ -694,8 +759,8 @@ fn a_lead_starts_with_no_mcp_tools() {
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _worktree = RemoveWorktree(repo.clone(), worktree.clone());
     let config = state.path().join("loopherd/config");
+    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     let probe = worktree.join("mcp-probe");
@@ -759,7 +824,7 @@ fn a_lead_starts_with_no_mcp_tools() {
 fn herdr_from_a_lead(herd: &str, lead_line: &str) -> String {
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
-    // This checkout is already trusted; a fresh repo would stop the lead at the trust dialog.
+    // The lead works in its own trusted clone of this checkout's origin.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let name = format!("lead-{herd}");
     let checkout = repo.file_name().unwrap().to_str().unwrap();
@@ -769,8 +834,8 @@ fn herdr_from_a_lead(herd: &str, lead_line: &str) -> String {
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _worktree = RemoveWorktree(repo.clone(), worktree.clone());
     let config = state.path().join("loopherd/config");
+    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     let out_file = worktree.join("socket-probe");
@@ -888,8 +953,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     }
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
-    // This checkout is already trusted; a fresh repo would stop the lead at the trust dialog,
-    // which trusts a whole repository.
+    // The lead works in its own trusted clone of this checkout's origin.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let herd = format!("lh-live-sbx-{}", std::process::id());
     let name = format!("lead-{herd}");
@@ -900,7 +964,6 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _worktree = RemoveWorktree(repo.clone(), worktree.clone());
     // Inside the state dir, which the sandbox lets the lead write, so only the config dir's deny stops it.
     let config = state.path().join("loopherd/config");
     let herds = config.join("herds");
@@ -1060,18 +1123,11 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
         eprintln!("skipped: this checkout can't hold a sandboxed lead to its worktree: {exposed}");
         return;
     }
+    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
     let _cleanup = CloseTab(name.clone());
     // The human's own hooks write the real state dir, so the probe's restart --self would wait
-    // forever on a stop. `lead` reuses a worktree that exists, so these hooks come with it.
-    let added = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["worktree", "add", "--quiet", "--detach"])
-        .arg(&worktree)
-        .arg("HEAD")
-        .output()
-        .unwrap();
-    assert!(added.status.success(), "{added:?}");
+    // forever on a stop. `lead` reuses a clone it made that exists, so these hooks come with it.
+    lead_clone(&repo, &worktree);
     let hook = |event: &str| {
         serde_json::json!([{"hooks": [{
             "type": "command",
@@ -1610,7 +1666,7 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
         ("XDG_STATE_HOME", state.path().as_os_str()),
         ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
     ]);
-    // This checkout is already trusted; a fresh repo would stop the lead at the trust dialog.
+    // The lead works in its own trusted clone of this checkout's origin.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let herd = format!("lh-live-gitcfg-{}", std::process::id());
     let name = format!("lead-{herd}");
@@ -1621,7 +1677,7 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _worktree = RemoveWorktree(repo.clone(), worktree.clone());
+    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
     let _probe = UnsetProbe(repo.clone());
     server.ok(&[
         "workspace",
@@ -1786,7 +1842,7 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
         ("XDG_STATE_HOME", state.path().as_os_str()),
         ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
     ]);
-    // This checkout is already trusted; a fresh repo would stop the lead at the trust dialog.
+    // The lead works in its own trusted clone of this checkout's origin.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let herd = format!("lh-live-killed-{}", std::process::id());
     let name = format!("lead-{herd}");
@@ -1797,7 +1853,7 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _worktree = RemoveWorktree(repo.clone(), worktree);
+    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
     server.ok(&[
         "workspace",
         "create",
@@ -1932,7 +1988,7 @@ fn a_credentials_lead_reads_only_its_own_key_of_loopherds_config_and_no_windows_
     }
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
-    // This checkout is already trusted, and its origin is on GitHub, as credentials need.
+    // This checkout's origin is on GitHub, as credentials need.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let herd = format!("lh-live-cred-{}", std::process::id());
     let name = format!("lead-{herd}");
@@ -1943,9 +1999,9 @@ fn a_credentials_lead_reads_only_its_own_key_of_loopherds_config_and_no_windows_
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _worktree = RemoveWorktree(repo.clone(), worktree.clone());
     let state_dir = state.path().join("loopherd");
     let config = state.path().join("config");
+    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
     let credentials = config.join("credentials");
     let herds = config.join("herds");
     let sandbox = config.join("sandbox");
@@ -2138,7 +2194,7 @@ fn a_credentials_leads_file_tools_are_refused_proc_and_its_sandbox_cant_see_its_
     }
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
-    // This checkout is already trusted, and its origin is on GitHub, as credentials need.
+    // This checkout's origin is on GitHub, as credentials need.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let herd = format!("lh-live-proc-{}", std::process::id());
     let name = format!("lead-{herd}");
@@ -2149,8 +2205,8 @@ fn a_credentials_leads_file_tools_are_refused_proc_and_its_sandbox_cant_see_its_
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _worktree = RemoveWorktree(repo.clone(), worktree.clone());
     let config = state.path().join("config");
+    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
     let credentials = config.join("credentials");
     let herds = config.join("herds");
     for dir in [&credentials, &herds] {
@@ -2261,7 +2317,7 @@ fn a_sandboxed_lead_s_feed_tell_read_and_status_go_through_its_broker_and_stop_a
     }
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
-    // This checkout is already trusted; a fresh repo would stop the lead at the trust dialog.
+    // The lead works in its own trusted clone of this checkout's origin.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let herd = format!("lh-live-brk-{}", std::process::id());
     let name = format!("lead-{herd}");
@@ -2274,9 +2330,9 @@ fn a_sandboxed_lead_s_feed_tell_read_and_status_go_through_its_broker_and_stop_a
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _worktree = RemoveWorktree(repo.clone(), worktree.clone());
     let state_dir = state.path().join("loopherd");
     let config = state_dir.join("config");
+    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     // Another herd's member; the broker refuses it from the ledger, before any herdr call.
