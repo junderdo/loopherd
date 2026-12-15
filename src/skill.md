@@ -1305,7 +1305,8 @@ What differs from the shepherd:
   sandbox (D104), and `scripts/install` or a bare `loopherd update` (no
   flags) too with `install` on: a
   `cd x &&`, a redirect, `$(…)` or a path to the binary keeps it inside,
-  where it can't write its files in `reports/`. Your watch refuses `--settings`. `revive` is the shepherd's
+  where it can't write its files in `reports/`; a `scripts/install` kept
+  inside fails with an error saying to run it bare. Your watch refuses `--settings`. `revive` is the shepherd's
   or the human's. `tell`, `read`, `restart` and `prompt` reach only your
   own herd's unretired workers, and `retire` and `release` only your
   herd's workers, retired or not; `retire --close` and `release` also keep
