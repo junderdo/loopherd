@@ -560,7 +560,8 @@ fn rearm_lead(
             Err(error) => Rearm::Failed(error),
             Ok(_) if req.dry_run => Rearm::WouldSend,
             Ok(_) => match prompt_when_ready(herdr, req, name, ready_by).and_then(|()| match pane {
-                Some(pane) => ensure_submitted(herdr, name, pane, REARM_PROMPT),
+                // A live lead's status before the re-arm isn't read, so it may be done.
+                Some(pane) => ensure_submitted(herdr, name, pane, REARM_PROMPT, true),
                 None => Ok(()),
             }) {
                 Ok(()) => Rearm::Sent,

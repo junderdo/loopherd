@@ -360,7 +360,8 @@ pub fn spawn(
     // The member is recorded and running, so a failed check is reported, not
     // returned, letting callers finish their bookkeeping for it.
     let unconfirmed = prompt.as_ref().and_then(|text| {
-        ensure_submitted(herdr, &req.name, &tab.pane_id, text)
+        let done_before = agent.status != AgentStatus::Idle;
+        ensure_submitted(herdr, &req.name, &tab.pane_id, text, done_before)
             .with_context(|| format!("checking {}'s prompt was submitted", req.name))
             .err()
             .map(Unconfirmed::from_check)
@@ -1047,6 +1048,22 @@ mod tests {
                     .into(),
                 UNCONFIRMED_EXIT
             )
+        );
+        assert!(herdr.submits().is_empty());
+    }
+
+    #[test]
+    fn a_fresh_member_that_finishes_its_prompt_inside_the_wait_is_confirmed_by_done() {
+        let herdr = herdr();
+        herdr.set_done_on_prompt();
+        herdr.set_screen_on_prompt("w1:p1", "❯ Try \"fix lint errors\"\n");
+        let mut ledger = MemLedger::default();
+
+        let spawned = run(&herdr, &mut ledger, &request("a")).unwrap();
+
+        assert_eq!(
+            spawned.report("a"),
+            ("tab w1:t1\npane w1:p1\nsession session-a".into(), 0)
         );
         assert!(herdr.submits().is_empty());
     }
