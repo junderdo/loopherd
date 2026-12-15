@@ -3268,6 +3268,12 @@ mod tests {
         problems_on(m, None, herdr)
     }
 
+    /// A temp dir short enough that `claude-<uid>` under it stays within a
+    /// sandboxed command's temp-dir limit, whatever TMPDIR the test runs under.
+    fn short_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new().tempdir_in("/tmp").unwrap()
+    }
+
     /// Each warning and failure line, without the summary.
     fn problems_on(m: &Machine, herd: Option<&str>, herdr: &FakeHerdr) -> Vec<String> {
         let (out, _) = run_on(m, herd, herdr);
@@ -4965,8 +4971,9 @@ mod tests {
     #[test]
     fn a_leads_repo_inside_claudes_temp_dir_fails_under_require_and_warns_under_prefer() {
         let mut m = machine(&ALL);
-        m.setup.as_mut().unwrap().paths.env = crate::test_fakes::claude_tmpdir_env(m.dir.path());
-        let root = m.dir.path().join(crate::test_fakes::claude_uid_dir());
+        let base = short_tempdir();
+        m.setup.as_mut().unwrap().paths.env = crate::test_fakes::claude_tmpdir_env(base.path());
+        let root = base.path().join(crate::test_fakes::claude_uid_dir());
         let repo = root.join("proj");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         let lead = |mode: &str| {
@@ -5048,7 +5055,7 @@ mod tests {
         );
 
         // Where only the pin is exposed, reviving pins this env's instead.
-        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = short_tempdir();
         m.setup.as_mut().unwrap().paths.env =
             crate::test_fakes::claude_tmpdir_env(elsewhere.path());
         let found = problems(&m, &herdr());
@@ -5081,7 +5088,7 @@ mod tests {
                 .any(|p| p.contains("sandbox repo") || p.contains("sandbox temp dir")),
             "{found:?}"
         );
-        m.setup.as_mut().unwrap().paths.env = crate::test_fakes::claude_tmpdir_env(m.dir.path());
+        m.setup.as_mut().unwrap().paths.env = crate::test_fakes::claude_tmpdir_env(base.path());
         std::fs::write(
             &settings,
             r#"{"env": {"CLAUDE_CODE_TMPDIR": "/srv/elsewhere"}}"#,
@@ -5107,7 +5114,7 @@ mod tests {
 
         // A pinned base too long for its commands' temp dir opens the pinned OS one too.
         let long = "/srv/a-claude-code-temp-dir-too-long-for-commands";
-        let os = m.dir.path().display().to_string();
+        let os = base.path().display().to_string();
         std::fs::write(
             &settings,
             format!(r#"{{"env": {{"CLAUDE_CODE_TMPDIR": {long:?}, "TMPDIR": {os:?}}}}}"#),
