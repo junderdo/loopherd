@@ -2345,6 +2345,8 @@ fn c() {}
         ("broker.rs", "restart"),
         ("broker.rs", "serve"),
         ("broker.rs", "requests_dir"),
+        // The restart claims revive holds while it prompts a lead.
+        ("revive.rs", "claim_restart"),
         // A lead's watch lock, which its status reads, and the dir it is in.
         ("broker.rs", "status"),
         ("watch.rs", "in_state"),
