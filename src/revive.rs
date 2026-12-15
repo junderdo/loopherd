@@ -230,7 +230,10 @@ pub fn revive(
             }
         }
         let restarting = match &claim {
-            Claim::Waiter => Some(Restarting::Waiting),
+            // A waiter restarts only a handoff that waits; any other one gives up unprompted.
+            Claim::Waiter => restart::handoff_waiting(&req.mailboxes, &*req.handoffs, &record.name)
+                .unwrap_or(false)
+                .then_some(Restarting::Waiting),
             Claim::Running => Some(Restarting::Running),
             Claim::Free { .. } if record.is_lead() && !req.brokers_only => {
                 restarted_since(&req.mailboxes, &record.name, began)
@@ -2897,6 +2900,7 @@ mod tests {
     fn a_lead_with_a_self_restart_waiting_is_not_prompted() {
         let (_cwd, herdr, mut ledger) = alive_lead();
         let req = request();
+        hand_off(&req, "lead-h", None);
         let _waiter = restart::take(&req.paths.state, "lead-h", "waiter")
             .unwrap()
             .unwrap();
@@ -2914,6 +2918,50 @@ mod tests {
                 .is_some(),
             "revive kept the restart lock"
         );
+    }
+
+    #[test]
+    fn a_lead_revived_mid_turn_with_a_self_restart_waiting_is_prompted() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = request();
+        let file = crate::handoff::path(&req.paths.state, "lead-h");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "at step 3").unwrap();
+        for body in [
+            Body::Handoff {
+                text: "at step 3".into(),
+            },
+            Body::Start { resumed: true },
+        ] {
+            req.mailboxes
+                .append("lead-h", &Entry::new(SystemTime::now(), body))
+                .unwrap();
+        }
+        let _waiter = restart::take(&req.paths.state, "lead-h", "waiter")
+            .unwrap()
+            .unwrap();
+
+        let (out, _) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(out, "resumed lead-h w1:p1 (prompted to re-arm its watch)");
+        assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_lead_whose_stop_after_its_handoff_failed_is_prompted_with_a_self_restart_waiting() {
+        let (_cwd, herdr, mut ledger) = alive_lead();
+        let req = request();
+        hand_off(&req, "lead-h", Some("overloaded"));
+        let _waiter = restart::take(&req.paths.state, "lead-h", "waiter")
+            .unwrap()
+            .unwrap();
+
+        let (out, _) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(out, "alive lead-h w1:p4 (prompted to re-arm its watch)");
+        assert_eq!(herdr.prompts(), rearmed("lead-h"));
     }
 
     #[test]
