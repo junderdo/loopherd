@@ -433,7 +433,7 @@ impl EmbeddedAuthority {
 
     /// The watches' liveness locks, kept on this host beside the mailboxes.
     pub fn watch_locks(&self) -> WatchLocks {
-        WatchLocks::in_dir(&crate::report::local::dir(self.local_paths().state))
+        WatchLocks::in_state(self.local_paths().state)
     }
 
     /// The paths on this machine, for a path printed, deleted or handed to
@@ -1765,8 +1765,8 @@ fn c() {}
         ("herd/remove.rs", "member_files"),
         ("herd/remove.rs", "mailbox_dirs"),
         ("tui/mail.rs", "read"),
-        // The watch locks beside them, which a lead's status reads.
-        ("broker.rs", "status"),
+        // The watch locks beside them.
+        ("watch.rs", "in_state"),
     ];
 
     #[test]
@@ -2280,6 +2280,7 @@ fn c() {}
         "FileLocks::new(",
         "FileGates::new(",
         "Mailboxes::in_state(",
+        "WatchLocks::in_state(",
         // `Paths.state` and `Paths.paused`, filled from `local_paths()`,
         // and any binding's `state` or `paused` dir used as a path.
         "paths.state",
@@ -2290,6 +2291,8 @@ fn c() {}
         ".state.to_path_buf(",
         ".paused.join(",
         ".paused.display(",
+        ".paused.as_path(",
+        ".paused.to_path_buf(",
     ];
 
     /// Modules that may name state paths: the embedded authority's stores,
@@ -2318,6 +2321,8 @@ fn c() {}
         ("restart.rs", "take"),
         // The view panes open on this host, for revive to reopen.
         ("view_pane/restore.rs", "dir"),
+        // Those views' panes, which revive must not resume a member in.
+        ("revive.rs", "view_panes"),
         // Which of this host's Claude sessions were asked to hand off or
         // told of a limit, so each is told once.
         ("context.rs", "ask"),
@@ -2334,14 +2339,17 @@ fn c() {}
         ("broker.rs", "restart"),
         ("broker.rs", "serve"),
         ("broker.rs", "requests_dir"),
-        // A lead's watch lock, which its status reads.
+        // A lead's watch lock, which its status reads, and the dir it is in.
         ("broker.rs", "status"),
+        ("watch.rs", "in_state"),
         // The pauses' dir doctor's fix hint prints.
         ("doctor.rs", "pause_checks"),
         // `Paths` filling its dirs from `local_paths()`, and the locks dir a
         // sandboxed lead is denied.
         ("herd.rs", "from_env"),
         ("herd.rs", "locks_dir"),
+        // `Paths`' Debug output, which shows its dirs.
+        ("herd.rs", "fmt"),
         // A test's `Paths`, under temp dirs.
         ("herd.rs", "configured"),
         // The clones this host's `.claude.json` was told to trust.
@@ -2377,11 +2385,25 @@ fn c() {}
                 .any(|&(f, func)| f == file && func == function);
             // `local_paths()`'s callers are capped by their own test.
             let read = code.replace("local_paths().state", "local_paths()");
-            if STATE_PATHS.iter().any(|name| read.contains(name)) && !allowed {
+            let names = STATE_PATHS.iter().any(|name| read.contains(name));
+            if (names || lends_a_state_dir(&read)) && !allowed {
                 strays.push(format!("{file}: {function}: {code}"));
             }
         }
         strays
+    }
+
+    /// Whether `code` borrows a binding's `state` or `paused` dir as an
+    /// argument, as in `read_dir(&p.state)`.
+    fn lends_a_state_dir(code: &str) -> bool {
+        [".state", ".paused"].iter().any(|field| {
+            code.match_indices(field).any(|(at, _)| {
+                let after = code[at + field.len()..].chars().next();
+                let path = code[..at]
+                    .trim_end_matches(|c: char| c.is_alphanumeric() || "_.()".contains(c));
+                matches!(after, Some(')' | ',')) && path.ends_with('&')
+            })
+        })
     }
 
     /// `text`'s lines as trimmed code without comments, each with the
@@ -2424,6 +2446,53 @@ fn run_more(paths: &Paths) -> PathBuf {
             [
                 "main.rs: run_other: paths.state.join(\"ledger.json\")",
                 "main.rs: run_more: paths.state.join(\"paused\")",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_sees_a_chain_past_a_comment_line_before_its_links() {
+        let text = "fn run_other(paths: &Paths) -> PathBuf {
+    paths
+        // the state dir
+        .state
+        .join(\"x\")
+}
+fn run_more(p: &Paths) {
+    let x = p
+        // ledger
+        .join(\"ledger.json\");
+}
+";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            [
+                "main.rs: run_other: paths.state.join(\"x\")",
+                "main.rs: run_more: let x = p.join(\"ledger.json\");",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_catches_a_state_or_pause_dir_lent_or_read_as_a_path() {
+        let text = "fn run_other(p: &Paths) {
+    let entries = std::fs::read_dir(&p.state);
+    let gone = p.paused.to_path_buf().exists();
+    let pauses = p.paused.as_path();
+}
+fn run_more(p: &Paths) {
+    let lent = list(&p.paused, &self.paths().state);
+}
+";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            [
+                "main.rs: run_other: let entries = std::fs::read_dir(&p.state);",
+                "main.rs: run_other: let gone = p.paused.to_path_buf().exists();",
+                "main.rs: run_other: let pauses = p.paused.as_path();",
+                "main.rs: run_more: let lent = list(&p.paused, &self.paths().state);",
             ]
         );
     }

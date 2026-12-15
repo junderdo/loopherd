@@ -63,6 +63,18 @@ pub fn forget(state: &Path, socket: &Path, pane: &str) -> Result<()> {
     }
 }
 
+/// The panes of the views recorded on the herdr at `socket`. After a restart
+/// each is a bare shell that belongs to its view's reopen, not to a member.
+pub fn recorded_panes(state: &Path, socket: &Path) -> Vec<String> {
+    fs::read_dir(dir(state, socket))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| serde_json::from_slice::<OpenView>(&fs::read(e.path()).ok()?).ok())
+        .map(|view| view.pane)
+        .collect()
+}
+
 /// Reopens the views recorded on the herdr at `socket` that its restart
 /// killed. `handed_off` is asked only when one is recorded: after a live
 /// handoff the views kept running, so only records whose pane is gone are

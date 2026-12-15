@@ -74,6 +74,10 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
   `feed`, `status` and `report` fail and your watch prints
   `<lead> no broker`. Run `loopherd broker-restart <lead>`, which starts
   one when none runs.
+- **Lead's watch running** (D268): a running lead's pauses and bare finishes
+  don't wake your watch, so no line means its turns are quiet. If its
+  `handoff` has no `start` three minutes on, your watch prints
+  `<lead> no start after handoff`: restart it, unless its herd is paused.
 
 - **Stalled** (D152): a watch's `<member> stalled  paused <n>m: 1 shell`
   means the member stopped paused on its own background work and herdr has
