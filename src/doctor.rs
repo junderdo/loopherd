@@ -1958,6 +1958,13 @@ fn running_checks(socket: Option<PathBuf>, version: Option<String>) -> Vec<Check
     vec![ok("herdr", format!("answers on {socket}")), check]
 }
 
+/// Windows has a manifest of its own, with no `sh` wrapper.
+const PLUGIN_INSTALL: &str = if cfg!(windows) {
+    "herdr plugin install junderdo/loopherd/herdr-plugin-windows"
+} else {
+    "herdr plugin install junderdo/loopherd/herdr-plugin"
+};
+
 /// Only ever warns: loopherd works without its herdr plugin.
 fn plugin_check(herdr: &dyn Herdr) -> Check {
     let ours = env!("CARGO_PKG_VERSION");
@@ -1968,7 +1975,7 @@ fn plugin_check(herdr: &dyn Herdr) -> Check {
             return warning(
                 "herdr plugin",
                 format!("loopherd's herdr plugin isn't installed, {unavailable}"),
-                "herdr plugin install junderdo/loopherd/herdr-plugin".into(),
+                PLUGIN_INSTALL.into(),
             );
         }
         Err(e) => {

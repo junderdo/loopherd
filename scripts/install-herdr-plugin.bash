@@ -1,7 +1,12 @@
 # Sourced by scripts/install-extras: offers loopherd's herdr plugin, which herdr
 # registers without touching the human's herdr config (docs/decisions/D126.md).
 
-herdr_plugin_source=junderdo/loopherd/herdr-plugin
+# herdr refuses one manifest for both, so Windows has its own (docs/decisions/D279.md).
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) herdr_plugin_dir=herdr-plugin-windows ;;
+  *) herdr_plugin_dir=herdr-plugin ;;
+esac
+herdr_plugin_source=junderdo/loopherd/$herdr_plugin_dir
 # Long enough for herdr to clone the plugin from GitHub.
 herdr_plugin_timeout=300
 

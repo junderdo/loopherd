@@ -350,6 +350,9 @@ enum Command {
         /// plugin's popup) instead of here.
         #[arg(long, conflicts_with_all = ["all", "strays"])]
         beside_shepherd: bool,
+        /// Open the view in the plugin's popup instead of here.
+        #[arg(long, conflicts_with_all = ["all", "strays", "beside_shepherd"])]
+        in_popup: bool,
     },
     /// herdr's link handler for a Ctrl-clicked GitHub PR: shows the open member
     /// that owns it in the plugin's popup, found by a report naming the PR or
@@ -1006,6 +1009,7 @@ fn main() -> ExitCode {
             beside_shepherd: true,
             ..
         } => ("view", state().and_then(|a| run_view_beside_shepherd(&a))),
+        Command::View { in_popup: true, .. } => ("view", run_view_in_popup()),
         Command::View { all, strays, .. } => {
             ("view", state().and_then(|a| run_view(a, all, strays)))
         }
@@ -1740,6 +1744,11 @@ fn run_view_beside_shepherd(authority: &EmbeddedAuthority) -> Result<i32> {
         }
         view_pane::Opened::Popup { why } => println!("opened the view in the popup: {why}"),
     }
+    Ok(0)
+}
+
+fn run_view_in_popup() -> Result<i32> {
+    CliHerdr.open_plugin_pane("view", &herdr::Placement::Manifest, &[])?;
     Ok(0)
 }
 
