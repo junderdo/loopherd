@@ -45,9 +45,11 @@ fn on_windows(profile: &Path, args: &[&str]) -> Output {
     windows_command(profile).args(args).output().unwrap()
 }
 
+/// No console, so setup finds no terminal and asks nothing.
+const DETACHED_PROCESS: u32 = 0x8;
+
 fn windows_command(profile: &Path) -> Command {
     use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x8;
     let mut command = Command::new(env!("CARGO_BIN_EXE_loopherd"));
     command
         .creation_flags(DETACHED_PROCESS)
@@ -277,8 +279,10 @@ impl Drop for PathKey {
 
 fn install_ps1(profile: &Path, releases: &Path, key: &PathKey, envs: &[(&str, &str)]) -> Output {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.ps1");
+    use std::os::windows::process::CommandExt;
     let mut command = Command::new("powershell.exe");
     command
+        .creation_flags(DETACHED_PROCESS)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(script)
         .env("USERPROFILE", profile)
