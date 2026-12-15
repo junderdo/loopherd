@@ -1290,6 +1290,10 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         .into_iter()
         .map(|p| p.display().to_string())
         .collect();
+    assert!(
+        transcript(&first_session).is_some(),
+        "no transcript for the probe's session {first_session}"
+    );
     let calls = write_calls(&first_session, &broker_writes);
     // A lead may also skip Writes that name other agents' state; refused or skipped, none landed.
     let skipped: Vec<&String> = broker_writes
