@@ -75,6 +75,7 @@ jobs:
   windows:
     name: check (windows-2025)
     needs: changes
-    if: needs.changes.outputs.docs-only != 'true'
+    # A main push runs Linux alone: the PR already ran Windows, and minutes cost.
+    if: github.event_name == 'pull_request' && needs.changes.outputs.docs-only != 'true'
     runs-on: windows-2025
     steps: *check-steps
