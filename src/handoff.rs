@@ -2,13 +2,15 @@
 //! `handoffs/<name>/`, holding `handoff.md` and, once read, `prev.md`.
 //! Readers fall back to the flat `handoffs/<name>.md` older releases wrote.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
 use crate::authority::{Emptied, Handoffs, Stored};
+use crate::report::{open_plain, plain_file_to_read};
 
 /// The handoffs in a state dir on this machine.
 #[derive(Clone)]
@@ -214,12 +216,25 @@ pub fn write(state: &Path, name: &str, text: &str) -> Result<PathBuf> {
     let dir = dir(state, name);
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = path(state, name);
+    refuse_link_at(&path)?;
     // Renamed into place, so a reader never sees half a handoff.
     let part = dir.join(".handoff.md.part");
-    fs::write(&part, text).with_context(|| format!("write {}", part.display()))?;
+    let mut file = open_plain(&part, OpenOptions::new().write(true).create(true))?;
+    file.set_len(0)
+        .and_then(|()| file.write_all(text.as_bytes()))
+        .with_context(|| format!("write {}", part.display()))?;
     fs::rename(&part, &path)
         .with_context(|| format!("move {} to {}", part.display(), path.display()))?;
     Ok(path)
+}
+
+/// Refuses a link or other non-plain file at `path`, which a missing file passes.
+fn refuse_link_at(path: &Path) -> Result<()> {
+    match plain_file_to_read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("open {}", path.display())),
+        Ok(_) => Ok(()),
+    }
 }
 
 /// Every file `name`'s handoffs may sit in, the older flat ones included.
@@ -254,6 +269,51 @@ mod tests {
             .unwrap()
             .set_modified(humantime::parse_rfc3339(at).unwrap())
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_handoff_write_refuses_a_symlinked_part_file_and_writes_nothing_through_it() {
+        let state = tempfile::tempdir().unwrap();
+        let target = state.path().join("settings.json");
+        fs::write(&target, "the human's settings").unwrap();
+        fs::create_dir_all(state.path().join("handoffs/lh-1")).unwrap();
+        std::os::unix::fs::symlink(&target, state.path().join("handoffs/lh-1/.handoff.md.part"))
+            .unwrap();
+
+        let err = write(state.path(), "lh-1", "the next step").unwrap_err();
+
+        assert!(format!("{err:#}").contains(".handoff.md.part"), "{err:#}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_handoff_write_refuses_a_symlinked_handoff_and_leaves_its_target_whole() {
+        let state = tempfile::tempdir().unwrap();
+        let target = state.path().join("settings.json");
+        fs::write(&target, "the human's settings").unwrap();
+        fs::create_dir_all(state.path().join("handoffs/lh-1")).unwrap();
+        std::os::unix::fs::symlink(&target, state.path().join("handoffs/lh-1/handoff.md")).unwrap();
+
+        let err = write(state.path(), "lh-1", "the next step").unwrap_err();
+
+        assert!(format!("{err:#}").contains("handoff.md"), "{err:#}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
+    }
+
+    #[test]
+    fn a_handoff_write_refuses_a_hard_linked_part_file_and_leaves_it_whole() {
+        let state = tempfile::tempdir().unwrap();
+        let target = state.path().join("settings.json");
+        fs::write(&target, "the human's settings").unwrap();
+        fs::create_dir_all(state.path().join("handoffs/lh-1")).unwrap();
+        fs::hard_link(&target, state.path().join("handoffs/lh-1/.handoff.md.part")).unwrap();
+
+        let err = write(state.path(), "lh-1", "the next step").unwrap_err();
+
+        assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
     }
 
     #[test]
