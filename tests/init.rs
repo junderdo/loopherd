@@ -10498,3 +10498,32 @@ fn diff_shows_a_github_default_branch_moved_since_init() {
     };
     assert!(changed('-', "main") && changed('+', "trunk"), "{shown}");
 }
+
+#[test]
+fn herd_upgrade_renders_a_github_herds_wayfinding_with_githubs_branch_not_the_recorded_one() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+    let file = fixture.herds().join("widgets.toml");
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains("If main moves under you")
+    );
+    fixture.gh_json("repo.json", r#"{"defaultBranchRef": {"name": "trunk"}}"#);
+
+    let Some(out) =
+        fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "y\ny\ny\ny\ny\n")
+    else {
+        return;
+    };
+
+    assert_ok(&out);
+    let herd = fs::read_to_string(&file).unwrap();
+    let start = herd.find("[template.wayfinding]").expect(&herd);
+    let end = herd[start + 1..]
+        .find("\n[")
+        .map_or(herd.len(), |e| start + 1 + e);
+    let wayfinding = &herd[start..end];
+    assert!(wayfinding.contains("--base trunk"), "{wayfinding}");
+    assert!(!wayfinding.contains("main"), "{wayfinding}");
+}
