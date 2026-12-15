@@ -2557,6 +2557,49 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_untouched_resumed_starts_read_on_to_the_handoff_and_its_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        handed_off_then_started(dir.path(), true);
+        put(
+            dir.path(),
+            "lh-1",
+            "2026-11-01T11:00:00Z",
+            Body::Start { resumed: true },
+        );
+
+        assert_eq!(
+            since_handoff(dir.path(), "lh-1").unwrap(),
+            SinceHandoff::Stopped(match stop(0, Tally::Known(0), None) {
+                Body::Stop(stop) => stop,
+                _ => unreachable!(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_stop_between_two_resumed_starts_makes_the_first_count() {
+        let dir = tempfile::tempdir().unwrap();
+        handed_off_then_started(dir.path(), true);
+        put(
+            dir.path(),
+            "lh-1",
+            "2026-11-01T10:30:00Z",
+            stop(0, Tally::Known(0), None),
+        );
+        put(
+            dir.path(),
+            "lh-1",
+            "2026-11-01T11:00:00Z",
+            Body::Start { resumed: true },
+        );
+
+        assert_eq!(
+            since_handoff(dir.path(), "lh-1").unwrap(),
+            SinceHandoff::None
+        );
+    }
+
+    #[test]
     fn a_resumed_start_after_a_handoff_with_no_stop_between_hides_it() {
         let dir = tempfile::tempdir().unwrap();
         put(
