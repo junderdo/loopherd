@@ -76,13 +76,21 @@ pub struct Lines(BufReader<Polled>);
 /// rather than wait.
 pub struct Polled(Stream);
 
-/// Shuts the socket down, not just this descriptor: the stop handle from
-/// [`Lines::closer`] holds a clone that would keep herdr's end open.
-#[cfg(unix)]
+/// Closes herdr's end now: on Unix past the clone [`Lines::closer`] holds; on
+/// Windows past interprocess's one linger thread, which a pipe whose unread
+/// request herdr never reads would block for every pipe dropped after it.
 impl Drop for Polled {
     fn drop(&mut self) {
-        let Stream::UdSocket(socket) = &self.0;
-        let _ = socket.inner().shutdown(std::net::Shutdown::Both);
+        #[cfg(unix)]
+        {
+            let Stream::UdSocket(socket) = &self.0;
+            let _ = socket.inner().shutdown(std::net::Shutdown::Both);
+        }
+        #[cfg(windows)]
+        {
+            let Stream::NamedPipe(pipe) = &self.0;
+            pipe.inner().assume_flushed();
+        }
     }
 }
 
@@ -602,9 +610,6 @@ mod tests {
         assert_eq!(next(&rx), Pushed::Ended);
     }
 
-    /// Unix only: on Windows a pipe server blocked in a read never sees this
-    /// close, and its stuck thread stalls other pipe tests in the process.
-    #[cfg(unix)]
     #[test]
     fn an_event_pushed_after_a_quiet_spell_arrives_and_stopping_still_ends_the_pushes() {
         let dir = tempfile::tempdir().unwrap();
