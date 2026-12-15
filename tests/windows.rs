@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn loopherd(args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
@@ -41,10 +42,14 @@ fn the_lead_only_commands_refuse_naming_the_decision() {
 /// loopherd with only Windows's own dirs set, under `profile`, and no
 /// console, so nothing waits on a question.
 fn on_windows(profile: &Path, args: &[&str]) -> Output {
+    windows_command(profile).args(args).output().unwrap()
+}
+
+fn windows_command(profile: &Path) -> Command {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x8;
-    Command::new(env!("CARGO_BIN_EXE_loopherd"))
-        .args(args)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_loopherd"));
+    command
         .creation_flags(DETACHED_PROCESS)
         .env("USERPROFILE", profile)
         .env("APPDATA", profile.join("AppData/Roaming"))
@@ -52,14 +57,14 @@ fn on_windows(profile: &Path, args: &[&str]) -> Output {
         .env("PATH", path_with_loopherd())
         .env_remove("HOME")
         .env_remove("LOOPHERD_CONFIG_DIR")
+        .env_remove("LOOPHERD_RELEASE_BASE")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("HERDR_PANE_ID")
         .env("LOOPHERD_DOCTOR_OFFLINE", "1")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+        .stdin(Stdio::null());
+    command
 }
 
 /// PATH with the binary under test's folder first, as an install leaves it.
@@ -137,15 +142,507 @@ fn doctor_runs_and_states_there_is_no_sandbox() {
 }
 
 #[test]
-fn update_refuses_before_fetching_anything() {
+fn update_runs_the_release_s_install_ps1_pinned_to_the_tag_and_records_it() {
     let profile = tempfile::tempdir().unwrap();
+    let config = profile.path().join("AppData/Roaming/loopherd");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("install.toml"),
+        "kind = \"release\"\ntag = \"v0.0.1\"\n",
+    )
+    .unwrap();
+    let releases = profile.path().join("releases");
+    let ran = profile.path().join("ran");
+    std::fs::create_dir_all(releases.join("download/v9.9.9")).unwrap();
+    std::fs::write(
+        releases.join("download/v9.9.9/install.ps1"),
+        format!(
+            "Set-Content -LiteralPath '{}' -Value \"$env:LOOPHERD_VERSION update=$env:LOOPHERD_UPDATE\"\n",
+            ran.display()
+        ),
+    )
+    .unwrap();
 
-    let out = on_windows(profile.path(), &["update"]);
+    let out = windows_command(profile.path())
+        .args(["update", "--version", "v9.9.9"])
+        .env("LOOPHERD_RELEASE_BASE", file_url(&releases))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(succeeded(&out), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&ran).unwrap().trim(),
+        "v9.9.9 update=1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(config.join("install.toml")).unwrap(),
+        "kind = \"release\"\ntag = \"v9.9.9\"\n"
+    );
+}
+
+fn file_url(dir: &Path) -> String {
+    format!("file:///{}", dir.display().to_string().replace('\\', "/"))
+}
+
+/// A release folder laid out like GitHub's `download/<tag>/`: the Windows
+/// zip, holding the binary under test, and its `SHA256SUMS`.
+fn release(base: &Path, tag: &str, with_extras: bool) {
+    let stage = base.join(format!("stage-{tag}"));
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_loopherd"), stage.join("loopherd.exe")).unwrap();
+    if with_extras {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::create_dir_all(stage.join("scripts")).unwrap();
+        for entry in std::fs::read_dir(repo.join("scripts")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if name == "install-extras" || name.starts_with("install-") && name.ends_with(".bash") {
+                std::fs::copy(&path, stage.join("scripts").join(name)).unwrap();
+            }
+        }
+        std::fs::create_dir_all(stage.join("agents")).unwrap();
+        for entry in std::fs::read_dir(repo.join("agents")).unwrap() {
+            let path = entry.unwrap().path();
+            std::fs::copy(&path, stage.join("agents").join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let dir = base.join("download").join(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    powershell(&format!(
+        "Compress-Archive -Path '{stage}\\*' -DestinationPath '{dir}\\loopherd-x86_64-pc-windows-msvc.zip'; \
+         $hash = (Get-FileHash '{dir}\\loopherd-x86_64-pc-windows-msvc.zip' -Algorithm SHA256).Hash.ToLower(); \
+         Set-Content -LiteralPath '{dir}\\SHA256SUMS' -Value \"$hash  loopherd-x86_64-pc-windows-msvc.zip\"",
+        stage = stage.display(),
+        dir = dir.display(),
+    ));
+}
+
+fn powershell(script: &str) -> String {
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!("$ErrorActionPreference = 'Stop'; {script}"),
+        ])
+        .env_remove("PSModulePath")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A throwaway HKCU key whose `Path` install.ps1 edits in place of the
+/// user's own, deleted when dropped.
+struct PathKey(String);
+
+impl PathKey {
+    fn new() -> PathKey {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PathKey(format!(
+            "Software\\loopherd-tests\\{}-{n}",
+            std::process::id()
+        ))
+    }
+
+    fn path(&self) -> String {
+        powershell(&format!(
+            "[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('{}').GetValue('Path', '', 'DoNotExpandEnvironmentNames')",
+            self.0
+        ))
+    }
+}
+
+impl Drop for PathKey {
+    fn drop(&mut self) {
+        let _ = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "[Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree('{}', $false)",
+                    self.0
+                ),
+            ])
+            .env_remove("PSModulePath")
+            .output();
+    }
+}
+
+fn install_ps1(profile: &Path, releases: &Path, key: &PathKey, envs: &[(&str, &str)]) -> Output {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.ps1");
+    // PowerShell needs a console, on which setup would ask about anything unset.
+    let seeded = on_windows(
+        profile,
+        &[
+            "setup",
+            "--lead-defaults=none",
+            "--context=window=1000000",
+            "--revive-on-startup=false",
+        ],
+    );
+    assert!(
+        succeeded(&seeded),
+        "{}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    let mut command = Command::new("powershell.exe");
+    command
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .env("USERPROFILE", profile)
+        .env("APPDATA", profile.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", profile.join("AppData/Local"))
+        .env("LOOPHERD_RELEASE_BASE", file_url(releases))
+        .env("LOOPHERD_NO_SPLASH", "1")
+        .env("LOOPHERD_DOCTOR_OFFLINE", "1")
+        .env("LOOPHERD_PATH_KEY", &key.0)
+        .env_remove("HOME")
+        .env_remove("LOOPHERD_CONFIG_DIR")
+        .env_remove("LOOPHERD_VERSION")
+        .env_remove("LOOPHERD_UPDATE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("HERDR_PANE_ID")
+        .stdin(Stdio::null());
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    output_within(command, Duration::from_secs(240))
+}
+
+/// Like `output`, but into files, so a process install.ps1 leaves running
+/// can't hold the pipes open, and failing with what was said so far once
+/// `limit` passes.
+fn output_within(mut command: Command, limit: Duration) -> Output {
+    let logs = tempfile::tempdir().unwrap();
+    let (out, err) = (logs.path().join("out"), logs.path().join("err"));
+    let mut child = command
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > limit {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &child.id().to_string()])
+                .output();
+            panic!(
+                "still running after {limit:?}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&std::fs::read(&out).unwrap()),
+                String::from_utf8_lossy(&std::fs::read(&err).unwrap()),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    Output {
+        status,
+        stdout: std::fs::read(&out).unwrap(),
+        stderr: std::fs::read(&err).unwrap(),
+    }
+}
+
+fn programs(profile: &Path) -> std::path::PathBuf {
+    profile.join("AppData/Local/Programs/loopherd")
+}
+
+#[test]
+fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_path() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    let key = PathKey::new();
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        succeeded(&out),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let root = programs(profile.path());
+    assert!(root.join("v0.0.7/loopherd.exe").is_file());
+    let bin = root.join("bin");
+    assert_eq!(
+        std::fs::canonicalize(&bin).unwrap(),
+        std::fs::canonicalize(root.join("v0.0.7")).unwrap()
+    );
+    // Compared resolved: the temp dir may come back as an 8.3 short name.
+    let listed = key
+        .path()
+        .split(';')
+        .next()
+        .map(std::path::PathBuf::from)
+        .unwrap();
+    assert_eq!(listed.file_name(), Some("bin".as_ref()));
+    assert_eq!(
+        std::fs::canonicalize(listed.parent().unwrap()).unwrap(),
+        std::fs::canonicalize(&root).unwrap()
+    );
+    let settings = std::fs::read_to_string(profile.path().join(".claude/settings.json")).unwrap();
+    assert!(
+        settings.contains("/Programs/loopherd/bin/loopherd.exe' stop-hook || true"),
+        "{settings}"
+    );
+    assert!(
+        stdout.contains("install: next: loopherd herds") && !stdout.contains("setup failed"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn install_ps1_never_touches_a_release_whose_loopherd_exe_is_running() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    release(&releases, "v0.0.8", false);
+    let key = PathKey::new();
+    let first = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+    assert!(
+        succeeded(&first),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let root = programs(profile.path());
+    // The Stop hook inside a pane reads its input to the end, so it runs until stdin closes.
+    let mut running = Command::new(root.join("v0.0.7/loopherd.exe"))
+        .arg("stop-hook")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        running.try_wait().unwrap().is_none(),
+        "stop-hook exited early"
+    );
+
+    let again = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+    let next = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.8")],
+    );
+
+    drop(running.stdin.take());
+    running.wait().unwrap();
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(
+        succeeded(&again),
+        "{said}\n{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert!(said.contains("a loopherd.exe in it is running"), "{said}");
+    assert!(
+        succeeded(&next),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    assert!(root.join("v0.0.7/loopherd.exe").is_file());
+    assert_eq!(
+        std::fs::canonicalize(root.join("bin")).unwrap(),
+        std::fs::canonicalize(root.join("v0.0.8")).unwrap()
+    );
+}
+
+#[test]
+fn install_ps1_removes_an_older_release_nothing_runs() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    release(&releases, "v0.0.8", false);
+    let key = PathKey::new();
+    install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.8")],
+    );
+
+    assert!(succeeded(&out), "{}", String::from_utf8_lossy(&out.stderr));
+    let root = programs(profile.path());
+    assert!(!root.join("v0.0.7").exists());
+    assert!(root.join("v0.0.8/loopherd.exe").is_file());
+}
+
+#[test]
+fn install_ps1_refuses_a_zip_whose_checksum_doesnt_match_and_installs_nothing() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    std::fs::write(
+        releases.join("download/v0.0.7/SHA256SUMS"),
+        format!("{}  loopherd-x86_64-pc-windows-msvc.zip\n", "0".repeat(64)),
+    )
+    .unwrap();
+    let key = PathKey::new();
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!succeeded(&out), "{stderr}");
-    assert!(
-        stderr.contains("update isn't supported on Windows yet"),
-        "{stderr}"
+    assert!(stderr.contains("checksum mismatch"), "{stderr}");
+    assert!(!programs(profile.path()).exists());
+}
+
+#[test]
+fn install_ps1_refuses_a_version_that_isnt_a_tag_and_moves_nothing() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    let key = PathKey::new();
+    let first = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
     );
+    assert!(
+        succeeded(&first),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let root = programs(profile.path());
+    let outside = root.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "").unwrap();
+
+    for version in ["0.0.7/../v0.0.7", "0.0.7/../../elsewhere"] {
+        let out = install_ps1(
+            profile.path(),
+            &releases,
+            &key,
+            &[("LOOPHERD_VERSION", version)],
+        );
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!succeeded(&out), "{version}: {stderr}");
+        assert!(stderr.contains("not a release tag"), "{version}: {stderr}");
+    }
+    assert!(root.join("v0.0.7/loopherd.exe").is_file());
+    assert!(outside.join("keep").is_file());
+}
+
+#[test]
+fn install_ps1_runs_the_bash_offers_under_git_bash() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", true);
+    let key = PathKey::new();
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        succeeded(&out),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(
+            "skipped loopherd's agent types (no terminal); run this installer again in a terminal to be asked"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn install_ps1_under_update_refreshes_the_extras_without_asking() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", true);
+    let key = PathKey::new();
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7"), ("LOOPHERD_UPDATE", "1")],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        succeeded(&out),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("updating without offering the extras"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("no terminal"), "{stdout}");
+}
+
+#[test]
+fn install_ps1_reinstalls_a_release_nothing_runs_in_place() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    let key = PathKey::new();
+    install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+    let root = programs(profile.path());
+    std::fs::write(root.join("v0.0.7/stray"), "").unwrap();
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+
+    assert!(succeeded(&out), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!root.join("v0.0.7/stray").exists());
+    assert!(root.join("bin/loopherd.exe").is_file());
 }

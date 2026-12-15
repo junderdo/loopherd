@@ -23,6 +23,12 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: shellcheck scripts/install.sh
+      - name: install.ps1 parses
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | ForEach-Object { $_.ToString() }; exit 1 }
       - name: A build of the tag prints the bare version
         run: |
           printed=$(cargo run -q --locked -- --version)
@@ -41,14 +47,22 @@ jobs:
             runner: macos-latest
           - target: aarch64-apple-darwin
             runner: macos-latest
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
     runs-on: ${{ matrix.runner }}
     steps:
+      # The bash helpers in the zip must keep LF to run under Git Bash.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          # The C runtime linked in, so loopherd.exe runs without the Visual C++ Redistributable.
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
       - name: Package
+        if: runner.os != 'Windows'
         run: |
           mkdir -p dist stage/scripts stage/herdr-plugin
           cp target/${{ matrix.target }}/release/loopherd stage/
@@ -58,10 +72,21 @@ jobs:
           cp -R agents stage/
           cp herdr-plugin/herdr-plugin.toml stage/herdr-plugin/
           tar -czf dist/loopherd-${{ matrix.target }}.tar.gz -C stage loopherd scripts agents herdr-plugin
+      - name: Package the zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist, stage/scripts, stage/herdr-plugin | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/loopherd.exe stage/
+          Copy-Item scripts/install-extras, scripts/install-*.bash stage/scripts/
+          Copy-Item -Recurse agents stage/
+          Copy-Item herdr-plugin/herdr-plugin.toml stage/herdr-plugin/
+          Compress-Archive -Path stage/* -DestinationPath dist/loopherd-${{ matrix.target }}.zip
+          & stage/loopherd.exe --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: loopherd-${{ matrix.target }}
-          path: dist/loopherd-${{ matrix.target }}.tar.gz
+          path: dist/loopherd-${{ matrix.target }}.*
 
   publish:
     needs: build
@@ -79,9 +104,11 @@ jobs:
       - name: Checksums and installer
         run: |
           cd dist
-          sha256sum loopherd-*.tar.gz > SHA256SUMS
+          sha256sum loopherd-*.tar.gz loopherd-*.zip > SHA256SUMS
           sed "s/^release_tag=\$/release_tag=$GITHUB_REF_NAME/" ../scripts/install.sh > install.sh
           grep -qx "release_tag=$GITHUB_REF_NAME" install.sh
+          sed "s/^\\\$releaseTag = ''\$/\$releaseTag = '$GITHUB_REF_NAME'/" ../scripts/install.ps1 > install.ps1
+          grep -qx "\\\$releaseTag = '$GITHUB_REF_NAME'" install.ps1
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

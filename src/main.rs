@@ -572,10 +572,11 @@ enum Command {
     },
     /// Bring loopherd up to date the way install.toml in the config dir says
     /// it was installed. A release install runs the target release's own
-    /// install.sh, never moving to an older release unless --version names
-    /// it. A source install fast-forwards its checkout's default branch and
-    /// runs scripts/install --update, refusing a dirty tree or another branch.
-    /// Either replaces ~/.local/bin/loopherd, then runs that binary's
+    /// install.sh, or install.ps1 on Windows, never moving to an older
+    /// release unless --version names it. A source install fast-forwards its
+    /// checkout's default branch and runs scripts/install --update, refusing
+    /// a dirty tree or another branch. Either replaces the installed loopherd
+    /// (~/.local/bin/loopherd, or on Windows the one on Path), then runs that binary's
     /// `loopherd herd upgrade`, which on a terminal offers each herd's new
     /// features and asks `Apply? [Y/n]`; skipped for a release older than
     /// v0.2.1, the first release with `herd upgrade`.
@@ -2974,15 +2975,18 @@ fn run_doctor(
 }
 
 fn run_update(check: bool, version: Option<String>) -> Result<i32> {
-    // The installer it runs is install.sh, which has no Windows release to fetch.
-    if !check && cfg!(windows) {
-        return Err(platform::unsupported("update").into());
-    }
     let places = (|| -> Result<update::Places> {
-        let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+        let installed = match cfg!(windows) {
+            true => {
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?)
+                    .join(r"Programs\loopherd\bin\loopherd.exe")
+            }
+            false => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+                .join(".local/bin/loopherd"),
+        };
         Ok(update::Places {
             paths: Paths::from_env()?,
-            installed: home.join(".local/bin/loopherd"),
+            installed,
             running: std::env::current_exe().context("find this binary")?,
             base: release_base(),
         })

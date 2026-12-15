@@ -1,6 +1,6 @@
 //! `loopherd update`: brings an install up to date by the path recorded in
 //! `install.toml` (D122): a release runs the target release's own
-//! `install.sh`; a source checkout fast-forwards and runs `scripts/install --update`.
+//! `install.sh`, or `install.ps1` on Windows; a source checkout fast-forwards and runs `scripts/install --update`.
 
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -32,7 +32,8 @@ pub enum Want {
 pub struct Places {
     /// The config dir and the herds whose upgrades `--check` counts.
     pub paths: Paths,
-    /// `~/.local/bin/loopherd`, which every install replaces.
+    /// `~/.local/bin/loopherd`, or on Windows the `loopherd.exe` that
+    /// `install.ps1` puts on `Path`, which every install replaces.
     pub installed: PathBuf,
     pub running: PathBuf,
     /// `$LOOPHERD_RELEASE_BASE`, when set, in place of GitHub's releases.
@@ -61,9 +62,15 @@ pub fn no_record(path: &Path) -> (String, String) {
             "no install record at {}, so loopherd update can't tell how loopherd was installed",
             path.display()
         ),
-        "install it again with `curl -fsSL https://junderdo.dev/loopherd/install.sh | sh`, \
-         or `scripts/install` from a checkout"
-            .to_string(),
+        match cfg!(windows) {
+            true => "install it again with \
+                     `irm https://github.com/junderdo/loopherd/releases/latest/download/install.ps1 | iex`",
+            false => {
+                "install it again with `curl -fsSL https://junderdo.dev/loopherd/install.sh | sh`, \
+                 or `scripts/install` from a checkout"
+            }
+        }
+        .to_string(),
     )
 }
 
@@ -407,10 +414,21 @@ fn record_release(config_dir: &Path, tag: &str) -> Result<()> {
 
 /// Downloads `tag`'s own installer and runs it pinned to `tag`.
 fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
+    let (name, shell, shell_args): (_, _, &[&str]) = match cfg!(windows) {
+        true => (
+            "install.ps1",
+            "powershell.exe",
+            &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
+        ),
+        false => ("install.sh", "sh", &[]),
+    };
     let dir = tempfile::tempdir().context("make a temp dir for the installer")?;
-    let script = dir.path().join("install.sh");
-    fetch.download(&format!("{base}/download/{tag}/install.sh"), &script)?;
-    let status = Command::new("sh")
+    let script = dir.path().join(name);
+    fetch.download(&format!("{base}/download/{tag}/{name}"), &script)?;
+    let status = Command::new(shell)
+        .args(shell_args)
+        // PowerShell 7's module path, inherited, hides cmdlets from Windows PowerShell 5.1.
+        .env_remove("PSModulePath")
         .arg(&script)
         .env("LOOPHERD_VERSION", tag)
         // An env var, not a flag: current installers refuse any argument.
@@ -418,7 +436,7 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
         // For an older installer, which still plays the splash under LOOPHERD_UPDATE.
         .env("LOOPHERD_NO_SPLASH", "1")
         .status()
-        .context("run the installer with sh")?;
+        .with_context(|| format!("run the installer with {shell}"))?;
     if !status.success() {
         // The installer may have recorded the tag before failing, so a plain update would call it current.
         bail!(
@@ -502,7 +520,8 @@ impl Fetch {
             // -q, first, skips a ~/.curlrc whose `location` would follow the redirect.
             Fetch::Curl => {
                 let mut curl = Command::new("curl");
-                curl.args(["-q", "-fsS", "-o", "/dev/null", "-w", "%{redirect_url}"]);
+                let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+                curl.args(["-q", "-fsS", "-o", null, "-w", "%{redirect_url}"]);
                 if let Some(timeout) = timeout {
                     curl.args(["--max-time", &timeout.as_secs().max(1).to_string()]);
                 }
