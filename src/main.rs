@@ -2037,8 +2037,30 @@ fn arm_shepherd_at_stop(
             &format!("shepherd: self-restart refused: {why}; /clear and send go"),
         ),
         shepherd_restart::AtStop::Armed(armed) => {
-            label_shepherd(authority, place, &armed_label(&switches));
-            spawn_waiter(context::SHEPHERD, armed.waiter)?;
+            let spawned = shepherd_restart::spawn_armed(
+                authority.shepherd(),
+                place,
+                SystemTime::now(),
+                armed,
+                |waiter| spawn_waiter(context::SHEPHERD, waiter),
+            )?;
+            match spawned {
+                shepherd_restart::Spawned::Started => {
+                    label_shepherd(authority, place, &armed_label(&switches));
+                }
+                shepherd_restart::Spawned::Failed(why) => {
+                    notify_self_restart(
+                        &format!("self-restart gave up: {why}"),
+                        &config,
+                        mailboxes,
+                    );
+                    label_shepherd(
+                        authority,
+                        place,
+                        &format!("shepherd: self-restart gave up: {why}"),
+                    );
+                }
+            }
         }
     }
     Ok(())

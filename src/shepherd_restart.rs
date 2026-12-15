@@ -111,17 +111,63 @@ pub fn arm_at_stop(
     if !switches.enabled {
         return Ok(AtStop::Off);
     }
+    let now = clock.now();
     if !switches.prompt_hook {
         notify(&format!("self-restart refused: {NO_PROMPT_HOOK}"));
+        record_unstarted(shepherd, place, now, NO_PROMPT_HOOK)?;
         return Ok(AtStop::Refused(NO_PROMPT_HOOK.into()));
     }
     Ok(
         match arming(state, shepherd, place, switches, clock, notify)? {
             Arming::Armed(armed) => AtStop::Armed(armed),
             Arming::Off => AtStop::Off,
-            Arming::Refused(why) => AtStop::Refused(why),
+            Arming::Refused(why) => {
+                record_unstarted(shepherd, place, now, &why)?;
+                AtStop::Refused(why)
+            }
         },
     )
+}
+
+/// Records an attempt that never started, as given up, so no later stop arms this record.
+pub fn record_unstarted(
+    shepherd: &dyn ShepherdRecord,
+    place: &Place,
+    now: SystemTime,
+    why: &str,
+) -> Result<()> {
+    shepherd.update(place, |r| {
+        r.restart.self_restart = Some(Attempt {
+            armed: time(now),
+            state: AttemptState::GaveUp,
+            why: Some(why.into()),
+        });
+    })?;
+    Ok(())
+}
+
+pub enum Spawned {
+    Started,
+    /// Not started, and recorded as given up with this reason.
+    Failed(String),
+}
+
+/// Starts an armed restart's waiter with `spawn`; a failed start is recorded as given up.
+pub fn spawn_armed(
+    shepherd: &dyn ShepherdRecord,
+    place: &Place,
+    now: SystemTime,
+    armed: Armed,
+    spawn: impl FnOnce(Lock) -> Result<()>,
+) -> Result<Spawned> {
+    match spawn(armed.waiter) {
+        Ok(()) => Ok(Spawned::Started),
+        Err(e) => {
+            let why = format!("its waiter couldn't start: {e:#}");
+            record_unstarted(shepherd, place, now, &why)?;
+            Ok(Spawned::Failed(why))
+        }
+    }
 }
 
 fn arming(
@@ -702,13 +748,17 @@ mod tests {
         }
 
         fn arm_at_stop_with(&self, switches: Switches) -> AtStop {
+            self.arm_at_stop_at(ARMED, switches)
+        }
+
+        fn arm_at_stop_at(&self, now: &str, switches: Switches) -> AtStop {
             let mut notify = |text: &str| self.notified.borrow_mut().push(text.into());
             arm_at_stop(
                 self.path(),
                 EmbeddedAuthority::at(self.path()).shepherd(),
                 &place(),
                 &switches,
-                &mut clock_at(ARMED, |_| {}),
+                &mut clock_at(now, |_| {}),
                 &mut notify,
             )
             .unwrap()
@@ -905,7 +955,90 @@ mod tests {
             "{why}"
         );
         assert_eq!(w.notified.borrow().len(), 1);
-        assert!(w.saved().get("self_restart").is_none());
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
+    }
+
+    #[test]
+    fn a_refused_stop_is_not_armed_again_by_later_stops_once_the_guard_lapses() {
+        let w = World::new();
+        EmbeddedAuthority::at(w.path())
+            .shepherd()
+            .update(&place(), |r| {
+                r.restart.last_self_restart = Some("2026-11-19T09:40:00Z".into())
+            })
+            .unwrap();
+        assert!(matches!(w.arm_at_stop_with(on()), AtStop::Refused(_)));
+        assert_eq!(w.notified.borrow().len(), 1);
+
+        assert!(matches!(
+            w.arm_at_stop_at("2026-11-19T10:11:00Z", on()),
+            AtStop::Nothing
+        ));
+        assert_eq!(w.notified.borrow().len(), 1);
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
+    }
+
+    #[test]
+    fn a_stop_without_the_prompt_hook_notifies_once_for_its_record() {
+        let w = World::new();
+        let no_hook = Switches {
+            prompt_hook: false,
+            ..on()
+        };
+        assert!(matches!(w.arm_at_stop_with(no_hook), AtStop::Refused(_)));
+        let no_hook = Switches {
+            prompt_hook: false,
+            ..on()
+        };
+        assert!(matches!(w.arm_at_stop_with(no_hook), AtStop::Nothing));
+        assert_eq!(w.notified.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_waiter_that_fails_to_start_is_recorded_as_given_up() {
+        let w = World::new();
+        let AtStop::Armed(armed) = w.arm_at_stop_with(on()) else {
+            panic!("the stop didn't arm a restart");
+        };
+
+        let spawned = spawn_armed(
+            EmbeddedAuthority::at(w.path()).shepherd(),
+            &place(),
+            at(ARMED),
+            armed,
+            |_| Err(anyhow!("no spawn here")),
+        )
+        .unwrap();
+
+        let Spawned::Failed(why) = spawned else {
+            panic!("a failed start reported as started");
+        };
+        assert!(why.contains("no spawn here"), "{why}");
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
+        assert!(matches!(w.arm_at_stop_with(on()), AtStop::Nothing));
+    }
+
+    #[test]
+    fn a_waiter_that_starts_leaves_its_restart_pending() {
+        let w = World::new();
+        let AtStop::Armed(armed) = w.arm_at_stop_with(on()) else {
+            panic!("the stop didn't arm a restart");
+        };
+
+        let spawned = spawn_armed(
+            EmbeddedAuthority::at(w.path()).shepherd(),
+            &place(),
+            at(ARMED),
+            armed,
+            |waiter| {
+                w.claims.borrow_mut().push(waiter);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(spawned, Spawned::Started));
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
     }
 
     #[test]
@@ -923,7 +1056,7 @@ mod tests {
         };
         assert!(why.contains("09:40:00"), "{why}");
         assert_eq!(w.notified.borrow().len(), 1);
-        assert!(w.saved().get("self_restart").is_none());
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
     }
 
     #[test]
