@@ -493,3 +493,60 @@ fn setup_without_a_controlling_terminal_names_its_flags_instead_of_prompting() {
         "{out:?}"
     );
 }
+
+const BARE_INSTALL_HINT: &str =
+    "if this runs inside a lead's sandbox, run `scripts/install` bare, as its own Bash call";
+
+fn install_hook(home: &Path, settings: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .args(["install-hook", "--settings"])
+        .arg(settings)
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("LOOPHERD_CONFIG_DIR", home.join("config"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn install_hook_that_cannot_write_the_skill_names_a_bare_scripts_install_and_leaves_the_settings() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("settings.json");
+    fs::write(&settings, "{}").unwrap();
+    let skills = home.path().join(".agents/skills");
+    fs::create_dir_all(&skills).unwrap();
+    fs::set_permissions(&skills, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = install_hook(home.path(), &settings);
+    fs::set_permissions(&skills, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = refused(&out);
+    assert!(err.contains(BARE_INSTALL_HINT), "{err}");
+    assert!(err.contains(&skills.display().to_string()), "{err}");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "{}");
+}
+
+#[test]
+fn install_hook_that_cannot_write_the_settings_names_a_bare_scripts_install() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("claude");
+    fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("settings.json");
+    assert!(install_hook(home.path(), &settings).status.success());
+    fs::write(&settings, "{}").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = install_hook(home.path(), &settings);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = refused(&out);
+    assert!(err.contains(BARE_INSTALL_HINT), "{err}");
+    assert!(err.contains(&dir.display().to_string()), "{err}");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "{}");
+}
