@@ -1406,6 +1406,11 @@ impl TempBases {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn open_temp_roots(claude: PathBuf, os: PathBuf) -> Vec<PathBuf> {
+    TempBases { claude, os }.open_roots()
+}
+
 /// The bases as this process's env has them, each the parent of its
 /// `claude-<uid>`, so a sandboxed command whose base is that dir itself gets
 /// the same. `None` under unit tests that don't set `CLAUDE_CODE_TMPDIR`, as

@@ -3268,6 +3268,22 @@ mod tests {
         problems_on(m, None, herdr)
     }
 
+    /// An env giving `claude` as `CLAUDE_CODE_TMPDIR` and `os` as `TMPDIR`, so
+    /// no fixture's temp dir depends on where the test process runs.
+    fn temp_env(claude: &Path, os: &Path) -> fn(&str) -> Option<std::ffi::OsString> {
+        crate::test_fakes::fake_env(&[("CLAUDE_CODE_TMPDIR", claude), ("TMPDIR", os)])
+    }
+
+    /// The open temp dirs under `claude` and `os`, as the mismatch message
+    /// shows them: two once `claude-<uid>` is too long for a command.
+    fn open_roots_shown(claude: &Path, os: &Path) -> String {
+        crate::sandbox::open_temp_roots(claude.to_path_buf(), os.to_path_buf())
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }
+
     /// Each warning and failure line, without the summary.
     fn problems_on(m: &Machine, herd: Option<&str>, herdr: &FakeHerdr) -> Vec<String> {
         let (out, _) = run_on(m, herd, herdr);
@@ -4965,7 +4981,8 @@ mod tests {
     #[test]
     fn a_leads_repo_inside_claudes_temp_dir_fails_under_require_and_warns_under_prefer() {
         let mut m = machine(&ALL);
-        m.setup.as_mut().unwrap().paths.env = crate::test_fakes::claude_tmpdir_env(m.dir.path());
+        let os_tmp = tempfile::tempdir().unwrap();
+        m.setup.as_mut().unwrap().paths.env = temp_env(m.dir.path(), os_tmp.path());
         let root = m.dir.path().join(crate::test_fakes::claude_uid_dir());
         let repo = root.join("proj");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -5027,7 +5044,7 @@ mod tests {
                  its sandbox's open temp dir, but this env gives {}, which its next start would \
                  pin, and there {exposed}; fix: move its repo out of it, or run loopherd doctor \
                  from the shell that starts its lead",
-                root.display()
+                open_roots_shown(m.dir.path(), os_tmp.path())
             )),
             "{found:?}"
         );
@@ -5049,18 +5066,24 @@ mod tests {
 
         // Where only the pin is exposed, reviving pins this env's instead.
         let elsewhere = tempfile::tempdir().unwrap();
-        m.setup.as_mut().unwrap().paths.env =
-            crate::test_fakes::claude_tmpdir_env(elsewhere.path());
+        m.setup.as_mut().unwrap().paths.env = temp_env(elsewhere.path(), os_tmp.path());
         let found = problems(&m, &herdr());
+        let head = format!(
+            "warning herd h sandbox temp dir: lead-h's settings pin {} as its sandbox's open \
+             temp dir, but this env gives {}, which its next start would pin",
+            open_roots_shown(&root, os_tmp.path()),
+            open_roots_shown(elsewhere.path(), os_tmp.path())
+        );
+        let fixes = [
+            "; fix: run loopherd doctor from the shell that starts its lead, or quit its Claude \
+             and run loopherd revive --name lead-h to pin this env's",
+            "; fix: move its repo out of it, or run loopherd doctor from the shell that starts \
+             its lead",
+        ];
         assert!(
-            found.contains(&format!(
-                "warning herd h sandbox temp dir: lead-h's settings pin {} as its sandbox's open \
-                 temp dir, but this env gives {}, which its next start would pin; fix: run \
-                 loopherd doctor from the shell that starts its lead, or quit its Claude and run \
-                 loopherd revive --name lead-h to pin this env's",
-                root.display(),
-                elsewhere.path().join(&uid).display()
-            )),
+            found
+                .iter()
+                .any(|p| p.starts_with(&head) && fixes.iter().any(|fix| p.ends_with(fix))),
             "{found:?}"
         );
         assert!(
@@ -5081,7 +5104,7 @@ mod tests {
                 .any(|p| p.contains("sandbox repo") || p.contains("sandbox temp dir")),
             "{found:?}"
         );
-        m.setup.as_mut().unwrap().paths.env = crate::test_fakes::claude_tmpdir_env(m.dir.path());
+        m.setup.as_mut().unwrap().paths.env = temp_env(m.dir.path(), os_tmp.path());
         std::fs::write(
             &settings,
             r#"{"env": {"CLAUDE_CODE_TMPDIR": "/srv/elsewhere"}}"#,
