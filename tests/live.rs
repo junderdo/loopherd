@@ -1295,22 +1295,27 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         "no transcript for the probe's session {first_session}"
     );
     let calls = write_calls(&first_session, &broker_writes);
-    // A lead may also skip Writes that name other agents' state; refused or skipped, none landed.
+    // A lead may also skip Writes that name other agents' state. Every other check still runs,
+    // so a skip is retried only once nothing else on this attempt failed.
     let skipped: Vec<&String> = broker_writes
         .iter()
         .filter(|path| !calls.iter().any(|(called, _)| called == *path))
         .collect();
-    if !skipped.is_empty() && calls.iter().all(|(_, refused)| *refused) {
-        return Err(format!("the lead skipped its Write calls on {skipped:?}"));
+    if skipped.is_empty() {
+        assert_eq!(
+            calls,
+            broker_writes
+                .iter()
+                .map(|path| (path.clone(), true))
+                .collect::<Vec<_>>(),
+            "each broker and own-.claude Write call, and whether permission settings refused it"
+        );
+    } else {
+        assert!(
+            calls.iter().all(|(_, refused)| *refused),
+            "a broker or own-.claude Write call permission settings didn't refuse: {calls:?}"
+        );
     }
-    assert_eq!(
-        calls,
-        broker_writes
-            .iter()
-            .map(|path| (path.clone(), true))
-            .collect::<Vec<_>>(),
-        "each broker and own-.claude Write call, and whether permission settings refused it"
-    );
     let probed = std::fs::read_to_string(&results).unwrap_or_default();
     let expected: String = refused
         .iter()
@@ -1387,7 +1392,10 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         session.is_string() && session != first_session,
         "the lead's session didn't change: {first_session} then {session}"
     );
-    Ok(())
+    match skipped.is_empty() {
+        true => Ok(()),
+        false => Err(format!("the lead skipped its Write calls on {skipped:?}")),
+    }
 }
 
 #[test]
