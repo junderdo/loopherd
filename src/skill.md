@@ -175,7 +175,7 @@ Init never launches an agent.
    oldest first within a member; then a lead's `failing` and `recovered`,
    then its `running low` (either form) and `out of work`, then its
    `interrupted` and `merged`, by member in name order, then its
-   `claimable`; then `blocked` and `gone`; then `no broker`. The shepherd's own `out of
+   `claimable`; then `blocked` and `gone`; then `no broker` and `no start after handoff`. The shepherd's own `out of
    work` lines for unled herds, and a `drained` line, print only on a poll
    nothing else woke, alone but for a due `shepherd handoff`. The first
    watch after an install, or over members a herd-scoped watch skipped,
@@ -193,7 +193,7 @@ Init never launches an agent.
    | `<member> note <time> <text>` | Information only, except a `self-restart …` note: that member's handoff is still waiting on a restart (see Handoffs), and a lead's note naming a follow-up it filed ready: tell the human, who may veto it; on a veto, drop the task's ready label, or retire its worker once one claimed it. |
    | `<lead> gate <time> <text>` | A lead's gate request, for a herd whose shepherd runs its gates: run the gate on the named PR and sha and send the lead the result. Until a prompt reaches its pane, `status` shows `gate waiting <age>` on its row. |
    | `<member> handoff <time> <text>` | It passed its context limit and wrote its handoff. Restart it (see Handoffs) if you read it; a lead restarts itself. A lead's handoff followed by its `done` is a drained lead's (its herd is paused): restart it only after `loopherd resume`. |
-   | `<member> paused  1 shell, 1 cron` | Turn ended with work in flight that can wake it again. Another paused stop is quiet. |
+   | `<member> paused  1 shell, 1 cron` | Turn ended with work in flight that can wake it again. Another paused stop is quiet. A lead whose own watch is running gets no line for its pauses or bare `finished`; its `handoff`, `question`, `done`, `note`, `blocked`, and any stop that isn't a pause or bare finish still wake you. |
    | `<member> paused  background unknown` | Turn ended and Claude didn't say what's in flight (also `crons unknown`, or `1 shell; crons unknown`). |
    | `<member> finished` | Turn ended with nothing in flight, after a `done` or `question`. |
    | `<member> finished  no report` | The same, with no `done` or `question` since its last finish or start. |
@@ -210,6 +210,7 @@ Init never launches an agent.
    | `<member> stalled  paused 47m: 1 shell` | In its 60s round, a lead's watch for its workers, and the shepherd's for leads and members of unled herds: the member's last stop was paused (a lead's own running watch doesn't count) (with what it left in flight), nothing came from it since, and herdr has shown it idle for its herd's `stalled_after` (default 30m). Once per streak: a new stop, report, or herdr showing it busy ends the streak, and a later stall prints again. `status` shows it as `stalled <n>m`. Read its pane (`loopherd read <member>`); if the shell or task it waits on is hung, `loopherd tell` it to drop that and carry on (D152). |
    | `<member> blocked  permission: Bash rm …` | A dialog only the human answers: tell them, with the reason when the line has one (the tool and what it would run, redacted). loopherd never answers it. `view`'s detail shows the reason, or the pane's last lines when there is none. |
    | `<member> gone` | Its pane exited or closed, its tab or workspace closed with it inside, or it had no agent for two polls in a row after this watch saw it live. A `gone` recorded when a tab or workspace closed, and then retracted because the member's pane had moved out of it, prints nothing; `reports --all` shows it followed by `moved`. |
+   | `<lead> no start after handoff` | Your watch only, while the lead's own watch runs (so its stops don't wake you): its last `handoff` has no `start` three minutes on. Restart it (see Handoffs), unless its herd is paused. Once per handoff. |
    | `<lead> no broker` | Your own watch only: an unretired lead on your herdr has had no broker running for two polls in a row (one is a start or `broker-restart` gap), so its `feed`, `status` and `report` fail and it can't even ask. Once per streak: it prints again only after its broker runs again. Run `loopherd broker-restart <lead>`, which starts one when none runs. |
    | `<herd> drained` | Lead's watch only: your herd is paused and has no open (non-retired) worker. A member of an attended or `slot = false` template is no worker here, nor for `no workers open`, `out of work` or `all drained` (D116), but while a `slot = false` one may still work (as `all drained` says) it holds both drained lines off; an attended one only until its `gone` line prints (D140). Stop every background shell and Monitor you started (TaskStop each). Write your handoff and report `--kind handoff`, then report done, and stop without restarting: no `loopherd restart --self`, and don't re-arm. If your Stop hook then asks for a handoff, it has moved that one to `prev.md` (it predates your report): write it again and report `--kind handoff`, then end your turn, still without `restart --self`. After `loopherd resume`, the shepherd restarts you onto it. |
    | `all drained` | Every herd your watch reads is paused with no open worker, and no member it reads, a slot-less one included but not an attended one, may still work: none is working, blocked or unknown (now or on the poll before), died since the watch started without its `gone` line yet, or last stopped failed or with work in flight. Write your own handoff (steps 2 and 3 of Your own handoff), then tell the human to run `/clear` and paste step 4's `continue as the loopherd shepherd from <path>` line, with the path spelled out: a `go` alone resumes nothing here, since only a `shepherd handoff` line records the resume. Arm no `restart --self`; don't re-arm. An open attended member's `merged` then arrives as its grill's close-out prompt, not a watch line, until a watch runs again (D140, D243). |
@@ -438,7 +439,7 @@ successor is never sent to one.
 **Restart** whoever's `handoff` line you read: a lead restarts its own
 workers, and the shepherd restarts workers of unled herds and members in no
 herd. A lead restarts itself (below): after its `handoff` and `finished`
-lines, a `start` from it should follow within a few watch polls. If none
+lines, a `start` from it should follow within three minutes, else your watch says `<lead> no start after handoff`. If none
 does (it forgot `--self`, or `--self` refused), or a `self-restart` note
 arrives, restart the lead yourself; the locks make that safe beside a
 waiter. A note naming a revive's start is the exception: after a revive,
