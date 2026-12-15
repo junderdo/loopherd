@@ -61,8 +61,21 @@ function New-Aside([string]$Dir, [string]$Kind) {
     return Join-Path (Split-Path -Parent $Dir) ".$Kind.$([Guid]::NewGuid().ToString('N'))"
 }
 
-# Moving a folder fails while a program inside it runs, so a release in use is never touched.
+# A running exe can't be opened for writing, though its folder can still be moved.
+function Test-Running([string]$Dir) {
+    $exe = Join-Path $Dir "loopherd.exe"
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $false }
+    try {
+        [IO.File]::Open($exe, 'Open', 'ReadWrite', 'None').Dispose()
+        return $false
+    } catch {
+        return $true
+    }
+}
+
+# $null, leaving $Dir as it is, while its loopherd.exe runs or the move fails.
 function Move-Aside([string]$Dir) {
+    if (Test-Running $Dir) { return $null }
     $aside = New-Aside $Dir "old"
     try { Move-Item -LiteralPath $Dir -Destination $aside } catch { return $null }
     return $aside
