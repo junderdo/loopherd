@@ -159,7 +159,7 @@ impl Herds for FileHerds {
         let key = file.clone().into_os_string();
         backups.once(key, |now| {
             let backed_up = || format!("back up {}", file.display());
-            // Windows refuses a `:` in a file name; `-` keeps the stamps sorting by time.
+            // Windows refuses a `:` in a file name; `-` keeps one form's stamps sorting by time.
             let stamp = humantime::format_rfc3339_seconds(now)
                 .to_string()
                 .replace(':', "-");
@@ -425,6 +425,42 @@ mod tests {
             fs::read_to_string(&prompt).unwrap(),
             "edited by hand\nappended\n"
         );
+    }
+
+    #[test]
+    fn two_runs_in_one_second_back_up_under_names_every_platform_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let herds = FileHerds::new(dir.path());
+        let herds_dir = dir.path().join("herds");
+        fs::create_dir(&herds_dir).unwrap();
+        fs::write(herds_dir.join("h.toml"), "original\n").unwrap();
+        let now = humantime::parse_rfc3339("2026-11-24T10:00:00Z").unwrap();
+
+        for _run in 0..2 {
+            herds
+                .back_up(Backed::Definition("h"), &mut Backups::new(now))
+                .unwrap();
+        }
+
+        let mut names: Vec<_> = fs::read_dir(&herds_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(".bak-"))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "h.toml.bak-2026-11-24T10-00-00Z",
+                "h.toml.bak-2026-11-24T10-00-00Z-1"
+            ]
+        );
+        for name in names {
+            assert_eq!(
+                fs::read_to_string(herds_dir.join(name)).unwrap(),
+                "original\n"
+            );
+        }
     }
 
     #[test]
