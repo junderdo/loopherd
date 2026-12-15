@@ -402,8 +402,6 @@ fn a_failing_herdr_status_is_reported_without_install_advice() {
     assert_eq!(out.status.code(), Some(1));
 }
 
-// On Windows the warning names LOCALAPPDATA as unset but still says to set HOME.
-#[cfg(unix)]
 #[test]
 fn settings_given_doctor_runs_without_home_or_a_config_dir() {
     let s = sandbox(Some("0.9.5"));
@@ -415,11 +413,17 @@ fn settings_given_doctor_runs_without_home_or_a_config_dir() {
         .env("PATH", fakes::path_with([&s.bin]))
         .output()
         .unwrap();
-    assert_eq!(
-        stdout(&out),
-        "warning config and state: not checked: HOME is not set; \
-         fix: set HOME\n\
-         doctor: 15 ok, 1 warnings, 0 failures\n"
+    let warning = if cfg!(windows) {
+        "warning config and state: not checked: LOCALAPPDATA is not set; \
+         fix: set LOCALAPPDATA or XDG_STATE_HOME\n"
+    } else {
+        "warning config and state: not checked: HOME is not set; fix: set HOME\n"
+    };
+    let checks = stdout(&out);
+    assert!(checks.starts_with(warning), "{checks}");
+    assert!(
+        checks.ends_with(" ok, 1 warnings, 0 failures\n") && checks.lines().count() == 2,
+        "{checks}"
     );
     assert_eq!(out.status.code(), Some(0));
 }
@@ -437,7 +441,7 @@ fn without_home_doctor_skips_the_skill_check_beside_config_and_state() {
     let checks = stdout(&out);
     assert!(
         checks.contains(&format!(
-            "warning config and state: not checked: {home} is not set; fix: set HOME\n"
+            "warning config and state: not checked: {home} is not set; fix: set {home}\n"
         )),
         "{checks}"
     );
