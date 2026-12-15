@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use super::theme::Theme;
 use crate::herd::{self, Outline, Paths};
 use crate::herd_view::{Herd, View};
+use crate::watch;
 
 /// Short names for [`herd::Switches::named`], in its order.
 const CHIPS: [&str; 7] = [
@@ -73,6 +74,16 @@ impl Outlines {
         if gated {
             spans.push(Span::raw("  "));
             spans.push(Span::styled("waiting on gates", theme.label()));
+        }
+        if let Some(wait) = herd.lead_wait.filter(|w| w.waiting > 0) {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(wait.text(), theme.label()));
+            if wait.saturated {
+                spans.push(Span::styled(
+                    format!("  {}", watch::line::SATURATED),
+                    theme.label(),
+                ));
+            }
         }
         if let Some(Ok(Outline {
             switches: Some(switches),

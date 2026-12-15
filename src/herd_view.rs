@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
@@ -68,6 +68,70 @@ pub struct Member {
     /// folder; filled by the caller.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub trust_dialog: bool,
+    /// Counted against the queue's `max` by [`crate::herd::holds_slot`].
+    #[serde(skip)]
+    pub holds_slot: bool,
+    /// When its latest `done` report since its last start came; filled by the caller.
+    #[serde(skip)]
+    pub done_at: Option<SystemTime>,
+}
+
+impl Member {
+    fn counts_toward_queue(&self) -> bool {
+        self.holds_slot && !self.attended && !self.gone
+    }
+
+    fn waits_on_lead(&self) -> bool {
+        self.counts_toward_queue() && (self.status == AgentStatus::Done || self.in_review)
+    }
+
+    fn waited(&self, now: SystemTime) -> Duration {
+        self.done_at
+            .and_then(|at| now.duration_since(at).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// A herd's members waiting on its lead, and whether they saturate it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeadWait {
+    pub waiting: usize,
+    pub oldest: Duration,
+    pub saturated: bool,
+}
+
+impl LeadWait {
+    pub fn text(&self) -> String {
+        format!(
+            "waiting on lead: {}, oldest {}m",
+            self.waiting,
+            self.oldest.as_secs() / 60
+        )
+    }
+}
+
+/// The herd's members that wait on its lead. Saturated at `max_waiting` of them,
+/// or, unset, when every member counted against `max` is waiting.
+pub fn lead_wait(members: &[Member], max_waiting: Option<usize>, now: SystemTime) -> LeadWait {
+    let counted: Vec<&Member> = members.iter().filter(|m| m.counts_toward_queue()).collect();
+    let waiting: Vec<&Member> = counted
+        .iter()
+        .copied()
+        .filter(|m| m.waits_on_lead())
+        .collect();
+    let saturated = match max_waiting {
+        Some(max) => waiting.len() >= max,
+        None => !waiting.is_empty() && waiting.len() == counted.len(),
+    };
+    LeadWait {
+        waiting: waiting.len(),
+        oldest: waiting
+            .iter()
+            .map(|m| m.waited(now))
+            .max()
+            .unwrap_or_default(),
+        saturated: !waiting.is_empty() && saturated,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -99,6 +163,9 @@ pub struct Herd {
     /// Members counted against the queue's `max`, by [`crate::herd::holds_slot`].
     #[serde(skip)]
     pub slots: usize,
+    /// Filled by the caller, since it needs the herd's file and the clock.
+    #[serde(skip)]
+    pub lead_wait: Option<LeadWait>,
     /// Filled by the caller, since counting runs the queue's commands.
     #[serde(flatten)]
     pub tasks: QueueTasks,
@@ -213,6 +280,7 @@ pub fn view(
                 paused: None,
                 members: sorted(members),
                 slots: slots.get(name).copied().unwrap_or(0),
+                lead_wait: None,
                 tasks: QueueTasks::default(),
             })
             .collect(),
@@ -327,6 +395,8 @@ pub(crate) fn member(
         waiting: None,
         in_review: false,
         trust_dialog: false,
+        holds_slot: crate::herd::holds_slot(record),
+        done_at: None,
     }
 }
 
@@ -687,5 +757,132 @@ mod tests {
     fn with_herdr_unreachable_the_stray_count_is_unknown() {
         let view = view(&BTreeMap::new(), None, Options::default(), no_branch);
         assert_eq!(view.strays.count, None);
+    }
+
+    const NOW_RFC: &str = "2026-11-25T12:00:00Z";
+
+    fn herd_members(members: &[(&str, AgentStatus)]) -> Vec<Member> {
+        let entries = ledger(
+            members
+                .iter()
+                .map(|(name, _)| entry(name, Some("prs")))
+                .collect(),
+        );
+        let agents: Vec<Agent> = members
+            .iter()
+            .map(|(name, status)| named(name, *status))
+            .collect();
+        let mut herds = view(&entries, Some(&agents), Options::default(), no_branch).herds;
+        herds.remove(0).members
+    }
+
+    fn member_mut<'a>(members: &'a mut [Member], name: &str) -> &'a mut Member {
+        members.iter_mut().find(|m| m.name == name).unwrap()
+    }
+
+    fn reviewed_ago(members: &mut [Member], name: &str, minutes: u64) {
+        let member = member_mut(members, name);
+        member.in_review = true;
+        member.done_at = Some(now() - Duration::from_secs(minutes * 60));
+    }
+
+    fn now() -> SystemTime {
+        humantime::parse_rfc3339(NOW_RFC).unwrap()
+    }
+
+    #[test]
+    fn a_done_member_waits_from_its_done_report() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Working)]);
+        member_mut(&mut members, "a").done_at = Some(now() - Duration::from_secs(300));
+        assert_eq!(
+            lead_wait(&members, None, now()),
+            LeadWait {
+                waiting: 1,
+                oldest: Duration::from_secs(300),
+                saturated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn an_idle_member_in_review_waits_and_the_oldest_wait_wins() {
+        let mut members = herd_members(&[("a", AgentStatus::Idle), ("b", AgentStatus::Idle)]);
+        reviewed_ago(&mut members, "a", 5);
+        reviewed_ago(&mut members, "b", 9);
+        let wait = lead_wait(&members, None, now());
+        assert_eq!((wait.waiting, wait.oldest), (2, Duration::from_secs(540)));
+    }
+
+    #[test]
+    fn an_idle_member_without_a_review_and_a_working_member_do_not_wait() {
+        let members = herd_members(&[("a", AgentStatus::Idle), ("b", AgentStatus::Working)]);
+        assert_eq!(lead_wait(&members, Some(1), now()).waiting, 0);
+    }
+
+    #[test]
+    fn an_attended_member_never_waits() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Done)]);
+        reviewed_ago(&mut members, "a", 1);
+        reviewed_ago(&mut members, "b", 1);
+        member_mut(&mut members, "b").attended = true;
+        assert_eq!(lead_wait(&members, None, now()).waiting, 1);
+    }
+
+    #[test]
+    fn a_member_without_a_queue_slot_never_waits() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Done)]);
+        reviewed_ago(&mut members, "a", 1);
+        reviewed_ago(&mut members, "b", 1);
+        member_mut(&mut members, "b").holds_slot = false;
+        assert_eq!(lead_wait(&members, Some(2), now()).waiting, 1);
+    }
+
+    #[test]
+    fn a_gone_member_never_waits() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Done)]);
+        reviewed_ago(&mut members, "a", 1);
+        reviewed_ago(&mut members, "b", 1);
+        member_mut(&mut members, "b").gone = true;
+        assert_eq!(lead_wait(&members, None, now()).waiting, 1);
+    }
+
+    #[test]
+    fn with_max_waiting_saturates_once_that_many_wait() {
+        let mut members = herd_members(&[
+            ("a", AgentStatus::Done),
+            ("b", AgentStatus::Done),
+            ("c", AgentStatus::Working),
+        ]);
+        reviewed_ago(&mut members, "a", 1);
+        reviewed_ago(&mut members, "b", 1);
+        assert!(lead_wait(&members, Some(2), now()).saturated);
+        assert!(!lead_wait(&members, Some(3), now()).saturated);
+    }
+
+    #[test]
+    fn without_max_waiting_saturates_only_when_every_slot_member_waits() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Working)]);
+        reviewed_ago(&mut members, "a", 1);
+        assert!(!lead_wait(&members, None, now()).saturated);
+        member_mut(&mut members, "b").status = AgentStatus::Done;
+        reviewed_ago(&mut members, "b", 1);
+        assert!(lead_wait(&members, None, now()).saturated);
+    }
+
+    #[test]
+    fn no_waiting_member_is_never_saturated() {
+        let members = herd_members(&[("a", AgentStatus::Idle)]);
+        assert!(!lead_wait(&members, Some(1), now()).saturated);
+        assert!(!lead_wait(&members, None, now()).saturated);
+    }
+
+    #[test]
+    fn the_wait_text_counts_whole_minutes_of_the_oldest_wait() {
+        let wait = LeadWait {
+            waiting: 2,
+            oldest: Duration::from_secs(330),
+            saturated: true,
+        };
+        assert_eq!(wait.text(), "waiting on lead: 2, oldest 5m");
     }
 }
