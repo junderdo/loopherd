@@ -25,7 +25,7 @@ pub struct LeadRequest {
     pub broker: StartBroker,
 }
 
-/// Spawns `lead-<herd>` in a detached worktree of the same name, in its
+/// Spawns `lead-<herd>` in a detached clone of the same name, in its
 /// sandbox, returning its name and its start's warnings: a hook-only start, or
 /// what loosens its sandbox under `prefer`. Each is noted in its mailbox, and a
 /// hook-only start flagged in the ledger. Refuses while the herd has an
@@ -240,7 +240,7 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
     }
     Ok(SpawnRequest {
         repo: config.repo,
-        worktree: Some(Checkout::Detached(name.clone())),
+        worktree: Some(Checkout::DetachedClone(name.clone())),
         name,
         workspace: config.workspace,
         prompt: Some(with_review_rounds(config.prompt)?),
@@ -777,6 +777,53 @@ mod tests {
         assert_eq!(rec.claude_args[..4], ["--model", "opus", "--effort", "max"]);
     }
 
+    fn trusted(paths: &Paths, dir: &Path) -> bool {
+        let text = fs::read_to_string(&paths.claude_json).unwrap_or_default();
+        let config: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        config["projects"][key.to_str().unwrap()]["hasTrustDialogAccepted"] == true
+    }
+
+    #[test]
+    fn a_lead_works_in_its_own_trusted_clone_not_a_worktree_of_the_main_checkout() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let paths = setup.paths();
+
+        lead(
+            &herdr(),
+            &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        let wt = setup.worktree();
+        assert!(wt.join(".git").is_dir(), "{} isn't a clone", wt.display());
+        assert!(!testing::worktree_list(&setup.repo).contains("lead-h"));
+        assert!(trusted(&paths, &wt));
+    }
+
+    #[test]
+    fn a_lead_already_in_a_linked_worktree_keeps_it() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let wt = ensure_detached_worktree(&setup.repo, "lead-h").unwrap();
+
+        lead(
+            &herdr(),
+            &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        assert!(wt.join(".git").is_file(), "it's still a linked worktree");
+        assert!(testing::worktree_list(&setup.repo).contains("lead-h"));
+    }
+
     #[test]
     fn a_lead_start_asks_origin_for_its_worktree_once() {
         let setup = Setup::with_lead(PROMPT);
@@ -784,7 +831,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let repo = testing::repo_with_origin(root.path());
             let calls = testing::count_origin_calls(root.path(), &repo);
-            ensure_detached_worktree(&repo, "lead-x").unwrap();
+            crate::worktree::ensure_detached_clone(&repo, "lead-x").unwrap();
             calls()
         };
         let calls = testing::count_origin_calls(&setup.root, &setup.repo);
@@ -1029,7 +1076,7 @@ mod tests {
             settings["permissions"]["deny"]
                 .as_array_mut()
                 .unwrap()
-                .split_off(21),
+                .split_off(22),
         );
         if cfg!(target_os = "linux") {
             assert_eq!(
@@ -1057,7 +1104,12 @@ mod tests {
                             format!("{root}/state/handoffs/lead-h"),
                             format!("{root}/state/broker/lead-h/requests"),
                         ],
-                        "denyWrite": [format!("{root}/config"), "/home/me/.claude"],
+                        "denyWrite": [
+                            format!("{root}/config"),
+                            "/home/me/.claude",
+                            format!("{root}/proj/worktrees/lead-h/.git/hooks"),
+                            format!("{root}/proj/worktrees/lead-h/.git/config"),
+                        ],
                         "denyRead": [format!("{root}/state/locks")],
                     },
                     "excludedCommands": ["loopherd watch", "loopherd watch *"],
@@ -1084,7 +1136,8 @@ mod tests {
                         format!("Edit(/{root}/proj/worktrees/lead-h/.claude/loop.md)"),
                         format!("Edit(/{root}/proj/worktrees/lead-h/.claude/output-styles/**)"),
                         format!("Edit(/{root}/proj/worktrees/lead-h/.claude/routines/**)"),
-                        format!("Edit(/{root}/proj/proj/.claude/settings.local.json)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.git/hooks/**)"),
+                        format!("Edit(/{root}/proj/worktrees/lead-h/.git/config)"),
                         format!("Edit(/{root}/state/reports/**)"),
                         format!("Edit(/{root}/state/paused/**)"),
                         format!("Edit(/{root}/state/shepherd.json)"),
@@ -3205,6 +3258,31 @@ mod tests {
     }
 
     #[test]
+    fn the_main_checkouts_local_settings_dont_count_for_a_lead_in_a_clone() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let file = setup.repo.join(".claude/settings.local.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, r#"{"permissions": {"allow": ["Write"]}}"#).unwrap();
+
+        let before = sandbox::loosened(&setup.paths(), "lead-h", "h").unwrap();
+        lead(
+            &herdr(),
+            &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        assert_eq!(before, Vec::<String>::new());
+        assert_eq!(
+            sandbox::loosened(&setup.paths(), "lead-h", "h").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
     fn the_main_checkouts_local_settings_count_for_a_leads_permissions() {
         let setup = Setup::with_lead("prompt = \"go\"");
         ensure_detached_worktree(&setup.repo, "lead-h").unwrap();
@@ -3673,7 +3751,7 @@ mod tests {
     }
 
     #[test]
-    fn retire_close_retires_a_lead_and_removes_its_worktree() {
+    fn retire_close_retires_a_lead_and_removes_its_clone_and_its_trust() {
         let setup = Setup::with_lead("prompt = \"go\"");
         let herdr = herdr();
         let mut ledger = MemLedger::default();
@@ -3686,6 +3764,7 @@ mod tests {
             Some("w1"),
         )
         .unwrap();
+        assert!(trusted(&setup.paths(), &setup.worktree()));
 
         let mut out = vec![];
         let now = std::time::SystemTime::now();
@@ -3708,6 +3787,7 @@ mod tests {
         assert!(ledger.0["lead-h"].retired);
         assert!(herdr.tabs().is_empty(), "{out:?}");
         assert!(!setup.worktree().exists(), "{out:?}");
+        assert!(!trusted(&setup.paths(), &setup.worktree()), "{out:?}");
         let sandbox = setup.root.join("config/sandbox");
         assert!(!sandbox.join("lead-h.mcp.json").exists(), "{out:?}");
         assert!(!sandbox.join("lead-h.json").exists(), "{out:?}");
