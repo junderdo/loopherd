@@ -666,8 +666,9 @@ pub fn is_herdr(exe: &Path) -> bool {
 
 const CLAUDE_CODE_PACKAGE: &str = "@anthropic-ai/claude-code/";
 
-/// A native install runs from `…/claude/versions/`; an npm install is `node`
-/// running the package's `cli.js`, often through npm's `bin/claude` symlink.
+/// A native install runs from `…/claude/versions/`; an npm install runs the
+/// package's own `bin/claude.exe`, or in versions before 2.1.113 is `node`
+/// running its `cli.js`, often through npm's `bin/claude` symlink.
 fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     let dirs: Vec<_> = exe
         .parent()
@@ -680,6 +681,9 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     {
         return true;
     }
+    if names_claude_code(&exe.to_string_lossy()) {
+        return true;
+    }
     let is_node = exe
         .file_name()
         .and_then(|n| n.to_str())
@@ -690,14 +694,22 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     let Some(args) = procs.cmdline(pid) else {
         return false;
     };
-    if args.iter().any(|a| a.contains(CLAUDE_CODE_PACKAGE)) {
+    if args.iter().any(|a| names_claude_code(a)) {
         return true;
     }
     // A shebang launch puts the invoked path, not the symlink's target, in argv.
     let script = args.iter().skip(1).find(|a| !a.starts_with('-'));
     script
         .and_then(|s| procs.resolve(pid, s))
-        .is_some_and(|r| r.to_string_lossy().contains(CLAUDE_CODE_PACKAGE))
+        .is_some_and(|r| names_claude_code(&r.to_string_lossy()))
+}
+
+fn names_claude_code(path: &str) -> bool {
+    if cfg!(windows) {
+        path.replace('\\', "/").contains(CLAUDE_CODE_PACKAGE)
+    } else {
+        path.contains(CLAUDE_CODE_PACKAGE)
+    }
 }
 
 #[cfg(test)]
@@ -996,6 +1008,52 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn a_running_childs_argv_is_read_as_it_was_given() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "60", "-w", "1000", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let args = ProcFs.cmdline(child.id());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let args = args.unwrap();
+        assert_eq!(
+            args[1..],
+            ["-n", "60", "-w", "1000", "127.0.0.1"],
+            "{args:?}"
+        );
+        assert_eq!(ProcFs.cmdline(child.id()), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_npm_claude_is_recognised_by_its_windows_paths() {
+        let node = r"C:\Program Files\nodejs\node.exe";
+        let cli = r"C:\Users\u\AppData\Roaming\npm\\node_modules\@anthropic-ai\claude-code\cli.js";
+        let mut procs = FakeProcs::default();
+        procs.add(1, node, 0, 10);
+        procs.set_cmdline(1, &[node, cli, "--resume"]);
+        procs.add(2, node, 0, 20);
+        procs.set_cmdline(2, &[node, r"C:\Users\u\tools\watcher.js"]);
+
+        assert!(is_claude(&procs, 1, Path::new(node)));
+        assert!(!is_claude(&procs, 2, Path::new(node)));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_npm_claudes_native_binary_is_recognised_by_its_windows_path() {
+        let exe =
+            r"C:\Users\u\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe";
+
+        assert!(is_claude(&FakeProcs::default(), 1, Path::new(exe)));
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn a_native_claude_and_herdr_are_recognised_by_their_windows_paths() {
         let procs = FakeProcs::default();
         let claude = Path::new(r"C:\Users\u\.local\share\claude\versions\2.1.316.exe");
@@ -1121,6 +1179,16 @@ mod tests {
         p.add(pid, NODE, parent, pid as u64 * 10);
         p.set_cmdline(pid, &["node", "/usr/local/bin/claude", "--resume", "x"]);
         p.link("/usr/local/bin/claude", NPM_CLI);
+    }
+
+    #[test]
+    fn an_npm_claude_running_the_packages_native_binary_is_recognised() {
+        let exe = "/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe";
+        let mut p = FakeProcs::pane();
+        p.add(30, exe, 20, 300);
+
+        assert!(is_claude(&p, 30, Path::new(exe)));
+        assert!(is_top_level(&p, 30));
     }
 
     #[test]
