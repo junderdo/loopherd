@@ -179,7 +179,8 @@ fn git_bash_check(found: &Result<PathBuf, String>) -> Check {
             "git bash",
             why.clone(),
             "install Git for Windows (https://gitforwindows.org), \
-             or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe"
+             or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe in loopherd's own \
+             environment: Claude Code's settings.json \"env\" reaches only what Claude Code starts"
                 .into(),
         ),
     }
@@ -3565,7 +3566,9 @@ mod tests {
             problems(&m, &herdr()),
             [
                 "failure git bash: no Git Bash found; fix: install Git for Windows \
-              (https://gitforwindows.org), or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe"
+              (https://gitforwindows.org), or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe \
+              in loopherd's own environment: Claude Code's settings.json \"env\" reaches \
+              only what Claude Code starts"
             ]
         );
 
