@@ -229,6 +229,7 @@ pub fn watch(
             problem: None,
             unreadable_pause: None,
             bad_stalled_after: None,
+            unreadable_shepherd: None,
         }),
         _ => None,
     };
@@ -793,6 +794,8 @@ struct Checks<'a> {
     unreadable_pause: Option<String>,
     /// Why the herd's `stalled_after` was last unreadable, warned once.
     bad_stalled_after: Option<String>,
+    /// Why the shepherd's fired marks were last unreadable, warned once.
+    unreadable_shepherd: Option<String>,
 }
 
 impl Checks<'_> {
@@ -858,8 +861,14 @@ impl Checks<'_> {
                 // Keyed as the shepherd's watch keys it, so whichever prints first wins.
                 let said_as =
                     (worker.attended.is_some()).then(|| format!("{line} since {}", worker.created));
+                let mut shepherd_said = |key: &String| {
+                    let read = Fired::shepherd_holds(&self.fired.mailboxes, key);
+                    let problem = read.as_ref().err().map(|e| format!("warning: {e:#}"));
+                    warn_once(&mut self.unreadable_shepherd, problem, warn);
+                    read.unwrap_or(false)
+                };
                 match said_as {
-                    Some(key) if Fired::shepherd_holds(&self.fired.mailboxes, &key)? => {}
+                    Some(key) if self.fired.keys.contains(&key) || shepherd_said(&key) => {}
                     Some(key) => events.push(Event {
                         key,
                         line,
@@ -7427,6 +7436,47 @@ mod tests {
             warnings[0].contains("watch-lead-cards.fired"),
             "{warnings:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_shepherds_fired_mark_warns_once_and_the_lead_still_says_merged() {
+        let mut world = Checked::new().attended(true);
+        let grill = AgentRecord {
+            attended: Some(Default::default()),
+            template: Some("card".into()),
+            params: Some([("n".to_string(), "9".to_string())].into()),
+            ..member("lh-9", "w9:p9", Some("cards"))
+        };
+        world.add(grill, AgentStatus::Idle);
+        world.touch("merged-1", "");
+        world.touch("merged-9", "");
+        let dir = world.reports();
+        fs::create_dir_all(&dir).unwrap();
+        let target = world.config.path().join("settings.json");
+        fs::write(
+            &target,
+            "shepherd\nlh-1 merged since 2026-11-01T00:00:00Z\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("watch.fired")).unwrap();
+        let mut warnings = vec![];
+        let woke = watch(
+            &world.herdr,
+            &world.ledger,
+            &Mailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
+            &world.request("w9:p0"),
+            &mut steps(|_| {}),
+            &mut |w| warnings.push(w.to_string()),
+        );
+
+        assert_eq!(
+            woke.unwrap().map(printed).unwrap(),
+            ["lh-1 merged", "lh-9 merged", "lh-2 claimable"]
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("watch.fired"), "{warnings:?}");
     }
 
     #[test]
