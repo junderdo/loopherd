@@ -1,5 +1,6 @@
 //! `loopherd gate` through a real broker process, whose own environment its
-//! gate commands must not inherit.
+//! gate commands must not inherit. Unix only: it needs a lead's broker,
+//! which Windows refuses.
 
 #![cfg(unix)]
 
@@ -106,7 +107,7 @@ fn a_gate_s_commands_run_without_the_broker_s_identity() {
         cmd.env("XDG_STATE_HOME", root.path().join("state"))
             .env("LOOPHERD_CONFIG_DIR", &config)
             .env("CLAUDE_CONFIG_DIR", root.path().join("claude"))
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("PATH", fakes::path_with([&bin]))
             .env("HERDR_SOCKET_PATH", SOCKET)
             .env_remove("CLAUDE_PID")
             .env_remove("LOOPHERD_BROKER_OF");

@@ -1,8 +1,6 @@
 //! `loopherd herdr-event-hook`, as the herdr plugin's event hooks run it,
 //! with herdr off PATH except a fake that answers a move's shell lookup.
 
-#![cfg(unix)]
-
 mod fakes;
 
 use std::fs;
@@ -258,7 +256,7 @@ fn panes_loopherd_does_not_know_record_nothing() {
 fn failed_quietly(out: &Output, error: &str) {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = String::from_utf8_lossy(&out.stderr).replace('\\', "/");
     assert!(
         stderr.starts_with("loopherd herdr-event-hook: ") && stderr.contains(error),
         "{out:?}"
@@ -602,7 +600,7 @@ fn a_move_that_empties_its_workspace_records_no_gone_in_any_hook_order() {
 #[test]
 fn a_stranger_in_a_pane_that_took_a_moved_members_old_id_is_no_member() {
     let dir = sandbox();
-    let mut old_shell = Command::new("sleep").arg("60").spawn().unwrap();
+    let mut old_shell = fakes::sh().args(["-c", "sleep 60"]).spawn().unwrap();
 
     quiet_success(&moved_under(
         dir.path(),

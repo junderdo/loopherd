@@ -1,7 +1,8 @@
 //! A lead's report, its pane label through its broker, and `[notify] pane_label` through the
 //! binary: a lead's question labels its pane, and the prompt and session hooks
 //! clear it, with a `herdr` on PATH that records each call and, like herdr's
-//! `pane report-metadata`, prints nothing.
+//! `pane report-metadata`, prints nothing. Unix only: every test runs a
+//! lead's broker, which Windows refuses.
 
 #![cfg(unix)]
 

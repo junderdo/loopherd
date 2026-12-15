@@ -2,14 +2,12 @@
 //! board and logs every write, so no test reaches the real Trello API. The
 //! board carries a stale duplicate `blocked` label ahead of the one cards use.
 
-#![cfg(unix)]
-
 mod fakes;
 
 use fakes::executable;
 use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::path::{Path, PathBuf};
+use std::process::Output;
 
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -109,12 +107,18 @@ impl Board {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(format!("{REPO}/scripts/trello"))
+        let script = Path::new(REPO).join("scripts/trello");
+        #[cfg(unix)]
+        let mut trello = std::process::Command::new(script);
+        #[cfg(windows)]
+        let mut trello = {
+            let mut bash = fakes::bash();
+            bash.arg(fakes::sh_path(&script));
+            bash
+        };
+        trello
             .args(args)
-            .env(
-                "PATH",
-                format!("{}:{}", self.bin.display(), std::env::var("PATH").unwrap()),
-            )
+            .env("PATH", fakes::path_before([&self.bin]))
             .env("STUB_DIR", &self.stub)
             .env("TRELLO_API_KEY", "key")
             .env("TRELLO_TOKEN", "token")
@@ -295,13 +299,10 @@ fn a_malformed_blocked_by_line_is_warned_about_and_left_alone() {
 }
 
 fn run_line(board: &Board, line: &str) -> Output {
-    Command::new("bash")
+    fakes::bash()
         .args(["-c", line])
         .current_dir(REPO)
-        .env(
-            "PATH",
-            format!("{}:{}", board.bin.display(), std::env::var("PATH").unwrap()),
-        )
+        .env("PATH", fakes::path_before([&board.bin]))
         .env("STUB_DIR", &board.stub)
         .env("TRELLO_API_KEY", "key")
         .env("TRELLO_TOKEN", "token")

@@ -1,7 +1,5 @@
 //! `loopherd pause` and `resume` through the binary, with a `herdr` on PATH that records any call.
 
-#![cfg(unix)]
-
 mod fakes;
 
 use fakes::executable;
@@ -38,7 +36,7 @@ impl Setup {
             .args(args)
             .env("XDG_STATE_HOME", path("state"))
             .env("LOOPHERD_CONFIG_DIR", path("config"))
-            .env("PATH", format!("{}:/usr/bin:/bin", path("bin").display()))
+            .env("PATH", fakes::path_with([path("bin")]))
             .env_remove("HERDR_PANE_ID")
             .env_remove("LOOPHERD_BROKER_OF")
             .output()

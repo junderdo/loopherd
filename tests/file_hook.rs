@@ -1,8 +1,5 @@
 //! `loopherd file-hook`, the hook a credentials member's settings run before
 //! each Read and Grep.
-
-#![cfg(unix)]
-
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -55,6 +52,7 @@ fn a_read_outside_proc_prints_nothing() {
     assert!(out.stdout.is_empty(), "{out:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_read_through_a_parent_dir_linked_into_proc_is_denied() {
     let dir = tempfile::tempdir().unwrap();
