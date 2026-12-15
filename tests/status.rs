@@ -1,7 +1,5 @@
 //! `loopherd status` through the binary, with a stub `herdr` on PATH.
 
-#![cfg(unix)]
-
 mod common;
 mod fakes;
 
@@ -11,13 +9,23 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+/// How Rust spells an exited process's code.
+const EXITED: &str = if cfg!(windows) {
+    "exit code"
+} else {
+    "exit status"
+};
+
+/// The variable loopherd's config dir falls back on.
+const HOME: &str = if cfg!(windows) { "APPDATA" } else { "HOME" };
+
 fn run_status(state: &Path, bin: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .arg("status")
         .args(args)
         .env("XDG_STATE_HOME", state)
         .env("LOOPHERD_CONFIG_DIR", state.join("config"))
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("PATH", fakes::path_with([bin]))
         .output()
         .unwrap()
 }
@@ -33,7 +41,10 @@ fn stub_herdr(bin: &Path, reply: Option<&str>) -> std::path::PathBuf {
     let shim = bin.join("herdr");
     executable(
         &shim,
-        format!("#!/bin/sh\necho \"$@\" >> {}\n{body}\n", calls.display()),
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\n{body}\n",
+            fakes::sh_path(&calls)
+        ),
     );
     calls
 }
@@ -138,9 +149,9 @@ fn status_reads_each_worktrees_branch_despite_git_env_vars() {
     repo_on(&other, "elsewhere");
     let ledger = format!(
         r#"{{"lh-1": {{"name": "lh-1", "pane_id": "w1:p1", "session_id": "s1",
-        "repo": "{wt}", "worktree": "{wt}", "workspace": "w1",
+        "repo": {wt}, "worktree": {wt}, "workspace": "w1",
         "prompt": null, "prompt_sent": true, "created": "2026-11-01T00:00:00Z"}}}}"#,
-        wt = wt.display()
+        wt = serde_json::json!(wt)
     );
     fs::create_dir_all(state.path().join("loopherd")).unwrap();
     fs::write(state.path().join("loopherd/ledger.json"), ledger).unwrap();
@@ -149,7 +160,7 @@ fn status_reads_each_worktrees_branch_despite_git_env_vars() {
         .arg("status")
         .env("XDG_STATE_HOME", state.path())
         .env("LOOPHERD_CONFIG_DIR", state.path().join("config"))
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+        .env("PATH", fakes::path_with([bin.path()]))
         .env("GIT_DIR", other.join(".git"))
         .env("GIT_WORK_TREE", &other)
         .env("GIT_INDEX_FILE", other.join(".git/index"))
@@ -221,15 +232,18 @@ fn status_needs_no_home_when_xdg_state_home_is_set() {
     let out = Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .arg("status")
         .env_clear()
+        .envs(fakes::base_env())
         .env("XDG_STATE_HOME", state.path())
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+        .env("PATH", fakes::path_with([bin.path()]))
         .output()
         .unwrap();
 
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "loopherd status: warning: no config dir (set HOME or XDG_CONFIG_HOME), \
-         so a paused herd with no members isn't shown\n"
+        format!(
+            "loopherd status: warning: no config dir (set {HOME} or XDG_CONFIG_HOME), \
+             so a paused herd with no members isn't shown\n"
+        )
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -292,9 +306,11 @@ fn status_counts_each_backlog_herds_claimable_and_unready_tasks() {
 
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "idle  claimable unknown (source failed (exit status: 3): first … boom), 0 unready\n\
-         prs  2 claimable, 2 unready\n  lh-1  blocked  -  -  w1:t1/w1:p1\n\
-         +0 strays (live in herdr, not in loopherd's ledger)\n"
+        format!(
+            "idle  claimable unknown (source failed ({EXITED}: 3): first … boom), 0 unready\n\
+             prs  2 claimable, 2 unready\n  lh-1  blocked  -  -  w1:t1/w1:p1\n\
+             +0 strays (live in herdr, not in loopherd's ledger)\n"
+        )
     );
     assert_eq!(out.status.code(), Some(0));
 }
@@ -348,7 +364,7 @@ fn status_json_gives_each_herds_counts_or_null() {
     assert_eq!(herd("prs")["unready"], serde_json::Value::Null);
     assert_eq!(
         herd("prs")["unready_error"],
-        "backlog failed (exit status: 4)"
+        format!("backlog failed ({EXITED}: 4)")
     );
     assert_eq!(herd("plain")["claimable"], serde_json::Value::Null);
     assert_eq!(herd("plain")["unready"], serde_json::Value::Null);
@@ -374,7 +390,7 @@ fn a_bad_git_timeout_warns_and_status_still_counts() {
         .env("XDG_STATE_HOME", state.path())
         .env("LOOPHERD_CONFIG_DIR", state.path().join("config"))
         .env("LOOPHERD_GIT_TIMEOUT", "abc")
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+        .env("PATH", fakes::path_with([bin.path()]))
         .output()
         .unwrap();
 

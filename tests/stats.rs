@@ -1,7 +1,5 @@
 //! `loopherd stats` through the binary.
 
-#![cfg(unix)]
-
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -700,16 +698,26 @@ fn an_unreadable_mailbox_warns_and_its_row_keeps_the_ledger_columns() {
         ],
     );
     write_mailbox(state.path(), "lh-1", &[("2026-11-01T02:00:00Z", "done")]);
-    let unreadable = state.path().join("loopherd/reports/lh-2.jsonl");
+    let unreadable = state
+        .path()
+        .join("loopherd")
+        .join("reports")
+        .join("lh-2.jsonl");
     fs::create_dir(&unreadable).unwrap();
 
     let out = run(state.path(), &[]);
 
+    // Windows refuses to open a directory as a file before loopherd can look at it.
+    let why = if cfg!(windows) {
+        "Access is denied. (os error 5)"
+    } else {
+        "isn't a plain file"
+    };
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         stderr,
         format!(
-            "loopherd stats: warning: could not read {}: isn't a plain file\n",
+            "loopherd stats: warning: could not read {}: {why}\n",
             unreadable.display()
         )
     );

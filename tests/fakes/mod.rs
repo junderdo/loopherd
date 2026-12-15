@@ -29,14 +29,18 @@ pub fn path_with<P: AsRef<Path>>(dirs: impl IntoIterator<Item = P>) -> OsString 
     std::env::join_paths(all).unwrap()
 }
 
-/// A `PATH` of `dirs` ahead of this process's own.
+/// A `PATH` of `dirs` ahead of this process's own, then the system's.
 #[allow(dead_code)]
 pub fn path_before<P: AsRef<Path>>(dirs: impl IntoIterator<Item = P>) -> OsString {
     let mut all: Vec<PathBuf> = dirs.into_iter().map(|d| d.as_ref().to_path_buf()).collect();
     all.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
-    std::env::join_paths(all).unwrap()
+    all.extend(system_dirs());
+    let path = std::env::join_paths(all).unwrap();
+    #[cfg(windows)]
+    let path = windows::git_bash_first(&path);
+    path
 }
 
 /// The environment a test's `env_clear()`ed child keeps besides `PATH`:
@@ -50,6 +54,31 @@ pub fn base_env() -> Vec<(&'static str, OsString)> {
         .into_iter()
         .filter_map(|k| std::env::var_os(k).map(|v| (k, v)))
         .collect();
+}
+
+/// `path` as a fake's script should spell it: Git Bash reads a Windows path
+/// with forward slashes, where a backslash would escape the next character.
+#[allow(dead_code)]
+pub fn sh_path(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+/// A command running `sh`; on Windows, Git Bash, which is not on `PATH`.
+#[allow(dead_code)]
+pub fn sh() -> std::process::Command {
+    #[cfg(unix)]
+    return std::process::Command::new("sh");
+    #[cfg(windows)]
+    return windows::bash();
+}
+
+/// A `bash` to run a repo script with: Git Bash on Windows, by its full path.
+#[allow(dead_code)]
+pub fn bash() -> std::process::Command {
+    #[cfg(unix)]
+    return std::process::Command::new("bash");
+    #[cfg(windows)]
+    return windows::bash();
 }
 
 /// Takes `file`'s lock as loopherd takes it, without waiting; whether it got
@@ -108,6 +137,9 @@ mod windows {
     use std::process::Command;
     use std::sync::OnceLock;
 
+    const GIT_BASH_PATH: &str = include_str!("git_bash_path.rs");
+    include!("git_bash_path.rs");
+
     pub fn executable(path: &Path, contents: &[u8]) {
         std::fs::write(path, contents).unwrap();
         let mut exe = path.as_os_str().to_owned();
@@ -144,25 +176,34 @@ mod windows {
         unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut at) != 0 }
     }
 
+    /// Git for Windows' install dir, found as loopherd finds Git Bash.
     fn git_root() -> &'static Path {
         static ROOT: OnceLock<PathBuf> = OnceLock::new();
-        ROOT.get_or_init(|| bash().parent().unwrap().parent().unwrap().to_path_buf())
+        ROOT.get_or_init(|| {
+            let bash = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH").map(PathBuf::from);
+            let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|dir| dir.join("git.exe"))
+                .find(|git| git.is_file());
+            bash.into_iter()
+                .chain(git)
+                .flat_map(|exe| exe.ancestors().map(Path::to_path_buf).collect::<Vec<_>>())
+                .find(|dir| dir.join("usr/bin/bash.exe").is_file())
+                .unwrap_or_else(|| r"C:\Program Files\Git".into())
+        })
     }
 
-    /// Git Bash's `bash.exe`, found as loopherd finds it; never a bare
+    /// Git's `usr\bin\bash.exe`, not the `bin\bash.exe` wrapper, which puts
+    /// Git's own `curl` and `git` ahead of a test's fakes on PATH. Nor a bare
     /// `bash`, which may be WSL's.
-    fn bash() -> PathBuf {
-        if let Some(path) = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH") {
-            return path.into();
-        }
-        let beside_git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .filter(|dir| dir.join("git.exe").is_file())
-            .flat_map(|dir| {
-                let root = dir.parent().map(Path::to_path_buf).unwrap_or_default();
-                [root.join("bin/bash.exe"), root.join("usr/bin/bash.exe")]
-            })
-            .find(|bash| bash.is_file());
-        beside_git.unwrap_or_else(|| r"C:\Program Files\Git\bin\bash.exe".into())
+    pub fn git_bash_first(path: &std::ffi::OsStr) -> std::ffi::OsString {
+        git_bash_path(path, &git_root().join("usr/bin"))
+    }
+
+    pub fn bash() -> std::process::Command {
+        let path = git_bash_first(&std::env::var_os("PATH").unwrap_or_default());
+        let mut bash = Command::new(git_root().join("usr/bin/bash.exe"));
+        bash.env("PATH", path);
+        bash
     }
 
     /// An exe that runs the script beside it, its own path less `.exe`,
@@ -171,19 +212,24 @@ mod windows {
     fn launcher() -> &'static Path {
         static LAUNCHER: OnceLock<PathBuf> = OnceLock::new();
         LAUNCHER.get_or_init(|| {
-            let bash = bash();
+            let usr_bin = git_root().join("usr/bin");
+            let bash = usr_bin.join("bash.exe");
             let source = format!(
                 r#"fn main() {{
     let script = std::env::current_exe().unwrap().with_extension("");
     let script = script.to_string_lossy().replace('\\', "/");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = git_bash_path(&path, std::path::Path::new({usr_bin:?}));
     let status = std::process::Command::new({bash:?})
+        .env("PATH", path)
         .arg(script)
         .args(std::env::args_os().skip(1))
         .status()
         .unwrap_or_else(|e| {{ eprintln!("fake launcher: {{e}}"); std::process::exit(127) }});
     std::process::exit(status.code().unwrap_or(1));
 }}
-"#
+
+{GIT_BASH_PATH}"#
             );
             let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fakes");
             std::fs::create_dir_all(&dir).unwrap();
