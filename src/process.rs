@@ -53,8 +53,12 @@ mod os {
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
 
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree, UNICODE_STRING,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -66,6 +70,7 @@ mod os {
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
     struct Handle(HANDLE);
 
@@ -168,9 +173,73 @@ mod os {
         u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)
     }
 
-    /// Another process's command line lives in its memory; not read.
-    pub fn cmdline(_: u32) -> Option<Vec<String>> {
-        None
+    /// `pid`'s args, split as `CommandLineToArgvW` splits them; `None` for a
+    /// process this user can't query.
+    pub fn cmdline(pid: u32) -> Option<Vec<String>> {
+        let handle = running(pid, 0)?;
+        let mut len = 0u32;
+        // SAFETY: a null buffer of length 0 only asks for the length needed.
+        unsafe {
+            NtQueryInformationProcess(
+                handle.0,
+                ProcessCommandLineInformation,
+                std::ptr::null_mut(),
+                0,
+                &mut len,
+            )
+        };
+        // u64s keep the UNICODE_STRING at the buffer's start aligned.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: `buf` holds `len` bytes for the call to fill.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle.0,
+                ProcessCommandLineInformation,
+                buf.as_mut_ptr().cast(),
+                len,
+                &mut len,
+            )
+        };
+        if status < 0 || (len as usize) < std::mem::size_of::<UNICODE_STRING>() {
+            return None;
+        }
+        // SAFETY: on success the buffer starts with a UNICODE_STRING whose
+        // `Buffer` points at `Length` bytes later in the same buffer.
+        let line = unsafe {
+            let text = &*buf.as_ptr().cast::<UNICODE_STRING>();
+            std::slice::from_raw_parts(text.Buffer, usize::from(text.Length) / 2)
+        };
+        Some(split(line))
+    }
+
+    /// `line` split into args, as a C program started with it would see them.
+    fn split(line: &[u16]) -> Vec<String> {
+        // An empty line would split as this process's own exe path.
+        if line.is_empty() {
+            return vec![];
+        }
+        let line: Vec<u16> = line.iter().copied().chain([0]).collect();
+        let mut count = 0;
+        // SAFETY: `line` is nul-terminated; the result is one LocalAlloc
+        // block of `count` string pointers, freed below.
+        let argv = unsafe { CommandLineToArgvW(line.as_ptr(), &mut count) };
+        if argv.is_null() {
+            return vec![];
+        }
+        // SAFETY: `argv` holds `count` nul-terminated strings.
+        let args = unsafe { std::slice::from_raw_parts(argv, count as usize) }
+            .iter()
+            .map(|&arg| {
+                // SAFETY: each arg is nul-terminated within `argv`'s block.
+                let wide = unsafe {
+                    std::slice::from_raw_parts(arg, (0..).take_while(|&i| *arg.add(i) != 0).count())
+                };
+                String::from_utf16_lossy(wide)
+            })
+            .collect();
+        // SAFETY: `argv` came from CommandLineToArgvW and is freed once.
+        unsafe { LocalFree(argv.cast()) };
+        args
     }
 
     /// Another process's cwd lives in its memory; not read.
@@ -633,6 +702,20 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
 #[cfg(test)]
 pub use fake::{CLAUDE, FakeProcs, NODE, NPM_CLI, PANE_SHELL};
 
+/// This test binary started suspended with `args`, so it runs nothing and
+/// stays until killed.
+#[cfg(all(test, windows))]
+pub fn suspended_child(args: &[&str]) -> std::process::Child {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(args)
+        .creation_flags(CREATE_SUSPENDED)
+        .spawn()
+        .unwrap()
+}
+
 #[cfg(test)]
 mod fake {
     use std::collections::BTreeMap;
@@ -865,6 +948,49 @@ mod tests {
         assert!(ProcFs.start(me).is_some());
         assert!(ProcFs.exe(me).is_some());
         assert!(crate::platform::parent_id().is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn this_process_reads_its_own_command_line() {
+        let args: Vec<String> = std::env::args().collect();
+
+        assert_eq!(ProcFs.cmdline(std::process::id()), Some(args));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_childs_args_with_spaces_and_quotes_come_back_split_as_passed() {
+        let args = [
+            "a b",
+            r#"say "hi""#,
+            r"C:\dir with space\",
+            r#"\"#,
+            "",
+            "plain",
+        ];
+        let mut child = suspended_child(&args);
+
+        let read = ProcFs.cmdline(child.id());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let read = read.expect("the child's command line");
+        assert_eq!(read[1..], args, "{read:?}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_cant_be_opened_or_has_ended_reads_no_command_line() {
+        let mut child = suspended_child(&["x"]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(ProcFs.cmdline(0), None);
+        assert_eq!(ProcFs.cmdline(child.id()), None);
+        for (pid, _) in os::listed() {
+            ProcFs.cmdline(pid);
+        }
     }
 
     #[test]

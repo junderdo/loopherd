@@ -3802,6 +3802,8 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
+    use super::*;
+
     #[test]
     fn the_probe_on_windows_says_there_is_no_sandbox_without_running_claude() {
         assert_eq!(super::probe(), Err(super::no_windows_sandbox()));
@@ -3812,5 +3814,50 @@ mod windows_tests {
         let dir = std::env::current_dir().unwrap();
 
         assert_eq!(super::recorded_path(Some(dir.as_os_str()), &[]), None);
+    }
+
+    /// The real process table, with `me` started by `parent`.
+    struct Under {
+        me: u32,
+        parent: u32,
+    }
+
+    impl crate::process::Procs for Under {
+        fn exe(&self, pid: u32) -> Option<PathBuf> {
+            crate::process::ProcFs.exe(pid)
+        }
+        fn parent(&self, pid: u32) -> Option<u32> {
+            match pid == self.me {
+                true => Some(self.parent),
+                false => crate::process::ProcFs.parent(pid),
+            }
+        }
+        fn start(&self, pid: u32) -> Option<u64> {
+            crate::process::ProcFs.start(pid)
+        }
+        fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
+            crate::process::ProcFs.cmdline(pid)
+        }
+        fn resolve(&self, pid: u32, path: &str) -> Option<PathBuf> {
+            crate::process::ProcFs.resolve(pid, path)
+        }
+    }
+
+    #[test]
+    fn a_real_ancestor_started_with_a_leads_settings_names_that_lead() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        let settings = settings_file(&paths, "lead-h").display().to_string();
+        let mut claude = crate::process::suspended_child(&["--settings", &settings]);
+        let procs = Under {
+            me: u32::MAX,
+            parent: claude.id(),
+        };
+
+        let found = calling_lead(&paths, &procs, u32::MAX);
+
+        claude.kill().unwrap();
+        claude.wait().unwrap();
+        assert_eq!(found.unwrap(), Some("lead-h".into()));
     }
 }
