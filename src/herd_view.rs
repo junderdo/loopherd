@@ -64,6 +64,10 @@ pub struct Member {
     /// since; filled by the caller.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub in_review: bool,
+    /// Blocked with its pane showing Claude's dialog asking to trust its
+    /// folder; filled by the caller.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trust_dialog: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -322,6 +326,7 @@ pub(crate) fn member(
         stalled: None,
         waiting: None,
         in_review: false,
+        trust_dialog: false,
     }
 }
 

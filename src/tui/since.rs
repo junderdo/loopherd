@@ -96,6 +96,7 @@ mod tests {
             stalled: None,
             waiting: None,
             in_review: false,
+            trust_dialog: false,
         }
     }
 
