@@ -108,6 +108,7 @@ pub fn checks(
     match setup {
         Ok(setup) => {
             checks.extend(config_checks(&setup.paths, install));
+            checks.extend(trust_checks(&setup.paths));
             // An unreadable ledger fails in state_checks.
             let ledger = setup.authority.ledger().entries().ok();
             let unretired: Vec<&AgentRecord> = (ledger.iter().flat_map(|l| l.values()))
@@ -492,6 +493,30 @@ fn lead_path_check(paths: &Paths, lead: &str) -> Option<Check> {
             ),
         )
     })
+}
+
+/// One warning per clone loopherd trusted that is gone while Claude's
+/// trust in it remains; removes nothing, as the next feed does.
+fn trust_checks(paths: &Paths) -> Vec<Check> {
+    let trust = crate::trust::Trust::of(paths);
+    let file = paths.claude_json.display();
+    match trust.left_behind() {
+        Ok(left) => left
+            .into_iter()
+            .map(|dir| {
+                warning(
+                    "trusted clone",
+                    format!("{dir} is gone, but Claude's trust in it remains in {file}"),
+                    format!("the next feed removes it; or remove projects[\"{dir}\"] from {file}"),
+                )
+            })
+            .collect(),
+        Err(e) => vec![warning(
+            "trusted clones",
+            format!("can't tell whether trust in gone clones remains: {e:#}"),
+            "fix the file the error names; it must be valid JSON".into(),
+        )],
+    }
 }
 
 /// Only ever warns: loopherd runs without its record; only update needs it.
@@ -2350,6 +2375,50 @@ mod tests {
             run(&m, &herdr()),
             ("doctor: 20 ok, 0 warnings, 0 failures\n".into(), 0)
         );
+    }
+
+    #[test]
+    fn trust_left_for_a_gone_clone_warns_naming_it_and_removes_nothing() {
+        let m = machine(&ALL);
+        let (gone, kept) = (m.dir.path().join("gone"), m.dir.path().join("kept"));
+        std::fs::create_dir_all(&kept).unwrap();
+        let (gone, kept) = (gone.to_str().unwrap(), kept.to_str().unwrap());
+        std::fs::create_dir_all(m.state()).unwrap();
+        let recorded = json!([gone, kept, "/nowhere/dropped"]).to_string();
+        std::fs::write(m.state().join("trusted.json"), &recorded).unwrap();
+        let config = json!({"projects": {
+            gone: {"hasTrustDialogAccepted": true},
+            kept: {"hasTrustDialogAccepted": true},
+        }})
+        .to_string();
+        std::fs::write(&m.paths().claude_json, &config).unwrap();
+
+        let checks = m.checks(None, &herdr()).unwrap();
+
+        let left: Vec<&Check> = checks
+            .iter()
+            .filter(|c| c.name == "trusted clone")
+            .collect();
+        assert_eq!(left.len(), 1, "{left:#?}");
+        assert_eq!(left[0].status, Status::Warning);
+        assert!(left[0].detail.contains(gone), "{:?}", left[0].detail);
+        let file = std::fs::read_to_string(&m.paths().claude_json).unwrap();
+        assert_eq!(file, config);
+        let record = std::fs::read_to_string(m.state().join("trusted.json")).unwrap();
+        assert_eq!(record, recorded);
+    }
+
+    #[test]
+    fn trust_that_cant_be_read_warns() {
+        let m = machine(&ALL);
+        std::fs::create_dir_all(m.state()).unwrap();
+        std::fs::write(m.state().join("trusted.json"), r#"["/nowhere/gone"]"#).unwrap();
+        std::fs::write(&m.paths().claude_json, "not json").unwrap();
+
+        let checks = m.checks(None, &herdr()).unwrap();
+
+        let check = checks.iter().find(|c| c.name == "trusted clones").unwrap();
+        assert_eq!(check.status, Status::Warning, "{check:?}");
     }
 
     fn skill_link(m: &Machine) -> PathBuf {

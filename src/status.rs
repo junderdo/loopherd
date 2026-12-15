@@ -56,6 +56,7 @@ pub fn read(
 ) -> Result<Read> {
     let mailboxes = subagents.map(|s| (s, true));
     let mut read = read_with(herdr, ledger, Some(pauses), options, None, true, mailboxes)?;
+    mark_trust_dialogs(&mut read.view, herdr);
     if let Some(mailboxes) = subagents {
         mark_waits(&mut read.view, mailboxes);
     }
@@ -292,6 +293,7 @@ fn status_of(
         mut problem,
         code,
     } = read_with(herdr, ledger, Some(pauses), options, only, true, mailboxes)?;
+    mark_trust_dialogs(&mut view, herdr);
     if let Some(mailboxes) = subagents {
         let watching = |lead: &str| watch_locks.running(lead).unwrap_or(false);
         let fallbacks = mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths), &watching);
@@ -351,6 +353,23 @@ fn mark_stalls(
         }
     }
     problems
+}
+
+/// The status of a member blocked at Claude's dialog asking to trust its folder.
+pub const TRUST_DIALOG: &str = "stopped at trust dialog";
+
+/// Marks each blocked member whose pane shows Claude's trust dialog; only a
+/// blocked member's pane is read.
+fn mark_trust_dialogs(view: &mut View, herdr: &dyn Herdr) {
+    let groups = view.herds.iter_mut().map(|h| &mut h.members);
+    for member in groups.chain([&mut view.ungrouped]).flatten() {
+        member.trust_dialog = member.status == AgentStatus::Blocked
+            && !member.gone
+            && member.retired.is_none()
+            && herdr
+                .visible_text(&member.pane)
+                .is_ok_and(|screen| crate::trust::dialog_showing(&screen));
+    }
 }
 
 /// Marks each open worker in review and sorts it where a done one goes.
@@ -558,6 +577,7 @@ fn label_aged(member: &Member, aged: bool) -> String {
         (None, true) => "gone".into(),
         (None, false) => {
             let status = match member.stalled {
+                _ if member.trust_dialog => TRUST_DIALOG.into(),
                 Some(minutes) => format!("stalled{}", age(minutes)),
                 None if member.in_review => "in review".into(),
                 None => member.status.as_str().into(),
@@ -1927,6 +1947,61 @@ gone: no live agent matches it; `loopherd revive` can bring it back
 
         assert!(text.contains("  zpr-1  in review  "), "{text}");
         assert!(text.contains("  zpr-2  in review  "), "{text}");
+        assert!(text.contains("  lh-42  idle  "), "{text}");
+    }
+
+    #[test]
+    fn a_member_blocked_at_claudes_trust_dialog_reads_stopped_at_trust_dialog() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        herdr.set_status("zpr-1", AgentStatus::Blocked);
+        herdr.set_screen(
+            "w1:pzpr-1",
+            " Accessing workspace:\n\n /w/pr-1\n\n \u{276f} No, exit\n   Yes, I trust this folder\n",
+        );
+        herdr.set_screen(
+            "w1:pzpr-2",
+            "Allow Bash rm -rf x?\n\u{276f} 1. Yes\n  2. No\n",
+        );
+
+        let text = status_text(&herdr, &ledger(), mailboxes.path());
+
+        assert!(
+            text.contains("  zpr-1  stopped at trust dialog  "),
+            "{text}"
+        );
+        assert!(text.contains("  zpr-2  blocked  "), "{text}");
+        let json = status(
+            &herdr,
+            &ledger(),
+            &not_paused(),
+            None,
+            Options::default(),
+            Format::Json,
+            None,
+            &no_watches(),
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+        let members = &json["herds"][0]["members"];
+        let zpr_1 = members
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "zpr-1")
+            .unwrap();
+        assert_eq!(zpr_1["status"], "blocked");
+        assert_eq!(zpr_1["trust_dialog"], true);
+    }
+
+    #[test]
+    fn an_idle_member_is_not_read_for_a_trust_dialog() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        herdr.set_screen("w1:plh-42", "Do you trust this folder?\n");
+
+        let text = status_text(&herdr, &ledger(), mailboxes.path());
+
         assert!(text.contains("  lh-42  idle  "), "{text}");
     }
 

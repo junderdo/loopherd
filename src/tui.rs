@@ -2817,6 +2817,21 @@ max = 3
     }
 
     #[test]
+    fn a_member_blocked_at_claudes_trust_dialog_reads_stopped_at_trust_dialog() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        herdr.set_screen("w1:pb", " \u{276f} No, exit\n   Yes, I trust this folder\n");
+        let mail = quiet_mail(&ledger);
+        let mut app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        press(&mut app, &[KeyCode::Down; 10], &herdr, &ledger);
+
+        let shown = lines(&render_at(&app, now, 120, 30));
+
+        let b = shown.iter().find(|l| l.contains("w1:pb")).unwrap();
+        let b = b.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(b.contains("⚠ b stopped at trust dialog -"), "{shown:#?}");
+    }
+
+    #[test]
     fn a_worker_that_reported_done_since_its_start_reads_in_review_where_done_would_sit() {
         let mut ledger = ledger();
         for name in ["d", "e"] {
