@@ -6661,6 +6661,81 @@ mod windows_tests {
     }
 
     #[test]
+    fn a_clone_a_process_works_inside_is_kept_naming_that_process() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        std::fs::create_dir(wt.join("src")).unwrap();
+        let mut shell = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .current_dir(wt.join("src"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let removal = remove_if_merged(&repo, &wt).unwrap();
+
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+        let Removal::Kept(reason) = removal else {
+            panic!("removed a clone a process works inside");
+        };
+        assert!(
+            reason.contains(&format!("cmd.exe (pid {}) works inside it", shell.id())),
+            "{reason}"
+        );
+        assert_eq!(current_branch(&wt), "feat/x");
+    }
+
+    /// Denies everyone making a file or folder in `dir` until dropped.
+    struct Unwritable<'a>(&'a Path);
+
+    impl<'a> Unwritable<'a> {
+        fn new(dir: &'a Path) -> Self {
+            icacls(dir, &["/deny", "*S-1-1-0:(WD,AD)"]);
+            Unwritable(dir)
+        }
+    }
+
+    impl Drop for Unwritable<'_> {
+        fn drop(&mut self) {
+            icacls(self.0, &["/remove:d", "*S-1-1-0"]);
+        }
+    }
+
+    fn icacls(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls {args:?}");
+    }
+
+    #[test]
+    fn a_clone_in_a_root_it_cant_be_moved_aside_in_is_kept_quoting_the_os_error() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let denied = std::io::Error::from_raw_os_error(5).to_string();
+
+        let removal = {
+            let _unwritable = Unwritable::new(wt.parent().unwrap());
+            remove_if_merged(&repo, &wt).unwrap()
+        };
+
+        let Removal::Kept(reason) = removal else {
+            panic!("removed a clone whose root denies writing");
+        };
+        assert!(reason.starts_with(&denied), "{reason}");
+        assert!(!reason.contains("works inside"), "{reason}");
+        assert!(!reason.contains("in use"), "{reason}");
+        assert_eq!(current_branch(&wt), "feat/x");
+    }
+
+    #[test]
     fn a_clone_let_go_of_while_removal_waits_is_removed() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
