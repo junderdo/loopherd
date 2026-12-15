@@ -1,7 +1,5 @@
 //! `loopherd doctor` through the binary, with a stub `herdr` on PATH and the
-//! binary under test installed on PATH by a symlink.
-
-#![cfg(unix)]
+//! binary under test installed on PATH by a symlink (a copy on Windows).
 
 mod fakes;
 
@@ -42,7 +40,10 @@ fn sandbox_with(status: &str) -> Sandbox {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(LOOPHERD, bin.join("loopherd")).unwrap();
+    #[cfg(windows)]
+    fs::copy(LOOPHERD, bin.join("loopherd.exe")).unwrap();
     // So the sandbox check passes whatever this machine has installed.
     for program in ["bwrap", "socat"] {
         executable(&bin.join(program), "#!/bin/sh\n");
@@ -53,7 +54,7 @@ fn sandbox_with(status: &str) -> Sandbox {
         format!(
             "#!/bin/sh\necho \"$*\" >> '{dir}/curl.log'\n[ -f '{dir}/latest' ] || exit 6\n\
              printf 'https://github.com/junderdo/loopherd/releases/tag/%s' \"$(cat '{dir}/latest')\"\n",
-            dir = dir.path().display()
+            dir = fakes::sh_path(dir.path())
         ),
     );
     executable(
@@ -79,7 +80,7 @@ fn sandbox_with(status: &str) -> Sandbox {
              'status server --json') {status} ;;\n\
              'plugin list --plugin loopherd --json') [ -e '{dir}/stall' ] && sleep 60; cat '{dir}/plugins.json' ;;\n\
              *) exit 64 ;;\nesac\n",
-            dir = dir.path().display()
+            dir = fakes::sh_path(dir.path())
         ),
     );
     fs::create_dir_all(dir.path().join("config")).unwrap();
@@ -126,7 +127,25 @@ impl Sandbox {
     }
 
     fn loopherd(&self, args: &[&str]) -> Output {
-        self.command(args).output().unwrap()
+        self.finished(self.command(args))
+    }
+
+    /// `command`'s output, read once it exits. On Windows a fake killed at a
+    /// deadline leaves its Git Bash running, holding loopherd's inherited
+    /// stdout, so reading to the pipe's end would wait for it.
+    fn finished(&self, mut command: Command) -> Output {
+        let out = tempfile::NamedTempFile::new_in(self.dir.path()).unwrap();
+        let err = tempfile::NamedTempFile::new_in(self.dir.path()).unwrap();
+        let status = command
+            .stdout(out.reopen().unwrap())
+            .stderr(err.reopen().unwrap())
+            .status()
+            .unwrap();
+        Output {
+            status,
+            stdout: fs::read(out.path()).unwrap(),
+            stderr: fs::read(err.path()).unwrap(),
+        }
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -145,17 +164,16 @@ impl Sandbox {
             .env_remove("LOOPHERD_BROKER_OF")
             .env_remove("LOOPHERD_DOCTOR_OFFLINE")
             .env_remove("LOOPHERD_RELEASE_BASE")
-            .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()));
+            .env("PATH", fakes::path_with([&self.bin]));
         command
     }
 
     /// `doctor` with `HERDR_SOCKET_PATH` set, as in a herdr pane.
     fn doctor_on(&self, socket: &str) -> Output {
         let settings = self.settings.to_str().unwrap();
-        self.command(&["doctor", "--settings", settings])
-            .env("HERDR_SOCKET_PATH", socket)
-            .output()
-            .unwrap()
+        let mut command = self.command(&["doctor", "--settings", settings]);
+        command.env("HERDR_SOCKET_PATH", socket);
+        self.finished(command)
     }
 
     fn install_hooks(&self) {
@@ -182,9 +200,25 @@ impl Sandbox {
     }
 }
 
+/// The output, less the fact native Windows adds to every doctor run.
 fn stdout(out: &Output) -> String {
-    String::from_utf8(out.stdout.clone()).unwrap()
+    let text = String::from_utf8(out.stdout.clone()).unwrap();
+    text.replace(
+        "info sandbox: no Claude Code sandbox on native Windows; \
+         members run with your credentials\n",
+        "",
+    )
 }
+
+/// How doctor says to install loopherd again.
+const INSTALLERS: &[&str] = if cfg!(windows) {
+    &["releases/latest/download/install.ps1 | iex"]
+} else {
+    &[
+        "junderdo.dev/loopherd/install.sh | sh",
+        "`scripts/install` from a checkout",
+    ]
+};
 
 #[test]
 fn a_sound_install_prints_one_line_and_exits_0() {
@@ -199,11 +233,11 @@ fn a_sound_install_prints_one_line_and_exits_0() {
 fn a_missing_install_record_warns_naming_both_installers() {
     let s = sandbox(Some("0.9.5"));
     s.install_hooks();
-    fs::remove_file(s.dir.path().join("config/install.toml")).unwrap();
+    fs::remove_file(s.dir.path().join("config").join("install.toml")).unwrap();
     let out = s.doctor(&[]);
     let said = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{said}");
-    let record = s.dir.path().join("config/install.toml");
+    let record = s.dir.path().join("config").join("install.toml");
     assert!(
         said.contains(&format!(
             "warning install record: no install record at {}",
@@ -211,18 +245,16 @@ fn a_missing_install_record_warns_naming_both_installers() {
         )),
         "{said}"
     );
-    assert!(
-        said.contains("junderdo.dev/loopherd/install.sh | sh"),
-        "{said}"
-    );
-    assert!(said.contains("`scripts/install` from a checkout"), "{said}");
+    for installer in INSTALLERS {
+        assert!(said.contains(installer), "{said}");
+    }
 }
 
 #[test]
 fn an_install_record_it_cant_parse_warns_naming_both_installers() {
     let s = sandbox(Some("0.9.5"));
     s.install_hooks();
-    let record = s.dir.path().join("config/install.toml");
+    let record = s.dir.path().join("config").join("install.toml");
     fs::write(&record, "kind = \"release\"\ntag = \"v0.1").unwrap();
     let out = s.doctor(&[]);
     let said = stdout(&out);
@@ -234,10 +266,9 @@ fn an_install_record_it_cant_parse_warns_naming_both_installers() {
         )),
         "{said}"
     );
-    assert!(
-        said.contains("junderdo.dev/loopherd/install.sh | sh"),
-        "{said}"
-    );
+    for installer in INSTALLERS {
+        assert!(said.contains(installer), "{said}");
+    }
 }
 
 #[test]
@@ -371,6 +402,8 @@ fn a_failing_herdr_status_is_reported_without_install_advice() {
     assert_eq!(out.status.code(), Some(1));
 }
 
+// On Windows the warning names LOCALAPPDATA as unset but still says to set HOME.
+#[cfg(unix)]
 #[test]
 fn settings_given_doctor_runs_without_home_or_a_config_dir() {
     let s = sandbox(Some("0.9.5"));
@@ -378,7 +411,8 @@ fn settings_given_doctor_runs_without_home_or_a_config_dir() {
     let out = Command::new(s.bin.join("loopherd"))
         .args(["doctor", "--settings", s.settings.to_str().unwrap()])
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", s.bin.display()))
+        .envs(fakes::base_env())
+        .env("PATH", fakes::path_with([&s.bin]))
         .output()
         .unwrap();
     assert_eq!(
@@ -393,7 +427,8 @@ fn settings_given_doctor_runs_without_home_or_a_config_dir() {
 #[test]
 fn without_home_doctor_skips_the_skill_check_beside_config_and_state() {
     let s = sandbox(Some("0.9.5"));
-    let run = |args: &[&str]| s.command(args).env_remove("HOME").output().unwrap();
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let run = |args: &[&str]| s.command(args).env_remove(home).output().unwrap();
     let installed = run(&["install-hook"]);
     assert!(installed.status.success(), "{installed:?}");
 
@@ -401,7 +436,9 @@ fn without_home_doctor_skips_the_skill_check_beside_config_and_state() {
 
     let checks = stdout(&out);
     assert!(
-        checks.contains("warning config and state: not checked: HOME is not set; fix: set HOME\n"),
+        checks.contains(&format!(
+            "warning config and state: not checked: {home} is not set; fix: set HOME\n"
+        )),
         "{checks}"
     );
     assert!(checks.contains(" ok, 1 warnings, 0 failures\n"), "{checks}");
@@ -415,7 +452,8 @@ fn running_a_binary_other_than_paths_warns_and_exits_0() {
     s.install_hooks();
     let other = s.dir.path().join("other");
     fs::create_dir_all(other.join(".git")).unwrap();
-    executable(&other.join("loopherd"), fs::read(LOOPHERD).unwrap());
+    let exe = format!("loopherd{}", std::env::consts::EXE_SUFFIX);
+    fakes::copied(LOOPHERD, other.join(exe));
     let settings = s.settings.to_str().unwrap();
     let out = s
         .command_for(&other.join("loopherd"), &["doctor", "--settings", settings])
@@ -439,7 +477,9 @@ fn verbose_lists_every_check_and_json_gives_them_as_data() {
     let out = s.doctor(&["--json"]);
     let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(data["ok"], 20);
-    assert_eq!(data["checks"][13]["name"], "herdr version");
+    // Windows checks for Git Bash ahead of herdr.
+    let at = if cfg!(windows) { 14 } else { 13 };
+    assert_eq!(data["checks"][at]["name"], "herdr version");
     assert_eq!(out.status.code(), Some(0));
 }
 
@@ -530,7 +570,9 @@ fn doctor_exits_2_when_it_cannot_run() {
     let out = Command::new(s.bin.join("loopherd"))
         .arg("doctor")
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", s.bin.display()))
+        .envs(fakes::base_env())
+        .env_remove("USERPROFILE")
+        .env("PATH", fakes::path_with([&s.bin]))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
@@ -777,6 +819,7 @@ fn json_gives_pending_upgrades_the_info_status() {
     assert_eq!(upgrade["status"], "info");
 }
 
+#[cfg(unix)] // Windows skips the release check: `update` can't run there.
 #[test]
 fn a_newer_release_warns_and_names_the_update() {
     let s = sandbox(Some("0.9.5"));
@@ -795,6 +838,7 @@ fn a_newer_release_warns_and_names_the_update() {
     assert!(s.curl_log().contains("--max-time 5"), "{}", s.curl_log());
 }
 
+#[cfg(unix)] // Windows skips the release check: `update` can't run there.
 #[test]
 fn an_unreachable_release_lookup_leaves_doctor_clean() {
     let s = sandbox(Some("0.9.5"));

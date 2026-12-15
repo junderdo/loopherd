@@ -1,7 +1,5 @@
 //! `loopherd herds` through the binary, with a `herdr` on PATH that records any call.
 
-#![cfg(unix)]
-
 mod fakes;
 
 use fakes::executable;

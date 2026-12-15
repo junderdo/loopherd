@@ -1,10 +1,8 @@
 //! `loopherd watch` through the binary, with herdr off PATH.
 
-#![cfg(unix)]
-
 mod fakes;
 
-use fakes::executable;
+use fakes::{executable, sh_path};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -245,7 +243,12 @@ fn a_second_concurrent_watch_exits_naming_the_lock() {
     let sandbox = Sandbox::new();
     sandbox.install_hook();
     // Empty the mailbox so the first watch stays armed.
-    let reports = sandbox.dir.path().join("state/loopherd/reports");
+    let reports = sandbox
+        .dir
+        .path()
+        .join("state")
+        .join("loopherd")
+        .join("reports");
     fs::write(reports.join("lh-1/mailbox.jsonl"), "").unwrap();
     let mut first = sandbox
         .loopherd(&["watch", "--timeout", "30"])
@@ -349,12 +352,7 @@ fn a_leads_watch_runs_beside_the_shepherds() {
 /// with a session file and a transcript at `tokens` in context.
 fn as_shepherds_claude(sandbox: &Sandbox, session: &str, tokens: u64) -> String {
     let me = std::process::id();
-    let stat = fs::read_to_string("/proc/self/stat").unwrap();
-    let start = stat[stat.rfind(')').unwrap() + 1..]
-        .split_whitespace()
-        .nth(19)
-        .unwrap()
-        .to_string();
+    let start = own_start();
     let sessions = sandbox.dir.path().join("sessions");
     fs::create_dir_all(&sessions).unwrap();
     fs::write(
@@ -371,6 +369,40 @@ fn as_shepherds_claude(sandbox: &Sandbox, session: &str, tokens: u64) -> String 
     )
     .unwrap();
     me.to_string()
+}
+
+/// This process's start, as loopherd reads a process's.
+#[cfg(unix)]
+fn own_start() -> String {
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    stat[stat.rfind(')').unwrap() + 1..]
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .to_string()
+}
+
+#[cfg(windows)]
+fn own_start() -> String {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: four FILETIMEs for the call to fill, and this process's pseudo-handle.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    (u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime)).to_string()
 }
 
 fn with_shepherd_limit(sandbox: &Sandbox, limit: u64) {
@@ -445,7 +477,7 @@ fn a_clear_after_the_shepherds_handoff_resumes_it_once() {
     let sandbox = Sandbox::new();
     sandbox.install_hook();
     let pid = as_shepherds_claude(&sandbox, "s1", 170_000);
-    let state = sandbox.dir.path().join("state/loopherd");
+    let state = sandbox.dir.path().join("state").join("loopherd");
     let told = sandbox
         .loopherd(&["watch", "--timeout", "0"])
         .env("CLAUDE_PID", &pid)
@@ -470,7 +502,7 @@ fn a_clear_after_the_shepherds_handoff_resumes_it_once() {
     let context = added["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    let prev = state.join("handoffs/shepherd/prev.md");
+    let prev = state.join("handoffs").join("shepherd").join("prev.md");
     assert!(context.contains(&prev.display().to_string()), "{context}");
     assert!(prev.is_file());
 
@@ -705,8 +737,8 @@ impl Sandbox {
             "bin/herdr",
             &format!(
                 "[ \"$1\" = notification ] || exit 1\n\
-                 printf '%s\\n' \"$HERDR_SOCKET_PATH\" \"$@\" > {}.tmp && /bin/mv {0}.tmp {0}",
-                out.display()
+                 printf '%s\\n' \"$HERDR_SOCKET_PATH\" \"$@\" > '{}.tmp' && /bin/mv '{0}.tmp' '{0}'",
+                sh_path(&out)
             ),
         );
     }
@@ -744,6 +776,7 @@ impl Sandbox {
     }
 }
 
+#[cfg(unix)]
 /// A copy of the loopherd under test at `to`.
 fn loopherd_copy(to: &std::path::Path) {
     fs::create_dir_all(to.parent().unwrap()).unwrap();
@@ -775,14 +808,14 @@ fn a_question_is_sent_to_herdrs_toast_on_the_watched_socket_and_to_the_command()
     let command = sandbox.script(
         "notify-stub",
         &format!(
-            "printf '%s|' \"$@\" > {}.tmp && /bin/mv {0}.tmp {0}",
-            out.display()
+            "printf '%s|' \"$@\" > '{}.tmp' && /bin/mv '{0}.tmp' '{0}'",
+            sh_path(&out)
         ),
     );
     sandbox.notifying(
         &format!(
             "command = '{} {{herd}} {{member}} {{kind}} {{text}}'\n",
-            command.display()
+            sh_path(&command)
         ),
         "2026-11-02T09:01:00Z",
         "Merge PR #107?\nIt adds notify.",
@@ -801,13 +834,16 @@ fn a_question_is_sent_to_herdrs_toast_on_the_watched_socket_and_to_the_command()
     );
 }
 
+// On Windows the detached notify-run inherits the watch's stdout handle, so
+// a caller reading the watch's output waits out the slow command.
+#[cfg(unix)]
 #[test]
 fn a_slow_command_does_not_hold_up_the_watch_and_a_failing_one_is_noted() {
     let sandbox = Sandbox::new();
     sandbox.install_hook();
     let slow = sandbox.script("slow", "/bin/sleep 5");
     sandbox.notifying(
-        &format!("herdr = false\ncommand = '{}'\n", slow.display()),
+        &format!("herdr = false\ncommand = '{}'\n", sh_path(&slow)),
         "2026-11-02T09:01:00Z",
         "Which way?",
     );
@@ -820,7 +856,7 @@ fn a_slow_command_does_not_hold_up_the_watch_and_a_failing_one_is_noted() {
 
     let failing = sandbox.script("failing", "echo refused >&2; exit 7");
     sandbox.notifying(
-        &format!("herdr = false\ncommand = '{}'\n", failing.display()),
+        &format!("herdr = false\ncommand = '{}'\n", sh_path(&failing)),
         "2026-11-02T09:02:00Z",
         "Which way now?",
     );
@@ -852,6 +888,7 @@ fn a_broken_notify_table_sends_nothing_and_warns() {
     assert!(!sandbox.path("herdr.out").exists());
 }
 
+#[cfg(unix)]
 impl Sandbox {
     /// A watch run from a copy of loopherd that is replaced, as a reinstall
     /// does, before `question` arrives.
@@ -878,6 +915,8 @@ impl Sandbox {
     }
 }
 
+// A running exe can't be replaced on Windows.
+#[cfg(unix)]
 #[test]
 fn a_watch_whose_binary_was_replaced_sends_through_loopherd_on_path() {
     let sandbox = Sandbox::new();
@@ -891,6 +930,8 @@ fn a_watch_whose_binary_was_replaced_sends_through_loopherd_on_path() {
     );
 }
 
+// A running exe can't be replaced on Windows.
+#[cfg(unix)]
 #[test]
 fn a_notification_that_cannot_start_is_noted_in_the_mailbox() {
     let sandbox = Sandbox::new();
@@ -905,6 +946,8 @@ fn a_notification_that_cannot_start_is_noted_in_the_mailbox() {
     );
 }
 
+// The stub reads its parent's process group from /proc.
+#[cfg(unix)]
 #[test]
 fn notify_run_leads_its_own_process_group_so_the_watch_ending_leaves_it_running() {
     let sandbox = Sandbox::new();
@@ -948,12 +991,12 @@ fn a_leads_watch_with_no_shepherds_watch_sends_the_leads_own_question_once() {
     let out = sandbox.path("command.out");
     let command = sandbox.script(
         "notify-stub",
-        &format!("printf '%s|' \"$@\" >> {}; echo >> {0}", out.display()),
+        &format!("printf '%s|' \"$@\" >> '{}'; echo >> '{0}'", sh_path(&out)),
     );
     // Its broker isn't running either, which this test leaves unsent.
     sandbox.notify_config(&format!(
         "herdr = false\nkinds = ['question']\ncommand = '{} {{herd}} {{member}} {{kind}} {{text}}'\n",
-        command.display()
+        sh_path(&command)
     ));
     fs::write(
         state.join("reports/lead-cards.jsonl"),
@@ -1056,6 +1099,7 @@ fn in_a_leads_pane_another_herd_is_refused_naming_why() {
     }
 }
 
+#[cfg(unix)]
 /// `loopherd watch --timeout 0 <args>` under a shell whose command line
 /// carries lead-cards' sandbox settings, as its Claude runs an excluded
 /// command, with `pane` as its pane on /run/live.sock.
@@ -1084,6 +1128,8 @@ fn under_leads_claude(sandbox: &Sandbox, pane: Option<&str>, args: &str) -> Outp
     shell.output().unwrap()
 }
 
+// Leads are refused on Windows.
+#[cfg(unix)]
 #[test]
 fn under_a_leads_claude_only_that_leads_own_watch_runs() {
     let sandbox = Sandbox::new();
@@ -1116,6 +1162,8 @@ fn under_a_leads_claude_only_that_leads_own_watch_runs() {
     assert!(!reports.join("watch-lead-prs.lock").exists());
 }
 
+// Leads are refused on Windows.
+#[cfg(unix)]
 #[test]
 fn under_a_credentials_leads_claude_the_watch_wont_start_without_the_leads_credentials() {
     let sandbox = Sandbox::new();
@@ -1153,6 +1201,8 @@ fn under_a_credentials_leads_claude_the_watch_wont_start_without_the_leads_crede
     );
 }
 
+// Leads are refused on Windows.
+#[cfg(unix)]
 #[test]
 fn under_a_leads_claude_the_watch_refuses_settings() {
     let sandbox = Sandbox::new();
@@ -1224,25 +1274,24 @@ fn a_leads_watch_runs_its_checks_under_its_recorded_path_not_the_one_it_inherits
         fs::create_dir_all(dir).unwrap();
         executable(
             &dir.join("gh"),
-            format!("#!/bin/sh\ntouch {}/ran\n", dir.display()),
+            format!("#!/bin/sh\ntouch '{}/ran'\n", sh_path(dir)),
         );
     }
     fs::create_dir_all(config.join("sandbox")).unwrap();
     fs::write(
         config.join("sandbox/lead-cards.lead.json"),
-        format!(
-            r#"{{"herd": "cards", "args": [], "path": "{}:/usr/bin:/bin"}}"#,
-            kept.display()
-        ),
+        serde_json::json!({
+            "herd": "cards",
+            "args": [],
+            "path": fakes::path_with([&kept]).to_str().unwrap(),
+        })
+        .to_string(),
     )
     .unwrap();
 
     let out = sandbox
         .loopherd(&["watch", "--timeout", "0"])
-        .env(
-            "PATH",
-            format!("{}:{}:/usr/bin:/bin", planted.display(), kept.display()),
-        )
+        .env("PATH", fakes::path_with([&planted, &kept]))
         .env("HERDR_PANE_ID", "w1:p0")
         .env("HERDR_SOCKET_PATH", "/run/live.sock")
         .output()

@@ -1,12 +1,9 @@
 //! `loopherd merge-guard`: a credentials lead's deploy key and rulesets, set
 //! up through a stub `gh` that logs each call and what it read.
 
-#![cfg(unix)]
-
 mod fakes;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -51,13 +48,13 @@ impl Setup {
             &root.join("bin/gh"),
             format!(
                 "#!/bin/sh\n\
-                 echo \"gh $*\" >> {calls}\n\
+                 echo \"gh $*\" >> '{calls}'\n\
                  case \"$*\" in\n\
-                 *--input*) sed 's/^/  /' >> {calls}; echo '{{}}' ;;\n\
+                 *--input*) sed 's/^/  /' >> '{calls}'; echo '{{}}' ;;\n\
                  'api --paginate repos/acme/widgets/keys') echo '{keys}' ;;\n\
                  'api --paginate repos/acme/widgets/rulesets?includes_parents=false') echo '{rulesets}' ;;\n\
                  esac\n",
-                calls = calls.display()
+                calls = fakes::sh_path(&calls)
             ),
         );
         Setup { _dir: dir, root }
@@ -69,11 +66,9 @@ impl Setup {
             .env("LOOPHERD_CONFIG_DIR", self.root.join("config"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("HOME", &self.root)
+            .env("USERPROFILE", &self.root)
             .env_remove("GH_TOKEN")
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
-            )
+            .env("PATH", fakes::path_with([self.root.join("bin")]))
             .output()
             .unwrap()
     }
@@ -83,7 +78,7 @@ impl Setup {
     }
 
     fn key(&self) -> PathBuf {
-        self.root.join("config/credentials/h.key")
+        self.root.join("config").join("credentials").join("h.key")
     }
 }
 
@@ -99,6 +94,7 @@ fn git(dir: &Path, args: &[&str]) {
 
 const CREDENTIALS: &str = "merge_guard = \"credentials\"";
 
+#[cfg(unix)]
 const MAIN_RULESET: &str = r#"  {
     "name": "loopherd: default branch",
     "target": "branch",
@@ -129,6 +125,7 @@ const MAIN_RULESET: &str = r#"  {
   }
 "#;
 
+#[cfg(unix)]
 fn force_push_ruleset(bypass: &str) -> String {
     format!(
         r#"  {{
@@ -154,8 +151,11 @@ fn force_push_ruleset(bypass: &str) -> String {
     )
 }
 
+// On Windows the Include line it prints and looks for reads `~/config\ssh/config`.
+#[cfg(unix)]
 #[test]
 fn makes_the_key_and_its_ssh_host_adds_it_creates_both_rulesets_and_says_how_to_finish() {
+    use std::os::unix::fs::PermissionsExt;
     let setup = Setup::new(CREDENTIALS, "[]", "[]");
 
     let out = setup.run();
@@ -217,6 +217,8 @@ fn makes_the_key_and_its_ssh_host_adds_it_creates_both_rulesets_and_says_how_to_
     }
 }
 
+// On Windows the Include line it prints and looks for reads `~/config\ssh/config`.
+#[cfg(unix)]
 #[test]
 fn a_rerun_keeps_the_key_already_added_and_updates_the_rulesets_in_place() {
     let first = Setup::new(CREDENTIALS, "[]", "[]");
