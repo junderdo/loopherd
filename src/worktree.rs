@@ -58,8 +58,7 @@ fn git_common_dir(dir: &Path) -> Result<PathBuf> {
             String::from_utf8_lossy(&asked.stderr).trim()
         );
     }
-    let dir = dir
-        .canonicalize()
+    let dir = dunce::canonicalize(dir)
         .with_context(|| format!("{} is not a directory", dir.display()))?;
     let checkout = dir
         .ancestors()
@@ -72,8 +71,7 @@ fn checkout_above(common: &Path) -> Result<PathBuf> {
     let root = common
         .parent()
         .with_context(|| format!("no checkout above {}", common.display()))?;
-    root.canonicalize()
-        .with_context(|| format!("repo: {}", root.display()))
+    dunce::canonicalize(root).with_context(|| format!("repo: {}", root.display()))
 }
 
 /// Returns a tree checked out on `branch`, reusing an existing one: a clone
@@ -136,7 +134,7 @@ const CLONE_MARKER: &str = "loopherd.checkout";
 /// one fails.
 fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
     let url = origin_url(repo)?;
-    let marker = format!("{CLONE_MARKER}={}", repo.canonicalize()?.display());
+    let marker = format!("{CLONE_MARKER}={}", dunce::canonicalize(repo)?.display());
     let path_str = path.to_str().context("worktree path is not UTF-8")?;
     // git refuses a linked worktree as a reference; its common dir works.
     let reference = common_dir(repo)?;
@@ -2450,7 +2448,9 @@ impl PinnedGit {
     pub(crate) fn new(repo: &Path) -> Result<Self> {
         let repo =
             std::path::absolute(repo).with_context(|| format!("repo: {}", repo.display()))?;
-        let common = common_dir(&repo)?;
+        // Git for Windows can't read its config under a \\?\ GIT_COMMON_DIR.
+        let repo = dunce::simplified(&repo);
+        let common = common_dir(repo)?;
         let on = config_values(
             &common.join("config"),
             &["--bool", "--get", "extensions.worktreeConfig"],
@@ -2502,7 +2502,7 @@ impl PinnedGit {
         let mut command = Command::new("git");
         command
             .arg("-C")
-            .arg(dir)
+            .arg(dunce::simplified(dir))
             .env("GIT_COMMON_DIR", &self.common)
             .args(NO_SUBMODULES);
         Ok(command)
@@ -5940,6 +5940,25 @@ mod tests {
                 checked.unwrap_err()
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_runs_in_a_repo_spelled_with_the_verbatim_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let verbatim = repo.canonicalize().unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+
+        let url = git(&verbatim, &["remote", "get-url", "origin"]);
+
+        assert!(url.is_ok(), "{:#}", url.unwrap_err());
+        assert!(
+            !repo_root(&verbatim)
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(r"\\?\")
+        );
     }
 
     #[test]

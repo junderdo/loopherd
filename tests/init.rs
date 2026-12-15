@@ -123,9 +123,9 @@ impl Fixture {
         self.config().join("herds")
     }
 
-    /// The repo's path as loopherd prints it: canonical.
+    /// The repo's path as loopherd prints it: canonical, without Windows' `\\?\` prefix.
     fn shown_repo(&self) -> PathBuf {
-        self.repo().canonicalize().unwrap()
+        dunce::canonicalize(self.repo()).unwrap()
     }
 
     /// The merge methods the repo allows, with `main` its default branch.
@@ -4849,8 +4849,6 @@ impl Fixture {
     }
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn a_local_tracker_without_github_makes_no_gh_call_and_feeds_from_origin() {
     let fixture = Fixture::new(&["acme"]);
@@ -4882,8 +4880,6 @@ fn a_local_tracker_without_github_makes_no_gh_call_and_feeds_from_origin() {
     assert_eq!(fixture.gh_calls(), "");
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn a_local_tracker_without_github_hands_in_a_pushed_branch_and_never_mentions_gh() {
     let fixture = Fixture::new(&["acme"]);
@@ -4924,7 +4920,6 @@ impl Fixture {
     /// Commits `issues` and sets origin/main to them under a GitHub origin,
     /// returning env under which origin can't be reached, so init falls back
     /// to the local origin/HEAD.
-    #[cfg(unix)]
     fn commit_local_issues_under_github_origin(
         &self,
         issues: &[(&str, &str)],
@@ -4947,7 +4942,6 @@ impl Fixture {
 
     /// Asserts init made no gh call, warned that `shown` has no merged
     /// check, and wrote a herd with no merged check and no PR hand-in.
-    #[cfg(unix)]
     fn assert_herd_without_github(&self, out: &Output, shown: &[u8], warning: &str) {
         assert_ok(out);
         assert_eq!(self.gh_calls(), "");
@@ -4964,8 +4958,6 @@ impl Fixture {
     }
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn no_github_gives_a_github_origin_a_local_herd_without_gh() {
     let fixture = Fixture::new(&["acme"]);
@@ -4988,8 +4980,6 @@ fn no_github_gives_a_github_origin_a_local_herd_without_gh() {
     );
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn diff_reads_no_github_back_from_a_herd_init_wrote_without_it() {
     let fixture = Fixture::new(&["acme"]);
@@ -5104,8 +5094,6 @@ fn no_github_refuses_another_tracker_a_repo_and_an_account() {
     );
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn a_local_tracker_without_github_takes_origins_default_branch_not_the_checked_out_one() {
     let fixture = Fixture::new(&["acme"]);
@@ -5957,8 +5945,6 @@ fn diff_keeps_the_recorded_checks_around_a_reworded_one() {
     );
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn diff_right_after_a_local_init_without_github_prints_nothing_and_makes_no_gh_call() {
     let fixture = Fixture::new(&["acme"]);
@@ -6034,8 +6020,6 @@ fn diff_reads_back_the_repo_from_a_merged_that_starts_with_gh() {
     assert_eq!(stdout.matches("\n-").count(), 1, "{stdout}");
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn diff_reads_no_repo_back_from_a_merged_that_isnt_the_gh_check() {
     let fixture = Fixture::new(&["acme"]);
@@ -6060,8 +6044,6 @@ fn diff_reads_no_repo_back_from_a_merged_that_isnt_the_gh_check() {
     assert_eq!(fixture.gh_calls(), "");
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn diff_shows_drift_in_each_file_a_local_init_wrote() {
     let fixture = Fixture::new(&["acme"]);
@@ -6071,9 +6053,9 @@ fn diff_shows_drift_in_each_file_a_local_init_wrote() {
     let files = [
         fixture.herds().join("widgets.toml"),
         fixture.herds().join("widgets-lead.md"),
-        fixture.repo().join("docs/agents/issue-tracker.md"),
-        fixture.repo().join("docs/agents/loopherd.md"),
-        fixture.repo().join("docs/agents/triage-labels.md"),
+        fixture.shown_repo().join("docs/agents/issue-tracker.md"),
+        fixture.shown_repo().join("docs/agents/loopherd.md"),
+        fixture.shown_repo().join("docs/agents/triage-labels.md"),
     ];
     for path in &files {
         let mine = format!("{}# Ours.\n", fs::read_to_string(path).unwrap());
@@ -6959,8 +6941,6 @@ fn the_github_groom_prompt_defers_to_the_skill_and_writes_batch_lines_as_gh_comm
     }
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file() {
     let fixture = Fixture::new(&["acme"]);
@@ -6970,7 +6950,7 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
     assert_ok(&fixture.init(&["--tracker", "local", "--with", "groom"]));
 
     let prompt = groom(&fixture)["prompt"].as_str().unwrap().to_string();
-    let repo = fixture.repo().display().to_string();
+    let repo = fixture.shown_repo().display().to_string();
     for expected in [
         "Run `loopherd --skill --section groom` and follow it".to_string(),
         "running the shell command held in the TOML string `loopherd herd get {herd} queue.backlog` prints\n(the text inside its quotes, not the output as is)".into(),
@@ -7176,7 +7156,6 @@ fn diff_with_groom_shows_the_groom_template_init_would_add() {
 
 /// The local groom prompt's `form` line for `path`, with the prefix and
 /// suffix it says every command takes.
-#[cfg(unix)]
 fn local_groom_line(fixture: &Fixture, form: &str, path: &str) -> String {
     let prompt = groom(fixture)["prompt"].as_str().unwrap().to_string();
     let between = |start: &str, end: &str| {
@@ -7196,7 +7175,6 @@ fn local_groom_line(fixture: &Fixture, form: &str, path: &str) -> String {
         .replace("}}", "}")
 }
 
-#[cfg(unix)]
 fn origin_main(fixture: &Fixture) -> String {
     let origin = fixture.root.path().join("origin.git");
     let out = git_command(&origin)
@@ -7206,7 +7184,6 @@ fn origin_main(fixture: &Fixture) -> String {
     text(&out.stdout)
 }
 
-#[cfg(unix)]
 fn run_batch_line(fixture: &Fixture, line: &str) -> Output {
     let mut command = fakes::sh();
     command
@@ -7219,7 +7196,6 @@ fn run_batch_line(fixture: &Fixture, line: &str) -> Output {
     isolate_git_config(&mut command).output().unwrap()
 }
 
-#[cfg(unix)]
 fn local_groom_fixture(issues: &[(&str, &str)]) -> Fixture {
     let fixture = Fixture::new(&["acme"]);
     fixture.push_local_issues_to_plain_origin(issues);
@@ -7232,11 +7208,8 @@ fn local_groom_fixture(issues: &[(&str, &str)]) -> Fixture {
     fixture
 }
 
-#[cfg(unix)]
 const LOGIN: &str = ".scratch/auth/issues/01-login-form.md";
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn a_local_mark_ready_line_on_a_clean_up_to_date_main_pushes_only_its_own_commit() {
     let fixture = local_groom_fixture(LOCAL_ISSUES);
@@ -7251,8 +7224,6 @@ fn a_local_mark_ready_line_on_a_clean_up_to_date_main_pushes_only_its_own_commit
     );
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn a_local_mark_ready_line_refuses_a_checkout_with_an_unpushed_commit() {
     let fixture = local_groom_fixture(LOCAL_ISSUES);
@@ -7283,8 +7254,6 @@ fn a_local_mark_ready_line_refuses_a_checkout_with_an_unpushed_commit() {
     assert_eq!(origin_main(&fixture), before);
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn a_local_mark_ready_line_refuses_an_issue_file_with_uncommitted_edits() {
     let fixture = local_groom_fixture(LOCAL_ISSUES);
@@ -7305,8 +7274,6 @@ fn a_local_mark_ready_line_refuses_an_issue_file_with_uncommitted_edits() {
     assert_eq!(fs::read_to_string(&issue).unwrap(), edited);
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn local_mark_ready_and_close_lines_rewrite_only_the_first_status_line_in_any_form_the_backlog_reads()
  {
@@ -7347,7 +7314,7 @@ fn local_mark_ready_and_close_lines_rewrite_only_the_first_status_line_in_any_fo
     }
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+// On Windows, the groom snippets write a CRLF issue file back with LF.
 #[cfg(unix)]
 #[test]
 fn local_mark_ready_and_close_lines_add_a_status_line_above_the_comments_when_none_exists() {
@@ -7441,8 +7408,6 @@ fn local_mark_ready_and_close_lines_keep_the_issue_files_mode() {
     }
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn a_failed_local_mark_ready_or_close_line_leaves_no_tmp_file() {
     let missing = ".scratch/auth/issues/99-missing.md";
@@ -7462,7 +7427,6 @@ fn a_failed_local_mark_ready_or_close_line_leaves_no_tmp_file() {
 
 /// The parenthesised Status rewrite of the local groom `form` line for
 /// `path`, without the checkout guard or the commit around it.
-#[cfg(unix)]
 fn local_rewrite_step(fixture: &Fixture, form: &str, path: &str) -> String {
     let line = local_groom_line(fixture, form, path);
     let from = line.find("(cp -p ").unwrap() + 1;
@@ -7470,7 +7434,6 @@ fn local_rewrite_step(fixture: &Fixture, form: &str, path: &str) -> String {
     line[from..to].to_string()
 }
 
-#[cfg(unix)]
 fn run_in_repo(fixture: &Fixture, step: &str, path_var: &std::ffi::OsStr) -> Output {
     fakes::sh()
         .args(["-c", step])
@@ -7480,8 +7443,6 @@ fn run_in_repo(fixture: &Fixture, step: &str, path_var: &std::ffi::OsStr) -> Out
         .unwrap()
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn a_local_rewrite_whose_write_back_fails_leaves_the_issue_file_as_it_was() {
     let failing = TempDir::new().unwrap();
@@ -7534,7 +7495,7 @@ fn a_local_rewrite_of_an_unreadable_issue_file_alone_exits_non_zero() {
     }
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+// On Windows, the groom snippets write a CRLF issue file back with LF.
 #[cfg(unix)]
 #[test]
 fn local_mark_ready_and_close_lines_keep_the_crlf_of_a_status_line_they_rewrite() {
@@ -8355,8 +8316,6 @@ fn grill_template(fixture: &Fixture) -> toml::Table {
         .clone()
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn every_tracker_gets_an_attended_grill_with_the_issue_templates_done_and_merged() {
     let desc = "Issues live in Linear, team WID.";
@@ -8539,8 +8498,6 @@ fn the_grill_fallback_is_at_most_four_lines() {
     assert!(fallback.lines().count() <= 4, "{fallback}");
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn a_local_grill_resolves_its_issue_on_the_branch_and_hands_it_in_as_the_herd_does() {
     for (no_github, hand_in) in [
@@ -9399,8 +9356,6 @@ fn the_local_grill_batch_prompt_posts_its_batch_as_a_commit_on_its_own_branch() 
     assert_eq!(prompt, fs::read_to_string(&golden).unwrap());
 }
 
-// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
-#[cfg(unix)]
 #[test]
 fn without_github_the_local_grill_batch_pushes_its_batch_with_plain_git() {
     let fixture = Fixture::new(&["acme"]);
