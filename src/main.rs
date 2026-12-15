@@ -1998,9 +1998,13 @@ fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
     if matches!(caller, Ok(None))
         && let Some(place) = shepherd_here(authority.shepherd(), own_pane().as_deref())
     {
-        let armed = arm_shepherd(authority, &place)?;
-        spawn_waiter(context::SHEPHERD, armed.waiter)?;
-        println!("{}", armed.message);
+        match arm_shepherd(authority, &place)? {
+            shepherd_restart::Arm::Armed(armed) => {
+                spawn_waiter(context::SHEPHERD, armed.waiter)?;
+                println!("{}", armed.message);
+            }
+            shepherd_restart::Arm::AlreadyArmed(message) => println!("{message}"),
+        }
         return Ok(0);
     }
     run_routed(authority, &broker::Op::RestartSelf)
@@ -2009,12 +2013,12 @@ fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
 fn arm_shepherd(
     authority: &EmbeddedAuthority,
     place: &shepherd_resume::Place,
-) -> Result<shepherd_restart::Armed> {
+) -> Result<shepherd_restart::Arm> {
     let config = Paths::from_env()?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
     let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
-    let armed = shepherd_restart::arm(
+    let arm = shepherd_restart::arm(
         authority.local_paths().state,
         authority.shepherd(),
         place,
@@ -2022,8 +2026,10 @@ fn arm_shepherd(
         &mut watch::RealClock::start(),
         &mut notify,
     )?;
-    label_shepherd(authority, place, &armed_label(&switches));
-    Ok(armed)
+    if let shepherd_restart::Arm::Armed(_) = arm {
+        label_shepherd(authority, place, &armed_label(&switches));
+    }
+    Ok(arm)
 }
 
 /// Arms the shepherd's self-restart on its first stop after its handoff, and

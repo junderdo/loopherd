@@ -52,6 +52,13 @@ pub struct Armed {
     pub message: String,
 }
 
+/// What `restart --self` did.
+pub enum Arm {
+    Armed(Armed),
+    /// A waiter already holds a pending attempt; nothing changed.
+    AlreadyArmed(String),
+}
+
 /// What a shepherd's stop at its recorded place does with its self-restart.
 pub enum AtStop {
     /// Nothing to arm: the record is used, its handoff isn't written, or it already holds an attempt.
@@ -64,6 +71,7 @@ pub enum AtStop {
 
 enum Arming {
     Armed(Armed),
+    AlreadyArmed(String),
     Off,
     Refused(String),
 }
@@ -75,7 +83,8 @@ const NO_PROMPT_HOOK: &str = "loopherd's UserPromptSubmit hook isn't installed, 
 /// herdr and Claude, which must match the record of its handoff. Refuses
 /// when the switch is off, the UserPromptSubmit hook that cancels it is
 /// missing, no handoff was written since the record, or one already ran
-/// within [`GUARD`]; that last also goes to `notify`.
+/// within [`GUARD`]; that last also goes to `notify`. A pending attempt
+/// whose waiter still runs is left as it is.
 pub fn arm(
     state: &Path,
     shepherd: &dyn ShepherdRecord,
@@ -83,9 +92,10 @@ pub fn arm(
     switches: &Switches,
     clock: &mut dyn Clock,
     notify: &mut dyn FnMut(&str),
-) -> Result<Armed> {
+) -> Result<Arm> {
     match arming(state, shepherd, place, switches, clock, notify)? {
-        Arming::Armed(armed) => Ok(armed),
+        Arming::Armed(armed) => Ok(Arm::Armed(armed)),
+        Arming::AlreadyArmed(message) => Ok(Arm::AlreadyArmed(message)),
         Arming::Off => bail!("[shepherd] self_restart is off in config.toml; {MANUAL}"),
         Arming::Refused(why) => bail!("{why}; {MANUAL}"),
     }
@@ -120,6 +130,7 @@ pub fn arm_at_stop(
     Ok(
         match arming(state, shepherd, place, switches, clock, notify)? {
             Arming::Armed(armed) => AtStop::Armed(armed),
+            Arming::AlreadyArmed(_) => AtStop::Nothing,
             Arming::Off => AtStop::Off,
             Arming::Refused(why) => {
                 record_unstarted(shepherd, place, now, &why)?;
@@ -184,7 +195,19 @@ fn arming(
     if !switches.prompt_hook {
         return Ok(Arming::Refused(NO_PROMPT_HOOK.into()));
     }
-    let waiter = claim(state, clock)?;
+    let waiter = match restart::take(state, context::SHEPHERD, "waiter")? {
+        Some(lock) => lock,
+        None => {
+            if let Some(armed) = pending_since(shepherd, place)? {
+                return Ok(Arming::AlreadyArmed(format!(
+                    "already armed at {}; restarts after {} quiet minutes",
+                    humantime::format_rfc3339_seconds(armed),
+                    switches.quiet.as_secs() / 60
+                )));
+            }
+            claim(state, clock)?
+        }
+    };
     let now = clock.now();
     let armed = shepherd
         .update(place, |r| arm_record(r, now))?
@@ -212,6 +235,18 @@ fn arming(
             Ok(Arming::Refused(why))
         }
     }
+}
+
+/// When the record's pending attempt was armed, if it holds one.
+fn pending_since(shepherd: &dyn ShepherdRecord, place: &Place) -> Result<Option<SystemTime>> {
+    let armed = shepherd.update(place, |r| {
+        r.restart
+            .self_restart
+            .as_ref()
+            .filter(|a| a.state == AttemptState::Pending && !r.used)
+            .and_then(|a| parse_time(&a.armed))
+    })?;
+    Ok(armed.flatten())
 }
 
 enum Refused {
@@ -725,7 +760,7 @@ mod tests {
             self.state.path()
         }
 
-        fn arm_at(&self, now: &str, switches: Switches) -> Result<Armed> {
+        fn arm_at(&self, now: &str, switches: Switches) -> Result<Arm> {
             let mut notify = |text: &str| self.notified.borrow_mut().push(text.into());
             arm(
                 self.path(),
@@ -742,7 +777,9 @@ mod tests {
         }
 
         fn arm_with(&self, switches: Switches) -> String {
-            let armed = self.arm_at(ARMED, switches).unwrap();
+            let Arm::Armed(armed) = self.arm_at(ARMED, switches).unwrap() else {
+                panic!("found a restart already armed");
+            };
             self.claims.borrow_mut().push(armed.waiter);
             armed.message
         }
@@ -1345,9 +1382,52 @@ mod tests {
     }
 
     #[test]
-    fn a_second_arm_is_refused_while_a_waiter_holds_the_claim() {
+    fn a_second_arm_while_one_is_pending_names_it_and_changes_nothing() {
         let w = World::new();
         w.arm();
+
+        let Arm::AlreadyArmed(message) = w.arm_at("2026-11-19T10:04:00Z", on()).unwrap() else {
+            panic!("armed a second waiter");
+        };
+
+        assert_eq!(
+            message,
+            format!(
+                "already armed at {}; restarts after {} quiet minutes",
+                ARMED,
+                WARNING.as_secs() / 60
+            )
+        );
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
+        assert_eq!(
+            w.saved()["self_restart"]["armed"],
+            "2026-11-19T10:02:00.000000000Z"
+        );
+        assert!(w.notified.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_pending_attempt_whose_waiter_is_gone_arms_afresh() {
+        let w = World::new();
+        w.arm();
+        w.claims.borrow_mut().clear();
+
+        let again = "2026-11-19T10:04:00Z";
+        let Arm::Armed(_) = w.arm_at(again, on()).unwrap() else {
+            panic!("named a pending attempt with no waiter");
+        };
+
+        assert_eq!(
+            w.saved()["self_restart"]["armed"],
+            "2026-11-19T10:04:00.000000000Z"
+        );
+    }
+
+    #[test]
+    fn a_second_arm_is_refused_while_a_cancelled_waiter_holds_the_claim() {
+        let w = World::new();
+        w.arm();
+        w.prompt("hold on");
         let e = w.arm_at(ARMED, on()).err().unwrap();
         assert!(format!("{e:#}").contains("already waiting"), "{e:#}");
     }
