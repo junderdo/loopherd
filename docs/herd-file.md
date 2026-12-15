@@ -52,6 +52,9 @@ gh issue list --repo my-org/my-app --state open --json number,title,labels --jq 
 max = 3
 # Claimable tasks at or below this count as running low; unset, twice max.
 # low_at = 6
+# Feed starts no member while this many wait on the lead (done or in review).
+# Unset, feed never holds for the lead; `max` stays the ceiling. 2 is a good start.
+# max_waiting = 2
 
 [template.issue]
 # The words each task line carries, in order.
