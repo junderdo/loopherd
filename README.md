@@ -111,6 +111,21 @@ what `install.sh` does, running the extras' offers through Git Bash.
 `loopherd update` runs it too. Windows herds run without leads
 ([D248](docs/decisions/D248.md)).
 
+A Group Policy execution policy that blocks unsigned scripts blocks
+`loopherd update`, which runs `install.ps1` as a file, but not the
+one-line install, which execution policy doesn't cover. `loopherd update`
+says so and prints both ways to install the release:
+
+- The one-line install, pinned:
+  `$env:LOOPHERD_VERSION = 'vX.Y.Z'; irm https://github.com/junderdo/loopherd/releases/download/vX.Y.Z/install.ps1 | iex`
+- By hand: download `loopherd-x86_64-pc-windows-msvc.zip` and `SHA256SUMS`
+  from the release, check that `Get-FileHash -Algorithm SHA256` of the zip
+  matches its line in `SHA256SUMS`, unpack it into
+  `$env:LOCALAPPDATA\Programs\loopherd\vX.Y.Z`, run `cmd /c rmdir bin` then
+  `cmd /c mklink /J bin vX.Y.Z` in `$env:LOCALAPPDATA\Programs\loopherd`,
+  then `loopherd install-hook`. This leaves the install record on the
+  earlier release, so `loopherd update` offers the release again.
+
 From source (needs `git`, [Rust](https://rustup.rs/) and
 [`jq`](https://jqlang.github.io/jq/download/)):
 

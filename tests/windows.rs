@@ -181,6 +181,91 @@ fn update_runs_the_release_s_install_ps1_pinned_to_the_tag_and_records_it() {
     );
 }
 
+#[test]
+fn update_refused_by_execution_policy_says_why_and_how_to_install_by_hand() {
+    let profile = tempfile::tempdir().unwrap();
+    let config = profile.path().join("AppData/Roaming/loopherd");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("install.toml"),
+        "kind = \"release\"\ntag = \"v0.0.1\"\n",
+    )
+    .unwrap();
+    let releases = profile.path().join("releases");
+    std::fs::create_dir_all(releases.join("download/v9.9.9")).unwrap();
+    // PowerShell's own refusal, as Group Policy's AllSigned gives it for -File.
+    std::fs::write(
+        releases.join("download/v9.9.9/install.ps1"),
+        "[Console]::Error.WriteLine('File C:\\t\\install.ps1 cannot be loaded. The file C:\\t\\install.ps1 is not digitally signed. You cannot run this script on the current system. For more information about running scripts and setting execution policy, see about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170.')\n\
+         [Console]::Error.WriteLine('    + FullyQualifiedErrorId : UnauthorizedAccess')\n\
+         exit 1\n",
+    )
+    .unwrap();
+
+    let out = windows_command(profile.path())
+        .args(["update", "--version", "v9.9.9"])
+        .env("LOOPHERD_RELEASE_BASE", file_url(&releases))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!succeeded(&out), "{stderr}");
+    let base = file_url(&releases);
+    for said in [
+        "not digitally signed".to_string(),
+        "execution policy set by Group Policy blocks this script".to_string(),
+        format!("$env:LOOPHERD_VERSION = 'v9.9.9'; irm {base}/download/v9.9.9/install.ps1 | iex"),
+        format!("{base}/download/v9.9.9/loopherd-x86_64-pc-windows-msvc.zip"),
+        "SHA256SUMS".to_string(),
+        "Get-FileHash".to_string(),
+        "unpack".to_string(),
+        "loopherd install-hook".to_string(),
+    ] {
+        assert!(stderr.contains(&said), "no {said:?} in:\n{stderr}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(config.join("install.toml")).unwrap(),
+        "kind = \"release\"\ntag = \"v0.0.1\"\n"
+    );
+}
+
+#[test]
+fn update_with_an_installer_failing_otherwise_says_to_fix_what_it_said() {
+    let profile = tempfile::tempdir().unwrap();
+    let config = profile.path().join("AppData/Roaming/loopherd");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("install.toml"),
+        "kind = \"release\"\ntag = \"v0.0.1\"\n",
+    )
+    .unwrap();
+    let releases = profile.path().join("releases");
+    std::fs::create_dir_all(releases.join("download/v9.9.9")).unwrap();
+    std::fs::write(
+        releases.join("download/v9.9.9/install.ps1"),
+        "[Console]::Error.WriteLine('install: could not download the zip')\nexit 1\n",
+    )
+    .unwrap();
+
+    let out = windows_command(profile.path())
+        .args(["update", "--version", "v9.9.9"])
+        .env("LOOPHERD_RELEASE_BASE", file_url(&releases))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!succeeded(&out), "{stderr}");
+    assert!(
+        stderr.contains("install: could not download the zip"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the installer for v9.9.9 failed"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Group Policy"), "{stderr}");
+}
+
 fn file_url(dir: &Path) -> String {
     format!("file:///{}", dir.display().to_string().replace('\\', "/"))
 }
