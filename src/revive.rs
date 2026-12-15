@@ -1123,7 +1123,13 @@ fn revive_one(
             ),
         };
     }
-    let reusable = match shell_pane(herdr, &workspace.id, &record.name, cwd) {
+    let reusable = match shell_pane(
+        herdr,
+        &workspace.id,
+        &record.name,
+        cwd,
+        &view_panes(req, here),
+    ) {
         Ok(pane) => pane,
         Err(error) => {
             return Outcome::Failed {
@@ -1268,11 +1274,19 @@ pub(crate) fn find_workspace(
 }
 
 /// A pane in a tab labeled `name`, in `cwd`, with its shell in the foreground.
+/// The restored panes that belong to a view's reopen on this herdr, not to a member.
+fn view_panes(req: &ReviveRequest, here: Option<&Path>) -> Vec<String> {
+    here.map_or(vec![], |socket| {
+        crate::view_pane::restore::recorded_panes(&req.paths.state, socket)
+    })
+}
+
 fn shell_pane(
     herdr: &dyn Herdr,
     workspace_id: &str,
     name: &str,
     cwd: &Path,
+    views: &[String],
 ) -> Result<Option<Pane>> {
     let tabs: Vec<_> = herdr
         .tabs_in(workspace_id)?
@@ -1281,7 +1295,11 @@ fn shell_pane(
         .map(|t| t.id)
         .collect();
     for pane in herdr.panes_in(workspace_id)? {
-        if tabs.contains(&pane.tab_id) && pane.is_in(cwd) && herdr.at_shell_prompt(&pane.id)? {
+        if tabs.contains(&pane.tab_id)
+            && !views.contains(&pane.id)
+            && pane.is_in(cwd)
+            && herdr.at_shell_prompt(&pane.id)?
+        {
             return Ok(Some(pane));
         }
     }
@@ -2453,6 +2471,52 @@ mod tests {
         assert_eq!(herdr.started()[0].pane_id, pane);
         assert_eq!(ledger.0["a"].pane_id, pane);
         assert_eq!(ledger.0["a"].tab_id, Some(herdr.tabs()[0].id.clone()));
+    }
+
+    /// A member's tab whose first pane, at its cwd and prompt, a view on
+    /// `recorded_on` recorded. Returns the view's pane and the member's.
+    fn view_beside_member(herdr: &FakeHerdr, cwd: &Path, recorded_on: &str) -> (String, String) {
+        let view = herdr.add_tab("w1", "a", cwd, true);
+        let tab = herdr.tabs()[0].id.clone();
+        let member = herdr.split(&tab, cwd);
+        crate::view_pane::restore::record(
+            &request().paths.state,
+            &crate::view_pane::restore::OpenView {
+                pane: view.clone(),
+                tab,
+                socket: recorded_on.into(),
+                beside: None,
+                plugin: false,
+            },
+        )
+        .unwrap();
+        (view, member)
+    }
+
+    #[test]
+    fn never_resumes_a_member_in_a_pane_a_view_on_its_socket_recorded() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut herdr = herdr();
+        herdr.socket = Some("/run/dev.sock".into());
+        let (_, member) = view_beside_member(&herdr, cwd.path(), "/run/dev.sock");
+        let mut ledger = ledger([record("a", cwd.path())]);
+
+        let (out, _) = run(&herdr, &mut ledger, &request());
+
+        assert_eq!(out, format!("resumed a {member}"));
+    }
+
+    #[test]
+    fn a_view_recorded_on_another_socket_leaves_its_pane_number_reusable() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut herdr = herdr();
+        herdr.socket = Some("/run/dev.sock".into());
+        let (pane, _) = view_beside_member(&herdr, cwd.path(), "/run/live.sock");
+        let mut ledger = ledger([record("a", cwd.path())]);
+
+        let (out, _) = run(&herdr, &mut ledger, &request());
+
+        assert_eq!(out, format!("resumed a {pane}"));
     }
 
     #[test]
