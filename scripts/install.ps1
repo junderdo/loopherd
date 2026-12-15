@@ -57,6 +57,13 @@ function Test-Checksum([string]$Dir, [string]$File) {
     }
 }
 
+# The tag names a folder under the install root, so nothing else may pass.
+function Assert-Tag([string]$Tag, [string]$From) {
+    if ($Tag -cnotmatch '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+        Fail "$From gives '$Tag', not a release tag vX.Y.Z; installed nothing"
+    }
+}
+
 function New-Aside([string]$Dir, [string]$Kind) {
     return Join-Path (Split-Path -Parent $Dir) ".$Kind.$([Guid]::NewGuid().ToString('N'))"
 }
@@ -237,6 +244,7 @@ function Install-Loopherd {
     }
     $base = if ($env:LOOPHERD_RELEASE_BASE) { $env:LOOPHERD_RELEASE_BASE } else { "https://github.com/junderdo/loopherd/releases" }
     $version = if ($env:LOOPHERD_VERSION) { $env:LOOPHERD_VERSION } else { $releaseTag }
+    if ($version) { Assert-Tag $version "LOOPHERD_VERSION" }
     $url = if (-not $version) { "$base/latest/download" } else { "$base/download/v$($version.TrimStart('v'))" }
 
     $work = Join-Path ([IO.Path]::GetTempPath()) "loopherd-install-$([Guid]::NewGuid().ToString('N'))"
@@ -266,10 +274,12 @@ function Install-Loopherd {
         $tag = $version
         if (-not $tag) { $tag = @((& $exe --version) -split ' ')[-1] }
         if (-not $tag) { Fail "loopherd.exe in $zip doesn't say its version" }
+        Assert-Tag $tag "loopherd.exe --version in $zip"
         $tag = "v$($tag.TrimStart('v'))"
         Invoke-Extras $fresh "splash" $tag ""
 
-        $release = Join-Path $root $tag
+        $release = [IO.Path]::GetFullPath((Join-Path $root $tag))
+        if ((Split-Path -Parent $release) -ne $root) { Fail "release folder $release isn't directly under $root; installed nothing" }
         $bin = Join-Path $root "bin"
         if (-not (Set-Release $fresh $release)) {
             Say "kept $release as it is: a loopherd.exe in it is running"

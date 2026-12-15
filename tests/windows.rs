@@ -528,6 +528,44 @@ fn install_ps1_refuses_a_zip_whose_checksum_doesnt_match_and_installs_nothing() 
 }
 
 #[test]
+fn install_ps1_refuses_a_version_that_isnt_a_tag_and_moves_nothing() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    let key = PathKey::new();
+    let first = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+    assert!(
+        succeeded(&first),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let root = programs(profile.path());
+    let outside = root.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "").unwrap();
+
+    for version in ["0.0.7/../v0.0.7", "0.0.7/../../elsewhere"] {
+        let out = install_ps1(
+            profile.path(),
+            &releases,
+            &key,
+            &[("LOOPHERD_VERSION", version)],
+        );
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!succeeded(&out), "{version}: {stderr}");
+        assert!(stderr.contains("not a release tag"), "{version}: {stderr}");
+    }
+    assert!(root.join("v0.0.7/loopherd.exe").is_file());
+    assert!(outside.join("keep").is_file());
+}
+
+#[test]
 fn install_ps1_runs_the_bash_offers_under_git_bash() {
     let profile = tempfile::tempdir().unwrap();
     let releases = profile.path().join("releases");
