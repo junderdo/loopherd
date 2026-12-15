@@ -1792,10 +1792,14 @@ fn hooks_path_off() -> Result<&'static str> {
 /// looked for in an empty owner-only one under the temp dir instead.
 #[cfg(windows)]
 fn hooks_path_off() -> Result<&'static str> {
-    static SETTING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let dir = std::env::temp_dir().join("loopherd-no-hooks");
-    check_no_hooks_dir(&dir)?;
-    Ok(SETTING.get_or_init(|| format!("core.hooksPath={}", dir.display())))
+    static OFF: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
+    let (dir, setting) = OFF.get_or_init(|| {
+        let dir = std::env::temp_dir().join("loopherd-no-hooks");
+        let setting = format!("core.hooksPath={}", dir.display());
+        (dir, setting)
+    });
+    check_no_hooks_dir(dir)?;
+    Ok(setting)
 }
 
 /// Makes `dir` this user's empty owner-only folder unless it already is one,

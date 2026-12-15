@@ -2030,8 +2030,9 @@ fn absolute(path: &str, home: &Path) -> Option<PathBuf> {
 /// A credentials lead's settings hold its token, so only the human reads them.
 pub fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
     let mut open = std::fs::OpenOptions::new();
-    open.write(true).create(true).truncate(true);
-    let created = crate::platform::open_with_mode(&mut open, file, 0o600)?;
+    open.write(true).truncate(true);
+    let create = crate::platform::Create::IfMissing;
+    let created = crate::platform::open_with_mode(&mut open, file, 0o600, create)?;
     crate::platform::set_mode(file, 0o600)?;
     std::io::Write::write_all(&mut &created, text.as_bytes())
 }

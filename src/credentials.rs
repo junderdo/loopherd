@@ -194,8 +194,9 @@ pub fn write_host_block(paths: &Paths, herd: &str) -> Result<bool> {
     // ssh refuses an included file others can write, which would break all the human's ssh.
     let temp = dir.join(format!(".config.{}", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    let mut out = crate::platform::open_with_mode(&mut options, &temp, 0o600)?;
+    options.write(true).truncate(true);
+    let create = crate::platform::Create::IfMissing;
+    let mut out = crate::platform::open_with_mode(&mut options, &temp, 0o600, create)?;
     out.write_all(blocks.concat().as_bytes())?;
     std::fs::rename(&temp, &file).with_context(|| format!("write {}", file.display()))?;
     Ok(true)

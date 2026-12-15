@@ -137,8 +137,9 @@ impl Lock {
 fn open_beside(beside: &Path, like: &Path) -> io::Result<File> {
     let mode = crate::platform::mode_of(like)?;
     let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    crate::platform::open_with_mode(unfollowed(&mut options), beside, mode)
+    options.truncate(false).read(true).write(true);
+    let create = crate::platform::Create::IfMissing;
+    crate::platform::open_with_mode(unfollowed(&mut options), beside, mode, create)
 }
 
 /// Where a file locked with its data kept records its holder.
