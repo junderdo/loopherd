@@ -359,6 +359,8 @@ mod tests {
             waiting: None,
             in_review: false,
             trust_dialog: false,
+            holds_slot: false,
+            done_at: None,
         };
         let selected = theme.selected();
         let wordmark = theme.wordmark("ab");

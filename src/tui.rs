@@ -33,7 +33,9 @@ use crate::herdr::events::Subscriber;
 use crate::ledger::Ledger;
 use crate::pause::Pauses;
 use crate::shepherd_pane::{self, Summoned, Switch, ViewPane};
-use crate::status::{Read, Subagents, aligned, read, row, sections, stray_lines, widths};
+use crate::status::{
+    Read, Subagents, aligned, mark_lead_waits, read, row, sections, stray_lines, widths,
+};
 use gates::Gates;
 use mail::{Mail, Waiting, waiting};
 use since::{Since, Staleness, staleness};
@@ -116,7 +118,9 @@ pub fn serve(
                 store: authority.paused(),
                 herds: authority.herds(),
             };
-            let read = read(herdr, ledger, &pauses, options, Some(&subagents)).map(|read| {
+            let read = read(herdr, ledger, &pauses, options, Some(&subagents)).map(|mut read| {
+                // Unreadable herd files are already reported by `Outlines`.
+                mark_lead_waits(&mut read.view, Some(&dirs.herds), SystemTime::now());
                 let mut mail = Mail::read(authority.mailboxes(), &dirs.local_mailboxes, &read.view);
                 mail.read_tails(herdr, &read.view);
                 let outlines = Outlines::read(&dirs.herds, &read.view);
@@ -5615,7 +5619,12 @@ max = 3
 
         let terminal = render_tall(&waiting, now);
         assert!(
-            title_row(&terminal, "prs").starts_with("│╭ prs  waiting on gates ─"),
+            title_row(&terminal, "prs").starts_with("│╭ prs  waiting on gates"),
+            "{:#?}",
+            lines(&terminal)
+        );
+        assert!(
+            title_row(&terminal, "prs").contains("waiting on lead: 2, oldest"),
             "{:#?}",
             lines(&terminal)
         );
