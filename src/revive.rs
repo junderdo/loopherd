@@ -625,7 +625,8 @@ enum Holder {
 }
 
 /// Who holds `lead`'s watch lock, judged by whether it runs in `pane` and
-/// runs `loopherd watch`; with no pane, in a new tab, where nothing runs yet.
+/// runs `loopherd watch`; with no pane, or one herdr hasn't started, as in a
+/// new tab, where nothing runs yet.
 fn stale_watch(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
@@ -637,15 +638,20 @@ fn stale_watch(
         return Ok(Holder::Unnamed);
     };
     if let Some(pane) = pane {
-        let Some(shell) = herdr
-            .shell_pid(pane)
-            .with_context(|| format!("can't read pane {pane}'s shell"))?
-        else {
-            return Ok(Holder::Live);
-        };
-        // Whatever runs under the pane's process is its live session's, Claude recognised or not.
-        if pid == shell || crate::process::is_ancestor(procs, shell, pid) {
-            return Ok(Holder::Live);
+        match herdr.shell_pid(pane) {
+            // A pane herdr hasn't started runs nothing yet, as a new tab doesn't.
+            Err(error) if error.is::<PaneNotFound>() => {}
+            shell => {
+                let Some(shell) =
+                    shell.with_context(|| format!("can't read pane {pane}'s shell"))?
+                else {
+                    return Ok(Holder::Live);
+                };
+                // Whatever runs under the pane's process is its live session's, Claude recognised or not.
+                if pid == shell || crate::process::is_ancestor(procs, shell, pid) {
+                    return Ok(Holder::Live);
+                }
+            }
         }
     }
     let is_watch = procs.cmdline(pid).is_some_and(|argv| {
@@ -5088,6 +5094,43 @@ mod tests {
             notes(state.path(), "lead-h"),
             [format!("herdr's startup revive: {line}")]
         );
+    }
+
+    #[test]
+    fn a_startup_revive_ends_the_stale_watch_of_a_waiting_lead_whose_pane_herdr_hasnt_started() {
+        for (dry_run, line) in [
+            (
+                false,
+                "alive lead-h w1:p1 (ended stale watch pid 4242; lead-h handed off, \
+                 so not prompted: loopherd restart lead-h once its herd resumes)",
+            ),
+            (
+                true,
+                "alive lead-h w1:p1 (would end stale watch pid 4242; lead-h handed off, \
+                 so would not prompt: loopherd restart lead-h once its herd resumes)",
+            ),
+        ] {
+            let cwd = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            run_watch(state.path(), "lead-h", 4242);
+            let herdr = alive_lead_herdr();
+            herdr.resume_pending("w1:p1", None, 0);
+            let procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+            let mut ledger = ledger([dev(lead("lead-h", cwd.path()))]);
+            let req = ReviveRequest {
+                settle_timeout: Duration::from_millis(50),
+                dry_run,
+                ..startup(state.path())
+            };
+            hand_off(&req, "lead-h", None);
+
+            let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+                .unwrap()
+                .report();
+
+            assert_eq!((out.as_str(), code), (line, 0), "dry run {dry_run}");
+            assert!(herdr.prompts().is_empty());
+        }
     }
 
     #[test]
