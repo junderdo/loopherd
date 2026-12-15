@@ -110,6 +110,21 @@ fn a_herd_with_no_herd_file_is_refused() {
 }
 
 #[test]
+fn a_missing_herd_fails_with_feeds_message() {
+    let s = Setup::new(&["prs"]);
+    let message = |verb: &str| {
+        let stderr = String::from_utf8_lossy(&s.run(&[verb, "nope"]).stderr).into_owned();
+        let prefix = format!("loopherd {verb}: ");
+        stderr.strip_prefix(&prefix).unwrap_or(&stderr).to_owned()
+    };
+    let feed = message("feed");
+    assert!(feed.starts_with("herd: read "), "{feed}");
+    for verb in ["pause", "resume"] {
+        assert_eq!(message(verb), feed, "{verb}");
+    }
+}
+
+#[test]
 fn a_herd_and_all_are_exclusive_and_one_is_required() {
     let s = Setup::new(&["prs"]);
     for args in [&["pause", "prs", "--all"][..], &["pause"], &["resume"]] {
