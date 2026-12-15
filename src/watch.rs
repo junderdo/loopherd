@@ -229,6 +229,7 @@ pub fn watch(
             problem: None,
             unreadable_pause: None,
             bad_stalled_after: None,
+            unreadable_shepherd: None,
         }),
         _ => None,
     };
@@ -246,10 +247,13 @@ pub fn watch(
             unlisted: None,
             bad_stalled_after: HashMap::new(),
             unreadable_fired: HashSet::new(),
+            watch_locks,
+            here: herdr.socket(),
+            unwatched: HashSet::new(),
         }),
         _ => None,
     };
-    let here = unled.is_some().then(|| herdr.socket()).flatten();
+    let here = unled.as_ref().and_then(|u| u.here.clone());
     // Each member's last known status; an unreadable poll keeps it.
     let mut last: HashMap<String, AgentStatus> = HashMap::new();
     let mut gone = Gone::default();
@@ -790,6 +794,8 @@ struct Checks<'a> {
     unreadable_pause: Option<String>,
     /// Why the herd's `stalled_after` was last unreadable, warned once.
     bad_stalled_after: Option<String>,
+    /// Why the shepherd's fired marks were last unreadable, warned once.
+    unreadable_shepherd: Option<String>,
 }
 
 impl Checks<'_> {
@@ -851,7 +857,25 @@ impl Checks<'_> {
             // An attended member's stops wake nothing, so its merge must, done or not.
             let announced = due || worker.attended.is_some();
             if merged == Some(Ok(true)) && (announced || matches!(done, None | Some(Ok(false)))) {
-                events.push(Event::new(format!("{} {}", worker.name, line::MERGED)));
+                let line = format!("{} {}", worker.name, line::MERGED);
+                // Keyed as the shepherd's watch keys it, so whichever prints first wins.
+                let said_as =
+                    (worker.attended.is_some()).then(|| format!("{line} since {}", worker.created));
+                let mut shepherd_said = |key: &String| {
+                    let read = Fired::shepherd_holds(&self.fired.mailboxes, key);
+                    let problem = read.as_ref().err().map(|e| format!("warning: {e:#}"));
+                    warn_once(&mut self.unreadable_shepherd, problem, warn);
+                    read.unwrap_or(false)
+                };
+                match said_as {
+                    Some(key) if self.fired.keys.contains(&key) || shepherd_said(&key) => {}
+                    Some(key) => events.push(Event {
+                        key,
+                        line,
+                        covers: None,
+                    }),
+                    None => events.push(Event::new(line)),
+                }
             }
         }
         // Read last, so a pause during the member checks counts.
@@ -980,8 +1004,9 @@ impl Checks<'_> {
 const NO_WORKERS: &str = "no workers open";
 
 /// The shepherd's check, every [`CHECK_EVERY`], of each herd it reads that
-/// has a herd file and no open lead: whether its attended members merged,
-/// and whether it is out of work.
+/// has a herd file: with no open lead, whether its attended members merged
+/// and whether it is out of work; with a lead that isn't watching, only
+/// whether its attended members merged.
 struct Unled<'a> {
     paths: &'a Paths,
     paused: &'a dyn Paused,
@@ -1000,8 +1025,13 @@ struct Unled<'a> {
     unlisted: Option<String>,
     /// Why each herd's `stalled_after` was last unreadable, warned once.
     bad_stalled_after: HashMap<String, Option<String>>,
-    /// Why retired leads' fired marks couldn't be read, each warned once.
+    /// Why leads' fired marks couldn't be read, each warned once.
     unreadable_fired: HashSet<String>,
+    watch_locks: &'a WatchLocks,
+    /// The shepherd's herdr, whose leads' watch locks are on this host.
+    here: Option<PathBuf>,
+    /// The open leads, by spawn, whose watch lock was free on the last round.
+    unwatched: HashSet<String>,
 }
 
 /// Whether `herd` has an open member that `is`.
@@ -1021,6 +1051,9 @@ impl Unled<'_> {
     /// lead or worker open ends its streak, in scope or not. A paused herd
     /// keeps its streak, and one whose herd file, source or backlog fails or
     /// runs out of the round's time is no event; a failure warns once a streak.
+    /// A led herd has only its attended members' merged events, and only once
+    /// each open lead is on this herdr with its watch lock free on this round
+    /// and the last.
     fn run(&mut self, ledger: &dyn Ledger, warn: &mut dyn FnMut(&str)) -> Result<Vec<Event>> {
         let names = self.paths.definitions.names();
         let problem = (names.as_ref().err()).map(|e| format!("warning: list herd files: {e:#}"));
@@ -1031,18 +1064,37 @@ impl Unled<'_> {
         self.fired.reload()?;
         let entries = ledger.entries()?;
         let mut unled = vec![];
+        let mut unwatched = HashSet::new();
         for herd in names {
-            let led = open(&entries, &herd, |e| e.is_lead());
+            let leads = (entries.values())
+                .filter(|e| !e.retired && e.is_lead() && e.herd.as_deref() == Some(&herd));
+            let in_scope = self.herds.is_empty() || self.herds.contains(&herd);
+            let mut led = false;
+            let mut unwatched_twice = true;
+            for lead in leads {
+                led = true;
+                let key = format!("{} since {}", lead.name, lead.created);
+                // An unreadable lock counts as held: its lead may be watching.
+                let free = in_scope
+                    && !crate::revive::elsewhere(self.here.as_deref(), lead)
+                    && !self.watch_locks.running(&lead.name).unwrap_or(true);
+                unwatched_twice &= free && self.unwatched.contains(&key);
+                if free {
+                    unwatched.insert(key);
+                }
+            }
             let worker = open(&entries, &herd, holds_slot);
             if led || worker {
                 self.fired.out_of_work(&herd, &entries, false)?;
             }
             let attended = open(&entries, &herd, |e| e.attended.is_some());
-            let in_scope = self.herds.is_empty() || self.herds.contains(&herd);
-            if in_scope && !led && (attended || !worker) {
+            if in_scope && led && attended && unwatched_twice {
+                unled.push((herd, false, attended));
+            } else if in_scope && !led && (attended || !worker) {
                 unled.push((herd, !worker, attended));
             }
         }
+        self.unwatched = unwatched;
         if unled.is_empty() {
             return Ok(vec![]);
         }
@@ -1071,7 +1123,11 @@ impl Unled<'_> {
                     continue;
                 }
             };
-            events.extend(self.attended_merges(&entries, &herd, &checks, &budget));
+            for event in self.attended_merges(&entries, &herd, &checks, &budget) {
+                if !self.lead_said(&entries, &herd, &event.key, warn) {
+                    events.push(event);
+                }
+            }
             let Some(queue) = queue.filter(|_| idle && !paused) else {
                 self.failing.remove(&herd);
                 continue;
@@ -1107,22 +1163,7 @@ impl Unled<'_> {
             let Some(event) = self.fired.out_of_work(&herd, &entries, out)? else {
                 continue;
             };
-            let mut said = false;
-            for lead in
-                (entries.values()).filter(|e| e.is_lead() && e.herd.as_deref() == Some(&herd))
-            {
-                match Fired::lead_holds(self.mailboxes, lead, &event.key) {
-                    Ok(holds) => said |= holds,
-                    // A retired lead could have left a link or FIFO there.
-                    Err(e) => {
-                        let warning = format!("warning: {e:#}");
-                        if self.unreadable_fired.insert(warning.clone()) {
-                            warn(&warning);
-                        }
-                    }
-                }
-            }
-            if !said {
+            if !self.lead_said(&entries, &herd, &event.key, warn) {
                 events.push(event);
             }
         }
@@ -1130,6 +1171,30 @@ impl Unled<'_> {
             .into_iter()
             .filter(|e| !self.fired.keys.contains(&e.key))
             .collect())
+    }
+
+    /// Whether a lead of `herd`, open or retired, holds `key` in its fired file.
+    fn lead_said(
+        &mut self,
+        entries: &BTreeMap<String, AgentRecord>,
+        herd: &str,
+        key: &str,
+        warn: &mut dyn FnMut(&str),
+    ) -> bool {
+        let mut said = false;
+        for lead in (entries.values()).filter(|e| e.is_lead() && e.herd.as_deref() == Some(herd)) {
+            match Fired::lead_holds(self.mailboxes, lead, key) {
+                Ok(holds) => said |= holds,
+                // A retired lead could have left a link or FIFO there.
+                Err(e) => {
+                    let warning = format!("warning: {e:#}");
+                    if self.unreadable_fired.insert(warning.clone()) {
+                        warn(&warning);
+                    }
+                }
+            }
+        }
+        said
     }
 
     /// Each open attended member's `merged` event once its check passes, done
@@ -1368,7 +1433,7 @@ impl Fired {
 
     /// The shepherd's, called holding its watch lock.
     fn shepherds(mailboxes: &Mailboxes) -> Result<Fired> {
-        Fired::open(mailboxes, "watch".into(), "shepherd".into())
+        Fired::open(mailboxes, SHEPHERD.0.into(), SHEPHERD.1.into())
     }
 
     fn open(mailboxes: &Mailboxes, member: String, header: String) -> Result<Fired> {
@@ -1397,7 +1462,7 @@ impl Fired {
         Ok(())
     }
 
-    /// Whether the retired lead `lead`'s fired file holds `key`.
+    /// Whether the lead `lead`'s fired file holds `key`, open or retired.
     fn lead_holds(mailboxes: &Mailboxes, lead: &AgentRecord, key: &str) -> Result<bool> {
         let marks = mailboxes.marks();
         let Some(text) = marks.read(&lead_member(&lead.name), FIRED)? else {
@@ -1405,6 +1470,13 @@ impl Fired {
         };
         let header = format!("lead {}", lead.created);
         Ok(keys_under(&text, &header).is_some_and(|keys| keys.contains(key)))
+    }
+
+    /// Whether the shepherd's fired file holds `key`.
+    fn shepherd_holds(mailboxes: &Mailboxes, key: &str) -> Result<bool> {
+        let text = mailboxes.marks().read(SHEPHERD.0, FIRED)?;
+        let keys = text.and_then(|text| keys_under(&text, SHEPHERD.1));
+        Ok(keys.is_some_and(|keys| keys.contains(key)))
     }
 
     /// The keys to append once `events` print.
@@ -1510,6 +1582,9 @@ const ENDED: &str = " ended";
 fn stall_prefix(name: &str) -> String {
     format!("{name} {} since ", line::STALLED)
 }
+
+/// The shepherd's fired file's member and header.
+const SHEPHERD: (&str, &str) = ("watch", "shepherd");
 
 /// The mark a watch keeps its fired keys in.
 const FIRED: &str = "fired";
@@ -7010,6 +7085,118 @@ mod tests {
         assert_eq!(worker.shepherd(), None, "an ordinary worker");
     }
 
+    impl Checked {
+        /// The herd paused with its lead idle and its attended lh-1 merged,
+        /// beside a working stray that holds off `all drained`.
+        fn drained_with_a_merged_grill() -> Checked {
+            let mut world = Checked::new().attended(true);
+            world.touch("tasks", "");
+            world.pause();
+            world.herdr.set_status("lead-cards", AgentStatus::Idle);
+            world.add(member("solo", "w9:p3", None), AgentStatus::Working);
+            world.touch("merged-1", "");
+            world
+        }
+
+        /// What a fresh shepherd's watch prints over one round of checks per
+        /// `lead_watching`, lead-cards' watch lock held on the rounds it marks.
+        fn shepherd_rounds(&self, lead_watching: &[bool]) -> Option<Vec<String>> {
+            let reports = self.reports();
+            fs::create_dir_all(&reports).unwrap();
+            let path = lead_lock_path(&reports, "lead-cards");
+            let hold = |round: usize| {
+                lead_watching[round].then(|| {
+                    Lock::try_take(File::create(&path).unwrap())
+                        .unwrap()
+                        .unwrap()
+                })
+            };
+            let held = RefCell::new(hold(0));
+            let req = Request {
+                poll: CHECK_EVERY,
+                timeout: Some(CHECK_EVERY * (lead_watching.len() as u32 - 1)),
+                ..self.shepherd_request()
+            };
+            let mut clock = steps(|round| {
+                held.replace(None);
+                held.replace(hold(round as usize));
+            });
+            run(&self.herdr, &self.ledger, &reports, &req, &mut clock)
+        }
+    }
+
+    #[test]
+    fn the_shepherd_says_a_drained_led_herds_attended_member_merged_once_and_its_lead_never() {
+        let world = Checked::drained_with_a_merged_grill();
+        assert_eq!(world.shepherd_rounds(&[false]), None, "after one round");
+        assert_eq!(
+            world.shepherd_rounds(&[false, false]).unwrap(),
+            ["lh-1 merged"]
+        );
+        assert_eq!(
+            world.shepherd_rounds(&[false, false, false]),
+            None,
+            "said it twice"
+        );
+        assert_eq!(world.once("w9:p0").unwrap(), ["cards drained"]);
+    }
+
+    #[test]
+    fn the_shepherd_says_nothing_else_for_a_led_herd_whose_lead_isnt_watching() {
+        let world = Checked::new().attended(true);
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        world.touch("tasks", "");
+        world.touch("merged-1", "");
+        world.touch("done-1", "");
+        assert_eq!(
+            world.shepherd_rounds(&[false, false]).unwrap(),
+            ["lh-1 merged"],
+            "neither `out of work` nor a `done` check"
+        );
+    }
+
+    #[test]
+    fn a_leads_watch_lock_held_on_either_round_keeps_the_shepherd_off_its_herd() {
+        for lead_watching in [[true, false], [false, true]] {
+            let world = Checked::drained_with_a_merged_grill();
+            assert_eq!(
+                world.shepherd_rounds(&lead_watching),
+                None,
+                "{lead_watching:?}"
+            );
+        }
+        let world = Checked::drained_with_a_merged_grill();
+        assert_eq!(
+            world.shepherd_rounds(&[false, true, false]),
+            None,
+            "a held round restarts the count"
+        );
+        assert_eq!(
+            world.shepherd_rounds(&[false, true, false, false]).unwrap(),
+            ["lh-1 merged"]
+        );
+    }
+
+    #[test]
+    fn the_shepherd_leaves_a_led_herd_whose_lead_is_on_another_herdr() {
+        let mut world = Checked::drained_with_a_merged_grill();
+        world.ledger.0.get_mut("lead-cards").unwrap().socket = Some("/run/other.sock".into());
+        assert_eq!(world.shepherd_rounds(&[false, false, false]), None);
+    }
+
+    #[test]
+    fn the_shepherd_doesnt_repeat_an_attended_merge_its_herds_lead_said_open_or_retired() {
+        let mut world = Checked::drained_with_a_merged_grill();
+        assert_eq!(world.once("w9:p0").unwrap(), ["lh-1 merged"]);
+        assert_eq!(
+            world.shepherd_rounds(&[false, false, false]),
+            None,
+            "its open lead said it"
+        );
+        world.retire("lead-cards");
+        assert_eq!(world.shepherd(), None, "its retired lead said it");
+    }
+
     #[test]
     fn the_shepherd_says_an_attended_merged_check_failing_once_then_recovered() {
         let world =
@@ -7249,6 +7436,47 @@ mod tests {
             warnings[0].contains("watch-lead-cards.fired"),
             "{warnings:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_shepherds_fired_mark_warns_once_and_the_lead_still_says_merged() {
+        let mut world = Checked::new().attended(true);
+        let grill = AgentRecord {
+            attended: Some(Default::default()),
+            template: Some("card".into()),
+            params: Some([("n".to_string(), "9".to_string())].into()),
+            ..member("lh-9", "w9:p9", Some("cards"))
+        };
+        world.add(grill, AgentStatus::Idle);
+        world.touch("merged-1", "");
+        world.touch("merged-9", "");
+        let dir = world.reports();
+        fs::create_dir_all(&dir).unwrap();
+        let target = world.config.path().join("settings.json");
+        fs::write(
+            &target,
+            "shepherd\nlh-1 merged since 2026-11-01T00:00:00Z\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("watch.fired")).unwrap();
+        let mut warnings = vec![];
+        let woke = watch(
+            &world.herdr,
+            &world.ledger,
+            &Mailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
+            &world.request("w9:p0"),
+            &mut steps(|_| {}),
+            &mut |w| warnings.push(w.to_string()),
+        );
+
+        assert_eq!(
+            woke.unwrap().map(printed).unwrap(),
+            ["lh-1 merged", "lh-9 merged", "lh-2 claimable"]
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("watch.fired"), "{warnings:?}");
     }
 
     #[test]
