@@ -244,7 +244,7 @@ struct TemplateFile {
     params: Vec<String>,
     name: Option<String>,
     branch: Option<String>,
-    /// A detached worktree's slug pattern, instead of `branch`.
+    /// A detached clone's slug pattern, instead of `branch`.
     worktree: Option<String>,
     prompt: Option<String>,
     prompt_file: Option<String>,
@@ -2846,7 +2846,7 @@ args = ["--model", "opus"]
     }
 
     #[test]
-    fn a_worktree_pattern_adds_a_member_in_a_detached_worktree_at_origins_default_branch() {
+    fn a_worktree_pattern_adds_a_member_in_its_own_trusted_clone_at_origins_default_branch() {
         let root = tempfile::tempdir().unwrap();
         let repo = crate::worktree::testing::repo_with_origin(root.path());
         let config = Config::with(&[("prs", &detached_herd(&repo))]);
@@ -2865,6 +2865,16 @@ args = ["--model", "opus"]
             crate::worktree::testing::head_of(&repo, "origin/main")
         );
         assert_eq!(crate::worktree::testing::branches(&repo), branches_before);
+        assert!(wt.join(".git").is_dir(), "{} isn't a clone", wt.display());
+        assert!(!crate::worktree::testing::worktree_list(&repo).contains("prs-review-z-7"));
+        let claude: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&config.paths().claude_json).unwrap())
+                .unwrap();
+        let key = wt.canonicalize().unwrap();
+        assert_eq!(
+            claude["projects"][key.to_str().unwrap()]["hasTrustDialogAccepted"],
+            true
+        );
     }
 
     #[test]
@@ -2873,7 +2883,7 @@ args = ["--model", "opus"]
             let root = tempfile::tempdir().unwrap();
             let repo = crate::worktree::testing::repo_with_origin(root.path());
             let calls = crate::worktree::testing::count_origin_calls(root.path(), &repo);
-            crate::worktree::ensure_detached_worktree(&repo, "x").unwrap();
+            crate::worktree::ensure_detached_worker_clone(&repo, "x").unwrap();
             calls()
         };
         let root = tempfile::tempdir().unwrap();

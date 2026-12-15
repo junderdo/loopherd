@@ -144,7 +144,7 @@ args = ["--permission-mode", "auto"]        # passed to claude (optional)
 [template.pr]
 params = ["number"]
 name = "pr-{number}"
-worktree = "pr-review-{number}"             # detached worktree; or branch = "..."
+worktree = "pr-review-{number}"             # detached clone; or branch = "..."
 prompt = "You're {name}. Run `gh pr checkout --detach {number}` and review it."
 ```
 

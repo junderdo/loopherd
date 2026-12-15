@@ -273,6 +273,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D264](decisions/D264.md) | Refines D237 and D242. The lead works in a clone detached at origin's default branch, trusted before start; a reused one is never moved, only taken when already at the base and clean, read through a borrowed git dir; a lead in a linked worktree keeps it; its sandbox denies its clone's `.git/hooks` and `.git/config`; clones carry `protocol.*.allow` (LH-905). |
 | [D265](decisions/D265.md) | Carries out D237's hygiene. A member herdr shows `blocked` whose pane holds Claude's trust dialog reads `stopped at trust dialog` in `status`, `view` and the watch (JSON adds `trust_dialog`); each non-dry feed removes the `projects` entries and records of gone recorded clones; doctor warns of each that remains and removes nothing (LH-906). |
 | [D266](decisions/D266.md) | Amends D244. The later-round bar keeps D103's new-bug check on the fix diff and adds one clause: each previous blocking finding is fixed, or its pushback accepted on ground (a) or (b) (LH-931). |
+| [D267](decisions/D267.md) | Refines D237, D242 and D264. A template with `worktree =` starts its worker in a trusted clone detached at origin's default branch; a reused one moves to the base under a reused detached worktree's refusals, checked through a borrowed git dir; a linked worktree from before keeps working; the lead's clone still never moves (LH-924). |
 
 ## Emerging model
 
