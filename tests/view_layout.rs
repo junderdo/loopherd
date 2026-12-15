@@ -1,14 +1,12 @@
 //! `loopherd view --beside-shepherd` against a `herdr` stub on PATH that logs
 //! each call and answers it, with a socket standing in for herdr's.
 
-#![cfg(unix)]
-#![cfg(unix)]
-
 mod fakes;
 
 use fakes::executable;
+use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName, prelude::*};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
@@ -65,17 +63,26 @@ esac
 /// Answers every request on `socket` with an empty success, sending each
 /// request line to the returned channel.
 fn herdr_socket(socket: &Path) -> mpsc::Receiver<String> {
-    let listener = UnixListener::bind(socket).unwrap();
+    // herdr serves a named pipe on Windows, where `socket` only names it.
+    let name = if cfg!(windows) {
+        let mut pipe = OsString::from(r"\\.\pipe\");
+        pipe.push(socket);
+        pipe
+    } else {
+        socket.into()
+    };
+    let name = name.to_fs_name::<GenericFilePath>().unwrap();
+    let listener = ListenerOptions::new().name(name).create_sync().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
+            let Ok(stream) = stream else { break };
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
             // Record before replying: the reply lets loopherd exit, and the
             // test drains the channel as soon as it does.
             let _ = tx.send(line);
-            let _ = writeln!(stream, r#"{{"id":"x","result":{{}}}}"#);
+            let _ = writeln!(&stream, r#"{{"id":"x","result":{{}}}}"#);
         }
     });
     rx
@@ -101,7 +108,8 @@ fn view_beside_shepherd(answers: Answers) -> Run {
     let out = Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .args(["view", "--beside-shepherd"])
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .envs(fakes::base_env())
+        .env("PATH", fakes::path_with([bin]))
         .env("HOME", home.path())
         .env("XDG_STATE_HOME", home.path().join("state"))
         .env("LOOPHERD_CONFIG_DIR", &config)

@@ -1,7 +1,6 @@
 //! `loopherd view` through the binary on a pty, run as the herdr plugin's
 //! popup runs it, with no `HERDR_PANE_ID` (D65). Needs util-linux `script`.
 
-#![cfg(unix)]
 #![cfg(target_os = "linux")]
 
 mod fakes;
@@ -39,7 +38,8 @@ fn start_view_with(home: &Path, stub: &str, env: &[(&str, &str)]) -> Child {
             "/dev/null",
         ])
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .envs(fakes::base_env())
+        .env("PATH", fakes::path_with([bin]))
         .env("HOME", home)
         .env("TERM", "xterm-256color")
         .env("XDG_STATE_HOME", home.join("state"))
