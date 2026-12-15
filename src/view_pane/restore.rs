@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{BESIDE, Layout, SHARE, VIEW, VIEW_TITLE, views_in_tab_of};
 use crate::herdr::events::PaneNotFound;
-use crate::herdr::{Herdr, Placement, wait_for_shell_prompt};
+use crate::herdr::{ForegroundProcess, Herdr, Placement, wait_for_shell_prompt};
 
 /// A view running in `pane`, in `tab` of the herdr at `socket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +264,10 @@ fn reopen_one(
             view.pane
         )));
     }
+    // Probed directly, so a failed pane listing can't read as no view running.
+    if runs_view(herdr, &view.pane)? {
+        return Ok(Reopened::Running);
+    }
     // A shell pane is closed only once it shows nothing but its prompt.
     if !view.plugin {
         wait_for_shell_prompt(herdr, &view.pane, prompt_timeout, PROMPT_POLL)?;
@@ -275,13 +279,21 @@ fn reopen_one(
     };
     let mut running = None;
     for open in views_in_tab_of(herdr, &restored) {
-        if runs_view(herdr, &open)? {
-            running = Some(open);
-            break;
+        if open == view.pane {
+            continue;
+        }
+        match runs_view(herdr, &open) {
+            Ok(true) => {
+                running = Some(open);
+                break;
+            }
+            Ok(false) => {}
+            // Closed since the listing, or not started yet: either way no view runs there.
+            Err(e) if not_found(&e) => {}
+            Err(e) => return Err(e),
         }
     }
     let line = match running {
-        Some(open) if open == view.pane => return Ok(Reopened::Running),
         Some(open) => format!(
             "view in {} not reopened: a view already runs in {open}",
             view.pane
@@ -305,18 +317,19 @@ fn reopen_one(
 }
 
 /// Told apart from a bare shell by its process, as focusing it would
-/// switch the human's tab.
+/// switch the human's tab. With no argv from herdr, a `loopherd` process
+/// is taken for the view, sparing a live view from being closed.
 fn runs_view(herdr: &dyn Herdr, pane: &str) -> Result<bool> {
-    let is_view = |argv: &[String]| {
-        argv.first()
-            .and_then(|bin| Path::new(bin).file_name())
-            .is_some_and(|name| name == "loopherd")
-            && argv.get(1).map(String::as_str) == Some(VIEW)
+    let is_view = |p: &ForegroundProcess| match p.argv.as_slice() {
+        [] => p.name == "loopherd",
+        [bin, rest @ ..] => {
+            Path::new(bin)
+                .file_name()
+                .is_some_and(|name| name == "loopherd")
+                && rest.first().map(String::as_str) == Some(VIEW)
+        }
     };
-    Ok(herdr
-        .foreground_argv(pane)?
-        .iter()
-        .any(|argv| is_view(argv)))
+    Ok(herdr.foreground_processes(pane)?.iter().any(is_view))
 }
 
 #[cfg(all(test, unix))]
@@ -531,6 +544,62 @@ mod tests {
         assert!(view_path(state.path(), &running).exists());
     }
 
+    /// `restarted()`, with the husk closed and a view running beside the
+    /// shepherd's pane, recorded. Returns the view's pane.
+    fn with_view_running(herdr: &FakeHerdr, state: &Path) -> String {
+        herdr.close_pane("w1:p2").unwrap();
+        herdr
+            .open_plugin_pane("view", &split_off("w1:p1", Side::Right), &[])
+            .unwrap();
+        let running = herdr.plugin_pane_ids()[0].clone();
+        record(state, &view_in(&running, "w1:p1")).unwrap();
+        running
+    }
+
+    #[test]
+    fn a_running_view_whose_argv_herdr_leaves_out_is_left_running() {
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = restarted();
+        herdr.omit_argv = true;
+        let running = with_view_running(&herdr, state.path());
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(lines[0].contains("still runs"), "{lines:?}");
+        assert!(herdr.has_pane(&running));
+        assert_eq!(herdr.plugin_panes().len(), 1);
+    }
+
+    #[test]
+    fn a_running_view_is_left_running_when_herdr_cant_list_the_tabs_panes() {
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = restarted();
+        let running = with_view_running(&herdr, state.path());
+        herdr.fail_panes_in = true;
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(lines[0].contains("still runs"), "{lines:?}");
+        assert!(herdr.has_pane(&running));
+        assert_eq!(herdr.plugin_panes().len(), 1);
+    }
+
+    #[test]
+    fn a_view_pane_herdr_cant_find_when_probed_doesnt_stop_the_reopen() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        let unstarted = herdr.split("w1:t1", Path::new("/src"));
+        herdr.set_label(&unstarted, "loopherd view");
+        herdr.resume_pending(&unstarted, None, 0);
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(lines[0].contains("reopened beside w1:p1"), "{lines:?}");
+        assert!(!herdr.has_pane("w1:p2"));
+        assert_eq!(herdr.plugin_panes().len(), 1);
+    }
+
     #[test]
     fn a_view_still_running_in_its_pane_is_found_without_switching_the_humans_tab() {
         let state = tempfile::tempdir().unwrap();
@@ -600,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stacked_view_reopened_in_a_tab_out_of_sight_leaves_the_humans_tab_alone() {
+    fn a_stacked_view_reopened_in_a_tab_out_of_sight_opens_above_unfocused() {
         let state = tempfile::tempdir().unwrap();
         let herdr = restarted();
         record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
