@@ -8,7 +8,7 @@ use crate::herdr::{AgentBlocked, AgentNotReady, AgentStatus, Herdr, WaitOutcome}
 use crate::ledger::Ledger;
 use crate::sandbox::Guard;
 use crate::subagent_view::{
-    TEXT_REACHES_SUBAGENT, ensure_main_view, input_box_empty, input_box_holds,
+    TEXT_REACHES_SUBAGENT, ensure_main_view, input_box_empty, input_box_holds, prompt_echoed,
 };
 
 /// Enters pressed after a prompt's own before giving up on it.
@@ -18,8 +18,8 @@ const TAKEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Makes sure `text`, just sent to `name` in `pane`, was submitted: the
 /// agent went to work on it, or finished it when `done_before` is false, or
-/// its input box, once seen holding it, is empty. `done_before` is whether
-/// `name` read `done`, or may have, before the prompt.
+/// its input box is empty, once seen holding it or under Claude's echo of it.
+/// `done_before` is whether `name` read `done`, or may have, before the prompt.
 /// herdr writes the paste and its Enter together, and a Claude that has only
 /// just started can take that Enter as part of the paste, so Enter is pressed
 /// again a few times, but only while the box visibly holds `text`: an Enter
@@ -49,7 +49,7 @@ pub fn ensure_submitted(
                 .submit(name)
                 .with_context(|| format!("press Enter to submit {name}'s prompt"))?;
             enters += 1;
-        } else if seen_holding && input_box_empty(&screen) {
+        } else if input_box_empty(&screen) && (seen_holding || prompt_echoed(&screen, text)) {
             return Ok(());
         }
     }
@@ -74,6 +74,13 @@ pub struct Unsubmitted {
     /// The Enters pressed, when the box still holds the prompt; `None` when
     /// the box doesn't show it, so no more Enters were pressed.
     enters_in_box: Option<usize>,
+}
+
+impl Unsubmitted {
+    /// Whether the input box still shows the prompt, so Enter there sends it.
+    pub fn in_box(&self) -> bool {
+        self.enters_in_box.is_some()
+    }
 }
 
 impl std::fmt::Display for Unsubmitted {
@@ -422,6 +429,37 @@ mod tests {
         );
         assert!(herdr.submits().is_empty());
         assert!(ledger.0["a"].prompt_sent);
+    }
+
+    fn echoed_above_an_empty_box(sent: &str) -> String {
+        format!("❯ {sent}\n● ok\n\n{MAIN_VIEW}")
+    }
+
+    #[test]
+    fn a_prompt_echoed_above_an_empty_box_counts_as_taken_though_no_working_was_seen() {
+        let herdr = FakeHerdr::new(&[]).with_agent("a");
+        herdr.set_idle_on_prompt();
+        herdr.set_screen_on_prompt("w9:p9", &echoed_above_an_empty_box("start work"));
+        let mut ledger = ledger_with(record("a"));
+
+        prompt(&herdr, &mut ledger, "a", false, &no_lead()).unwrap();
+
+        assert!(herdr.submits().is_empty());
+    }
+
+    #[test]
+    fn an_empty_box_under_another_prompt_isnt_taken() {
+        let herdr = FakeHerdr::new(&[]).with_agent("a");
+        herdr.set_idle_on_prompt();
+        herdr.set_screen_on_prompt("w9:p9", &echoed_above_an_empty_box("an earlier ask"));
+        let mut ledger = ledger_with(record("a"));
+
+        let err = prompt(&herdr, &mut ledger, "a", false, &no_lead()).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("isn't confirmed submitted"),
+            "{err:#}"
+        );
     }
 
     #[test]
