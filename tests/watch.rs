@@ -834,9 +834,6 @@ fn a_question_is_sent_to_herdrs_toast_on_the_watched_socket_and_to_the_command()
     );
 }
 
-// On Windows the detached notify-run inherits the watch's stdout handle, so
-// a caller reading the watch's output waits out the slow command.
-#[cfg(unix)]
 #[test]
 fn a_slow_command_does_not_hold_up_the_watch_and_a_failing_one_is_noted() {
     let sandbox = Sandbox::new();
