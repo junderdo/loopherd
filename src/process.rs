@@ -49,28 +49,33 @@ impl Procs for ProcFs {
 /// the handle and reads nothing from a process that has ended.
 #[cfg(windows)]
 mod os {
-    use std::ffi::OsString;
+    use std::ffi::{OsString, c_void};
     use std::os::windows::ffi::OsStringExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use windows_sys::Wdk::System::Threading::{
-        NtQueryInformationProcess, ProcessCommandLineInformation,
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree, UNICODE_STRING,
         WAIT_TIMEOUT,
     };
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_ACCESS_RIGHTS,
+        PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ,
         QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+    use super::WorkingIn;
 
     struct Handle(HANDLE);
 
@@ -127,6 +132,14 @@ mod os {
 
     /// Every process running now, with the parent it was started by.
     pub fn listed() -> Vec<(u32, u32)> {
+        snapshot()
+            .into_iter()
+            .map(|(pid, parent, _)| (pid, parent))
+            .collect()
+    }
+
+    /// Every process running now, with its parent and image name.
+    fn snapshot() -> Vec<(u32, u32, String)> {
         // SAFETY: CreateToolhelp32Snapshot takes no pointers.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
@@ -140,7 +153,10 @@ mod os {
         // SAFETY: `entry` is sized as the walk requires, and `snapshot` is open.
         let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
         while more {
-            listed.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            let name = &entry.szExeFile;
+            let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            let image = String::from_utf16_lossy(&name[..len]);
+            listed.push((entry.th32ProcessID, entry.th32ParentProcessID, image));
             // SAFETY: as for Process32FirstW.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
@@ -243,9 +259,116 @@ mod os {
         }
     }
 
-    /// Another process's cwd lives in its memory; not read.
+    /// Where a 64-bit process's parameters, and its cwd's `UNICODE_STRING`
+    /// in them, sit: undocumented, but unchanged since Windows XP x64.
+    #[cfg(target_pointer_width = "64")]
+    const PEB_PROCESS_PARAMETERS: usize = 0x20;
+    #[cfg(target_pointer_width = "64")]
+    const PARAMETERS_CURRENT_DIRECTORY: usize = 0x38;
+
+    /// `pid`'s cwd, read from its memory; `None` where it can't be opened to
+    /// read, or is a 32-bit process, whose 64-bit copy of its cwd goes stale.
+    #[cfg(target_pointer_width = "64")]
+    pub fn cwd(pid: u32) -> Option<PathBuf> {
+        let handle = running(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+        let mut wow64 = 0;
+        // SAFETY: an open handle and a BOOL for the call to fill.
+        if unsafe { IsWow64Process(handle.0, &mut wow64) } == 0 || wow64 != 0 {
+            return None;
+        }
+        // SAFETY: PROCESS_BASIC_INFORMATION is plain data, valid all zeroes.
+        let mut basic: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `basic` is the size the call is told it is.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle.0,
+                ProcessBasicInformation,
+                (&raw mut basic).cast(),
+                std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        let parameters = read_word(
+            &handle,
+            basic.PebBaseAddress as usize + PEB_PROCESS_PARAMETERS,
+        )?;
+        let dir = parameters + PARAMETERS_CURRENT_DIRECTORY;
+        // The string's byte length is its first u16, the low bits of the word.
+        let units = (read_word(&handle, dir)? & 0xffff) / 2;
+        let buffer = read_word(&handle, dir + 8)?;
+        let mut wide = vec![0u16; units];
+        let size = std::mem::size_of_val(wide.as_slice());
+        let mut done = 0;
+        // SAFETY: `wide` holds the `size` bytes asked for.
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle.0,
+                buffer as *const c_void,
+                wide.as_mut_ptr().cast(),
+                size,
+                &mut done,
+            )
+        };
+        (ok != 0 && done == size).then(|| OsString::from_wide(&wide).into())
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn cwd(_: u32) -> Option<PathBuf> {
         None
+    }
+
+    /// The pointer-sized word at `address` in the process `handle` opened for reading.
+    #[cfg(target_pointer_width = "64")]
+    fn read_word(handle: &Handle, address: usize) -> Option<usize> {
+        let mut word = 0usize;
+        let mut done = 0;
+        // SAFETY: `word` holds the bytes asked for.
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle.0,
+                address as *const c_void,
+                (&raw mut word).cast(),
+                std::mem::size_of::<usize>(),
+                &mut done,
+            )
+        };
+        (ok != 0 && done == std::mem::size_of::<usize>()).then_some(word)
+    }
+
+    /// Only this session's processes are asked: services run in session 0,
+    /// and asking them, lsass among them, to be read is what EDR flags.
+    pub fn working_in(dir: &Path) -> WorkingIn {
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mine = session(std::process::id());
+        let mut working = WorkingIn::default();
+        for (pid, _, image) in snapshot() {
+            if mine.is_none() || session(pid) != mine {
+                continue;
+            }
+            match cwd(pid) {
+                Some(cwd) if within(&cwd, &dir) => {
+                    working.named.push(format!("{image} (pid {pid})"))
+                }
+                Some(_) => {}
+                None => working.unread += 1,
+            }
+        }
+        working
+    }
+
+    fn session(pid: u32) -> Option<u32> {
+        let mut session = 0;
+        // SAFETY: a u32 for the call to fill.
+        (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
+    }
+
+    /// Whether `cwd` is `dir` or under it, both as their final paths, since
+    /// a cwd keeps the spelling it was set with: short names, any case.
+    fn within(cwd: &Path, dir: &Path) -> bool {
+        std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(dir))
     }
 
     /// Ends `pid` at once: Windows has no signal to ask it to stop.
@@ -588,6 +711,18 @@ fn signalable_with(proc: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The processes whose cwd is in a folder, as `<image> (pid <n>)`, and how
+/// many processes' cwds couldn't be read, such as ones run elevated.
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub struct WorkingIn {
+    pub named: Vec<String>,
+    pub unread: usize,
+}
+
+#[cfg(windows)]
+pub use os::working_in;
+
 /// `pid` and every process started under it, each with its start, so
 /// [`stop_tree`] later ends none whose pid was reused.
 #[cfg(windows)]
@@ -714,6 +849,20 @@ fn names_claude_code(path: &str) -> bool {
 
 #[cfg(test)]
 pub use fake::{CLAUDE, FakeProcs, NODE, NPM_CLI, PANE_SHELL};
+
+/// This test binary started suspended with `args`, so it runs nothing and
+/// stays until killed.
+#[cfg(all(test, windows))]
+pub fn suspended_child(args: &[&str]) -> std::process::Child {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(args)
+        .creation_flags(CREATE_SUSPENDED)
+        .spawn()
+        .unwrap()
+}
 
 #[cfg(test)]
 mod fake {
@@ -892,6 +1041,29 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn a_childs_working_folder_is_read_and_named_by_what_works_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .current_dir(&inside)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let (resolved, working) = (ProcFs.resolve(child.id(), "."), working_in(dir.path()));
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(resolved, Some(inside.canonicalize().unwrap()));
+        let named = format!("cmd.exe (pid {})", child.id());
+        assert!(working.named.contains(&named), "{:?}", working.named);
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn an_ended_child_reads_as_gone_while_its_handle_is_still_open() {
         let mut child = paused_child();
 
@@ -947,6 +1119,49 @@ mod tests {
         assert!(ProcFs.start(me).is_some());
         assert!(ProcFs.exe(me).is_some());
         assert!(crate::platform::parent_id().is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn this_process_reads_its_own_command_line() {
+        let args: Vec<String> = std::env::args().collect();
+
+        assert_eq!(ProcFs.cmdline(std::process::id()), Some(args));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_childs_args_with_spaces_and_quotes_come_back_split_as_passed() {
+        let args = [
+            "a b",
+            r#"say "hi""#,
+            r"C:\dir with space\",
+            r#"\"#,
+            "",
+            "plain",
+        ];
+        let mut child = suspended_child(&args);
+
+        let read = ProcFs.cmdline(child.id());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let read = read.expect("the child's command line");
+        assert_eq!(read[1..], args, "{read:?}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_cant_be_opened_or_has_ended_reads_no_command_line() {
+        let mut child = suspended_child(&["x"]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(ProcFs.cmdline(0), None);
+        assert_eq!(ProcFs.cmdline(child.id()), None);
+        for (pid, _) in os::listed() {
+            ProcFs.cmdline(pid);
+        }
     }
 
     #[test]
