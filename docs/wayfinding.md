@@ -270,6 +270,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D261](decisions/D261.md) | Amends D39, D136, D172. Enter in `setup` at an unset `default_context_limit` or `shepherd.context_limit` saves the value shown (the tokens echoed, where a rounded-down percentage would resolve under them), so doctor finds the limits set; a set key and `context_window` stay as they are, and with no terminal setup still asks and writes nothing (LH-1004). |
 | [D262](decisions/D262.md) | Amends D171. The submit check counts `done` as the prompt taken only when the agent read `idle` before it (`loopherd prompt`, spawn, the shepherd start); any other read, or a re-armed lead, falls to the box read (LH-901). |
 | [D263](decisions/D263.md) | Amends D236. An empty box under Claude's column-0 echo of the sent prompt (the latest `❯` line above the box, its words beginning the sent text) counts as taken whatever the status read before; a shepherd start whose box doesn't show the prompt names the prompt to send. |
+| [D265](decisions/D265.md) | Carries out D237's hygiene. A member herdr shows `blocked` whose pane holds Claude's trust dialog reads `stopped at trust dialog` in `status`, `view` and the watch (JSON adds `trust_dialog`); each non-dry feed removes the `projects` entries and records of gone recorded clones; doctor warns of each that remains and removes nothing (LH-906). |
 
 ## Emerging model
 
