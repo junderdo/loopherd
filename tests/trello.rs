@@ -107,8 +107,16 @@ impl Board {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        fakes::bash()
-            .arg(fakes::sh_path(&Path::new(REPO).join("scripts/trello")))
+        let script = Path::new(REPO).join("scripts/trello");
+        #[cfg(unix)]
+        let mut trello = std::process::Command::new(script);
+        #[cfg(windows)]
+        let mut trello = {
+            let mut bash = fakes::bash();
+            bash.arg(fakes::sh_path(&script));
+            bash
+        };
+        trello
             .args(args)
             .env("PATH", fakes::path_before([&self.bin]))
             .env("STUB_DIR", &self.stub)

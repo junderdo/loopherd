@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 /// Writes `contents`, a `#!/bin/sh` script, as a fake binary at `path`. On
 /// Windows the script goes to `path` and a launcher beside it, `path` plus
-/// `.exe`, runs it through Git Bash, so `Command::new("<name>")` finds it.
+/// `.exe`, runs it through Git Bash, so `Command::new("<name>")` finds it
+/// when the command sets `PATH`; otherwise Windows looks in System32 first.
+/// Killing the launcher leaves its Git Bash running.
 pub fn executable(path: &Path, contents: impl AsRef<[u8]>) {
     #[cfg(unix)]
     unix::executable(path, contents.as_ref());
@@ -221,10 +223,11 @@ mod windows {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = git_bash_path(&path, std::path::Path::new({usr_bin:?}));
     let mut command = std::process::Command::new({bash:?});
-    command.env("PATH", path).arg(script);
+    command.env("PATH", path);
     // MSYS reads \" and \\ only inside quotes, so every argument is quoted.
-    for arg in std::env::args_os().skip(1) {{
-        let arg = arg.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let args = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned());
+    for arg in std::iter::once(script).chain(args) {{
+        let arg = arg.replace('\\', "\\\\").replace('"', "\\\"");
         std::os::windows::process::CommandExt::raw_arg(&mut command, format!("\"{{arg}}\""));
     }}
     let status = command
