@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn loopherd(args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
@@ -299,7 +300,42 @@ fn install_ps1(profile: &Path, releases: &Path, key: &PathKey, envs: &[(&str, &s
     for (name, value) in envs {
         command.env(name, value);
     }
-    command.output().unwrap()
+    output_within(command, Duration::from_secs(240))
+}
+
+/// Like `output`, but into files, so a process install.ps1 leaves running
+/// can't hold the pipes open, and failing with what was said so far once
+/// `limit` passes.
+fn output_within(mut command: Command, limit: Duration) -> Output {
+    let logs = tempfile::tempdir().unwrap();
+    let (out, err) = (logs.path().join("out"), logs.path().join("err"));
+    let mut child = command
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > limit {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &child.id().to_string()])
+                .output();
+            panic!(
+                "still running after {limit:?}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&std::fs::read(&out).unwrap()),
+                String::from_utf8_lossy(&std::fs::read(&err).unwrap()),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    Output {
+        status,
+        stdout: std::fs::read(&out).unwrap(),
+        stderr: std::fs::read(&err).unwrap(),
+    }
 }
 
 fn programs(profile: &Path) -> std::path::PathBuf {
