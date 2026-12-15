@@ -1,12 +1,9 @@
 //! `loopherd feed` through the binary.
 
-#![cfg(unix)]
-
 mod fakes;
 
 use fakes::executable;
 use std::fs::{self, File};
-use std::os::fd::AsRawFd;
 use std::path::Path;
 
 fn write_herd(config: &Path, source: &str) {
@@ -27,7 +24,8 @@ fn dry_run_needs_no_herdr_and_leaves_state_untouched() {
     let config = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
     write_herd(config.path(), "echo 1");
-    // Only sh is on PATH, so any herdr call would fail.
+    // Only sh is on PATH, so any herdr call would fail. Windows finds Git Bash without it.
+    #[cfg(unix)]
     std::os::unix::fs::symlink("/bin/sh", bin.path().join("sh")).unwrap();
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
@@ -57,10 +55,7 @@ fn dry_run_proceeds_while_a_real_run_holds_the_lock() {
     write_herd(config.path(), "echo 1");
     fs::create_dir(state.path().join("loopherd")).unwrap();
     let held = File::create(state.path().join("loopherd/feed.lock")).unwrap();
-    assert_eq!(
-        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    assert!(fakes::try_lock(&held));
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .args(["feed", "prs", "--dry-run"])
@@ -86,10 +81,7 @@ fn feed_is_refused_while_another_run_holds_the_lock() {
     .unwrap();
     fs::create_dir(state.path().join("loopherd")).unwrap();
     let held = File::create(state.path().join("loopherd/feed.lock")).unwrap();
-    assert_eq!(
-        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    assert!(fakes::try_lock(&held));
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .args(["feed", "prs"])
@@ -129,7 +121,7 @@ fn feed_exits_4_when_malformed_source_lines_are_its_only_errors() {
         .args(["feed", "prs", "--dry-run"])
         .env("XDG_STATE_HOME", state.path())
         .env("LOOPHERD_CONFIG_DIR", config.path())
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+        .env("PATH", fakes::path_with([bin.path()]))
         .output()
         .unwrap();
 
@@ -157,10 +149,7 @@ fn add_into_a_queue_herd_is_refused_while_feed_holds_the_lock() {
     .unwrap();
     fs::create_dir(state.path().join("loopherd")).unwrap();
     let held = File::create(state.path().join("loopherd/feed.lock")).unwrap();
-    assert_eq!(
-        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    assert!(fakes::try_lock(&held));
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .args(["add", "prs", "pr", "1"])
@@ -184,10 +173,7 @@ fn release_is_refused_while_a_feed_holds_the_lock() {
     let config = tempfile::tempdir().unwrap();
     fs::create_dir(state.path().join("loopherd")).unwrap();
     let held = File::create(state.path().join("loopherd/feed.lock")).unwrap();
-    assert_eq!(
-        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    assert!(fakes::try_lock(&held));
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .args(["release", "zpr-1"])

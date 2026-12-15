@@ -1,4 +1,3 @@
-#![cfg(unix)]
 mod fakes;
 
 use fakes::executable;
@@ -31,7 +30,8 @@ fn spawn_outside_herdr(state: &Path, status: &str) -> Output {
         .args(["spawn", "--name", "a", "--workspace", "ws", "--repo"])
         .arg(repo.path())
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+        .envs(fakes::base_env())
+        .env("PATH", fakes::path_with([bin.path()]))
         .env("XDG_STATE_HOME", state)
         .env("STATUS", status)
         .output()
@@ -101,7 +101,8 @@ fn a_repo_git_names_is_ignored_without_a_dot_git_above_the_dir() {
         .args(["spawn", "--name", "a", "--workspace", "ws"])
         .current_dir(dir.path())
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+        .envs(fakes::base_env())
+        .env("PATH", fakes::path_with([bin.path()]))
         .env("XDG_STATE_HOME", dir.path())
         .output()
         .unwrap();
@@ -109,7 +110,10 @@ fn a_repo_git_names_is_ignored_without_a_dot_git_above_the_dir() {
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains(&format!("no .git in {} or above it", dir.path().display())),
+        stderr.contains(&format!(
+            "no .git in {} or above it",
+            dir.path().canonicalize().unwrap().display()
+        )),
         "{stderr}"
     );
     assert!(!stderr.contains("/nonexistent/checkout"), "{stderr}");
