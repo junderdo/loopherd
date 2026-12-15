@@ -11,8 +11,8 @@ use anyhow::{Result, anyhow, bail};
 
 use super::events::{Connection, OnPush, PaneNotFound, Pushed, Subscriber, Subscription};
 use super::{
-    Agent, AgentStatus, Herdr, Landed, MalformedReply, MoveTo, Moved, NewTab, Pane, Placement,
-    Plugin, Server, Side, StartOutcome, Tab, WaitOutcome, Workspace,
+    Agent, AgentStatus, ForegroundProcess, Herdr, Landed, MalformedReply, MoveTo, Moved, NewTab,
+    Pane, Placement, Plugin, Server, Side, StartOutcome, Tab, WaitOutcome, Workspace,
 };
 use super::{AgentBlocked, AgentNotReady};
 
@@ -323,6 +323,11 @@ pub struct FakeHerdr {
     pub unreachable: bool,
     /// `pane get` fails without saying the pane is missing, as a timeout does.
     pub fail_pane_get: bool,
+    /// `pane list` fails, as a timeout does.
+    pub fail_panes_in: bool,
+    /// `pane process-info` leaves out each process's argv, as herdr does
+    /// for one in state D, Z or X.
+    pub omit_argv: bool,
     /// `pane get` fails as [`Self::fail_pane_get`] does once any pane has moved.
     pub fail_pane_get_after_move: bool,
     /// `agents()` fails as herdr answering in a shape loopherd can't parse.
@@ -368,6 +373,8 @@ impl FakeHerdr {
             fail_focus_of: None,
             unmoved: None,
             fail_swap: false,
+            fail_panes_in: false,
+            omit_argv: false,
             unnamed_plugin_panes: false,
             fail_wait: false,
             fail_visible_text: false,
@@ -868,6 +875,9 @@ impl Herdr for FakeHerdr {
 
     fn panes_in(&self, workspace_id: &str) -> Result<Vec<Pane>> {
         self.called();
+        if self.fail_panes_in {
+            bail!("herdr pane list timed out");
+        }
         Ok(self
             .state
             .lock()
@@ -921,16 +931,23 @@ impl Herdr for FakeHerdr {
     }
 
     /// A split plugin pane runs the plugin's command; any other pane only its shell.
-    fn foreground_argv(&self, pane_id: &str) -> Result<Vec<Vec<String>>> {
+    fn foreground_processes(&self, pane_id: &str) -> Result<Vec<ForegroundProcess>> {
         self.called();
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if !state.panes.iter().any(|p| p.id == pane_id) {
-            bail!("pane {pane_id} not found");
+            return Err(
+                anyhow::Error::new(PaneNotFound).context(format!("pane {pane_id} not found"))
+            );
         }
-        Ok(match state.plugin_pane_ids.iter().any(|p| p == pane_id) {
-            true => vec![vec!["/bin/loopherd".into(), "view".into()]],
-            false => vec![vec!["/bin/bash".into()]],
-        })
+        state.read_runtime(pane_id)?;
+        let (name, argv) = match state.plugin_pane_ids.iter().any(|p| p == pane_id) {
+            true => ("loopherd", vec!["/bin/loopherd".into(), "view".into()]),
+            false => ("bash", vec!["/bin/bash".into()]),
+        };
+        Ok(vec![ForegroundProcess {
+            name: name.into(),
+            argv: if self.omit_argv { vec![] } else { argv },
+        }])
     }
 
     fn shell_pid(&self, pane_id: &str) -> Result<Option<u32>> {
