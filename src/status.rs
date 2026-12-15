@@ -9,7 +9,9 @@ use anyhow::Result;
 
 use crate::feed::{claimable_count, run_in_repo, run_source};
 use crate::herd::{self, Paths};
-use crate::herd_view::{Herd, Member, Options, QueueTasks, Tasks, View, Waiting, lead_wait, view};
+use crate::herd_view::{
+    Herd, LeadWait, Member, Options, QueueTasks, Tasks, View, Waiting, lead_wait, view,
+};
 use crate::herdr::{AgentStatus, Herdr, MalformedReply};
 use crate::ledger::{AgentRecord, Ledger};
 use crate::pause;
@@ -327,6 +329,44 @@ fn status_of(
         stderr: problem.map(|p| p + "\n").unwrap_or_default(),
         code,
     })
+}
+
+/// `herd`'s members waiting on its lead, read as `status` reads them, but not
+/// `leaving`, the members a dry run would retire. Also returns the herdr
+/// problem, if any, that left statuses unknown.
+pub fn lead_wait_of(
+    herdr: &dyn Herdr,
+    ledger: &dyn Ledger,
+    mailboxes: &Mailboxes,
+    now: SystemTime,
+    herd: &str,
+    leaving: &[String],
+    max_waiting: usize,
+) -> Result<(LeadWait, Option<String>)> {
+    let subagents = Subagents { mailboxes, now };
+    let read = read_with(
+        herdr,
+        ledger,
+        None,
+        Options::default(),
+        Some(herd),
+        false,
+        Some((&subagents, false)),
+    )?;
+    let members: Vec<Member> = read
+        .view
+        .herds
+        .iter()
+        .find(|h| h.name == herd)
+        .map(|h| {
+            h.members
+                .iter()
+                .filter(|m| !leaving.contains(&m.name))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((lead_wait(&members, Some(max_waiting), now), read.problem))
 }
 
 /// Fills each herd's members waiting on its lead, and whether they saturate it.

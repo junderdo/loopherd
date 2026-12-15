@@ -80,7 +80,7 @@ pub struct Fed {
 /// [`run_after_merge`], paused or not.
 ///
 /// Fails, changing nothing, if the source fails or herdr is unreachable.
-/// A dry run never calls herdr.
+/// A dry run calls herdr only to count waiting members, when `max_waiting` is set.
 pub fn feed(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
@@ -124,6 +124,8 @@ pub fn feed(
     } else {
         held
     };
+    let held_back = lead_hold(herdr, ledger, req, &queue, &reaped.retiring, &mut lines)?;
+    let tasks = if held_back { "" } else { output.as_str() };
     let mut free = queue.max.saturating_sub(held);
     let mut taken = taken(ledger.entries().context("ledger")?);
 
@@ -131,7 +133,7 @@ pub fn feed(
     let probe = || probed.get_or_init(req.sandbox).clone();
     let (mut added, mut skipped, mut line_errors) = (0, 0, 0);
     let mut code = 0;
-    for task in output.lines().map(str::trim) {
+    for task in tasks.lines().map(str::trim) {
         if task.is_empty() || task.starts_with('#') {
             continue;
         }
@@ -280,6 +282,39 @@ pub fn feed(
     })
 }
 
+/// Whether `[queue] max_waiting` members wait on the lead, holding spawns.
+/// Pushes the held line when they do.
+fn lead_hold(
+    herdr: &dyn Herdr,
+    ledger: &dyn Ledger,
+    req: &FeedRequest,
+    queue: &Queue,
+    leaving: &[String],
+    lines: &mut Vec<String>,
+) -> Result<bool> {
+    let Some(max_waiting) = queue.max_waiting else {
+        return Ok(false);
+    };
+    let (wait, problem) = crate::status::lead_wait_of(
+        herdr,
+        ledger,
+        &req.mailboxes,
+        SystemTime::now(),
+        &req.herd,
+        leaving,
+        max_waiting,
+    )?;
+    lines.extend(problem);
+    let held = wait.waiting >= max_waiting;
+    if held {
+        lines.push(format!(
+            "held spawns: waiting on lead: {}, max_waiting: {max_waiting}",
+            wait.waiting
+        ));
+    }
+    Ok(held)
+}
+
 /// Names a task may not spawn: every ledger entry but a released one.
 fn taken(entries: BTreeMap<String, AgentRecord>) -> HashSet<String> {
     entries
@@ -361,6 +396,8 @@ struct Reaped {
     retired: usize,
     /// Of those, the slots a dry run counts as freed.
     freed: usize,
+    /// Of those, the members a dry run says it would retire.
+    retiring: Vec<String>,
     errors: usize,
     /// Members whose after_merge is recorded as run, to run once feed's lock is released.
     after_merge: Vec<String>,
@@ -390,6 +427,7 @@ fn reap(
     let mut reaped = Reaped {
         retired: 0,
         freed: 0,
+        retiring: vec![],
         errors: 0,
         after_merge: vec![],
     };
@@ -489,6 +527,7 @@ fn reap(
                 lines.push(format!("would retire {name}"));
                 reaped.retired += 1;
                 reaped.freed += usize::from(holds_slot(&member));
+                reaped.retiring.push(name.clone());
             }
             Ok(true) => {
                 let outcome = if member.after_merge.is_some() {
@@ -4665,6 +4704,209 @@ mod tests {
             [
                 "after_merge interrupted: it failed: boom; check what ran and finish its commands by hand"
             ]
+        );
+    }
+
+    /// Writes a start and a done report for each of `names`, and lists them
+    /// idle in herdr, so each waits on the lead.
+    fn waiting_on_lead(setup: &Setup, names: &[&str]) -> (FakeHerdr, MemLedger) {
+        let mailboxes = Mailboxes::at(&setup.config.path().join("reports"));
+        let at = |s| humantime::parse_rfc3339(s).unwrap();
+        let mut members = vec![];
+        let mut herdr = herdr();
+        for name in names {
+            let pane_id = format!("w1:p{name}");
+            mailboxes
+                .append(
+                    name,
+                    &crate::report::Entry::new(
+                        at("2026-12-14T10:00:00Z"),
+                        crate::report::Body::Start { resumed: false },
+                    ),
+                )
+                .unwrap();
+            mailboxes
+                .append(
+                    name,
+                    &crate::report::Entry::new(
+                        at("2026-12-14T11:00:00Z"),
+                        crate::report::Body::Done {
+                            text: "PR open".into(),
+                        },
+                    ),
+                )
+                .unwrap();
+            herdr = herdr.with_raw_agent(crate::herdr::Agent {
+                name: Some(name.to_string()),
+                pane_id: pane_id.clone(),
+                tab_id: format!("w1:t{name}"),
+                status: crate::herdr::AgentStatus::Idle,
+                session_id: None,
+                launch_pending: false,
+                cwd: None,
+                title: None,
+                display_agent: None,
+            });
+            members.push(AgentRecord {
+                pane_id,
+                template: Some("pr".into()),
+                params: Some(BTreeMap::from([(
+                    "number".to_string(),
+                    name.trim_start_matches("zpr-").to_string(),
+                )])),
+                ..member(name, Some("prs"), false)
+            });
+        }
+        (herdr, ledger(&members))
+    }
+
+    /// Like `feed`, but as the lead `lead-prs` of herd `prs`, whose spawns go
+    /// through the lead's guard. The guard reads the lead's kept record.
+    fn feed_as_lead(setup: &Setup, herdr: &FakeHerdr, ledger: &mut MemLedger) -> Result<Fed> {
+        let kept = setup.paths().config_dir().join("sandbox");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(
+            kept.join("lead-prs.lead.json"),
+            r#"{"herd": "prs", "args": []}"#,
+        )
+        .unwrap();
+        let req = FeedRequest {
+            lead: Some(ForLead {
+                name: "lead-prs".into(),
+                herd: "prs".into(),
+            }),
+            ..setup.request(false, None)
+        };
+        feed(herdr, ledger, &setup.paths(), &req, Some("w1"))
+    }
+
+    #[test]
+    fn max_waiting_holds_spawns_while_that_many_members_wait_on_the_lead() {
+        let setup = Setup::new("printf '7\\n8\\n'", 3);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 1\n";
+        fs::write(&herd, text).unwrap();
+        let (herdr, ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+        let mut ledger = with_lead(ledger, "prs");
+
+        let fed = feed_as_lead(&setup, &herdr, &mut ledger).unwrap();
+
+        assert!(
+            fed.lines
+                .contains(&"held spawns: waiting on lead: 1, max_waiting: 1".to_string()),
+            "{:?}",
+            fed.lines
+        );
+        assert!(!ledger.entries().unwrap().contains_key("zpr-7"));
+    }
+
+    #[test]
+    fn max_waiting_fills_free_slots_again_while_fewer_members_wait() {
+        let setup = Setup::new("printf '7\\n8\\n'", 3);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 2\n";
+        fs::write(&herd, text).unwrap();
+        let (herdr, mut ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "added zpr-7",
+                "added zpr-8",
+                "prs: 0 retired, 2 added, 0 skipped, 0 errors"
+            ],
+        );
+    }
+
+    #[test]
+    fn a_dry_run_says_it_holds_spawns_and_how_many_wait() {
+        let setup = Setup::new("printf '7\\n'", 3);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 1\n";
+        fs::write(&herd, text).unwrap();
+        let (herdr, mut ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+
+        let fed = setup.feed(&herdr, &mut ledger, true).unwrap();
+
+        assert!(
+            fed.lines
+                .contains(&"held spawns: waiting on lead: 1, max_waiting: 1".to_string()),
+            "{:?}",
+            fed.lines
+        );
+        assert!(!fed.lines.iter().any(|l| l.starts_with("would add")));
+    }
+
+    #[test]
+    fn max_waiting_counts_a_led_herds_members_the_same_as_an_unled_herds() {
+        let setup = Setup::new("printf '7\\n'", 3);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 1\n";
+        fs::write(&herd, text).unwrap();
+        let (herdr, mut ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+        ledger.0.insert(
+            "lead-prs".into(),
+            AgentRecord {
+                role: Some(crate::ledger::Role::Lead),
+                ..member("lead-prs", Some("prs"), false)
+            },
+        );
+
+        let fed = feed_as_lead(&setup, &herdr, &mut ledger).unwrap();
+
+        assert!(
+            fed.lines
+                .contains(&"held spawns: waiting on lead: 1, max_waiting: 1".to_string()),
+            "{:?}",
+            fed.lines
+        );
+    }
+
+    #[test]
+    fn max_waiting_fills_free_slots_again_for_a_led_herd_through_the_leads_guard() {
+        let setup = Setup::new("printf '7\\n8\\n'", 3);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 2\n";
+        fs::write(&herd, text).unwrap();
+        let (herdr, ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+        let mut ledger = with_lead(ledger, "prs");
+
+        let fed = feed_as_lead(&setup, &herdr, &mut ledger).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "added zpr-7",
+                "added zpr-8",
+                "prs: 0 retired, 2 added, 0 skipped, 0 errors"
+            ],
+        );
+    }
+
+    #[test]
+    fn a_dry_run_does_not_count_a_member_it_would_retire_as_waiting() {
+        let setup = Setup::with_done("printf '7\\n'", 3, "test -f done-{number}");
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 1\n";
+        fs::write(&herd, text).unwrap();
+        setup.touch("done-1");
+        let (herdr, mut ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+
+        let dry = setup.feed(&herdr, &mut ledger, true).unwrap();
+
+        assert!(
+            dry.lines.iter().any(|l| l.starts_with("would add zpr-7")),
+            "{:?}",
+            dry.lines
+        );
+        assert!(!dry.lines.iter().any(|l| l.starts_with("held spawns")));
+        let real = setup.feed(&herdr, &mut ledger, false).unwrap();
+        assert!(
+            real.lines.iter().any(|l| l == "added zpr-7"),
+            "{:?}",
+            real.lines
         );
     }
 }
