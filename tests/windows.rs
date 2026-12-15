@@ -384,8 +384,18 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         std::fs::canonicalize(&bin).unwrap(),
         std::fs::canonicalize(root.join("v0.0.7")).unwrap()
     );
-    let bin = bin.display().to_string().replace('/', "\\");
-    assert_eq!(key.path().split(';').next(), Some(bin.as_str()));
+    // Compared resolved: the temp dir may come back as an 8.3 short name.
+    let listed = key
+        .path()
+        .split(';')
+        .next()
+        .map(std::path::PathBuf::from)
+        .unwrap();
+    assert_eq!(listed.file_name(), Some("bin".as_ref()));
+    assert_eq!(
+        std::fs::canonicalize(listed.parent().unwrap()).unwrap(),
+        std::fs::canonicalize(&root).unwrap()
+    );
     let settings = std::fs::read_to_string(profile.path().join(".claude/settings.json")).unwrap();
     assert!(
         settings.contains("/Programs/loopherd/bin/loopherd.exe' stop-hook || true"),
@@ -425,6 +435,11 @@ fn install_ps1_never_touches_a_release_whose_loopherd_exe_is_running() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        running.try_wait().unwrap().is_none(),
+        "stop-hook exited early"
+    );
 
     let again = install_ps1(
         profile.path(),
