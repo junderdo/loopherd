@@ -16,7 +16,7 @@ use crate::process::{Procs, live};
 use crate::report::{Body, Entry, Mailboxes};
 use crate::retire::retire_and_close;
 use crate::sandbox::{self, Guard};
-use crate::shell::{posix, posix_path, run_tree_within};
+use crate::shell::{posix, posix_path, run_tree_within, snippet};
 use crate::spawn::BLOCKED_EXIT;
 use crate::tool_hook::{Pane, Switch, lead_in, needs};
 
@@ -988,7 +988,7 @@ fn is_retired(ledger: &dyn Ledger, name: &str) -> bool {
 /// Whether `command` reports its member finished: exit 0 yes, exit 1 no,
 /// anything else an error describing what happened.
 pub(crate) fn run_check(command: &str, repo: &Path, timeout: Duration) -> Result<bool, String> {
-    let ran = posix(command).and_then(|mut sh| run_tree_within(sh.current_dir(repo), timeout));
+    let ran = snippet(command).and_then(|mut sh| run_tree_within(sh.current_dir(repo), timeout));
     let output = match ran {
         Ok(Some(output)) => output,
         Ok(None) => {
@@ -1092,7 +1092,7 @@ pub(crate) fn run_in_repo(
     repo: &Path,
     timeout: Duration,
 ) -> Result<(String, String)> {
-    let output = posix(command)
+    let output = snippet(command)
         .and_then(|mut sh| run_tree_within(sh.current_dir(repo), timeout))
         .with_context(|| format!("run in {}", repo.display()))?
         .with_context(|| {

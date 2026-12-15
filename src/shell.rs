@@ -10,19 +10,25 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-/// `script` run by `sh -c`, or on Windows by Git Bash's `bash.exe -c` with
-/// MSYS argument conversion off, so `git show origin/main:<path>` reaches git
-/// unchanged (D283).
+/// `script` run by `sh -c`, or on Windows by Git Bash's `bash.exe -c`.
 pub fn posix(script: &str) -> Result<Command> {
     #[cfg(unix)]
     let mut shell = Command::new("sh");
     #[cfg(windows)]
     let mut shell = Command::new(git_bash()?);
+    shell.arg("-c").arg(script);
+    Ok(shell)
+}
+
+/// A tracker snippet as [`posix`] runs it, with MSYS argument conversion off
+/// on Windows so `git show origin/main:<path>` reaches git unchanged (D283).
+pub fn snippet(script: &str) -> Result<Command> {
+    #[allow(unused_mut)]
+    let mut shell = posix(script)?;
     #[cfg(windows)]
     shell
         .env("MSYS_NO_PATHCONV", "1")
         .env("MSYS2_ARG_CONV_EXCL", "*");
-    shell.arg("-c").arg(script);
     Ok(shell)
 }
 
