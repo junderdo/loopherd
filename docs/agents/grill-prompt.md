@@ -103,5 +103,5 @@ Close out once. If you closed out on the human's word, stop the background
 loop; if it exits anyway, ignore its line. Leave the worktree and branch:
 the herd's feeds remove them and close this pane, the first running the
 herd's after-merge steps and the next reaping you. In a led herd those are
-the lead's feeds, which often reap you before you close out; otherwise the
-shepherd feeds after your line.
+the lead's feeds, which often reap you before you close out; otherwise, or
+once the lead has drained, the shepherd feeds after your line.
