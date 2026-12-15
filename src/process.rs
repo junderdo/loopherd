@@ -850,6 +850,20 @@ fn names_claude_code(path: &str) -> bool {
 #[cfg(test)]
 pub use fake::{CLAUDE, FakeProcs, NODE, NPM_CLI, PANE_SHELL};
 
+/// This test binary started suspended with `args`, so it runs nothing and
+/// stays until killed.
+#[cfg(all(test, windows))]
+pub fn suspended_child(args: &[&str]) -> std::process::Child {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(args)
+        .creation_flags(CREATE_SUSPENDED)
+        .spawn()
+        .unwrap()
+}
+
 #[cfg(test)]
 mod fake {
     use std::collections::BTreeMap;
@@ -1105,6 +1119,49 @@ mod tests {
         assert!(ProcFs.start(me).is_some());
         assert!(ProcFs.exe(me).is_some());
         assert!(crate::platform::parent_id().is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn this_process_reads_its_own_command_line() {
+        let args: Vec<String> = std::env::args().collect();
+
+        assert_eq!(ProcFs.cmdline(std::process::id()), Some(args));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_childs_args_with_spaces_and_quotes_come_back_split_as_passed() {
+        let args = [
+            "a b",
+            r#"say "hi""#,
+            r"C:\dir with space\",
+            r#"\"#,
+            "",
+            "plain",
+        ];
+        let mut child = suspended_child(&args);
+
+        let read = ProcFs.cmdline(child.id());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let read = read.expect("the child's command line");
+        assert_eq!(read[1..], args, "{read:?}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_cant_be_opened_or_has_ended_reads_no_command_line() {
+        let mut child = suspended_child(&["x"]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(ProcFs.cmdline(0), None);
+        assert_eq!(ProcFs.cmdline(child.id()), None);
+        for (pid, _) in os::listed() {
+            ProcFs.cmdline(pid);
+        }
     }
 
     #[test]
