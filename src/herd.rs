@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::authority::Herds;
@@ -1629,8 +1629,7 @@ const BUILT_INS: [&str; 5] = ["name", "herd", "branch", "worktree", "pane"];
 /// Fails as `feed` does when `herd` has no herd file.
 pub fn require(paths: &Paths, herd: &str) -> Result<()> {
     if !paths.definitions.present(herd).context("herd")? {
-        let file = paths.definitions.location(herd)?;
-        return Err(anyhow!("read {}: no herd file there", file.display())).context("herd");
+        paths.definitions.read(herd).context("herd")?;
     }
     Ok(())
 }

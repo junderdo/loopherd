@@ -13,10 +13,31 @@ use anyhow::{Context, Result};
 /// `script` run by `sh -c`, or on Windows by Git Bash's `bash.exe -c`.
 pub fn posix(script: &str) -> Result<Command> {
     #[cfg(unix)]
-    let mut shell = Command::new("sh");
+    {
+        let mut shell = Command::new("sh");
+        shell.arg("-c").arg(script);
+        Ok(shell)
+    }
     #[cfg(windows)]
-    let mut shell = Command::new(git_bash()?);
-    shell.arg("-c").arg(script);
+    {
+        use std::os::windows::process::CommandExt;
+        let mut shell = Command::new(git_bash()?);
+        // MSYS unescapes \\ and \" inside quotes, where std's MSVC quoting leaves \\ as is.
+        let escaped = script.replace('\\', r"\\").replace('"', r#"\""#);
+        shell.arg("-c").raw_arg(format!("\"{escaped}\""));
+        Ok(shell)
+    }
+}
+
+/// A tracker snippet as [`posix`] runs it, with MSYS argument conversion off
+/// on Windows so `git show origin/main:<path>` reaches git unchanged (D283).
+pub fn snippet(script: &str) -> Result<Command> {
+    #[allow(unused_mut)]
+    let mut shell = posix(script)?;
+    #[cfg(windows)]
+    shell
+        .env("MSYS_NO_PATHCONV", "1")
+        .env("MSYS2_ARG_CONV_EXCL", "*");
     Ok(shell)
 }
 
@@ -637,6 +658,19 @@ mod tests {
         assert_eq!(out.status.code(), Some(3));
         assert_eq!(out.stdout, b"out\n");
         assert_eq!(out.stderr, b"err\n");
+    }
+
+    #[test]
+    fn a_snippets_backslashes_and_quotes_reach_the_shell_as_written() {
+        let snippet = r#"printf '%s\n' 'a\\b' 'x\"y' 'c\d' "q" 'e\'"#;
+
+        let out = posix_sh(snippet, Duration::from_secs(10)).unwrap();
+
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "a\\\\b\nx\\\"y\nc\\d\nq\ne\\\n"
+        );
     }
 
     #[test]
