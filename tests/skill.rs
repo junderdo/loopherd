@@ -374,7 +374,7 @@ const SEND_BACK_ONLY_BLOCKING: [&str; 12] = [
     "A finding is blocking when it's inside the task's acceptance criteria, or a correctness or safety bug the PR introduces",
     "Every other finding, whatever its severity, is handled as a minor",
     "Only blocking findings fail a round, and only they go back to the member while it fails",
-    "in a PR comment holding just those",
+    "in a PR comment holding those",
     "the follow-up minors in a question to the human",
     "Its `<b> blocking` counts only those",
     "checks the previous round's blocking findings",
@@ -537,6 +537,31 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         "a question to the human naming it",
     ] {
         assert!(!flat.contains(gone), "skill still says {gone:?}");
+    }
+}
+
+const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 9] = [
+    "sort it into blocking, follow-up, nit or drop against the bar above, before forwarding a failing round's blocking findings, and at the gathering for minors and nits",
+    "A drop is a finding that is wrong, a duplicate, already fixed on the head, or already covered by an open card",
+    "Every re-sort and every drop carries a one-line reason",
+    "In rounds after the first, a raise must be an unfixed earlier blocker or a new correctness or safety bug in the fix diff",
+    "A round whose blocking findings are all downgraded or dropped passes",
+    "There is no fix-now bucket",
+    "The blocking comment lists what goes back, then each downgraded or dropped finding with its reason",
+    "The one gathered nit comment lists each minor's follow-up, each nit and each drop with its reason; there is no separate triage comment",
+    "The human reverses a triage call by telling the shepherd",
+];
+
+#[test]
+fn triage_sorts_each_finding_before_it_leaves_the_review_file_in_verify_and_review_rounds() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let verify = flat_section(&printed, "4. **Verify**", "5. **After merge**");
+    let rounds = flat_section(&printed, "- **Review rounds.**", "- **Heartbeat.**");
+    for (section, text) in [("Verify", &verify), ("Review rounds", &rounds)] {
+        for rule in TRIAGE_BEFORE_LEAVING_THE_FILE {
+            assert!(text.contains(rule), "{section} misses {rule:?}");
+        }
     }
 }
 

@@ -260,7 +260,8 @@ Init never launches an agent.
    so whoever picks it up doesn't refile them. Parallel reviews of one PR
    write `review-<round>-<axis>.md`.
    Members can't read your scratch dir, so forward only a failing round's
-   blocking findings, in a PR comment holding just those: copy them to
+   blocking findings, in a PR comment holding those, then each downgraded or
+   dropped finding with its reason, unnumbered: copy that text to
    `<scratch>/pr<n>/review-<round>-blocking.md`, run `gh pr comment <n>
    --body-file` on that file, then `loopherd tell` the member to read that
    comment. Keep the files until the PR merges or closes. For anything
@@ -271,8 +272,9 @@ Init never launches an agent.
    A finding is blocking when it's inside the task's acceptance criteria,
    or a correctness or safety bug the PR introduces; give the reviewer this
    bar, so its `<b> blocking` counts only these. Every other finding,
-   whatever its severity, is handled as a minor or, when trivial, a nit
-   (a pre-existing bug the PR didn't introduce is a minor). Only blocking
+   whatever its severity, is handled as a minor or, when trivial, a nit, or
+   dropped on a ground below (a pre-existing bug the PR didn't introduce is a
+   minor). Only blocking
    findings fail a round, and only they go back to the member while it
    fails, in the PR comment above. Minor findings from any round never
    hold the merge: they go to one follow-up task per PR (a lead with
@@ -280,6 +282,22 @@ Init never launches an agent.
    instead), or, when the member has a next PR in the same card's stack,
    into that PR's scope. Nits go on the PR as a comment marked
    non-blocking and are not tasks; the PR doesn't wait on them.
+
+   Triage each finding before it leaves the review file: sort it into
+   blocking, follow-up, nit or drop against the bar above, before
+   forwarding a failing round's blocking findings, and at the gathering
+   for minors and nits. A drop is a finding that is wrong, a duplicate,
+   already fixed on the head, or already covered by an open card, and its
+   reason names that ground, plus the card if covered. Every re-sort and
+   every drop carries a one-line reason. In rounds after the first, a raise
+   must be an unfixed earlier blocker or a new correctness or safety bug in
+   the fix diff. A round whose blocking findings are all downgraded or
+   dropped passes. There is no fix-now bucket: minors go to the follow-up as
+   above. The blocking comment lists what goes back, then each downgraded or
+   dropped finding with its reason. The one gathered nit comment lists each
+   minor's follow-up, each nit and each drop with its reason; there is no
+   separate triage comment. The human reverses a triage call by telling the
+   shepherd.
 
    When a round fails, number each blocking finding you forward
    `<round>.<k>` (`1.1`, `1.2`, …) in `review-<round>-blocking.md`, and the `loopherd tell` says: fix each, or
@@ -1144,7 +1162,8 @@ Shepherd section has the detail):
    stack; with `new_cards` off, a question to the human. Later rounds don't
    repeat earlier rounds' minors and nits, so a failed round's live only in
    its file. Members can't read your scratch dir: forward only a failing
-   round's blocking findings, in a PR comment holding just those (`gh pr
+   round's blocking findings, in a PR comment holding those, then each
+   downgraded or dropped finding with its reason, unnumbered (`gh pr
    comment <n> --body-file <scratch>/pr<n>/review-<round>-blocking.md`),
    numbered `<round>.<k>`, offering `won't fix <id>: <reason>` as Review
    rounds says, then `loopherd tell` the member to read it. Keep the files until the PR
@@ -1360,9 +1379,10 @@ What differs from the shepherd:
 - **Review rounds.** A finding is blocking when it's inside the task's
   acceptance criteria, or a correctness or safety bug the PR introduces;
   give the reviewer this bar. Every other finding, whatever its severity,
-  is handled as a minor or, when trivial, a nit. Only blocking findings
-  fail a round, and only they go back to the member while it fails, in a
-  PR comment holding just those. Minor findings from any round never
+  is handled as a minor or, when trivial, a nit, or dropped on a ground in
+  the triage below. Only blocking findings fail a round, and only they go
+  back to the member while it fails, in a PR comment holding those, then
+  each downgraded or dropped finding with its reason. Minor findings from any round never
   hold the merge: they go to one follow-up task per PR, or, when the
   member has a next PR in the same card's stack, into that PR's scope.
   With `new_cards` off, list the follow-up minors in a question to the
@@ -1395,8 +1415,24 @@ What differs from the shepherd:
   earlier rounds' minors and
   nits, so a failed round's live only in its file. Your handoff records
   each PR whose minors and nits are gathered, so a restarted lead doesn't
-  refile them. When a round fails,
-  number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)
+  refile them.
+
+  Triage each finding before it leaves the review file: sort it into
+  blocking, follow-up, nit or drop against the bar above, before forwarding
+  a failing round's blocking findings, and at the gathering for minors and
+  nits. A drop is a finding that is wrong, a duplicate, already fixed on the
+  head, or already covered by an open card, and its reason names that
+  ground, plus the card if covered. Every re-sort and every drop carries a
+  one-line reason. In rounds after the first, a raise must be an unfixed
+  earlier blocker or a new correctness or safety bug in the fix diff. A
+  round whose blocking findings are all downgraded or dropped passes. There
+  is no fix-now bucket: minors go to the follow-up as above. The blocking
+  comment lists what goes back, then each downgraded or dropped finding with
+  its reason. The one gathered nit comment lists each minor's follow-up,
+  each nit and each drop with its reason; there is no separate triage
+  comment. The human reverses a triage call by telling the shepherd.
+
+  When a round fails, number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)
   in `review-<round>-blocking.md`, and the `loopherd tell` says: fix each, or
   reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the
   finding is wrong: the code doesn't fail as its scenario says, or (b) it
