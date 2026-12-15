@@ -830,10 +830,10 @@ fn unless_self_restart_is_set_off_the_shepherd_arms_its_own_restart_and_warns_th
     );
     for part in [
         "Self-restart is on unless `config.toml` sets `[shepherd] self_restart = false`",
-        "first run `loopherd restart --self` in this turn",
-        "you restart yourself in this pane in the minutes its output names (`[shepherd] self_restart_quiet`, 1 to 25, default 5), and any prompt here stops that",
+        "your Stop hook arms the restart when this turn ends, with no command from you",
+        "you restart yourself in this pane once this turn ends, after the minutes `[shepherd] self_restart_quiet` sets (1 to 25, default 5), and any prompt here stops that",
         "A sleep or other pause of over 30 seconds in the waiter's checks restarts those minutes, so a long window may run past the 30-minute give-up",
-        "When it refuses, give the human its reason",
+        "When it refuses, its reason shows on your pane's label",
         "`self_restart` notification",
         "ask whether to re-arm",
     ] {

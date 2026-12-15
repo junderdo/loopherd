@@ -2214,6 +2214,7 @@ fn c() {}
         ("main.rs", "run_revive"),
         // Restart claims, liveness locks kept on this host.
         ("main.rs", "arm_shepherd"),
+        ("main.rs", "arm_shepherd_at_stop"),
         ("main.rs", "run_restart_wait"),
         ("main.rs", "run_prompt_hook"),
         // Which sessions were asked to hand off, noted on this host.
