@@ -1108,7 +1108,6 @@ fn main() -> ExitCode {
 fn lead_only(command: &Command) -> Option<&'static str> {
     match command {
         Command::Lead(_) => Some("lead"),
-        Command::Broker { .. } => Some("broker"),
         Command::BrokerRestart { .. } => Some("broker-restart"),
         Command::RestartWait { .. } => Some("restart-wait"),
         Command::Restart { own: true, .. } => Some("restart --self"),

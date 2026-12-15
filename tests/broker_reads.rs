@@ -1,33 +1,39 @@
 //! A lead's `status` and `read` through its broker, and the shepherd's `read`,
 //! with a stub `herdr` on PATH that logs each call. The lead's own PATH has
-//! no `herdr`, so only its broker can reach one.
-
-#![cfg(unix)]
+//! no `herdr`, so only its broker can reach one. Also the broker's own
+//! lifetime: one per lead, and none past its leash.
 
 mod brokers;
 mod fakes;
 
-use brokers::Broker;
-use fakes::executable;
+use brokers::{Broker, LEASH_ENV};
+use fakes::{executable, own_start, path_with, sh_path};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 const SOCKET: &str = "/run/herdr-test.sock";
 
 struct World {
     root: tempfile::TempDir,
-    _broker: Broker,
+    broker: Broker,
 }
 
 impl World {
     /// lead-k leads herd k from w1:p1 with lh-1 in w1:p2; lh-9 works in herd g.
     fn new() -> World {
-        World::with_herdr_on(Started::Path)
+        World::with_herdr_on(Started::Path, None)
     }
 
-    /// As [`World::new`], with the stub herdr's dir on the broker's PATH where `on` says.
-    fn with_herdr_on(on: Started) -> World {
+    /// As [`World::new`], with the broker leashed to `pid`, not this test.
+    fn leashed_to(pid: u32) -> World {
+        World::with_herdr_on(Started::Path, Some(pid))
+    }
+
+    /// As [`World::new`], with the stub herdr's dir on the broker's PATH where
+    /// `on` says, and the broker leashed to `leash` if given.
+    fn with_herdr_on(on: Started, leash: Option<u32>) -> World {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state/loopherd");
         fs::create_dir_all(&state).unwrap();
@@ -67,11 +73,14 @@ impl World {
                 "#!/bin/sh\necho \"$@\" >> {}\ncase \"$1 $2\" in\n\
                  'agent list') echo '{{\"result\": {{\"agents\": [{}]}}}}' ;;\n\
                  'agent read') printf 'one\\ntwo\\n' ;;\nesac\n",
-                root.path().join("calls").display(),
+                sh_path(&root.path().join("calls")),
                 agents.join(", ")
             ),
         );
         let mut loopherd = Command::new(env!("CARGO_BIN_EXE_loopherd"));
+        if let Some(pid) = leash {
+            loopherd.env(LEASH_ENV, pid.to_string());
+        }
         let config = root.path().join("config");
         let broker = match on {
             Started::Path => {
@@ -80,14 +89,12 @@ impl World {
             }
             Started::RecordedPath => {
                 set_env(&mut loopherd, root.path(), None);
-                let recorded = format!("{}:/usr/bin:/bin", bin.display());
-                Broker::start_with_path(loopherd, &config, "lead-k", "k", &recorded)
+                let recorded = path_with([&bin]);
+                let recorded = recorded.to_str().unwrap();
+                Broker::start_with_path(loopherd, &config, "lead-k", "k", recorded)
             }
         };
-        World {
-            root,
-            _broker: broker,
-        }
+        World { root, broker }
     }
 
     /// Runs loopherd with `args` in `pane`, or outside any pane, where only the
@@ -122,13 +129,10 @@ enum Started {
 }
 
 fn set_env(cmd: &mut Command, root: &Path, herdr_bin: Option<&PathBuf>) {
-    let first = herdr_bin
-        .map(|bin| format!("{}:", bin.display()))
-        .unwrap_or_default();
     cmd.env("XDG_STATE_HOME", root.join("state"))
         .env("LOOPHERD_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("claude"))
-        .env("PATH", format!("{first}/usr/bin:/bin"))
+        .env("PATH", path_with(herdr_bin))
         .env("HERDR_SOCKET_PATH", SOCKET)
         .env_remove("CLAUDE_PID");
 }
@@ -173,7 +177,7 @@ fn a_leads_read_goes_through_its_broker_for_its_own_herds_workers_alone() {
 
 #[test]
 fn a_leads_broker_runs_herdr_from_its_recorded_path_not_the_one_it_started_with() {
-    let world = World::with_herdr_on(Started::RecordedPath);
+    let world = World::with_herdr_on(Started::RecordedPath, None);
 
     let read = world.run(Some("w1:p1"), &["read", "lh-1"]);
 
@@ -215,6 +219,7 @@ fn read_refuses_more_lines_than_its_cap() {
     assert_eq!(world.calls(), "");
 }
 
+#[cfg(unix)]
 #[test]
 fn status_in_a_sandbox_whose_pane_holds_no_lead_is_refused_before_herdr() {
     use std::os::unix::fs::PermissionsExt;
@@ -251,9 +256,7 @@ fn status_in_a_sandbox_whose_pane_holds_no_lead_is_refused_before_herdr() {
 /// Records the test process as the shepherd's Claude in w1:p1, lead-k's pane
 /// id, and runs loopherd there as the shepherd with `args`.
 fn run_as_shepherd_in_lead_ks_pane(world: &World, args: &[&str]) -> Output {
-    let stat = fs::read_to_string("/proc/self/stat").unwrap();
-    let (_, fields) = stat.rsplit_once(')').unwrap();
-    let start: u64 = fields.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let start = own_start();
     let pid = std::process::id();
     let record = format!(
         r#"{{"pane": "w1:p1", "socket": "{SOCKET}", "process": {{"pid": {pid}, "start": {start}}},
@@ -292,4 +295,55 @@ fn the_shepherds_read_runs_directly_in_a_pane_whose_id_a_lead_once_had() {
         world.calls(),
         "agent list\nagent read w1:p3 --source recent-unwrapped --lines 5 --format text\n"
     );
+}
+
+#[test]
+fn a_second_broker_for_a_served_lead_stands_down() {
+    let world = World::new();
+
+    let second = world.run(None, &["broker", "lead-k"]);
+
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&second.stderr),
+        "loopherd broker: a broker already serves lead-k\n"
+    );
+    let read = world.run(Some("w1:p1"), &["read", "lh-1"]);
+    assert_eq!(stdout(&read), "one\ntwo\n");
+}
+
+#[test]
+fn a_broker_exits_once_the_process_it_is_leashed_to_is_killed() {
+    let mut leash = idle_process();
+    let mut world = World::leashed_to(leash.id());
+    let read = world.run(Some("w1:p1"), &["read", "lh-1"]);
+    assert_eq!(stdout(&read), "one\ntwo\n");
+
+    leash.kill().unwrap();
+    leash.wait().unwrap();
+
+    assert!(world.broker.wait_exited(Duration::from_secs(5)));
+}
+
+/// A process that runs until killed and starts nothing that could outlive it.
+#[cfg(unix)]
+fn idle_process() -> std::process::Child {
+    Command::new("sleep")
+        .arg("600")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// This test binary, started suspended, so it runs nothing until killed.
+#[cfg(windows)]
+fn idle_process() -> std::process::Child {
+    use std::os::windows::process::CommandExt;
+    Command::new(std::env::current_exe().unwrap())
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
 }

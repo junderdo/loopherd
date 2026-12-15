@@ -902,7 +902,6 @@ pub fn leash() -> Option<u32> {
 }
 
 /// Requests bigger than this are refused unread.
-#[cfg(unix)]
 const MAX_REQUEST: u64 = 1 << 20;
 /// A reply nobody read by now belongs to a client that gave up.
 const REPLY_KEPT: Duration = Duration::from_secs(600);
@@ -1839,28 +1838,273 @@ impl Broker<'_> {
 #[cfg(unix)]
 struct Dir(OwnedFd);
 
+/// On Windows each part opens relative to the last with `FILE_OPEN_REPARSE_POINT`,
+/// and a reparse point is refused, so a junction never points the broker elsewhere.
 #[cfg(windows)]
-struct Dir;
+struct Dir(std::fs::File);
 
 #[cfg(windows)]
 impl Dir {
-    fn open(_: &Path, _: &[&str]) -> std::io::Result<Dir> {
-        Err(crate::platform::unsupported("a broker's request folder"))
+    /// Opens `root`/`parts`…, creating missing parts; `root` is trusted.
+    fn open(root: &Path, parts: &[&str]) -> std::io::Result<Dir> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_OPEN_IF};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
+        };
+        let mut dir = Dir(OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(root)?);
+        for part in parts {
+            let access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+            let opened =
+                windows_dir::open_at(&dir.0, part, access, FILE_OPEN_IF, FILE_DIRECTORY_FILE)?;
+            if windows_dir::is_reparse_point(&opened)? {
+                return Err(std::io::Error::other(format!("{part} is a reparse point")));
+            }
+            dir = Dir(opened);
+        }
+        Ok(dir)
     }
 
+    /// Entries ready to answer, oldest name first; dotfiles are still being written.
     fn names(&self) -> Vec<String> {
-        vec![]
+        let mut names: Vec<String> = windows_dir::list(&self.0)
+            .into_iter()
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        names.sort();
+        names
     }
 
-    fn read_request(&self, _: &str) -> Result<Op> {
-        Err(crate::platform::unsupported("a broker's request folder").into())
+    /// Request `name`, refusing anything but a small regular file of one known op.
+    fn read_request(&self, name: &str) -> Result<Op> {
+        use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_OPEN};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_READ_DATA};
+        let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
+        let file = windows_dir::open_at(&self.0, name, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE)
+            .map_err(|_| anyhow!("not a request: not a plain file"))?;
+        let meta = file.metadata().context("not a request")?;
+        // A hard link would hand the broker a file the lead can't read itself.
+        let links = crate::platform::file_id(&file)
+            .context("not a request")?
+            .links;
+        if windows_dir::is_reparse_point(&file)? || !meta.is_file() || links > 1 {
+            bail!("not a request: not a plain file");
+        }
+        if meta.len() > MAX_REQUEST {
+            bail!("not a request: over {MAX_REQUEST} bytes");
+        }
+        let mut text = vec![];
+        file.take(MAX_REQUEST + 1).read_to_end(&mut text)?;
+        let request: Request = serde_json::from_slice(&text).context(MALFORMED)?;
+        Ok(request.op)
     }
 
-    fn has(&self, _: &str) -> bool {
-        false
+    /// Whether entry `name` is still there, reparse point or not.
+    fn has(&self, name: &str) -> bool {
+        use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        windows_dir::open_at(&self.0, name, FILE_READ_ATTRIBUTES, FILE_OPEN, 0).is_ok()
     }
 
-    fn remove(&self, _: &str) {}
+    /// Removes entry `name` itself, never a reparse point's target; a folder only when empty.
+    fn remove(&self, name: &str) {
+        let _ = windows_dir::remove_at(&self.0, name);
+    }
+}
+
+/// Opening, listing and removing entries relative to an open folder, as
+/// `openat`, `readdir` and `unlinkat` do on Unix.
+#[cfg(windows)]
+mod windows_dir {
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_COMPLETE_IF_OPLOCKED, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS,
+        NtCreateFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, OBJ_CASE_INSENSITIVE,
+        RtlNtStatusToDosError, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+        FILE_FULL_DIR_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
+        FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
+        SetFileInformationByHandle,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    /// Opens entry `name` of `dir` itself, never through a reparse point.
+    pub fn open_at(
+        dir: &File,
+        name: &str,
+        access: FILE_ACCESS_RIGHTS,
+        disposition: NTCREATEFILE_CREATE_DISPOSITION,
+        options: NTCREATEFILE_CREATE_OPTIONS,
+    ) -> io::Result<File> {
+        // A separator or dot name would reach past the entry, as openat never does.
+        if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/']) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        let bytes = u16::try_from(wide.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let object_name = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: wide.as_ptr().cast_mut(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: dir.as_raw_handle(),
+            ObjectName: &object_name,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            ..Default::default()
+        };
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: plain data, valid all zeroes.
+        let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        // SAFETY: every pointer is to a local that outlives the call, and `dir` keeps its handle open.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access | SYNCHRONIZE,
+                &attributes,
+                &mut status_block,
+                std::ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                disposition,
+                // An oplock the lead holds must not stall the broker's loop, as O_NONBLOCK keeps a lease from doing on Unix.
+                options
+                    | FILE_OPEN_REPARSE_POINT
+                    | FILE_SYNCHRONOUS_IO_NONALERT
+                    | FILE_COMPLETE_IF_OPLOCKED,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            // SAFETY: takes no pointers.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        // SAFETY: NtCreateFile just returned this handle, owned by nothing else.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    pub fn is_reparse_point(file: &File) -> io::Result<bool> {
+        Ok(file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+
+    /// The names in `dir`, from the start; a name that isn't UTF-8 is left out.
+    pub fn list(dir: &File) -> Vec<String> {
+        let mut names = vec![];
+        // u64s, so each entry lands aligned as FILE_FULL_DIR_INFO needs.
+        let mut buf = vec![0u64; 8192];
+        let mut class = FileFullDirectoryRestartInfo;
+        loop {
+            // SAFETY: `buf` is writable for its whole length, and `dir` keeps its handle open.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    dir.as_raw_handle(),
+                    class,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * 8) as u32,
+                )
+            };
+            if ok == 0 {
+                return names;
+            }
+            class = FileFullDirectoryInfo;
+            let mut offset = 0usize;
+            loop {
+                // SAFETY: the call wrote a chain of entries into `buf`, each at an
+                // aligned offset its predecessor's NextEntryOffset gives.
+                let start = unsafe { buf.as_ptr().cast::<u8>().add(offset) };
+                // SAFETY: as above.
+                let entry = unsafe { &*start.cast::<FILE_FULL_DIR_INFO>() };
+                // SAFETY: FileNameLength bytes of UTF-16 follow FileName's start,
+                // reached from the buffer, which they lie within.
+                let name = unsafe {
+                    std::slice::from_raw_parts(
+                        start
+                            .add(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName))
+                            .cast::<u16>(),
+                        entry.FileNameLength as usize / 2,
+                    )
+                };
+                if let Ok(name) = String::from_utf16(name)
+                    && name != "."
+                    && name != ".."
+                {
+                    names.push(name);
+                }
+                if entry.NextEntryOffset == 0 {
+                    break;
+                }
+                offset += entry.NextEntryOffset as usize;
+            }
+        }
+    }
+
+    /// Removes entry `name` of `dir` by handle; a folder that isn't empty stays.
+    pub fn remove_at(dir: &File, name: &str) -> io::Result<()> {
+        let entry = open_at(dir, name, DELETE | FILE_READ_ATTRIBUTES, FILE_OPEN, 0)?;
+        let posix = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        };
+        // SAFETY: `posix` is the struct this class takes, sized to match, and `entry` is open.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                entry.as_raw_handle(),
+                FileDispositionInfoEx,
+                (&raw const posix).cast(),
+                std::mem::size_of_val(&posix) as u32,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        // Older Windows and file systems without POSIX deletes refuse the class itself.
+        let unsupported = [
+            ERROR_INVALID_FUNCTION,
+            ERROR_INVALID_PARAMETER,
+            ERROR_NOT_SUPPORTED,
+        ]
+        .map(|code| Some(code as i32))
+        .contains(&e.raw_os_error());
+        if !unsupported {
+            return Err(e);
+        }
+        let plain = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: as above, with the older class's struct.
+        if unsafe {
+            SetFileInformationByHandle(
+                entry.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const plain).cast(),
+                std::mem::size_of_val(&plain) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -2221,7 +2465,6 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// a broker already serves `lead`, and waits until it serves. Fails, naming
 /// the holder, when the lock stays held with nothing recorded in it.
 pub fn start(paths: &Paths, lead: &str) -> Result<bool> {
-    crate::platform::refuse_lead_on_windows("a lead's broker")?;
     let exe = runnable_exe().with_context(|| {
         format!("{lead}'s broker can't start; run loopherd revive --name {lead} to try again")
     })?;
@@ -2394,22 +2637,64 @@ fn spawn(paths: &Paths, lead: &str, exe: &Path) -> Result<Started> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: setsid is async-signal-safe. A session of its own outlives the
-    // shell that started it.
-    #[cfg(unix)]
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut command, || match libc::setsid() {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
-        });
-    }
-    let child = command.spawn().with_context(|| {
+    let child = spawn_detached(&mut command).with_context(|| {
         format!(
             "start {} broker {lead}; run loopherd broker-restart {lead} to try again",
             exe.display()
         )
     })?;
     serving_once_started(paths, lead, child)
+}
+
+/// Starts `command` in a session of its own, which outlives the shell that started it.
+#[cfg(unix)]
+fn spawn_detached(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, || match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    command.spawn()
+}
+
+/// Starts `command` without a console, in a process group of its own, and out
+/// of this process's job where the job lets it break away.
+#[cfg(windows)]
+fn spawn_detached(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+    };
+    // An inherited handle stays inheritable, so a piping caller of this process
+    // would wait on its output until the broker exits; std re-duplicates stdio per child.
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: GetStdHandle takes no pointers, and a std handle stays open while this process runs.
+        unsafe {
+            let handle = GetStdHandle(id);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+    let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    match command
+        .creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+    {
+        // A job without JOB_OBJECT_LIMIT_BREAKAWAY_OK refuses the breakaway itself.
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            command.creation_flags(detached).spawn()
+        }
+        spawned => spawned,
+    }
 }
 
 /// Waits until `child`, started as `lead`'s broker, or another broker serves.
@@ -2857,8 +3142,8 @@ fn not_a_broker(recorded: Option<u32>, lead: &str) -> String {
 }
 
 #[cfg(windows)]
-fn alive(_: u32) -> bool {
-    false
+fn alive(pid: u32) -> bool {
+    process::ProcFs.start(pid).is_some()
 }
 
 #[cfg(unix)]
@@ -3348,23 +3633,32 @@ fn files(dir: &Path, suffix: &str) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-#[cfg(windows)]
-fn read_small<T: serde::de::DeserializeOwned>(_: &Path) -> Option<T> {
-    None
-}
-
 /// A plain file of at most [`MAX_REQUEST`] bytes, parsed. Checked once open,
 /// as the lead can swap in a link, a fifo or a growing file between steps.
-#[cfg(unix)]
 fn read_small<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
+    #[cfg(unix)]
+    let file = std::os::unix::fs::OpenOptionsExt::custom_flags(
+        OpenOptions::new().read(true),
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    )
+    .open(path)
+    .ok()?;
+    #[cfg(unix)]
+    let links = file.metadata().ok()?.nlink();
+    #[cfg(windows)]
+    let file = std::os::windows::fs::OpenOptionsExt::custom_flags(
+        OpenOptions::new().read(true),
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+    .open(path)
+    .ok()?;
+    #[cfg(windows)]
+    let links = match windows_dir::is_reparse_point(&file).ok()? {
+        true => return None,
+        false => crate::platform::file_id(&file).ok()?.links,
+    };
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.nlink() > 1 || meta.len() > MAX_REQUEST {
+    if !meta.is_file() || links > 1 || meta.len() > MAX_REQUEST {
         return None;
     }
     let mut text = vec![];
@@ -9219,5 +9513,166 @@ mod tests {
         let world = World::new();
 
         assert_eq!(gates(&world.paths, "nobody"), []);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    const TELL: &str = r#"{"op":{"tell":{"name":"lh-1","text":"hi"}}}"#;
+
+    #[test]
+    fn a_junction_on_the_way_to_the_requests_folder_is_never_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::create_dir(root.path().join("broker")).unwrap();
+        crate::platform::link_dir(&victim, &root.path().join("broker/lead-h")).unwrap();
+
+        let through = Dir::open(root.path(), &["broker", "lead-h", "requests"]);
+        let onto = Dir::open(root.path(), &["broker", "lead-h"]);
+
+        assert!(through.is_err());
+        assert!(onto.is_err());
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_junction_and_a_hard_link_are_refused_and_removed_without_their_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let requests = Dir::open(root.path(), &["broker", "lead-h", "requests"]).unwrap();
+        let folder = root.path().join("broker/lead-h/requests");
+        let secret = root.path().join("secret");
+        std::fs::write(&secret, TELL).unwrap();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("kept.json"), TELL).unwrap();
+        std::fs::hard_link(&secret, folder.join("hard.json")).unwrap();
+        crate::platform::link_dir(&victim, &folder.join("junction.json")).unwrap();
+        std::fs::write(folder.join("plain.json"), TELL).unwrap();
+
+        let refusal = |name| format!("{:#}", requests.read_request(name).unwrap_err());
+
+        assert_eq!(refusal("hard.json"), "not a request: not a plain file");
+        assert_eq!(refusal("junction.json"), "not a request: not a plain file");
+        assert!(requests.read_request("plain.json").is_ok());
+        assert_eq!(
+            requests.names(),
+            ["hard.json", "junction.json", "plain.json"]
+        );
+        for name in requests.names() {
+            requests.remove(&name);
+            assert!(!requests.has(&name), "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), TELL);
+        assert_eq!(
+            std::fs::read_to_string(victim.join("kept.json")).unwrap(),
+            TELL
+        );
+    }
+
+    #[test]
+    fn a_folder_entry_is_removed_only_when_empty() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("full")).unwrap();
+        std::fs::write(root.path().join("full/kept"), "").unwrap();
+        std::fs::create_dir(root.path().join("empty")).unwrap();
+        let dir = Dir::open(root.path(), &[]).unwrap();
+
+        dir.remove("full");
+        dir.remove("empty");
+
+        assert!(root.path().join("full/kept").is_file());
+        assert!(!root.path().join("empty").exists());
+    }
+
+    const IN_A_JOB: &str = "LOOPHERD_TEST_IN_A_JOB_WITHOUT_BREAKAWAY";
+
+    #[test]
+    fn a_job_that_refuses_breakaway_still_lets_a_detached_start_through() {
+        let mut inner = std::process::Command::new(std::env::current_exe().unwrap());
+        inner
+            .args([
+                "--exact",
+                "broker::windows_tests::detached_start_inside_the_job",
+                "--nocapture",
+            ])
+            .env(IN_A_JOB, "1");
+
+        let out = crate::shell::run_tree_within(&mut inner, Duration::from_secs(60))
+            .unwrap()
+            .expect("the inner test finished");
+
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+    }
+
+    const PIPED: &str = "LOOPHERD_TEST_STARTED_WITH_A_PIPE";
+
+    #[test]
+    fn a_detached_start_leaves_its_starters_output_pipe_to_close() {
+        let started = Instant::now();
+
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "broker::windows_tests::detached_start_of_a_long_child",
+                "--nocapture",
+            ])
+            .env(PIPED, "1")
+            .output()
+            .unwrap();
+
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("1 passed"), "{said}");
+        if let Some(pid) = said.lines().find_map(|l| l.strip_prefix("child pid ")) {
+            let _ = process::terminate(pid.trim().parse().unwrap());
+        }
+        assert!(started.elapsed() < Duration::from_secs(15), "{said}");
+    }
+
+    /// Run by the test above with its stdout piped; elsewhere it has nothing to check.
+    #[test]
+    fn detached_start_of_a_long_child() {
+        if std::env::var_os(PIPED).is_none() {
+            return;
+        }
+        let mut ping = std::process::Command::new("ping.exe");
+        ping.args(["-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+
+        #[allow(clippy::zombie_processes)] // Left running on purpose; Windows keeps no zombies.
+        let child = spawn_detached(&mut ping).unwrap();
+
+        println!("child pid {}", child.id());
+    }
+
+    /// Runs inside the job the test above starts it in; elsewhere it has nothing to check.
+    #[test]
+    fn detached_start_inside_the_job() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+        if std::env::var_os(IN_A_JOB).is_none() {
+            return;
+        }
+        let exit = || {
+            let mut command = std::process::Command::new("cmd.exe");
+            command.args(["/c", "exit", "0"]);
+            command
+        };
+        let breakaway = exit().creation_flags(CREATE_BREAKAWAY_FROM_JOB).spawn();
+        assert_eq!(
+            breakaway.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let status = spawn_detached(&mut exit()).unwrap().wait().unwrap();
+
+        assert!(status.success());
     }
 }
