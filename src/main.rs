@@ -3440,9 +3440,9 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
         }),
     };
     let repo = match &args.repo {
-        Some(repo) => repo
-            .canonicalize()
-            .with_context(|| format!("repo: {}", repo.display()))?,
+        Some(repo) => {
+            dunce::canonicalize(repo).with_context(|| format!("repo: {}", repo.display()))?
+        }
         None => repo_root(&std::env::current_dir().context("repo: current directory")?)
             .context("repo")?,
     };
