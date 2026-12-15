@@ -204,7 +204,7 @@ fn place_link(real: &Path, link: &Path, state: Link) -> Result<bool> {
     let (from, to) = (canonical(link)?, canonical(&real.join(NAME))?);
     let target = relative(&from, &to);
     let placed = match state {
-        Link::OldCopy => replace_old_copy(&target, &at, exchange),
+        Link::OldCopy => replace_old_copy(&target, &at, exchange, |from, to| fs::rename(from, to)),
         _ => crate::platform::link_dir(&target, &at)
             .with_context(|| format!("link {}", at.display())),
     };
@@ -222,6 +222,7 @@ fn replace_old_copy(
     target: &Path,
     at: &Path,
     exchange: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<()> {
     let tmp = at.with_file_name(format!(".{NAME}.{}.tmp", unique()));
     crate::platform::link_dir(target, &tmp).with_context(|| format!("link {}", tmp.display()))?;
@@ -233,7 +234,7 @@ fn replace_old_copy(
         return Ok(());
     }
     let aside = at.with_file_name(format!(".{NAME}.{}.old", unique()));
-    let swapped = swap_by_renames(&tmp, at, &aside, |from, to| fs::rename(from, to));
+    let swapped = swap_by_renames(&tmp, at, &aside, rename);
     let _ = crate::platform::remove_dir_link(&tmp);
     swapped?;
     remove_old_copy(&aside);
@@ -300,8 +301,8 @@ fn remove_old_copy(dir: &Path) {
     let _ = fs::remove_dir(dir);
 }
 
-/// Removes what a crashed `replace_old_copy` left in `link`: its temp links,
-/// and old copies, under either name, holding at most loopherd's SKILL.md.
+/// Removes what a crashed `replace_old_copy` left in `link`: symlinks and old
+/// copies, under either name, the copies holding at most loopherd's SKILL.md.
 /// Call it under the lock.
 fn sweep_leftovers(link: &Path) {
     let Ok(entries) = fs::read_dir(link) else {
@@ -319,7 +320,7 @@ fn sweep_leftovers(link: &Path) {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if rest.ends_with(".tmp") && meta.is_symlink() {
+        if (rest.ends_with(".tmp") || rest.ends_with(".old")) && meta.is_symlink() {
             let _ = crate::platform::remove_dir_link(&path);
         } else if (rest.ends_with(".old") || rest.ends_with(".tmp")) && meta.is_dir() {
             if holds_only_our_skill(&path) {
@@ -1353,7 +1354,13 @@ pub(crate) mod tests {
             fs::write(at.join("SKILL.md"), "---\nname: loopherd\n---\nold\n").unwrap();
             let refuse = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(errno));
 
-            replace_old_copy(Path::new("target"), &at, refuse).unwrap();
+            replace_old_copy(
+                Path::new("target"),
+                &at,
+                refuse,
+                |from: &Path, to: &Path| fs::rename(from, to),
+            )
+            .unwrap();
 
             assert_eq!(fs::read_link(&at).unwrap(), Path::new("target"), "{errno}");
             let names: Vec<_> = fs::read_dir(dir.path())
@@ -1379,7 +1386,13 @@ pub(crate) mod tests {
             Err(std::io::Error::from_raw_os_error(libc::EIO))
         };
 
-        replace_old_copy(Path::new("real"), &at, swap_then_fail).unwrap();
+        replace_old_copy(
+            Path::new("real"),
+            &at,
+            swap_then_fail,
+            |from: &Path, to: &Path| fs::rename(from, to),
+        )
+        .unwrap();
 
         assert_eq!(fs::read_to_string(real.join("SKILL.md")).unwrap(), "real");
         assert_eq!(fs::read_link(&at).unwrap(), Path::new("real"));
@@ -1389,6 +1402,56 @@ pub(crate) mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["loopherd", "real"]);
+    }
+
+    #[test]
+    fn a_failed_exchange_and_link_rename_keeps_the_old_copy_and_drops_the_temp_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("loopherd");
+        fs::create_dir(&at).unwrap();
+        fs::write(at.join("SKILL.md"), "---\nname: loopherd\n---\nold\n").unwrap();
+        let refuse = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        let rename = |from: &Path, to: &Path| match from.extension() == Some("tmp".as_ref()) {
+            true => Err(std::io::Error::other("refused")),
+            false => fs::rename(from, to),
+        };
+
+        let err = replace_old_copy(Path::new("target"), &at, refuse, rename).unwrap_err();
+
+        let err = format!("{err:#}");
+        assert!(err.contains(&format!("link {}", at.display())), "{err}");
+        assert_eq!(
+            fs::read_to_string(at.join("SKILL.md")).unwrap(),
+            "---\nname: loopherd\n---\nold\n"
+        );
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["loopherd"]);
+    }
+
+    #[test]
+    fn install_sweeps_a_leftover_old_symlink_without_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join(".claude/skills");
+        let mine = dir.path().join("mine");
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("SKILL.md"), "---\nname: loopherd\n---\nmine\n").unwrap();
+        fs::create_dir_all(&link).unwrap();
+        std::os::unix::fs::symlink(&mine, link.join(".loopherd.123-1.old")).unwrap();
+
+        install(&linked(dir.path())).unwrap();
+
+        let names: Vec<_> = fs::read_dir(&link)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["loopherd"]);
+        assert_eq!(
+            fs::read_to_string(mine.join("SKILL.md")).unwrap(),
+            "---\nname: loopherd\n---\nmine\n"
+        );
     }
 
     #[test]
