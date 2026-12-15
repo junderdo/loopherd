@@ -36,7 +36,8 @@ supported with migrations.
      what `scripts/install` does,
    - `loopherd-x86_64-pc-windows-msvc.zip`: `loopherd.exe` with the same
      scripts and `agents/`, and `herdr-plugin-windows/herdr-plugin.toml` in
-     place of `herdr-plugin/`, for `install.ps1`,
+     place of `herdr-plugin/`, for `install.ps1`, packed by
+     `scripts/package-windows.ps1`, which PR CI's Windows tests also run,
    - `SHA256SUMS`,
    - `install.sh`, stamped with the tag so it installs that release.
 
