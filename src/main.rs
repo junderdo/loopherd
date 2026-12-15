@@ -1991,21 +1991,81 @@ fn arm_shepherd(
     place: &shepherd_resume::Place,
 ) -> Result<shepherd_restart::Armed> {
     let config = Paths::from_env()?.config_dir().join("config.toml");
-    let switches = shepherd_restart::Switches {
-        enabled: config::self_restart(&config)?,
-        prompt_hook: install_hook::prompt_hook_installed(&install_hook::default_settings()?)?,
-        quiet: Duration::from_secs(config::self_restart_quiet(&config)? * 60),
-    };
+    let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
     let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
-    shepherd_restart::arm(
+    let armed = shepherd_restart::arm(
         authority.local_paths().state,
         authority.shepherd(),
         place,
         &switches,
         &mut watch::RealClock::start(),
         &mut notify,
+    )?;
+    label_shepherd(authority, place, &armed_label(&switches));
+    Ok(armed)
+}
+
+/// Arms the shepherd's self-restart on its first stop after its handoff, and
+/// labels its pane with the outcome. Starts the waiter when it arms.
+fn arm_shepherd_at_stop(
+    authority: &EmbeddedAuthority,
+    place: &shepherd_resume::Place,
+) -> Result<()> {
+    let config = Paths::from_env()?.config_dir().join("config.toml");
+    let switches = shepherd_switches(&config)?;
+    let mailboxes = authority.mailboxes();
+    let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
+    let outcome = shepherd_restart::arm_at_stop(
+        authority.local_paths().state,
+        authority.shepherd(),
+        place,
+        &switches,
+        &mut watch::RealClock::start(),
+        &mut notify,
+    )?;
+    match outcome {
+        shepherd_restart::AtStop::Nothing => {}
+        shepherd_restart::AtStop::Off => label_shepherd(
+            authority,
+            place,
+            "shepherd: handoff written; /clear and send go to resume",
+        ),
+        shepherd_restart::AtStop::Refused(why) => label_shepherd(
+            authority,
+            place,
+            &format!("shepherd: self-restart refused: {why}; /clear and send go"),
+        ),
+        shepherd_restart::AtStop::Armed(armed) => {
+            label_shepherd(authority, place, &armed_label(&switches));
+            spawn_waiter(context::SHEPHERD, armed.waiter)?;
+        }
+    }
+    Ok(())
+}
+
+fn shepherd_switches(config: &Path) -> Result<shepherd_restart::Switches> {
+    Ok(shepherd_restart::Switches {
+        enabled: config::self_restart(config)?,
+        prompt_hook: install_hook::prompt_hook_installed(&install_hook::default_settings()?)?,
+        quiet: Duration::from_secs(config::self_restart_quiet(config)? * 60),
+    })
+}
+
+fn armed_label(switches: &shepherd_restart::Switches) -> String {
+    format!(
+        "shepherd: self-restart in {} min; any prompt here stops it",
+        switches.quiet.as_secs() / 60
     )
+}
+
+/// A failed label only warns: the restart is armed either way.
+fn label_shepherd(authority: &EmbeddedAuthority, place: &shepherd_resume::Place, label: &str) {
+    if let Err(e) =
+        pane_label::label_until_prompted(&CliHerdr, authority.mailboxes(), &place.pane, label)
+    {
+        eprintln!("loopherd: warning: label the shepherd's pane: {e:#}");
+    }
 }
 
 #[cfg(windows)]
@@ -2637,11 +2697,16 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let local = authority.local_paths().state.to_path_buf();
     let state = local.clone();
     let handoffs = authority.clone();
-    if let Some(place) = shepherd_here(authority.shepherd(), Some(pane.id))
-        && let Err(e) =
+    if let Some(place) = shepherd_here(authority.shepherd(), Some(pane.id)) {
+        // Armed before the stop is recorded: the waiter takes only a stop at or after its arming.
+        if let Err(e) = arm_shepherd_at_stop(&authority, &place) {
+            eprintln!("loopherd stop-hook: warning: arm the shepherd's self-restart: {e:#}");
+        }
+        if let Err(e) =
             stop_hook::shepherd_stopped(authority.shepherd(), &place, &input, SystemTime::now())
-    {
-        eprintln!("loopherd stop-hook: warning: record the shepherd's stop: {e:#}");
+        {
+            eprintln!("loopherd stop-hook: warning: record the shepherd's stop: {e:#}");
+        }
     }
     let handoff = |member: &ledger::AgentRecord| {
         let limit = |model: Option<&str>| {
@@ -2881,7 +2946,9 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     ) {
         eprintln!("loopherd prompt-hook: warning: answer the lead's wait: {e:#}");
     }
-    pane_label::prompted(&CliHerdr, authority.mailboxes(), &pane, &input)?;
+    if let Err(e) = pane_label::prompted(&CliHerdr, authority.mailboxes(), &pane, &input) {
+        eprintln!("loopherd prompt-hook: warning: clear the pane's label: {e:#}");
+    }
     Ok(0)
 }
 
