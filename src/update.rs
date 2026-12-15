@@ -2,9 +2,9 @@
 //! `install.toml` (D122): a release runs the target release's own
 //! `install.sh`, or `install.ps1` on Windows; a source checkout fast-forwards and runs `scripts/install --update`.
 
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -425,7 +425,8 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
     let dir = tempfile::tempdir().context("make a temp dir for the installer")?;
     let script = dir.path().join(name);
     fetch.download(&format!("{base}/download/{tag}/{name}"), &script)?;
-    let status = Command::new(shell)
+    let mut command = Command::new(shell);
+    command
         .args(shell_args)
         // PowerShell 7's module path, inherited, hides cmdlets from Windows PowerShell 5.1.
         .env_remove("PSModulePath")
@@ -434,10 +435,35 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
         // An env var, not a flag: current installers refuse any argument.
         .env("LOOPHERD_UPDATE", "1")
         // For an older installer, which still plays the splash under LOOPHERD_UPDATE.
-        .env("LOOPHERD_NO_SPLASH", "1")
-        .status()
+        .env("LOOPHERD_NO_SPLASH", "1");
+    if cfg!(windows) {
+        command.stderr(Stdio::piped());
+    }
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("run the installer with {shell}"))?;
+    let said = child.stderr.take().map(tee_to_stderr).unwrap_or_default();
+    let status = child
+        .wait()
         .with_context(|| format!("run the installer with {shell}"))?;
     if !status.success() {
+        if refused_by_execution_policy(&said) {
+            let url = format!("{base}/download/{tag}");
+            let root = r"$env:LOCALAPPDATA\Programs\loopherd";
+            bail!(
+                "PowerShell refused to run install.ps1 for {tag}: an execution policy set by \
+                 Group Policy blocks this script, and -ExecutionPolicy Bypass can't override it.\n\
+                 Install {tag} one of two ways:\n\
+                 - the one-line install, which execution policy doesn't cover:\n    \
+                 $env:LOOPHERD_VERSION = '{tag}'; irm {url}/install.ps1 | iex\n\
+                 - by hand: download {url}/{WINDOWS_ZIP} and {url}/SHA256SUMS, check that \
+                 `Get-FileHash -Algorithm SHA256 {WINDOWS_ZIP}` matches its line in SHA256SUMS, \
+                 unpack it into {root}\\{tag}, run `cmd /c rmdir bin` then \
+                 `cmd /c mklink /J bin {tag}` in {root}, then `loopherd install-hook`. \
+                 This leaves the install record on the earlier release, so loopherd update \
+                 will offer {tag} again"
+            );
+        }
         // The installer may have recorded the tag before failing, so a plain update would call it current.
         bail!(
             "the installer for {tag} failed ({status}); fix what it said and reinstall with \
@@ -445,6 +471,31 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+const WINDOWS_ZIP: &str = "loopherd-x86_64-pc-windows-msvc.zip";
+
+/// Copies `from` to this process's stderr as it arrives, returning all of it.
+fn tee_to_stderr(mut from: impl Read) -> String {
+    let mut said = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let _ = std::io::stderr().write_all(&buf[..n]);
+                said.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&said).into_owned()
+}
+
+/// PowerShell's refusal names the help topic and error id in every language.
+fn refused_by_execution_policy(stderr: &str) -> bool {
+    stderr.contains("about_Execution_Policies") && stderr.contains("UnauthorizedAccess")
 }
 
 /// Whether the new binary's doctor names `herdr plugin update` as the fix.

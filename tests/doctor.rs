@@ -490,10 +490,16 @@ fn the_herdr_plugin_only_ever_warns() {
     for (plugins, line) in [
         (
             vec![],
-            "warning herdr plugin: loopherd's herdr plugin isn't installed, so its actions, \
-             popups and event hooks are unavailable; \
-             fix: herdr plugin install junderdo/loopherd/herdr-plugin\n"
-                .to_string(),
+            format!(
+                "warning herdr plugin: loopherd's herdr plugin isn't installed, so its actions, \
+                 popups and event hooks are unavailable; \
+                 fix: herdr plugin install junderdo/loopherd/{}\n",
+                if cfg!(windows) {
+                    "herdr-plugin-windows"
+                } else {
+                    "herdr-plugin"
+                }
+            ),
         ),
         (
             vec![plugin(false, VERSION, "github")],
