@@ -60,7 +60,7 @@ params = ["number", "type", "skill", "slug"]
 name = "{herd}-{number}"
 # The branch its worktree is cut on, from the repo's default branch. A
 # review-only template sets `worktree = "pr-{number}"` instead, for a
-# detached worktree.
+# clone detached at the default branch.
 branch = "{type}/{number}-{slug}"
 # Exits 0 once the member's task is finished, so feed retires it and frees
 # its slot. Placeholder values arrive shell-quoted.

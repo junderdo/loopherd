@@ -289,31 +289,42 @@ fn catch_up_clone(
     if ours == &theirs || !has_commit(repo, ours) || !is_ancestor(repo, ours, &theirs)? {
         return Ok(());
     }
-    if let Some(file) = ["commondir", "config.worktree"]
-        .into_iter()
-        .find(|f| path.join(".git").join(f).symlink_metadata().is_ok())
-    {
+    if let Some(file) = planted_git_file(path) {
         return leave(format!(
             "its .git/{file} could point git at its member's config"
         ));
     }
-    let main = repo.to_str().context("repo path is not UTF-8")?;
     let tracking = format!("refs/remotes/origin/{branch}");
-    let steps: [&[&str]; 2] = [
-        &[
-            "fetch",
-            "--quiet",
-            "--no-recurse-submodules",
-            main,
-            &tracking,
-        ],
-        &["merge", "--quiet", "--ff-only", &theirs],
+    let merge = ["merge", "--quiet", "--ff-only", &theirs];
+    if let Err(e) = fetch_into_clone_then(repo, path, &tracking, &merge) {
+        return leave(format!("{e:#}"));
+    }
+    Ok(())
+}
+
+/// A file in the clone's `.git` that would make git read a config other
+/// than the one loopherd pins.
+fn planted_git_file(clone: &Path) -> Option<&'static str> {
+    ["commondir", "config.worktree"]
+        .into_iter()
+        .find(|f| clone.join(".git").join(f).symlink_metadata().is_ok())
+}
+
+/// Fetches the main checkout's `tracking` ref into the same ref of `clone`,
+/// then runs `step` there, both with hooks and fsmonitor off.
+fn fetch_into_clone_then(repo: &Path, clone: &Path, tracking: &str, step: &[&str]) -> Result<()> {
+    let main = repo.to_str().context("repo path is not UTF-8")?;
+    let refspec = format!("+{tracking}:{tracking}");
+    let fetch = [
+        "fetch",
+        "--quiet",
+        "--no-recurse-submodules",
+        main,
+        &refspec,
     ];
-    for step in steps {
+    for step in [&fetch[..], step] {
         let args = [&no_hooks()?[..], &["-c", "core.fsmonitor=false"], step].concat();
-        if let Err(e) = clone_git(path, &args) {
-            return leave(format!("{e:#}"));
-        }
+        clone_git(clone, &args)?;
     }
     Ok(())
 }
@@ -1098,10 +1109,16 @@ impl Borrowed {
             dir.path().join("objects/info/alternates"),
             alternates.join("\n") + "\n",
         )?;
-        std::fs::write(
-            dir.path().join("config"),
-            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
-        )?;
+        let mut config = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n".to_string();
+        // How git reads this filesystem, as the clone's own git found it.
+        for key in ["filemode", "symlinks", "ignorecase", "precomposeunicode"] {
+            let name = format!("core.{key}");
+            let value = config_values(&own.join("config"), &["--bool", "--get", &name])?;
+            if !value.trim().is_empty() {
+                config.push_str(&format!("\t{key} = {}\n", value.trim()));
+            }
+        }
+        std::fs::write(dir.path().join("config"), config)?;
         let mut borrowed = Borrowed {
             dir,
             clone: clone.to_path_buf(),
@@ -1533,7 +1550,13 @@ pub fn ensure_detached_worktree(repo: &Path, slug: &str) -> Result<PathBuf> {
                 path.display()
             );
         }
-        if let Some((untracked, tracked)) = untracked_in_the_way(repo, &path, &base)? {
+        let in_the_way = untracked_in_the_way(
+            &path,
+            &base,
+            |args| git_at(repo, &path, args),
+            |paths| sparse_cone(repo, &path, paths),
+        )?;
+        if let Some((untracked, tracked)) = in_the_way {
             bail!(
                 "{} has untracked file {untracked} where {base} tracks {tracked}; \
                  save or remove it, or remove the worktree, so it can start at {base}",
@@ -1558,6 +1581,22 @@ pub fn ensure_detached_worktree(repo: &Path, slug: &str) -> Result<PathBuf> {
 /// member can replace. A linked worktree already at that path is reused as
 /// [`ensure_detached_worktree`] reuses it.
 pub fn ensure_detached_clone(repo: &Path, slug: &str) -> Result<PathBuf> {
+    detached_clone(repo, slug, Reuse::AsIs)
+}
+
+/// [`ensure_detached_clone`] for a worker: a clone already there is moved to
+/// origin's default branch under [`ensure_detached_worktree`]'s rules for a
+/// reused worktree, refused untouched where those refuse.
+pub fn ensure_detached_worker_clone(repo: &Path, slug: &str) -> Result<PathBuf> {
+    detached_clone(repo, slug, Reuse::Moved)
+}
+
+enum Reuse {
+    AsIs,
+    Moved,
+}
+
+fn detached_clone(repo: &Path, slug: &str, reuse: Reuse) -> Result<PathBuf> {
     let path = worktree_path(repo, slug);
     // Before the worktree list, which still names a deleted worktree's path.
     let reused = is_clone(repo, &path)?;
@@ -1565,12 +1604,11 @@ pub fn ensure_detached_clone(repo: &Path, slug: &str) -> Result<PathBuf> {
         return ensure_detached_worktree(repo, slug);
     }
     if reused {
-        fetch(repo).with_context(|| {
-            format!(
-                "can't fetch origin to check {} is at its default branch",
-                path.display()
-            )
-        })?;
+        let why = match reuse {
+            Reuse::AsIs => format!("check {} is at", path.display()),
+            Reuse::Moved => format!("move {} to", path.display()),
+        };
+        fetch(repo).with_context(|| format!("can't fetch origin to {why} its default branch"))?;
     } else {
         fetch(repo)?;
     }
@@ -1603,6 +1641,10 @@ pub fn ensure_detached_clone(repo: &Path, slug: &str) -> Result<PathBuf> {
         "--untracked-files=no",
         "--ignore-submodules=all",
     ])?;
+    if let Reuse::Moved = reuse {
+        move_detached_clone(repo, &clone, tracked_changes.is_empty(), &base, sha)?;
+        return Ok(path);
+    }
     if !tracked_changes.is_empty() {
         return refuse("has tracked changes".into());
     }
@@ -1612,22 +1654,65 @@ pub fn ensure_detached_clone(repo: &Path, slug: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Detaches `clone` at `sha`, `base`'s head, unless it has tracked changes,
+/// commits not on `base`, or an untracked file where `sha` tracks one.
+fn move_detached_clone(
+    repo: &Path,
+    clone: &Borrowed,
+    clean: bool,
+    base: &str,
+    sha: &str,
+) -> Result<()> {
+    let path = clone.clone.display();
+    let on_base = clone.head == sha
+        || (has_commit(repo, &clone.head) && is_ancestor(repo, &clone.head, sha)?);
+    if !clean || !on_base {
+        bail!(
+            "{path} has commits or changes not on {base}; save or drop them, \
+             or remove the clone, so it can start at {base}"
+        );
+    }
+    if clone.head == sha && clone.branch.is_none() {
+        return Ok(());
+    }
+    // A clone's sparse-checkout config is its member's, so every path counts.
+    let in_the_way = untracked_in_the_way(&clone.clone, sha, |args| clone.git(args), |_| Ok(None))?;
+    if let Some((untracked, tracked)) = in_the_way {
+        bail!(
+            "{path} has untracked file {untracked} where {base} tracks {tracked}; \
+             save or remove it, or remove the clone, so it can start at {base}"
+        );
+    }
+    if let Some(file) = planted_git_file(&clone.clone) {
+        bail!("{path} wasn't moved: its .git/{file} could point git at its member's config");
+    }
+    let tracking = format!("refs/remotes/{base}");
+    fetch_into_clone_then(
+        repo,
+        &clone.clone,
+        &tracking,
+        &["checkout", "--quiet", "--detach", sha],
+    )
+}
+
 /// The first untracked, not ignored, file in the worktree at `path` that
 /// checking out `rev` would overwrite, with the path `rev` tracks there: the
-/// file itself, a file where its directory is, or a file inside it.
-fn untracked_in_the_way(repo: &Path, path: &Path, rev: &str) -> Result<Option<(String, String)>> {
-    let untracked = git_at(
-        repo,
-        path,
-        &["ls-files", "-z", "--others", "--exclude-standard"],
-    )?;
-    let tree = git_at(repo, path, &["ls-tree", "-r", "-z", rev])?;
+/// file itself, a file where its directory is, or a file inside it. `git`
+/// runs git there, and `cone` gives the paths its sparse checkout writes.
+fn untracked_in_the_way(
+    path: &Path,
+    rev: &str,
+    git: impl Fn(&[&str]) -> Result<String>,
+    cone: impl FnOnce(&mut dyn Iterator<Item = &str>) -> Result<Option<BTreeSet<String>>>,
+) -> Result<Option<(String, String)>> {
+    let untracked = git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+    let tree = git(&["ls-tree", "-r", "-z", rev])?;
     let tracked: BTreeMap<&str, bool> = tree
         .split('\0')
         .filter_map(|entry| entry.split_once('\t'))
         .map(|(meta, path)| (path, meta.starts_with("160000 ")))
         .collect();
-    let cone = sparse_cone(repo, path, tracked.keys().copied())?;
+    let cone = cone(&mut tracked.keys().copied())?;
     for listed in untracked.split('\0').filter(|p| !p.is_empty()) {
         // An untracked nested repository is listed as its directory.
         let file = listed.trim_end_matches('/');
@@ -3964,6 +4049,236 @@ mod tests {
         assert!(worktree_list(&wt).contains("scratch/pr1/verify"));
         assert!(!worktree_list(&repo).contains("verify"));
         assert_eq!(head(&verify), head_of(&repo, "origin/main"));
+    }
+
+    #[test]
+    fn a_detached_worker_clone_is_its_own_clone_detached_at_origins_default_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let branches_before = branches(&repo);
+
+        let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+
+        assert_eq!(wt, worktree_path(&repo, "groom-h"));
+        assert!(
+            is_clone(&repo, &wt).unwrap(),
+            "{} isn't a clone",
+            wt.display()
+        );
+        assert_eq!(current_branch(&wt), "");
+        assert_eq!(head(&wt), head_of(&repo, "origin/main"));
+        assert!(!worktree_list(&repo).contains("groom-h"));
+        assert_eq!(branches(&repo), branches_before);
+    }
+
+    #[test]
+    fn a_reused_detached_worker_clone_moves_to_origins_newest_default_branch_keeping_untracked_files()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+        std::fs::write(wt.join("notes.txt"), "scratch").unwrap();
+        land_tracked_file(root.path(), &repo, "new.txt");
+
+        let reused = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+
+        assert_eq!(reused, wt);
+        assert_eq!(
+            head(&wt),
+            head_of(root.path().join("origin.git").as_path(), "main")
+        );
+        assert_eq!(current_branch(&wt), "");
+        assert_eq!(
+            std::fs::read_to_string(wt.join("new.txt")).unwrap(),
+            "from origin"
+        );
+        assert!(wt.join("notes.txt").exists());
+        git_in(&wt, &["fsck", "--connectivity-only", "--no-dangling"]);
+    }
+
+    #[test]
+    fn a_reused_detached_worker_clone_with_its_own_commits_or_tracked_changes_is_refused_and_left_alone()
+     {
+        let own_commit = |wt: &Path| commit(wt, "left behind");
+        let staged = |wt: &Path| {
+            std::fs::write(wt.join("README"), "edited").unwrap();
+            git_in(wt, &["add", "README"]);
+        };
+        for change in [&own_commit as &dyn Fn(&Path), &staged] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+            change(&wt);
+            let start = head(&wt);
+            let readme = std::fs::read_to_string(wt.join("README")).ok();
+            advance_origin_main(root.path(), &repo);
+
+            let err = ensure_detached_worker_clone(&repo, "groom-h").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{} has commits or changes not on origin/main; save or drop them, \
+                     or remove the clone, so it can start at origin/main",
+                    wt.display()
+                )
+            );
+            assert_eq!(head(&wt), start);
+            assert_eq!(std::fs::read_to_string(wt.join("README")).ok(), readme);
+        }
+    }
+
+    #[test]
+    fn a_reused_detached_worker_clone_with_an_untracked_file_origin_now_tracks_is_refused() {
+        for (untracked, tracked) in [
+            ("new.txt", "new.txt"),
+            ("dir", "dir/new.txt"),
+            ("file/inside.txt", "file"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+            let start = head(&wt);
+            let mine = wt.join(untracked);
+            std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+            std::fs::write(&mine, "mine").unwrap();
+            land_tracked_file(root.path(), &repo, tracked);
+
+            let err = ensure_detached_worker_clone(&repo, "groom-h").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{} has untracked file {untracked} where origin/main tracks {tracked}; \
+                     save or remove it, or remove the clone, so it can start at origin/main",
+                    wt.display()
+                )
+            );
+            assert_eq!(head(&wt), start);
+            assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+        }
+    }
+
+    #[test]
+    fn a_reused_detached_worker_clone_with_an_operation_in_progress_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+        std::fs::write(wt.join(".git/BISECT_LOG"), "").unwrap();
+        let start = head(&wt);
+        advance_origin_main(root.path(), &repo);
+
+        let err = ensure_detached_worker_clone(&repo, "groom-h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "{} has a bisect in progress; remove the clone so a new one can start at origin/main",
+                wt.display()
+            )
+        );
+        assert_eq!(head(&wt), start);
+    }
+
+    #[test]
+    fn a_moved_detached_worker_clone_sees_origins_default_branch_where_it_now_is() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+        let merged = advance_origin_main(root.path(), &repo);
+
+        ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+
+        assert_eq!(head(&wt), merged);
+        assert_eq!(head_of(&wt, "origin/main"), merged);
+    }
+
+    #[test]
+    fn a_reused_worker_clone_on_its_own_branch_at_origins_default_branch_is_detached_and_moved() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+        git_in(&wt, &["checkout", "--quiet", "-b", "scratch"]);
+        let merged = advance_origin_main(root.path(), &repo);
+
+        ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+
+        assert_eq!(current_branch(&wt), "");
+        assert_eq!(head(&wt), merged);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reused_detached_worker_clone_reads_tracked_files_by_its_own_file_mode_setting() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        land_tracked_file(root.path(), &repo, "run.sh");
+        let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+        git_in(&wt, &["config", "core.filemode", "false"]);
+        let script = wt.join("run.sh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = head(&wt);
+
+        let reused = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+
+        assert_eq!(reused, wt);
+        assert_eq!(head(&wt), start);
+    }
+
+    #[test]
+    fn a_reused_detached_worker_clone_with_a_planted_config_worktree_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+        std::fs::write(wt.join(".git/config.worktree"), "").unwrap();
+        let start = head(&wt);
+        advance_origin_main(root.path(), &repo);
+
+        let err = ensure_detached_worker_clone(&repo, "groom-h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "{} wasn't moved: its .git/config.worktree could point git at its member's config",
+                wt.display()
+            )
+        );
+        assert_eq!(head(&wt), start);
+    }
+
+    #[test]
+    fn a_reused_detached_worker_clone_needs_origin_and_is_left_alone_without_it() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+        let start = head(&wt);
+        std::fs::rename(root.path().join("origin.git"), root.path().join("gone.git")).unwrap();
+
+        let err = ensure_detached_worker_clone(&repo, "groom-h").unwrap_err();
+
+        assert!(
+            format!("{err:#}").starts_with(&format!(
+                "can't fetch origin to move {} to its default branch: ",
+                wt.display()
+            )),
+            "{err:#}"
+        );
+        assert_eq!(head(&wt), start);
+    }
+
+    #[test]
+    fn a_detached_linked_worktree_already_at_a_worker_clones_path_still_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worktree(&repo, "groom-h").unwrap();
+        let merged = advance_origin_main(root.path(), &repo);
+
+        let reused = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+
+        assert_eq!(reused, wt);
+        assert!(wt.join(".git").is_file(), "it's still a linked worktree");
+        assert_eq!(head(&wt), merged);
     }
 
     #[test]

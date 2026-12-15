@@ -16,8 +16,8 @@ use crate::report::member_of_own_pane;
 use crate::template::Template;
 use crate::trust::Trust;
 use crate::worktree::{
-    ensure_detached_clone, ensure_detached_worktree, ensure_worktree, is_clone, planned_worktree,
-    worktree_path,
+    ensure_detached_clone, ensure_detached_worker_clone, ensure_worktree, is_clone,
+    planned_worktree, worktree_path,
 };
 
 pub const BLOCKED_EXIT: i32 = 3;
@@ -55,9 +55,10 @@ pub struct SpawnRequest {
 pub enum Checkout {
     /// A worktree on this branch, created if needed.
     Branch(String),
-    /// A worktree at this slug's path, detached at origin's default branch.
+    /// A clone at this slug's path, detached at origin's default branch: a
+    /// reused one is moved there, a linked worktree already there kept.
     Detached(String),
-    /// [`Checkout::Detached`] as a clone, keeping a linked worktree already there.
+    /// [`Checkout::Detached`] for a lead, whose reused clone is never moved.
     DetachedClone(String),
     /// A worktree [`Checkout::ensured`] already checked out, used as is.
     Ensured {
@@ -87,7 +88,7 @@ impl Checkout {
     fn ensure(&self, repo: &Path) -> Result<PathBuf> {
         match self {
             Checkout::Branch(branch) => ensure_worktree(repo, branch),
-            Checkout::Detached(slug) => ensure_detached_worktree(repo, slug),
+            Checkout::Detached(slug) => ensure_detached_worker_clone(repo, slug),
             Checkout::DetachedClone(slug) => ensure_detached_clone(repo, slug),
             Checkout::Ensured { path, .. } => Ok(path.clone()),
         }

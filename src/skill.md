@@ -1456,7 +1456,7 @@ What differs from the shepherd:
 
 A groomer is member `groom-<herd>`, from the herd file's `[template.groom]`
 (D116), started on `running low` by the lead, or by the shepherd for an
-unled herd. It holds no slot, sits in a detached worktree at origin's
+unled herd. It holds no slot, sits in its own clone detached at origin's
 default branch, and grooms the herd's unready tasks (its `[queue]
 backlog`) so the human can approve them in one go.
 

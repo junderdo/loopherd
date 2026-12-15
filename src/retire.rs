@@ -775,7 +775,7 @@ mod tests {
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
     use crate::ledger::{Attended, MemLedger, Process, Role};
     use crate::process::{CLAUDE, FakeProcs};
-    use crate::spawn::{SpawnRequest, spawn};
+    use crate::spawn::{Checkout, SpawnRequest, spawn};
     use crate::worktree::testing::{
         commit, current_branch, git_in, has_branch, head, head_of, linked_worktree,
         merge_on_origin, move_origin_default, push_head, repo_with_origin, worktree_list,
@@ -1087,12 +1087,16 @@ mod tests {
     }
 
     fn spawned_in(repo: PathBuf, branch: &str) -> (FakeHerdr, MemLedger, PathBuf) {
+        spawned_in_checkout(repo, branch.into())
+    }
+
+    fn spawned_in_checkout(repo: PathBuf, checkout: Checkout) -> (FakeHerdr, MemLedger, PathBuf) {
         let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
         let mut ledger = MemLedger::default();
         let req = SpawnRequest {
             repo: repo.clone(),
             name: "a".into(),
-            worktree: Some(branch.into()),
+            worktree: Some(checkout),
             workspace: None,
             prompt: None,
             ready_timeout: Duration::from_secs(60),
@@ -1625,6 +1629,24 @@ mod tests {
         let config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         config["projects"].clone()
+    }
+
+    #[test]
+    fn close_removes_a_detached_worker_clone_and_its_trust() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let (herdr, mut ledger, repo) =
+            spawned_in_checkout(repo, Checkout::Detached("review-a".into()));
+        let wt = root.path().join("proj/worktrees/review-a");
+        let key = wt.to_str().unwrap();
+        assert!(wt.join(".git").is_dir(), "{} isn't a clone", wt.display());
+        assert_eq!(trusted_projects(&repo)[key]["hasTrustDialogAccepted"], true);
+
+        let out = close_trusting(&herdr, &mut ledger, &repo);
+
+        assert_eq!(out.last().unwrap(), &format!("removed {}", wt.display()));
+        assert!(!wt.exists());
+        assert!(trusted_projects(&repo).get(key).is_none());
     }
 
     #[test]
