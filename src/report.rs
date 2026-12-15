@@ -613,7 +613,7 @@ fn plain_file(path: &Path, options: &mut OpenOptions) -> std::io::Result<fs::Fil
 
 /// Opens `path` to read, making nothing, refusing what [`plain_file`] refuses.
 #[cfg(windows)]
-fn plain_file_to_read(path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn plain_file_to_read(path: &Path) -> std::io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     let file = OpenOptions::new()
@@ -632,7 +632,7 @@ fn refuse_unless_plain(file: fs::File) -> std::io::Result<fs::File> {
 }
 
 #[cfg(unix)]
-fn plain_file_to_read(path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn plain_file_to_read(path: &Path) -> std::io::Result<fs::File> {
     plain_file(path, OpenOptions::new().read(true))
 }
 

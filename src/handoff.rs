@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 
 use crate::authority::{Emptied, Handoffs, Stored};
-use crate::report::open_plain;
+use crate::report::{open_plain, plain_file_to_read};
 
 /// The handoffs in a state dir on this machine.
 #[derive(Clone)]
@@ -230,19 +230,11 @@ pub fn write(state: &Path, name: &str, text: &str) -> Result<PathBuf> {
 
 /// Refuses a link or other non-plain file at `path`, which a missing file passes.
 fn refuse_link_at(path: &Path) -> Result<()> {
-    match open_plain(path, OpenOptions::new().read(true)) {
-        Err(e) if is_not_found(&e) => Ok(()),
-        Err(e) => Err(e),
+    match plain_file_to_read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("open {}", path.display())),
         Ok(_) => Ok(()),
     }
-}
-
-fn is_not_found(e: &anyhow::Error) -> bool {
-    e.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-    })
 }
 
 /// Every file `name`'s handoffs may sit in, the older flat ones included.
@@ -279,6 +271,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_handoff_write_refuses_a_symlinked_part_file_and_writes_nothing_through_it() {
         let state = tempfile::tempdir().unwrap();
@@ -294,6 +287,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_handoff_write_refuses_a_symlinked_handoff_and_leaves_its_target_whole() {
         let state = tempfile::tempdir().unwrap();
