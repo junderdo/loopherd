@@ -654,15 +654,21 @@ fn stale_watch(
             }
         }
     }
-    let is_watch = procs.cmdline(pid).is_some_and(|argv| {
-        let mut args = argv.iter().filter(|a| !a.starts_with('-'));
-        let exe = args.next().map(Path::new).and_then(Path::file_name);
-        exe.is_some_and(|e| e == "loopherd") && args.next().is_some_and(|a| a == "watch")
-    });
-    Ok(match is_watch {
-        true => Holder::Stale(pid),
-        false => Holder::NotAWatch(pid),
+    let watch = procs.cmdline(pid).is_some_and(|argv| is_watch(&argv));
+    Ok(if watch {
+        Holder::Stale(pid)
+    } else {
+        Holder::NotAWatch(pid)
     })
+}
+
+fn is_watch(argv: &[String]) -> bool {
+    let mut args = argv.iter().filter(|a| !a.starts_with('-'));
+    let exe = args.next().map(Path::new).and_then(Path::file_name);
+    let is_loopherd = exe.and_then(|e| e.to_str()).is_some_and(|e| {
+        e == "loopherd" || (cfg!(windows) && e.eq_ignore_ascii_case("loopherd.exe"))
+    });
+    is_loopherd && args.next().is_some_and(|a| a == "watch")
 }
 
 /// The process holding `lead`'s watch lock, as the lock file records it:
@@ -5856,5 +5862,41 @@ mod tests {
                 format!("herdr's startup revive: {line}"),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod watch_argv_tests {
+    use super::is_watch;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn a_loopherd_watch_is_recognised_by_its_argv() {
+        assert!(is_watch(&argv(&["loopherd", "watch", "h"])));
+        assert!(is_watch(&argv(&["/home/u/.local/bin/loopherd", "watch"])));
+        assert!(!is_watch(&argv(&["loopherd", "status"])));
+        assert!(!is_watch(&argv(&["sleep", "600"])));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_loopherd_exe_watch_is_recognised_by_its_windows_argv() {
+        assert!(is_watch(&argv(&[
+            r"C:\Users\u\.cargo\bin\loopherd.exe",
+            "watch",
+            "h"
+        ])));
+        assert!(is_watch(&argv(&["LOOPHERD.EXE", "watch"])));
+        assert!(!is_watch(&argv(&[r"C:\tools\loopherd-dev.exe", "watch"])));
+        assert!(!is_watch(&argv(&["loopherd.exe", "status"])));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_loopherd_exe_is_not_a_watch_off_windows() {
+        assert!(!is_watch(&argv(&["loopherd.exe", "watch"])));
     }
 }
