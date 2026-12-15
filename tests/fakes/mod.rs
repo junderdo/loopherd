@@ -112,6 +112,42 @@ fn system_dirs() -> Vec<PathBuf> {
     return windows::system_dirs();
 }
 
+/// This process's start, as loopherd reads a process's.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn own_start() -> String {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    stat[stat.rfind(')').unwrap() + 1..]
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .to_string()
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn own_start() -> String {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: four FILETIMEs for the call to fill, and this process's pseudo-handle.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    (u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime)).to_string()
+}
+
 #[cfg(unix)]
 mod unix {
     use std::io::Write;

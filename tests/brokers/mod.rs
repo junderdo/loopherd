@@ -1,5 +1,4 @@
 use std::fs::{self, File};
-use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -116,6 +115,5 @@ impl Drop for Broker {
 
 /// Whether another process holds `file`'s lock.
 pub fn held(file: &File) -> bool {
-    // SAFETY: flock on a descriptor `file` keeps open for the call.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
