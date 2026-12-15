@@ -721,8 +721,8 @@ fn own_panes(
 
 /// `fate` once the human has confirmed `tab` is `record`'s, which makes it
 /// `Ours` to close, its pane's tree recorded first. Refuses a tab other than
-/// the one herdr shows it in, one that is never its to close, and one
-/// running this command, in whichever workspace.
+/// the one herdr shows it in, one that is never its to close, and one with
+/// a pane running this command, another entry's pane, or another agent.
 fn confirmed(
     herdr: &dyn Herdr,
     fate: TabFate,
@@ -765,14 +765,29 @@ fn confirmed(
     if tab_id != tab {
         bail!("refused: herdr shows {name} in tab {tab_id}, not {tab}");
     }
+    // Closing the tab closes every pane in it, so each other pane must be no one's.
     let own = own_panes(herdr, record, others, own_pane);
+    let agents = herdr.agents()?;
+    let socket = herdr.socket();
     for ws in herdr.workspaces()? {
-        let panes = herdr.panes_in(&ws.id)?;
-        if panes
-            .iter()
-            .any(|p| p.tab_id == tab_id && own.contains(&p.id))
-        {
-            return Err(not_its(&tab_id, "it is running this command"));
+        for pane in herdr.panes_in(&ws.id)? {
+            if pane.tab_id != tab_id {
+                continue;
+            }
+            if own.contains(&pane.id) {
+                return Err(not_its(&tab_id, "it is running this command"));
+            }
+            if pane.id == pane_id {
+                continue;
+            }
+            if let Some(other) = member_in(others, &pane.id, socket.as_deref()) {
+                let why = format!("pane {} belongs to {}", pane.id, other.name);
+                return Err(not_its(&tab_id, &why));
+            }
+            if agents.iter().any(|a| a.pane_id == pane.id) {
+                let why = format!("pane {} hosts another agent", pane.id);
+                return Err(not_its(&tab_id, &why));
+            }
         }
     }
     Ok(TabFate::Ours { tab_id, pane_id })
@@ -3867,6 +3882,66 @@ mod tests {
             "refused: tab w1:t1 isn't a's to close: a new member holds the released name"
         );
         assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_refuses_a_confirmed_tab_with_another_entry_s_pane_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let split = herdr.split("w1:t1", &wt);
+        let herdr = herdr.with_live_agent(Some("b"), Some("sess-b"), &split);
+        let mut b = record("b");
+        b.pane_id = split.clone();
+        b.socket = Some(FAKE_SOCKET.into());
+        ledger.0.insert("b".into(), b);
+
+        let (result, _) = close_confirming(&herdr, &mut ledger, "w1:t1", None);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            format!("refused: tab w1:t1 isn't a's to close: pane {split} belongs to b")
+        );
+        assert!(!ledger.0["a"].retired);
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_refuses_a_confirmed_tab_with_another_agent_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let split = herdr.split("w1:t1", &wt);
+        let herdr = herdr.with_live_agent(Some("shepherd"), Some("sess-s"), &split);
+
+        let (result, _) = close_confirming(&herdr, &mut ledger, "w1:t1", None);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            format!("refused: tab w1:t1 isn't a's to close: pane {split} hosts another agent")
+        );
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_closes_a_confirmed_tab_whose_other_pane_is_a_plain_shell() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        herdr.split("w1:t1", &wt);
+
+        let (result, out) = close_confirming(&herdr, &mut ledger, "w1:t1", None);
+
+        result.unwrap();
+        assert_eq!(
+            out,
+            [
+                "retired a".to_string(),
+                "closed tab w1:t1".into(),
+                format!("removed {}", wt.display()),
+            ]
+        );
+        assert!(herdr.tabs().is_empty());
     }
 
     #[test]
