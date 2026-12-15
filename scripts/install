@@ -173,12 +173,38 @@ if ! [[ -x "$bin_dir/loopherd" ]] || ! cmp -s "$built" "$bin_dir/loopherd"; then
   trap - EXIT
 fi
 
+# The checkout update follows: this tree's main checkout, which a linked worktree or
+# member clone would otherwise hide once it's removed (D253).
+resolve_checkout() {
+  local tree common marked origin_here origin_marked
+  tree=$(cd "$root" && pwd -P)
+  checkout=$tree
+  common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  if [[ "$(dirname "$common")" != "$tree" ]]; then
+    checkout=$(dirname "$common")
+    return 0
+  fi
+  marked=$(git -C "$root" config --local --get loopherd.checkout) || return 0
+  if [[ ! -d "$marked/.git" ]]; then
+    echo "install: $tree is a loopherd clone of $marked, which is not a checkout; recording $tree" >&2
+    return 0
+  fi
+  origin_here=$(git -C "$root" config --local --get remote.origin.url) || origin_here=
+  origin_marked=$(git -C "$marked" config --local --get remote.origin.url) || origin_marked=
+  if [[ "$origin_here" != "$origin_marked" ]]; then
+    echo "install: $tree is a loopherd clone of $marked, whose origin differs; recording $tree" >&2
+    return 0
+  fi
+  checkout=$(cd "$marked" && pwd -P)
+}
+
 # Last install wins, so this replaces a release record; --settings runs (tests) write none.
 record=
 if [[ -z "$settings" ]]; then
   config=${LOOPHERD_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/loopherd}
-  checkout=${root//\\/\\\\}
-  record=$(printf 'kind = "source"\ncheckout = "%s"' "${checkout//\"/\\\"}")
+  resolve_checkout
+  escaped=${checkout//\\/\\\\}
+  record=$(printf 'kind = "source"\ncheckout = "%s"' "${escaped//\"/\\\"}")
 fi
 write_record() {
   {
@@ -202,6 +228,8 @@ if [[ -n "$record" ]]; then
   [[ "$(head -n 2 "$config/install.toml" 2>/dev/null)" != "$record" ]] ||
     kept=$(grep -m 1 '^commit = ' "$config/install.toml") || kept=
   write_record "$kept"
+  [[ -z "$record" || "$checkout" == "$(cd "$root" && pwd -P)" ]] ||
+    echo "install: recorded $checkout for loopherd update, not this tree"
 fi
 
 # The ${..+..} form: bash before 4.4 calls an empty array unbound under set -u.
