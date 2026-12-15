@@ -301,11 +301,7 @@ const ORIGIN: &str = "https://example.invalid/loopherd.git";
 /// A main checkout holding `scripts/install` and what it runs beside it, with an origin.
 fn repo_fixture(sandbox: &Sandbox) -> PathBuf {
     let main = sandbox.dir.path().join("main");
-    fs::create_dir_all(main.join("scripts")).unwrap();
-    for entry in fs::read_dir(format!("{}/scripts", env!("CARGO_MANIFEST_DIR"))).unwrap() {
-        let entry = entry.unwrap();
-        fs::copy(entry.path(), main.join("scripts").join(entry.file_name())).unwrap();
-    }
+    copy_scripts(&main);
     git(&main, &["init", "--quiet"]);
     git(&main, &["remote", "add", "origin", ORIGIN]);
     git(&main, &["add", "."]);
@@ -313,15 +309,32 @@ fn repo_fixture(sandbox: &Sandbox) -> PathBuf {
     fs::canonicalize(main).unwrap()
 }
 
-/// A member-style clone of `main` whose marker names it.
-fn clone_fixture(sandbox: &Sandbox, main: &Path) -> PathBuf {
-    let clone = sandbox.dir.path().join("member");
-    let clone_str = clone.to_str().unwrap();
+fn copy_scripts(tree: &Path) {
+    fs::create_dir_all(tree.join("scripts")).unwrap();
+    for entry in fs::read_dir(format!("{}/scripts", env!("CARGO_MANIFEST_DIR"))).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), tree.join("scripts").join(entry.file_name())).unwrap();
+    }
+}
+
+/// A clone of `main` at `dest` with the origin `repo_fixture` gives.
+fn clone_at(sandbox: &Sandbox, main: &Path, dest: &Path) -> PathBuf {
     git(
         sandbox.dir.path(),
-        &["clone", "--quiet", main.to_str().unwrap(), clone_str],
+        &[
+            "clone",
+            "--quiet",
+            main.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ],
     );
-    git(&clone, &["remote", "set-url", "origin", ORIGIN]);
+    git(dest, &["remote", "set-url", "origin", ORIGIN]);
+    fs::canonicalize(dest).unwrap()
+}
+
+/// A member-style clone of `main` whose marker names it.
+fn clone_fixture(sandbox: &Sandbox, main: &Path) -> PathBuf {
+    let clone = clone_at(sandbox, main, &sandbox.dir.path().join("member"));
     git(
         &clone,
         &[
@@ -331,7 +344,23 @@ fn clone_fixture(sandbox: &Sandbox, main: &Path) -> PathBuf {
             main.to_str().unwrap(),
         ],
     );
-    fs::canonicalize(clone).unwrap()
+    clone
+}
+
+/// Writes the trust ledger `loopherd` keeps under the sandbox's default state dir.
+fn trust_ledger(sandbox: &Sandbox, trusted: &[&Path]) {
+    let dir = sandbox.home.join(".local/state/loopherd");
+    fs::create_dir_all(&dir).unwrap();
+    let keys: Vec<&str> = trusted.iter().map(|p| p.to_str().unwrap()).collect();
+    fs::write(
+        dir.join("trusted.json"),
+        serde_json::to_string(&keys).unwrap(),
+    )
+    .unwrap();
+}
+
+fn record_for(checkout: &Path) -> String {
+    format!("kind = \"source\"\ncheckout = \"{}\"\n", checkout.display())
 }
 
 fn run_script_in(sandbox: &Sandbox, tree: &Path, args: &[&str]) -> Output {
@@ -426,6 +455,145 @@ fn a_clone_with_a_valid_marker_records_the_checkout_it_names() {
             "install: recorded {} for loopherd update, not this tree",
             main.display()
         )),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_marker_less_clone_in_the_trust_ledger_warns_and_records_itself() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let clone = clone_at(&sandbox, &main, &sandbox.dir.path().join("member"));
+    trust_ledger(&sandbox, &[&clone]);
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&clone)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "{} looks like a loopherd clone with no loopherd.checkout marker",
+            clone.display()
+        )),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_marker_less_clone_at_a_worktree_layout_path_warns_and_records_itself() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let dest = sandbox.dir.path().join("main-worktrees/feat");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let clone = clone_at(&sandbox, &main, &dest);
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&clone)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("with no loopherd.checkout marker"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_marker_less_clone_the_human_made_records_itself_without_a_note() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let clone = clone_at(&sandbox, &main, &sandbox.dir.path().join("second"));
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&clone)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("loopherd clone"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_separate_git_dir_install_records_its_own_tree_without_a_note() {
+    let sandbox = Sandbox::new(false);
+    let tree = sandbox.dir.path().join("sep");
+    copy_scripts(&tree);
+    let gitdir = sandbox.dir.path().join("sep.git");
+    git(
+        sandbox.dir.path(),
+        &[
+            "init",
+            "--quiet",
+            "--separate-git-dir",
+            gitdir.to_str().unwrap(),
+            tree.to_str().unwrap(),
+        ],
+    );
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "--quiet", "-m", "init"]);
+    let tree = fs::canonicalize(tree).unwrap();
+
+    let out = run_script_in(&sandbox, &tree, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&tree)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("not this tree"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_submodule_install_records_its_own_tree_without_a_note() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let superproject = sandbox.dir.path().join("super");
+    fs::create_dir_all(&superproject).unwrap();
+    git(&superproject, &["init", "--quiet"]);
+    git(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            main.to_str().unwrap(),
+            "loopherd",
+        ],
+    );
+    git(&superproject, &["commit", "--quiet", "-m", "add loopherd"]);
+    let submodule = fs::canonicalize(superproject.join("loopherd")).unwrap();
+
+    let out = run_script_in(&sandbox, &submodule, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox
+            .record()
+            .unwrap()
+            .starts_with(&record_for(&submodule)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("not this tree"),
         "{out:?}"
     );
 }

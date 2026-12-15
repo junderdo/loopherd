@@ -173,18 +173,43 @@ if ! [[ -x "$bin_dir/loopherd" ]] || ! cmp -s "$built" "$bin_dir/loopherd"; then
   trap - EXIT
 fi
 
+# Succeeds when $1 sits where worktree_path (src/worktree.rs) puts a clone of an existing checkout.
+clone_layout_repo() {
+  local parent base repo
+  parent=$(dirname "$1")
+  base=$(basename "$parent")
+  case "$base" in
+    worktrees) repo=$(dirname "$parent")/$(basename "$(dirname "$parent")") ;;
+    *-worktrees) repo=$(dirname "$parent")/${base%-worktrees} ;;
+    *) return 1 ;;
+  esac
+  [[ -d "$repo/.git" ]]
+}
+
+trusted_clone() {
+  jq -e --arg tree "$1" 'index($tree) != null' \
+    "${XDG_STATE_HOME:-$HOME/.local/state}/loopherd/trusted.json" >/dev/null 2>&1
+}
+
 # The checkout update follows: this tree's main checkout, which a linked worktree or
 # member clone would otherwise hide once it's removed (D253).
 resolve_checkout() {
-  local tree common marked origin_here origin_marked
+  local tree gitdir common marked origin_here origin_marked
   tree=$(cd "$root" && pwd -P)
   checkout=$tree
+  gitdir=$(git -C "$root" rev-parse --path-format=absolute --git-dir 2>/dev/null) || return 0
   common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
-  if [[ "$(dirname "$common")" != "$tree" ]]; then
+  if [[ "$gitdir" != "$common" ]]; then
     checkout=$(dirname "$common")
     return 0
   fi
-  marked=$(git -C "$root" config --local --get loopherd.checkout) || return 0
+  marked=$(git -C "$root" config --local --get loopherd.checkout) || marked=
+  if [[ -z "$marked" ]]; then
+    if trusted_clone "$tree" || clone_layout_repo "$tree"; then
+      echo "install: $tree looks like a loopherd clone with no loopherd.checkout marker; recording $tree" >&2
+    fi
+    return 0
+  fi
   if [[ ! -d "$marked/.git" ]]; then
     echo "install: $tree is a loopherd clone of $marked, which is not a checkout; recording $tree" >&2
     return 0
