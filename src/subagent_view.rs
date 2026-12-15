@@ -107,10 +107,46 @@ pub fn input_box_holds(screen: &str, text: &str) -> bool {
     !typed.is_empty() && (text.trim_start().starts_with(typed) || typed.starts_with("[Pasted text"))
 }
 
+/// Whether the latest prompt Claude's transcript on `screen` echoes above
+/// its live box, the lowest `❯` line at column 0 with its indented
+/// continuation lines, is `text` or its first words.
+pub fn prompt_echoed(screen: &str, text: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(unframed).collect();
+    let Some(bottom) = lines.iter().rposition(|l| is_rule(&unboxed(l))) else {
+        return false;
+    };
+    let Some(top) = lines[..bottom].iter().rposition(|l| is_rule(&unboxed(l))) else {
+        return false;
+    };
+    let Some(at) = lines[..top].iter().rposition(|l| l.starts_with('❯')) else {
+        return false;
+    };
+    let first = &lines[at]['❯'.len_utf8()..];
+    let continued = lines[at + 1..top]
+        .iter()
+        .take_while(|l| l.starts_with(char::is_whitespace) && !l.trim().is_empty())
+        .copied();
+    let mut echoed = std::iter::once(first)
+        .chain(continued)
+        .flat_map(|l| l.split_whitespace())
+        .peekable();
+    let mut sent = text.split_whitespace();
+    echoed.peek().is_some() && echoed.all(|word| sent.next() == Some(word))
+}
+
+/// `line` without the `│ ` border Claude draws around some screens, its
+/// indentation kept.
+fn unframed(line: &str) -> &str {
+    let line = line.trim_end_matches(|c: char| c.is_whitespace() || c == '│');
+    match line.strip_prefix('│') {
+        Some(inner) => inner.strip_prefix(' ').unwrap_or(inner),
+        None => line,
+    }
+}
+
 /// Claude's live prompt box (between the last two rules) and the footer
 /// below it; without that box, the lowest `❯` line and what follows it.
 fn prompt_box<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], &'a [&'a str])> {
-    let is_rule = |line: &&str| !line.is_empty() && line.chars().all(|c| c == '─');
     let rules = lines.iter().rposition(is_rule).and_then(|bottom| {
         let top = lines[..bottom].iter().rposition(is_rule)?;
         Some((top, bottom))
@@ -122,6 +158,10 @@ fn prompt_box<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], &'a [&'a str])
             Some((&lines[at..=at], &lines[at..]))
         }
     }
+}
+
+fn is_rule(line: &&str) -> bool {
+    !line.is_empty() && line.chars().all(|c| c == '─')
 }
 
 /// `(selected, entry)` for an agent picker line, `◯ entry` or `● entry`.
@@ -230,6 +270,45 @@ mod tests {
         ));
         assert!(!input_box_holds("● done\n❯ \n", text));
         assert!(!input_box_holds("● done\n", text));
+    }
+
+    #[test]
+    fn only_the_latest_prompt_above_the_box_counts_as_echoed() {
+        let text = "line one of the ask, then more\nline two";
+        let echoed =
+            format!("❯ line one of the ask,\n  then more\n  line two\n\n● ok\n\n{MAIN_VIEW}");
+        assert!(prompt_echoed(&echoed, text));
+        let older = format!("❯ line one of the ask\n● ok\n❯ another ask\n● ok\n{MAIN_VIEW}");
+        assert!(!prompt_echoed(&older, text));
+        assert!(!prompt_echoed(MAIN_VIEW, text));
+        assert!(!prompt_echoed(
+            &MAIN_VIEW.replace("❯ \n", "❯ line one\n"),
+            text
+        ));
+        assert!(!prompt_echoed("❯ line one of the ask\n", text));
+    }
+
+    #[test]
+    fn an_echo_matches_whole_words_of_the_whole_prompt() {
+        let echo = |prompt: &str| format!("{prompt}\n● ok\n\n{MAIN_VIEW}");
+        assert!(!prompt_echoed(&echo("❯ y"), "yes, start on LH-1"));
+        assert!(!prompt_echoed(
+            &echo("❯ Fix the bug\n  in module B"),
+            "Fix the bug\nin module A"
+        ));
+        assert!(prompt_echoed(
+            &echo("❯ Fix the bug\n  in module A"),
+            "Fix the bug\nin module A"
+        ));
+        assert!(prompt_echoed(&echo("❯ go"), "go"));
+    }
+
+    #[test]
+    fn an_indented_prompt_in_an_answer_isnt_an_echo() {
+        let screen = format!("❯ older\n● Run this:\n  ❯ start\n\n{MAIN_VIEW}");
+        assert!(!prompt_echoed(&screen, "start work"));
+        let framed = "│ ❯ start work │\n│ ● ok │\n│ ───── │\n│ ❯ │\n│ ───── │\n";
+        assert!(prompt_echoed(framed, "start work"));
     }
 
     #[test]
