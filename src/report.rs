@@ -593,7 +593,7 @@ fn read_regular(path: &Path) -> Result<Option<String>> {
 
 /// Opens `path` with `options`, which create a missing file, refusing what
 /// [`plain_file`] refuses.
-fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
+pub(crate) fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
     plain_file(path, options).with_context(|| format!("open {}", path.display()))
 }
 
@@ -813,12 +813,10 @@ fn append_locked(file: &mut fs::File, path: &Path, entry: &Entry) -> Result<()> 
 /// Opens `path` for append, locked within `wait` so no other writer is
 /// mid-copy while we read the last byte.
 fn lock_mailbox(path: &Path, wait: Duration) -> Result<Lock> {
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
+    let file = open_plain(
+        path,
+        OpenOptions::new().create(true).read(true).append(true),
+    )?;
     Lock::wait_keeping_contents(file, path, wait)
         .with_context(|| format!("lock {}", path.display()))
 }
@@ -2617,6 +2615,40 @@ mod tests {
             since_handoff(dir.path(), "lh-1").unwrap(),
             SinceHandoff::None
         );
+    }
+
+    #[test]
+    fn a_mailbox_append_refuses_a_symlink_and_writes_nothing_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        fs::write(&target, "the human's settings").unwrap();
+        fs::create_dir(dir.path().join("lh-1")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("lh-1/mailbox.jsonl")).unwrap();
+        let entry = Entry::new(at("2026-11-01T10:00:00Z"), Body::report(Kind::Note, "hi"));
+
+        let err = Mailboxes::at(dir.path())
+            .append("lh-1", &entry)
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("lh-1/mailbox.jsonl"), "{err:#}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
+    }
+
+    #[test]
+    fn a_mailbox_append_refuses_a_hard_link_and_leaves_it_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        fs::write(&target, "the human's settings").unwrap();
+        fs::create_dir(dir.path().join("lh-1")).unwrap();
+        fs::hard_link(&target, dir.path().join("lh-1/mailbox.jsonl")).unwrap();
+        let entry = Entry::new(at("2026-11-01T10:00:00Z"), Body::report(Kind::Note, "hi"));
+
+        let err = Mailboxes::at(dir.path())
+            .append("lh-1", &entry)
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
     }
 
     #[test]
