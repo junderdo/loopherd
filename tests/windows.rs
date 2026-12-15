@@ -45,11 +45,9 @@ fn on_windows(profile: &Path, args: &[&str]) -> Output {
     windows_command(profile).args(args).output().unwrap()
 }
 
-/// No console, so setup finds no terminal and asks nothing.
-const DETACHED_PROCESS: u32 = 0x8;
-
 fn windows_command(profile: &Path) -> Command {
     use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x8;
     let mut command = Command::new(env!("CARGO_BIN_EXE_loopherd"));
     command
         .creation_flags(DETACHED_PROCESS)
@@ -279,10 +277,23 @@ impl Drop for PathKey {
 
 fn install_ps1(profile: &Path, releases: &Path, key: &PathKey, envs: &[(&str, &str)]) -> Output {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.ps1");
-    use std::os::windows::process::CommandExt;
+    // PowerShell needs a console, on which setup would ask about anything unset.
+    let seeded = on_windows(
+        profile,
+        &[
+            "setup",
+            "--lead-defaults=none",
+            "--context=window=1000000",
+            "--revive-on-startup=false",
+        ],
+    );
+    assert!(
+        succeeded(&seeded),
+        "{}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
     let mut command = Command::new("powershell.exe");
     command
-        .creation_flags(DETACHED_PROCESS)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(script)
         .env("USERPROFILE", profile)
@@ -381,11 +392,8 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         "{settings}"
     );
     assert!(
-        profile
-            .path()
-            .join("AppData/Roaming/loopherd/config.toml")
-            .is_file(),
-        "setup ran: {stdout}"
+        stdout.contains("install: next: loopherd herds") && !stdout.contains("setup failed"),
+        "{stdout}"
     );
 }
 
