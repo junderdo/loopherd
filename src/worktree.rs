@@ -1110,10 +1110,12 @@ impl Borrowed {
             alternates.join("\n") + "\n",
         )?;
         let mut config = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n".to_string();
-        // How git reads this filesystem, as the clone's own git found it.
+        // How git reads this filesystem, as the main checkout's git found it;
+        // the clone's own answer is its member's to change.
+        let main_config = common_dir(repo)?.join("config");
         for key in ["filemode", "symlinks", "ignorecase", "precomposeunicode"] {
             let name = format!("core.{key}");
-            let value = config_values(&own.join("config"), &["--bool", "--get", &name])?;
+            let value = config_values(&main_config, &["--bool", "--get", &name])?;
             if !value.trim().is_empty() {
                 config.push_str(&format!("\t{key} = {}\n", value.trim()));
             }
@@ -4209,13 +4211,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_reused_detached_worker_clone_reads_tracked_files_by_its_own_file_mode_setting() {
+    fn a_reused_detached_worker_clone_reads_tracked_files_by_the_main_checkouts_file_mode_setting()
+    {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
         land_tracked_file(root.path(), &repo, "run.sh");
         let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
-        git_in(&wt, &["config", "core.filemode", "false"]);
+        git_in(&repo, &["config", "core.filemode", "false"]);
         let script = wt.join("run.sh");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let start = head(&wt);
@@ -4224,6 +4227,33 @@ mod tests {
 
         assert_eq!(reused, wt);
         assert_eq!(head(&wt), start);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clone_whose_own_config_would_hide_a_change_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = |wt: &Path| {
+            git_in(wt, &["config", "core.filemode", "false"]);
+            let file = wt.join("README");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let case_twin = |wt: &Path| {
+            git_in(wt, &["config", "core.ignorecase", "true"]);
+            std::fs::write(wt.join("readme"), "mine").unwrap();
+        };
+        for change in [&executable as &dyn Fn(&Path), &case_twin] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            land_tracked_file(root.path(), &repo, "README");
+            let wt = ensure_detached_worker_clone(&repo, "groom-h").unwrap();
+            change(&wt);
+
+            let removal = remove_if_merged(&repo, &wt).unwrap();
+
+            assert!(matches!(removal, Removal::Kept(_)), "{removal:?}");
+            assert!(wt.exists());
+        }
     }
 
     #[test]
