@@ -1,11 +1,10 @@
 //! `loopherd init` through the binary, against a temp repo and a fake `gh`.
 
-#![cfg(unix)]
-
 mod fakes;
 
 use fakes::executable;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -122,6 +121,11 @@ impl Fixture {
         self.config().join("herds")
     }
 
+    /// The repo's path as loopherd prints it: canonical.
+    fn shown_repo(&self) -> PathBuf {
+        self.repo().canonicalize().unwrap()
+    }
+
     /// The merge methods the repo allows, with `main` its default branch.
     fn allow_merges(&self, squash: bool, merge_commit: bool) {
         self.gh_json(
@@ -146,11 +150,13 @@ impl Fixture {
 
     /// `loopherd init` under a file-size limit that `file` outgrows but every
     /// file init writes before it fits; the limit comes from what init writes here.
+    #[cfg(unix)]
     fn init_failing_to_write(&self, file: &str) -> Output {
         self.init_failing_to_write_with(file, &[])
     }
 
     /// As [`Fixture::init_failing_to_write`], passing `extra` to init.
+    #[cfg(unix)]
     fn init_failing_to_write_with(&self, file: &str, extra: &[&str]) -> Output {
         assert_ok(&self.init(extra));
         let order: Vec<&str> = [
@@ -178,7 +184,7 @@ impl Fixture {
             "{file} ({} bytes) fits in the {blocks} blocks the files before it need",
             sizes[at]
         );
-        let mut command = Command::new("sh");
+        let mut command = fakes::sh();
         command
             .args([
                 "-c",
@@ -198,11 +204,7 @@ impl Fixture {
         if command.get_current_dir().is_none() {
             command.current_dir(self.repo());
         }
-        let path = format!(
-            "{}:{}",
-            self.gh_dir().display(),
-            std::env::var("PATH").unwrap()
-        );
+        let path = fakes::path_before([self.gh_dir()]);
         isolate_git_config(command)
             .env("PATH", path)
             .env("LOOPHERD_CONFIG_DIR", self.config())
@@ -266,6 +268,12 @@ fn git_command(dir: &Path) -> Command {
 fn git(dir: &Path, args: &[&str]) {
     let status = git_command(dir).args(args).status().unwrap();
     assert!(status.success(), "git {args:?}");
+}
+
+fn read_only(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).unwrap();
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -342,16 +350,9 @@ fn the_queue_names_each_issues_branch_type_skill_and_slug_from_its_labels_and_ti
         .unwrap()
         .into();
 
-    let tasks = Command::new("sh")
+    let tasks = fakes::sh()
         .args(["-c", &source])
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                fixture.gh_dir().display(),
-                std::env::var("PATH").unwrap()
-            ),
-        )
+        .env("PATH", fakes::path_before([fixture.gh_dir()]))
         .output()
         .unwrap();
 
@@ -943,6 +944,7 @@ fn a_herd_name_with_a_control_character_is_refused() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_dangling_symlink_at_the_herd_file_is_refused_before_any_label_is_created() {
     let fixture = Fixture::new(&["acme"]);
@@ -955,6 +957,7 @@ fn a_dangling_symlink_at_the_herd_file_is_refused_before_any_label_is_created() 
     assert_eq!(fixture.gh_calls(), "");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_dangling_herds_link_is_refused_before_any_label_is_created() {
     let fixture = Fixture::new(&["acme"]);
@@ -1053,7 +1056,7 @@ fn a_repo_without_an_origin_needs_repo() {
         &fixture.init(&[]),
         &format!(
             "loopherd init: {} has no origin remote; pass --repo <owner>/<name>\n",
-            fixture.repo().display()
+            fixture.shown_repo().display()
         ),
     );
     assert_ok(&fixture.init(&["--repo", "acme/widgets"]));
@@ -1292,13 +1295,14 @@ fn init_refuses_a_second_herd_for_the_same_repo() {
         text(&out.stderr),
         format!(
             "loopherd init: herd widgets already runs {}; init writes one herd per repo\n",
-            fixture.repo().display()
+            fixture.shown_repo().display()
         )
     );
     assert_eq!(fixture.config_listing(), before);
     assert_eq!(fixture.gh_calls(), "");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_herd_file_write_leaves_neither_file_and_a_rerun_succeeds() {
     let fixture = Fixture::new(&["acme"]);
@@ -1318,6 +1322,7 @@ fn a_failed_herd_file_write_leaves_neither_file_and_a_rerun_succeeds() {
     assert_ok(&fixture.init(&[]));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_lead_prompt_write_leaves_no_file() {
     let fixture = Fixture::new(&["acme"]);
@@ -1336,6 +1341,7 @@ fn a_failed_lead_prompt_write_leaves_no_file() {
     assert!(!fixture.herds().exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_grill_prompt_write_leaves_no_file() {
     let fixture = Fixture::new(&["acme"]);
@@ -1375,6 +1381,8 @@ fn init_refuses_changing_nothing_when_the_grill_prompt_exists() {
     assert_eq!(fixture.gh_calls(), "");
 }
 
+// Windows forbids a quote in a file name.
+#[cfg(unix)]
 #[test]
 fn a_repo_path_with_a_quote_is_written_as_a_toml_string() {
     let fixture = Fixture::in_dir("wid\"gets", &["acme"]);
@@ -1418,7 +1426,7 @@ fn init_from_a_subdirectory_points_the_herd_at_the_repo_root() {
 
     assert_eq!(
         herd_repo(&fixture, "widgets"),
-        fixture.repo().to_string_lossy()
+        fixture.shown_repo().to_string_lossy()
     );
 }
 
@@ -1535,6 +1543,7 @@ fn repo_refuses_a_name_that_is_a_path_step_an_option_or_has_a_git_suffix() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn init_refuses_while_a_herd_file_it_cant_read_could_run_this_repo() {
     for (contents, mode) in [
@@ -1564,6 +1573,7 @@ fn init_refuses_while_a_herd_file_it_cant_read_could_run_this_repo() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_toml_directory_or_dangling_symlink_among_the_herds_doesnt_stop_init() {
     let fixture = Fixture::new(&["acme"]);
@@ -1901,6 +1911,7 @@ fn tracker_is_refused_when_the_repo_already_has_a_tracker_doc() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_tracker_doc_init_cant_write_leaves_no_herd_files_and_a_rerun_succeeds() {
     let fixture = Fixture::new(&["acme"]);
@@ -1973,6 +1984,8 @@ fn a_local_tracker_refuses_a_label_its_shell_snippets_cant_hold() {
     assert!(!fixture.herds().join("widgets.toml").exists());
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn a_local_tracker_reads_its_triage_labels_names() {
     let fixture = Fixture::new(&["acme"]);
@@ -2115,6 +2128,7 @@ impl Fixture {
     /// `loopherd init --check 'cargo test'` on a terminal, typing Enter for the
     /// repo and herd name, then `input`, then Enter for the rest. `input`
     /// answers the tracker question, or the GitHub one when a flag skips it.
+    #[cfg(unix)]
     fn init_on_terminal(&self, extra: &[&str], input: &str) -> Output {
         let mut args = vec!["--check", "cargo test"];
         args.extend(extra);
@@ -2122,11 +2136,13 @@ impl Fixture {
     }
 
     /// `loopherd init <args>` with stdin and stderr on a terminal, typing `input`.
+    #[cfg(unix)]
     fn on_terminal(&self, args: &[&str], input: &str) -> Output {
         self.on_terminal_with(&[], args, input)
     }
 
     /// As [`Fixture::on_terminal`], with `envs` set.
+    #[cfg(unix)]
     fn on_terminal_with(&self, envs: &[(&str, &str)], args: &[&str], input: &str) -> Output {
         let typed = self.root.path().join("typed");
         fs::write(&typed, input).unwrap();
@@ -2144,6 +2160,7 @@ impl Fixture {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_init_asks_for_the_tracker_until_answered_then_for_an_others_description() {
     let fixture = Fixture::new(&["acme"]);
@@ -2176,6 +2193,7 @@ fn on_a_terminal_init_asks_for_the_tracker_until_answered_then_for_an_others_des
     assert_eq!(fixture.loopherd(&["herds"]).status.code(), Some(1));
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_an_empty_answer_takes_github() {
     let fixture = Fixture::new(&["acme"]);
@@ -2194,6 +2212,7 @@ fn on_a_terminal_an_empty_answer_takes_github() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_tracker_answers_the_question() {
     let fixture = Fixture::new(&["acme"]);
@@ -2416,6 +2435,7 @@ fn a_context_limit_under_the_minimum_is_refused() {
     assert!(!fixture.herds().exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_init_shows_each_inferred_value_takes_edits_and_re_asks_bad_ones() {
     let fixture = Fixture::new(&["acme", "bot"]);
@@ -2487,6 +2507,7 @@ fn on_a_terminal_init_shows_each_inferred_value_takes_edits_and_re_asks_bad_ones
     assert!(!fixture.herds().join("gadgets-lead.md").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_declining_the_summary_writes_nothing() {
     let fixture = Fixture::new(&["acme"]);
@@ -2501,6 +2522,7 @@ fn on_a_terminal_declining_the_summary_writes_nothing() {
     assert!(!fixture.repo().join("docs").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_without_a_build_file_init_asks_for_checks_until_one_is_given() {
     let fixture = Fixture::new(&["acme"]);
@@ -2525,6 +2547,7 @@ fn on_a_terminal_without_a_build_file_init_asks_for_checks_until_one_is_given() 
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_declining_the_suggested_checks_edits_each_then_adds_more() {
     let fixture = Fixture::new(&["acme"]);
@@ -2596,6 +2619,7 @@ fn npm_inits_placeholder_test_script_is_not_suggested() {
     assert!(herd.contains("   - `npm run lint`\n5."), "{herd}");
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_taken_herd_name_or_lead_prompt_is_asked_again() {
     let fixture = Fixture::new(&["acme"]);
@@ -2631,6 +2655,7 @@ fn on_a_terminal_a_taken_herd_name_or_lead_prompt_is_asked_again() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_branch_that_cant_go_in_the_prompt_is_asked_again() {
     let fixture = Fixture::new(&["acme"]);
@@ -2643,6 +2668,7 @@ fn on_a_terminal_a_branch_that_cant_go_in_the_prompt_is_asked_again() {
     assert!(herd.contains("--base trunk"), "{herd}");
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_an_unmatched_account_is_asked_from_the_logged_in_ones() {
     let fixture = Fixture::new(&["bot", "other"]);
@@ -2662,6 +2688,7 @@ fn on_a_terminal_an_unmatched_account_is_asked_from_the_logged_in_ones() {
     assert!(fixture.gh_calls().contains("auth token --user other"));
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_flags_answer_their_questions() {
     let fixture = Fixture::new(&["acme"]);
@@ -2678,6 +2705,7 @@ fn on_a_terminal_flags_answer_their_questions() {
     assert!(shown.contains("  max     2 workers at once"), "{shown}");
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_entered_through_asks_each_setting_and_changes_nothing() {
     let fixture = Fixture::new(&["acme"]);
@@ -2725,6 +2753,7 @@ fn without_locks(mut listing: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> 
 }
 
 /// `listing` without the `<file>.bak-<timestamp>` copies an upgrade makes.
+#[cfg(unix)]
 fn without_backups(mut listing: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> {
     listing.retain(|(path, _)| !path.to_string_lossy().contains(".bak-"));
     listing
@@ -2780,6 +2809,7 @@ fn fill_in_the_source(fixture: &Fixture) {
     .unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_entered_through_changes_nothing_for_each_tracker() {
     for tracker in TRACKERS {
@@ -2798,6 +2828,7 @@ fn on_a_terminal_a_rerun_entered_through_changes_nothing_for_each_tracker() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_changes_max_for_each_tracker() {
     for tracker in TRACKERS {
@@ -2812,6 +2843,7 @@ fn on_a_terminal_a_rerun_changes_max_for_each_tracker() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_adds_a_lead_guarded_by_credentials_as_init_writes_one() {
     let fixture = Fixture::new(&["acme"]);
@@ -2851,6 +2883,7 @@ fn on_a_terminal_a_rerun_adds_a_lead_guarded_by_credentials_as_init_writes_one()
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_enter_keeps_a_gh_account_gh_has_since_logged_out_of() {
     let fixture = Fixture::new(&["acme"]);
@@ -2872,6 +2905,7 @@ fn on_a_terminal_enter_keeps_a_gh_account_gh_has_since_logged_out_of() {
     assert_eq!(fixture.config_listing(), before);
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_of_a_herd_from_before_the_grill_still_carries_a_branch() {
     let fixture = Fixture::new(&["acme"]);
@@ -2892,6 +2926,7 @@ fn on_a_terminal_a_rerun_of_a_herd_from_before_the_grill_still_carries_a_branch(
     assert!(!fixture.herds().join("widgets-grill.md").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_then_offers_the_herds_pending_migrations() {
     let fixture = Fixture::new(&["acme"]);
@@ -2936,6 +2971,7 @@ fn a_rerun_of_an_invalid_herd_says_to_fix_it_first() {
     assert_eq!(fixture.config_listing(), before);
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_shows_a_changed_max_as_its_own_diff_and_applies_it_on_yes() {
     let fixture = Fixture::new(&["acme"]);
@@ -2968,6 +3004,7 @@ fn on_a_terminal_a_rerun_shows_a_changed_max_as_its_own_diff_and_applies_it_on_y
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_carries_a_changed_branch_into_the_herd_files_text() {
     let fixture = Fixture::new(&["acme"]);
@@ -3007,6 +3044,7 @@ fn on_a_terminal_a_rerun_carries_a_changed_branch_into_the_herd_files_text() {
     assert_eq!(fs::read_to_string(&lead_file).unwrap(), lead_was);
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_carries_a_changed_branch_into_a_routed_wayfinding_herd() {
     for tracker in TRACKERS {
@@ -3058,6 +3096,7 @@ fn on_a_terminal_a_rerun_carries_a_changed_branch_into_a_routed_wayfinding_herd(
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_skips_tailored_checks_naming_where_to_edit_them() {
     for tracker in TRACKERS {
@@ -3085,6 +3124,7 @@ fn on_a_terminal_a_rerun_skips_tailored_checks_naming_where_to_edit_them() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_adds_a_lead_as_init_writes_one() {
     for tracker in TRACKERS {
@@ -3121,6 +3161,7 @@ fn on_a_terminal_a_rerun_adds_a_lead_as_init_writes_one() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_adds_a_local_trackers_lead_when_the_tracker_doc_is_gone() {
     let fixture = Fixture::with_herd(&["--tracker", "local"]);
@@ -3160,6 +3201,7 @@ fn on_a_terminal_a_rerun_adds_a_local_trackers_lead_when_the_tracker_doc_is_gone
     assert_eq!(lead(fixture.config_listing()), lead(led));
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_of_a_github_herd_without_its_tracker_doc_asks_for_a_lead() {
     for crlf in [false, true] {
@@ -3203,6 +3245,7 @@ fn off_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_stil
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_asks_no_lead() {
     let fixture = Fixture::with_herd(TRACKERS[2]);
@@ -3232,6 +3275,7 @@ fn on_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_asks_
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_an_unreadable_herd_file_is_refused_before_the_name_is_asked() {
     let fixture = Fixture::new(&["acme"]);
@@ -3247,6 +3291,7 @@ fn on_a_terminal_an_unreadable_herd_file_is_refused_before_the_name_is_asked() {
     assert!(!fixture.herds().join("widgets.toml").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_the_limit_question_and_summary_show_config_tomls_default() {
     let fixture = Fixture::new(&["acme"]);
@@ -3270,6 +3315,7 @@ fn on_a_terminal_the_limit_question_and_summary_show_config_tomls_default() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_the_summary_says_an_unset_limit_takes_the_default() {
     let fixture = Fixture::new(&["acme"]);
@@ -3284,6 +3330,7 @@ fn on_a_terminal_the_summary_says_an_unset_limit_takes_the_default() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_limit_of_exactly_80_percent_is_taken_and_one_more_asked_again() {
     let fixture = Fixture::new(&["acme"]);
@@ -3320,6 +3367,7 @@ fn a_context_limit_of_exactly_80_percent_of_the_window_is_taken() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_branch_with_whitespace_is_asked_again() {
     let fixture = Fixture::new(&["acme"]);
@@ -3336,6 +3384,7 @@ fn on_a_terminal_a_branch_with_whitespace_is_asked_again() {
     assert!(herd.contains("--base trunk"), "{herd}");
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_repo_answer_outside_git_is_asked_again_naming_no_flag() {
     let fixture = Fixture::new(&["acme"]);
@@ -3358,6 +3407,7 @@ fn on_a_terminal_a_repo_answer_outside_git_is_asked_again_naming_no_flag() {
     assert!(!shown.contains("--repo"), "{shown}");
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_max_too_big_for_a_herd_file_says_so() {
     let fixture = Fixture::new(&["acme"]);
@@ -3386,7 +3436,7 @@ fn a_package_json_init_cant_parse_is_warned_about_and_suggests_nothing() {
     assert!(
         stderr.contains(&format!(
             "warning: can't read {}, so it suggests no checks",
-            fixture.repo().join("package.json").display()
+            fixture.shown_repo().join("package.json").display()
         )),
         "{stderr}"
     );
@@ -3446,6 +3496,7 @@ fn cargo_toml_and_package_json_both_suggest_checks() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_the_summary_names_the_labels_and_docs_writing_creates() {
     let fixture = Fixture::new(&["acme"]);
@@ -3491,6 +3542,7 @@ fn a_repo_git_refuses_to_read_is_refused_with_gits_reason() {
     assert!(!stderr.contains("not in a git repo"), "{stderr}");
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_repo_answer_git_refuses_to_read_shows_gits_reason() {
     let fixture = Fixture::new(&["acme"]);
@@ -3519,6 +3571,9 @@ fn on_a_terminal_a_repo_answer_git_refuses_to_read_shows_gits_reason() {
     assert!(shown.contains("safe.directory"), "{shown}");
 }
 
+/// The terminal half of the pair runs only on Unix.
+const BOTH_REFUSALS_PASSED: &str = if cfg!(unix) { "2 passed" } else { "1 passed" };
+
 #[test]
 fn git_refusals_are_seen_under_a_global_and_system_safe_directory_wildcard() {
     let root = tempfile::tempdir().unwrap();
@@ -3539,7 +3594,7 @@ fn git_refusals_are_seen_under_a_global_and_system_safe_directory_wildcard() {
 
     let stdout = text(&out.stdout);
     assert!(
-        out.status.success() && stdout.contains("2 passed"),
+        out.status.success() && stdout.contains(BOTH_REFUSALS_PASSED),
         "stdout:\n{stdout}\nstderr:\n{}",
         text(&out.stderr)
     );
@@ -3562,7 +3617,7 @@ fn git_refusals_are_seen_under_an_inherited_command_line_safe_directory_wildcard
 
     let stdout = text(&out.stdout);
     assert!(
-        out.status.success() && stdout.contains("2 passed"),
+        out.status.success() && stdout.contains(BOTH_REFUSALS_PASSED),
         "stdout:\n{stdout}\nstderr:\n{}",
         text(&out.stderr)
     );
@@ -3599,6 +3654,7 @@ fn a_repo_with_no_build_file_warns_about_none() {
     assert!(!stderr.contains("warning:"), "{stderr}");
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_configured_window_alone_leaves_the_default_limit() {
     let fixture = Fixture::new(&["acme"]);
@@ -3618,6 +3674,7 @@ fn on_a_terminal_a_configured_window_alone_leaves_the_default_limit() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_configured_limit_over_the_cap_names_the_cap() {
     let fixture = Fixture::new(&["acme"]);
@@ -3640,6 +3697,7 @@ fn on_a_terminal_a_configured_limit_over_the_cap_names_the_cap() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_default_limit_over_a_configured_windows_cap_names_that_window() {
     let fixture = Fixture::new(&["acme"]);
@@ -3815,7 +3873,7 @@ fn diff_leaves_a_filled_in_shepherd_runbook_alone() {
 fn diff_shows_a_missing_shepherd_runbook_as_new() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
-    let path = fixture.repo().join("docs/agents/shepherd.md");
+    let path = fixture.shown_repo().join("docs/agents/shepherd.md");
     fs::remove_file(&path).unwrap();
 
     let out = fixture.init(&["--diff"]);
@@ -3849,13 +3907,16 @@ fn an_agents_md_init_cant_append_to_is_left_as_it_was_with_no_other_file() {
     let fixture = Fixture::new(&["acme"]);
     let agents = fixture.repo().join("AGENTS.md");
     fs::write(&agents, "# Widgets\n").unwrap();
-    fs::set_permissions(&agents, fs::Permissions::from_mode(0o444)).unwrap();
+    read_only(&agents);
 
     let out = fixture.init(&[]);
 
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        text(&out.stderr).contains(&format!("write {}", agents.display())),
+        text(&out.stderr).contains(&format!(
+            "write {}",
+            fixture.shown_repo().join("AGENTS.md").display()
+        )),
         "{}",
         text(&out.stderr)
     );
@@ -3865,6 +3926,7 @@ fn an_agents_md_init_cant_append_to_is_left_as_it_was_with_no_other_file() {
     assert!(!fixture.gh_calls().contains("label create"));
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_the_summary_names_a_section_added_to_an_existing_agents_md() {
     let fixture = Fixture::new(&["acme"]);
@@ -3898,6 +3960,7 @@ fn loopherd_in_a_code_block_is_not_a_loopherd_section() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlinked_agents_md_is_left_alone_with_a_step_to_add_the_section() {
     let fixture = Fixture::new(&["acme"]);
@@ -3919,6 +3982,7 @@ fn a_symlinked_agents_md_is_left_alone_with_a_step_to_add_the_section() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn an_unreadable_loopherd_doc_is_left_as_it_was() {
     let fixture = Fixture::new(&["acme"]);
@@ -3934,6 +3998,7 @@ fn an_unreadable_loopherd_doc_is_left_as_it_was() {
     assert_eq!(fs::read_to_string(&doc).unwrap(), "ours\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_append_truncates_agents_md_back_and_removes_the_files_and_dirs_init_created() {
     let fixture = Fixture::new(&["acme"]);
@@ -3950,6 +4015,7 @@ fn a_failed_append_truncates_agents_md_back_and_removes_the_files_and_dirs_init_
     assert!(!fixture.herds().exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_append_keeps_the_dirs_that_were_there_before_init() {
     let fixture = Fixture::new(&["acme"]);
@@ -3968,9 +4034,10 @@ fn a_failed_append_keeps_the_dirs_that_were_there_before_init() {
 }
 
 /// Runs init with files capped at `blocks` 512-byte blocks.
+#[cfg(unix)]
 fn init_with_file_limit(fixture: &Fixture, blocks: usize) -> std::process::Output {
     fixture.run(
-        Command::new("sh")
+        fakes::sh()
             .args([
                 "-c",
                 r#"ulimit -S -f "$1"; trap '' XFSZ; shift; exec "$@""#,
@@ -3983,6 +4050,7 @@ fn init_with_file_limit(fixture: &Fixture, blocks: usize) -> std::process::Outpu
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn a_loopherd_doc_that_would_land_outside_the_repo_is_left_to_a_step() {
     for (link, target) in [("docs", "outside_docs"), ("docs/agents", "outside_agents")] {
@@ -4023,6 +4091,7 @@ fn a_loopherd_doc_that_would_land_outside_the_repo_is_left_to_a_step() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn tracker_docs_that_would_land_outside_the_repo_are_left_to_steps() {
     for (link, target) in [("docs", "outside_docs"), ("docs/agents", "outside_agents")] {
@@ -4055,6 +4124,7 @@ fn tracker_docs_that_would_land_outside_the_repo_are_left_to_steps() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn repo_docs_that_would_land_in_the_git_dir_are_left_to_steps() {
     let fixture = Fixture::new(&["acme"]);
@@ -4077,6 +4147,7 @@ fn repo_docs_that_would_land_in_the_git_dir_are_left_to_steps() {
 }
 
 /// Every file under `dir`, recursively.
+#[cfg(unix)]
 fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files = vec![];
     for entry in fs::read_dir(dir).unwrap() {
@@ -4134,6 +4205,7 @@ fn a_crlf_agents_md_gets_a_crlf_section() {
     assert!(!written.replace("\r\n", "").contains('\n'), "{written:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_dangling_agents_md_symlink_is_left_alone_with_a_step() {
     let fixture = Fixture::new(&["acme"]);
@@ -4151,6 +4223,7 @@ fn a_dangling_agents_md_symlink_is_left_alone_with_a_step() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlinked_agents_md_with_a_loopherd_section_gets_no_step() {
     let fixture = Fixture::new(&["acme"]);
@@ -4180,6 +4253,7 @@ fn a_loopherd_heading_on_the_first_line_after_a_bom_is_a_loopherd_section() {
     assert_eq!(repo_file(&fixture, "AGENTS.md"), agents);
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_declining_the_summary_leaves_an_existing_agents_md_as_it_was() {
     let fixture = Fixture::new(&["acme"]);
@@ -4225,6 +4299,7 @@ fn a_backtick_line_with_a_backtick_after_the_run_opens_no_fence() {
     assert_eq!(repo_file(&fixture, "AGENTS.md"), agents);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_new_repo_doc_init_cant_write_is_refused_before_any_change() {
     let fixture = Fixture::new(&["acme"]);
@@ -4253,6 +4328,7 @@ fn a_new_repo_doc_init_cant_write_is_refused_before_any_change() {
     assert!(!fixture.herds().exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_read_only_repo_without_agents_md_is_refused_before_any_change() {
     let fixture = Fixture::new(&["acme"]);
@@ -4282,6 +4358,7 @@ fn a_read_only_repo_without_agents_md_is_refused_before_any_change() {
     assert!(!fixture.herds().exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn an_unwritable_herds_dir_or_config_dir_is_refused_before_any_change() {
     for read_only in ["config", "herds"] {
@@ -4311,6 +4388,7 @@ fn an_unwritable_herds_dir_or_config_dir_is_refused_before_any_change() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_read_only_repo_root_is_refused_after_a_writable_new_doc() {
     let fixture = Fixture::new(&["acme"]);
@@ -4380,6 +4458,7 @@ fn a_tilde_line_with_a_backtick_after_the_run_opens_a_fence() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_relative_config_dir_in_a_cwd_init_cant_write_is_refused_before_any_change() {
     let fixture = Fixture::new(&["acme"]);
@@ -4394,7 +4473,7 @@ fn a_relative_config_dir_in_a_cwd_init_cant_write_is_refused_before_any_change()
     fs::set_permissions(fixture.repo(), fs::Permissions::from_mode(0o555)).unwrap();
 
     let out = fixture.run(
-        Command::new("sh")
+        fakes::sh()
             .args([
                 "-c",
                 r#"LOOPHERD_CONFIG_DIR=cfg exec "$@""#,
@@ -4510,6 +4589,7 @@ impl Fixture {
         ]
     }
 
+    #[cfg(unix)]
     fn loopherd_with(&self, env: &[(String, String)], args: &[&str]) -> Output {
         self.run(
             Command::new(env!("CARGO_BIN_EXE_loopherd"))
@@ -4534,6 +4614,8 @@ impl Fixture {
     }
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn a_local_tracker_herd_feeds_the_ready_unblocked_issues_pushed_to_the_default_branch() {
     let fixture = Fixture::new(&["acme"]);
@@ -4558,6 +4640,8 @@ fn a_local_tracker_herd_feeds_the_ready_unblocked_issues_pushed_to_the_default_b
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn the_local_queue_names_each_issues_id_type_skill_slug_and_path() {
     let fixture = Fixture::new(&["acme"]);
@@ -4565,7 +4649,7 @@ fn the_local_queue_names_each_issues_id_type_skill_slug_and_path() {
     assert_ok(&fixture.init(&["--tracker", "local"]));
 
     let tasks = fixture.run(
-        Command::new("sh")
+        fakes::sh()
             .args(["-c", &fixture.herd_get("queue.source")])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
@@ -4585,6 +4669,8 @@ fn the_local_queue_names_each_issues_id_type_skill_slug_and_path() {
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn a_long_feature_name_is_cut_and_hashed_so_the_member_name_fits() {
     let fixture = Fixture::new(&["acme"]);
@@ -4606,6 +4692,8 @@ fn a_long_feature_name_is_cut_and_hashed_so_the_member_name_fits() {
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn two_cut_features_whose_names_hash_alike_still_get_different_ids() {
     let fixture = Fixture::new(&["acme"]);
@@ -4633,6 +4721,8 @@ fn two_cut_features_whose_names_hash_alike_still_get_different_ids() {
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn the_local_done_check_passes_once_the_default_branch_marks_the_issue_resolved() {
     let fixture = Fixture::new(&["acme"]);
@@ -4643,7 +4733,7 @@ fn the_local_done_check_passes_once_the_default_branch_marks_the_issue_resolved(
     let check = |path: &str| {
         fixture
             .run(
-                Command::new("sh")
+                fakes::sh()
                     .args([
                         "-c",
                         &done
@@ -4725,6 +4815,8 @@ fn the_local_worker_prompt_claims_and_resolves_by_editing_the_issue_file() {
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn an_existing_local_markdown_tracker_doc_gets_the_local_snippets() {
     let fixture = Fixture::new(&["acme"]);
@@ -4770,6 +4862,8 @@ impl Fixture {
     }
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn a_local_tracker_without_github_makes_no_gh_call_and_feeds_from_origin() {
     let fixture = Fixture::new(&["acme"]);
@@ -4801,6 +4895,8 @@ fn a_local_tracker_without_github_makes_no_gh_call_and_feeds_from_origin() {
     assert_eq!(fixture.gh_calls(), "");
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn a_local_tracker_without_github_hands_in_a_pushed_branch_and_never_mentions_gh() {
     let fixture = Fixture::new(&["acme"]);
@@ -4841,6 +4937,7 @@ impl Fixture {
     /// Commits `issues` and sets origin/main to them under a GitHub origin,
     /// returning env under which origin can't be reached, so init falls back
     /// to the local origin/HEAD.
+    #[cfg(unix)]
     fn commit_local_issues_under_github_origin(
         &self,
         issues: &[(&str, &str)],
@@ -4863,6 +4960,7 @@ impl Fixture {
 
     /// Asserts init made no gh call, warned that `shown` has no merged
     /// check, and wrote a herd with no merged check and no PR hand-in.
+    #[cfg(unix)]
     fn assert_herd_without_github(&self, out: &Output, shown: &[u8], warning: &str) {
         assert_ok(out);
         assert_eq!(self.gh_calls(), "");
@@ -4879,6 +4977,8 @@ impl Fixture {
     }
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn no_github_gives_a_github_origin_a_local_herd_without_gh() {
     let fixture = Fixture::new(&["acme"]);
@@ -4901,6 +5001,8 @@ fn no_github_gives_a_github_origin_a_local_herd_without_gh() {
     );
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn diff_reads_no_github_back_from_a_herd_init_wrote_without_it() {
     let fixture = Fixture::new(&["acme"]);
@@ -4917,6 +5019,7 @@ fn diff_reads_no_github_back_from_a_herd_init_wrote_without_it() {
     assert_eq!(fixture.gh_calls(), "");
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_gh_account_keeps_a_github_origins_local_herd_on_github() {
     let fixture = Fixture::new(&["acme"]);
@@ -4941,6 +5044,7 @@ fn on_a_terminal_a_gh_account_keeps_a_github_origins_local_herd_on_github() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_github_origins_local_herd_takes_enter_for_no_github() {
     let fixture = Fixture::new(&["acme"]);
@@ -5013,6 +5117,8 @@ fn no_github_refuses_another_tracker_a_repo_and_an_account() {
     );
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn a_local_tracker_without_github_takes_origins_default_branch_not_the_checked_out_one() {
     let fixture = Fixture::new(&["acme"]);
@@ -5048,7 +5154,7 @@ fn a_local_tracker_without_an_origin_remote_is_refused_before_any_change() {
         &format!(
             "loopherd init: {} has no origin remote; a herd's members branch from origin \
              and push to it, so add one\n",
-            fixture.repo().display()
+            fixture.shown_repo().display()
         ),
     );
     assert_eq!(fixture.gh_calls(), "");
@@ -5082,6 +5188,7 @@ fn a_local_tracker_without_github_still_takes_repo() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_local_tracker_without_github_takes_enter_as_none() {
     let fixture = Fixture::new(&["acme"]);
@@ -5127,6 +5234,7 @@ fn a_default_branch_the_herds_shell_commands_cant_hold_is_refused() {
 
 impl Fixture {
     /// The tasks the herd's queue source prints for `issues` pushed to origin.
+    #[cfg(unix)]
     fn local_tasks(&self, issues: &[(&str, &str)]) -> String {
         let tasks = self.local_source(issues);
         assert_ok(&tasks);
@@ -5134,17 +5242,20 @@ impl Fixture {
     }
 
     /// Runs the herd's queue source over `issues` pushed to origin.
+    #[cfg(unix)]
     fn local_source(&self, issues: &[(&str, &str)]) -> Output {
         let env = self.push_local_issues(issues);
         assert_ok(&self.init(&["--tracker", "local"]));
         self.run(
-            Command::new("sh")
+            fakes::sh()
                 .args(["-c", &self.herd_get("queue.source")])
                 .envs(env.iter().map(|(k, v)| (k, v))),
         )
     }
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn an_issue_without_a_final_newline_or_with_crlf_lines_still_reads() {
     let fixture = Fixture::new(&["acme"]);
@@ -5166,6 +5277,8 @@ fn an_issue_without_a_final_newline_or_with_crlf_lines_still_reads() {
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn the_local_done_check_says_not_done_for_a_missing_file_and_reads_crlf() {
     let fixture = Fixture::new(&["acme"]);
@@ -5179,7 +5292,7 @@ fn the_local_done_check_says_not_done_for_a_missing_file_and_reads_crlf() {
             .replace("}}", "}");
         fixture
             .run(
-                Command::new("sh")
+                fakes::sh()
                     .args(["-c", &script])
                     .envs(env.iter().map(|(k, v)| (k, v))),
             )
@@ -5191,6 +5304,8 @@ fn the_local_done_check_says_not_done_for_a_missing_file_and_reads_crlf() {
     assert_eq!(check(".scratch/f/issues/09-gone.md"), Some(1));
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn blocked_by_blocks_on_every_number_it_names_and_on_a_list_below_it_unless_none() {
     let fixture = Fixture::new(&["acme"]);
@@ -5232,6 +5347,8 @@ fn blocked_by_blocks_on_every_number_it_names_and_on_a_list_below_it_unless_none
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn only_a_word_starting_with_a_number_names_a_blocker_and_a_missing_one_is_noted() {
     let fixture = Fixture::new(&["acme"]);
@@ -5272,6 +5389,8 @@ fn only_a_word_starting_with_a_number_names_a_blocker_and_a_missing_one_is_noted
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn a_blocker_names_its_first_numbers_and_a_path_names_its_own_feature() {
     let fixture = Fixture::new(&["acme"]);
@@ -5325,6 +5444,8 @@ fn a_blocker_names_its_first_numbers_and_a_path_names_its_own_feature() {
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn each_blocker_path_names_its_own_feature_and_a_relative_one_names_the_issues() {
     let fixture = Fixture::new(&["acme"]);
@@ -5379,6 +5500,8 @@ fn each_blocker_path_names_its_own_feature_and_a_relative_one_names_the_issues()
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn an_issue_file_whose_path_the_queue_cant_read_is_noted_on_stderr() {
     let fixture = Fixture::new(&["acme"]);
@@ -5407,13 +5530,15 @@ fn an_issue_file_whose_path_the_queue_cant_read_is_noted_on_stderr() {
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn the_local_source_and_done_retry_a_fetch_that_lost_a_race() {
     let fixture = Fixture::new(&["acme"]);
     let env = fixture.push_local_issues(&[(".scratch/f/issues/01-a.md", "Status: resolved\n")]);
     assert_ok(&fixture.init(&["--tracker", "local"]));
     let real_git = String::from_utf8(
-        Command::new("sh")
+        fakes::sh()
             .args(["-c", "command -v git"])
             .output()
             .unwrap()
@@ -5435,7 +5560,7 @@ fn the_local_source_and_done_retry_a_fetch_that_lost_a_race() {
     let run = |snippet: String| {
         let _ = fs::remove_file(&lost);
         fixture.run(
-            Command::new("sh")
+            fakes::sh()
                 .args(["-c", &snippet])
                 .envs(env.iter().map(|(k, v)| (k, v))),
         )
@@ -5453,6 +5578,8 @@ fn the_local_source_and_done_retry_a_fetch_that_lost_a_race() {
     assert!(lost.exists());
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn features_that_cut_or_reshape_to_the_same_id_get_distinct_ids() {
     let fixture = Fixture::new(&["acme"]);
@@ -5565,7 +5692,7 @@ fn diff_shows_a_missing_lead_prompt_and_repo_doc_as_whole_new_files() {
     let lead_file = fixture.herds().join("widgets-lead.md");
     let lead = fs::read_to_string(&lead_file).unwrap();
     fs::remove_file(&lead_file).unwrap();
-    let loopherd_doc = fixture.repo().join("docs/agents/loopherd.md");
+    let loopherd_doc = fixture.shown_repo().join("docs/agents/loopherd.md");
     fs::remove_file(&loopherd_doc).unwrap();
     let before = everything(&fixture);
 
@@ -5618,7 +5745,7 @@ fn diff_shows_a_missing_grill_prompt_as_a_whole_new_file() {
 fn diff_shows_drift_in_a_repo_doc_init_wrote() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
-    let tracker = fixture.repo().join("docs/agents/issue-tracker.md");
+    let tracker = fixture.shown_repo().join("docs/agents/issue-tracker.md");
     let mine = format!("{}Ours too.\n", fs::read_to_string(&tracker).unwrap());
     fs::write(&tracker, mine).unwrap();
 
@@ -5702,6 +5829,7 @@ fn diff_refuses_a_herd_name_that_points_at_another_repo() {
     assert_eq!(text(&out.stdout), "");
 }
 
+#[cfg(unix)]
 #[test]
 fn diff_exits_2_when_it_cant_read_a_herd_file() {
     let fixture = Fixture::new(&["acme"]);
@@ -5727,7 +5855,7 @@ fn diff_shows_the_loopherd_section_init_would_append_to_a_read_only_agents_md() 
     assert_ok(&fixture.init(&[]));
     let agents_md = fixture.repo().join("AGENTS.md");
     fs::write(&agents_md, "# Mine\n").unwrap();
-    fs::set_permissions(&agents_md, fs::Permissions::from_mode(0o444)).unwrap();
+    read_only(&agents_md);
 
     let out = fixture.init(&["--diff"]);
 
@@ -5735,7 +5863,7 @@ fn diff_shows_the_loopherd_section_init_would_append_to_a_read_only_agents_md() 
     let stdout = text(&out.stdout);
     let hunk = format!(
         "--- {shown}\n+++ {shown} (init now)\n@@ -1 +1,",
-        shown = agents_md.display()
+        shown = fixture.shown_repo().join("AGENTS.md").display()
     );
     let at = stdout.find(&hunk).unwrap_or_else(|| panic!("{stdout}"));
     let body = &stdout[at + hunk.len()..];
@@ -5779,7 +5907,7 @@ fn diff_shows_drift_in_loopherd_md_and_triage_labels_md() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let stdout = text(&out.stdout);
     for doc in docs {
-        let shown = fixture.repo().join(doc).display().to_string();
+        let shown = fixture.shown_repo().join(doc).display().to_string();
         let header = format!("--- {shown}\n+++ {shown} (init now)\n");
         let at = stdout
             .find(&header)
@@ -5805,6 +5933,8 @@ fn diff_exits_2_on_a_tracker_desc_without_tracker_other() {
     assert_eq!(text(&out.stdout), "");
 }
 
+const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
 #[test]
 fn diff_exits_2_without_home() {
     let fixture = Fixture::new(&["acme"]);
@@ -5813,12 +5943,12 @@ fn diff_exits_2_without_home() {
     let out = fixture.run(
         Command::new(env!("CARGO_BIN_EXE_loopherd"))
             .args(["init", "--diff"])
-            .env_remove("HOME"),
+            .env_remove(HOME),
     );
 
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
     assert!(
-        text(&out.stderr).contains("HOME is not set"),
+        text(&out.stderr).contains(&format!("{HOME} is not set")),
         "{}",
         text(&out.stderr)
     );
@@ -5860,6 +5990,8 @@ fn diff_keeps_the_recorded_checks_around_a_reworded_one() {
     );
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn diff_right_after_a_local_init_without_github_prints_nothing_and_makes_no_gh_call() {
     let fixture = Fixture::new(&["acme"]);
@@ -5935,6 +6067,8 @@ fn diff_reads_back_the_repo_from_a_merged_that_starts_with_gh() {
     assert_eq!(stdout.matches("\n-").count(), 1, "{stdout}");
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn diff_reads_no_repo_back_from_a_merged_that_isnt_the_gh_check() {
     let fixture = Fixture::new(&["acme"]);
@@ -5959,6 +6093,8 @@ fn diff_reads_no_repo_back_from_a_merged_that_isnt_the_gh_check() {
     assert_eq!(fixture.gh_calls(), "");
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn diff_shows_drift_in_each_file_a_local_init_wrote() {
     let fixture = Fixture::new(&["acme"]);
@@ -6394,6 +6530,7 @@ fn an_other_tracker_asks_for_a_pull_request_only_with_a_github_origin() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_detached_head_without_origin_head_asks_for_the_default_branch() {
     let fixture = Fixture::new(&["acme"]);
@@ -6528,16 +6665,9 @@ fn the_github_backlog_lists_open_issues_neither_ready_nor_blocked_keeping_those_
     assert_ok(&fixture.init(&[]));
 
     let backlog = fixture.run(
-        Command::new("sh")
+        fakes::sh()
             .args(["-c", &fixture.herd_get("queue.backlog")])
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    fixture.gh_dir().display(),
-                    std::env::var("PATH").unwrap()
-                ),
-            ),
+            .env("PATH", fakes::path_before([fixture.gh_dir()])),
     );
 
     assert_ok(&backlog);
@@ -6554,6 +6684,8 @@ fn the_github_backlog_lists_open_issues_neither_ready_nor_blocked_keeping_those_
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn the_local_backlog_lists_open_issue_files_neither_ready_nor_blocked_by_path_and_title() {
     let fixture = Fixture::new(&["acme"]);
@@ -6584,7 +6716,7 @@ fn the_local_backlog_lists_open_issue_files_neither_ready_nor_blocked_by_path_an
     assert_ok(&fixture.init(&["--tracker", "local"]));
 
     let backlog = fixture.run(
-        Command::new("sh")
+        fakes::sh()
             .args(["-c", &fixture.herd_get("queue.backlog")])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
@@ -6763,6 +6895,7 @@ fn a_lead_with_merge_on_gets_no_merge_guard_and_refuses_one_given() {
     assert_eq!(lead.get("merge_guard"), None, "{lead}");
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_init_explains_merge_guard_and_takes_credentials() {
     let fixture = Fixture::new(&["acme"]);
@@ -6861,6 +6994,8 @@ fn the_github_groom_prompt_defers_to_the_skill_and_writes_batch_lines_as_gh_comm
     }
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file() {
     let fixture = Fixture::new(&["acme"]);
@@ -6937,6 +7072,7 @@ fn an_unknown_with_is_refused_before_anything_is_written() {
     assert!(!fixture.repo().join("docs").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_init_asks_for_a_groom_template_and_enter_adds_it() {
     for tracker in TRACKERS {
@@ -6961,6 +7097,7 @@ fn on_a_terminal_init_asks_for_a_groom_template_and_enter_adds_it() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_answering_no_to_groom_writes_none() {
     for tracker in TRACKERS {
@@ -7000,6 +7137,7 @@ fn on_a_terminal_answering_no_to_groom_writes_none() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_with_groom_answers_the_question() {
     for tracker in TRACKERS {
@@ -7073,6 +7211,7 @@ fn diff_with_groom_shows_the_groom_template_init_would_add() {
 
 /// The local groom prompt's `form` line for `path`, with the prefix and
 /// suffix it says every command takes.
+#[cfg(unix)]
 fn local_groom_line(fixture: &Fixture, form: &str, path: &str) -> String {
     let prompt = groom(fixture)["prompt"].as_str().unwrap().to_string();
     let between = |start: &str, end: &str| {
@@ -7092,6 +7231,7 @@ fn local_groom_line(fixture: &Fixture, form: &str, path: &str) -> String {
         .replace("}}", "}")
 }
 
+#[cfg(unix)]
 fn origin_main(fixture: &Fixture) -> String {
     let origin = fixture.root.path().join("origin.git");
     let out = git_command(&origin)
@@ -7101,8 +7241,9 @@ fn origin_main(fixture: &Fixture) -> String {
     text(&out.stdout)
 }
 
+#[cfg(unix)]
 fn run_batch_line(fixture: &Fixture, line: &str) -> Output {
-    let mut command = Command::new("sh");
+    let mut command = fakes::sh();
     command
         .args(["-c", line])
         .current_dir(fixture.root.path())
@@ -7113,6 +7254,7 @@ fn run_batch_line(fixture: &Fixture, line: &str) -> Output {
     isolate_git_config(&mut command).output().unwrap()
 }
 
+#[cfg(unix)]
 fn local_groom_fixture(issues: &[(&str, &str)]) -> Fixture {
     let fixture = Fixture::new(&["acme"]);
     fixture.push_local_issues_to_plain_origin(issues);
@@ -7125,8 +7267,11 @@ fn local_groom_fixture(issues: &[(&str, &str)]) -> Fixture {
     fixture
 }
 
+#[cfg(unix)]
 const LOGIN: &str = ".scratch/auth/issues/01-login-form.md";
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn a_local_mark_ready_line_on_a_clean_up_to_date_main_pushes_only_its_own_commit() {
     let fixture = local_groom_fixture(LOCAL_ISSUES);
@@ -7141,6 +7286,8 @@ fn a_local_mark_ready_line_on_a_clean_up_to_date_main_pushes_only_its_own_commit
     );
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn a_local_mark_ready_line_refuses_a_checkout_with_an_unpushed_commit() {
     let fixture = local_groom_fixture(LOCAL_ISSUES);
@@ -7171,6 +7318,8 @@ fn a_local_mark_ready_line_refuses_a_checkout_with_an_unpushed_commit() {
     assert_eq!(origin_main(&fixture), before);
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn a_local_mark_ready_line_refuses_an_issue_file_with_uncommitted_edits() {
     let fixture = local_groom_fixture(LOCAL_ISSUES);
@@ -7191,6 +7340,8 @@ fn a_local_mark_ready_line_refuses_an_issue_file_with_uncommitted_edits() {
     assert_eq!(fs::read_to_string(&issue).unwrap(), edited);
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn local_mark_ready_and_close_lines_rewrite_only_the_first_status_line_in_any_form_the_backlog_reads()
  {
@@ -7231,6 +7382,8 @@ fn local_mark_ready_and_close_lines_rewrite_only_the_first_status_line_in_any_fo
     }
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn local_mark_ready_and_close_lines_add_a_status_line_above_the_comments_when_none_exists() {
     let crlf = ".scratch/auth/issues/05-crlf.md";
@@ -7267,8 +7420,7 @@ fn local_mark_ready_and_close_lines_add_a_status_line_above_the_comments_when_no
                 "{form} {path}"
             );
         }
-        let backlog =
-            fixture.run(Command::new("sh").args(["-c", &fixture.herd_get("queue.backlog")]));
+        let backlog = fixture.run(fakes::sh().args(["-c", &fixture.herd_get("queue.backlog")]));
         assert_ok(&backlog);
         for path in [crlf, bare] {
             assert!(
@@ -7280,6 +7432,7 @@ fn local_mark_ready_and_close_lines_add_a_status_line_above_the_comments_when_no
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn local_mark_ready_and_close_lines_keep_the_issue_files_mode() {
     use std::os::unix::fs::PermissionsExt;
@@ -7322,6 +7475,8 @@ fn local_mark_ready_and_close_lines_keep_the_issue_files_mode() {
     }
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn a_failed_local_mark_ready_or_close_line_leaves_no_tmp_file() {
     let missing = ".scratch/auth/issues/99-missing.md";
@@ -7341,6 +7496,7 @@ fn a_failed_local_mark_ready_or_close_line_leaves_no_tmp_file() {
 
 /// The parenthesised Status rewrite of the local groom `form` line for
 /// `path`, without the checkout guard or the commit around it.
+#[cfg(unix)]
 fn local_rewrite_step(fixture: &Fixture, form: &str, path: &str) -> String {
     let line = local_groom_line(fixture, form, path);
     let from = line.find("(cp -p ").unwrap() + 1;
@@ -7348,8 +7504,9 @@ fn local_rewrite_step(fixture: &Fixture, form: &str, path: &str) -> String {
     line[from..to].to_string()
 }
 
-fn run_in_repo(fixture: &Fixture, step: &str, path_var: &str) -> Output {
-    Command::new("sh")
+#[cfg(unix)]
+fn run_in_repo(fixture: &Fixture, step: &str, path_var: &std::ffi::OsStr) -> Output {
+    fakes::sh()
         .args(["-c", step])
         .current_dir(fixture.repo())
         .env("PATH", path_var)
@@ -7357,17 +7514,15 @@ fn run_in_repo(fixture: &Fixture, step: &str, path_var: &str) -> Output {
         .unwrap()
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn a_local_rewrite_whose_write_back_fails_leaves_the_issue_file_as_it_was() {
     let failing = TempDir::new().unwrap();
     for name in ["cat", "mv"] {
         executable(&failing.path().join(name), "#!/bin/sh\nexit 1\n");
     }
-    let path_var = format!(
-        "{}:{}",
-        failing.path().display(),
-        std::env::var("PATH").unwrap()
-    );
+    let path_var = fakes::path_before([failing.path()]);
     for form in ["mark ready", "close"] {
         let fixture = local_groom_fixture(LOCAL_ISSUES);
         let issue = fixture.repo().join(LOGIN);
@@ -7388,6 +7543,7 @@ fn a_local_rewrite_whose_write_back_fails_leaves_the_issue_file_as_it_was() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_local_rewrite_of_an_unreadable_issue_file_alone_exits_non_zero() {
     for form in ["mark ready", "close"] {
@@ -7399,7 +7555,7 @@ fn a_local_rewrite_of_an_unreadable_issue_file_alone_exits_non_zero() {
         let out = run_in_repo(
             &fixture,
             &local_rewrite_step(&fixture, form, LOGIN),
-            &std::env::var("PATH").unwrap(),
+            &std::env::var_os("PATH").unwrap(),
         );
 
         fs::set_permissions(&issue, fs::Permissions::from_mode(0o644)).unwrap();
@@ -7412,6 +7568,8 @@ fn a_local_rewrite_of_an_unreadable_issue_file_alone_exits_non_zero() {
     }
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn local_mark_ready_and_close_lines_keep_the_crlf_of_a_status_line_they_rewrite() {
     let crlf = ".scratch/auth/issues/05-crlf-status.md";
@@ -7439,9 +7597,11 @@ fn local_mark_ready_and_close_lines_keep_the_crlf_of_a_status_line_they_rewrite(
     }
 }
 
+#[cfg(unix)]
 const GROOM_EXPLANATION: &str = "A groomer triages unready tasks when the herd runs low, for you to approve.\r\n\
      Say no if you keep the backlog ready yourself.\r\n";
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_the_groom_question_shows_its_two_line_explanation_first() {
     let fixture = Fixture::new(&["acme"]);
@@ -7460,6 +7620,7 @@ fn on_a_terminal_the_groom_question_shows_its_two_line_explanation_first() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_each_question_explains_itself_above_its_prompt() {
     let fixture = Fixture::new(&["acme"]);
@@ -7505,6 +7666,7 @@ fn on_a_terminal_each_question_explains_itself_above_its_prompt() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn the_groom_explanation_is_left_out_when_with_groom_answers_or_off_a_terminal() {
     let fixture = Fixture::new(&["acme"]);
@@ -7553,6 +7715,7 @@ impl Fixture {
             files.push((doc.to_string(), self.repo().join(doc)));
         }
         let root = self.root.path().display().to_string();
+        let repo = toml::Value::from(self.shown_repo().display().to_string());
         files
             .iter()
             .map(|(name, path)| {
@@ -7562,6 +7725,7 @@ impl Fixture {
                 )
             })
             .collect::<String>()
+            .replace(&format!("repo = {repo}"), "repo = \"<root>/widgets\"")
             .replace(&root, "<root>")
     }
 }
@@ -7635,12 +7799,8 @@ impl Fixture {
     /// What the herd's queue source prints, run with the fake gh on PATH.
     fn github_tasks(&self) -> String {
         let source = self.herd_get("queue.source");
-        let path = format!(
-            "{}:{}",
-            self.gh_dir().display(),
-            std::env::var("PATH").unwrap()
-        );
-        let out = Command::new("sh")
+        let path = fakes::path_before([self.gh_dir()]);
+        let out = fakes::sh()
             .args(["-c", &source])
             .env("PATH", path)
             .output()
@@ -7804,6 +7964,7 @@ fn with_wayfinding_herds_shows_both_templates_valid_and_feed_names_each_members_
     );
 }
 
+#[cfg(unix)]
 const LOCAL_WAYFINDING_ISSUES: &[(&str, &str)] = &[
     (".scratch/f/issues/01-plain.md", "Status: ready-for-agent\n"),
     (
@@ -7824,6 +7985,8 @@ const LOCAL_WAYFINDING_ISSUES: &[(&str, &str)] = &[
     ),
 ];
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn with_wayfinding_the_local_queue_routes_the_wayfinding_words_on_the_status_line() {
     let fixture = Fixture::new(&["acme"]);
@@ -7831,7 +7994,7 @@ fn with_wayfinding_the_local_queue_routes_the_wayfinding_words_on_the_status_lin
     assert_ok(&fixture.init(&["--tracker", "local", "--with", "wayfinding"]));
 
     let tasks = fixture.run(
-        Command::new("sh")
+        fakes::sh()
             .args(["-c", &fixture.herd_get("queue.source")])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
@@ -7873,6 +8036,8 @@ fn the_local_wayfinding_template_names_its_member_by_id_and_resolves_the_issue_f
     }
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn a_local_herd_too_long_for_a_research_name_skips_its_wayfinding_issues() {
     let fixture = Fixture::new(&["acme"]);
@@ -7887,7 +8052,7 @@ fn a_local_herd_too_long_for_a_research_name_skips_its_wayfinding_issues() {
         .into();
 
     let tasks = fixture.run(
-        Command::new("sh")
+        fakes::sh()
             .args(["-c", &source])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
@@ -7969,6 +8134,7 @@ fn with_wayfinding_the_docs_init_writes_name_the_wayfinding_labels() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_init_asks_for_a_wayfinding_template_and_enter_adds_it() {
     let fixture = Fixture::new(&["acme"]);
@@ -7992,9 +8158,11 @@ fn on_a_terminal_init_asks_for_a_wayfinding_template_and_enter_adds_it() {
     wayfinding(&fixture);
 }
 
+#[cfg(unix)]
 const WAYFINDING_EXPLANATION: &str = "Routes research, domain and prototype tasks, by their wayfinding: label, to a\r\n\
      worker with its own prompt. Say no if this tracker holds only build work.\r\n";
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_answering_no_to_wayfinding_writes_the_single_template_queue() {
     let fixture = Fixture::new(&["acme"]);
@@ -8027,6 +8195,7 @@ fn on_a_terminal_answering_no_to_wayfinding_writes_the_single_template_queue() {
     assert!(herd["template"].get("wayfinding").is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_with_wayfinding_answers_the_question() {
     let fixture = Fixture::new(&["acme"]);
@@ -8065,6 +8234,8 @@ fn diff_reads_a_wayfinding_template_back_and_with_wayfinding_shows_the_one_init_
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn a_local_wayfinding_issue_in_a_long_feature_takes_a_shorter_cut_id_that_fits_its_name() {
     let fixture = Fixture::new(&["acme"]);
@@ -8081,7 +8252,7 @@ fn a_local_wayfinding_issue_in_a_long_feature_takes_a_shorter_cut_id_that_fits_i
     assert_ok(&fixture.init(&["--tracker", "local", "--with", "wayfinding"]));
 
     let tasks = fixture.run(
-        Command::new("sh")
+        fakes::sh()
             .args(["-c", &fixture.herd_get("queue.source")])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
@@ -8143,6 +8314,7 @@ fn with_groom_a_herd_name_too_long_for_its_groom_member_name_is_refused() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_herd_name_too_long_for_its_groom_member_name_isnt_offered_groom() {
     let fixture = Fixture::new(&["acme"]);
@@ -8179,6 +8351,7 @@ fn with_wayfinding_a_github_herd_name_too_long_for_a_research_name_is_refused() 
     assert!(!fixture.herds().join("widgets-platforms.toml").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_herd_name_too_long_for_a_research_name_isnt_offered_wayfinding() {
     let fixture = Fixture::new(&["acme"]);
@@ -8223,6 +8396,8 @@ fn grill_template(fixture: &Fixture) -> toml::Table {
         .clone()
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn every_tracker_gets_an_attended_grill_with_the_issue_templates_done_and_merged() {
     let desc = "Issues live in Linear, team WID.";
@@ -8286,6 +8461,7 @@ fn every_tracker_gets_an_attended_grill_with_the_issue_templates_done_and_merged
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_the_summary_lists_the_attended_grill() {
     let fixture = Fixture::new(&["acme"]);
@@ -8404,6 +8580,8 @@ fn the_grill_fallback_is_at_most_four_lines() {
     assert!(fallback.lines().count() <= 4, "{fallback}");
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn a_local_grill_resolves_its_issue_on_the_branch_and_hands_it_in_as_the_herd_does() {
     for (no_github, hand_in) in [
@@ -8725,12 +8903,8 @@ fn with_grill_batch_the_github_backlog_keeps_live_grills_and_waiting_batches() {
     assert_ok(&fixture.init(&["--with", "grill-batch"]));
 
     let backlog = fixture.herd_get("queue.backlog");
-    let path = format!(
-        "{}:{}",
-        fixture.gh_dir().display(),
-        std::env::var("PATH").unwrap()
-    );
-    let out = Command::new("sh")
+    let path = fakes::path_before([fixture.gh_dir()]);
+    let out = fakes::sh()
         .args(["-c", &backlog])
         .env("PATH", path)
         .output()
@@ -8788,12 +8962,8 @@ impl Fixture {
             .as_str()
             .unwrap()
             .replace("{number}", "21");
-        let path = format!(
-            "{}:{}",
-            self.gh_dir().display(),
-            std::env::var("PATH").unwrap()
-        );
-        Command::new("sh")
+        let path = fakes::path_before([self.gh_dir()]);
+        fakes::sh()
             .args(["-c", &done])
             .env("PATH", path)
             .status()
@@ -8942,6 +9112,7 @@ fn init_refuses_changing_nothing_when_the_grill_batch_prompt_exists() {
     assert_eq!(fixture.gh_calls(), "");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_grill_batch_prompt_or_herd_file_write_leaves_no_file() {
     for file in ["widgets-grill-batch.md", "widgets.toml"] {
@@ -9011,6 +9182,7 @@ fn a_local_tracker_takes_grill_batch_named_by_id_on_a_docs_branch() {
     );
 }
 
+#[cfg(unix)]
 const LOCAL_GRILL_ISSUES: &[(&str, &str)] = &[
     (".scratch/f/issues/01-plain.md", "Status: ready-for-agent\n"),
     (
@@ -9036,6 +9208,7 @@ const LOCAL_GRILL_ISSUES: &[(&str, &str)] = &[
 ];
 
 impl Fixture {
+    #[cfg(unix)]
     fn run_source(&self, env: &[(String, String)], herd: &str) -> Output {
         let source = self.loopherd(&["herd", "get", herd, "queue.source"]);
         let source: String =
@@ -9044,13 +9217,15 @@ impl Fixture {
                 .unwrap()
                 .into();
         self.run(
-            Command::new("sh")
+            fakes::sh()
                 .args(["-c", &source])
                 .envs(env.iter().map(|(k, v)| (k, v))),
         )
     }
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn with_grill_batch_the_local_queue_routes_batch_grills_ready_or_not_and_leaves_out_live_ones() {
     let fixture = Fixture::new(&["acme"]);
@@ -9075,6 +9250,8 @@ fn with_grill_batch_the_local_queue_routes_batch_grills_ready_or_not_and_leaves_
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn with_only_grill_batch_the_local_queue_routes_batch_grills_and_any_other_issue_to_issue() {
     let fixture = Fixture::new(&["acme"]);
@@ -9092,6 +9269,8 @@ fn with_only_grill_batch_the_local_queue_routes_batch_grills_and_any_other_issue
     );
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn a_local_herd_cuts_a_batch_grills_id_to_fit_its_name_and_skips_it_when_none_fits() {
     // "f-02" fills what a 15-character herd leaves a grill-batch id; 16 leave too little.
@@ -9140,6 +9319,7 @@ fn a_local_herd_cuts_a_batch_grills_id_to_fit_its_name_and_skips_it_when_none_fi
 
 impl Fixture {
     /// Pushes `text` at `path` as the only commit past main on origin's `branch`.
+    #[cfg(unix)]
     fn push_issue_branch(&self, branch: &str, path: &str, text: &str) {
         let origin = self.root.path().join("origin.git");
         git(&self.repo(), &["checkout", "-q", "-b", branch]);
@@ -9170,6 +9350,7 @@ impl Fixture {
 
     /// The exit code of the grill-batch done check for `path` on `branch`.
     /// Fills `{path}` and `{branch}` shell-quoted, as feed does.
+    #[cfg(unix)]
     fn local_batch_done(&self, env: &[(String, String)], path: &str, branch: &str) -> Option<i32> {
         let quote = |value: &str| format!("'{}'", value.replace('\'', r"'\''"));
         let done = self
@@ -9179,7 +9360,7 @@ impl Fixture {
             .replace("{{", "{")
             .replace("}}", "}");
         self.run(
-            Command::new("sh")
+            fakes::sh()
                 .args(["-c", &done])
                 .envs(env.iter().map(|(k, v)| (k, v))),
         )
@@ -9188,6 +9369,8 @@ impl Fixture {
     }
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn the_local_grill_batch_is_done_once_main_closes_it_or_its_branch_waits_on_the_human() {
     let fixture = Fixture::new(&["acme"]);
@@ -9269,6 +9452,8 @@ fn the_local_grill_batch_prompt_posts_its_batch_as_a_commit_on_its_own_branch() 
     assert_eq!(prompt, fs::read_to_string(&golden).unwrap());
 }
 
+// On Windows, git fails on the \\?\ GIT_COMMON_DIR loopherd sets for a plain origin.
+#[cfg(unix)]
 #[test]
 fn without_github_the_local_grill_batch_pushes_its_batch_with_plain_git() {
     let fixture = Fixture::new(&["acme"]);
@@ -9288,6 +9473,8 @@ fn without_github_the_local_grill_batch_pushes_its_batch_with_plain_git() {
     }
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn with_grill_batch_the_local_backlog_keeps_live_grills_and_waiting_batches() {
     let fixture = Fixture::new(&["acme"]);
@@ -9295,7 +9482,7 @@ fn with_grill_batch_the_local_backlog_keeps_live_grills_and_waiting_batches() {
     assert_ok(&fixture.init(&["--tracker", "local", "--with", "grill-batch"]));
 
     let backlog = fixture.run(
-        Command::new("sh")
+        fakes::sh()
             .args(["-c", &fixture.herd_get("queue.backlog")])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
@@ -9350,6 +9537,7 @@ fn herd_upgrade_gives_a_local_herd_without_grill_batch_the_herd_file_and_prompt_
     assert_ok(&fixture.loopherd(&["herds"]));
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_local_tracker_is_asked_for_grill_batch_and_the_summary_shows_the_answer() {
     for (answer, shown_as) in [("", "yes"), ("n", "no")] {
@@ -9524,6 +9712,7 @@ fn with_grill_batch_a_github_herd_name_too_long_for_a_grill_batch_name_is_refuse
     assert!(!fixture.herds().join("widgets-batchy.toml").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_init_asks_for_a_grill_batch_template_and_enter_adds_it() {
     let fixture = Fixture::new(&["acme"]);
@@ -9548,6 +9737,7 @@ fn on_a_terminal_init_asks_for_a_grill_batch_template_and_enter_adds_it() {
     grill_batch(&fixture);
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_an_existing_grill_batch_prompt_is_asked_again() {
     let fixture = Fixture::new(&["acme"]);
@@ -9589,6 +9779,7 @@ fn on_a_terminal_an_existing_grill_batch_prompt_is_asked_again() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_answering_no_to_grill_batch_writes_none() {
     let fixture = Fixture::new(&["acme"]);
@@ -9982,6 +10173,7 @@ fn merge_methods_init_cant_read_give_squash_off_a_terminal_rather_than_failing()
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_init_asks_for_the_merge_method_when_the_repo_allows_both_or_cant_say() {
     let both = Fixture::new(&["acme"]);
@@ -10012,6 +10204,7 @@ fn on_a_terminal_init_asks_for_the_merge_method_when_the_repo_allows_both_or_can
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_repo_allowing_one_merge_method_is_not_asked() {
     let fixture = Fixture::new(&["acme"]);
@@ -10028,6 +10221,7 @@ fn on_a_terminal_a_repo_allowing_one_merge_method_is_not_asked() {
     assert!(lead_merge_line(&fixture).contains(" --merge --match-head-commit"));
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_adding_a_lead_asks_for_the_merge_method_as_init_does() {
     let fixture = Fixture::new(&["acme"]);
@@ -10087,6 +10281,7 @@ fn a_rerun_switches_the_guard_and_account_of_a_lead_whose_merge_line_says_merge(
     assert!(herd.contains("gh auth token --user other)"), "{herd}");
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_adding_a_lead_asks_for_the_merge_method_when_gh_has_no_token() {
     let fixture = Fixture::new(&["acme"]);
@@ -10167,6 +10362,7 @@ fn off_a_terminal_a_repo_allowing_one_merge_method_gets_no_note() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_unreadable_merge_methods_message_shows_the_first_line_of_ghs_error() {
     let fixture = Fixture::new(&["acme"]);
@@ -10335,6 +10531,7 @@ fn a_herd_init_writes_with_merge_has_squash_merge_declined() {
     assert_eq!(declined, Some(vec!["squash-merge".into()]));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_rerun_adding_a_lead_with_merge_has_squash_merge_declined() {
     let fixture = Fixture::new(&["acme"]);
@@ -10371,6 +10568,7 @@ fn a_rerun_adding_a_lead_with_merge_has_squash_merge_declined() {
     assert_eq!(text(&upgrade.stdout), "herd widgets is up to date\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_rerun_adding_a_lead_with_merge_keeps_one_squash_merge_in_declined() {
     let fixture = Fixture::new(&["acme"]);
@@ -10407,6 +10605,7 @@ fn a_rerun_adding_a_lead_with_merge_keeps_one_squash_merge_in_declined() {
     assert_eq!(squash_merges.count(), 1, "{declined:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_rerun_adding_a_lead_with_merge_keeps_a_crlf_herd_files_line_endings_in_its_diff() {
     let fixture = Fixture::new(&["acme"]);
@@ -10451,6 +10650,7 @@ fn a_herd_init_writes_with_squash_declines_nothing() {
     assert!(!herd_toml(&fixture).contains_key("declined"));
 }
 
+#[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_changing_the_branch_renders_an_accepted_wayfinding_with_it() {
     let fixture = Fixture::new(&["acme"]);
