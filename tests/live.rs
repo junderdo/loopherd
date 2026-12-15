@@ -3185,7 +3185,14 @@ impl IsolatedServer {
 
     fn stop(&mut self) {
         self.ok(&["server", "stop"]);
-        self.server.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.server.try_wait().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "herdr server still running 10 s after `server stop`"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     fn herdr(&self) -> Command {
@@ -3768,8 +3775,11 @@ fn a_view_herdr_stops_keeps_its_record_and_none_outlives_the_reopened_one() {
     server.start_again();
 
     let (after, _) = server.view();
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let pids: Vec<u32> = server.loopherds().into_iter().map(|(pid, _)| pid).collect();
+    let pids: Vec<u32> = server
+        .wait_for_loopherds(1)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect();
     assert_ne!(after, before);
     assert_eq!(pids, [after]);
 }
