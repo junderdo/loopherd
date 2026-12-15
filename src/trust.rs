@@ -131,6 +131,51 @@ impl Trust {
         write_json(&self.record, &Value::from(recorded))
     }
 
+    /// Removes the whole `projects` entry of each recorded dir that is gone,
+    /// and the record of one whose entry was already gone: a Claude saving
+    /// what it read earlier can put an entry back, for the next call to remove.
+    pub fn forget_gone(&self) -> Result<()> {
+        if !self.record.exists() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let recorded = self.recorded()?;
+        if !recorded.iter().any(|key| gone(key)) {
+            return Ok(());
+        }
+        let mut config = self.read_config()?;
+        let mut removed = false;
+        let mut kept = vec![];
+        for key in recorded {
+            if !gone(&key) {
+                kept.push(key);
+                continue;
+            }
+            let projects = config.get_mut("projects").and_then(Value::as_object_mut);
+            if projects.is_some_and(|p| p.remove(&key).is_some()) {
+                removed = true;
+                kept.push(key);
+            }
+        }
+        if removed {
+            write_json(&self.config, &config)?;
+        }
+        write_json(&self.record, &Value::from(kept))
+    }
+
+    /// Each recorded dir that is gone while its `projects` entry remains.
+    pub fn left_behind(&self) -> Result<Vec<String>> {
+        let recorded = self.recorded()?;
+        if recorded.is_empty() {
+            return Ok(vec![]);
+        }
+        let config = self.read_config()?;
+        Ok(recorded
+            .into_iter()
+            .filter(|key| gone(key) && config["projects"].get(key).is_some())
+            .collect())
+    }
+
     fn holds(&self, key: &str) -> Result<bool> {
         let config = self.read_config()?;
         Ok(config["projects"][key]["hasTrustDialogAccepted"] == Value::Bool(true))
@@ -158,6 +203,19 @@ impl Trust {
             crate::lock::open(&file).with_context(|| format!("open {}", file.display()))?;
         Lock::wait(opened, BRIEF).with_context(|| format!("lock {}", file.display()))
     }
+}
+
+/// Whether `screen` shows Claude's dialog asking to trust its folder.
+pub fn dialog_showing(screen: &str) -> bool {
+    // A narrow pane wraps the dialog's text inside its box.
+    let words = screen.replace('│', " ").to_lowercase();
+    let text = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    text.contains("i trust this folder") || text.contains("trust this folder?")
+}
+
+/// Whether a recorded key's dir no longer exists. One that can't be checked counts as there.
+fn gone(key: &str) -> bool {
+    Path::new(key).try_exists().is_ok_and(|exists| !exists)
 }
 
 /// The `projects` key Claude uses for `dir`: its real path, through any
@@ -398,6 +456,132 @@ mod tests {
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         let written = std::fs::read_to_string(dotfiles.join("claude.json")).unwrap();
         assert!(written.contains("/w/a"), "{written}");
+    }
+
+    fn clone_in(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn forgetting_gone_clones_removes_only_recorded_entries_whose_dir_is_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = trust(root.path());
+        let (gone, kept) = (clone_in(root.path(), "gone"), clone_in(root.path(), "kept"));
+        let mine = root.path().join("mine");
+        trust.grant(&gone).unwrap();
+        trust.grant(&kept).unwrap();
+        let mut file = config(root.path());
+        file["projects"][mine.to_str().unwrap()] =
+            serde_json::json!({"hasTrustDialogAccepted": true});
+        write_json(&Paths::under(root.path()).claude_json, &file).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+
+        trust.forget_gone().unwrap();
+
+        let projects = &config(root.path())["projects"];
+        assert!(projects.get(gone.to_str().unwrap()).is_none(), "{projects}");
+        assert_eq!(
+            projects[kept.to_str().unwrap()]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(
+            projects[mine.to_str().unwrap()]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(trust.recorded().unwrap().len(), 2);
+
+        trust.forget_gone().unwrap();
+        assert_eq!(trust.recorded().unwrap(), [kept.to_str().unwrap()]);
+    }
+
+    #[test]
+    fn forgetting_a_gone_clone_whose_entry_claude_already_dropped_drops_its_record() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = trust(root.path());
+        let gone = clone_in(root.path(), "gone");
+        trust.grant(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        std::fs::write(Paths::under(root.path()).claude_json, r#"{"projects": {}}"#).unwrap();
+
+        trust.forget_gone().unwrap();
+
+        assert!(trust.recorded().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_entry_a_stale_save_puts_back_after_forgetting_is_removed_next_time() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = trust(root.path());
+        let gone = clone_in(root.path(), "gone");
+        trust.grant(&gone).unwrap();
+        let stale = std::fs::read_to_string(Paths::under(root.path()).claude_json).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+
+        trust.forget_gone().unwrap();
+        std::fs::write(Paths::under(root.path()).claude_json, stale).unwrap();
+        trust.forget_gone().unwrap();
+
+        assert!(
+            config(root.path())["projects"]
+                .get(gone.to_str().unwrap())
+                .is_none()
+        );
+        assert_eq!(trust.recorded().unwrap(), [gone.to_str().unwrap()]);
+    }
+
+    #[test]
+    fn forgetting_with_nothing_recorded_writes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+
+        trust(root.path()).forget_gone().unwrap();
+
+        assert!(!Paths::under(root.path()).claude_json.exists());
+        assert!(!root.path().join("trusted.json").exists());
+    }
+
+    #[test]
+    fn left_behind_names_gone_recorded_clones_whose_entry_remains_and_changes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = trust(root.path());
+        let (gone, dropped, kept) = (
+            clone_in(root.path(), "gone"),
+            clone_in(root.path(), "dropped"),
+            clone_in(root.path(), "kept"),
+        );
+        for dir in [&gone, &dropped, &kept] {
+            trust.grant(dir).unwrap();
+        }
+        let mut file = config(root.path());
+        let projects = file["projects"].as_object_mut().unwrap();
+        projects.remove(dropped.to_str().unwrap());
+        write_json(&Paths::under(root.path()).claude_json, &file).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        std::fs::remove_dir(&dropped).unwrap();
+        let before = std::fs::read_to_string(Paths::under(root.path()).claude_json).unwrap();
+
+        let left = trust.left_behind().unwrap();
+
+        assert_eq!(left, [gone.to_str().unwrap()]);
+        let after = std::fs::read_to_string(Paths::under(root.path()).claude_json).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(trust.recorded().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_trust_dialog_is_recognized_in_each_wording_and_however_its_box_wraps() {
+        for screen in [
+            " Accessing workspace:\n\n /w/a\n\n \u{276f} No, exit\n   Yes, I trust this folder\n",
+            "\u{2502} Yes, I trust \u{2502}\n\u{2502} this folder \u{2502}\n",
+            "Do you trust this folder?\n\u{276f} 1. Yes\n  2. No\n",
+            "Trust this folder?\n\u{276f} 1. Yes, proceed\n  2. No, exit\n",
+        ] {
+            assert!(dialog_showing(screen), "{screen}");
+        }
+        for screen in ["", "> do you trust me\n", "\u{276f} 1. Yes\n  2. No\n"] {
+            assert!(!dialog_showing(screen), "{screen}");
+        }
     }
 
     #[test]

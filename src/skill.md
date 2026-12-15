@@ -679,7 +679,8 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   `<herd>` is unknown (D63).
 - `loopherd status` lists members by herd with herdr's live status, except
   that a worker whose latest report since its start is `done`, and that has
-  stopped, reads `in review` (D200);
+  stopped, reads `in review` (D200), and a blocked member whose pane shows
+  Claude's trust dialog reads `stopped at trust dialog` (D263);
   `--all` adds retired entries, each row's status reading `retired <time>`
   (a bare `retired` when the ledger has no time), and `--strays` lists live agents missing from the ledger. `--json` gives
   each member a `retired` field: its retirement time (`unknown` if the
@@ -1052,8 +1053,9 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
 - Members' panes sometimes close themselves when done. The work survives on
   the branch and PR, and retire treats the tab as gone.
 - Claude's workspace trust dialog can stop a spawn into a new path
-  (`prompt_sent: false`, exit 3). The human clicks through; then `loopherd
-  prompt <name>`.
+  (`prompt_sent: false`, exit 3), and a member's clone whose trust a Claude
+  save dropped shows `stopped at trust dialog`. The human clicks through;
+  then `loopherd prompt <name>`.
 - A spawn, `add` or `lead` whose prompt is pasted but not confirmed submitted
   exits 5 with an `unsubmitted:` or `herdr error:` line. The member is
   running: press Enter in its pane, don't spawn it again.

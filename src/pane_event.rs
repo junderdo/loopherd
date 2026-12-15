@@ -255,6 +255,45 @@ fn noted_since_last_block(mailboxes: &Mailboxes, name: &str, note: &str) -> bool
         .is_none_or(|last| noted > last)
 }
 
+/// [`record_blocked`] for a block seen with `reason` still showing, which no
+/// hook gives: a block already recorded bare gets it appended, one recorded
+/// with a reason is left. Returns whether it appended.
+pub fn record_blocked_with(
+    mailboxes: &Mailboxes,
+    name: &str,
+    reason: &str,
+    now: SystemTime,
+) -> Result<bool> {
+    let marks = mailboxes.marks();
+    let noted = marks.hold(name, BLOCK_REASON, crate::lock::BRIEF)?;
+    let entry = Entry::new(
+        now,
+        Body::Blocked {
+            reason: Some(reason.to_string()),
+        },
+    );
+    if !marks.create_new(name, BLOCK_RECORDED)? {
+        let (entries, _) = mailboxes.history(name)?;
+        let bare = entries.iter().rev().find_map(|e| match &e.body {
+            Body::Blocked { reason } => Some(reason.is_none()),
+            _ => None,
+        });
+        if bare != Some(true) {
+            return Ok(false);
+        }
+        mailboxes.append(name, &entry)?;
+        return Ok(true);
+    }
+    if let Err(e) = mailboxes.append(name, &entry) {
+        let _ = marks.remove(name, BLOCK_RECORDED);
+        return Err(e);
+    }
+    noted.remove().with_context(|| {
+        format!("recorded {name} blocked, but couldn't remove its noted reason")
+    })?;
+    Ok(true)
+}
+
 /// The suffix of `<member>.block-reason`, the reason the permission hook
 /// left for the block herdr has yet to see.
 pub const BLOCK_REASON: &str = "block-reason";
@@ -832,6 +871,52 @@ mod tests {
             reason_now(dir.path()).as_deref(),
             Some("permission: Bash rm x")
         );
+    }
+
+    #[test]
+    fn a_block_seen_with_its_reason_is_recorded_carrying_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+
+        assert!(
+            record_blocked_with(&mailboxes, "lh-1", "at the dialog", SystemTime::now()).unwrap()
+        );
+
+        assert_eq!(kinds(dir.path()), [r#""blocked""#]);
+        assert_eq!(reason_now(dir.path()).as_deref(), Some("at the dialog"));
+    }
+
+    #[test]
+    fn a_block_recorded_bare_long_ago_gets_the_reason_seen_with_it_appended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let then = SystemTime::now() - Duration::from_secs(600);
+        record_blocked(&mailboxes, "lh-1", then).unwrap();
+
+        assert!(
+            record_blocked_with(&mailboxes, "lh-1", "at the dialog", SystemTime::now()).unwrap()
+        );
+
+        assert_eq!(kinds(dir.path()), [r#""blocked""#, r#""blocked""#]);
+        assert_eq!(reason_now(dir.path()).as_deref(), Some("at the dialog"));
+    }
+
+    #[test]
+    fn a_block_seen_again_by_another_watch_adds_nothing_and_leaves_no_note_to_rewake() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let now = SystemTime::now();
+        record_blocked(&mailboxes, "lh-1", now).unwrap();
+        record_blocked_with(&mailboxes, "lh-1", "at the dialog", now).unwrap();
+
+        let again = record_blocked_with(&mailboxes, "lh-1", "at the dialog", now).unwrap();
+        let rearmed =
+            record_blocked_at_start(&mailboxes, "lh-1", now + Duration::from_secs(3)).unwrap();
+
+        assert!(!again);
+        assert!(!rearmed);
+        assert!(!block_noted(&mailboxes, "lh-1"));
+        assert_eq!(kinds(dir.path()), [r#""blocked""#, r#""blocked""#]);
     }
 
     #[test]

@@ -269,6 +269,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D260](decisions/D260.md) | Amends D234. A restart owed doesn't count while a `broker-restart` holds its lock; it is marked before a lead's changed `PATH` is kept; any broker that starts clears it (LH-900). |
 | [D261](decisions/D261.md) | Amends D39, D136, D172. Enter in `setup` at an unset `default_context_limit` or `shepherd.context_limit` saves the value shown (the tokens echoed, where a rounded-down percentage would resolve under them), so doctor finds the limits set; a set key and `context_window` stay as they are, and with no terminal setup still asks and writes nothing (LH-1004). |
 | [D262](decisions/D262.md) | Amends D171. The submit check counts `done` as the prompt taken only when the agent read `idle` before it (`loopherd prompt`, spawn, the shepherd start); any other read, or a re-armed lead, falls to the box read (LH-901). |
+| [D263](decisions/D263.md) | Carries out D237's hygiene. A member herdr shows `blocked` whose pane holds Claude's trust dialog reads `stopped at trust dialog` in `status`, `view` and the watch (JSON adds `trust_dialog`); each non-dry feed removes the `projects` entries and records of gone recorded clones; doctor warns of each that remains and removes nothing (LH-906). |
 
 ## Emerging model
 

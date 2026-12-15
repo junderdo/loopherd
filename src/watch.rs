@@ -24,7 +24,8 @@ use crate::lock::Lock;
 use crate::merge_alert::MergeAlerts;
 use crate::notify::{self, Waiting};
 use crate::pane_event::{
-    block_noted, record_blocked, record_blocked_at_start, record_gone_after, retracted,
+    block_noted, record_blocked, record_blocked_at_start, record_blocked_with, record_gone_after,
+    retracted,
 };
 use crate::pause;
 use crate::process::{Procs, live};
@@ -347,6 +348,10 @@ pub fn watch(
             let recorded = match was {
                 _ if member.status != AgentStatus::Blocked => Ok(false),
                 Some(w) => match w != AgentStatus::Blocked {
+                    // Claude holds its hooks back at this dialog, so no hook gives the reason.
+                    true if at_trust_dialog(herdr, &member.pane) => {
+                        record_blocked_with(mailboxes, &member.name, status::TRUST_DIALOG, now)
+                    }
                     true => record_blocked(mailboxes, &member.name, now),
                     false => Ok(false),
                 },
@@ -1856,6 +1861,12 @@ fn stop_wakes(mailbox: &Mailbox) -> Vec<String> {
     wakes
 }
 
+fn at_trust_dialog(herdr: &dyn Herdr, pane: &str) -> bool {
+    herdr
+        .visible_text(pane)
+        .is_ok_and(|screen| crate::trust::dialog_showing(&screen))
+}
+
 /// A wake line for each unread `gone` no `moved` retracts, and unless
 /// `quiet`, one for any unread `blocked`, which also waits on the human,
 /// carrying the newest one's reason.
@@ -2168,6 +2179,45 @@ mod tests {
         assert_eq!(
             run(&herdr, &ledger, dir.path(), &EVERY, &mut clock).unwrap(),
             ["lh-1 blocked"]
+        );
+    }
+
+    #[test]
+    fn a_member_going_blocked_at_claudes_trust_dialog_wakes_it_saying_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Working);
+        herdr.set_screen("w9:p1", " \u{276f} No, exit\n   Yes, I trust this folder\n");
+
+        let mut clock = steps(|poll| match poll {
+            1 => herdr.set_status("lh-1", AgentStatus::Blocked),
+            _ => panic!("slept past the wake"),
+        });
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &EVERY, &mut clock).unwrap(),
+            ["lh-1 blocked  stopped at trust dialog"]
+        );
+    }
+
+    #[test]
+    fn a_trust_dialog_block_the_plugin_recorded_first_wakes_it_once_saying_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Working);
+        herdr.set_screen("w9:p1", " \u{276f} No, exit\n   Yes, I trust this folder\n");
+
+        let mut clock = steps(|poll| match poll {
+            1 => {
+                herdr.set_status("lh-1", AgentStatus::Blocked);
+                record_blocked(&Mailboxes::at(dir.path()), "lh-1", SystemTime::now()).unwrap();
+            }
+            _ => panic!("slept past the wake"),
+        });
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &EVERY, &mut clock).unwrap(),
+            ["lh-1 blocked  stopped at trust dialog"]
         );
     }
 

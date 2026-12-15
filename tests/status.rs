@@ -67,7 +67,11 @@ fn status_reads_agent_list_once_and_leaves_the_ledger_alone() {
          +0 strays (live in herdr, not in loopherd's ledger)\n"
     );
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(fs::read_to_string(calls).unwrap(), "agent list\n");
+    // A blocked member's pane is read for Claude's trust dialog.
+    assert_eq!(
+        fs::read_to_string(calls).unwrap(),
+        "agent list\npane read w1:p1 --source visible --format text\n"
+    );
     assert_eq!(
         fs::read_to_string(state.path().join("loopherd/ledger.json")).unwrap(),
         ledger
