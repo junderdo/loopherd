@@ -438,11 +438,16 @@ pub fn watch(
             .collect();
         let stopped = wakes.iter().filter(|m| !attended.contains(m.name.as_str()));
         lines.extend(stopped.flat_map(|m| stop_wakes(m, watched.contains(&m.name.as_str()))));
+        let leads: Vec<&str> = members
+            .iter()
+            .filter(|m| m.lead)
+            .map(|m| m.name.as_str())
+            .collect();
         lines.extend(restart_overdue(
             mailboxes,
             ledger,
             req,
-            &watched,
+            &leads,
             clock.now(),
         )?);
         let mut fired = None;
@@ -2053,9 +2058,10 @@ fn stop_wakes(mailbox: &Mailbox, quiet: bool) -> Vec<String> {
     wakes
 }
 
-/// A `no start after handoff` line for each watched lead whose last handoff
-/// has no `start` after it past the grace, asked once per handoff. Leads of
-/// a paused herd are left to their pause.
+/// A `no start after handoff` line for each lead whose last handoff has no
+/// `start` after it past the grace, asked once per handoff. A lead's watch
+/// may already be stopped by then, so this doesn't depend on its lock. Leads
+/// of a paused herd are left to their pause.
 fn restart_overdue(
     mailboxes: &Mailboxes,
     ledger: &dyn Ledger,
@@ -2081,7 +2087,9 @@ fn restart_overdue(
         let Some(handoff) = last.filter(|e| matches!(e.body, Body::Handoff { .. })) else {
             continue;
         };
-        let handed_off = humantime::parse_rfc3339(&handoff.at)?;
+        let Ok(handed_off) = humantime::parse_rfc3339(&handoff.at) else {
+            continue;
+        };
         if now < handed_off + RESTART_GRACE
             || marks.read(lead, "no-start")?.as_deref() == Some(handoff.at.as_str())
         {
@@ -2662,10 +2670,50 @@ mod tests {
     }
 
     #[test]
-    fn a_leads_handoff_without_its_watch_running_is_left_to_its_own_stops() {
+    fn a_leads_handoff_with_no_start_is_asked_once_even_after_its_watch_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr) = quiet_led_world();
         send(&ledger, dir.path(), "lead-cards", Kind::Handoff, "step 3");
+        assert!(run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})).is_some());
+        let every_check = Request {
+            poll: CHECK_EVERY,
+            timeout: Some(RESTART_GRACE * 2),
+            ..ONCE
+        };
+        let mut clock = steps(|_| {});
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &every_check, &mut clock).unwrap(),
+            ["lead-cards no start after handoff"]
+        );
+        assert_eq!(clock.elapsed, RESTART_GRACE);
+        assert_eq!(
+            run(
+                &herdr,
+                &ledger,
+                dir.path(),
+                &every_check,
+                &mut steps(|_| {})
+            ),
+            None,
+            "asked once"
+        );
+    }
+
+    #[test]
+    fn a_handoff_with_an_unreadable_time_neither_stops_the_watch_nor_asks_for_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr) = quiet_led_world();
+        Mailboxes::at(dir.path())
+            .append(
+                "lead-cards",
+                &Entry {
+                    at: "not a time".into(),
+                    body: Body::Handoff {
+                        text: "step 3".into(),
+                    },
+                },
+            )
+            .unwrap();
         assert!(run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})).is_some());
         let every_check = Request {
             poll: CHECK_EVERY,
@@ -2682,6 +2730,67 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_running_leads_wake_lines_print_exactly_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr, _watch) = a_led_lead_is_watched(dir.path());
+        let once = |ledger: &dyn Ledger| run(&herdr, ledger, dir.path(), &ONCE, &mut steps(|_| {}));
+        send(
+            &ledger,
+            dir.path(),
+            "lead-cards",
+            Kind::Question,
+            "which branch?",
+        );
+        assert_eq!(
+            once(&ledger).unwrap(),
+            ["lead-cards question 2026-11-01 09:00 UTC which branch?"]
+        );
+        blocked_hook(&ledger, dir.path(), "w9:p0");
+        assert_eq!(once(&ledger).unwrap(), ["lead-cards blocked"]);
+        send(
+            &ledger,
+            dir.path(),
+            "lead-cards",
+            Kind::Done,
+            "cards merged",
+        );
+        assert_eq!(
+            once(&ledger).unwrap(),
+            ["lead-cards done 2026-11-01 09:00 UTC cards merged"]
+        );
+        send(&ledger, dir.path(), "lead-cards", Kind::Handoff, "step 3");
+        assert_eq!(
+            once(&ledger).unwrap(),
+            ["lead-cards handoff 2026-11-01 09:00 UTC step 3"]
+        );
+        send(
+            &ledger,
+            dir.path(),
+            "lead-cards",
+            Kind::Note,
+            "filed a follow-up",
+        );
+        assert_eq!(
+            once(&ledger).unwrap(),
+            ["lead-cards note 2026-11-01 09:00 UTC filed a follow-up"]
+        );
+    }
+
+    #[test]
+    fn a_running_leads_no_broker_and_drain_lines_still_wake_the_shepherd() {
+        let (mut world, notifier, _) = guarded("", vec![]);
+        let _watch = hold_lead_watch(&world.reports(), "lead-cards");
+        assert_eq!(
+            world.shepherd_polls(&notifier, &DOWN).unwrap(),
+            ["lead-cards no broker"]
+        );
+
+        let drained = Checked::drained();
+        let _watch = hold_lead_watch(&drained.reports(), "lead-cards");
+        assert_eq!(drained.shepherd().unwrap(), ["all drained"]);
     }
 
     #[test]
