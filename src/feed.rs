@@ -124,7 +124,7 @@ pub fn feed(
     } else {
         held
     };
-    let held_back = lead_hold(herdr, ledger, req, &queue, &mut lines)?;
+    let held_back = lead_hold(herdr, ledger, req, &queue, &reaped.retiring, &mut lines)?;
     let tasks = if held_back { "" } else { output.as_str() };
     let mut free = queue.max.saturating_sub(held);
     let mut taken = taken(ledger.entries().context("ledger")?);
@@ -289,6 +289,7 @@ fn lead_hold(
     ledger: &dyn Ledger,
     req: &FeedRequest,
     queue: &Queue,
+    leaving: &[String],
     lines: &mut Vec<String>,
 ) -> Result<bool> {
     let Some(max_waiting) = queue.max_waiting else {
@@ -300,6 +301,7 @@ fn lead_hold(
         &req.mailboxes,
         SystemTime::now(),
         &req.herd,
+        leaving,
         max_waiting,
     )?;
     lines.extend(problem);
@@ -394,6 +396,8 @@ struct Reaped {
     retired: usize,
     /// Of those, the slots a dry run counts as freed.
     freed: usize,
+    /// Of those, the members a dry run says it would retire.
+    retiring: Vec<String>,
     errors: usize,
     /// Members whose after_merge is recorded as run, to run once feed's lock is released.
     after_merge: Vec<String>,
@@ -423,6 +427,7 @@ fn reap(
     let mut reaped = Reaped {
         retired: 0,
         freed: 0,
+        retiring: vec![],
         errors: 0,
         after_merge: vec![],
     };
@@ -522,6 +527,7 @@ fn reap(
                 lines.push(format!("would retire {name}"));
                 reaped.retired += 1;
                 reaped.freed += usize::from(holds_slot(&member));
+                reaped.retiring.push(name.clone());
             }
             Ok(true) => {
                 let outcome = if member.after_merge.is_some() {
@@ -4743,10 +4749,35 @@ mod tests {
             });
             members.push(AgentRecord {
                 pane_id,
+                template: Some("pr".into()),
+                params: Some(BTreeMap::from([(
+                    "number".to_string(),
+                    name.trim_start_matches("zpr-").to_string(),
+                )])),
                 ..member(name, Some("prs"), false)
             });
         }
         (herdr, ledger(&members))
+    }
+
+    /// Like `feed`, but as the lead `lead-prs` of herd `prs`, whose spawns go
+    /// through the lead's guard. The guard reads the lead's kept record.
+    fn feed_as_lead(setup: &Setup, herdr: &FakeHerdr, ledger: &mut MemLedger) -> Result<Fed> {
+        let kept = setup.paths().config_dir().join("sandbox");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(
+            kept.join("lead-prs.lead.json"),
+            r#"{"herd": "prs", "args": []}"#,
+        )
+        .unwrap();
+        let req = FeedRequest {
+            lead: Some(ForLead {
+                name: "lead-prs".into(),
+                herd: "prs".into(),
+            }),
+            ..setup.request(false, None)
+        };
+        feed(herdr, ledger, &setup.paths(), &req, Some("w1"))
     }
 
     #[test]
@@ -4755,9 +4786,10 @@ mod tests {
         let herd = setup.config.path().join("herds/prs.toml");
         let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 1\n";
         fs::write(&herd, text).unwrap();
-        let (herdr, mut ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+        let (herdr, ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+        let mut ledger = with_lead(ledger, "prs");
 
-        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+        let fed = feed_as_lead(&setup, &herdr, &mut ledger).unwrap();
 
         assert!(
             fed.lines
@@ -4822,13 +4854,59 @@ mod tests {
             },
         );
 
-        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+        let fed = feed_as_lead(&setup, &herdr, &mut ledger).unwrap();
 
         assert!(
             fed.lines
                 .contains(&"held spawns: waiting on lead: 1, max_waiting: 1".to_string()),
             "{:?}",
             fed.lines
+        );
+    }
+
+    #[test]
+    fn max_waiting_fills_free_slots_again_for_a_led_herd_through_the_leads_guard() {
+        let setup = Setup::new("printf '7\\n8\\n'", 3);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 2\n";
+        fs::write(&herd, text).unwrap();
+        let (herdr, ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+        let mut ledger = with_lead(ledger, "prs");
+
+        let fed = feed_as_lead(&setup, &herdr, &mut ledger).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "added zpr-7",
+                "added zpr-8",
+                "prs: 0 retired, 2 added, 0 skipped, 0 errors"
+            ],
+        );
+    }
+
+    #[test]
+    fn a_dry_run_does_not_count_a_member_it_would_retire_as_waiting() {
+        let setup = Setup::with_done("printf '7\\n'", 3, "test -f done-{number}");
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 1\n";
+        fs::write(&herd, text).unwrap();
+        setup.touch("done-1");
+        let (herdr, mut ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+
+        let dry = setup.feed(&herdr, &mut ledger, true).unwrap();
+
+        assert!(
+            dry.lines.iter().any(|l| l.starts_with("would add zpr-7")),
+            "{:?}",
+            dry.lines
+        );
+        assert!(!dry.lines.iter().any(|l| l.starts_with("held spawns")));
+        let real = setup.feed(&herdr, &mut ledger, false).unwrap();
+        assert!(
+            real.lines.iter().any(|l| l == "added zpr-7"),
+            "{:?}",
+            real.lines
         );
     }
 }
