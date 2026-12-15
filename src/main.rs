@@ -915,7 +915,7 @@ fn main() -> ExitCode {
         Command::Spawn(args) => ("spawn", state().and_then(|mut a| run_spawn(&mut a, args))),
         Command::Add(args) => ("add", state().and_then(|mut a| run_add(&mut a, args))),
         Command::Init(args) => ("init", run_init(args, state())),
-        Command::MergeGuard { herd } => ("merge-guard", run_merge_guard(&herd)),
+        Command::MergeGuard { herd } => ("merge-guard", run_merge_guard(&herd, state())),
         Command::Herds { settings } => ("herds", state().and_then(|a| run_herds(&a, settings))),
         Command::Herd { action } => ("herd", run_herd(action, state())),
         Command::LeadDefaults { set } => ("lead-defaults", run_lead_defaults(set)),
@@ -1086,7 +1086,7 @@ fn main() -> ExitCode {
             run_install_hook(remove, settings, skills_dir),
         ),
         Command::Docs { topic } => ("docs", run_docs(topic)),
-        Command::Update { check, version } => ("update", run_update(check, version)),
+        Command::Update { check, version } => ("update", run_update(check, version, state())),
         Command::InstallHerdrKeys { remove } => {
             ("install-herdr-keys", run_install_herdr_keys(remove))
         }
@@ -1354,8 +1354,8 @@ fn run_setup(args: SetupArgs) -> Result<i32> {
     Ok(0)
 }
 
-fn run_merge_guard(herd: &str) -> Result<i32> {
-    let paths = Paths::from_env()?;
+fn run_merge_guard(herd: &str, authority: Result<EmbeddedAuthority>) -> Result<i32> {
+    let paths = paths_of(&authority)?;
     merge_guard::setup(&paths, herd)?
         .iter()
         .for_each(|line| println!("{line}"));
@@ -3096,7 +3096,11 @@ fn run_doctor(
     Ok(doctor::exit_code(&checks))
 }
 
-fn run_update(check: bool, version: Option<String>) -> Result<i32> {
+fn run_update(
+    check: bool,
+    version: Option<String>,
+    authority: Result<EmbeddedAuthority>,
+) -> Result<i32> {
     let places = (|| -> Result<update::Places> {
         let installed = match cfg!(windows) {
             true => {
@@ -3107,7 +3111,7 @@ fn run_update(check: bool, version: Option<String>) -> Result<i32> {
                 .join(".local/bin/loopherd"),
         };
         Ok(update::Places {
-            paths: Paths::from_env()?,
+            paths: paths_of(&authority)?,
             installed,
             running: std::env::current_exe().context("find this binary")?,
             base: release_base(),
