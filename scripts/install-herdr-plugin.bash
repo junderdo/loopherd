@@ -1,7 +1,7 @@
 # Sourced by scripts/install-extras: offers loopherd's herdr plugin, which herdr
 # registers without touching the human's herdr config (docs/decisions/D126.md).
 
-# herdr refuses one manifest for both, so Windows has its own (docs/decisions/D279.md).
+# herdr refuses one manifest for both, so Windows has its own (docs/decisions/D280.md).
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) herdr_plugin_dir=herdr-plugin-windows ;;
   *) herdr_plugin_dir=herdr-plugin ;;

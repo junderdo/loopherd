@@ -1,5 +1,5 @@
 //! The Windows herdr plugin in `herdr-plugin-windows/`: the Unix plugin's
-//! manifest with each command run as `loopherd` argv (D279).
+//! manifest with each command run as `loopherd` argv (D280).
 
 use std::fs;
 use std::path::Path;
