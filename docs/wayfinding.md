@@ -271,6 +271,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D262](decisions/D262.md) | Amends D171. The submit check counts `done` as the prompt taken only when the agent read `idle` before it (`loopherd prompt`, spawn, the shepherd start); any other read, or a re-armed lead, falls to the box read (LH-901). |
 | [D263](decisions/D263.md) | Amends D236. An empty box under Claude's column-0 echo of the sent prompt (the latest `❯` line above the box, its words beginning the sent text) counts as taken whatever the status read before; a shepherd start whose box doesn't show the prompt names the prompt to send. |
 | [D265](decisions/D265.md) | Carries out D237's hygiene. A member herdr shows `blocked` whose pane holds Claude's trust dialog reads `stopped at trust dialog` in `status`, `view` and the watch (JSON adds `trust_dialog`); each non-dry feed removes the `projects` entries and records of gone recorded clones; doctor warns of each that remains and removes nothing (LH-906). |
+| [D266](decisions/D266.md) | Amends D244. The later-round bar keeps D103's new-bug check on the fix diff and adds one clause: each previous blocking finding is fixed, or its pushback accepted on ground (a) or (b) (LH-931). |
 
 ## Emerging model
 

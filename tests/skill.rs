@@ -381,9 +381,42 @@ const SEND_BACK_ONLY_BLOCKING: [&str; 12] = [
     "never hold the merge",
     "one follow-up task per PR",
     "when the member has a next PR in the same card's stack, into that PR's scope",
-    "is each previous blocking finding fixed, and does the fix diff introduce a new correctness or safety bug?",
+    "is each previous blocking finding fixed, or its pushback accepted on ground (a) or (b), and does the fix diff introduce a new correctness or safety bug?",
     "never fails the round",
 ];
+
+const MEMBER_PUSHBACK: [&str; 10] = [
+    "number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)",
+    "fix each, or reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the finding is wrong: the code doesn't fail as its scenario says, or (b) it isn't blocking under the bar above. Cost is never a ground",
+    "save that comment as `<scratch>/pr<n>/pushback-<round>.md`",
+    "A `done` with an unchanged head still starts a round",
+    "a `## Pushback` section ruling each pushback `accepted` or `rejected`, with a reason",
+    "Accepted on (a), the finding is dropped; accepted on (b), it becomes a minor in that round's file, gathered as above",
+    "Rejected, it stays blocking and goes back with the ruling; a second `won't fix` on the same id counts as unfixed",
+    "Every answered round counts toward `review_rounds`, a pushback-only one included",
+    "each rejected pushback's reason and ruling beside its finding",
+    "a `## Pushback` section",
+];
+
+#[test]
+fn review_rounds_let_a_member_push_back_with_wont_fix_and_the_next_round_rules() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let verify = flat_section(&printed, "4. **Verify**", "5. **After merge**");
+    let brief = flat_section(&printed, "**Task life, in brief**", "5. **After merge**");
+    let rounds = flat_section(&printed, "- **Review rounds.**", "- **Heartbeat.**");
+    for (section, text) in [("Verify", &verify), ("Review rounds", &rounds)] {
+        for rule in MEMBER_PUSHBACK {
+            assert!(text.contains(rule), "{section} misses {rule:?}");
+        }
+    }
+    assert!(
+        brief.contains(
+            "numbered `<round>.<k>`, offering `won't fix <id>: <reason>` as Review rounds says"
+        ),
+        "{brief}"
+    );
+}
 
 const PASS_WHEN_NOTHING_BLOCKS: [&str; 2] = [
     "`pass <head sha>: <m> minor, <k> nit` when nothing is blocking",

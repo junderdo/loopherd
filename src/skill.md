@@ -278,19 +278,39 @@ Init never launches an agent.
    `new_cards` off lists the follow-up minors in a question to the human
    instead), or, when the member has a next PR in the same card's stack,
    into that PR's scope. Nits go on the PR as a comment marked
-   non-blocking and are not tasks; the PR doesn't wait on them. Each
-   round after the first checks the previous round's blocking findings
-   and the diff since that round's head, not the whole PR: hand
-   the reviewer `review-<round - 1>.md` and `git diff <its head
-   sha>..<new head>`, and give it a narrower bar: is each previous
-   blocking finding fixed, and does the fix diff introduce a new
-   correctness or safety bug? Its `<b> blocking` counts only those. A new
+   non-blocking and are not tasks; the PR doesn't wait on them.
+
+   When a round fails, number each blocking finding you forward
+   `<round>.<k>` (`1.1`, `1.2`, …) in `review-<round>-blocking.md`, and the `loopherd tell` says: fix each, or
+   reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the
+   finding is wrong: the code doesn't fail as its scenario says, or (b) it
+   isn't blocking under the bar above. Cost is never a ground. The member
+   posts one such line per finding in a PR comment before its next `done`,
+   which says how many it fixed and how many it pushed back on; save that
+   comment as `<scratch>/pr<n>/pushback-<round>.md`. A `done` with an
+   unchanged head still starts a round, with an empty fix diff.
+
+   Each round after the first checks the previous round's blocking
+   findings and the diff since that round's head, not the whole PR: hand
+   the reviewer `review-<round - 1>.md`, any `pushback-<round - 1>.md`,
+   and `git diff <its head sha>..<new head>`, and give it a narrower bar:
+   is each previous blocking finding fixed, or its pushback accepted on ground
+   (a) or (b), and does the fix diff introduce a new correctness or safety
+   bug? Its `<b> blocking` counts only those. Its review file gets a
+   `## Pushback` section ruling each pushback `accepted` or `rejected`, with a
+   reason. Accepted on (a), the finding is dropped; accepted on (b), it
+   becomes a minor in that round's file, gathered as above. Rejected, it
+   stays blocking and goes back with the ruling; a second `won't fix` on the
+   same id counts as unfixed. A new
    minor or nit it notices is reported as non-blocking and handled as
    above; it never fails the round, so fixes don't open findings in
    settled code. `<round>` counts per PR across handoffs; the handoff's
-   current review file carries it. After round 3, start no other round:
-   ask the human whether to merge as-is, narrow the scope, or change
-   approach, listing the open blocking findings from the last review file.
+   current review file carries it. Every answered round counts toward
+   `review_rounds`, a pushback-only one included. After round 3, start no
+   other round: ask the human whether to merge as-is, narrow the scope, or
+   change approach, listing the open blocking findings from the last
+   review file, with each rejected pushback's reason and ruling beside its
+   finding.
 5. **After merge** (confirm with `gh pr view <n> --json state`): close out
    the task in the project's tracker, unblock dependents, then `loopherd
    feed <herd>`, which first runs the herd file's `after_merge` (read its
@@ -1122,7 +1142,8 @@ Shepherd section has the detail):
    its file. Members can't read your scratch dir: forward only a failing
    round's blocking findings, in a PR comment holding just those (`gh pr
    comment <n> --body-file <scratch>/pr<n>/review-<round>-blocking.md`),
-   then `loopherd tell` the member to read it. Keep the files until the PR
+   numbered `<round>.<k>`, offering `won't fix <id>: <reason>` as Review
+   rounds says, then `loopherd tell` the member to read it. Keep the files until the PR
    merges or closes.
    Before you merge a passing PR or ask to, except a grill's (D250), run `loopherd gate <full head
    sha>` when your herd file sets `[lead] gate`: your broker runs those
@@ -1370,20 +1391,37 @@ What differs from the shepherd:
   earlier rounds' minors and
   nits, so a failed round's live only in its file. Your handoff records
   each PR whose minors and nits are gathered, so a restarted lead doesn't
-  refile them. Each
-  round after the first checks the previous round's blocking findings and
-  only the diff since its head: hand the reviewer `review-<round - 1>.md`
-  and `git diff <its head sha>..<new head>`, and give it a narrower bar: is
-  each previous blocking finding fixed, and does the fix diff introduce a
-  new correctness or safety bug? Its `<b> blocking` counts only those; a new
+  refile them. When a round fails,
+  number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)
+  in `review-<round>-blocking.md`, and the `loopherd tell` says: fix each, or
+  reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the
+  finding is wrong: the code doesn't fail as its scenario says, or (b) it
+  isn't blocking under the bar above. Cost is never a ground. The member
+  posts one such line per finding in a PR comment before its next `done`,
+  which says how many it fixed and how many it pushed back on; save that
+  comment as `<scratch>/pr<n>/pushback-<round>.md`. A `done` with an
+  unchanged head still starts a round, with an empty fix diff.
+  Each round after the first checks the previous round's blocking findings
+  and only the diff since its head: hand the reviewer
+  `review-<round - 1>.md`, any `pushback-<round - 1>.md`, and
+  `git diff <its head sha>..<new head>`, and give it a narrower bar: is each previous blocking finding fixed, or its pushback accepted on ground
+  (a) or (b), and does the fix diff introduce a new correctness or safety
+  bug? Its `<b> blocking` counts only those. Its review file gets a
+  `## Pushback` section ruling each pushback `accepted` or `rejected`, with a
+  reason. Accepted on (a), the finding is dropped; accepted on (b), it
+  becomes a minor in that round's file, gathered as above. Rejected, it
+  stays blocking and goes back with the ruling; a second `won't fix` on the
+  same id counts as unfixed. A new
   minor or nit is reported as non-blocking, handled as above, and never
   fails the round. A first review uses the reviewer as defined; later rounds
   pass `model: sonnet` to the subagent. `<round>` counts per PR across
-  handoffs; your handoff's current review file carries it. After your herd's
-  review-round limit (in your prompt; 3 when unset) start no other round;
-  send `loopherd report --kind question` asking whether to merge as-is,
-  narrow the scope, or change approach, with the PR link and the open
-  blocking findings, then end your turn.
+  handoffs; your handoff's current review file carries it. Every answered
+  round counts toward `review_rounds`, a pushback-only one included. After
+  your herd's review-round limit (in your prompt; 3 when unset) start no
+  other round; send `loopherd report --kind question` asking whether to
+  merge as-is, narrow the scope, or change approach, with the PR link and
+  the open blocking findings, with each rejected pushback's reason and
+  ruling beside its finding, then end your turn.
 - **Heartbeat.** Keep `loopherd watch --timeout 3600` as a background task,
   run bare, exactly so. Run from your pane, it's your watch: it reads your
   herd's workers only, never you, and naming any other herd is an error.
