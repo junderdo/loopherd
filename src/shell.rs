@@ -29,6 +29,18 @@ pub fn posix(script: &str) -> Result<Command> {
     }
 }
 
+/// A tracker snippet as [`posix`] runs it, with MSYS argument conversion off
+/// on Windows so `git show origin/main:<path>` reaches git unchanged (D283).
+pub fn snippet(script: &str) -> Result<Command> {
+    #[allow(unused_mut)]
+    let mut shell = posix(script)?;
+    #[cfg(windows)]
+    shell
+        .env("MSYS_NO_PATHCONV", "1")
+        .env("MSYS2_ARG_CONV_EXCL", "*");
+    Ok(shell)
+}
+
 /// `path` as a [`posix`] shell takes it: forward slashes on Windows, where a
 /// backslash is bash's escape; unchanged elsewhere.
 pub fn posix_path(path: &std::path::Path) -> std::ffi::OsString {

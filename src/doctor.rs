@@ -2076,7 +2076,7 @@ fn tracker(herd: &str, key: &str, command: &str, repo: &Path, timeout: Duration)
     };
     let fix =
         format!("fix {herd}'s queue.{key}, e.g. loopherd herd set {herd} queue.{key} <command>");
-    let ran = crate::shell::posix(command)
+    let ran = crate::shell::snippet(command)
         .and_then(|mut sh| crate::shell::run_tree_within(sh.current_dir(repo), timeout));
     let output = match ran {
         Ok(Some(output)) => output,
