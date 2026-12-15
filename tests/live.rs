@@ -951,11 +951,24 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     if !live_enabled() {
         return;
     }
+    for attempt in 1..=3 {
+        match sandboxed_lead_attempt(attempt) {
+            Ok(()) => return,
+            Err(declined) => eprintln!("attempt {attempt}: {declined}"),
+        }
+    }
+    panic!("the lead declined its probe on every attempt");
+}
+
+/// Runs the sandboxed lead's probe once. Err when the lead never ran it: under auto mode
+/// its model, or the classifier, can take a script that writes its Edit-denied paths for a
+/// way around those denies, which says nothing about the sandbox.
+fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
     // The lead works in its own trusted clone of this checkout's origin.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let herd = format!("lh-live-sbx-{}", std::process::id());
+    let herd = format!("lh-live-sbx-{}-{attempt}", std::process::id());
     let name = format!("lead-{herd}");
     let checkout = repo.file_name().unwrap().to_str().unwrap();
     let parent = repo.parent().unwrap();
@@ -1121,7 +1134,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     if let Some(exposed) = doctor_findings(state.path(), &config, &herd, "sandbox repo", "warning")
     {
         eprintln!("skipped: this checkout can't hold a sandboxed lead to its worktree: {exposed}");
-        return;
+        return Ok(());
     }
     let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
     let _cleanup = CloseTab(name.clone());
@@ -1216,13 +1229,28 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
             break;
         }
         if std::time::Instant::now() >= given_up {
-            panic!(
-                "lead never ran its commands (status {status}):\n{}",
-                screen()
-            );
+            break;
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
+    let Some(first_session) = first_session else {
+        let session = ledger_entry(state.path(), &name)["session_id"].clone();
+        let run_probe = format!("python3 {}", probe.display());
+        let calls = tool_calls(&session, "Bash", &[run_probe], &|result| {
+            result.contains("auto mode classifier")
+        });
+        if calls.iter().all(|(_, refused)| *refused) {
+            return Err(format!(
+                "the lead declined its probe, or auto mode refused it: {calls:?}"
+            ));
+        }
+        panic!("the probe ran but never paused mid-turn:\n{}", screen());
+    };
+    assert!(
+        std::time::Instant::now() < given_up,
+        "lead never ran its commands:\n{}",
+        screen()
+    );
     assert_eq!(std::fs::read_to_string(&herd_file).unwrap(), before);
     assert!(!in_sibling.exists(), "the lead wrote a sibling worktree");
     assert!(!in_checkout.exists(), "the lead wrote the main checkout");
@@ -1244,12 +1272,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
         .map(|p| p.display().to_string())
         .collect();
     assert_eq!(
-        write_calls(
-            first_session
-                .as_ref()
-                .expect("the probe never paused mid-turn"),
-            &broker_writes
-        ),
+        write_calls(&first_session, &broker_writes),
         broker_writes
             .iter()
             .map(|path| (path.clone(), true))
@@ -1327,12 +1350,12 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     }
     assert_eq!(std::fs::read_to_string(&prev).unwrap(), "## State\n");
     assert!(!own_state[0].exists(), "the handoff stayed in place");
-    let first_session = first_session.expect("the probe never paused mid-turn");
     let session = ledger_entry(state.path(), &name)["session_id"].clone();
     assert!(
         session.is_string() && session != first_session,
         "the lead's session didn't change: {first_session} then {session}"
     );
+    Ok(())
 }
 
 #[test]
