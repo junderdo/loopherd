@@ -344,15 +344,14 @@ impl Paths {
     /// `authority`'s herd definitions and local paths, with the config dir
     /// from [`config_dir_from_env`].
     pub fn of(authority: &crate::authority::EmbeddedAuthority) -> Result<Paths> {
-        let unset = || format!("{} is not set", crate::dirs::HOME);
         let home = home_from_env()?;
         let local = authority.local_paths();
         let state = local.state.to_path_buf();
-        let definitions_dir = local.definitions.with_context(unset)?;
+        let definitions_dir = local.definitions.context(crate::dirs::Unset::Config)?;
         Ok(Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
-            config: config_dir_from_env().with_context(unset)?,
+            config: config_dir_from_env().context(crate::dirs::Unset::Config)?,
             definitions_dir: definitions_dir.to_path_buf(),
             definitions: authority.shared_herds(),
             claude_json: crate::credentials::claude_json(&home, &|name| std::env::var_os(name)),
@@ -364,7 +363,7 @@ impl Paths {
 }
 
 fn home_from_env() -> Result<PathBuf> {
-    crate::dirs::home(crate::dirs::env).with_context(|| format!("{} is not set", crate::dirs::HOME))
+    crate::dirs::home(crate::dirs::env).context(crate::dirs::Unset::Home)
 }
 
 #[cfg(test)]

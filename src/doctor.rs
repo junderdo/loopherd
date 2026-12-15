@@ -142,7 +142,10 @@ pub fn checks(
             name: "config and state".into(),
             status: Status::Warning,
             detail: format!("not checked: {e:#}"),
-            fix: Some("set HOME".into()),
+            fix: Some(
+                e.downcast_ref::<crate::dirs::Unset>()
+                    .map_or("set HOME".into(), |u| u.fix()),
+            ),
         }),
     }
     Ok(checks)
@@ -6233,7 +6236,7 @@ mod tests {
     #[test]
     fn config_and_state_that_cannot_be_found_warn_and_the_rest_still_runs() {
         let mut m = machine(&ALL);
-        m.setup = Err(anyhow::anyhow!("HOME is not set"));
+        m.setup = Err(crate::dirs::Unset::Home.into());
         assert_eq!(
             run(&m, &herdr()),
             (
