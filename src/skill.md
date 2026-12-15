@@ -680,7 +680,7 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
 - `loopherd status` lists members by herd with herdr's live status, except
   that a worker whose latest report since its start is `done`, and that has
   stopped, reads `in review` (D200), and a blocked member whose pane shows
-  Claude's trust dialog reads `stopped at trust dialog` (D264);
+  Claude's trust dialog reads `stopped at trust dialog` (D265);
   `--all` adds retired entries, each row's status reading `retired <time>`
   (a bare `retired` when the ledger has no time), and `--strays` lists live agents missing from the ledger. `--json` gives
   each member a `retired` field: its retirement time (`unknown` if the
