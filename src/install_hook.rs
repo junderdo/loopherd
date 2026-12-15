@@ -327,9 +327,10 @@ pub(crate) fn back_up(settings: &Path, bytes: &[u8], now: SystemTime) -> Result<
     // Settings can hold API keys in `env`; the copy keeps the original's mode.
     let mode = platform::mode_of(settings)?;
     let mut file = platform::open_with_mode(
-        fs::OpenOptions::new().write(true).create_new(true),
+        fs::OpenOptions::new().write(true),
         &backup,
         mode,
+        platform::Create::New,
     )
     .with_context(|| format!("back up to {}", backup.display()))?;
     platform::set_mode(&backup, mode)?;
@@ -368,9 +369,10 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     };
     let _ = fs::remove_file(&tmp);
     let mut file = platform::open_with_mode(
-        fs::OpenOptions::new().write(true).create_new(true),
+        fs::OpenOptions::new().write(true),
         &tmp,
         mode,
+        platform::Create::New,
     )
     .with_context(|| format!("create {}", tmp.display()))?;
     platform::set_mode(&tmp, mode)?;

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::lock::Lock;
-use crate::platform::open_with_mode;
+use crate::platform::{Create, open_with_mode};
 use crate::usage::Usage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -358,8 +358,8 @@ impl Marks<'_> {
         self.create_dir()?;
         let path = self.path(member, kind);
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        match open_with_mode(&mut options, &path, MARK_MODE) {
+        options.write(true);
+        match open_with_mode(&mut options, &path, MARK_MODE, Create::New) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
@@ -476,7 +476,7 @@ impl Marks<'_> {
     pub fn append(&self, member: &str, kind: &str, text: &str) -> Result<()> {
         self.create_dir()?;
         let path = self.path(member, kind);
-        open_plain(&path, OpenOptions::new().create(true).append(true))?
+        open_plain(&path, OpenOptions::new().append(true))?
             .write_all(text.as_bytes())
             .with_context(|| format!("write {}", path.display()))
     }
@@ -497,10 +497,7 @@ impl Marks<'_> {
     ) -> Result<usize> {
         self.create_dir()?;
         let path = self.path(member, kind);
-        let file = open_plain(
-            &path,
-            OpenOptions::new().create(true).read(true).append(true),
-        )?;
+        let file = open_plain(&path, OpenOptions::new().read(true).append(true))?;
         let mut held = Lock::wait_keeping_contents(file, &path, wait)
             .with_context(|| format!("lock {}", path.display()))?;
         let mut text = String::new();
@@ -571,11 +568,7 @@ const MARK_MODE: u32 = 0o600;
 fn open_regular(path: &Path) -> Result<fs::File> {
     open_plain(
         path,
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false),
+        OpenOptions::new().read(true).write(true).truncate(false),
     )
 }
 
@@ -591,63 +584,45 @@ fn read_regular(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-/// Opens `path` with `options`, which create a missing file, refusing what
+/// Opens `path` with `options`, creating it if missing, refusing what
 /// [`plain_file`] refuses.
 pub(crate) fn open_plain(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
-    plain_file(path, options).with_context(|| format!("open {}", path.display()))
+    plain_file(path, options, Create::IfMissing).with_context(|| format!("open {}", path.display()))
+}
+
+/// Opens `path` to read, making nothing, refusing what [`plain_file`] refuses.
+pub(crate) fn plain_file_to_read(path: &Path) -> std::io::Result<fs::File> {
+    plain_file(path, OpenOptions::new().read(true), Create::Never)
 }
 
 /// Opens `path` with `options`, refusing a symlink or junction, a FIFO, a hard
 /// link or anything else but a plain file, without blocking on a FIFO.
-#[cfg(windows)]
-fn plain_file(path: &Path, options: &mut OpenOptions) -> std::io::Result<fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    let file = open_with_mode(
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
-        path,
-        MARK_MODE,
-    )?;
-    refuse_unless_plain(file)
-}
-
-/// Opens `path` to read, making nothing, refusing what [`plain_file`] refuses.
-#[cfg(windows)]
-pub(crate) fn plain_file_to_read(path: &Path) -> std::io::Result<fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    refuse_unless_plain(file)
-}
-
-#[cfg(windows)]
-fn refuse_unless_plain(file: fs::File) -> std::io::Result<fs::File> {
-    if !file.metadata()?.is_file() || crate::platform::file_id(&file)?.links != 1 {
+fn plain_file(path: &Path, options: &mut OpenOptions, create: Create) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    let options = std::os::unix::fs::OpenOptionsExt::custom_flags(
+        options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
+    let options = std::os::windows::fs::OpenOptionsExt::custom_flags(
+        options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    let file = open_with_mode(options, path, MARK_MODE, create)?;
+    if !file.metadata()?.is_file() || links(&file)? != 1 {
         return Err(not_plain());
     }
     Ok(file)
 }
 
 #[cfg(unix)]
-pub(crate) fn plain_file_to_read(path: &Path) -> std::io::Result<fs::File> {
-    plain_file(path, OpenOptions::new().read(true))
+fn links(file: &fs::File) -> std::io::Result<u64> {
+    Ok(std::os::unix::fs::MetadataExt::nlink(&file.metadata()?))
 }
 
-#[cfg(unix)]
-fn plain_file(path: &Path, options: &mut OpenOptions) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = options
-        .mode(MARK_MODE)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() > 1 {
-        return Err(not_plain());
-    }
-    Ok(file)
+#[cfg(windows)]
+fn links(file: &fs::File) -> std::io::Result<u64> {
+    Ok(crate::platform::file_id(file)?.links)
 }
 
 fn not_plain() -> std::io::Error {
@@ -813,10 +788,7 @@ fn append_locked(file: &mut fs::File, path: &Path, entry: &Entry) -> Result<()> 
 /// Opens `path` for append, locked within `wait` so no other writer is
 /// mid-copy while we read the last byte.
 fn lock_mailbox(path: &Path, wait: Duration) -> Result<Lock> {
-    let file = open_plain(
-        path,
-        OpenOptions::new().create(true).read(true).append(true),
-    )?;
+    let file = open_plain(path, OpenOptions::new().read(true).append(true))?;
     Lock::wait_keeping_contents(file, path, wait)
         .with_context(|| format!("lock {}", path.display()))
 }
