@@ -60,7 +60,7 @@ pub mod line {
     /// After a lead's name, once its handoff has gone past the restart grace.
     pub const NO_START: &str = "no start after handoff";
     #[cfg(test)]
-    pub const ALL: [&str; 16] = [
+    pub const ALL: [&str; 17] = [
         PAUSED,
         FINISHED,
         FAILED,
