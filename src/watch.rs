@@ -2222,6 +2222,37 @@ mod tests {
     }
 
     #[test]
+    fn a_permission_prompt_quoting_the_trust_dialog_wakes_it_with_the_hooks_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Working);
+        herdr.set_screen(
+            "w9:p1",
+            &format!(
+                "{}\n Bash command\n  rg -n 'Yes, I trust this folder' src\n\
+                 \u{276f} 1. Yes\n  2. No, exit\n",
+                "\u{2500}".repeat(40)
+            ),
+        );
+        let mailboxes = Mailboxes::at(dir.path());
+        let reason = "permission: Bash rg -n 'Yes, I trust this folder' src";
+
+        let mut clock = steps(|poll| match poll {
+            1 => {
+                crate::pane_event::note_block_reason(&mailboxes, "lh-1", reason, SystemTime::now())
+                    .unwrap();
+                herdr.set_status("lh-1", AgentStatus::Blocked);
+            }
+            _ => panic!("slept past the wake"),
+        });
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &EVERY, &mut clock).unwrap(),
+            [format!("lh-1 blocked  {reason}")]
+        );
+    }
+
+    #[test]
     fn a_subagent_starting_or_stopping_never_wakes_it() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = ledger(vec![member("lh-1", "w9:p9", None)]);

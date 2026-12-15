@@ -256,8 +256,9 @@ fn noted_since_last_block(mailboxes: &Mailboxes, name: &str, note: &str) -> bool
 }
 
 /// [`record_blocked`] for a block seen with `reason` still showing, which no
-/// hook gives: a block already recorded bare gets it appended, one recorded
-/// with a reason is left. Returns whether it appended.
+/// hook gives; a fresh reason the hook noted is preferred to it. A block
+/// already recorded bare gets the reason appended, one recorded with a
+/// reason is left. Returns whether it appended.
 pub fn record_blocked_with(
     mailboxes: &Mailboxes,
     name: &str,
@@ -266,13 +267,19 @@ pub fn record_blocked_with(
 ) -> Result<bool> {
     let marks = mailboxes.marks();
     let noted = marks.hold(name, BLOCK_REASON, crate::lock::BRIEF)?;
+    let hooked = noted
+        .read()
+        .ok()
+        .flatten()
+        .and_then(|n| fresh_reason(&n, now));
     let entry = Entry::new(
         now,
         Body::Blocked {
-            reason: Some(reason.to_string()),
+            reason: Some(hooked.clone().unwrap_or_else(|| reason.to_string())),
         },
     );
-    if !marks.create_new(name, BLOCK_RECORDED)? {
+    let marked = marks.create_new(name, BLOCK_RECORDED)?;
+    if !marked {
         let (entries, _) = mailboxes.history(name)?;
         let bare = entries.iter().rev().find_map(|e| match &e.body {
             Body::Blocked { reason } => Some(reason.is_none()),
@@ -282,15 +289,17 @@ pub fn record_blocked_with(
             return Ok(false);
         }
         mailboxes.append(name, &entry)?;
-        return Ok(true);
-    }
-    if let Err(e) = mailboxes.append(name, &entry) {
+    } else if let Err(e) = mailboxes.append(name, &entry) {
         let _ = marks.remove(name, BLOCK_RECORDED);
         return Err(e);
     }
-    noted.remove().with_context(|| {
-        format!("recorded {name} blocked, but couldn't remove its noted reason")
-    })?;
+    // Recording a block takes its note, as `record_blocked` does; a note left
+    // beside the mark would read as a later request.
+    if marked || hooked.is_some() {
+        noted.remove().with_context(|| {
+            format!("recorded {name} blocked, but couldn't remove its noted reason")
+        })?;
+    }
     Ok(true)
 }
 
@@ -917,6 +926,37 @@ mod tests {
         assert!(!rearmed);
         assert!(!block_noted(&mailboxes, "lh-1"));
         assert_eq!(kinds(dir.path()), [r#""blocked""#, r#""blocked""#]);
+    }
+
+    #[test]
+    fn a_fresh_hook_reason_wins_over_the_reason_seen_with_the_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let now = SystemTime::now();
+        note_block_reason(&mailboxes, "lh-1", "permission: Bash rm -rf x", now).unwrap();
+
+        assert!(record_blocked_with(&mailboxes, "lh-1", "at the dialog", now).unwrap());
+
+        assert_eq!(
+            reason_now(dir.path()).as_deref(),
+            Some("permission: Bash rm -rf x")
+        );
+        assert!(!block_noted(&mailboxes, "lh-1"));
+    }
+
+    #[test]
+    fn a_stale_hook_note_gives_way_to_the_reason_seen_with_the_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = Mailboxes::at(dir.path());
+        let then = SystemTime::now() - Duration::from_secs(600);
+        note_block_reason(&mailboxes, "lh-1", "permission: Bash ls", then).unwrap();
+
+        assert!(
+            record_blocked_with(&mailboxes, "lh-1", "at the dialog", SystemTime::now()).unwrap()
+        );
+
+        assert_eq!(reason_now(dir.path()).as_deref(), Some("at the dialog"));
+        assert!(!block_noted(&mailboxes, "lh-1"));
     }
 
     #[test]

@@ -205,12 +205,33 @@ impl Trust {
     }
 }
 
-/// Whether `screen` shows Claude's dialog asking to trust its folder.
+/// Whether `screen` shows Claude's dialog asking to trust its folder: its
+/// own option lines, below the screen's last horizontal rule, so the phrase
+/// quoted in a transcript or another prompt's content doesn't count.
 pub fn dialog_showing(screen: &str) -> bool {
-    // A narrow pane wraps the dialog's text inside its box.
-    let words = screen.replace('│', " ").to_lowercase();
-    let text = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    text.contains("i trust this folder") || text.contains("trust this folder?")
+    let lines: Vec<&str> = screen.lines().collect();
+    let below_rule = lines.iter().rposition(|l| is_rule(l)).map_or(0, |i| i + 1);
+    let options: Vec<&str> = lines[below_rule..].iter().map(|l| option(l)).collect();
+    let trusts = options
+        .iter()
+        .any(|o| o.starts_with("Yes, I trust this folder") || *o == "Yes, proceed");
+    trusts && options.contains(&"No, exit")
+}
+
+fn is_rule(line: &str) -> bool {
+    let line = line.trim();
+    line.chars().count() >= 3 && line.chars().all(|c| c == '─')
+}
+
+/// `line` as a dialog option's text: without its box edges, `❯` cursor and `N.` number.
+fn option(line: &str) -> &str {
+    let line = line.trim().trim_matches('│').trim();
+    let line = line.strip_prefix('❯').unwrap_or(line).trim_start();
+    let unnumbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    match unnumbered.strip_prefix('.') {
+        Some(rest) if unnumbered.len() < line.len() => rest.trim(),
+        _ => line.trim_end(),
+    }
 }
 
 /// Whether a recorded key's dir no longer exists. One that can't be checked counts as there.
@@ -570,17 +591,43 @@ mod tests {
     }
 
     #[test]
-    fn the_trust_dialog_is_recognized_in_each_wording_and_however_its_box_wraps() {
+    fn the_trust_dialog_is_recognized_by_its_own_options_in_each_wording() {
+        let rule = "\u{2500}".repeat(40);
         for screen in [
-            " Accessing workspace:\n\n /w/a\n\n \u{276f} No, exit\n   Yes, I trust this folder\n",
-            "\u{2502} Yes, I trust \u{2502}\n\u{2502} this folder \u{2502}\n",
-            "Do you trust this folder?\n\u{276f} 1. Yes\n  2. No\n",
-            "Trust this folder?\n\u{276f} 1. Yes, proceed\n  2. No, exit\n",
+            format!(
+                "\u{276f} earlier work\n{rule}\n Accessing workspace:\n\n /w/a\n\n \
+                 \u{276f} No, exit\n   Yes, I trust this folder\n\n enter to confirm\n"
+            ),
+            "Trust this folder?\n\u{276f} 1. Yes, proceed\n  2. No, exit\n".to_string(),
+            "\u{2502} \u{276f} 1. Yes, proceed \u{2502}\n\u{2502}   2. No, exit \u{2502}\n"
+                .to_string(),
         ] {
-            assert!(dialog_showing(screen), "{screen}");
+            assert!(dialog_showing(&screen), "{screen}");
         }
-        for screen in ["", "> do you trust me\n", "\u{276f} 1. Yes\n  2. No\n"] {
-            assert!(!dialog_showing(screen), "{screen}");
+    }
+
+    #[test]
+    fn a_permission_prompt_quoting_the_dialog_is_not_the_dialog() {
+        let rule = "\u{2500}".repeat(40);
+        for screen in [
+            String::new(),
+            format!(
+                "{rule}\n Bash command\n  rg -n 'trust this folder?' src\n Do you want to proceed?\n\
+                 \u{276f} 1. Yes\n  2. No\n"
+            ),
+            format!(
+                "\u{23fa} The dialog asks \"Do you trust this folder?\"\n{rule}\n Bash command\n  ls\n\
+                 \u{276f} 1. Yes\n  2. No\n"
+            ),
+            format!(
+                "{rule}\n Edit file src/status.rs\n  12 + \"\u{276f} No, exit\\n   Yes, I trust this folder\\n\",\n\
+                 Do you want to make this edit?\n\u{276f} 1. Yes\n  2. No\n"
+            ),
+            format!(
+                " \u{276f} No, exit\n   Yes, I trust this folder\n{rule}\n \u{276f} 1. Yes\n  2. No\n"
+            ),
+        ] {
+            assert!(!dialog_showing(&screen), "{screen}");
         }
     }
 
