@@ -112,7 +112,7 @@ fn a_repo_git_names_is_ignored_without_a_dot_git_above_the_dir() {
     assert!(
         stderr.contains(&format!(
             "no .git in {} or above it",
-            dir.path().canonicalize().unwrap().display()
+            dunce::canonicalize(dir.path()).unwrap().display()
         )),
         "{stderr}"
     );
