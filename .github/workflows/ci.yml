@@ -75,7 +75,8 @@ jobs:
   windows:
     name: check (windows-2025)
     needs: changes
-    # A main push runs Linux alone: the PR already ran Windows, and minutes cost.
+    # A main push runs Linux alone: main pushes normally come from PRs, which ran
+    # Windows, and minutes cost. Nothing enforces that, and main can move after a PR's run.
     if: github.event_name == 'pull_request' && needs.changes.outputs.docs-only != 'true'
     runs-on: windows-2025
     steps: *check-steps
