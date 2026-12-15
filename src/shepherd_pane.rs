@@ -12,7 +12,7 @@ use crate::herdr::{
     AgentStatus, DockStep, Herdr, Side, StartOutcome, WaitOutcome, dock, wait_for_shell_prompt,
 };
 use crate::process::{self, Procs};
-use crate::prompt;
+use crate::prompt::{self, Unsubmitted};
 use crate::shepherd_resume::{NewResume, Place};
 use crate::view_pane::{self, Layout};
 
@@ -254,9 +254,25 @@ fn start_in(
         Err(e) => return Err(give_back(shepherd, resume, e)),
     };
     let Some(unprompted) = unprompted else {
-        // The prompt is in its input box, so the handoff stays used.
-        let unsubmitted = prompt::ensure_submitted(herdr, SHEPHERD, pane, &prompt, false).err();
-        return Ok(unsubmitted.map(|e| format!("{e:#}")));
+        // The prompt may have been taken, so the handoff stays used.
+        let Err(e) = prompt::ensure_submitted(herdr, SHEPHERD, pane, &prompt, false) else {
+            return Ok(None);
+        };
+        if e.downcast_ref::<Unsubmitted>()
+            .is_some_and(Unsubmitted::in_box)
+        {
+            return Ok(Some(format!("{e:#}")));
+        }
+        let tell = match &resume {
+            Some(resume) => format!(
+                "`continue as the loopherd shepherd from {}`",
+                resume.read.display()
+            ),
+            None => "to run `loopherd --skill`".to_string(),
+        };
+        return Ok(Some(format!(
+            "{e:#}; if it didn't take its prompt, tell it {tell}"
+        )));
     };
     let Some(resume) = resume else {
         return Ok(Some(format!(
@@ -346,6 +362,7 @@ mod tests {
     use crate::herdr::fake::{Dock, FAKE_SOCKET, FakeHerdr, Split};
     use crate::ledger::Process;
     use crate::process::{FakeProcs, PANE_SHELL};
+    use crate::subagent_view::screens::MAIN_VIEW;
 
     fn view_pane(pane: &str) -> ViewPane {
         ViewPane {
@@ -907,6 +924,7 @@ mod tests {
         };
         assert_eq!(pane, split.pane);
         assert!(why.contains("isn't confirmed submitted"), "{why}");
+        assert!(why.contains("tell it to run `loopherd --skill`"), "{why}");
         assert!(herdr.submits().is_empty());
     }
 
@@ -1233,6 +1251,39 @@ mod tests {
         assert_eq!(summoned, Summoned::Started(split.pane));
         assert!(!handoff.exists());
         assert!(state.path().join("handoffs/shepherd/prev.md").exists());
+    }
+
+    #[test]
+    fn a_resume_prompt_its_box_doesnt_show_keeps_the_handoff_used_and_names_the_prompt_to_send() {
+        let state = tempfile::tempdir().unwrap();
+        recorded_at(state.path(), "w1:p7", FAKE_SOCKET, "2026-11-19T09:00:00Z");
+        handed_off(state.path(), "2026-11-19T09:05:00Z");
+        let herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.set_idle_on_prompt();
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+        herdr.set_screen_on_prompt("w1:p2", MAIN_VIEW);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let Summoned::Unprompted(_, why) = summoned else {
+            panic!("{summoned:?}");
+        };
+        let read = state.path().join("handoffs/shepherd/prev.md");
+        assert!(read.exists());
+        let resume = format!(
+            "`continue as the loopherd shepherd from {}`",
+            read.display()
+        );
+        assert!(why.contains("isn't confirmed submitted"), "{why}");
+        assert!(why.contains(&resume), "{why}");
+        assert!(herdr.submits().is_empty());
     }
 
     #[test]
