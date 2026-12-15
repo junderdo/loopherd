@@ -692,7 +692,7 @@ impl Rerun<'_> {
                     .collect();
                 return match left.is_empty() {
                     true => Err(e),
-                    false => Err(e.context(format!("left changed: {}", left.join(", ")))),
+                    false => bail!("{e:#}; left changed: {}", left.join(", ")),
                 };
             }
             written.push(edit);
@@ -743,7 +743,11 @@ impl Rerun<'_> {
     fn undo(&self, edit: &Edit) -> bool {
         let file = prompt_file(&edit.path);
         if self.is_new(edit) {
-            return self.paths.definitions.remove_prompt(file).is_ok();
+            return self
+                .paths
+                .definitions
+                .remove_prompt(file, &edit.now)
+                .is_ok();
         }
         let is_herd_file = edit.path == self.herd_file;
         // herd::rewrite writes the herd file in its own line ending; prompts are written as is.
@@ -1053,10 +1057,17 @@ prompt = "work {key}"
         assert_eq!(read(&paths, "h-lead.md"), "on main\nextra\r\n");
     }
 
-    /// The file store, except that a prompt file is never removed.
-    struct KeepsPrompts(crate::herd::FileHerds);
+    /// The file store, meddled with as [`Meddle`] says.
+    struct Meddled(crate::herd::FileHerds, Meddle);
 
-    impl crate::authority::Herds for KeepsPrompts {
+    enum Meddle {
+        /// A prompt file is never removed.
+        KeepsPrompts,
+        /// A new prompt file is edited by hand the moment it is written.
+        EditsNewPrompts,
+    }
+
+    impl crate::authority::Herds for Meddled {
         fn names(&self) -> Result<Vec<String>> {
             self.0.names()
         }
@@ -1096,10 +1107,18 @@ prompt = "work {key}"
             self.0.create(herd, definition, prompts)
         }
         fn create_prompt(&self, file: &Path, text: &str) -> Result<()> {
-            self.0.create_prompt(file, text)
+            self.0.create_prompt(file, text)?;
+            if let Meddle::EditsNewPrompts = self.1 {
+                let edited = format!("{text}edited by hand\n");
+                std::fs::write(self.0.prompt_location(file), edited).unwrap();
+            }
+            Ok(())
         }
-        fn remove_prompt(&self, file: &Path) -> std::io::Result<()> {
-            Err(std::io::Error::other(format!("kept {}", file.display())))
+        fn remove_prompt(&self, file: &Path, written: &str) -> Result<()> {
+            match self.1 {
+                Meddle::KeepsPrompts => bail!("kept {}", file.display()),
+                Meddle::EditsNewPrompts => self.0.remove_prompt(file, written),
+            }
         }
         fn has_prompt(&self, file: &Path) -> bool {
             self.0.has_prompt(file)
@@ -1132,11 +1151,16 @@ prompt = "work {key}"
         }
     }
 
+    fn meddled(meddle: Meddle) -> (tempfile::TempDir, Paths) {
+        let (dir, mut paths) = herd_with_lead("");
+        let files = crate::herd::FileHerds::new(dir.path());
+        paths.definitions = std::sync::Arc::new(Meddled(files, meddle));
+        (dir, paths)
+    }
+
     #[test]
     fn an_undo_that_fails_is_named_in_the_error() {
-        let (dir, mut paths) = herd_with_lead("");
-        paths.definitions =
-            std::sync::Arc::new(KeepsPrompts(crate::herd::FileHerds::new(dir.path())));
+        let (dir, paths) = meddled(Meddle::KeepsPrompts);
         let locked = unwritable_prompt(dir.path(), &paths, "h-lead.md", "on main\n");
         let edits = vec![
             Edit {
@@ -1155,10 +1179,41 @@ prompt = "work {key}"
         let err = format!("{:#}", offer(&paths, edits).unwrap_err());
 
         unlock(&locked);
-        assert!(err.contains("Permission denied"), "{err}");
+        let grill = paths.herds_dir().join("h-grill.md").display().to_string();
+        let (failed, left) = err.split_once("; left changed: ").expect(&err);
+        assert!(failed.ends_with("Permission denied (os error 13)"), "{err}");
+        assert_eq!(left, grill);
+        assert!(!err.contains("h.toml"), "{err}");
+        assert_eq!(read(&paths, "h.toml"), HERD);
+    }
+
+    #[test]
+    fn a_new_prompt_edited_since_init_wrote_it_is_kept_by_the_undo() {
+        let (dir, paths) = meddled(Meddle::EditsNewPrompts);
+        let locked = unwritable_prompt(dir.path(), &paths, "h-lead.md", "on main\n");
+        let edits = vec![
+            Edit {
+                path: paths.herds_dir().join("h-grill.md"),
+                was: String::new(),
+                now: "grill on trunk\n".into(),
+            },
+            herd_edit(&paths),
+            Edit {
+                path: paths.herds_dir().join("h-lead.md"),
+                was: "on main\n".into(),
+                now: "on trunk\n".into(),
+            },
+        ];
+
+        let err = format!("{:#}", offer(&paths, edits).unwrap_err());
+
+        unlock(&locked);
         assert!(err.contains("left changed: "), "{err}");
         assert!(err.contains("h-grill.md"), "{err}");
-        assert!(!err.contains("h.toml"), "{err}");
+        assert_eq!(
+            read(&paths, "h-grill.md"),
+            "grill on trunk\nedited by hand\n"
+        );
         assert_eq!(read(&paths, "h.toml"), HERD);
     }
 

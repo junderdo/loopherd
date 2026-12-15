@@ -845,9 +845,9 @@ fn upgrade_herd(
                         });
                         if !matches!(added, Ok(true))
                             && !named
-                            && let Some((prompt, _)) = &prompt
+                            && let Some((prompt, text)) = &prompt
                         {
-                            let _ = paths.definitions.remove_prompt(prompt);
+                            let _ = paths.definitions.remove_prompt(prompt, text);
                         }
                         if !added? {
                             writeln!(
