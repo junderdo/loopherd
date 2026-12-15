@@ -49,23 +49,33 @@ impl Procs for ProcFs {
 /// the handle and reads nothing from a process that has ended.
 #[cfg(windows)]
 mod os {
-    use std::ffi::OsString;
+    use std::ffi::{OsString, c_void};
     use std::os::windows::ffi::OsStringExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
     };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree, UNICODE_STRING,
+        WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_ACCESS_RIGHTS,
+        PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ,
         QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+    use super::WorkingIn;
 
     struct Handle(HANDLE);
 
@@ -122,6 +132,14 @@ mod os {
 
     /// Every process running now, with the parent it was started by.
     pub fn listed() -> Vec<(u32, u32)> {
+        snapshot()
+            .into_iter()
+            .map(|(pid, parent, _)| (pid, parent))
+            .collect()
+    }
+
+    /// Every process running now, with its parent and image name.
+    fn snapshot() -> Vec<(u32, u32, String)> {
         // SAFETY: CreateToolhelp32Snapshot takes no pointers.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
@@ -135,7 +153,10 @@ mod os {
         // SAFETY: `entry` is sized as the walk requires, and `snapshot` is open.
         let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
         while more {
-            listed.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            let name = &entry.szExeFile;
+            let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            let image = String::from_utf16_lossy(&name[..len]);
+            listed.push((entry.th32ProcessID, entry.th32ParentProcessID, image));
             // SAFETY: as for Process32FirstW.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
@@ -168,14 +189,186 @@ mod os {
         u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)
     }
 
-    /// Another process's command line lives in its memory; not read.
-    pub fn cmdline(_: u32) -> Option<Vec<String>> {
+    /// `pid`'s argv, split from its command line by `CommandLineToArgvW`.
+    pub fn cmdline(pid: u32) -> Option<Vec<String>> {
+        let line = command_line(pid)?;
+        // CommandLineToArgvW reads an empty line as this process's own exe.
+        if line.is_empty() {
+            return Some(vec![]);
+        }
+        let line: Vec<u16> = line.into_iter().chain([0]).collect();
+        let mut argc = 0;
+        // SAFETY: `line` is NUL-terminated; the returned block is freed below.
+        let argv = unsafe { CommandLineToArgvW(line.as_ptr(), &mut argc) };
+        if argv.is_null() {
+            return None;
+        }
+        // SAFETY: CommandLineToArgvW returned `argc` NUL-terminated strings.
+        let args = unsafe { std::slice::from_raw_parts(argv, argc as usize) }
+            .iter()
+            .map(|&arg| {
+                // SAFETY: each `arg` is NUL-terminated, inside the block.
+                let arg = unsafe {
+                    let len = (0..).take_while(|&i| *arg.add(i) != 0).count();
+                    std::slice::from_raw_parts(arg, len)
+                };
+                String::from_utf16_lossy(arg)
+            })
+            .collect();
+        // SAFETY: the block came from CommandLineToArgvW and is freed once.
+        unsafe { LocalFree(argv.cast()) };
+        Some(args)
+    }
+
+    /// `pid`'s command line, as the kernel copies it out of the process's
+    /// memory; querying needs no more access than its start does.
+    fn command_line(pid: u32) -> Option<Vec<u16>> {
+        let handle = running(pid, 0)?;
+        // u64s, so the UNICODE_STRING heading the buffer is aligned.
+        let mut buf = vec![0u64; 512];
+        loop {
+            let size = (buf.len() * 8) as u32;
+            let mut needed = 0;
+            // SAFETY: `buf` holds `size` bytes for the call to fill.
+            let status = unsafe {
+                NtQueryInformationProcess(
+                    handle.0,
+                    ProcessCommandLineInformation,
+                    buf.as_mut_ptr().cast(),
+                    size,
+                    &mut needed,
+                )
+            };
+            if status < 0 && needed > size {
+                buf.resize((needed as usize).div_ceil(8), 0);
+                continue;
+            }
+            if status < 0 {
+                return None;
+            }
+            // SAFETY: on success the buffer starts with a UNICODE_STRING
+            // whose characters lie further on in the same buffer.
+            let line = unsafe { &*buf.as_ptr().cast::<UNICODE_STRING>() };
+            if line.Length == 0 {
+                return Some(vec![]);
+            }
+            // SAFETY: as above; a non-empty line has a non-null Buffer.
+            let chars =
+                unsafe { std::slice::from_raw_parts(line.Buffer, usize::from(line.Length) / 2) };
+            return Some(chars.to_vec());
+        }
+    }
+
+    /// Where a 64-bit process's parameters, and its cwd's `UNICODE_STRING`
+    /// in them, sit: undocumented, but unchanged since Windows XP x64.
+    #[cfg(target_pointer_width = "64")]
+    const PEB_PROCESS_PARAMETERS: usize = 0x20;
+    #[cfg(target_pointer_width = "64")]
+    const PARAMETERS_CURRENT_DIRECTORY: usize = 0x38;
+
+    /// `pid`'s cwd, read from its memory; `None` where it can't be opened to
+    /// read, or is a 32-bit process, whose 64-bit copy of its cwd goes stale.
+    #[cfg(target_pointer_width = "64")]
+    pub fn cwd(pid: u32) -> Option<PathBuf> {
+        let handle = running(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+        let mut wow64 = 0;
+        // SAFETY: an open handle and a BOOL for the call to fill.
+        if unsafe { IsWow64Process(handle.0, &mut wow64) } == 0 || wow64 != 0 {
+            return None;
+        }
+        // SAFETY: PROCESS_BASIC_INFORMATION is plain data, valid all zeroes.
+        let mut basic: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `basic` is the size the call is told it is.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle.0,
+                ProcessBasicInformation,
+                (&raw mut basic).cast(),
+                std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        let parameters = read_word(
+            &handle,
+            basic.PebBaseAddress as usize + PEB_PROCESS_PARAMETERS,
+        )?;
+        let dir = parameters + PARAMETERS_CURRENT_DIRECTORY;
+        // The string's byte length is its first u16, the low bits of the word.
+        let units = (read_word(&handle, dir)? & 0xffff) / 2;
+        let buffer = read_word(&handle, dir + 8)?;
+        let mut wide = vec![0u16; units];
+        let size = std::mem::size_of_val(wide.as_slice());
+        let mut done = 0;
+        // SAFETY: `wide` holds the `size` bytes asked for.
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle.0,
+                buffer as *const c_void,
+                wide.as_mut_ptr().cast(),
+                size,
+                &mut done,
+            )
+        };
+        (ok != 0 && done == size).then(|| OsString::from_wide(&wide).into())
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
+    pub fn cwd(_: u32) -> Option<PathBuf> {
         None
     }
 
-    /// Another process's cwd lives in its memory; not read.
-    pub fn cwd(_: u32) -> Option<PathBuf> {
-        None
+    /// The pointer-sized word at `address` in the process `handle` opened for reading.
+    #[cfg(target_pointer_width = "64")]
+    fn read_word(handle: &Handle, address: usize) -> Option<usize> {
+        let mut word = 0usize;
+        let mut done = 0;
+        // SAFETY: `word` holds the bytes asked for.
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle.0,
+                address as *const c_void,
+                (&raw mut word).cast(),
+                std::mem::size_of::<usize>(),
+                &mut done,
+            )
+        };
+        (ok != 0 && done == std::mem::size_of::<usize>()).then_some(word)
+    }
+
+    /// Only this session's processes are asked: services run in session 0,
+    /// and asking them, lsass among them, to be read is what EDR flags.
+    pub fn working_in(dir: &Path) -> WorkingIn {
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mine = session(std::process::id());
+        let mut working = WorkingIn::default();
+        for (pid, _, image) in snapshot() {
+            if mine.is_none() || session(pid) != mine {
+                continue;
+            }
+            match cwd(pid) {
+                Some(cwd) if within(&cwd, &dir) => {
+                    working.named.push(format!("{image} (pid {pid})"))
+                }
+                Some(_) => {}
+                None => working.unread += 1,
+            }
+        }
+        working
+    }
+
+    fn session(pid: u32) -> Option<u32> {
+        let mut session = 0;
+        // SAFETY: a u32 for the call to fill.
+        (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
+    }
+
+    /// Whether `cwd` is `dir` or under it, both as their final paths, since
+    /// a cwd keeps the spelling it was set with: short names, any case.
+    fn within(cwd: &Path, dir: &Path) -> bool {
+        std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(dir))
     }
 
     /// Ends `pid` at once: Windows has no signal to ask it to stop.
@@ -518,6 +711,18 @@ fn signalable_with(proc: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The processes whose cwd is in a folder, as `<image> (pid <n>)`, and how
+/// many processes' cwds couldn't be read, such as ones run elevated.
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub struct WorkingIn {
+    pub named: Vec<String>,
+    pub unread: usize,
+}
+
+#[cfg(windows)]
+pub use os::working_in;
+
 /// `pid` and every process started under it, each with its start, so
 /// [`stop_tree`] later ends none whose pid was reused.
 #[cfg(windows)]
@@ -596,8 +801,9 @@ pub fn is_herdr(exe: &Path) -> bool {
 
 const CLAUDE_CODE_PACKAGE: &str = "@anthropic-ai/claude-code/";
 
-/// A native install runs from `…/claude/versions/`; an npm install is `node`
-/// running the package's `cli.js`, often through npm's `bin/claude` symlink.
+/// A native install runs from `…/claude/versions/`; an npm install runs the
+/// package's own `bin/claude.exe`, or in versions before 2.1.113 is `node`
+/// running its `cli.js`, often through npm's `bin/claude` symlink.
 fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     let dirs: Vec<_> = exe
         .parent()
@@ -610,6 +816,9 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     {
         return true;
     }
+    if names_claude_code(&exe.to_string_lossy()) {
+        return true;
+    }
     let is_node = exe
         .file_name()
         .and_then(|n| n.to_str())
@@ -620,14 +829,22 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     let Some(args) = procs.cmdline(pid) else {
         return false;
     };
-    if args.iter().any(|a| a.contains(CLAUDE_CODE_PACKAGE)) {
+    if args.iter().any(|a| names_claude_code(a)) {
         return true;
     }
     // A shebang launch puts the invoked path, not the symlink's target, in argv.
     let script = args.iter().skip(1).find(|a| !a.starts_with('-'));
     script
         .and_then(|s| procs.resolve(pid, s))
-        .is_some_and(|r| r.to_string_lossy().contains(CLAUDE_CODE_PACKAGE))
+        .is_some_and(|r| names_claude_code(&r.to_string_lossy()))
+}
+
+fn names_claude_code(path: &str) -> bool {
+    if cfg!(windows) {
+        path.replace('\\', "/").contains(CLAUDE_CODE_PACKAGE)
+    } else {
+        path.contains(CLAUDE_CODE_PACKAGE)
+    }
 }
 
 #[cfg(test)]
@@ -810,6 +1027,29 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn a_childs_working_folder_is_read_and_named_by_what_works_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .current_dir(&inside)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let (resolved, working) = (ProcFs.resolve(child.id(), "."), working_in(dir.path()));
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(resolved, Some(inside.canonicalize().unwrap()));
+        let named = format!("cmd.exe (pid {})", child.id());
+        assert!(working.named.contains(&named), "{:?}", working.named);
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn an_ended_child_reads_as_gone_while_its_handle_is_still_open() {
         let mut child = paused_child();
 
@@ -865,6 +1105,52 @@ mod tests {
         assert!(ProcFs.start(me).is_some());
         assert!(ProcFs.exe(me).is_some());
         assert!(crate::platform::parent_id().is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_running_childs_argv_is_read_as_it_was_given() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "60", "-w", "1000", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let args = ProcFs.cmdline(child.id());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let args = args.unwrap();
+        assert_eq!(
+            args[1..],
+            ["-n", "60", "-w", "1000", "127.0.0.1"],
+            "{args:?}"
+        );
+        assert_eq!(ProcFs.cmdline(child.id()), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_npm_claude_is_recognised_by_its_windows_paths() {
+        let node = r"C:\Program Files\nodejs\node.exe";
+        let cli = r"C:\Users\u\AppData\Roaming\npm\\node_modules\@anthropic-ai\claude-code\cli.js";
+        let mut procs = FakeProcs::default();
+        procs.add(1, node, 0, 10);
+        procs.set_cmdline(1, &[node, cli, "--resume"]);
+        procs.add(2, node, 0, 20);
+        procs.set_cmdline(2, &[node, r"C:\Users\u\tools\watcher.js"]);
+
+        assert!(is_claude(&procs, 1, Path::new(node)));
+        assert!(!is_claude(&procs, 2, Path::new(node)));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_npm_claudes_native_binary_is_recognised_by_its_windows_path() {
+        let exe =
+            r"C:\Users\u\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe";
+
+        assert!(is_claude(&FakeProcs::default(), 1, Path::new(exe)));
     }
 
     #[test]
@@ -994,6 +1280,16 @@ mod tests {
         p.add(pid, NODE, parent, pid as u64 * 10);
         p.set_cmdline(pid, &["node", "/usr/local/bin/claude", "--resume", "x"]);
         p.link("/usr/local/bin/claude", NPM_CLI);
+    }
+
+    #[test]
+    fn an_npm_claude_running_the_packages_native_binary_is_recognised() {
+        let exe = "/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe";
+        let mut p = FakeProcs::pane();
+        p.add(30, exe, 20, 300);
+
+        assert!(is_claude(&p, 30, Path::new(exe)));
+        assert!(is_top_level(&p, 30));
     }
 
     #[test]
