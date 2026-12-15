@@ -635,3 +635,41 @@ fn a_popup_that_cant_show_its_card_says_why() {
         "loopherd pr: LOOPHERD_PR_MEMBER is not set\n\nq or Esc to close\n"
     );
 }
+
+#[test]
+fn the_startup_revive_still_tries_to_reopen_views_when_the_revive_fails() {
+    let config = tempfile::tempdir().unwrap();
+    fs::write(
+        config.path().join("config.toml"),
+        "[herdr_plugin]\nrevive_on_startup = true\n",
+    )
+    .unwrap();
+    executable(
+        &config.path().join("herdr"),
+        "#!/bin/sh\necho \"$1 $2 $3\" >> \"$HOME/calls\"\nexit 1\n",
+    );
+    let socket = config.path().join("herdr.sock");
+    let views = config
+        .path()
+        .join("state/loopherd/views")
+        .join(socket.to_str().unwrap().replace('/', "%2F"));
+    fs::create_dir_all(&views).unwrap();
+    fs::write(
+        views.join("w1:p2.json"),
+        format!(
+            r#"{{"pane":"w1:p2","tab":"w1:t1","socket":"{}"}}"#,
+            socket.display()
+        ),
+    )
+    .unwrap();
+
+    let out = startup_revive(config.path());
+
+    let calls = fs::read_to_string(config.path().join("calls")).unwrap();
+    assert!(!out.status.success(), "{calls}\n{out:?}");
+    assert!(calls.lines().any(|l| l.trim() == "agent list"), "{calls}");
+    assert!(
+        calls.lines().any(|l| l.trim() == "pane get w1:p2"),
+        "{calls}"
+    );
+}
