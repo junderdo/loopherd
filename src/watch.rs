@@ -1931,6 +1931,11 @@ fn shown(socket: Option<&Path>) -> String {
 pub struct WatchLocks(PathBuf);
 
 impl WatchLocks {
+    /// The locks under `reports` in the state dir, beside the mailboxes.
+    pub fn in_state(state: &Path) -> WatchLocks {
+        WatchLocks::in_dir(&crate::report::local::dir(state))
+    }
+
     pub fn in_dir(dir: &Path) -> WatchLocks {
         WatchLocks(dir.to_path_buf())
     }

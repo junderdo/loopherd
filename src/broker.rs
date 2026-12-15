@@ -376,8 +376,7 @@ fn status(ctx: &mut Ctx, all: bool, json: bool, color: bool, sink: &mut dyn Sink
             mailboxes: ctx.mailboxes,
             now: SystemTime::now(),
         }),
-        // A lead's watch lock, a liveness lock on this host.
-        &crate::watch::WatchLocks::in_dir(&crate::report::local::dir(&ctx.paths.state)),
+        &crate::watch::WatchLocks::in_state(&ctx.paths.state),
     )?;
     if !out.stdout.is_empty() {
         sink.out(out.stdout.trim_end_matches('\n'));
@@ -4804,7 +4803,7 @@ mod tests {
             crate::status::Format::Text { color: false },
             "h",
             None,
-            &crate::watch::WatchLocks::in_dir(&world.paths.state),
+            &crate::watch::WatchLocks::in_state(&world.paths.state),
         )
         .unwrap();
         assert_eq!((code, status.out.join("\n") + "\n"), (0, direct.stdout));
@@ -4819,6 +4818,49 @@ mod tests {
         world.retire("lead-h");
         let (_, herdr) = serving.join().unwrap();
         assert_eq!(herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn a_sandboxed_lead_s_status_reads_its_watch_lock_under_reports_through_its_broker() {
+        let world = World::new();
+        let stopped = SystemTime::now() - Duration::from_secs(40 * 60);
+        let waiting_on_a_subagent = Body::Stop(crate::report::Stop {
+            background: crate::report::Tally::Known(crate::report::Background {
+                subagents: 1,
+                ..Default::default()
+            }),
+            crons: crate::report::Tally::Known(0),
+            error: None,
+            session: None,
+            context: None,
+            limit: None,
+            window: None,
+        });
+        let entry = crate::report::Entry::new(stopped, waiting_on_a_subagent);
+        Mailboxes::in_state(world.paths.state_dir())
+            .append("lead-h", &entry)
+            .unwrap();
+        let serving = world
+            .serve(FakeHerdr::new(&[]).with_agent_in("lead-h", crate::herdr::AgentStatus::Idle));
+        let client = world.route_from("p-lead-h");
+        let lead_row = || {
+            let status = status_op(false, false);
+            let ran = run_here(&FakeHerdr::new(&[]), &world, client.as_ref(), &status);
+            let out = ran.unwrap().1.out.join("\n");
+            let line = out.lines().find(|l| l.contains("lead-h (lead)"));
+            line.unwrap_or_else(|| panic!("{out}")).to_string()
+        };
+        let reports = world.paths.state_dir().join("reports");
+        let lock = std::fs::File::create(reports.join("watch-lead-h.lock")).unwrap();
+        let watching = Lock::try_take(lock).unwrap().unwrap();
+
+        let row = lead_row();
+        assert!(!row.contains("stalled"), "{row}");
+        drop(watching);
+        let row = lead_row();
+        assert!(row.contains("stalled 40m"), "{row}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
     }
 
     #[test]

@@ -433,7 +433,7 @@ impl EmbeddedAuthority {
 
     /// The watches' liveness locks, kept on this host beside the mailboxes.
     pub fn watch_locks(&self) -> WatchLocks {
-        WatchLocks::in_dir(&crate::report::local::dir(self.local_paths().state))
+        WatchLocks::in_state(self.local_paths().state)
     }
 
     /// The paths on this machine, for a path printed, deleted or handed to
@@ -1765,8 +1765,8 @@ fn c() {}
         ("herd/remove.rs", "member_files"),
         ("herd/remove.rs", "mailbox_dirs"),
         ("tui/mail.rs", "read"),
-        // The watch locks beside them, which a lead's status reads.
-        ("broker.rs", "status"),
+        // The watch locks beside them.
+        ("watch.rs", "in_state"),
     ];
 
     #[test]
@@ -2280,6 +2280,7 @@ fn c() {}
         "FileLocks::new(",
         "FileGates::new(",
         "Mailboxes::in_state(",
+        "WatchLocks::in_state(",
         // `Paths.state` and `Paths.paused`, filled from `local_paths()`,
         // and any binding's `state` or `paused` dir used as a path.
         "paths.state",
@@ -2334,8 +2335,9 @@ fn c() {}
         ("broker.rs", "restart"),
         ("broker.rs", "serve"),
         ("broker.rs", "requests_dir"),
-        // A lead's watch lock, which its status reads.
+        // A lead's watch lock, which its status reads, and the dir it is in.
         ("broker.rs", "status"),
+        ("watch.rs", "in_state"),
         // The pauses' dir doctor's fix hint prints.
         ("doctor.rs", "pause_checks"),
         // `Paths` filling its dirs from `local_paths()`, and the locks dir a
