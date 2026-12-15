@@ -2228,7 +2228,7 @@ fn c() {}
         // `Paths.state`: the sandbox rules, the broker's request dirs and
         // the broker's restart claims; `Paths.definitions_dir`: the lead
         // sandbox's rule letting a lead read the herd definitions.
-        ("herd.rs", "from_env"),
+        ("herd.rs", "of"),
         // Its definition, and the watch locks built from it.
         ("authority.rs", "local_paths"),
         ("authority.rs", "watch_locks"),
@@ -2352,7 +2352,7 @@ fn c() {}
         ("doctor.rs", "pause_checks"),
         // `Paths` filling its dirs from `local_paths()`, and the locks dir a
         // sandboxed lead is denied.
-        ("herd.rs", "from_env"),
+        ("herd.rs", "of"),
         ("herd.rs", "locks_dir"),
         // `Paths`' Debug output, which shows its dirs.
         ("herd.rs", "fmt"),

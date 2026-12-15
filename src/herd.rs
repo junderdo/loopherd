@@ -287,10 +287,10 @@ fn config_dir_in(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Pat
 #[derive(Clone)]
 pub struct Paths {
     /// Looks up the environment variables that move the human's credentials
-    /// and Claude Code's temp dir; this process's own under [`Paths::from_env`]; tests supply their own.
+    /// and Claude Code's temp dir; this process's own under [`Paths::of`]; tests supply their own.
     pub env: fn(&str) -> Option<std::ffi::OsString>,
     /// Every `credential.helper` the human's git config, read from `home`, sets, one per line;
-    /// [`crate::credentials::git_credential_helpers`] under [`Paths::from_env`]; tests supply their own.
+    /// [`crate::credentials::git_credential_helpers`] under [`Paths::of`]; tests supply their own.
     pub credential_helpers: fn(&Path) -> String,
     /// loopherd's config dir, holding `config.toml` beside the definitions.
     pub config: PathBuf,
@@ -334,11 +334,18 @@ impl Paths {
         crate::brief_lock::dir_in(&self.state)
     }
 
-    /// The config dir from [`config_dir_from_env`].
+    /// [`Paths::of`] an authority built from the environment, for a caller
+    /// that holds none.
     pub fn from_env() -> Result<Paths> {
+        home_from_env()?;
+        Paths::of(&crate::authority::EmbeddedAuthority::from_env()?)
+    }
+
+    /// `authority`'s herd definitions and local paths, with the config dir
+    /// from [`config_dir_from_env`].
+    pub fn of(authority: &crate::authority::EmbeddedAuthority) -> Result<Paths> {
         let unset = || format!("{} is not set", crate::dirs::HOME);
-        let home = crate::dirs::home(crate::dirs::env).with_context(unset)?;
-        let authority = crate::authority::EmbeddedAuthority::from_env()?;
+        let home = home_from_env()?;
         let local = authority.local_paths();
         let state = local.state.to_path_buf();
         let definitions_dir = local.definitions.with_context(unset)?;
@@ -354,6 +361,10 @@ impl Paths {
             state,
         })
     }
+}
+
+fn home_from_env() -> Result<PathBuf> {
+    crate::dirs::home(crate::dirs::env).with_context(|| format!("{} is not set", crate::dirs::HOME))
 }
 
 #[cfg(test)]
@@ -1808,6 +1819,21 @@ mod tests {
         )
     }
     use crate::ledger::MemLedger;
+
+    #[test]
+    fn paths_of_an_authority_read_its_own_herd_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = crate::authority::EmbeddedAuthority::at(dir.path());
+
+        let paths = Paths::of(&authority).unwrap();
+
+        let shared = authority.shared_herds();
+        assert!(std::ptr::addr_eq(
+            std::sync::Arc::as_ptr(&paths.definitions),
+            std::sync::Arc::as_ptr(&shared),
+        ));
+        assert_eq!(paths.state, dir.path());
+    }
 
     #[test]
     fn a_configured_paths_herds_dir_is_where_its_definitions_read() {
