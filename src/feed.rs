@@ -380,6 +380,13 @@ fn reap(
     req: &FeedRequest,
     lines: &mut Vec<String>,
 ) -> Result<Reaped> {
+    if !req.dry_run
+        && let Err(e) = crate::trust::Trust::of(paths).forget_gone()
+    {
+        lines.push(format!(
+            "warning: Claude's trust in gone clones is left: {e:#}"
+        ));
+    }
     let mut reaped = Reaped {
         retired: 0,
         freed: 0,
@@ -1875,6 +1882,94 @@ mod tests {
         .unwrap();
 
         assert_eq!(fed.lines[0], "would add zpr-1 (template pr)");
+    }
+
+    /// Trust recorded for a clone at `<root>/gone`, since removed, and for
+    /// the human's own `/w/mine`, unrecorded.
+    fn trust_left_for_a_gone_clone(paths: &Paths, root: &Path) -> String {
+        let gone = root.canonicalize().unwrap().join("gone");
+        let gone = gone.to_str().unwrap().to_string();
+        fs::write(
+            paths.state.join("trusted.json"),
+            serde_json::json!([gone]).to_string(),
+        )
+        .unwrap();
+        let projects = serde_json::json!({"projects": {
+            &gone: {"hasTrustDialogAccepted": true},
+            "/w/mine": {"hasTrustDialogAccepted": true},
+        }});
+        fs::write(&paths.claude_json, projects.to_string()).unwrap();
+        gone
+    }
+
+    fn trusted(paths: &Paths) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(&paths.claude_json).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn each_feed_removes_trust_left_for_a_gone_clone_and_a_dry_run_leaves_it() {
+        let setup = Setup::new("true", 1);
+        let root = tempfile::tempdir().unwrap();
+        let paths = setup.paths();
+        let gone = trust_left_for_a_gone_clone(&paths, root.path());
+        let herdr = herdr();
+
+        setup.feed(&herdr, &mut MemLedger::default(), true).unwrap();
+        assert_eq!(
+            trusted(&paths)["projects"][&gone]["hasTrustDialogAccepted"],
+            true
+        );
+
+        setup
+            .feed(&herdr, &mut MemLedger::default(), false)
+            .unwrap();
+        let projects = &trusted(&paths)["projects"];
+        assert!(projects.get(&gone).is_none(), "{projects}");
+        assert_eq!(projects["/w/mine"]["hasTrustDialogAccepted"], true);
+    }
+
+    #[test]
+    fn a_paused_feed_still_removes_trust_left_for_a_gone_clone() {
+        let setup = Setup::new("true", 1);
+        let root = tempfile::tempdir().unwrap();
+        let paths = setup.paths();
+        let gone = trust_left_for_a_gone_clone(&paths, root.path());
+        fs::create_dir_all(&paths.paused).unwrap();
+        fs::write(paths.paused.join("prs"), "").unwrap();
+
+        let fed = setup
+            .feed(&herdr(), &mut MemLedger::default(), false)
+            .unwrap();
+
+        assert!(
+            fed.lines.iter().any(|l| l.contains("paused")),
+            "{:?}",
+            fed.lines
+        );
+
+        assert!(trusted(&paths)["projects"].get(&gone).is_none());
+    }
+
+    #[test]
+    fn trust_that_cant_be_cleaned_warns_and_the_feed_goes_on() {
+        let setup = Setup::new("true", 1);
+        let root = tempfile::tempdir().unwrap();
+        let paths = setup.paths();
+        trust_left_for_a_gone_clone(&paths, root.path());
+        fs::write(&paths.claude_json, "not json").unwrap();
+
+        let fed = setup
+            .feed(&herdr(), &mut MemLedger::default(), false)
+            .unwrap();
+
+        assert_eq!(fed.code, 0, "{:?}", fed.lines);
+        assert!(
+            fed.lines
+                .iter()
+                .any(|l| l.starts_with("warning: Claude's trust in gone clones is left: ")),
+            "{:?}",
+            fed.lines
+        );
     }
 
     #[test]

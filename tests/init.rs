@@ -10290,6 +10290,34 @@ fn off_a_terminal_a_rerun_refuses_a_check_or_gh_account_it_cant_place() {
 }
 
 #[test]
+fn off_a_terminal_a_rerun_refusing_a_later_flag_writes_none_of_the_earlier_ones() {
+    let fixture = Fixture::new(&["acme", "other"]);
+    assert_ok(&fixture.init(&[]));
+    let file = fixture.herds().join("widgets.toml");
+    let edited = fs::read_to_string(&file)
+        .unwrap()
+        .replacen("--user acme", "--user someone", 1);
+    fs::write(&file, &edited).unwrap();
+    let before = fixture.config_listing();
+
+    let out = fixture.loopherd(&["init", "--max", "5", "--gh-account", "other"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    let shown = text(&out.stderr);
+    assert!(
+        shown.contains("gh account: not changed, as the herd's text isn't init's own"),
+        "{shown}"
+    );
+    assert!(
+        !text(&out.stdout).contains("+max = 5"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+    assert_eq!(fixture.config_listing(), before);
+}
+
+#[test]
 fn a_herd_init_writes_with_merge_has_squash_merge_declined() {
     let fixture = Fixture::new(&["acme"]);
     fixture.allow_merges(false, true);

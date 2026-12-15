@@ -45,10 +45,12 @@ pub(super) fn rerun(
             .as_ref()
             .is_some_and(|r| !r.checks.is_empty() && !r.checks_reworded),
         steps: vec![],
+        staged: vec![],
+        shown: String::new(),
     };
     run.checks(req.checks)?;
     run.max(req.max)?;
-    let has_lead = read(paths, &name)?.contains_key("lead");
+    let has_lead = run.doc()?.contains_key("lead");
     match has_lead {
         true if req.lead == Some(false) => {
             bail!("init doesn't remove a herd's lead; drop --no-lead")
@@ -59,6 +61,7 @@ pub(super) fn rerun(
     run.context_limit(req.context_limit)?;
     run.account(req.gh_account)?;
     run.branch()?;
+    run.write_staged()?;
 
     // The settled branch, which GitHub or origin may not name yet.
     let branch = run.base.as_ref().map(|base| base.branch.clone());
@@ -219,6 +222,11 @@ struct Rerun<'a> {
     tracker_known: bool,
     checks_as_init_writes: bool,
     steps: Vec<String>,
+    /// Off a terminal, each file's edits so far, written only once every
+    /// flagged setting has been placed, so a refused flag writes nothing.
+    staged: Vec<Edit>,
+    /// The diffs of the staged edits, shown when they are written.
+    shown: String,
 }
 
 /// One file's text now and with a change made.
@@ -247,7 +255,7 @@ impl Rerun<'_> {
     }
 
     fn max(&mut self, given: Option<u64>) -> Result<()> {
-        let doc = read(self.paths, self.name)?;
+        let doc = self.doc()?;
         let Some(current) = doc
             .get("queue")
             .and_then(|q| q.get("max"))
@@ -343,7 +351,8 @@ impl Rerun<'_> {
             }
             return Ok(());
         }
-        if self.paths.definitions.has_prompt(prompt_file(lead_file)) {
+        let staged = self.staged.iter().any(|edit| edit.path == lead_file);
+        if staged || self.paths.definitions.has_prompt(prompt_file(lead_file)) {
             eprintln!(
                 "lead: not added, as {} already exists and init never replaces a lead prompt",
                 lead_file.display()
@@ -420,7 +429,7 @@ impl Rerun<'_> {
             .filter(|change| change.tag() == similar::ChangeTag::Insert)
             .map(|change| change.value())
             .collect();
-        let was = self.paths.definitions.read(self.name)?;
+        let was = self.herd_text()?;
         let mut now = format!("{}\n{}", was.trim_end(), table.trim_end_matches('\n')) + "\n";
         if merge_method == MergeMethod::Merge {
             let mut doc: DocumentMut = now.parse()?;
@@ -452,7 +461,7 @@ impl Rerun<'_> {
     }
 
     fn context_limit(&mut self, given: Option<String>) -> Result<()> {
-        let doc = read(self.paths, self.name)?;
+        let doc = self.doc()?;
         let Some(issue) = doc
             .get("template")
             .and_then(|t| t.get("issue"))
@@ -599,11 +608,7 @@ impl Rerun<'_> {
             if was == now {
                 continue;
             }
-            let actual = match path == self.herd_file {
-                true => self.paths.definitions.read(self.name).ok(),
-                false => self.paths.definitions.read_prompt(prompt_file(path)).ok(),
-            };
-            let actual = actual.unwrap_or_default();
+            let actual = self.text(path).unwrap_or_default();
             match placed(was, now, &actual) {
                 Some(placed) => edits.push(Edit {
                     path: path.clone(),
@@ -617,7 +622,7 @@ impl Rerun<'_> {
     }
 
     fn set_key(&mut self, keys: &[&str], new: Option<Item>) -> Result<bool> {
-        let was = self.paths.definitions.read(self.name)?;
+        let was = self.herd_text()?;
         let mut doc: DocumentMut = was.parse()?;
         let (last, parents) = keys.split_last().expect("a key");
         let mut table = doc.as_table_mut() as &mut dyn toml_edit::TableLike;
@@ -647,9 +652,30 @@ impl Rerun<'_> {
         self.offer(vec![edit])
     }
 
-    /// Shows each edit's diff and, on a yes on a terminal or off one, makes
-    /// them all or none: refuses if any file no longer reads as its `was`,
-    /// and undoes the written ones if a later write fails.
+    /// `path`'s text as the re-run has left it: staged, or else on disk.
+    fn text(&self, path: &Path) -> Option<String> {
+        if let Some(edit) = self.staged.iter().find(|edit| edit.path == path) {
+            return Some(edit.now.clone());
+        }
+        match path == self.herd_file {
+            true => self.paths.definitions.read(self.name).ok(),
+            false => self.paths.definitions.read_prompt(prompt_file(path)).ok(),
+        }
+    }
+
+    fn herd_text(&self) -> Result<String> {
+        match self.staged.iter().find(|edit| edit.path == self.herd_file) {
+            Some(edit) => Ok(edit.now.clone()),
+            None => self.paths.definitions.read(self.name),
+        }
+    }
+
+    fn doc(&self) -> Result<DocumentMut> {
+        Ok(self.herd_text()?.parse()?)
+    }
+
+    /// Shows each edit's diff and makes them on a yes on a terminal; off one,
+    /// stages them for [`write_staged`](Self::write_staged).
     fn offer(&mut self, edits: Vec<Edit>) -> Result<bool> {
         let mut shown = String::new();
         for edit in &edits {
@@ -661,13 +687,37 @@ impl Rerun<'_> {
             let diff = similar::TextDiff::from_lines(&edit.was, &edit.now);
             shown.push_str(&diff.unified_diff().header(old_name, &path).to_string());
         }
-        match self.ask.terminal {
-            true => eprint!("{shown}"),
-            false => print!("{shown}"),
+        if !self.ask.terminal {
+            self.shown.push_str(&shown);
+            for edit in edits {
+                match self
+                    .staged
+                    .iter_mut()
+                    .find(|staged| staged.path == edit.path)
+                {
+                    Some(staged) => staged.now = edit.now,
+                    None => self.staged.push(edit),
+                }
+            }
+            return Ok(true);
         }
-        if self.ask.terminal && !self.ask.yes("Apply?", "", None, true)? {
+        eprint!("{shown}");
+        if !self.ask.yes("Apply?", "", None, true)? {
             return Ok(false);
         }
+        self.apply(edits)?;
+        Ok(true)
+    }
+
+    fn write_staged(&mut self) -> Result<()> {
+        print!("{}", std::mem::take(&mut self.shown));
+        let staged = std::mem::take(&mut self.staged);
+        self.apply(staged.into_iter().filter(|e| e.was != e.now).collect())
+    }
+
+    /// Makes `edits` all or none: refuses if any file no longer reads as its
+    /// `was`, and undoes the written ones if a later write fails.
+    fn apply(&self, edits: Vec<Edit>) -> Result<()> {
         for edit in &edits {
             if !self.reads_as_was(edit) {
                 bail!(
@@ -697,7 +747,7 @@ impl Rerun<'_> {
             }
             written.push(edit);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// A prompt file init adds, rather than one it changes.
@@ -863,10 +913,6 @@ fn placed(was: &str, now: &str, actual: &str) -> Option<String> {
     Some(out)
 }
 
-fn read(paths: &Paths, herd: &str) -> Result<DocumentMut> {
-    Ok(paths.definitions.read(herd)?.parse()?)
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -934,9 +980,9 @@ prompt = "work {key}"
         assert_eq!(written_merge_method(&paths, &lead).flag(), "--squash");
     }
 
-    fn offer(paths: &Paths, edits: Vec<Edit>) -> Result<bool> {
+    fn apply(paths: &Paths, edits: Vec<Edit>) -> Result<()> {
         let herd_file = paths.herds_dir().join("h.toml");
-        let mut run = Rerun {
+        let run = Rerun {
             paths,
             name: "h",
             ask: &ask::Asker { terminal: false },
@@ -945,8 +991,10 @@ prompt = "work {key}"
             tracker_known: false,
             checks_as_init_writes: false,
             steps: vec![],
+            staged: vec![],
+            shown: String::new(),
         };
-        run.offer(edits)
+        run.apply(edits)
     }
 
     #[test]
@@ -965,7 +1013,7 @@ prompt = "work {key}"
             },
         ];
 
-        let err = offer(&paths, edits).unwrap_err().to_string();
+        let err = apply(&paths, edits).unwrap_err().to_string();
 
         assert!(err.contains("changed while init asked"), "{err}");
         let read = |file: &str| std::fs::read_to_string(paths.herds_dir().join(file)).unwrap();
@@ -1022,7 +1070,7 @@ prompt = "work {key}"
             },
         ];
 
-        let result = offer(&paths, edits);
+        let result = apply(&paths, edits);
 
         unlock(&locked);
         assert!(result.is_err());
@@ -1049,7 +1097,7 @@ prompt = "work {key}"
             },
         ];
 
-        let err = offer(&paths, edits).unwrap_err();
+        let err = apply(&paths, edits).unwrap_err();
 
         unlock(&locked);
         assert!(!format!("{err:#}").contains("left changed"), "{err:#}");
@@ -1176,7 +1224,7 @@ prompt = "work {key}"
             },
         ];
 
-        let err = format!("{:#}", offer(&paths, edits).unwrap_err());
+        let err = format!("{:#}", apply(&paths, edits).unwrap_err());
 
         unlock(&locked);
         let grill = paths.herds_dir().join("h-grill.md").display().to_string();
@@ -1205,7 +1253,7 @@ prompt = "work {key}"
             },
         ];
 
-        let err = format!("{:#}", offer(&paths, edits).unwrap_err());
+        let err = format!("{:#}", apply(&paths, edits).unwrap_err());
 
         unlock(&locked);
         assert!(err.contains("left changed: "), "{err}");
