@@ -55,7 +55,7 @@ case "$1 $2" in
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
 # gh's own --jq writes LF; a Windows jq writes CRLF.
-out=$(jq -r "$filter" "$dir/$fixture") || exit
+out=$(jq -r "$filter" < "$dir/$fixture") || exit
 [ -z "$out" ] || printf '%s\n' "$out" | tr -d '\r'
 "#;
 
@@ -352,7 +352,7 @@ fn the_queue_names_each_issues_branch_type_skill_and_slug_from_its_labels_and_ti
         .unwrap()
         .into();
 
-    let tasks = fakes::sh()
+    let tasks = fakes::snippet_sh()
         .args(["-c", &source])
         .env("PATH", fakes::path_before([fixture.gh_dir()]))
         .output()
@@ -1986,8 +1986,6 @@ fn a_local_tracker_refuses_a_label_its_shell_snippets_cant_hold() {
     assert!(!fixture.herds().join("widgets.toml").exists());
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn a_local_tracker_reads_its_triage_labels_names() {
     let fixture = Fixture::new(&["acme"]);
@@ -4591,7 +4589,6 @@ impl Fixture {
         ]
     }
 
-    #[cfg(unix)]
     fn loopherd_with(&self, env: &[(String, String)], args: &[&str]) -> Output {
         self.run(
             Command::new(env!("CARGO_BIN_EXE_loopherd"))
@@ -4616,8 +4613,6 @@ impl Fixture {
     }
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn a_local_tracker_herd_feeds_the_ready_unblocked_issues_pushed_to_the_default_branch() {
     let fixture = Fixture::new(&["acme"]);
@@ -4642,8 +4637,6 @@ fn a_local_tracker_herd_feeds_the_ready_unblocked_issues_pushed_to_the_default_b
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn the_local_queue_names_each_issues_id_type_skill_slug_and_path() {
     let fixture = Fixture::new(&["acme"]);
@@ -4651,7 +4644,7 @@ fn the_local_queue_names_each_issues_id_type_skill_slug_and_path() {
     assert_ok(&fixture.init(&["--tracker", "local"]));
 
     let tasks = fixture.run(
-        fakes::sh()
+        fakes::snippet_sh()
             .args(["-c", &fixture.herd_get("queue.source")])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
@@ -4671,8 +4664,6 @@ fn the_local_queue_names_each_issues_id_type_skill_slug_and_path() {
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn a_long_feature_name_is_cut_and_hashed_so_the_member_name_fits() {
     let fixture = Fixture::new(&["acme"]);
@@ -4694,8 +4685,6 @@ fn a_long_feature_name_is_cut_and_hashed_so_the_member_name_fits() {
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn two_cut_features_whose_names_hash_alike_still_get_different_ids() {
     let fixture = Fixture::new(&["acme"]);
@@ -4723,8 +4712,6 @@ fn two_cut_features_whose_names_hash_alike_still_get_different_ids() {
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn the_local_done_check_passes_once_the_default_branch_marks_the_issue_resolved() {
     let fixture = Fixture::new(&["acme"]);
@@ -4735,7 +4722,7 @@ fn the_local_done_check_passes_once_the_default_branch_marks_the_issue_resolved(
     let check = |path: &str| {
         fixture
             .run(
-                fakes::sh()
+                fakes::snippet_sh()
                     .args([
                         "-c",
                         &done
@@ -4817,8 +4804,6 @@ fn the_local_worker_prompt_claims_and_resolves_by_editing_the_issue_file() {
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn an_existing_local_markdown_tracker_doc_gets_the_local_snippets() {
     let fixture = Fixture::new(&["acme"]);
@@ -5236,7 +5221,6 @@ fn a_default_branch_the_herds_shell_commands_cant_hold_is_refused() {
 
 impl Fixture {
     /// The tasks the herd's queue source prints for `issues` pushed to origin.
-    #[cfg(unix)]
     fn local_tasks(&self, issues: &[(&str, &str)]) -> String {
         let tasks = self.local_source(issues);
         assert_ok(&tasks);
@@ -5244,20 +5228,17 @@ impl Fixture {
     }
 
     /// Runs the herd's queue source over `issues` pushed to origin.
-    #[cfg(unix)]
     fn local_source(&self, issues: &[(&str, &str)]) -> Output {
         let env = self.push_local_issues(issues);
         assert_ok(&self.init(&["--tracker", "local"]));
         self.run(
-            fakes::sh()
+            fakes::snippet_sh()
                 .args(["-c", &self.herd_get("queue.source")])
                 .envs(env.iter().map(|(k, v)| (k, v))),
         )
     }
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn an_issue_without_a_final_newline_or_with_crlf_lines_still_reads() {
     let fixture = Fixture::new(&["acme"]);
@@ -5279,8 +5260,6 @@ fn an_issue_without_a_final_newline_or_with_crlf_lines_still_reads() {
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn the_local_done_check_says_not_done_for_a_missing_file_and_reads_crlf() {
     let fixture = Fixture::new(&["acme"]);
@@ -5294,7 +5273,7 @@ fn the_local_done_check_says_not_done_for_a_missing_file_and_reads_crlf() {
             .replace("}}", "}");
         fixture
             .run(
-                fakes::sh()
+                fakes::snippet_sh()
                     .args(["-c", &script])
                     .envs(env.iter().map(|(k, v)| (k, v))),
             )
@@ -5306,8 +5285,6 @@ fn the_local_done_check_says_not_done_for_a_missing_file_and_reads_crlf() {
     assert_eq!(check(".scratch/f/issues/09-gone.md"), Some(1));
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn blocked_by_blocks_on_every_number_it_names_and_on_a_list_below_it_unless_none() {
     let fixture = Fixture::new(&["acme"]);
@@ -5349,8 +5326,6 @@ fn blocked_by_blocks_on_every_number_it_names_and_on_a_list_below_it_unless_none
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn only_a_word_starting_with_a_number_names_a_blocker_and_a_missing_one_is_noted() {
     let fixture = Fixture::new(&["acme"]);
@@ -5391,8 +5366,6 @@ fn only_a_word_starting_with_a_number_names_a_blocker_and_a_missing_one_is_noted
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn a_blocker_names_its_first_numbers_and_a_path_names_its_own_feature() {
     let fixture = Fixture::new(&["acme"]);
@@ -5446,8 +5419,6 @@ fn a_blocker_names_its_first_numbers_and_a_path_names_its_own_feature() {
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn each_blocker_path_names_its_own_feature_and_a_relative_one_names_the_issues() {
     let fixture = Fixture::new(&["acme"]);
@@ -5502,8 +5473,6 @@ fn each_blocker_path_names_its_own_feature_and_a_relative_one_names_the_issues()
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn an_issue_file_whose_path_the_queue_cant_read_is_noted_on_stderr() {
     let fixture = Fixture::new(&["acme"]);
@@ -5532,8 +5501,6 @@ fn an_issue_file_whose_path_the_queue_cant_read_is_noted_on_stderr() {
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn the_local_source_and_done_retry_a_fetch_that_lost_a_race() {
     let fixture = Fixture::new(&["acme"]);
@@ -5552,17 +5519,17 @@ fn the_local_source_and_done_retry_a_fetch_that_lost_a_race() {
     executable(
         &script,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = fetch ] && [ ! -e {lost} ]; then\n  : > {lost}\n  \
+            "#!/bin/sh\nif [ \"$1\" = fetch ] && [ ! -e '{lost}' ]; then\n  : > '{lost}'\n  \
              echo \"error: cannot lock ref 'refs/remotes/origin/main'\" >&2\n  exit 1\nfi\n\
-             exec {real_git} \"$@\"\n",
-            lost = lost.display(),
+             exec '{real_git}' \"$@\"\n",
+            lost = fakes::sh_path(&lost),
             real_git = real_git.trim(),
         ),
     );
     let run = |snippet: String| {
         let _ = fs::remove_file(&lost);
         fixture.run(
-            fakes::sh()
+            fakes::snippet_sh()
                 .args(["-c", &snippet])
                 .envs(env.iter().map(|(k, v)| (k, v))),
         )
@@ -5580,8 +5547,6 @@ fn the_local_source_and_done_retry_a_fetch_that_lost_a_race() {
     assert!(lost.exists());
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn features_that_cut_or_reshape_to_the_same_id_get_distinct_ids() {
     let fixture = Fixture::new(&["acme"]);
@@ -6667,7 +6632,7 @@ fn the_github_backlog_lists_open_issues_neither_ready_nor_blocked_keeping_those_
     assert_ok(&fixture.init(&[]));
 
     let backlog = fixture.run(
-        fakes::sh()
+        fakes::snippet_sh()
             .args(["-c", &fixture.herd_get("queue.backlog")])
             .env("PATH", fakes::path_before([fixture.gh_dir()])),
     );
@@ -6686,8 +6651,6 @@ fn the_github_backlog_lists_open_issues_neither_ready_nor_blocked_keeping_those_
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn the_local_backlog_lists_open_issue_files_neither_ready_nor_blocked_by_path_and_title() {
     let fixture = Fixture::new(&["acme"]);
@@ -6718,7 +6681,7 @@ fn the_local_backlog_lists_open_issue_files_neither_ready_nor_blocked_by_path_an
     assert_ok(&fixture.init(&["--tracker", "local"]));
 
     let backlog = fixture.run(
-        fakes::sh()
+        fakes::snippet_sh()
             .args(["-c", &fixture.herd_get("queue.backlog")])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
@@ -7422,7 +7385,8 @@ fn local_mark_ready_and_close_lines_add_a_status_line_above_the_comments_when_no
                 "{form} {path}"
             );
         }
-        let backlog = fixture.run(fakes::sh().args(["-c", &fixture.herd_get("queue.backlog")]));
+        let backlog =
+            fixture.run(fakes::snippet_sh().args(["-c", &fixture.herd_get("queue.backlog")]));
         assert_ok(&backlog);
         for path in [crlf, bare] {
             assert!(
@@ -7802,7 +7766,7 @@ impl Fixture {
     fn github_tasks(&self) -> String {
         let source = self.herd_get("queue.source");
         let path = fakes::path_before([self.gh_dir()]);
-        let out = fakes::sh()
+        let out = fakes::snippet_sh()
             .args(["-c", &source])
             .env("PATH", path)
             .output()
@@ -7966,7 +7930,6 @@ fn with_wayfinding_herds_shows_both_templates_valid_and_feed_names_each_members_
     );
 }
 
-#[cfg(unix)]
 const LOCAL_WAYFINDING_ISSUES: &[(&str, &str)] = &[
     (".scratch/f/issues/01-plain.md", "Status: ready-for-agent\n"),
     (
@@ -7987,8 +7950,6 @@ const LOCAL_WAYFINDING_ISSUES: &[(&str, &str)] = &[
     ),
 ];
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn with_wayfinding_the_local_queue_routes_the_wayfinding_words_on_the_status_line() {
     let fixture = Fixture::new(&["acme"]);
@@ -7996,7 +7957,7 @@ fn with_wayfinding_the_local_queue_routes_the_wayfinding_words_on_the_status_lin
     assert_ok(&fixture.init(&["--tracker", "local", "--with", "wayfinding"]));
 
     let tasks = fixture.run(
-        fakes::sh()
+        fakes::snippet_sh()
             .args(["-c", &fixture.herd_get("queue.source")])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
@@ -8038,8 +7999,6 @@ fn the_local_wayfinding_template_names_its_member_by_id_and_resolves_the_issue_f
     }
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn a_local_herd_too_long_for_a_research_name_skips_its_wayfinding_issues() {
     let fixture = Fixture::new(&["acme"]);
@@ -8054,7 +8013,7 @@ fn a_local_herd_too_long_for_a_research_name_skips_its_wayfinding_issues() {
         .into();
 
     let tasks = fixture.run(
-        fakes::sh()
+        fakes::snippet_sh()
             .args(["-c", &source])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
@@ -8236,8 +8195,6 @@ fn diff_reads_a_wayfinding_template_back_and_with_wayfinding_shows_the_one_init_
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn a_local_wayfinding_issue_in_a_long_feature_takes_a_shorter_cut_id_that_fits_its_name() {
     let fixture = Fixture::new(&["acme"]);
@@ -8254,7 +8211,7 @@ fn a_local_wayfinding_issue_in_a_long_feature_takes_a_shorter_cut_id_that_fits_i
     assert_ok(&fixture.init(&["--tracker", "local", "--with", "wayfinding"]));
 
     let tasks = fixture.run(
-        fakes::sh()
+        fakes::snippet_sh()
             .args(["-c", &fixture.herd_get("queue.source")])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
@@ -8906,7 +8863,7 @@ fn with_grill_batch_the_github_backlog_keeps_live_grills_and_waiting_batches() {
 
     let backlog = fixture.herd_get("queue.backlog");
     let path = fakes::path_before([fixture.gh_dir()]);
-    let out = fakes::sh()
+    let out = fakes::snippet_sh()
         .args(["-c", &backlog])
         .env("PATH", path)
         .output()
@@ -8965,7 +8922,7 @@ impl Fixture {
             .unwrap()
             .replace("{number}", "21");
         let path = fakes::path_before([self.gh_dir()]);
-        fakes::sh()
+        fakes::snippet_sh()
             .args(["-c", &done])
             .env("PATH", path)
             .status()
@@ -9184,7 +9141,6 @@ fn a_local_tracker_takes_grill_batch_named_by_id_on_a_docs_branch() {
     );
 }
 
-#[cfg(unix)]
 const LOCAL_GRILL_ISSUES: &[(&str, &str)] = &[
     (".scratch/f/issues/01-plain.md", "Status: ready-for-agent\n"),
     (
@@ -9210,7 +9166,6 @@ const LOCAL_GRILL_ISSUES: &[(&str, &str)] = &[
 ];
 
 impl Fixture {
-    #[cfg(unix)]
     fn run_source(&self, env: &[(String, String)], herd: &str) -> Output {
         let source = self.loopherd(&["herd", "get", herd, "queue.source"]);
         let source: String =
@@ -9219,15 +9174,13 @@ impl Fixture {
                 .unwrap()
                 .into();
         self.run(
-            fakes::sh()
+            fakes::snippet_sh()
                 .args(["-c", &source])
                 .envs(env.iter().map(|(k, v)| (k, v))),
         )
     }
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn with_grill_batch_the_local_queue_routes_batch_grills_ready_or_not_and_leaves_out_live_ones() {
     let fixture = Fixture::new(&["acme"]);
@@ -9252,8 +9205,6 @@ fn with_grill_batch_the_local_queue_routes_batch_grills_ready_or_not_and_leaves_
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn with_only_grill_batch_the_local_queue_routes_batch_grills_and_any_other_issue_to_issue() {
     let fixture = Fixture::new(&["acme"]);
@@ -9271,8 +9222,6 @@ fn with_only_grill_batch_the_local_queue_routes_batch_grills_and_any_other_issue
     );
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn a_local_herd_cuts_a_batch_grills_id_to_fit_its_name_and_skips_it_when_none_fits() {
     // "f-02" fills what a 15-character herd leaves a grill-batch id; 16 leave too little.
@@ -9321,7 +9270,6 @@ fn a_local_herd_cuts_a_batch_grills_id_to_fit_its_name_and_skips_it_when_none_fi
 
 impl Fixture {
     /// Pushes `text` at `path` as the only commit past main on origin's `branch`.
-    #[cfg(unix)]
     fn push_issue_branch(&self, branch: &str, path: &str, text: &str) {
         let origin = self.root.path().join("origin.git");
         git(&self.repo(), &["checkout", "-q", "-b", branch]);
@@ -9352,7 +9300,6 @@ impl Fixture {
 
     /// The exit code of the grill-batch done check for `path` on `branch`.
     /// Fills `{path}` and `{branch}` shell-quoted, as feed does.
-    #[cfg(unix)]
     fn local_batch_done(&self, env: &[(String, String)], path: &str, branch: &str) -> Option<i32> {
         let quote = |value: &str| format!("'{}'", value.replace('\'', r"'\''"));
         let done = self
@@ -9362,7 +9309,7 @@ impl Fixture {
             .replace("{{", "{")
             .replace("}}", "}");
         self.run(
-            fakes::sh()
+            fakes::snippet_sh()
                 .args(["-c", &done])
                 .envs(env.iter().map(|(k, v)| (k, v))),
         )
@@ -9371,8 +9318,6 @@ impl Fixture {
     }
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn the_local_grill_batch_is_done_once_main_closes_it_or_its_branch_waits_on_the_human() {
     let fixture = Fixture::new(&["acme"]);
@@ -9475,8 +9420,6 @@ fn without_github_the_local_grill_batch_pushes_its_batch_with_plain_git() {
     }
 }
 
-// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
-#[cfg(unix)]
 #[test]
 fn with_grill_batch_the_local_backlog_keeps_live_grills_and_waiting_batches() {
     let fixture = Fixture::new(&["acme"]);
@@ -9484,7 +9427,7 @@ fn with_grill_batch_the_local_backlog_keeps_live_grills_and_waiting_batches() {
     assert_ok(&fixture.init(&["--tracker", "local", "--with", "grill-batch"]));
 
     let backlog = fixture.run(
-        fakes::sh()
+        fakes::snippet_sh()
             .args(["-c", &fixture.herd_get("queue.backlog")])
             .envs(env.iter().map(|(k, v)| (k, v))),
     );
