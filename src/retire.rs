@@ -4472,16 +4472,21 @@ mod windows_tests {
     use crate::process::{FakeProcs, ProcFs, Procs};
     use crate::worktree::Fate;
 
-    /// A retired `a` with no clone, in tab w1:t1, whose pane is running a command.
-    fn retired_in_a_busy_pane(repo: &Path) -> (FakeHerdr, MemLedger, String) {
+    /// A retired `a` on `branch` in `clone`, if any, in tab w1:t1, whose pane
+    /// is running a command.
+    fn retired_in_a_busy_pane(
+        repo: &Path,
+        clone: Option<(&Path, &str)>,
+    ) -> (FakeHerdr, MemLedger, String) {
         let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
-        let pane = herdr.add_tab("w1", "a", repo, false);
+        let pane = herdr.add_tab("w1", "a", clone.map_or(repo, |(c, _)| c), false);
         let record: AgentRecord = serde_json::from_value(serde_json::json!({
             "name": "a",
             "pane_id": pane,
             "session_id": "sess-a",
             "repo": repo,
-            "worktree": null,
+            "worktree": clone.map(|(c, _)| c),
+            "branch": clone.map(|(_, b)| b),
             "workspace": "w1",
             "workspace_label": "loopherd",
             "prompt": null,
@@ -4505,7 +4510,7 @@ mod windows_tests {
     #[test]
     fn release_names_retire_with_the_tab_so_the_pane_s_processes_are_stopped() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, _) = retired_in_a_busy_pane(root.path());
+        let (herdr, mut ledger, _) = retired_in_a_busy_pane(root.path(), None);
 
         let err = crate::release::release(
             &herdr,
@@ -4530,11 +4535,15 @@ mod windows_tests {
     }
 
     #[test]
-    fn closing_a_confirmed_tab_stops_its_pane_s_process_tree() {
+    fn closing_a_confirmed_tab_stops_its_pane_s_tree_and_removes_the_clone_it_held() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, pane) = retired_in_a_busy_pane(root.path());
+        let state = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/held").unwrap();
+        let (herdr, mut ledger, pane) = retired_in_a_busy_pane(&repo, Some((&clone, "feat/held")));
         let mut shell = std::process::Command::new("cmd")
             .args(["/c", "ping -n 60 127.0.0.1 >NUL"])
+            .current_dir(&clone)
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -4547,31 +4556,39 @@ mod windows_tests {
         herdr.set_shell_pid(&pane, Some(shell.id()));
         let mut out = vec![];
 
-        retire_and_close(
+        let result = retire_and_close(
             &herdr,
             &FakeProcs::default(),
             &mut ledger,
             &MemShepherd::default(),
-            &guard(root.path()),
+            &guard(state.path()),
             "a",
             noon(),
             Outcome::Retired,
-            &Mailboxes::at(&root.path().join("reports")),
+            &Mailboxes::at(&state.path().join("reports")),
             None,
             None,
             Some("w1:t1"),
             &mut out,
-        )
-        .unwrap();
+        );
 
-        shell.wait().unwrap();
-        assert!(out.contains(&"closed tab w1:t1".to_string()), "{out:?}");
-        assert!(herdr.tabs().is_empty());
-        // TerminateProcess returns before the process has ended.
+        // Far under ping's 60s, so only stopping the tree ends the shell in time.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while started.iter().any(|p| ProcFs.start(p.pid).is_some()) && Instant::now() < deadline {
+        while shell.try_wait().unwrap().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
+        let ended = shell.try_wait().unwrap().is_some();
+        if !ended {
+            let _ = shell.kill();
+        }
+        result.unwrap();
+        assert!(ended, "the pane's shell still runs: {out:?}");
+        assert!(out.contains(&"closed tab w1:t1".to_string()), "{out:?}");
+        assert!(
+            out.contains(&format!("removed {}", clone.display())),
+            "{out:?}"
+        );
+        assert!(!clone.exists());
         for process in &started {
             assert_eq!(
                 ProcFs.start(process.pid),
