@@ -173,73 +173,74 @@ mod os {
         u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)
     }
 
-    /// `pid`'s args, split as `CommandLineToArgvW` splits them; `None` for a
-    /// process this user can't query.
+    /// `pid`'s argv, split from its command line by `CommandLineToArgvW`.
     pub fn cmdline(pid: u32) -> Option<Vec<String>> {
-        let handle = running(pid, 0)?;
-        let mut len = 0u32;
-        // SAFETY: a null buffer of length 0 only asks for the length needed.
-        unsafe {
-            NtQueryInformationProcess(
-                handle.0,
-                ProcessCommandLineInformation,
-                std::ptr::null_mut(),
-                0,
-                &mut len,
-            )
-        };
-        // u64s keep the UNICODE_STRING at the buffer's start aligned.
-        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-        // SAFETY: `buf` holds `len` bytes for the call to fill.
-        let status = unsafe {
-            NtQueryInformationProcess(
-                handle.0,
-                ProcessCommandLineInformation,
-                buf.as_mut_ptr().cast(),
-                len,
-                &mut len,
-            )
-        };
-        if status < 0 || (len as usize) < std::mem::size_of::<UNICODE_STRING>() {
+        let line = command_line(pid)?;
+        // CommandLineToArgvW reads an empty line as this process's own exe.
+        if line.is_empty() {
+            return Some(vec![]);
+        }
+        let line: Vec<u16> = line.into_iter().chain([0]).collect();
+        let mut argc = 0;
+        // SAFETY: `line` is NUL-terminated; the returned block is freed below.
+        let argv = unsafe { CommandLineToArgvW(line.as_ptr(), &mut argc) };
+        if argv.is_null() {
             return None;
         }
-        // SAFETY: on success the buffer starts with a UNICODE_STRING whose
-        // `Buffer` points at `Length` bytes later in the same buffer.
-        let line = unsafe {
-            let text = &*buf.as_ptr().cast::<UNICODE_STRING>();
-            std::slice::from_raw_parts(text.Buffer, usize::from(text.Length) / 2)
-        };
-        Some(split(line))
-    }
-
-    /// `line` split into args, as a C program started with it would see them.
-    fn split(line: &[u16]) -> Vec<String> {
-        // An empty line would split as this process's own exe path.
-        if line.is_empty() {
-            return vec![];
-        }
-        let line: Vec<u16> = line.iter().copied().chain([0]).collect();
-        let mut count = 0;
-        // SAFETY: `line` is nul-terminated; the result is one LocalAlloc
-        // block of `count` string pointers, freed below.
-        let argv = unsafe { CommandLineToArgvW(line.as_ptr(), &mut count) };
-        if argv.is_null() {
-            return vec![];
-        }
-        // SAFETY: `argv` holds `count` nul-terminated strings.
-        let args = unsafe { std::slice::from_raw_parts(argv, count as usize) }
+        // SAFETY: CommandLineToArgvW returned `argc` NUL-terminated strings.
+        let args = unsafe { std::slice::from_raw_parts(argv, argc as usize) }
             .iter()
             .map(|&arg| {
-                // SAFETY: each arg is nul-terminated within `argv`'s block.
-                let wide = unsafe {
-                    std::slice::from_raw_parts(arg, (0..).take_while(|&i| *arg.add(i) != 0).count())
+                // SAFETY: each `arg` is NUL-terminated, inside the block.
+                let arg = unsafe {
+                    let len = (0..).take_while(|&i| *arg.add(i) != 0).count();
+                    std::slice::from_raw_parts(arg, len)
                 };
-                String::from_utf16_lossy(wide)
+                String::from_utf16_lossy(arg)
             })
             .collect();
-        // SAFETY: `argv` came from CommandLineToArgvW and is freed once.
+        // SAFETY: the block came from CommandLineToArgvW and is freed once.
         unsafe { LocalFree(argv.cast()) };
-        args
+        Some(args)
+    }
+
+    /// `pid`'s command line, as the kernel copies it out of the process's
+    /// memory; querying needs no more access than its start does.
+    fn command_line(pid: u32) -> Option<Vec<u16>> {
+        let handle = running(pid, 0)?;
+        // u64s, so the UNICODE_STRING heading the buffer is aligned.
+        let mut buf = vec![0u64; 512];
+        loop {
+            let size = (buf.len() * 8) as u32;
+            let mut needed = 0;
+            // SAFETY: `buf` holds `size` bytes for the call to fill.
+            let status = unsafe {
+                NtQueryInformationProcess(
+                    handle.0,
+                    ProcessCommandLineInformation,
+                    buf.as_mut_ptr().cast(),
+                    size,
+                    &mut needed,
+                )
+            };
+            if status < 0 && needed > size {
+                buf.resize((needed as usize).div_ceil(8), 0);
+                continue;
+            }
+            if status < 0 {
+                return None;
+            }
+            // SAFETY: on success the buffer starts with a UNICODE_STRING
+            // whose characters lie further on in the same buffer.
+            let line = unsafe { &*buf.as_ptr().cast::<UNICODE_STRING>() };
+            if line.Length == 0 {
+                return Some(vec![]);
+            }
+            // SAFETY: as above; a non-empty line has a non-null Buffer.
+            let chars =
+                unsafe { std::slice::from_raw_parts(line.Buffer, usize::from(line.Length) / 2) };
+            return Some(chars.to_vec());
+        }
     }
 
     /// Another process's cwd lives in its memory; not read.
