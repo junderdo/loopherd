@@ -4863,6 +4863,8 @@ impl Fixture {
     }
 }
 
+// On Windows, Git Bash rewrites the snippets' origin/main:<path> arguments into Windows paths.
+#[cfg(unix)]
 #[test]
 fn a_local_tracker_without_github_makes_no_gh_call_and_feeds_from_origin() {
     let fixture = Fixture::new(&["acme"]);
@@ -6087,9 +6089,9 @@ fn diff_shows_drift_in_each_file_a_local_init_wrote() {
     let files = [
         fixture.herds().join("widgets.toml"),
         fixture.herds().join("widgets-lead.md"),
-        fixture.repo().join("docs/agents/issue-tracker.md"),
-        fixture.repo().join("docs/agents/loopherd.md"),
-        fixture.repo().join("docs/agents/triage-labels.md"),
+        fixture.shown_repo().join("docs/agents/issue-tracker.md"),
+        fixture.shown_repo().join("docs/agents/loopherd.md"),
+        fixture.shown_repo().join("docs/agents/triage-labels.md"),
     ];
     for path in &files {
         let mine = format!("{}# Ours.\n", fs::read_to_string(path).unwrap());
@@ -6986,7 +6988,7 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
     assert_ok(&fixture.init(&["--tracker", "local", "--with", "groom"]));
 
     let prompt = groom(&fixture)["prompt"].as_str().unwrap().to_string();
-    let repo = fixture.repo().display().to_string();
+    let repo = fixture.shown_repo().display().to_string();
     for expected in [
         "Run `loopherd --skill --section groom` and follow it".to_string(),
         "running the shell command held in the TOML string `loopherd herd get {herd} queue.backlog` prints\n(the text inside its quotes, not the output as is)".into(),
@@ -7350,6 +7352,8 @@ fn local_mark_ready_and_close_lines_rewrite_only_the_first_status_line_in_any_fo
     }
 }
 
+// On Windows, the groom snippets write a CRLF issue file back with LF.
+#[cfg(unix)]
 #[test]
 fn local_mark_ready_and_close_lines_add_a_status_line_above_the_comments_when_none_exists() {
     let crlf = ".scratch/auth/issues/05-crlf.md";
@@ -7528,6 +7532,8 @@ fn a_local_rewrite_of_an_unreadable_issue_file_alone_exits_non_zero() {
     }
 }
 
+// On Windows, the groom snippets write a CRLF issue file back with LF.
+#[cfg(unix)]
 #[test]
 fn local_mark_ready_and_close_lines_keep_the_crlf_of_a_status_line_they_rewrite() {
     let crlf = ".scratch/auth/issues/05-crlf-status.md";
