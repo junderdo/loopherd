@@ -97,6 +97,8 @@ mod tests {
             waiting: None,
             in_review: false,
             trust_dialog: false,
+            holds_slot: false,
+            done_at: None,
         }
     }
 
@@ -262,6 +264,7 @@ mod tests {
                 paused: None,
                 members: vec![member("h", status, false)],
                 slots: 1,
+                lead_wait: None,
                 tasks: Default::default(),
             }],
             retired: Some(vec![member("r", status, false)]),

@@ -3,20 +3,20 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 
 use crate::feed::{claimable_count, run_in_repo, run_source};
 use crate::herd::{self, Paths};
-use crate::herd_view::{Herd, Member, Options, QueueTasks, Tasks, View, Waiting, view};
+use crate::herd_view::{Herd, Member, Options, QueueTasks, Tasks, View, Waiting, lead_wait, view};
 use crate::herdr::{AgentStatus, Herdr, MalformedReply};
 use crate::ledger::{AgentRecord, Ledger};
 use crate::pause;
 use crate::report::{Body, Mailboxes};
 use crate::stall;
 pub use crate::subagents::Subagents;
-use crate::watch::{WatchLocks, printable};
+use crate::watch::{WatchLocks, line, printable};
 use crate::worktree::PinnedGit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +151,7 @@ fn add_pauses(herds: &mut Vec<Herd>, pauses: Vec<(String, pause::Reading)>) -> V
                     paused: Some(pause),
                     members: vec![],
                     slots: 0,
+                    lead_wait: None,
                     tasks: QueueTasks::default(),
                 },
             ),
@@ -212,6 +213,7 @@ fn add_tasks(herds: &mut Vec<Herd>, queues: &Queues, ledger: &dyn Ledger, only: 
                     paused: None,
                     members: vec![],
                     slots: 0,
+                    lead_wait: None,
                     tasks,
                 },
             ),
@@ -297,7 +299,12 @@ fn status_of(
     if let Some(mailboxes) = subagents {
         let watching = |lead: &str| watch_locks.running(lead).unwrap_or(false);
         let fallbacks = mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths), &watching);
-        let lines = problem.into_iter().chain(fallbacks).collect::<Vec<_>>();
+        let waits = mark_lead_waits(&mut view, queues.map(|q| q.paths), mailboxes.now);
+        let lines = problem
+            .into_iter()
+            .chain(fallbacks)
+            .chain(waits)
+            .collect::<Vec<_>>();
         problem = (!lines.is_empty()).then(|| lines.join("\n"));
         mark_waits(&mut view, mailboxes);
     }
@@ -320,6 +327,19 @@ fn status_of(
         stderr: problem.map(|p| p + "\n").unwrap_or_default(),
         code,
     })
+}
+
+/// Fills each herd's members waiting on its lead, and whether they saturate it.
+/// Returns why each herd whose file can't be read falls back to no `max_waiting`.
+pub fn mark_lead_waits(view: &mut View, paths: Option<&Paths>, now: SystemTime) -> Vec<String> {
+    let mut problems = vec![];
+    for herd in &mut view.herds {
+        let (max_waiting, problem) =
+            paths.map_or((None, None), |paths| herd::max_waiting(paths, &herd.name));
+        problems.extend(problem);
+        herd.lead_wait = Some(lead_wait(&herd.members, max_waiting, now));
+    }
+    problems
 }
 
 /// Marks each open herd member parked on a paused stop for at least its
@@ -377,21 +397,33 @@ fn mark_trust_dialogs(view: &mut View, herdr: &dyn Herdr) {
 fn mark_reviews(view: &mut View, entries: &BTreeMap<String, AgentRecord>, mailboxes: &Mailboxes) {
     let groups = view.herds.iter_mut().map(|h| &mut h.members);
     for members in groups.chain([&mut view.ungrouped]) {
-        for member in members.iter_mut() {
-            let reviewable = entries.get(&member.name).is_some_and(herd::holds_slot);
-            let stopped = matches!(member.status, AgentStatus::Idle | AgentStatus::Done);
-            member.in_review =
-                reviewable && stopped && !member.gone && done_since_start(mailboxes, &member.name);
-        }
+        mark_reviews_in(members, entries, mailboxes);
         crate::herd_view::sort(members);
     }
 }
 
-/// Whether `name`'s latest report since its latest start is a done report;
-/// an unreadable mailbox says no.
-fn done_since_start(mailboxes: &Mailboxes, name: &str) -> bool {
+/// Sets each member's `in_review` and `done_at` from its latest `done` report.
+pub fn mark_reviews_in(
+    members: &mut [Member],
+    entries: &BTreeMap<String, AgentRecord>,
+    mailboxes: &Mailboxes,
+) {
+    for member in members.iter_mut() {
+        let reviewable = entries.get(&member.name).is_some_and(herd::holds_slot);
+        let stopped = matches!(member.status, AgentStatus::Idle | AgentStatus::Done);
+        let done = (reviewable && stopped && !member.gone)
+            .then(|| done_report_since_start(mailboxes, &member.name))
+            .flatten();
+        member.in_review = done.is_some();
+        member.done_at = done.and_then(|at| humantime::parse_rfc3339_weak(&at).ok());
+    }
+}
+
+/// The time of `name`'s latest report since its latest start, if it is a done
+/// report; an unreadable mailbox says none.
+fn done_report_since_start(mailboxes: &Mailboxes, name: &str) -> Option<String> {
     let Ok((mut entries, _)) = mailboxes.history(name) else {
-        return false;
+        return None;
     };
     // An older release may still append to the flat file, which reads first.
     entries.sort_by(|a, b| a.at.cmp(&b.at));
@@ -399,11 +431,11 @@ fn done_since_start(mailboxes: &Mailboxes, name: &str) -> bool {
         .iter()
         .rev()
         .find_map(|e| match (&e.body, e.report()) {
-            (Body::Start { .. }, _) => Some(false),
-            (_, Some((kind, _))) => Some(kind == crate::report::Kind::Done),
+            (Body::Start { .. }, _) => Some(None),
+            (_, Some((kind, _))) => Some((kind == crate::report::Kind::Done).then(|| e.at.clone())),
             _ => None,
         })
-        .unwrap_or(false)
+        .flatten()
 }
 
 /// Marks each open lead waiting on a question or gate request with its age.
@@ -498,6 +530,12 @@ pub fn sections(view: &View) -> Vec<(String, &[Member])> {
             }
             if let Some(tasks) = &h.tasks.0 {
                 header += &format!("  {tasks}");
+            }
+            if let Some(wait) = h.lead_wait.filter(|w| w.waiting > 0) {
+                header += &format!("  {}", wait.text());
+                if wait.saturated {
+                    header += &format!("  {}", line::SATURATED);
+                }
             }
             (header, h.members.as_slice())
         })
@@ -2587,5 +2625,103 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     #[test]
     fn a_member_whose_pane_runs_an_unrelated_session_is_gone() {
         assert!(gone_listed_under("other"));
+    }
+
+    fn herd_file_status(
+        herdr: &FakeHerdr,
+        ledger: &MemLedger,
+        dir: &Path,
+        herd_file: &str,
+    ) -> Output {
+        let config = tempfile::tempdir().unwrap();
+        std::fs::create_dir(config.path().join("herds")).unwrap();
+        std::fs::write(config.path().join("herds/prs.toml"), herd_file).unwrap();
+        let paths = Paths::under(config.path());
+        let queues = Queues {
+            paths: &paths,
+            timeout: Duration::from_secs(5),
+        };
+        let mailboxes = Subagents {
+            mailboxes: &Mailboxes::at(dir),
+            now: humantime::parse_rfc3339("2026-11-25T12:00:00Z").unwrap(),
+        };
+        status(
+            herdr,
+            ledger,
+            &not_paused(),
+            Some(&queues),
+            Options::default(),
+            PLAIN,
+            Some(&mailboxes),
+            &WatchLocks::in_dir(dir),
+        )
+        .unwrap()
+    }
+
+    fn two_members_waiting_on_their_lead(dir: &Path) -> FakeHerdr {
+        started_then_done(dir, "zpr-1");
+        started_then_done(dir, "zpr-2");
+        FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", AgentStatus::Idle))
+            .with_raw_agent(agent(Some("zpr-2"), "w1:pzpr-2", AgentStatus::Done))
+    }
+
+    #[test]
+    fn a_herds_header_counts_the_members_waiting_on_its_lead_and_flags_saturation() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let herdr = two_members_waiting_on_their_lead(mailboxes.path());
+        let text = status_text(&herdr, &ledger(), mailboxes.path());
+        assert!(
+            text.lines()
+                .any(|l| l == "prs  waiting on lead: 2, oldest 60m  lead saturated"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_herd_with_no_member_waiting_on_its_lead_shows_no_wait() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", AgentStatus::Idle))
+            .with_raw_agent(agent(Some("zpr-2"), "w1:pzpr-2", AgentStatus::Working));
+        let text = status_text(&herdr, &ledger(), mailboxes.path());
+        assert!(!text.contains("waiting on lead"), "{text}");
+    }
+
+    #[test]
+    fn max_waiting_saturates_only_at_that_many_waiting_members() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let herdr = two_members_waiting_on_their_lead(mailboxes.path());
+        let herd = |max| {
+            format!("repo = \"/r\"\n[queue]\nsource = \"echo 1\"\nmax = 3\nmax_waiting = {max}\n")
+        };
+
+        let below = herd_file_status(&herdr, &ledger(), mailboxes.path(), &herd(3)).stdout;
+        assert!(
+            below.contains("prs  waiting on lead: 2, oldest 60m\n"),
+            "{below}"
+        );
+
+        let at = herd_file_status(&herdr, &ledger(), mailboxes.path(), &herd(2)).stdout;
+        assert!(
+            at.contains("waiting on lead: 2, oldest 60m  lead saturated"),
+            "{at}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_max_waiting_warns_and_falls_back_to_unset() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let herdr = two_members_waiting_on_their_lead(mailboxes.path());
+        let herd = "repo = \"/r\"\n[queue]\nsource = \"echo 1\"\nmax = 3\nmax_waiting = 0\n";
+        let out = herd_file_status(&herdr, &ledger(), mailboxes.path(), herd);
+        let warning = "warning: prs's max_waiting is unreadable, not saturating: ";
+        assert!(out.stderr.contains(warning), "{}", out.stderr);
+        assert!(
+            out.stdout
+                .contains("waiting on lead: 2, oldest 60m  lead saturated"),
+            "{}",
+            out.stdout
+        );
     }
 }

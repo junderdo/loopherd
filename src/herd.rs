@@ -236,6 +236,8 @@ struct QueueFile {
     max: i64,
     /// Claimable at or below this is `running low`; unset is twice `max`.
     low_at: Option<i64>,
+    /// Waiting members at or above this saturate the lead; unset never does.
+    max_waiting: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1647,6 +1649,33 @@ fn parse(text: &str) -> Result<HerdFile> {
     Ok(parsed)
 }
 
+/// A herd's `[queue] max_waiting`, or the warning for an unreadable one, which
+/// falls back to unset.
+pub fn max_waiting(paths: &Paths, herd: &str) -> (Option<usize>, Option<String>) {
+    let read = || -> Result<Option<usize>> {
+        if !paths.definitions.present(herd)? {
+            return Ok(None);
+        }
+        let file = load_unchecked(paths, herd)?;
+        let Some(waiting) = file.queue.and_then(|q| q.max_waiting) else {
+            return Ok(None);
+        };
+        if waiting < 1 {
+            bail!("max_waiting must be at least 1, got {waiting}");
+        }
+        Ok(Some(waiting as usize))
+    };
+    match read() {
+        Ok(waiting) => (waiting, None),
+        Err(e) => (
+            None,
+            Some(format!(
+                "warning: {herd}'s max_waiting is unreadable, not saturating: {e:#}"
+            )),
+        ),
+    }
+}
+
 impl HerdFile {
     fn check_stalled_after(&self) -> Result<()> {
         if let Some(minutes) = self.stalled_after
@@ -1724,6 +1753,11 @@ fn validate_queue(queue: &QueueFile, templates: &BTreeMap<String, TemplateFile>)
         && low_at < queue.max
     {
         bail!("low_at must be at least max ({}), got {low_at}", queue.max);
+    }
+    if let Some(waiting) = queue.max_waiting
+        && waiting < 1
+    {
+        bail!("max_waiting must be at least 1, got {waiting}");
     }
     if queue.source.trim().is_empty() {
         bail!("source is empty; set the shell command that prints the ready tasks");
@@ -4015,6 +4049,10 @@ args = ["--model", "opus"]
             (
                 "template = \"t\"\nsource = \"echo 1\"\nmax = -2",
                 "queue: max must be at least 1, got -2",
+            ),
+            (
+                "template = \"t\"\nsource = \"echo 1\"\nmax = 1\nmax_waiting = 0",
+                "queue: max_waiting must be at least 1, got 0",
             ),
             ("template = \"t\"\nmax = 1", "missing field `source`"),
             (
