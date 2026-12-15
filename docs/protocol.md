@@ -9,13 +9,12 @@ them to clients, who resume from a cursor.
 log, and the conformance suite every placement runs. Where this page and the
 suite disagree, the suite wins; fix this page.
 
-## Open question
+## Source of truth
 
-**Is the per-herd log the embedded authority's source of truth too, or only
-the wire's?** This is not decided yet. Either embedded loopherd keeps a herd
-log whose events its state files derive from, or it keeps writing its files
-and only a served authority turns them into a log. Nothing on this page
-depends on the answer: a served authority speaks this log either way.
+Embedded loopherd's files stay the source of truth (D277). A served
+authority keeps each herd's log in step with them: it diffs the herd's
+stores against the log's fold and appends the differences, with authority
+write IDs. Clients act on the desktop through `request` events (below).
 
 ## Transport and addressing
 
@@ -37,9 +36,9 @@ depends on the answer: a served authority speaks this log either way.
 
 ## Devices and tokens
 
-- `loopherd authority pair` on the server prints a one-time code (and a
-  terminal QR of it). The code is good for one pairing and expires after
-  10 minutes.
+- `loopherd authority pair` on the server prints a one-time code. The code
+  is good for one pairing and expires after 10 minutes. A terminal QR of it
+  comes with the phone page (LH-731, D277).
 - The code is 16 random characters of Crockford base32 (80 bits), printed
   in groups of four, such as `7K2M-QX9D-4RTW-H0BZ`. The server reads it as
   Crockford decoding does: case and hyphens are ignored, `I` and `L` read as
@@ -73,8 +72,13 @@ An event is one JSON object:
 - `body` is the change itself, any JSON value. The log orders and stores
   bodies without reading them. The stores that write them (ledger, mailboxes,
   handoffs, paused, locks, shepherd record, herd definitions) will use
-  objects with a `kind`, specified with those stores' move onto the wire
-  (LH-810).
+  objects with a `kind` (D277): `ledger.member_set`, `ledger.member_removed`,
+  `mailbox.appended`, `marks.set`, `marks.removed`, `paused.set`,
+  `paused.cleared`, `herd.defined`, `herd.removed`, `gates.recorded`,
+  `handoff.written`, `handoff.set_aside` and `pane.state`, whose fields and
+  fold the serve-state card of D277's stack specifies here; and `request`
+  and `request.done`, specified by its last card. Locks and the shepherd
+  record are not served.
 - A herd's log exists from its first event. A served herd's first events
   hold the state the server adopted from its files, with authority write
   IDs (below).
