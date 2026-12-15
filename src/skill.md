@@ -293,7 +293,9 @@ Init never launches an agent.
    Each round after the first checks the previous round's blocking
    findings and the diff since that round's head, not the whole PR: hand
    the reviewer `review-<round - 1>.md`, any `pushback-<round - 1>.md`,
-   and `git diff <its head sha>..<new head>`, and give it a narrower bar:
+   and `review-<round - 1>-blocking.md`, which holds the ids the pushback
+   names, and `git diff <its head sha>..<new head>`, and give it a
+   narrower bar:
    is each previous blocking finding fixed, or its pushback accepted on ground
    (a) or (b), and does the fix diff introduce a new correctness or safety
    bug? Its `<b> blocking` counts only those. Its review file gets a
@@ -301,7 +303,8 @@ Init never launches an agent.
    reason. Accepted on (a), the finding is dropped; accepted on (b), it
    becomes a minor in that round's file, gathered as above. Rejected, it
    stays blocking and goes back with the ruling; a second `won't fix` on the
-   same id counts as unfixed. A new
+   same id counts as unfixed. A finding sent back with its ruling keeps its
+   original id, not a new `<round>.<k>`. A new
    minor or nit it notices is reported as non-blocking and handled as
    above; it never fails the round, so fixes don't open findings in
    settled code. `<round>` counts per PR across handoffs; the handoff's
@@ -1404,14 +1407,16 @@ What differs from the shepherd:
   Each round after the first checks the previous round's blocking findings
   and only the diff since its head: hand the reviewer
   `review-<round - 1>.md`, any `pushback-<round - 1>.md`, and
-  `git diff <its head sha>..<new head>`, and give it a narrower bar: is each previous blocking finding fixed, or its pushback accepted on ground
+  `review-<round - 1>-blocking.md`, which holds the ids the pushback names,
+  and `git diff <its head sha>..<new head>`, and give it a narrower bar: is each previous blocking finding fixed, or its pushback accepted on ground
   (a) or (b), and does the fix diff introduce a new correctness or safety
   bug? Its `<b> blocking` counts only those. Its review file gets a
   `## Pushback` section ruling each pushback `accepted` or `rejected`, with a
   reason. Accepted on (a), the finding is dropped; accepted on (b), it
   becomes a minor in that round's file, gathered as above. Rejected, it
   stays blocking and goes back with the ruling; a second `won't fix` on the
-  same id counts as unfixed. A new
+  same id counts as unfixed. A finding sent back with its ruling keeps its
+  original id, not a new `<round>.<k>`. A new
   minor or nit is reported as non-blocking, handled as above, and never
   fails the round. A first review uses the reviewer as defined; later rounds
   pass `model: sonnet` to the subagent. `<round>` counts per PR across

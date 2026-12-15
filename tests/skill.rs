@@ -385,7 +385,9 @@ const SEND_BACK_ONLY_BLOCKING: [&str; 12] = [
     "never fails the round",
 ];
 
-const MEMBER_PUSHBACK: [&str; 10] = [
+const MEMBER_PUSHBACK: [&str; 12] = [
+    "any `pushback-<round - 1>.md`, and `review-<round - 1>-blocking.md`, which holds the ids",
+    "A finding sent back with its ruling keeps its original id",
     "number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)",
     "fix each, or reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the finding is wrong: the code doesn't fail as its scenario says, or (b) it isn't blocking under the bar above. Cost is never a ground",
     "save that comment as `<scratch>/pr<n>/pushback-<round>.md`",
