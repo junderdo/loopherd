@@ -1108,7 +1108,6 @@ fn main() -> ExitCode {
 fn lead_only(command: &Command) -> Option<&'static str> {
     match command {
         Command::Lead(_) => Some("lead"),
-        Command::Broker { .. } => Some("broker"),
         Command::BrokerRestart { .. } => Some("broker-restart"),
         Command::RestartWait { .. } => Some("restart-wait"),
         Command::Restart { own: true, .. } => Some("restart --self"),
@@ -2654,6 +2653,8 @@ fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &report
         }
     };
     let exe = broker::runnable_exe().unwrap_or_else(|_| PathBuf::from("loopherd"));
+    #[cfg(windows)]
+    keep_std_handles_from_children();
     let sent = notify::send(&config, mailboxes, waiting, &mut |launch| {
         let sender = match launch.sender {
             notify::Sender::Herdr => "herdr",
@@ -2682,6 +2683,25 @@ fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &report
     });
     if let Err(e) = sent {
         eprintln!("loopherd watch: warning: notify: {e:#}");
+    }
+}
+
+/// Makes this process's own std handles uninheritable, so a detached child
+/// can't hold open the pipe a caller reads the watch's output from.
+/// `Stdio::inherit` duplicates its handle, so children that ask still get it.
+#[cfg(windows)]
+fn keep_std_handles_from_children() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    let handles = [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ];
+    for handle in handles.into_iter().filter(|h| !h.is_null()) {
+        // SAFETY: a std handle of this process; a failure leaves it as it was.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
     }
 }
 
