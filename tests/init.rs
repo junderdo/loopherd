@@ -55,7 +55,7 @@ case "$1 $2" in
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
 # gh's own --jq writes LF; a Windows jq writes CRLF.
-out=$(jq -r "$filter" "$dir/$fixture") || exit
+out=$(jq -r "$filter" < "$dir/$fixture") || exit
 [ -z "$out" ] || printf '%s\n' "$out" | tr -d '\r'
 "#;
 
@@ -5519,10 +5519,10 @@ fn the_local_source_and_done_retry_a_fetch_that_lost_a_race() {
     executable(
         &script,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = fetch ] && [ ! -e {lost} ]; then\n  : > {lost}\n  \
+            "#!/bin/sh\nif [ \"$1\" = fetch ] && [ ! -e '{lost}' ]; then\n  : > '{lost}'\n  \
              echo \"error: cannot lock ref 'refs/remotes/origin/main'\" >&2\n  exit 1\nfi\n\
-             exec {real_git} \"$@\"\n",
-            lost = lost.display(),
+             exec '{real_git}' \"$@\"\n",
+            lost = fakes::sh_path(&lost),
             real_git = real_git.trim(),
         ),
     );
