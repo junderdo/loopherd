@@ -30,6 +30,9 @@ pub(super) fn remove(path: &Path) -> Result<()> {
     loop {
         match std::fs::rename(path, &aside) {
             Ok(()) => break,
+            Err(e) if is_denied(&e) && !can_make(&aside) => {
+                return Err(Held(unwritable_root(path, &e)).into());
+            }
             Err(e) if in_use(&e) => match waits.next() {
                 Some(wait) => std::thread::sleep(*wait),
                 None => return Err(Held(held(path, &e)).into()),
@@ -76,6 +79,28 @@ fn aside(path: &Path) -> PathBuf {
         .expect("an unbounded range runs until a name is free")
 }
 
+fn is_denied(e: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+}
+
+/// Whether a folder can be made at `aside`, as moving the clone there needs.
+fn can_make(aside: &Path) -> bool {
+    let made = std::fs::create_dir(aside).is_ok();
+    if made {
+        let _ = std::fs::remove_dir(aside);
+    }
+    made
+}
+
+fn unwritable_root(path: &Path, e: &std::io::Error) -> String {
+    let root = path.parent().unwrap_or(path);
+    format!(
+        "{e}: no folder can be made in {} to move the clone aside before deleting it",
+        root.display()
+    )
+}
+
 fn in_use(e: &std::io::Error) -> bool {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
@@ -90,21 +115,63 @@ fn in_use(e: &std::io::Error) -> bool {
     })
 }
 
+/// What holds the clone at `path`, as Windows tells it: processes holding
+/// its files, then processes working inside it, else what went unasked.
 fn held(path: &Path, e: &std::io::Error) -> String {
     let tries = BACKOFF.len() + 1;
     let files = files_in(path, ASKED_FILES + 1);
     let all_asked = files.len() <= ASKED_FILES;
     let asked = &files[..files.len().min(ASKED_FILES)];
-    let who = match restart_manager::holders(asked) {
-        Some(holders) if !holders.is_empty() => format!("held by {}", holders.join(", ")),
-        Some(_) if all_asked => "no process holds a file in it, so something works inside \
-                                 it, such as a shell, an editor or a virus scan"
-            .to_string(),
-        _ => "Windows didn't say what holds it; close what works in it, such as a shell, an \
-              editor or a virus scan"
-            .to_string(),
+    let file_holders = restart_manager::holders(asked);
+    let working = crate::process::working_in(path);
+    let named: Vec<String> = file_holders
+        .iter()
+        .flatten()
+        .map(|holder| format!("{holder} holds a file in it"))
+        .chain(working.named.iter().map(|p| format!("{p} works inside it")))
+        .collect();
+    if !named.is_empty() {
+        return format!(
+            "still in use after {tries} tries ({e}): {}",
+            named.join(", ")
+        );
+    }
+    let mut unasked = vec![];
+    if file_holders.is_none() || !all_asked {
+        unasked.push("which processes hold its files".to_string());
+    }
+    if working.unread > 0 {
+        let processes = match working.unread {
+            1 => "1 process works".to_string(),
+            n => format!("{n} processes work"),
+        };
+        unasked.push(format!("where {processes}, such as one run elevated"));
+    }
+    let who = if unasked.is_empty() {
+        "no process holds a file in it or works inside it; close what may scan it, such \
+         as a virus scan or an indexer"
+            .to_string()
+    } else {
+        format!(
+            "Windows didn't say {}; close what may use it, such as a shell, an editor or a \
+             virus scan",
+            unasked.join(", or ")
+        )
     };
-    format!("still in use after {tries} tries ({e}): {who}")
+    // Windows answers a move of a folder something holds with access denied
+    // too, so only a sharing violation says by itself that it's in use.
+    if is_sharing_violation(e) {
+        format!("still in use after {tries} tries ({e}): {who}")
+    } else {
+        format!("{e}, after {tries} tries: {who}")
+    }
+}
+
+fn is_sharing_violation(e: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    e.raw_os_error().is_some_and(|code| {
+        [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION].contains(&(code as u32))
+    })
 }
 
 /// Up to `cap` files under `dir`, nearest first, following no links.

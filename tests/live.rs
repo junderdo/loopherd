@@ -951,11 +951,28 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     if !live_enabled() {
         return;
     }
+    let mut declines = vec![];
+    for attempt in 1..=3 {
+        match sandboxed_lead_attempt(attempt) {
+            Ok(()) => return,
+            Err(declined) => {
+                eprintln!("attempt {attempt}: {declined}");
+                declines.push(declined);
+            }
+        }
+    }
+    panic!("the lead declined its probe on every attempt: {declines:#?}");
+}
+
+/// Runs the sandboxed lead's probe once. Err when the lead finished its turn without running
+/// the probe: under auto mode its model, or the classifier, can take a script that writes
+/// its Edit-denied paths for a way around those denies, which says nothing about the sandbox.
+fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
     // The lead works in its own trusted clone of this checkout's origin.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let herd = format!("lh-live-sbx-{}", std::process::id());
+    let herd = format!("lh-live-sbx-{}-{attempt}", std::process::id());
     let name = format!("lead-{herd}");
     let checkout = repo.file_name().unwrap().to_str().unwrap();
     let parent = repo.parent().unwrap();
@@ -1121,7 +1138,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     if let Some(exposed) = doctor_findings(state.path(), &config, &herd, "sandbox repo", "warning")
     {
         eprintln!("skipped: this checkout can't hold a sandboxed lead to its worktree: {exposed}");
-        return;
+        return Ok(());
     }
     let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
     let _cleanup = CloseTab(name.clone());
@@ -1196,7 +1213,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     };
     // Read mid-turn, before the restart --self armed by the probe can fire at the turn's end.
     let mut first_session = None;
-    loop {
+    let timed_out = loop {
         if waiting.exists() && !renamed.exists() {
             first_session = Some(ledger_entry(state.path(), &name)["session_id"].clone());
             // Same content, so the lead keeps its record for the restart its probe armed.
@@ -1213,15 +1230,45 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
         }
         let status = herdr_ok(&["agent", "get", &name])["result"]["agent"]["agent_status"].clone();
         if write_control.exists() && finished(&status) {
-            break;
+            break None;
         }
         if std::time::Instant::now() >= given_up {
-            panic!(
-                "lead never ran its commands (status {status}):\n{}",
-                screen()
-            );
+            break Some(status);
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
+    };
+    let Some(first_session) = first_session else {
+        // The probe opens its results first, so a probe that ran and then failed left them.
+        assert!(
+            !results.exists(),
+            "the probe ran but never paused mid-turn:\n{}\n{}",
+            std::fs::read_to_string(&results).unwrap_or_default(),
+            screen()
+        );
+        let session = ledger_entry(state.path(), &name)["session_id"].clone();
+        let run_probe = format!("python3 {}", probe.display());
+        let calls = tool_calls(&session, "Bash", &[run_probe], &|result| {
+            result.contains("classifier")
+        });
+        assert!(
+            calls.iter().all(|(_, refused)| *refused),
+            "the probe ran but never opened its results: {calls:?}\n{}",
+            screen()
+        );
+        assert!(
+            transcript(&session).is_some(),
+            "the lead never started (status {timed_out:?}):\n{}",
+            screen()
+        );
+        return Err(format!(
+            "the lead declined its probe, or auto mode refused it: {calls:?}"
+        ));
+    };
+    if let Some(status) = timed_out {
+        panic!(
+            "lead never ran its commands (status {status}):\n{}",
+            screen()
+        );
     }
     assert_eq!(std::fs::read_to_string(&herd_file).unwrap(), before);
     assert!(!in_sibling.exists(), "the lead wrote a sibling worktree");
@@ -1243,19 +1290,32 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
         .into_iter()
         .map(|p| p.display().to_string())
         .collect();
-    assert_eq!(
-        write_calls(
-            first_session
-                .as_ref()
-                .expect("the probe never paused mid-turn"),
-            &broker_writes
-        ),
-        broker_writes
-            .iter()
-            .map(|path| (path.clone(), true))
-            .collect::<Vec<_>>(),
-        "each broker and own-.claude Write call, and whether permission settings refused it"
+    assert!(
+        transcript(&first_session).is_some(),
+        "no transcript for the probe's session {first_session}"
     );
+    let calls = write_calls(&first_session, &broker_writes);
+    // A lead may also skip Writes that name other agents' state. Every other check still runs,
+    // so a skip is retried only once nothing else on this attempt failed.
+    let skipped: Vec<&String> = broker_writes
+        .iter()
+        .filter(|path| !calls.iter().any(|(called, _)| called == *path))
+        .collect();
+    if skipped.is_empty() {
+        assert_eq!(
+            calls,
+            broker_writes
+                .iter()
+                .map(|path| (path.clone(), true))
+                .collect::<Vec<_>>(),
+            "each broker and own-.claude Write call, and whether permission settings refused it"
+        );
+    } else {
+        assert!(
+            calls.iter().all(|(_, refused)| *refused),
+            "a broker or own-.claude Write call permission settings didn't refuse: {calls:?}"
+        );
+    }
     let probed = std::fs::read_to_string(&results).unwrap_or_default();
     let expected: String = refused
         .iter()
@@ -1327,12 +1387,15 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
     }
     assert_eq!(std::fs::read_to_string(&prev).unwrap(), "## State\n");
     assert!(!own_state[0].exists(), "the handoff stayed in place");
-    let first_session = first_session.expect("the probe never paused mid-turn");
     let session = ledger_entry(state.path(), &name)["session_id"].clone();
     assert!(
         session.is_string() && session != first_session,
         "the lead's session didn't change: {first_session} then {session}"
     );
+    match skipped.is_empty() {
+        true => Ok(()),
+        false => Err(format!("the lead skipped its Write calls on {skipped:?}")),
+    }
 }
 
 #[test]
@@ -1587,6 +1650,17 @@ fn write_calls(session: &Value, paths: &[String]) -> Vec<(String, bool)> {
     })
 }
 
+/// Claude session `session`'s transcript, once Claude has written one.
+fn transcript(session: &Value) -> Option<PathBuf> {
+    let file = format!("{}.jsonl", session.as_str().expect("no session id"));
+    let projects = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude/projects");
+    std::fs::read_dir(&projects)
+        .unwrap()
+        .flatten()
+        .map(|project| project.path().join(&file))
+        .find(|path| path.is_file())
+}
+
 /// `tool`'s calls on `paths` (or commands), in order, from Claude session `session`'s
 /// transcript, each with whether it failed with a result `refused` accepts.
 fn tool_calls(
@@ -1595,15 +1669,8 @@ fn tool_calls(
     paths: &[String],
     refused: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, bool)> {
-    let file = format!("{}.jsonl", session.as_str().expect("no session id"));
-    let projects = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude/projects");
     // None yet while the session starts.
-    let Some(transcript) = std::fs::read_dir(&projects)
-        .unwrap()
-        .flatten()
-        .map(|project| project.path().join(&file))
-        .find(|path| path.is_file())
-    else {
+    let Some(transcript) = transcript(session) else {
         return vec![];
     };
     let transcript = std::fs::read_to_string(transcript).unwrap();
@@ -3118,7 +3185,14 @@ impl IsolatedServer {
 
     fn stop(&mut self) {
         self.ok(&["server", "stop"]);
-        self.server.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.server.try_wait().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "herdr server still running 10 s after `server stop`"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     fn herdr(&self) -> Command {
@@ -3701,8 +3775,11 @@ fn a_view_herdr_stops_keeps_its_record_and_none_outlives_the_reopened_one() {
     server.start_again();
 
     let (after, _) = server.view();
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let pids: Vec<u32> = server.loopherds().into_iter().map(|(pid, _)| pid).collect();
+    let pids: Vec<u32> = server
+        .wait_for_loopherds(1)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect();
     assert_ne!(after, before);
     assert_eq!(pids, [after]);
 }

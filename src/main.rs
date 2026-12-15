@@ -3257,16 +3257,18 @@ fn run_install_hook(
     };
     // First, so a skill that can't be written leaves the settings untouched.
     match &layout {
-        Some(layout) => install_or_remove_skill(remove, layout, settings_given, &settings)?,
+        Some(layout) => install_or_remove_skill(remove, layout, settings_given, &settings)
+            .map_err(hint_a_bare_install)?,
         None => println!("{} is not set, so the skill was left out", dirs::HOME),
     }
     let outcome = match remove {
-        true => install_hook::remove(&settings, SystemTime::now())?,
+        true => install_hook::remove(&settings, SystemTime::now()),
         false => {
             let exe = std::env::current_exe().context("find this binary")?;
-            install_hook::install(&settings, &exe, SystemTime::now())?
+            install_hook::install(&settings, &exe, SystemTime::now())
         }
-    };
+    }
+    .map_err(hint_a_bare_install)?;
     let events = install_hook::events();
     let done = match remove {
         true => format!("removed loopherd's {events} hooks from"),
@@ -3282,6 +3284,24 @@ fn run_install_hook(
         }
     }
     Ok(0)
+}
+
+/// A write a lead's sandbox refuses only succeeds as a bare `scripts/install` (D272).
+fn hint_a_bare_install(err: anyhow::Error) -> anyhow::Error {
+    let refused = err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::PermissionDenied
+            )
+        })
+    });
+    match refused {
+        true => anyhow::anyhow!(
+            "{err:#}; if this runs inside a lead's sandbox, run `scripts/install` bare, as its own Bash call"
+        ),
+        false => err,
+    }
 }
 
 fn run_install_herdr_keys(remove: bool) -> Result<i32> {
