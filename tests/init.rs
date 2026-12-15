@@ -10503,13 +10503,13 @@ fn diff_shows_a_github_default_branch_moved_since_init() {
 fn herd_upgrade_renders_a_github_herds_wayfinding_with_githubs_branch_not_the_recorded_one() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
-    for entry in fs::read_dir(fixture.herds()).unwrap() {
-        let path = entry.unwrap().path();
-        let file = fs::read_to_string(&path).unwrap();
-        fs::write(&path, file.replace("--base main", "--base trunk")).unwrap();
-    }
     let file = fixture.herds().join("widgets.toml");
-    assert!(fs::read_to_string(&file).unwrap().contains("--base trunk"));
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains("If main moves under you")
+    );
+    fixture.gh_json("repo.json", r#"{"defaultBranchRef": {"name": "trunk"}}"#);
 
     let Some(out) =
         fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "y\ny\ny\ny\ny\n")
@@ -10524,6 +10524,6 @@ fn herd_upgrade_renders_a_github_herds_wayfinding_with_githubs_branch_not_the_re
         .find("\n[")
         .map_or(herd.len(), |e| start + 1 + e);
     let wayfinding = &herd[start..end];
-    assert!(wayfinding.contains("--base main"), "{wayfinding}");
-    assert!(!wayfinding.contains("trunk"), "{wayfinding}");
+    assert!(wayfinding.contains("--base trunk"), "{wayfinding}");
+    assert!(!wayfinding.contains("main"), "{wayfinding}");
 }
