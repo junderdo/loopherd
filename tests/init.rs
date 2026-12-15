@@ -54,7 +54,9 @@ case "$1 $2" in
   "issue view") fixture=issue.json ;;
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
-jq -r "$filter" "$dir/$fixture"
+# gh's own --jq writes LF; a Windows jq writes CRLF.
+out=$(jq -r "$filter" "$dir/$fixture") || exit
+[ -z "$out" ] || printf '%s\n' "$out" | tr -d '\r'
 "#;
 
 struct Fixture {
