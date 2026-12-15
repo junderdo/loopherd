@@ -74,6 +74,18 @@ pub fn sh() -> std::process::Command {
     return windows::bash();
 }
 
+/// A shell as loopherd runs a herd snippet: [`sh`], with MSYS argument
+/// conversion off on Windows as loopherd turns it off.
+#[allow(dead_code)]
+pub fn snippet_sh() -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut sh = sh();
+    #[cfg(windows)]
+    sh.env("MSYS_NO_PATHCONV", "1")
+        .env("MSYS2_ARG_CONV_EXCL", "*");
+    sh
+}
+
 /// A `bash` to run a repo script with: Git Bash on Windows, by its full path.
 #[allow(dead_code)]
 pub fn bash() -> std::process::Command {
