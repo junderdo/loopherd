@@ -220,10 +220,14 @@ mod windows {
     let script = script.to_string_lossy().replace('\\', "/");
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = git_bash_path(&path, std::path::Path::new({usr_bin:?}));
-    let status = std::process::Command::new({bash:?})
-        .env("PATH", path)
-        .arg(script)
-        .args(std::env::args_os().skip(1))
+    let mut command = std::process::Command::new({bash:?});
+    command.env("PATH", path).arg(script);
+    // MSYS reads \" and \\ only inside quotes, so every argument is quoted.
+    for arg in std::env::args_os().skip(1) {{
+        let arg = arg.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        std::os::windows::process::CommandExt::raw_arg(&mut command, format!("\"{{arg}}\""));
+    }}
+    let status = command
         .status()
         .unwrap_or_else(|e| {{ eprintln!("fake launcher: {{e}}"); std::process::exit(127) }});
     std::process::exit(status.code().unwrap_or(1));
