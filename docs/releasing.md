@@ -15,7 +15,8 @@ supported with migrations.
 ## Cutting a release
 
 1. Open a PR that bumps `version` in `Cargo.toml` (and `Cargo.lock` with
-   it: `cargo build` updates it) and in `herdr-plugin/herdr-plugin.toml`.
+   it: `cargo build` updates it) and in `herdr-plugin/herdr-plugin.toml`
+   and `herdr-plugin-windows/herdr-plugin.toml`.
    Merge it.
 2. Tag the merge commit and push the tag:
 
@@ -33,6 +34,9 @@ supported with migrations.
      `scripts/install-extras` and what it runs (the splash, the offers,
      `agents/`, `herdr-plugin/herdr-plugin.toml`), so `install.sh` offers
      what `scripts/install` does,
+   - `loopherd-x86_64-pc-windows-msvc.zip`: `loopherd.exe` with the same
+     scripts and `agents/`, and `herdr-plugin-windows/herdr-plugin.toml` in
+     place of `herdr-plugin/`, for `install.ps1`,
    - `SHA256SUMS`,
    - `install.sh`, stamped with the tag so it installs that release.
 

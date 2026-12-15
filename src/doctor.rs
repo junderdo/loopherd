@@ -179,7 +179,8 @@ fn git_bash_check(found: &Result<PathBuf, String>) -> Check {
             "git bash",
             why.clone(),
             "install Git for Windows (https://gitforwindows.org), \
-             or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe"
+             or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe in loopherd's own \
+             environment: Claude Code's settings.json \"env\" reaches only what Claude Code starts"
                 .into(),
         ),
     }
@@ -1958,6 +1959,13 @@ fn running_checks(socket: Option<PathBuf>, version: Option<String>) -> Vec<Check
     vec![ok("herdr", format!("answers on {socket}")), check]
 }
 
+/// Windows has a manifest of its own, with no `sh` wrapper.
+const PLUGIN_INSTALL: &str = if cfg!(windows) {
+    "herdr plugin install junderdo/loopherd/herdr-plugin-windows"
+} else {
+    "herdr plugin install junderdo/loopherd/herdr-plugin"
+};
+
 /// Only ever warns: loopherd works without its herdr plugin.
 fn plugin_check(herdr: &dyn Herdr) -> Check {
     let ours = env!("CARGO_PKG_VERSION");
@@ -1968,7 +1976,7 @@ fn plugin_check(herdr: &dyn Herdr) -> Check {
             return warning(
                 "herdr plugin",
                 format!("loopherd's herdr plugin isn't installed, {unavailable}"),
-                "herdr plugin install junderdo/loopherd/herdr-plugin".into(),
+                PLUGIN_INSTALL.into(),
             );
         }
         Err(e) => {
@@ -3565,7 +3573,9 @@ mod tests {
             problems(&m, &herdr()),
             [
                 "failure git bash: no Git Bash found; fix: install Git for Windows \
-              (https://gitforwindows.org), or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe"
+              (https://gitforwindows.org), or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe \
+              in loopherd's own environment: Claude Code's settings.json \"env\" reaches \
+              only what Claude Code starts"
             ]
         );
 

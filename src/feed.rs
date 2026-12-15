@@ -574,6 +574,7 @@ fn reap(
                     &req.mailboxes,
                     req.claude_dir.as_deref(),
                     own_pane.as_ref(),
+                    None,
                     &mut out,
                 ) {
                     Ok(()) => {

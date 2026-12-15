@@ -146,6 +146,30 @@ fn open_view_asks_the_herdr_that_ran_it_to_open_the_view_pane() {
     );
 }
 
+/// The Windows manifest's view action, which has no `open-view.sh`.
+#[test]
+fn loopherd_view_in_popup_asks_herdr_to_open_the_view_pane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    stub(&bin, "herdr", r#"echo '{"result":{}}'"#);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .args(["view", "--in-popup"])
+        .env_clear()
+        .env("PATH", &bin)
+        .env("HOME", tmp.path())
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .env("LOOPHERD_CONFIG_DIR", tmp.path().join("config"))
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        stub_args(&bin, "herdr").as_deref(),
+        Some("plugin pane open --plugin loopherd --entrypoint view\n")
+    );
+}
+
 #[test]
 fn the_startup_hook_runs_the_startup_revive_and_nothing_else() {
     let m = manifest();

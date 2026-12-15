@@ -189,7 +189,8 @@ fn retired_since(record: &AgentRecord) -> String {
 /// removes its notify and awaiting marks there, then closes its tab and removes its
 /// worktree when safe, so a failed or deferred close can be re-run. `own_pane` is the pane running
 /// loopherd, whose tab is never closed, and `guard` keeps a worktree its
-/// ledger entry misplaces. Pushes one line per action to `out`,
+/// ledger entry misplaces. `confirmed_tab` is a tab the human has checked is
+/// `name`'s, closed even where retire would keep it. Pushes one line per action to `out`,
 /// including before an error; a mark left in place is a warning line.
 #[allow(clippy::too_many_arguments)]
 pub fn retire_and_close(
@@ -204,6 +205,7 @@ pub fn retire_and_close(
     mailboxes: &Mailboxes,
     claude_dir: Option<&Path>,
     own_pane: Option<&OwnPane>,
+    confirmed_tab: Option<&str>,
     out: &mut Vec<String>,
 ) -> Result<()> {
     let mut others = ledger.entries()?;
@@ -215,6 +217,16 @@ pub fn retire_and_close(
     {
         bail!("refused: {why}");
     }
+    // A tab the human names is checked before anything changes, so a stale one retires nothing.
+    let checked = match (confirmed_tab, others.get(name)) {
+        (Some(tab), Some(record)) => {
+            let mut rest = others.clone();
+            rest.remove(name);
+            let fate = agent_tab(herdr, record, &rest, own_pane)?;
+            Some(confirmed(herdr, fate, tab, record, &rest, own_pane)?)
+        }
+        _ => None,
+    };
     let record = match others.remove(name) {
         Some(record) if record.retired => {
             out.push(format!("{name} is {}", retired_since(&record)));
@@ -232,7 +244,11 @@ pub fn retire_and_close(
     for pane in record.env_pane_id.iter().chain([&record.pane_id]) {
         out.extend(crate::awaiting::unmark(mailboxes, pane, name));
     }
-    let tab_open = match agent_tab(herdr, &record, &others, own_pane)? {
+    let fate = match checked {
+        Some(fate) => fate,
+        None => agent_tab(herdr, &record, &others, own_pane)?,
+    };
+    let tab_open = match fate {
         TabFate::Gone => {
             out.push("tab already gone".into());
             None
@@ -252,11 +268,11 @@ pub fn retire_and_close(
             crate::process::stop_tree(&started.unwrap_or_default());
             None
         }
-        TabFate::Kept { tab_id, reason } | TabFate::Taken { tab_id, reason } => {
+        TabFate::Kept { tab_id, reason, .. } | TabFate::Taken { tab_id, reason } => {
             out.push(format!("kept tab {tab_id}: {reason}"));
             Some("its tab was kept")
         }
-        TabFate::Busy(tab_id) => {
+        TabFate::Busy { tab_id } => {
             out.push(format!("kept tab {tab_id}: {BUSY}"));
             Some("its tab was kept")
         }
@@ -422,11 +438,18 @@ pub fn open_tab(
     others: &BTreeMap<String, AgentRecord>,
 ) -> Result<Option<String>> {
     let name = &record.name;
-    // Every tab but `Ours` is one `retire --close` keeps, so it is closed by hand.
-    let close = |tab_id: &str, why: String, unless: Option<String>| {
+    // Every tab but `Ours` is one `retire --close` keeps unless the human confirms it.
+    // On Windows a tab closed by hand leaves its pane's processes running, holding the clone.
+    let close_as = |confirmable: bool, tab_id: &str, why: String, unless: Option<String>| {
         let unless = unless.map(|u| format!("; if {u}")).unwrap_or_default();
-        Some(format!("herdr tab close {tab_id}  # {name}: {why}{unless}"))
+        let command = match cfg!(windows) && confirmable {
+            true => format!("loopherd retire --close {name} --tab {tab_id}"),
+            false => format!("herdr tab close {tab_id}"),
+        };
+        Some(format!("{command}  # {name}: {why}{unless}"))
     };
+    let close =
+        |tab_id: &str, why: String, unless: Option<String>| close_as(true, tab_id, why, unless);
     let relabel = |tab_id: &str| {
         Some(format!(
             "that tab isn't {name}'s, label it otherwise: herdr tab rename {tab_id} <label>"
@@ -437,10 +460,17 @@ pub fn open_tab(
         TabFate::Ours { tab_id, .. } => Some(format!(
             "loopherd retire --close {name}  # tab {tab_id} is open"
         )),
-        TabFate::Kept { tab_id, reason } => {
-            close(&tab_id, format!("tab {tab_id} is open: {reason}"), None)
-        }
-        TabFate::Busy(tab_id) => close(
+        TabFate::Kept {
+            tab_id,
+            reason,
+            pane_id,
+        } => close_as(
+            pane_id.is_some(),
+            &tab_id,
+            format!("tab {tab_id} is open: {reason}"),
+            None,
+        ),
+        TabFate::Busy { tab_id } => close(
             &tab_id,
             format!("tab {tab_id} is open: {BUSY}"),
             relabel(&tab_id),
@@ -498,9 +528,11 @@ enum TabFate {
         tab_id: String,
         pane_id: String,
     },
+    /// `pane_id` is the member's pane in it, `None` for a tab never its to close.
     Kept {
         tab_id: String,
         reason: String,
+        pane_id: Option<String>,
     },
     /// The recorded pane is open but another entry's or agent's now.
     Taken {
@@ -508,7 +540,9 @@ enum TabFate {
         reason: String,
     },
     /// The recorded pane is open with no agent, running a command.
-    Busy(String),
+    Busy {
+        tab_id: String,
+    },
     /// An agent from another session goes by the entry's name.
     NameHeld(String),
     /// The recorded pane runs an agent with nothing to tell it from the
@@ -547,10 +581,11 @@ fn agent_tab(
         std::iter::once(record).chain(others.values()),
     );
     let live = by_name(record, &agents);
-    let kept = |tab_id: &str, reason: String| {
+    let kept = |tab_id: &str, reason: String, pane_id: Option<&str>| {
         Ok(TabFate::Kept {
             tab_id: tab_id.to_string(),
             reason,
+            pane_id: pane_id.map(str::to_string),
         })
     };
     if let Some(live) = live
@@ -563,7 +598,11 @@ fn agent_tab(
         && record.released_at.is_some()
         && !same_session(live, record)
     {
-        return kept(&live.tab_id, "a new member holds the released name".into());
+        return kept(
+            &live.tab_id,
+            "a new member holds the released name".into(),
+            None,
+        );
     }
     let pane_id = live.map_or(&record.pane_id, |a| &a.pane_id);
     let workspace = match &record.workspace_label {
@@ -591,21 +630,13 @@ fn agent_tab(
         }
     };
     let pane = panes.iter().find(|p| &p.id == pane_id).cloned();
-    // A moved member's processes keep its old id, which herdr no longer lists.
-    let socket = herdr.socket();
-    let own_panes: Vec<&str> = std::iter::once(record)
-        .chain(others.values())
-        .filter(|e| own_pane.is_some_and(|p| e.is_own_pane(p.id, p.lineage)))
-        .filter(|e| e.socket == socket)
-        .map(|e| e.pane_id.as_str())
-        .chain(own_pane.map(|p| p.id))
-        .collect();
+    let own_panes = own_panes(herdr, record, others, own_pane);
     if let Some(pane) = &pane
         && panes
             .iter()
-            .any(|p| own_panes.contains(&p.id.as_str()) && p.tab_id == pane.tab_id)
+            .any(|p| own_panes.contains(&p.id) && p.tab_id == pane.tab_id)
     {
-        return kept(&pane.tab_id, "it is running this command".into());
+        return kept(&pane.tab_id, "it is running this command".into(), None);
     }
     if live.is_none()
         && let Some(pane) = &pane
@@ -615,7 +646,7 @@ fn agent_tab(
         match pane_use(herdr, record, ws_id, pane, &agents, others)? {
             PaneUse::Free => {}
             PaneUse::Held(reason) => return Ok(TabFate::Taken { tab_id, reason }),
-            PaneUse::Busy => return Ok(TabFate::Busy(tab_id)),
+            PaneUse::Busy => return Ok(TabFate::Busy { tab_id }),
             PaneUse::Unidentified => {
                 let pane_id = pane.id.clone();
                 return Ok(TabFate::Unidentified { tab_id, pane_id });
@@ -636,7 +667,11 @@ fn agent_tab(
                 tab_id,
             },
         }),
-        (None, Some(live)) => kept(&live.tab_id, format!("not in workspace {shown}")),
+        (None, Some(live)) => kept(
+            &live.tab_id,
+            format!("not in workspace {shown}"),
+            Some(&live.pane_id),
+        ),
         (Some(pane), _) if pane.is_in(cwd) => {
             // Closing a tab closes every pane in it, not just the agent's.
             match panes.iter().filter(|p| p.tab_id == pane.tab_id).count() {
@@ -644,7 +679,7 @@ fn agent_tab(
                     tab_id: pane.tab_id,
                     pane_id: pane.id,
                 }),
-                n => kept(&pane.tab_id, format!("it has {n} panes")),
+                n => kept(&pane.tab_id, format!("it has {n} panes"), Some(&pane.id)),
             }
         }
         (Some(pane), None) => Ok(TabFate::Unmatched {
@@ -660,9 +695,102 @@ fn agent_tab(
             kept(
                 &pane.tab_id,
                 format!("its cwd is {actual}, not {}", cwd.display()),
+                Some(&pane.id),
             )
         }
     }
+}
+
+/// The panes running this command: `own_pane`, and any entry's pane it is,
+/// since a moved member's processes keep its old id, which herdr no longer lists.
+fn own_panes(
+    herdr: &dyn Herdr,
+    record: &AgentRecord,
+    others: &BTreeMap<String, AgentRecord>,
+    own_pane: Option<&OwnPane>,
+) -> Vec<String> {
+    let socket = herdr.socket();
+    std::iter::once(record)
+        .chain(others.values())
+        .filter(|e| own_pane.is_some_and(|p| e.is_own_pane(p.id, p.lineage)))
+        .filter(|e| e.socket == socket)
+        .map(|e| e.pane_id.clone())
+        .chain(own_pane.map(|p| p.id.to_string()))
+        .collect()
+}
+
+/// `fate` once the human has confirmed `tab` is `record`'s, which makes it
+/// `Ours` to close, its pane's tree recorded first. Refuses a tab other than
+/// the one herdr shows it in, one that is never its to close, and one with
+/// a pane running this command, another entry's pane, or another agent.
+fn confirmed(
+    herdr: &dyn Herdr,
+    fate: TabFate,
+    tab: &str,
+    record: &AgentRecord,
+    others: &BTreeMap<String, AgentRecord>,
+    own_pane: Option<&OwnPane>,
+) -> Result<TabFate> {
+    let name = &record.name;
+    let not_its = |tab_id: &str, reason: &str| {
+        anyhow::anyhow!("refused: tab {tab_id} isn't {name}'s to close: {reason}")
+    };
+    // Every fate but `Unidentified` and `Kept` judged the recorded pane.
+    let (tab_id, pane_id) = match fate {
+        TabFate::Gone => return Ok(fate),
+        TabFate::NoWorkspace { line, tab: None } => {
+            bail!("refused: herdr shows {name} in no tab, not {tab}: {line}")
+        }
+        TabFate::Ours { tab_id, pane_id }
+        | TabFate::Unidentified { tab_id, pane_id }
+        | TabFate::Kept {
+            tab_id,
+            pane_id: Some(pane_id),
+            ..
+        } => (tab_id, pane_id),
+        TabFate::Busy { tab_id }
+        | TabFate::Unmatched { tab_id, .. }
+        | TabFate::NoWorkspace {
+            tab: Some((_, tab_id)),
+            ..
+        } => (tab_id, record.pane_id.clone()),
+        TabFate::Kept {
+            tab_id,
+            reason,
+            pane_id: None,
+        }
+        | TabFate::Taken { tab_id, reason } => return Err(not_its(&tab_id, &reason)),
+        TabFate::NameHeld(tab_id) => return Err(not_its(&tab_id, NAME_HELD)),
+    };
+    if tab_id != tab {
+        bail!("refused: herdr shows {name} in tab {tab_id}, not {tab}");
+    }
+    // Closing the tab closes every pane in it, so each other pane must be no one's.
+    let own = own_panes(herdr, record, others, own_pane);
+    let agents = herdr.agents()?;
+    let socket = herdr.socket();
+    for ws in herdr.workspaces()? {
+        for pane in herdr.panes_in(&ws.id)? {
+            if pane.tab_id != tab_id {
+                continue;
+            }
+            if own.contains(&pane.id) {
+                return Err(not_its(&tab_id, "it is running this command"));
+            }
+            if pane.id == pane_id {
+                continue;
+            }
+            if let Some(other) = member_in(others, &pane.id, socket.as_deref()) {
+                let why = format!("pane {} belongs to {}", pane.id, other.name);
+                return Err(not_its(&tab_id, &why));
+            }
+            if agents.iter().any(|a| a.pane_id == pane.id) {
+                let why = format!("pane {} hosts another agent", pane.id);
+                return Err(not_its(&tab_id, &why));
+            }
+        }
+    }
+    Ok(TabFate::Ours { tab_id, pane_id })
 }
 
 /// Where `record`'s pane is when it isn't in the entry's workspace.
@@ -1146,6 +1274,7 @@ mod tests {
             &Mailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
+            None,
             &mut out,
         )
         .unwrap();
@@ -1252,6 +1381,7 @@ mod tests {
             &Mailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
+            None,
             &mut out,
         )
         .unwrap();
@@ -1301,6 +1431,7 @@ mod tests {
                 halloween_noon(),
                 Outcome::Retired,
                 &Mailboxes::at(Path::new("/nonexistent/reports")),
+                None,
                 None,
                 None,
                 &mut out,
@@ -1616,6 +1747,7 @@ mod tests {
             halloween_noon(),
             Outcome::Retired,
             &Mailboxes::at(Path::new("/nonexistent/reports")),
+            None,
             None,
             None,
             &mut out,
@@ -2054,6 +2186,7 @@ mod tests {
             &Mailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
+            None,
             &mut out,
         )
         .unwrap();
@@ -2211,6 +2344,7 @@ mod tests {
             &Mailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
+            None,
             &mut out,
         )
         .unwrap_err();
@@ -2290,6 +2424,7 @@ mod tests {
                 halloween_noon(),
                 Outcome::Retired,
                 &Mailboxes::at(Path::new("/nonexistent/reports")),
+                None,
                 None,
                 None,
                 &mut out,
@@ -2391,6 +2526,7 @@ mod tests {
             &Mailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
+            None,
             &mut out,
         );
 
@@ -2465,6 +2601,7 @@ mod tests {
             halloween_noon(),
             Outcome::Retired,
             &Mailboxes::at(&root.path().join("reports")),
+            None,
             None,
             None,
             &mut out,
@@ -2569,6 +2706,7 @@ mod tests {
             &Mailboxes::at(mailboxes),
             None,
             None,
+            None,
             &mut out,
         )
         .unwrap();
@@ -2658,6 +2796,7 @@ mod tests {
             &Mailboxes::at(&mailboxes),
             None,
             None,
+            None,
             &mut out,
         )
         .unwrap();
@@ -2688,6 +2827,7 @@ mod tests {
             halloween_noon(),
             Outcome::Retired,
             &Mailboxes::at(&mailboxes),
+            None,
             None,
             None,
             &mut out,
@@ -2961,6 +3101,7 @@ mod tests {
             &Mailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
+            None,
             &mut out,
         )
         .unwrap_err();
@@ -2990,6 +3131,7 @@ mod tests {
             &Mailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
+            None,
             &mut vec![],
         )
         .unwrap_err();
@@ -3007,6 +3149,7 @@ mod tests {
             later,
             Outcome::Retired,
             &Mailboxes::at(Path::new("/nonexistent/reports")),
+            None,
             None,
             None,
             &mut out,
@@ -3224,6 +3367,7 @@ mod tests {
             &Mailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
+            None,
             &mut vec![],
         )
         .unwrap_err();
@@ -3256,6 +3400,7 @@ mod tests {
                 socket: None,
                 lineage: &[],
             }),
+            None,
             &mut out,
         )
         .unwrap();
@@ -3310,6 +3455,7 @@ mod tests {
                 socket: None,
                 lineage: &[shell],
             }),
+            None,
             &mut out,
         )
         .unwrap();
@@ -3593,6 +3739,229 @@ mod tests {
         );
         assert_eq!(herdr.tabs().len(), 1);
         assert!(wt.is_dir());
+    }
+
+    fn close_confirming(
+        herdr: &FakeHerdr,
+        ledger: &mut MemLedger,
+        tab: &str,
+        own_pane: Option<&OwnPane>,
+    ) -> (Result<()>, Vec<String>) {
+        let mut out = vec![];
+        let result = retire_and_close(
+            herdr,
+            &FakeProcs::default(),
+            ledger,
+            &crate::authority::MemShepherd::default(),
+            &open_guard(),
+            "a",
+            halloween_noon(),
+            Outcome::Retired,
+            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            None,
+            own_pane,
+            Some(tab),
+            &mut out,
+        );
+        (result, out)
+    }
+
+    #[test]
+    fn close_closes_a_busy_pane_whose_tab_the_human_confirms() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        reused_after_restart(&herdr, &mut ledger, &wt, false);
+
+        let (result, out) = close_confirming(&herdr, &mut ledger, "w1:t2", None);
+
+        result.unwrap();
+        assert_eq!(
+            out,
+            [
+                "retired a".to_string(),
+                "closed tab w1:t2".into(),
+                format!("removed {}", wt.display()),
+            ]
+        );
+        assert!(herdr.tabs().is_empty());
+    }
+
+    #[test]
+    fn close_refuses_a_confirmed_tab_other_than_the_one_herdr_shows() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        reused_after_restart(&herdr, &mut ledger, &wt, false);
+
+        let (result, _) = close_confirming(&herdr, &mut ledger, "w1:t9", None);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "refused: herdr shows a in tab w1:t2, not w1:t9"
+        );
+        assert!(!ledger.0["a"].retired);
+        assert_eq!(herdr.tabs().len(), 1);
+        assert!(wt.is_dir());
+    }
+
+    #[test]
+    fn close_refuses_a_confirmed_tab_another_entry_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let pane = reused_after_restart(&herdr, &mut ledger, &wt, false);
+        let mut b = record("b");
+        b.pane_id = pane;
+        b.socket = Some(FAKE_SOCKET.into());
+        ledger.0.insert("b".into(), b);
+
+        let (result, _) = close_confirming(&herdr, &mut ledger, "w1:t2", None);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "refused: tab w1:t2 isn't a's to close: pane belongs to b"
+        );
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_refuses_a_confirmed_tab_in_another_workspace_running_this_command() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = two_workspaces();
+        let pane = herdr.add_tab("w2", "a", cwd.path(), false);
+        let herdr = herdr.with_live_agent(Some("a"), Some("sess-a"), &pane);
+        let mut ledger = plain(cwd.path(), "w1:p7");
+        let mine = herdr.split("w2:t1", cwd.path());
+        let own = OwnPane {
+            id: &mine,
+            socket: None,
+            lineage: &[],
+        };
+
+        let (result, out) = close_confirming(&herdr, &mut ledger, "w2:t1", Some(&own));
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "refused: tab w2:t1 isn't a's to close: it is running this command"
+        );
+        assert!(out.is_empty(), "{out:?}");
+        assert!(!ledger.0["a"].retired);
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_closes_a_confirmed_tab_outside_the_recorded_workspace() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = two_workspaces();
+        let pane = herdr.add_tab("w2", "a", cwd.path(), false);
+        let herdr = herdr.with_live_agent(Some("a"), Some("sess-a"), &pane);
+        let mut ledger = plain(cwd.path(), "w1:p7");
+
+        let (result, out) = close_confirming(&herdr, &mut ledger, "w2:t1", None);
+
+        result.unwrap();
+        assert_eq!(out, ["retired a", "closed tab w2:t1"]);
+        assert!(herdr.tabs().is_empty());
+    }
+
+    #[test]
+    fn close_refuses_a_confirmed_tab_a_new_member_of_the_released_name_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let old = ledger.0.get_mut("a").unwrap();
+        old.pane_id = "w1:p99".into();
+        old.session_id = None;
+        old.retired = true;
+        old.released_at = Some("2026-11-02T00:00:00Z".into());
+
+        let (result, _) = close_confirming(&herdr, &mut ledger, "w1:t1", None);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "refused: tab w1:t1 isn't a's to close: a new member holds the released name"
+        );
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_refuses_a_confirmed_tab_with_another_entry_s_pane_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let split = herdr.split("w1:t1", &wt);
+        let herdr = herdr.with_live_agent(Some("b"), Some("sess-b"), &split);
+        let mut b = record("b");
+        b.pane_id = split.clone();
+        b.socket = Some(FAKE_SOCKET.into());
+        ledger.0.insert("b".into(), b);
+
+        let (result, _) = close_confirming(&herdr, &mut ledger, "w1:t1", None);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            format!("refused: tab w1:t1 isn't a's to close: pane {split} belongs to b")
+        );
+        assert!(!ledger.0["a"].retired);
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_refuses_a_confirmed_tab_with_another_agent_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let split = herdr.split("w1:t1", &wt);
+        let herdr = herdr.with_live_agent(Some("shepherd"), Some("sess-s"), &split);
+
+        let (result, _) = close_confirming(&herdr, &mut ledger, "w1:t1", None);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            format!("refused: tab w1:t1 isn't a's to close: pane {split} hosts another agent")
+        );
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_closes_a_confirmed_tab_whose_other_pane_is_a_plain_shell() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        herdr.split("w1:t1", &wt);
+
+        let (result, out) = close_confirming(&herdr, &mut ledger, "w1:t1", None);
+
+        result.unwrap();
+        assert_eq!(
+            out,
+            [
+                "retired a".to_string(),
+                "closed tab w1:t1".into(),
+                format!("removed {}", wt.display()),
+            ]
+        );
+        assert!(herdr.tabs().is_empty());
+    }
+
+    #[test]
+    fn close_with_a_confirmed_tab_already_gone_finishes_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        herdr.close_tab("w1:t1").unwrap();
+
+        let (result, out) = close_confirming(&herdr, &mut ledger, "w1:t1", None);
+
+        result.unwrap();
+        assert_eq!(
+            out,
+            [
+                "retired a".to_string(),
+                "tab already gone".into(),
+                format!("removed {}", wt.display()),
+            ]
+        );
     }
 
     fn kept_reused(out: &[String], wt: &Path, reason: &str) {
@@ -3932,6 +4301,7 @@ mod tests {
             &Mailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
+            None,
             &mut out,
         )
         .unwrap();
@@ -4085,5 +4455,147 @@ mod tests {
         );
         assert_eq!(herdr.tabs().len(), 1);
         assert!(wt.is_dir());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::authority::MemShepherd;
+    use crate::github::{PrLookup, fake::FakePrs};
+    use crate::herd::Paths;
+    use crate::herdr::fake::FakeHerdr;
+    use crate::ledger::MemLedger;
+    use crate::process::{FakeProcs, ProcFs, Procs};
+    use crate::worktree::Fate;
+
+    /// A retired `a` on `branch` in `clone`, if any, in tab w1:t1, whose pane
+    /// is running a command.
+    fn retired_in_a_busy_pane(
+        repo: &Path,
+        clone: Option<(&Path, &str)>,
+    ) -> (FakeHerdr, MemLedger, String) {
+        let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
+        let pane = herdr.add_tab("w1", "a", clone.map_or(repo, |(c, _)| c), false);
+        let record: AgentRecord = serde_json::from_value(serde_json::json!({
+            "name": "a",
+            "pane_id": pane,
+            "session_id": "sess-a",
+            "repo": repo,
+            "worktree": clone.map(|(c, _)| c),
+            "branch": clone.map(|(_, b)| b),
+            "workspace": "w1",
+            "workspace_label": "loopherd",
+            "prompt": null,
+            "prompt_sent": true,
+            "created": "2026-10-31T00:00:00Z",
+            "retired": true,
+        }))
+        .unwrap();
+        let ledger = MemLedger([("a".to_string(), record)].into(), vec![]);
+        (herdr, ledger, pane)
+    }
+
+    fn guard(root: &Path) -> Guard {
+        Guard::new(Paths::under(root), None)
+    }
+
+    fn noon() -> SystemTime {
+        humantime::parse_rfc3339("2026-10-31T12:00:00Z").unwrap()
+    }
+
+    #[test]
+    fn release_names_retire_with_the_tab_so_the_pane_s_processes_are_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = retired_in_a_busy_pane(root.path(), None);
+
+        let err = crate::release::release(
+            &herdr,
+            &FakePrs(Ok(PrLookup::None)),
+            &mut ledger,
+            &guard(root.path()),
+            "a",
+            Fate::Clear,
+            noon(),
+            &Mailboxes::at(&root.path().join("reports")),
+            &mut vec![],
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "refused: a's tab may still be open; close it first:\n  \
+             loopherd retire --close a --tab w1:t1  # a: tab w1:t1 is open: \
+             pane is running a command; if that tab isn't a's, label it otherwise: \
+             herdr tab rename w1:t1 <label>"
+        );
+    }
+
+    #[test]
+    fn closing_a_confirmed_tab_stops_its_pane_s_tree_and_removes_the_clone_it_held() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/held").unwrap();
+        let (herdr, mut ledger, pane) = retired_in_a_busy_pane(&repo, Some((&clone, "feat/held")));
+        let mut shell = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 60 127.0.0.1 >NUL"])
+            .current_dir(&clone)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut started = crate::process::tree(shell.id());
+        while started.len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            started = crate::process::tree(shell.id());
+        }
+        assert!(started.len() >= 2, "{started:?}");
+        herdr.set_shell_pid(&pane, Some(shell.id()));
+        let mut out = vec![];
+
+        let result = retire_and_close(
+            &herdr,
+            &FakeProcs::default(),
+            &mut ledger,
+            &MemShepherd::default(),
+            &guard(state.path()),
+            "a",
+            noon(),
+            Outcome::Retired,
+            &Mailboxes::at(&state.path().join("reports")),
+            None,
+            None,
+            Some("w1:t1"),
+            &mut out,
+        );
+
+        // Far under ping's 60s, so only stopping the tree ends the shell in time.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shell.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ended = shell.try_wait().unwrap().is_some();
+        if !ended {
+            let _ = shell.kill();
+        }
+        result.unwrap();
+        assert!(ended, "the pane's shell still runs: {out:?}");
+        assert!(out.contains(&"closed tab w1:t1".to_string()), "{out:?}");
+        assert!(
+            out.contains(&format!("removed {}", clone.display())),
+            "{out:?}"
+        );
+        assert!(!clone.exists());
+        for process in &started {
+            assert_eq!(
+                ProcFs.start(process.pid),
+                None,
+                "{} still runs",
+                process.pid
+            );
+        }
     }
 }

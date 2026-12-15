@@ -80,6 +80,9 @@ pub enum Op {
         name: String,
         close: bool,
         force: bool,
+        /// A tab the human confirms is the member's, which `close` closes even where retire would keep it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     Release {
         name: String,
@@ -311,7 +314,12 @@ impl Op {
                 sink.out(&scheduled.message);
                 Ok(0)
             }
-            Op::Retire { name, close, force } => retire(ctx, name, *close, *force, sink),
+            Op::Retire {
+                name,
+                close,
+                force,
+                tab,
+            } => retire(ctx, name, *close, *force, tab.as_deref(), sink),
             Op::Release {
                 name,
                 keep_branch,
@@ -715,7 +723,14 @@ fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Resul
     Ok(0)
 }
 
-fn retire(ctx: &mut Ctx, name: &str, close: bool, force: bool, sink: &mut dyn Sink) -> Result<i32> {
+fn retire(
+    ctx: &mut Ctx,
+    name: &str,
+    close: bool,
+    force: bool,
+    tab: Option<&str>,
+    sink: &mut dyn Sink,
+) -> Result<i32> {
     use crate::ledger::Outcome;
     use crate::retire::{refuse_own_lead, refuse_unfinished, retire_and_close};
     let caller = &ctx.caller;
@@ -740,6 +755,9 @@ fn retire(ctx: &mut Ctx, name: &str, close: bool, force: bool, sink: &mut dyn Si
             mailboxes,
             caller.lead.is_some(),
         )?;
+    }
+    if tab.is_some() && !close {
+        bail!("refused: --tab names a tab to close, so it needs --close");
     }
     let now = SystemTime::now();
     if !close {
@@ -776,6 +794,7 @@ fn retire(ctx: &mut Ctx, name: &str, close: bool, force: bool, sink: &mut dyn Si
         mailboxes,
         ctx.claude_dir.as_deref(),
         pane.as_ref(),
+        tab,
         &mut lines,
     );
     lines.iter().for_each(|line| sink.out(line));
@@ -1705,6 +1724,13 @@ impl Broker<'_> {
             return Ok(Some(
                 "retire --force skips the check that a member is finished, so the human forces \
                  a retire; retire it once its stop reads finished"
+                    .into(),
+            ));
+        }
+        if let Op::Retire { tab: Some(_), .. } = op {
+            return Ok(Some(
+                "retire --tab closes a tab retire would keep, so the human confirms it is the \
+                 member's and closes it"
                     .into(),
             ));
         }
@@ -3988,6 +4014,7 @@ mod tests {
             name: name.into(),
             close,
             force,
+            tab: None,
         }
     }
 
@@ -4062,6 +4089,16 @@ mod tests {
                 retire_op("lh-1", true, true),
                 "retire --force skips the check that a member is finished, so the human forces \
                  a retire; retire it once its stop reads finished",
+            ),
+            (
+                Op::Retire {
+                    name: "lh-1".into(),
+                    close: true,
+                    force: false,
+                    tab: Some("w1:t1".into()),
+                },
+                "retire --tab closes a tab retire would keep, so the human confirms it is the \
+                 member's and closes it",
             ),
             (
                 release_op("lh-1", true),

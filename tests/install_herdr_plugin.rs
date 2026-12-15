@@ -508,6 +508,30 @@ fn with_herdr_plugin_installs_asking_nothing_else() {
     assert!(!out.contains("mattpocock-skills"), "{out}");
 }
 
+/// Git Bash, as install.ps1 runs the offers, with only the Windows manifest.
+#[test]
+fn under_git_bash_the_windows_plugin_is_installed_from_its_own_manifest() {
+    let sandbox = Sandbox::new();
+    fs::remove_dir_all(sandbox.root.join("herdr-plugin")).unwrap();
+    fs::create_dir(sandbox.root.join("herdr-plugin-windows")).unwrap();
+    fs::write(
+        sandbox.root.join("herdr-plugin-windows/herdr-plugin.toml"),
+        "id = \"loopherd\"\nversion = \"0.3.0\"\n",
+    )
+    .unwrap();
+    executable(
+        &sandbox.fake_bin.join("uname"),
+        "#!/bin/sh\necho MINGW64_NT-10.0-26100\n",
+    );
+
+    sandbox.install(&["--with-herdr-plugin"]);
+
+    assert_eq!(
+        sandbox.changes(),
+        ["herdr plugin install junderdo/loopherd/herdr-plugin-windows --yes"]
+    );
+}
+
 #[test]
 fn with_herdr_plugin_updates_an_older_one() {
     let sandbox = Sandbox::new();

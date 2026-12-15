@@ -247,6 +247,10 @@ enum Command {
         /// Retire it even if it may still be at work.
         #[arg(long)]
         force: bool,
+        /// With --close, close this tab, which you've checked is its, even where
+        /// retire would keep it; on Windows its pane's processes are stopped too.
+        #[arg(long, requires = "close", value_name = "TAB_ID")]
+        tab: Option<String>,
     },
     /// Let `feed` spawn a retired member's name again, for a task it left
     /// unfinished. Deletes its local branch and worktree so the new member
@@ -350,6 +354,9 @@ enum Command {
         /// plugin's popup) instead of here.
         #[arg(long, conflicts_with_all = ["all", "strays"])]
         beside_shepherd: bool,
+        /// Open the view in the plugin's popup instead of here.
+        #[arg(long, conflicts_with_all = ["all", "strays", "beside_shepherd"])]
+        in_popup: bool,
     },
     /// herdr's link handler for a Ctrl-clicked GitHub PR: shows the open member
     /// that owns it in the plugin's popup, found by a report naming the PR or
@@ -928,9 +935,14 @@ fn main() -> ExitCode {
             state().and_then(|a| run_pause(&a, &herds, reason.as_deref())),
         ),
         Command::Resume { herds } => ("resume", state().and_then(|a| run_resume(&a, &herds))),
-        Command::Retire { name, close, force } => (
+        Command::Retire {
+            name,
+            close,
+            force,
+            tab,
+        } => (
             "retire",
-            state().and_then(|mut a| run_retire(&mut a, &name, close, force)),
+            state().and_then(|mut a| run_retire(&mut a, &name, close, force, tab)),
         ),
         Command::Release {
             name,
@@ -1006,6 +1018,7 @@ fn main() -> ExitCode {
             beside_shepherd: true,
             ..
         } => ("view", state().and_then(|a| run_view_beside_shepherd(&a))),
+        Command::View { in_popup: true, .. } => ("view", run_view_in_popup()),
         Command::View { all, strays, .. } => {
             ("view", state().and_then(|a| run_view(a, all, strays)))
         }
@@ -1382,6 +1395,7 @@ fn run_retire(
     name: &str,
     close: bool,
     force: bool,
+    tab: Option<String>,
 ) -> Result<i32> {
     run_routed(
         authority,
@@ -1389,6 +1403,7 @@ fn run_retire(
             name: name.into(),
             close,
             force,
+            tab,
         },
     )
 }
@@ -1740,6 +1755,11 @@ fn run_view_beside_shepherd(authority: &EmbeddedAuthority) -> Result<i32> {
         }
         view_pane::Opened::Popup { why } => println!("opened the view in the popup: {why}"),
     }
+    Ok(0)
+}
+
+fn run_view_in_popup() -> Result<i32> {
+    CliHerdr.open_plugin_pane("view", &herdr::Placement::Manifest, &[])?;
     Ok(0)
 }
 

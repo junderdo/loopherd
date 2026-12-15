@@ -1024,7 +1024,8 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   watch saw, is revived. Bring a skipped one back with `loopherd revive
   --name <member>`.
 - **herdr plugin.** `herdr plugin install <owner>/loopherd/herdr-plugin`
-  (loopherd's README names the repo) adds plugin `loopherd`,
+  (loopherd's README names the repo; `herdr-plugin-windows` on Windows)
+  adds plugin `loopherd`,
   whose `status` action runs `loopherd status`; its output and errors go
   only to `herdr plugin log list --plugin loopherd`. Its `view` action
   (`loopherd.view`) opens `loopherd view` in a popup that `q` or Escape
@@ -1123,6 +1124,12 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   member's pane started while it still runs, but not a process that
   outlived its launcher (a detached dev server, MSBuild's reused nodes), nor
   anything once the tab is already gone. Close it, then rerun.
+- On Windows never close a member's tab by hand (`herdr tab close`): its
+  pane's processes keep running and hold the clone. For a tab retire keeps
+  (busy, moved, several panes), check it is the member's, then run
+  `loopherd retire --close <name> --tab <tab-id>`, which release's error
+  names. It closes that tab and stops what the member's pane started. A
+  lead can't pass `--tab`; it's the shepherd's or the human's.
 
 ## Lead
 

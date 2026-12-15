@@ -1,0 +1,86 @@
+# The Windows twin of ../herdr-plugin/herdr-plugin.toml: herdr refuses a
+# repeated id even across platforms, so each OS has its own manifest, and
+# tests/herdr_plugin_windows.rs keeps them equal but for the commands.
+id = "loopherd"
+name = "loopherd"
+version = "0.2.8"
+min_herdr_version = "0.7.5"
+description = "Group coding agents into herds that keep working across sessions. Needs loopherd on PATH."
+platforms = ["windows"]
+
+# Starts alive leads' brokers; only config.toml's [herdr_plugin]
+# revive_on_startup = true also resumes members and prompts leads.
+[[startup]]
+command = ["loopherd", "revive", "--startup"]
+
+[[actions]]
+id = "status"
+title = "loopherd: herd status"
+contexts = ["workspace"]
+command = ["loopherd", "status"]
+
+[[actions]]
+id = "view"
+title = "loopherd: open herd view"
+contexts = ["workspace"]
+command = ["loopherd", "view", "--in-popup"]
+
+# Splits the view beside the shepherd's pane, else the current one, on the
+# side config.toml's view.layout picks.
+[[actions]]
+id = "view-beside-shepherd"
+title = "loopherd: open view beside shepherd"
+contexts = ["workspace"]
+command = ["loopherd", "view", "--beside-shepherd"]
+
+[[panes]]
+id = "view"
+title = "loopherd view"
+placement = "popup"
+width = "80%"
+height = "80%"
+command = ["loopherd", "view"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["loopherd", "herdr-event-hook"]
+
+[[events]]
+on = "pane.exited"
+command = ["loopherd", "herdr-event-hook"]
+
+[[events]]
+on = "pane.closed"
+command = ["loopherd", "herdr-event-hook"]
+
+[[events]]
+on = "tab.closed"
+command = ["loopherd", "herdr-event-hook"]
+
+[[events]]
+on = "workspace.closed"
+command = ["loopherd", "herdr-event-hook"]
+
+[[events]]
+on = "pane.moved"
+command = ["loopherd", "herdr-event-hook"]
+
+# Needs herdr's ui.mouse_capture on; without it the terminal handles the click.
+[[link_handlers]]
+id = "github-pr"
+title = "loopherd: PR's member"
+pattern = "^https://github\\.com/[^/]+/[^/]+/pull/[0-9]+"
+action = "pr-member"
+
+[[actions]]
+id = "pr-member"
+title = "loopherd: PR's member"
+command = ["loopherd", "pr"]
+
+[[panes]]
+id = "pr-member"
+title = "loopherd: PR's member"
+placement = "popup"
+width = "80%"
+height = 20
+command = ["loopherd", "pr", "--popup"]
