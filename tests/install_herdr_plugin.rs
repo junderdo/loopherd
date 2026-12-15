@@ -128,9 +128,8 @@ impl Sandbox {
         executable(
             &built,
             format!(
-                "#!/bin/sh\necho \"loopherd $*\" >> '{}/loopherd-log'\n[ \"$1\" != install-herdr-keys ] || [ ! -e '{}/keys-fail' ] || {{ echo 'loopherd install-herdr-keys: bad toml' >&2; exit 1; }}\n",
-                stub.display(),
-                stub.display()
+                "#!/bin/sh\n[ \"$1\" != min-herdr ] || {{ cat '{stub}/min-herdr' 2>/dev/null || exit 2; exit 0; }}\necho \"loopherd $*\" >> '{stub}/loopherd-log'\n[ \"$1\" != install-herdr-keys ] || [ ! -e '{stub}/keys-fail' ] || {{ echo 'loopherd install-herdr-keys: bad toml' >&2; exit 1; }}\n",
+                stub = stub.display(),
             ),
         );
         executable(
@@ -211,6 +210,12 @@ exec "$@"
             plugin_list(&github_entry(version)),
         )
         .unwrap();
+    }
+
+    /// Makes the installed loopherd name `min` as the oldest herdr it
+    /// supports; without it, loopherd is a release too old to say.
+    fn supports_herdr_from(&self, min: &str) {
+        fs::write(self.stub.join("min-herdr"), format!("{min}\n")).unwrap();
     }
 
     fn herdr_version(&self, version: &str) {
@@ -1151,6 +1156,178 @@ fn an_update_that_moves_the_version_says_the_new_one() {
         "{out}"
     );
     assert!(!out.contains("still"), "{out}");
+}
+
+const HERDR_TOO_OLD: &str = "warning: herdr 0.8.2 is older than 0.9.5, the oldest loopherd supports; fix: upgrade herdr to 0.9.5 or later and restart its server";
+const HERDR_OFFERS_SKIPPED: &str = "skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then run scripts/install --with-herdr-plugin --with-herdr-keys";
+
+#[test]
+fn a_herdr_older_than_loopherds_minimum_is_warned_about_and_neither_offer_runs() {
+    let sandbox = Sandbox::new();
+    sandbox.supports_herdr_from("0.9.5");
+    sandbox.herdr_version("0.8.2");
+    sandbox.installed("0.2.9", "github");
+
+    let out = sandbox.install(&["--with-herdr-plugin", "--with-herdr-keys"]);
+
+    assert!(out.contains(HERDR_TOO_OLD), "{out}");
+    assert!(out.contains(HERDR_OFFERS_SKIPPED), "{out}");
+    assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+    assert!(sandbox.key_installs().is_empty(), "{out}");
+}
+
+#[test]
+fn on_a_terminal_a_too_old_herdr_is_warned_about_before_the_offers_and_neither_is_asked() {
+    let sandbox = Sandbox::new();
+    sandbox.supports_herdr_from("0.9.5");
+    sandbox.herdr_version("0.8.2");
+    sandbox.installed("0.2.9", "github");
+
+    let Some(out) = sandbox.on_terminal("y") else {
+        return;
+    };
+
+    assert!(out.contains(HERDR_TOO_OLD), "{out}");
+    assert!(!out.contains("herdr plugin ("), "{out}");
+    assert!(!out.contains("Add herdr key bindings"), "{out}");
+    assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+    assert!(sandbox.key_installs().is_empty(), "{out}");
+}
+
+#[test]
+fn a_herdr_at_or_above_loopherds_minimum_gets_the_offers_as_before() {
+    for version in ["0.9.5", "0.9.10", "0.10.0", "0.9.5-rc.1", "1.0.0-beta.1"] {
+        let sandbox = Sandbox::new();
+        sandbox.supports_herdr_from("0.9.5");
+        sandbox.herdr_version(version);
+
+        let out = sandbox.install(&["--with-herdr-plugin", "--with-herdr-keys"]);
+
+        assert!(!out.contains("warning: herdr"), "{version}: {out}");
+        assert_eq!(sandbox.changes(), [format!("{INSTALL} --yes")], "{version}");
+        assert_eq!(
+            sandbox.key_installs(),
+            ["loopherd install-herdr-keys"],
+            "{version}"
+        );
+    }
+}
+
+#[test]
+fn a_herdr_version_that_cant_be_read_is_warned_about_and_neither_offer_runs() {
+    let failing = Sandbox::new();
+    fs::write(failing.stub.join("version-fails"), "").unwrap();
+    let garbled = Sandbox::new();
+    fs::write(garbled.stub.join("version"), "herdr nightly\n").unwrap();
+    for (sandbox, said) in [(&failing, ""), (&garbled, " (\"herdr nightly\")")] {
+        sandbox.supports_herdr_from("0.9.5");
+        sandbox.installed("0.2.9", "github");
+
+        let out = sandbox.install(&["--with-herdr-plugin", "--with-herdr-keys"]);
+
+        let warning = format!(
+            "warning: can't read herdr's version from herdr --version{said}; loopherd needs 0.9.5 or later; fix: upgrade herdr to 0.9.5 or later and restart its server"
+        );
+        assert!(out.contains(&warning), "{out}");
+        assert!(out.contains(HERDR_OFFERS_SKIPPED), "{out}");
+        assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+        assert!(sandbox.key_installs().is_empty(), "{out}");
+    }
+}
+
+#[test]
+fn herdrs_version_is_read_under_a_timeout() {
+    let sandbox = Sandbox::new();
+    sandbox.supports_herdr_from("0.9.5");
+
+    sandbox.install(&["--with-herdr-plugin"]);
+
+    assert!(
+        sandbox
+            .timed_out_runs()
+            .iter()
+            .any(|run| run.ends_with("herdr --version")),
+        "{:?}",
+        sandbox.timed_out_runs()
+    );
+}
+
+#[test]
+fn a_loopherd_too_old_to_name_its_minimum_gets_the_offers_as_before() {
+    let sandbox = Sandbox::new();
+    sandbox.herdr_version("0.8.2");
+
+    let out = sandbox.install(&["--with-herdr-plugin"]);
+
+    assert!(!out.contains("warning: herdr"), "{out}");
+    assert_eq!(sandbox.changes(), [format!("{INSTALL} --yes")]);
+}
+
+#[test]
+fn an_update_on_a_too_old_herdr_warns_and_leaves_the_plugin_and_bindings() {
+    let sandbox = Sandbox::new();
+    sandbox.supports_herdr_from("0.9.5");
+    sandbox.herdr_version("0.8.2");
+    sandbox.installed("0.2.9", "github");
+
+    let out = sandbox.install(&["--update"]);
+
+    assert!(out.contains(HERDR_TOO_OLD), "{out}");
+    assert!(!out.contains(HERDR_OFFERS_SKIPPED), "{out}");
+    assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+    assert!(sandbox.key_installs().is_empty(), "{out}");
+}
+
+#[test]
+fn no_extras_checks_no_herdr_version() {
+    let sandbox = Sandbox::new();
+    sandbox.supports_herdr_from("0.9.5");
+    sandbox.herdr_version("0.8.2");
+
+    let out = sandbox.install(&["--no-extras"]);
+
+    assert!(!out.contains("warning: herdr"), "{out}");
+    assert!(
+        !sandbox
+            .herdr_calls()
+            .contains(&"herdr --version".to_string())
+    );
+}
+
+#[test]
+fn a_herdr_just_below_the_minimum_is_too_old() {
+    let sandbox = Sandbox::new();
+    sandbox.supports_herdr_from("0.9.5");
+    sandbox.herdr_version("0.9.4");
+
+    let out = sandbox.install(&["--with-herdr-plugin"]);
+
+    assert!(
+        out.contains("warning: herdr 0.9.4 is older than 0.9.5, the oldest loopherd supports"),
+        "{out}"
+    );
+    assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+}
+
+#[test]
+fn a_settings_run_checks_no_herdr_version() {
+    let sandbox = Sandbox::new();
+    sandbox.supports_herdr_from("0.9.5");
+    sandbox.herdr_version("0.8.2");
+    let settings = sandbox.dir.path().join("claude/settings.json");
+
+    let out = sandbox.install(&[
+        "--with-herdr-plugin",
+        "--settings",
+        settings.to_str().unwrap(),
+    ]);
+
+    assert!(!out.contains("warning: herdr"), "{out}");
+    assert!(
+        !sandbox
+            .herdr_calls()
+            .contains(&"herdr --version".to_string())
+    );
 }
 
 #[test]

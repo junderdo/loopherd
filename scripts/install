@@ -59,6 +59,8 @@ loopherd's herdr plugin is offered only when herdr is on PATH and the
 plugin isn't already at this checkout's version, and never with --settings.
 The key bindings are offered only once that plugin is installed, never with
 --settings, and skip a key or action already bound.
+Both are skipped, with a warning, on a herdr older than loopherd supports
+(the minimum `loopherd doctor` checks) or whose version can't be read.
 The settings go to config.toml in $LOOPHERD_CONFIG_DIR (default
 $XDG_CONFIG_HOME/loopherd or ~/.config/loopherd), whatever --settings names.
 USAGE

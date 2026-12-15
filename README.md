@@ -89,7 +89,9 @@ up `settings.json` first), runs `loopherd setup`, and finishes with
 `loopherd doctor`. It takes no options: it asks about each extra (agent
 types, skills, the herdr plugin, herdr key bindings) as it installs; all
 but the agent types need [`jq`](https://jqlang.github.io/jq/download/), and
-it skips them without it. With no terminal it installs loopherd and its
+it skips them without it. When the herdr on `PATH` is older than
+loopherd supports, or its version can't be read, it warns and skips the
+herdr plugin and key bindings. With no terminal it installs loopherd and its
 hooks and skips the extras.
 Unattended installs of the extras go through `scripts/install`'s flags,
 from a checkout. Pin a release with `LOOPHERD_VERSION=v0.2.1` in front of

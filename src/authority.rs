@@ -105,18 +105,18 @@ pub trait Herds: Send + Sync {
     /// Applies `change` to `herd`'s definition under its lock, writing the
     /// new text whole or not at all; returns whether it wrote.
     fn update(&self, herd: &str, change: Change<'_>) -> Result<bool>;
-    /// Applies `change` to the prompt file a definition names as `file`,
-    /// writing the new text whole or not at all; returns whether it wrote.
-    /// Unlike [`update`](Herds::update) it takes no lock, so two writers
-    /// editing one prompt at once can lose one's edit.
+    /// Applies `change` to the prompt file a definition names as `file`
+    /// under its lock, writing the new text whole or not at all; returns
+    /// whether it wrote.
     fn update_prompt(&self, file: &Path, change: Change<'_>) -> Result<bool>;
     /// Writes a new herd: each prompt file, then `definition` as `herd`'s,
     /// making any missing folder; refuses a file that exists, writing none.
     fn create(&self, herd: &str, definition: &str, prompts: &[(&Path, &str)]) -> Result<Created>;
     /// Writes `text` as a new prompt file `file`, refusing one that exists.
     fn create_prompt(&self, file: &Path, text: &str) -> Result<()>;
-    /// Removes the prompt file `file`.
-    fn remove_prompt(&self, file: &Path) -> std::io::Result<()>;
+    /// Removes the prompt file `file` under its lock, refusing if it no
+    /// longer reads as `written`.
+    fn remove_prompt(&self, file: &Path, written: &str) -> Result<()>;
     /// Whether anything, even a dangling symlink, is at prompt file `file`.
     fn has_prompt(&self, file: &Path) -> bool;
     /// Whether prompt files `a` and `b` are one file.
@@ -717,8 +717,8 @@ impl Herds for NoHerds {
         anyhow::bail!("no herds to write {}", file.display())
     }
 
-    fn remove_prompt(&self, file: &Path) -> std::io::Result<()> {
-        self.read_prompt(file).map(drop)
+    fn remove_prompt(&self, file: &Path, _: &str) -> Result<()> {
+        Err(self.read_prompt(file).unwrap_err().into())
     }
 
     fn has_prompt(&self, _: &Path) -> bool {

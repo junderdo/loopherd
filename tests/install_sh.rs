@@ -116,7 +116,7 @@ impl Release {
             executable(
                 &stage.join("loopherd"),
                 format!(
-                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ ! -f \"{exits}/$1\" ] || exit \"$(cat \"{exits}/$1\")\"\n",
+                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\n[ \"$1\" != min-herdr ] || {{ echo 0.9.5; exit; }}\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ ! -f \"{exits}/$1\" ] || exit \"$(cat \"{exits}/$1\")\"\n",
                     self.log.display(),
                     exits = self.exits_dir().display(),
                     version = tag.trim_start_matches('v'),
@@ -850,7 +850,7 @@ impl Release {
                 r#"#!/bin/sh
 echo "herdr $*" >> '{log}'
 case "$*" in
-  --version) echo 'herdr 0.9.5' ;;
+  --version) cat '{version}' 2>/dev/null || echo 'herdr 0.9.5' ;;
   'plugin install --help') echo '{help}' ;;
   'plugin list'*) cat '{listing}' ;;
   'plugin uninstall loopherd') echo '{{"result":{{"plugins":[]}}}}' > '{listing}' ;;
@@ -865,8 +865,18 @@ esac
                 log = self.herdr_log().display(),
                 listing = self.herdr_listing().display(),
                 ends = ends.display(),
+                version = self.herdr_version_file().display(),
             ),
         );
+    }
+
+    fn herdr_version_file(&self) -> PathBuf {
+        self.dir.path().join("herdr-version")
+    }
+
+    /// Makes the fake herdr report `version`; it reports 0.9.5 otherwise.
+    fn herdr_version(&self, version: &str) {
+        fs::write(self.herdr_version_file(), format!("herdr {version}\n")).unwrap();
     }
 
     /// Makes the fake herdr's `plugin install` end `failed` (exit 1) or
@@ -1279,4 +1289,62 @@ fn a_herdr_that_cant_install_at_a_ref_installs_the_default_branch_and_says_so() 
         vec!["herdr plugin install junderdo/loopherd/herdr-plugin".to_string()],
         "{said}"
     );
+}
+
+const HERDR_TOO_OLD: &str = "warning: herdr 0.8.2 is older than 0.9.5, the oldest loopherd supports; fix: upgrade herdr to 0.9.5 or later and restart its server";
+
+#[test]
+fn a_release_install_on_a_too_old_herdr_warns_skips_the_herdr_offers_and_installs_the_rest() {
+    let release = Release::new("Linux", "x86_64");
+    release.herdr_lists_plugin("0.1.1", "github");
+    release.herdr_version("0.8.2");
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\nn\ny\ny\n") else {
+        eprintln!("skipped: needs util-linux script");
+        return;
+    };
+
+    assert!(said.contains(HERDR_TOO_OLD), "{said}");
+    assert!(
+        said.contains("skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then run this installer again"),
+        "{said}"
+    );
+    assert!(!said.contains("herdr plugin at"), "{said}");
+    assert!(!said.contains("Add herdr key bindings"), "{said}");
+    assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
+    for name in AGENTS {
+        assert!(
+            release.agents_dir().join(format!("{name}.md")).exists(),
+            "{said}"
+        );
+    }
+    assert!(said.contains(DOCTOR_FAILS), "{said}");
+}
+
+#[test]
+fn a_release_update_on_a_too_old_herdr_warns_and_changes_nothing_in_herdr() {
+    let release = Release::new("Linux", "x86_64");
+    release.herdr_lists_plugin("0.1.1", "github");
+    release.herdr_version("0.8.2");
+
+    let out = release.install(&[UPDATING]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains(HERDR_TOO_OLD), "{said}");
+    assert!(!said.contains("skipped loopherd's herdr plugin"), "{said}");
+    assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
+}
+
+#[test]
+fn without_jq_an_update_on_a_too_old_herdr_still_warns() {
+    let release = Release::new("Linux", "x86_64");
+    release.herdr_lists_plugin("0.1.1", "github");
+    release.herdr_version("0.8.2");
+
+    let out = release.run(INSTALL_SH, &release.path_without_jq(), &[UPDATING]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains(HERDR_TOO_OLD), "{said}");
+    assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
 }

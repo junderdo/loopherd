@@ -37,12 +37,14 @@ impl Sandbox {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&fake_bin).unwrap();
         let log = dir.path().join("log");
+        // Answers no min-herdr, as a loopherd too old to, so the installer
+        // never reads the host's herdr version.
         let built = dir.path().join("target/release/loopherd");
         fs::create_dir_all(built.parent().unwrap()).unwrap();
         executable(
             &built,
             format!(
-                "#!/bin/sh\necho \"new $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ ! -f \"{exits}/$1\" ] || exit \"$(cat \"{exits}/$1\")\"\n",
+                "#!/bin/sh\n[ \"$1\" != min-herdr ] || exit 2\necho \"new $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ ! -f \"{exits}/$1\" ] || exit \"$(cat \"{exits}/$1\")\"\n",
                 log.display(),
                 exits = dir.path().join("exits").display(),
             ),

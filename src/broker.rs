@@ -6501,6 +6501,37 @@ mod tests {
         assert_eq!(herdr.calls(), 0);
     }
 
+    #[test]
+    fn a_lead_s_add_whose_prompt_stays_unsubmitted_exits_unconfirmed_not_failed() {
+        let world = World::new();
+        let herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.swallow_enters(4);
+        let serving = world.serve(herdr);
+        let add = Op::Add {
+            herd: "h".into(),
+            template: "pr".into(),
+            params: vec!["7".into()],
+            claude_args: vec![],
+            dry_run: false,
+            ready_timeout_secs: 60,
+            no_focus: false,
+        };
+
+        let (out, _, code) = world.client().call(&add).unwrap();
+
+        assert_eq!(code, crate::spawn::UNCONFIRMED_EXIT);
+        assert!(
+            out.ends_with(
+                "unsubmitted: pr-7's prompt is still unsubmitted in its input box after 3 \
+                 more Enters: press Enter in pane w1:p1"
+            ),
+            "{out}"
+        );
+        world.retire("lead-h");
+        let (_, herdr) = serving.join().unwrap();
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
     /// Points herd h at a real git repo outside the state dir whose `[template.b]`
     /// checks out branch `{n}`; the repo lasts as long as the dir.
     fn branch_herd(world: &World) -> (tempfile::TempDir, PathBuf) {
