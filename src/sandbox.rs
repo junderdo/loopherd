@@ -1133,7 +1133,7 @@ fn start(
     // Before its settings, which name what it makes.
     create_state(paths, name)?;
     let own = settings(paths, name, &lead.herd)?;
-    let loosened = loosenings(&paths.home, &worktree, &repo, &own);
+    let loosened = loosenings(&paths.home, &worktree, linked_from(&worktree, &repo), &own);
     if let Some(refusal) = loosened_refusal(paths, name, &lead.herd, &loosened)? {
         return Err(refusal);
     }
@@ -1263,7 +1263,22 @@ pub fn loosened(paths: &Paths, name: &str, herd: &str) -> Result<Vec<String>> {
     let own = settings(paths, name, herd).unwrap_or_else(|_| json!({}));
     let repo = herd::repo(paths, herd)?;
     let worktree = worktree_path(&repo, name);
-    Ok(loosenings(&paths.home, &worktree, &repo, &own))
+    Ok(loosenings(
+        &paths.home,
+        &worktree,
+        linked_from(&worktree, &repo),
+        &own,
+    ))
+}
+
+/// The repo whose main checkout lends lead `worktree` its local settings:
+/// `repo` for a linked worktree; otherwise the tree itself, a clone or one
+/// `lead` will clone, which reads only its own.
+fn linked_from<'a>(worktree: &'a Path, repo: &'a Path) -> &'a Path {
+    match worktree.join(".git").is_file() {
+        true => repo,
+        false => worktree,
+    }
 }
 
 /// Why lead `name`'s sandbox can't keep it out of its herd's other worktrees
@@ -2147,7 +2162,7 @@ pub fn check_running(
     let loosened = loosenings(
         &paths.home,
         &worktree,
-        &repo,
+        linked_from(&worktree, &repo),
         on_disk.as_ref().unwrap_or(&current),
     );
     if let Some(refusal) = loosened_refusal(paths, name, herd, &loosened)? {
@@ -2291,17 +2306,27 @@ fn settings_on(
     if switches.install {
         allow_write.push(paths.home.join(".local/bin"));
     }
-    let deny_write = [config.to_path_buf(), claude.clone()];
+    let mut deny_write = vec![config.to_path_buf(), claude.clone()];
     let own_claude = worktree.join(".claude");
     let mut deny = vec![edit_rule(config), edit_rule(&claude)];
     deny.extend(PROTECTED_IN_CLAUDE.map(|(path, dir)| match dir {
         true => edit_rule(&own_claude.join(path)),
         false => file_rule(&own_claude.join(path)),
     }));
-    // Claude Code reads a worktree's local settings from its main checkout, outside
-    // the sandbox's protection; the herd repo stands in when that can't be found.
-    let main = main_checkout(&worktree, &repo).unwrap_or_else(|| repo.clone());
-    deny.push(file_rule(&main.join(".claude/settings.local.json")));
+    let own_git = worktree.join(".git");
+    if own_git.is_file() {
+        // Claude Code reads a worktree's local settings from its main checkout, outside
+        // the sandbox's protection; the herd repo stands in when that can't be found.
+        let main = main_checkout(&worktree, &repo).unwrap_or_else(|| repo.clone());
+        deny.push(file_rule(&main.join(".claude/settings.local.json")));
+    } else {
+        // A clone's git dir sits in its writable worktree; loopherd reads it from outside.
+        deny_write.extend([own_git.join("hooks"), own_git.join("config")]);
+        deny.extend([
+            edit_rule(&own_git.join("hooks")),
+            file_rule(&own_git.join("config")),
+        ]);
+    }
     deny.extend(KEPT_FROM_FILE_TOOLS.map(|(path, dir)| match dir {
         true => edit_rule(&state.join(path)),
         false => file_rule(&state.join(path)),
@@ -3163,13 +3188,21 @@ mod tests {
         paths
     }
 
-    /// Paths for herd `h`, whose repo is `repo`, a checkout whose `.git` file says `gitdir`.
+    /// Paths for herd `h`, whose repo is `repo`, a checkout whose `.git` file says `gitdir`,
+    /// as does that of `lead-h`'s linked worktree.
     fn lead_in_checkout(root: &Path, repo: &Path, gitdir: &str) -> Paths {
         let mut paths = Paths::under(root);
         paths.home = root.join("home");
         std::fs::create_dir_all(&paths.home).unwrap();
-        std::fs::create_dir_all(repo).unwrap();
-        std::fs::write(repo.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+        let worktree = worktree_path(repo, "lead-h");
+        for (checkout, gitdir) in [
+            (repo, PathBuf::from(gitdir)),
+            (&worktree, repo.join(gitdir)),
+        ] {
+            std::fs::create_dir_all(checkout).unwrap();
+            let text = format!("gitdir: {}\n", gitdir.display());
+            std::fs::write(checkout.join(".git"), text).unwrap();
+        }
         std::fs::create_dir_all(paths.herds_dir()).unwrap();
         std::fs::write(
             paths.herds_dir().join("h.toml"),

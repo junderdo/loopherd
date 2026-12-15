@@ -148,7 +148,7 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
             "config",
             "--local",
             "--get-regexp",
-            r"^(url\..*insteadof|core\.sshcommand|user\..*|credential\..*)$",
+            r"^(url\..*insteadof|protocol\..*allow|core\.sshcommand|user\..*|credential\..*)$",
         ],
     )
     .unwrap_or_default();
@@ -1548,6 +1548,66 @@ pub fn ensure_detached_worktree(repo: &Path, slug: &str) -> Result<PathBuf> {
         repo,
         &["worktree", "add", "--quiet", "--detach", path_str, &base],
     )?;
+    Ok(path)
+}
+
+/// Returns a clone at `slug`'s path detached at origin's default branch,
+/// after a fetch. A clone already there is reused only when it already is
+/// at that branch's head, with no tracked changes, submodule or operation in
+/// progress: loopherd never runs git with a clone's own config, which its
+/// member can replace. A linked worktree already at that path is reused as
+/// [`ensure_detached_worktree`] reuses it.
+pub fn ensure_detached_clone(repo: &Path, slug: &str) -> Result<PathBuf> {
+    let path = worktree_path(repo, slug);
+    if is_worktree(repo, &path)? {
+        return ensure_detached_worktree(repo, slug);
+    }
+    let reused = is_clone(repo, &path)?;
+    if reused {
+        fetch(repo).with_context(|| {
+            format!(
+                "can't fetch origin to check {} is at its default branch",
+                path.display()
+            )
+        })?;
+    } else {
+        fetch(repo)?;
+    }
+    let base = default_branch(repo)?;
+    let sha = git(
+        repo,
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+    )?;
+    let sha = sha.trim();
+    if !reused {
+        make_clone(repo, &path, &[vec!["checkout", "--quiet", "--detach", sha]])?;
+        return Ok(path);
+    }
+    let clone = Borrowed::new(repo, &path)?;
+    let refuse = |why: String| {
+        bail!(
+            "{} {why}; remove the clone so a new one can start at {base}",
+            path.display()
+        )
+    };
+    if let Some(op) = clone.operation() {
+        return refuse(format!("has a {op} in progress"));
+    }
+    if let Some(sub) = clone.submodule()? {
+        return refuse(format!("holds {sub}"));
+    }
+    let tracked_changes = clone.git(&[
+        "status",
+        "--porcelain",
+        "--untracked-files=no",
+        "--ignore-submodules=all",
+    ])?;
+    if !tracked_changes.is_empty() {
+        return refuse("has tracked changes".into());
+    }
+    if clone.branch.is_some() || clone.head != sha {
+        return refuse(format!("isn't detached at {base}'s head"));
+    }
     Ok(path)
 }
 
@@ -3730,6 +3790,154 @@ mod tests {
         push_head(&wt, "feat/next");
         merge_on_origin(root, "feat/next");
         head(&wt)
+    }
+
+    #[test]
+    fn a_detached_clone_is_its_own_clone_detached_at_origins_default_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+
+        let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+
+        assert_eq!(wt, worktree_path(&repo, "lead-h"));
+        assert!(wt.join(".git").is_dir(), "{} isn't a clone", wt.display());
+        assert!(is_clone(&repo, &wt).unwrap());
+        assert_eq!(current_branch(&wt), "");
+        assert_eq!(head(&wt), head_of(&repo, "origin/main"));
+        assert!(!worktree_list(&repo).contains("lead-h"));
+    }
+
+    #[test]
+    fn a_reused_detached_clone_at_origins_default_branch_keeps_its_untracked_files() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+        std::fs::write(wt.join("notes.txt"), "scratch").unwrap();
+
+        let reused = ensure_detached_clone(&repo, "lead-h").unwrap();
+
+        assert_eq!(reused, wt);
+        assert_eq!(head(&wt), head_of(&repo, "origin/main"));
+        assert!(wt.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn a_reused_detached_clone_off_origins_default_branch_is_refused_and_left_alone() {
+        let behind = |root: &Path, repo: &Path, _: &Path| {
+            advance_origin_main(root, repo);
+        };
+        let own_commit = |_: &Path, _: &Path, wt: &Path| commit(wt, "left behind");
+        for change in [&behind as &dyn Fn(&Path, &Path, &Path), &own_commit] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+            change(root.path(), &repo, &wt);
+            let start = head(&wt);
+
+            let err = ensure_detached_clone(&repo, "lead-h").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{} isn't detached at origin/main's head; remove the clone so a new \
+                     one can start at origin/main",
+                    wt.display()
+                )
+            );
+            assert_eq!(head(&wt), start);
+        }
+    }
+
+    #[test]
+    fn a_reused_detached_clone_with_tracked_changes_or_an_operation_in_progress_is_refused() {
+        let staged = |wt: &Path| {
+            std::fs::write(wt.join("README"), "edited").unwrap();
+            git_in(wt, &["add", "README"]);
+        };
+        let bisecting = |wt: &Path| std::fs::write(wt.join(".git/BISECT_LOG"), "").unwrap();
+        for (change, why) in [
+            (&staged as &dyn Fn(&Path), "has tracked changes"),
+            (&bisecting, "has a bisect in progress"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+            change(&wt);
+
+            let err = ensure_detached_clone(&repo, "lead-h").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{} {why}; remove the clone so a new one can start at origin/main",
+                    wt.display()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_reused_detached_clone_runs_no_git_with_its_own_config() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+        let ran = root.path().join("ran");
+        let filter = format!("touch {}; cat", ran.display());
+        git_in(&wt, &["config", "filter.x.smudge", &filter]);
+        git_in(&wt, &["config", "filter.x.clean", &filter]);
+        std::fs::write(wt.join(".git/info/attributes"), "* filter=x\n").unwrap();
+        land_tracked_file(root.path(), &repo, "new.txt");
+
+        let _ = ensure_detached_clone(&repo, "lead-h");
+
+        assert!(!ran.exists(), "loopherd ran the clone's filter");
+    }
+
+    #[test]
+    fn a_detached_linked_worktree_already_at_a_clones_path_keeps_working() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worktree(&repo, "lead-h").unwrap();
+        let merged = advance_origin_main(root.path(), &repo);
+
+        let reused = ensure_detached_clone(&repo, "lead-h").unwrap();
+
+        assert_eq!(reused, wt);
+        assert!(wt.join(".git").is_file(), "it's still a linked worktree");
+        assert!(worktree_list(&repo).contains("lead-h"));
+        assert_eq!(head(&wt), merged);
+    }
+
+    #[test]
+    fn a_worktree_added_inside_a_detached_clone_hangs_off_the_clone() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+        let verify = root.path().join("scratch/pr1/verify");
+
+        git_in(
+            &wt,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                verify.to_str().unwrap(),
+            ],
+        );
+
+        let common = git(
+            &verify,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .unwrap();
+        assert!(
+            same_dir(Path::new(common.trim()), &wt.join(".git")),
+            "{common}"
+        );
+        assert!(worktree_list(&wt).contains("scratch/pr1/verify"));
+        assert!(!worktree_list(&repo).contains("verify"));
+        assert_eq!(head(&verify), head_of(&repo, "origin/main"));
     }
 
     #[test]

@@ -268,6 +268,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D259](decisions/D259.md) | `loopherd doctor`'s `release` check warns (never fails) when a newer loopherd release is out, naming `loopherd update, then herdr plugin update loopherd`; silent when the 5s lookup fails, skipped by `doctor.release_check = false`, `LOOPHERD_DOCTOR_OFFLINE` (which `update` sets) or native Windows; the shepherd recommends the update and doesn't run it (LH-1000). |
 | [D260](decisions/D260.md) | Amends D234. A restart owed doesn't count while a `broker-restart` holds its lock; it is marked before a lead's changed `PATH` is kept; any broker that starts clears it (LH-900). |
 | [D261](decisions/D261.md) | Amends D39, D136, D172. Enter in `setup` at an unset `default_context_limit` or `shepherd.context_limit` saves the value shown (the tokens echoed, where a rounded-down percentage would resolve under them), so doctor finds the limits set; a set key and `context_window` stay as they are, and with no terminal setup still asks and writes nothing (LH-1004). |
+| [D263](decisions/D263.md) | Refines D237 and D242. The lead works in a clone detached at origin's default branch, trusted before start; a reused one is never moved, only taken when already at the base and clean, read through a borrowed git dir; a lead in a linked worktree keeps it; its sandbox denies its clone's `.git/hooks` and `.git/config`; clones carry `protocol.*.allow` (LH-905). |
 
 ## Emerging model
 
