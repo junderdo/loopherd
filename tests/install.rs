@@ -87,7 +87,11 @@ impl Sandbox {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(INSTALL);
+        self.command_at(Path::new(INSTALL), args)
+    }
+
+    fn command_at(&self, script: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(script);
         cmd.args(args)
             .env("HOME", &self.home)
             .env_remove("CLAUDE_CONFIG_DIR")
@@ -240,6 +244,7 @@ fn install_remove_runs_no_doctor() {
 #[test]
 fn install_records_a_source_install_of_its_checkout_over_a_release_record() {
     let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
     fs::create_dir_all(sandbox.config()).unwrap();
     fs::write(
         sandbox.config().join("install.toml"),
@@ -247,19 +252,15 @@ fn install_records_a_source_install_of_its_checkout_over_a_release_record() {
     )
     .unwrap();
 
-    let out = sandbox.install(&["--no-extras"]);
+    let out = run_script_in(&sandbox, &main, &["--no-extras"]);
 
     assert!(out.status.success(), "{out:?}");
-    let head = Command::new("git")
-        .args(["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"])
-        .output()
-        .unwrap();
     assert_eq!(
         sandbox.record().unwrap(),
         format!(
             "kind = \"source\"\ncheckout = \"{}\"\ncommit = \"{}\"\n",
-            env!("CARGO_MANIFEST_DIR"),
-            String::from_utf8_lossy(&head.stdout).trim()
+            main.display(),
+            git(&main, &["rev-parse", "HEAD"])
         )
     );
 }
@@ -272,6 +273,428 @@ fn install_with_settings_writes_no_install_record() {
 
     assert!(out.status.success(), "{out:?}");
     assert_eq!(sandbox.record(), None);
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+const ORIGIN: &str = "https://example.invalid/loopherd.git";
+
+/// A main checkout holding `scripts/install` and what it runs beside it, with an origin.
+fn repo_fixture(sandbox: &Sandbox) -> PathBuf {
+    let main = sandbox.dir.path().join("main");
+    copy_scripts(&main);
+    git(&main, &["init", "--quiet"]);
+    git(&main, &["remote", "add", "origin", ORIGIN]);
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "--quiet", "-m", "init"]);
+    fs::canonicalize(main).unwrap()
+}
+
+fn copy_scripts(tree: &Path) {
+    fs::create_dir_all(tree.join("scripts")).unwrap();
+    for entry in fs::read_dir(format!("{}/scripts", env!("CARGO_MANIFEST_DIR"))).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), tree.join("scripts").join(entry.file_name())).unwrap();
+    }
+}
+
+/// A clone of `main` at `dest` with the origin `repo_fixture` gives.
+fn clone_at(sandbox: &Sandbox, main: &Path, dest: &Path) -> PathBuf {
+    git(
+        sandbox.dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            main.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ],
+    );
+    git(dest, &["remote", "set-url", "origin", ORIGIN]);
+    fs::canonicalize(dest).unwrap()
+}
+
+/// A member-style clone of `main` whose marker names it.
+fn clone_fixture(sandbox: &Sandbox, main: &Path) -> PathBuf {
+    let clone = clone_at(sandbox, main, &sandbox.dir.path().join("member"));
+    git(
+        &clone,
+        &[
+            "config",
+            "--local",
+            "loopherd.checkout",
+            main.to_str().unwrap(),
+        ],
+    );
+    clone
+}
+
+/// Writes the trust ledger `loopherd` keeps under the sandbox's default state dir.
+fn trust_ledger(sandbox: &Sandbox, trusted: &[&Path]) {
+    let dir = sandbox.home.join(".local/state/loopherd");
+    fs::create_dir_all(&dir).unwrap();
+    let keys: Vec<&str> = trusted.iter().map(|p| p.to_str().unwrap()).collect();
+    fs::write(
+        dir.join("trusted.json"),
+        serde_json::to_string(&keys).unwrap(),
+    )
+    .unwrap();
+}
+
+fn record_for(checkout: &Path) -> String {
+    format!("kind = \"source\"\ncheckout = \"{}\"\n", checkout.display())
+}
+
+fn run_script_in(sandbox: &Sandbox, tree: &Path, args: &[&str]) -> Output {
+    sandbox
+        .command_at(&tree.join("scripts/install"), args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_linked_worktree_install_records_the_main_checkout_and_the_worktrees_head() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let worktree = sandbox.dir.path().join("worktrees/feat");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "feat",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    git(
+        &worktree,
+        &["commit", "--quiet", "--allow-empty", "-m", "work"],
+    );
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+
+    let out = run_script_in(&sandbox, &worktree, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        sandbox.record().unwrap(),
+        format!(
+            "kind = \"source\"\ncheckout = \"{}\"\ncommit = \"{head}\"\n",
+            main.display()
+        )
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "install: recorded {} for loopherd update, not this tree",
+            main.display()
+        )),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_main_checkout_install_records_itself_without_a_note() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+
+    let out = run_script_in(&sandbox, &main, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&format!(
+            "kind = \"source\"\ncheckout = \"{}\"\n",
+            main.display()
+        )),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("not this tree"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_clone_with_a_valid_marker_records_the_checkout_it_names() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let clone = clone_fixture(&sandbox, &main);
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&format!(
+            "kind = \"source\"\ncheckout = \"{}\"\n",
+            main.display()
+        )),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "install: recorded {} for loopherd update, not this tree",
+            main.display()
+        )),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_marker_less_clone_in_the_trust_ledger_warns_and_records_itself() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let clone = clone_at(&sandbox, &main, &sandbox.dir.path().join("member"));
+    trust_ledger(&sandbox, &[&clone]);
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&clone)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "{} looks like a loopherd clone with no loopherd.checkout marker",
+            clone.display()
+        )),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_marker_less_clone_at_a_worktree_layout_path_warns_and_records_itself() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let dest = sandbox.dir.path().join("main-worktrees/feat");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let clone = clone_at(&sandbox, &main, &dest);
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&clone)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("with no loopherd.checkout marker"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_marker_less_clone_the_human_made_records_itself_without_a_note() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let clone = clone_at(&sandbox, &main, &sandbox.dir.path().join("second"));
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&clone)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("loopherd clone"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_separate_git_dir_install_records_its_own_tree_without_a_note() {
+    let sandbox = Sandbox::new(false);
+    let tree = sandbox.dir.path().join("sep");
+    copy_scripts(&tree);
+    let gitdir = sandbox.dir.path().join("sep.git");
+    git(
+        sandbox.dir.path(),
+        &[
+            "init",
+            "--quiet",
+            "--separate-git-dir",
+            gitdir.to_str().unwrap(),
+            tree.to_str().unwrap(),
+        ],
+    );
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "--quiet", "-m", "init"]);
+    let tree = fs::canonicalize(tree).unwrap();
+
+    let out = run_script_in(&sandbox, &tree, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&tree)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("not this tree"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_submodule_install_records_its_own_tree_without_a_note() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let superproject = sandbox.dir.path().join("super");
+    fs::create_dir_all(&superproject).unwrap();
+    git(&superproject, &["init", "--quiet"]);
+    git(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            main.to_str().unwrap(),
+            "loopherd",
+        ],
+    );
+    git(&superproject, &["commit", "--quiet", "-m", "add loopherd"]);
+    let submodule = fs::canonicalize(superproject.join("loopherd")).unwrap();
+
+    let out = run_script_in(&sandbox, &submodule, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox
+            .record()
+            .unwrap()
+            .starts_with(&record_for(&submodule)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("not this tree"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_clone_whose_marker_names_no_checkout_records_itself_with_a_warning() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let clone = clone_fixture(&sandbox, &main);
+    let gone = sandbox.dir.path().join("gone");
+    git(
+        &clone,
+        &[
+            "config",
+            "--local",
+            "loopherd.checkout",
+            gone.to_str().unwrap(),
+        ],
+    );
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&format!(
+            "kind = \"source\"\ncheckout = \"{}\"\n",
+            clone.display()
+        )),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "{} is a loopherd clone of {}, which is not a checkout",
+            clone.display(),
+            gone.display()
+        )),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_clone_whose_marked_checkout_has_another_origin_records_itself_with_a_warning() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let clone = clone_fixture(&sandbox, &main);
+    git(
+        &clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/other.git",
+        ],
+    );
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&format!(
+            "kind = \"source\"\ncheckout = \"{}\"\n",
+            clone.display()
+        )),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("whose origin differs"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_failed_worktree_install_keeps_the_main_checkouts_recorded_commit() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let worktree = sandbox.dir.path().join("worktrees/feat");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "feat",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    let record = format!(
+        "kind = \"source\"\ncheckout = \"{}\"\ncommit = \"0123abc\"\n",
+        main.display()
+    );
+    fs::create_dir_all(sandbox.config()).unwrap();
+    fs::write(sandbox.config().join("install.toml"), &record).unwrap();
+    sandbox.exits("install-hook", 1);
+
+    let out = run_script_in(&sandbox, &worktree, &["--no-extras"]);
+
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(sandbox.record().unwrap(), record);
 }
 
 #[test]
@@ -1713,15 +2136,16 @@ fn update_with_settings_names_the_config_dir_in_the_skills_plugin_update_command
 #[test]
 fn a_failed_install_hook_after_the_rename_leaves_the_install_record_as_it_was() {
     let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
     let before = format!(
         "kind = \"source\"\ncheckout = \"{}\"\ncommit = \"0000000000000000000000000000000000000000\"\n",
-        env!("CARGO_MANIFEST_DIR")
+        main.display()
     );
     fs::create_dir_all(sandbox.config()).unwrap();
     fs::write(sandbox.config().join("install.toml"), &before).unwrap();
     sandbox.exits("install-hook", 1);
 
-    let out = sandbox.install(&["--no-extras"]);
+    let out = run_script_in(&sandbox, &main, &["--no-extras"]);
 
     assert!(!out.status.success(), "{out:?}");
     assert!(sandbox.installed().exists());
@@ -1731,6 +2155,7 @@ fn a_failed_install_hook_after_the_rename_leaves_the_install_record_as_it_was() 
 #[test]
 fn a_failure_after_replacing_a_release_binary_records_a_source_install_without_a_commit() {
     let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
     fs::create_dir_all(sandbox.config()).unwrap();
     fs::write(
         sandbox.config().join("install.toml"),
@@ -1739,30 +2164,28 @@ fn a_failure_after_replacing_a_release_binary_records_a_source_install_without_a
     .unwrap();
     sandbox.exits("install-hook", 1);
 
-    let out = sandbox.install(&["--no-extras"]);
+    let out = run_script_in(&sandbox, &main, &["--no-extras"]);
 
     assert_ne!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(
         sandbox.record().unwrap(),
-        format!(
-            "kind = \"source\"\ncheckout = \"{}\"\n",
-            env!("CARGO_MANIFEST_DIR")
-        )
+        format!("kind = \"source\"\ncheckout = \"{}\"\n", main.display())
     );
 }
 
 #[test]
 fn a_failure_after_replacing_the_binary_keeps_this_checkout_s_recorded_commit() {
     let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
     fs::create_dir_all(sandbox.config()).unwrap();
     let record = format!(
         "kind = \"source\"\ncheckout = \"{}\"\ncommit = \"0123abc\"\n",
-        env!("CARGO_MANIFEST_DIR")
+        main.display()
     );
     fs::write(sandbox.config().join("install.toml"), &record).unwrap();
     sandbox.exits("install-hook", 1);
 
-    let out = sandbox.install(&["--no-extras"]);
+    let out = run_script_in(&sandbox, &main, &["--no-extras"]);
 
     assert_ne!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(sandbox.record().unwrap(), record);
@@ -1771,6 +2194,7 @@ fn a_failure_after_replacing_the_binary_keeps_this_checkout_s_recorded_commit() 
 #[test]
 fn a_failure_after_replacing_another_checkout_s_binary_drops_its_commit() {
     let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
     fs::create_dir_all(sandbox.config()).unwrap();
     fs::write(
         sandbox.config().join("install.toml"),
@@ -1779,14 +2203,11 @@ fn a_failure_after_replacing_another_checkout_s_binary_drops_its_commit() {
     .unwrap();
     sandbox.exits("install-hook", 1);
 
-    let out = sandbox.install(&["--no-extras"]);
+    let out = run_script_in(&sandbox, &main, &["--no-extras"]);
 
     assert_ne!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(
         sandbox.record().unwrap(),
-        format!(
-            "kind = \"source\"\ncheckout = \"{}\"\n",
-            env!("CARGO_MANIFEST_DIR")
-        )
+        format!("kind = \"source\"\ncheckout = \"{}\"\n", main.display())
     );
 }

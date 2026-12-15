@@ -52,6 +52,25 @@ pub struct Armed {
     pub message: String,
 }
 
+/// What a shepherd's stop at its recorded place does with its self-restart.
+pub enum AtStop {
+    /// Nothing to arm: the record is used, its handoff isn't written, or it already holds an attempt.
+    Nothing,
+    Off,
+    /// The reason, for the pane's label; a notification has gone for the refusals that need one.
+    Refused(String),
+    Armed(Armed),
+}
+
+enum Arming {
+    Armed(Armed),
+    Off,
+    Refused(String),
+}
+
+const NO_PROMPT_HOOK: &str = "loopherd's UserPromptSubmit hook isn't installed, so a prompt couldn't stop a self-restart \
+     (fix: loopherd install-hook)";
+
 /// Arms a self-restart for the shepherd at `place`, the caller's pane,
 /// herdr and Claude, which must match the record of its handoff. Refuses
 /// when the switch is off, the UserPromptSubmit hook that cancels it is
@@ -65,14 +84,105 @@ pub fn arm(
     clock: &mut dyn Clock,
     notify: &mut dyn FnMut(&str),
 ) -> Result<Armed> {
+    match arming(state, shepherd, place, switches, clock, notify)? {
+        Arming::Armed(armed) => Ok(armed),
+        Arming::Off => bail!("[shepherd] self_restart is off in config.toml; {MANUAL}"),
+        Arming::Refused(why) => bail!("{why}; {MANUAL}"),
+    }
+}
+
+/// Arms the self-restart when the shepherd's stop at `place` is the first
+/// since its handoff was written. Its refusals reach the human by label and
+/// notification, since a Stop hook's output isn't shown.
+pub fn arm_at_stop(
+    state: &Path,
+    shepherd: &dyn ShepherdRecord,
+    place: &Place,
+    switches: &Switches,
+    clock: &mut dyn Clock,
+    notify: &mut dyn FnMut(&str),
+) -> Result<AtStop> {
+    let unarmed = shepherd.update(place, |r| {
+        !r.used && r.handoff_written && r.restart.self_restart.is_none()
+    })?;
+    if unarmed != Some(true) {
+        return Ok(AtStop::Nothing);
+    }
     if !switches.enabled {
-        bail!("[shepherd] self_restart is off in config.toml; {MANUAL}");
+        return Ok(AtStop::Off);
+    }
+    let now = clock.now();
+    if !switches.prompt_hook {
+        notify(&format!("self-restart refused: {NO_PROMPT_HOOK}"));
+        record_unstarted(shepherd, place, now, NO_PROMPT_HOOK)?;
+        return Ok(AtStop::Refused(NO_PROMPT_HOOK.into()));
+    }
+    Ok(
+        match arming(state, shepherd, place, switches, clock, notify)? {
+            Arming::Armed(armed) => AtStop::Armed(armed),
+            Arming::Off => AtStop::Off,
+            Arming::Refused(why) => {
+                record_unstarted(shepherd, place, now, &why)?;
+                AtStop::Refused(why)
+            }
+        },
+    )
+}
+
+/// Records an attempt that never started, as given up, so no later stop arms this record.
+pub fn record_unstarted(
+    shepherd: &dyn ShepherdRecord,
+    place: &Place,
+    now: SystemTime,
+    why: &str,
+) -> Result<()> {
+    shepherd.update(place, |r| {
+        r.restart.self_restart = Some(Attempt {
+            armed: time(now),
+            state: AttemptState::GaveUp,
+            why: Some(why.into()),
+        });
+    })?;
+    Ok(())
+}
+
+pub enum Spawned {
+    Started,
+    /// Not started, and recorded as given up with this reason.
+    Failed(String),
+}
+
+/// Starts an armed restart's waiter with `spawn`; a failed start is recorded as given up.
+pub fn spawn_armed(
+    shepherd: &dyn ShepherdRecord,
+    place: &Place,
+    now: SystemTime,
+    armed: Armed,
+    spawn: impl FnOnce(Lock) -> Result<()>,
+) -> Result<Spawned> {
+    match spawn(armed.waiter) {
+        Ok(()) => Ok(Spawned::Started),
+        Err(e) => {
+            let why = format!("its waiter couldn't start: {e:#}");
+            record_unstarted(shepherd, place, now, &why)?;
+            Ok(Spawned::Failed(why))
+        }
+    }
+}
+
+fn arming(
+    state: &Path,
+    shepherd: &dyn ShepherdRecord,
+    place: &Place,
+    switches: &Switches,
+    clock: &mut dyn Clock,
+    notify: &mut dyn FnMut(&str),
+) -> Result<Arming> {
+    if !switches.enabled {
+        return Ok(Arming::Off);
     }
     if !switches.prompt_hook {
-        bail!(
-            "loopherd's UserPromptSubmit hook isn't installed, so a prompt couldn't stop a self-restart \
-             (fix: loopherd install-hook); {MANUAL}"
-        );
+        return Ok(Arming::Refused(NO_PROMPT_HOOK.into()));
     }
     let waiter = claim(state, clock)?;
     let now = clock.now();
@@ -85,7 +195,7 @@ pub fn arm(
             )
         })?;
     match armed {
-        Ok(()) => Ok(Armed {
+        Ok(()) => Ok(Arming::Armed(Armed {
             waiter,
             message: format!(
                 "Armed: you restart yourself in pane {} once this turn ends and the human sends no \
@@ -95,11 +205,11 @@ pub fn arm(
                 switches.quiet.as_secs() / 60,
                 TIMEOUT.as_secs() / 60,
             ),
-        }),
+        })),
         Err(Refused::Plain(why)) => bail!("{why}; {MANUAL}"),
         Err(Refused::Guard(why)) => {
             notify(&format!("self-restart refused: {why}"));
-            bail!("{why}; {MANUAL}")
+            Ok(Arming::Refused(why))
         }
     }
 }
@@ -340,6 +450,8 @@ fn restart_now(w: &Waiter, clock: &mut dyn Clock, notify: &mut dyn FnMut(&str)) 
     }
     let pane = &w.place.pane;
     w.herdr.prompt(pane, "/clear")?;
+    // Best effort: a stale label mustn't fail a restart already sent.
+    let _ = pane_label::clear(w.herdr, w.mailboxes, pane);
     let cleared = time(clock.now());
     w.shepherd
         .update(w.place, |r| r.restart.last_self_restart = Some(cleared))?;
@@ -635,6 +747,23 @@ mod tests {
             armed.message
         }
 
+        fn arm_at_stop_with(&self, switches: Switches) -> AtStop {
+            self.arm_at_stop_at(ARMED, switches)
+        }
+
+        fn arm_at_stop_at(&self, now: &str, switches: Switches) -> AtStop {
+            let mut notify = |text: &str| self.notified.borrow_mut().push(text.into());
+            arm_at_stop(
+                self.path(),
+                EmbeddedAuthority::at(self.path()).shepherd(),
+                &place(),
+                &switches,
+                &mut clock_at(now, |_| {}),
+                &mut notify,
+            )
+            .unwrap()
+        }
+
         fn stop(&self, now: SystemTime, shells: usize) {
             let tasks: Vec<Value> = (0..shells).map(|_| json!({"type": "shell"})).collect();
             let input =
@@ -760,6 +889,174 @@ mod tests {
         assert!(saved["last_self_restart"].is_string(), "{saved}");
         assert!(w.path().join("handoffs/shepherd/prev.md").is_file());
         assert!(w.notified.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_first_stop_after_the_handoff_arms_a_restart_that_a_later_stop_completes() {
+        let w = World::new();
+        let AtStop::Armed(armed) = w.arm_at_stop_with(on()) else {
+            panic!("the stop after the handoff didn't arm a restart");
+        };
+        w.claims.borrow_mut().push(armed.waiter);
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
+        w.stop(at(ARMED) + Duration::from_secs(5), 0);
+
+        assert_eq!(w.wait(|_| w.resume_on_clear()), Waited::Restarted);
+        assert_eq!(w.sent(), ["/clear", "go"]);
+    }
+
+    #[test]
+    fn a_stop_leaves_a_record_with_an_attempt_alone_even_after_a_cancel() {
+        let w = World::new();
+        w.arm();
+        assert!(w.prompt("wait, one more thing").is_some());
+        assert_eq!(w.saved()["self_restart"]["state"], "cancelled");
+
+        assert!(matches!(w.arm_at_stop_with(on()), AtStop::Nothing));
+        assert_eq!(w.saved()["self_restart"]["state"], "cancelled");
+    }
+
+    #[test]
+    fn a_stop_with_no_handoff_written_arms_nothing() {
+        let w = World::new();
+        fs::remove_file(w.path().join("handoffs/shepherd/handoff.md")).unwrap();
+
+        assert!(matches!(w.arm_at_stop_with(on()), AtStop::Nothing));
+        assert!(w.saved().get("self_restart").is_none());
+        assert!(w.notified.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_stop_with_the_switch_off_arms_nothing_and_notifies_nobody() {
+        let w = World::new();
+        let off = Switches {
+            enabled: false,
+            ..on()
+        };
+
+        assert!(matches!(w.arm_at_stop_with(off), AtStop::Off));
+        assert!(w.saved().get("self_restart").is_none());
+        assert!(w.notified.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_stop_without_the_prompt_hook_refuses_and_notifies() {
+        let w = World::new();
+        let no_hook = Switches {
+            prompt_hook: false,
+            ..on()
+        };
+
+        let AtStop::Refused(why) = w.arm_at_stop_with(no_hook) else {
+            panic!("the stop didn't refuse");
+        };
+        assert!(
+            why.contains("UserPromptSubmit hook isn't installed"),
+            "{why}"
+        );
+        assert_eq!(w.notified.borrow().len(), 1);
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
+    }
+
+    #[test]
+    fn a_refused_stop_is_not_armed_again_by_later_stops_once_the_guard_lapses() {
+        let w = World::new();
+        EmbeddedAuthority::at(w.path())
+            .shepherd()
+            .update(&place(), |r| {
+                r.restart.last_self_restart = Some("2026-11-19T09:40:00Z".into())
+            })
+            .unwrap();
+        assert!(matches!(w.arm_at_stop_with(on()), AtStop::Refused(_)));
+        assert_eq!(w.notified.borrow().len(), 1);
+
+        assert!(matches!(
+            w.arm_at_stop_at("2026-11-19T10:11:00Z", on()),
+            AtStop::Nothing
+        ));
+        assert_eq!(w.notified.borrow().len(), 1);
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
+    }
+
+    #[test]
+    fn a_stop_without_the_prompt_hook_notifies_once_for_its_record() {
+        let w = World::new();
+        let no_hook = Switches {
+            prompt_hook: false,
+            ..on()
+        };
+        assert!(matches!(w.arm_at_stop_with(no_hook), AtStop::Refused(_)));
+        let no_hook = Switches {
+            prompt_hook: false,
+            ..on()
+        };
+        assert!(matches!(w.arm_at_stop_with(no_hook), AtStop::Nothing));
+        assert_eq!(w.notified.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_waiter_that_fails_to_start_is_recorded_as_given_up() {
+        let w = World::new();
+        let AtStop::Armed(armed) = w.arm_at_stop_with(on()) else {
+            panic!("the stop didn't arm a restart");
+        };
+
+        let spawned = spawn_armed(
+            EmbeddedAuthority::at(w.path()).shepherd(),
+            &place(),
+            at(ARMED),
+            armed,
+            |_| Err(anyhow!("no spawn here")),
+        )
+        .unwrap();
+
+        let Spawned::Failed(why) = spawned else {
+            panic!("a failed start reported as started");
+        };
+        assert!(why.contains("no spawn here"), "{why}");
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
+        assert!(matches!(w.arm_at_stop_with(on()), AtStop::Nothing));
+    }
+
+    #[test]
+    fn a_waiter_that_starts_leaves_its_restart_pending() {
+        let w = World::new();
+        let AtStop::Armed(armed) = w.arm_at_stop_with(on()) else {
+            panic!("the stop didn't arm a restart");
+        };
+
+        let spawned = spawn_armed(
+            EmbeddedAuthority::at(w.path()).shepherd(),
+            &place(),
+            at(ARMED),
+            armed,
+            |waiter| {
+                w.claims.borrow_mut().push(waiter);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(spawned, Spawned::Started));
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
+    }
+
+    #[test]
+    fn a_stop_within_30_minutes_of_the_last_self_restart_refuses_and_notifies() {
+        let w = World::new();
+        EmbeddedAuthority::at(w.path())
+            .shepherd()
+            .update(&place(), |r| {
+                r.restart.last_self_restart = Some("2026-11-19T09:40:00Z".into())
+            })
+            .unwrap();
+
+        let AtStop::Refused(why) = w.arm_at_stop_with(on()) else {
+            panic!("the stop didn't refuse");
+        };
+        assert!(why.contains("09:40:00"), "{why}");
+        assert_eq!(w.notified.borrow().len(), 1);
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
     }
 
     #[test]
