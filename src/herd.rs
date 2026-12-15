@@ -566,6 +566,8 @@ pub struct Queue {
     pub max: usize,
     /// The claimable count at or below which the herd is running low.
     pub low_at: usize,
+    /// Feed starts no member while this many wait on the lead, when set.
+    pub max_waiting: Option<usize>,
     pub repo: PathBuf,
     /// Each template's done check, for those that have one.
     pub done: BTreeMap<String, MemberCheck>,
@@ -629,6 +631,7 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
         backlog: queue.backlog.clone(),
         max: queue.max as usize,
         low_at: queue.low_at() as usize,
+        max_waiting: queue.max_waiting.map(|w| w as usize),
         repo: expand_home(&file.repo, &paths.home),
     }))
 }
@@ -1463,8 +1466,11 @@ fn describe(
             None => format!("template {}", q.names().join(", ")),
         };
         format!(
-            "  loopherd feed {herd}  ({template}, max {}, low_at {})",
+            "  loopherd feed {herd}  ({template}, max {}{}, low_at {})",
             q.max,
+            q.max_waiting
+                .map(|w| format!(", max_waiting {w}"))
+                .unwrap_or_default(),
             q.low_at()
         )
     });
@@ -3273,6 +3279,21 @@ args = ["--model", "opus"]
              \x20 loopherd add zissues issue <key> <slug>"
         );
         assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn herds_shows_max_waiting_beside_max_when_set() {
+        let queued = format!(
+            "{PR_HERD}[queue]\ntemplate = \"pr\"\nsource = \"echo 1\"\nmax = 3\nmax_waiting = 2\n"
+        );
+        let config = Config::with(&[("prs", &queued)]);
+
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(
+            report.contains("  loopherd feed prs  (template pr, max 3, max_waiting 2, low_at 6)"),
+            "{report}"
+        );
     }
 
     #[test]
