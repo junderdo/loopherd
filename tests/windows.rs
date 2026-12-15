@@ -942,13 +942,15 @@ fn powershells() -> Vec<&'static str> {
 }
 
 /// `shell` running install.ps1 as `irm … | iex` does, from a script read
-/// whole, then saying the caller's session is still there and unchanged.
+/// whole, in a strict caller's session, then saying the session is still
+/// there and unchanged.
 fn install_ps1_piped_into_iex(shell: &str) -> Command {
     let mut command = Command::new(shell);
     command
         .args(["-NoProfile", "-Command"])
         .arg(format!(
-            "try {{ Get-Content -Raw -LiteralPath '{}' | iex }} catch {{ Write-Output \"caught: $_\" }}; \
+            "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; \
+             try {{ Get-Content -Raw -LiteralPath '{}' | iex }} catch {{ Write-Output \"caught: $_\" }}; \
              Write-Output \"session still here, ErrorActionPreference=$ErrorActionPreference\"",
             install_ps1_path().display()
         ))
@@ -981,7 +983,7 @@ fn install_ps1_piped_into_iex_installs_under_each_powershell() {
         );
         assert!(!stdout.contains("caught:"), "{shell}: {stdout}");
         assert!(
-            stdout.contains("session still here, ErrorActionPreference=Continue"),
+            stdout.contains("session still here, ErrorActionPreference=Stop"),
             "{shell}: {stdout}"
         );
         let root = programs(profile.path());
@@ -1021,7 +1023,7 @@ fn install_ps1_piped_into_iex_throws_its_failure_to_the_caller_under_each_powers
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            stdout.contains("session still here, ErrorActionPreference=Continue"),
+            stdout.contains("session still here, ErrorActionPreference=Stop"),
             "{shell}: {stdout}"
         );
         assert!(!programs(profile.path()).exists(), "{shell}");
