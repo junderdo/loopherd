@@ -247,6 +247,10 @@ enum Command {
         /// Retire it even if it may still be at work.
         #[arg(long)]
         force: bool,
+        /// With --close, close this tab, which you've checked is its, even where
+        /// retire would keep it; on Windows its pane's processes are stopped too.
+        #[arg(long, requires = "close", value_name = "TAB_ID")]
+        tab: Option<String>,
     },
     /// Let `feed` spawn a retired member's name again, for a task it left
     /// unfinished. Deletes its local branch and worktree so the new member
@@ -928,9 +932,14 @@ fn main() -> ExitCode {
             state().and_then(|a| run_pause(&a, &herds, reason.as_deref())),
         ),
         Command::Resume { herds } => ("resume", state().and_then(|a| run_resume(&a, &herds))),
-        Command::Retire { name, close, force } => (
+        Command::Retire {
+            name,
+            close,
+            force,
+            tab,
+        } => (
             "retire",
-            state().and_then(|mut a| run_retire(&mut a, &name, close, force)),
+            state().and_then(|mut a| run_retire(&mut a, &name, close, force, tab)),
         ),
         Command::Release {
             name,
@@ -1382,6 +1391,7 @@ fn run_retire(
     name: &str,
     close: bool,
     force: bool,
+    tab: Option<String>,
 ) -> Result<i32> {
     run_routed(
         authority,
@@ -1389,6 +1399,7 @@ fn run_retire(
             name: name.into(),
             close,
             force,
+            tab,
         },
     )
 }

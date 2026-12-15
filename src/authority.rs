@@ -1655,7 +1655,12 @@ mod tests {
             let code = comments.strip(line);
             let ends_item = code.trim_end().ends_with(['}', ';', ',']);
             match &skip {
-                Skip::No if matches!(line.trim(), "#[cfg(test)]" | "#[cfg(all(test, unix))]") => {
+                Skip::No
+                    if matches!(
+                        line.trim(),
+                        "#[cfg(test)]" | "#[cfg(all(test, unix))]" | "#[cfg(all(test, windows))]"
+                    ) =>
+                {
                     skip = Skip::Attributes
                 }
                 Skip::No => return true,
@@ -1681,7 +1686,7 @@ mod tests {
 
     #[test]
     fn production_lines_skip_each_cfg_test_item() {
-        let text = "fn a() {}\n#[cfg(test)]\nuse x::Y; // fakes\n#[cfg(test)]\n#[derive(Default)]\nstruct S {\n    f: u8,\n}\nfn b() {}\n#[cfg(test)]\nfn route(\n    x: u8,\n) {\n    x;\n}\n#[cfg(test)]\nmod key_tests {\n    mod inner {\n    }\n}\nfn c() {}\n#[cfg(test)]\nfn fake() {}\n#[cfg(test)]\nconst ALL: [&str; 1] = [\n    \"a\",\n];\n#[cfg(test)]\nuse x::{\n    A,\n};\n#[cfg(test)]\nstruct H(\n    u8,\n);\nfn d() {}\n#[cfg(test)]\n\nfn spaced() {\n}\nfn e() {}\n#[cfg(test)]\n/* a stand-in */\nfn commented() {\n}\nfn f() {}\n#[cfg(test)]\nconst URL: &str = \"http://x\";\nfn g() {}\n#[cfg(test)]\n/* a stand-in */ fn inline() {}\nfn h() {}\nfn i() {\n    #[cfg(test)]\n    *X.lock() = 1;\n    y();\n}\n#[cfg(all(test, unix))]\nmod unix_tests {\n    fn t() {}\n}\nfn j() {}\n";
+        let text = "fn a() {}\n#[cfg(test)]\nuse x::Y; // fakes\n#[cfg(test)]\n#[derive(Default)]\nstruct S {\n    f: u8,\n}\nfn b() {}\n#[cfg(test)]\nfn route(\n    x: u8,\n) {\n    x;\n}\n#[cfg(test)]\nmod key_tests {\n    mod inner {\n    }\n}\nfn c() {}\n#[cfg(test)]\nfn fake() {}\n#[cfg(test)]\nconst ALL: [&str; 1] = [\n    \"a\",\n];\n#[cfg(test)]\nuse x::{\n    A,\n};\n#[cfg(test)]\nstruct H(\n    u8,\n);\nfn d() {}\n#[cfg(test)]\n\nfn spaced() {\n}\nfn e() {}\n#[cfg(test)]\n/* a stand-in */\nfn commented() {\n}\nfn f() {}\n#[cfg(test)]\nconst URL: &str = \"http://x\";\nfn g() {}\n#[cfg(test)]\n/* a stand-in */ fn inline() {}\nfn h() {}\nfn i() {\n    #[cfg(test)]\n    *X.lock() = 1;\n    y();\n}\n#[cfg(all(test, unix))]\nmod unix_tests {\n    fn t() {}\n}\nfn j() {}\n#[cfg(all(test, windows))]\nmod windows_tests {\n    fn t() {}\n}\nfn k() {}\n";
 
         assert_eq!(
             production_lines(text).collect::<Vec<_>>(),
@@ -1698,6 +1703,7 @@ mod tests {
                 "    y();",
                 "}",
                 "fn j() {}",
+                "fn k() {}",
             ]
         );
     }

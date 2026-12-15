@@ -3780,6 +3780,7 @@ mod tests {
             &Mailboxes::at(std::path::Path::new("/nonexistent/reports")),
             None,
             None,
+            None,
             &mut out,
         )
         .unwrap();
@@ -3827,6 +3828,7 @@ mod tests {
             &Mailboxes::at(std::path::Path::new("/nonexistent/reports")),
             None,
             None,
+            None,
             &mut out,
         )
         .unwrap();
@@ -3871,6 +3873,7 @@ mod tests {
             &Mailboxes::at(std::path::Path::new("/nonexistent/reports")),
             None,
             Some(&own_pane),
+            None,
             &mut out,
         )
         .unwrap();
@@ -3936,6 +3939,7 @@ mod tests {
             name: "lead-h".into(),
             close,
             force: true,
+            tab: None,
         };
         let mut lines = Lines(vec![]);
         crate::broker::run(&mut ctx, None, &op, &mut lines).unwrap();
