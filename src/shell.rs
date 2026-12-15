@@ -39,10 +39,12 @@ pub fn posix_path(path: &std::path::Path) -> std::ffi::OsString {
 /// Git for Windows's `bash.exe`, by absolute path.
 #[cfg(windows)]
 pub fn git_bash() -> Result<PathBuf> {
-    find_git_bash(&BashSources::of_this_machine()).context(
-        "no Git Bash found: herd commands run through Git for Windows's bash.exe; \
-         install Git for Windows, or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe",
-    )
+    find_git_bash(&BashSources::of_this_machine()).map_err(|why| {
+        anyhow::anyhow!(
+            "{why}: herd commands run through Git for Windows's bash.exe; \
+             install Git for Windows, or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe"
+        )
+    })
 }
 
 /// Where Git Bash may be, in the order [`find_git_bash`] tries them.
@@ -76,9 +78,19 @@ impl BashSources {
 }
 
 /// The first of `sources` that is a file by absolute path, never one in
-/// `System32`, whose `bash.exe` is WSL's launcher.
+/// `System32`, whose `bash.exe` is WSL's launcher. A setting that names no
+/// such file is an error, not skipped, so a typo can't pass unnoticed.
 #[cfg(any(windows, test))]
-pub(crate) fn find_git_bash(sources: &BashSources) -> Option<PathBuf> {
+pub(crate) fn find_git_bash(sources: &BashSources) -> Result<PathBuf, String> {
+    if let Some(bash) = &sources.explicit {
+        return match unusable(bash) {
+            Some(why) => Err(format!(
+                "CLAUDE_CODE_GIT_BASH_PATH is {}, which {why}",
+                bash.display()
+            )),
+            None => Ok(bash.clone()),
+        };
+    }
     let installs = sources.installs.iter().map(|dir| bin_bash(dir));
     let beside_git = sources
         .path
@@ -94,14 +106,24 @@ pub(crate) fn find_git_bash(sources: &BashSources) -> Option<PathBuf> {
                 .map(bin_bash)
                 .collect::<Vec<_>>()
         });
-    sources
-        .explicit
-        .clone()
-        .into_iter()
-        .chain(installs)
+    installs
         .chain(beside_git)
         .chain([sources.default.clone()])
-        .find(|bash| bash.is_absolute() && bash.is_file() && !in_system32(bash))
+        .find(|bash| unusable(bash).is_none())
+        .ok_or_else(|| "no Git Bash found".into())
+}
+
+#[cfg(any(windows, test))]
+fn unusable(bash: &std::path::Path) -> Option<&'static str> {
+    if !bash.is_absolute() {
+        Some("is not an absolute path")
+    } else if !bash.is_file() {
+        Some("is not a file")
+    } else if in_system32(bash) {
+        Some("is WSL's bash, not Git Bash")
+    } else {
+        None
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -460,7 +482,7 @@ mod lookup_tests {
             ..sources(root.path())
         });
 
-        assert_eq!(found, Some(explicit));
+        assert_eq!(found, Ok(explicit));
     }
 
     #[test]
@@ -468,21 +490,19 @@ mod lookup_tests {
         let root = tempfile::tempdir().unwrap();
         let (hkcu, hklm) = (root.path().join("hkcu"), root.path().join("hklm"));
         file(&bin_bash(&hklm));
-        let missing = root.path().join("missing").join("bash.exe");
 
         let found = find_git_bash(&BashSources {
-            explicit: Some(missing),
             installs: vec![hkcu.clone(), hklm.clone()],
             ..sources(root.path())
         });
-        assert_eq!(found, Some(bin_bash(&hklm)));
+        assert_eq!(found, Ok(bin_bash(&hklm)));
 
         file(&bin_bash(&hkcu));
         let found = find_git_bash(&BashSources {
             installs: vec![hkcu.clone(), hklm],
             ..sources(root.path())
         });
-        assert_eq!(found, Some(bin_bash(&hkcu)));
+        assert_eq!(found, Ok(bin_bash(&hkcu)));
     }
 
     #[test]
@@ -502,7 +522,7 @@ mod lookup_tests {
                 ..sources(root.path())
             });
 
-            assert_eq!(found, Some(bin_bash(&git)), "git in {git_dir}");
+            assert_eq!(found, Ok(bin_bash(&git)), "git in {git_dir}");
             std::fs::remove_dir_all(&git).unwrap();
         }
     }
@@ -519,7 +539,7 @@ mod lookup_tests {
             ..sources(root.path())
         });
 
-        assert_eq!(found, Some(default));
+        assert_eq!(found, Ok(default));
     }
 
     #[test]
@@ -535,13 +555,52 @@ mod lookup_tests {
         file(&root.path().join("Windows").join("git.exe"));
 
         let found = find_git_bash(&BashSources {
-            explicit: Some(wsl),
+            explicit: None,
             installs: vec![root.path().join("Windows")],
             path: path_of(&[root.path().join("Windows").join("System32")]),
             default: PathBuf::from("bash.exe"),
         });
+        assert_eq!(found, Err("no Git Bash found".into()));
 
-        assert_eq!(found, None);
+        let found = find_git_bash(&BashSources {
+            explicit: Some(wsl.clone()),
+            ..sources(root.path())
+        });
+        assert_eq!(
+            found,
+            Err(format!(
+                "CLAUDE_CODE_GIT_BASH_PATH is {}, which is WSL's bash, not Git Bash",
+                wsl.display()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_setting_that_names_no_file_fails_rather_than_falling_through_to_another_bash() {
+        let root = tempfile::tempdir().unwrap();
+        file(&root.path().join("default").join("bash.exe"));
+        let typo = root.path().join("Gti").join("bin").join("bash.exe");
+
+        let found = find_git_bash(&BashSources {
+            explicit: Some(typo.clone()),
+            ..sources(root.path())
+        });
+
+        assert_eq!(
+            found,
+            Err(format!(
+                "CLAUDE_CODE_GIT_BASH_PATH is {}, which is not a file",
+                typo.display()
+            ))
+        );
+        let relative = find_git_bash(&BashSources {
+            explicit: Some(PathBuf::from("bash.exe")),
+            ..sources(root.path())
+        });
+        assert_eq!(
+            relative,
+            Err("CLAUDE_CODE_GIT_BASH_PATH is bash.exe, which is not an absolute path".into())
+        );
     }
 
     #[cfg(unix)]
