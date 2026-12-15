@@ -219,7 +219,7 @@ pub fn write(state: &Path, name: &str, text: &str) -> Result<PathBuf> {
     refuse_link_at(&path)?;
     // Renamed into place, so a reader never sees half a handoff.
     let part = dir.join(".handoff.md.part");
-    let mut file = open_plain(&part, OpenOptions::new().write(true).create(true))?;
+    let mut file = open_plain(&part, OpenOptions::new().write(true))?;
     file.set_len(0)
         .and_then(|()| file.write_all(text.as_bytes()))
         .with_context(|| format!("write {}", part.display()))?;

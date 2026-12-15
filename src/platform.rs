@@ -74,15 +74,31 @@ pub fn parent_id() -> Option<u32> {
     return crate::process::Procs::parent(&crate::process::ProcFs, std::process::id());
 }
 
-/// Opens `path` with `options`, which must create a missing file (a plain
-/// open goes through `options.open`), a file it creates getting Unix `mode`. On Windows an owner-only `mode` creates the
-/// file with the owner-only DACL, before anyone else can open it.
-pub fn open_with_mode(options: &mut OpenOptions, path: &Path, mode: u32) -> io::Result<File> {
+/// Whether [`open_with_mode`] makes a missing file; it sets `options`' create flags to match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Create {
+    Never,
+    IfMissing,
+    New,
+}
+
+/// Opens `path` with `options`, a file it creates getting Unix `mode`. On
+/// Windows an owner-only `mode` creates the file with the owner-only DACL,
+/// before anyone else can open it.
+pub fn open_with_mode(
+    options: &mut OpenOptions,
+    path: &Path,
+    mode: u32,
+    create: Create,
+) -> io::Result<File> {
+    options
+        .create(create == Create::IfMissing)
+        .create_new(create == Create::New);
     #[cfg(unix)]
     return std::os::unix::fs::OpenOptionsExt::mode(options, mode).open(path);
     #[cfg(windows)]
     {
-        if mode & 0o077 != 0 {
+        if create == Create::Never || mode & 0o077 != 0 {
             return options.open(path);
         }
         let made = match acl::create_file(path) {
@@ -293,7 +309,7 @@ mod windows_tests {
     }
 
     fn create(path: &Path, mode: u32) {
-        open_with_mode(OpenOptions::new().write(true).create_new(true), path, mode).unwrap();
+        open_with_mode(OpenOptions::new().write(true), path, mode, Create::New).unwrap();
     }
 
     #[test]
@@ -325,7 +341,13 @@ mod windows_tests {
         std::fs::write(&file, "").unwrap();
         let before = dacl_of(&file);
 
-        open_with_mode(OpenOptions::new().append(true).create(true), &file, 0o600).unwrap();
+        open_with_mode(
+            OpenOptions::new().append(true),
+            &file,
+            0o600,
+            Create::IfMissing,
+        )
+        .unwrap();
 
         assert_eq!(dacl_of(&file), before);
     }
@@ -396,12 +418,8 @@ mod windows_tests {
         std::fs::write(&file, "theirs").unwrap();
         let before = dacl_of(&file);
 
-        let err = open_with_mode(
-            OpenOptions::new().write(true).create_new(true),
-            &file,
-            0o600,
-        )
-        .unwrap_err();
+        let err =
+            open_with_mode(OpenOptions::new().write(true), &file, 0o600, Create::New).unwrap_err();
 
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
@@ -412,8 +430,15 @@ mod windows_tests {
     fn an_owner_only_file_opened_to_append_writes_at_its_end() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("lines");
-        let open =
-            || open_with_mode(OpenOptions::new().create(true).append(true), &file, 0o600).unwrap();
+        let open = || {
+            open_with_mode(
+                OpenOptions::new().append(true),
+                &file,
+                0o600,
+                Create::IfMissing,
+            )
+            .unwrap()
+        };
 
         std::io::Write::write_all(&mut open(), b"one\n").unwrap();
         std::io::Write::write_all(&mut open(), b"two\n").unwrap();
@@ -497,5 +522,47 @@ mod tests {
         can_write(dir.path()).unwrap();
         assert!(can_write(&dir.path().join("missing")).is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn opening_a_missing_owner_only_file_without_create_makes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mark");
+
+        let err =
+            open_with_mode(OpenOptions::new().read(true), &file, 0o600, Create::Never).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn create_if_missing_keeps_what_the_file_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lines");
+        std::fs::write(&file, "one\n").unwrap();
+
+        let opened = open_with_mode(
+            OpenOptions::new().append(true),
+            &file,
+            0o600,
+            Create::IfMissing,
+        );
+        std::io::Write::write_all(&mut opened.unwrap(), b"two\n").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn create_new_refuses_a_file_that_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("taken");
+        std::fs::write(&file, "theirs").unwrap();
+
+        let err =
+            open_with_mode(OpenOptions::new().write(true), &file, 0o600, Create::New).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
     }
 }
