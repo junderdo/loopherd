@@ -579,6 +579,51 @@ mod tests {
     }
 
     #[test]
+    fn removes_the_herd_s_gate_runs_in_whatever_store_holds_them() {
+        let mut s = Setup::new();
+        s.write("herds/old.toml", "repo = \"/r\"\n");
+        let gates = crate::authority::MemGates::default();
+        let run: crate::gate_runs::GateRun = serde_json::from_value(serde_json::json!({
+            "head": "a1", "base": "origin/main", "base_sha": "b2",
+            "started": "2026-12-09T10:00:00Z", "ended": "2026-12-09T10:05:00Z",
+            "outcome": "pass",
+        }))
+        .unwrap();
+        gates.record("old", &run).unwrap();
+        gates.record("old", &run).unwrap();
+        gates.record("live", &run).unwrap();
+        let records = Records {
+            gates: &gates,
+            ..s.records()
+        };
+        let mut remove_old = |how: Removal| {
+            let mut out = vec![];
+            remove(
+                Path::new("/home/me"),
+                &s.herdr,
+                &mut s.ledger,
+                &records,
+                "old",
+                how,
+                &mut out,
+            )
+            .unwrap();
+            out
+        };
+
+        let dry = remove_old(Removal {
+            dry_run: true,
+            ..Removal::default()
+        });
+        assert_eq!(gates.read("old").0.len(), 2, "{dry:?}");
+        let out = remove_old(Removal::default());
+
+        assert_eq!(gates.read("old"), (vec![], vec![]), "{out:?}");
+        assert_eq!(gates.read("live"), (vec![run], vec![]));
+        assert!(out.contains(&"removed old".to_string()), "{out:?}");
+    }
+
+    #[test]
     fn keeps_a_lead_prompt_another_herd_file_names() {
         let mut s = Setup::new();
         s.write("herds/old.toml", LED);
