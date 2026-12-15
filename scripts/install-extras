@@ -84,7 +84,7 @@ run_offers() {
     [[ "$agents" == --update ]] || say_herdr_offers_skipped
     return "$status"
   fi
-  offer_herdr_plugin "$herdr_plugin" "$root/herdr-plugin/herdr-plugin.toml" "$settings"
+  offer_herdr_plugin "$herdr_plugin" "$root/$herdr_plugin_dir/herdr-plugin.toml" "$settings"
   offer_herdr_keys "$herdr_keys" "$loopherd" "$settings"
   return "$status"
 }

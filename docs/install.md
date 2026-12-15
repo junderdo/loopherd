@@ -151,6 +151,14 @@ herdr plugin install junderdo/loopherd/herdr-plugin --ref vX.Y.Z
 herdr plugin install junderdo/loopherd/herdr-plugin
 ```
 
+On Windows the plugin is `herdr-plugin-windows`, whose commands run
+`loopherd.exe` from `PATH` with no `sh` wrapper; `install.ps1` offers it
+the same way, through Git Bash:
+
+```powershell
+herdr plugin install junderdo/loopherd/herdr-plugin-windows --ref vX.Y.Z
+```
+
 Before the plugin and key-binding offers, the installer checks the herdr
 on `PATH` against loopherd's minimum, the one `loopherd doctor` checks.
 On an older herdr, or one whose `herdr --version` it can't read, it warns,

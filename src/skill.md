@@ -1024,7 +1024,8 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   watch saw, is revived. Bring a skipped one back with `loopherd revive
   --name <member>`.
 - **herdr plugin.** `herdr plugin install <owner>/loopherd/herdr-plugin`
-  (loopherd's README names the repo) adds plugin `loopherd`,
+  (loopherd's README names the repo; `herdr-plugin-windows` on Windows)
+  adds plugin `loopherd`,
   whose `status` action runs `loopherd status`; its output and errors go
   only to `herdr plugin log list --plugin loopherd`. Its `view` action
   (`loopherd.view`) opens `loopherd view` in a popup that `q` or Escape

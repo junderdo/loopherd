@@ -76,11 +76,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist, stage/scripts, stage/herdr-plugin | Out-Null
+          New-Item -ItemType Directory -Force dist, stage/scripts, stage/herdr-plugin-windows | Out-Null
           Copy-Item target/${{ matrix.target }}/release/loopherd.exe stage/
           Copy-Item scripts/install-extras, scripts/install-*.bash stage/scripts/
           Copy-Item -Recurse agents stage/
-          Copy-Item herdr-plugin/herdr-plugin.toml stage/herdr-plugin/
+          Copy-Item herdr-plugin-windows/herdr-plugin.toml stage/herdr-plugin-windows/
           Compress-Archive -Path stage/* -DestinationPath dist/loopherd-${{ matrix.target }}.zip
           & stage/loopherd.exe --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
