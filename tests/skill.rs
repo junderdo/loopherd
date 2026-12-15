@@ -540,6 +540,30 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
     }
 }
 
+const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 8] = [
+    "sort it into blocking, follow-up, nit or drop against the bar above",
+    "Every re-sort and every drop carries a one-line reason",
+    "In rounds after the first, a raise must be an unfixed earlier blocker or a new correctness or safety bug in the fix diff",
+    "A round whose blocking findings are all downgraded or dropped passes",
+    "There is no fix-now bucket",
+    "The blocking comment lists what goes back, then each downgraded or dropped finding with its reason",
+    "The one gathered nit comment lists each minor's follow-up, each nit and each drop with its reason; there is no separate triage comment",
+    "The human reverses a triage call by telling",
+];
+
+#[test]
+fn triage_sorts_each_finding_before_it_leaves_the_review_file_in_verify_and_review_rounds() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let verify = flat_section(&printed, "4. **Verify**", "5. **After merge**");
+    let rounds = flat_section(&printed, "- **Review rounds.**", "- **Heartbeat.**");
+    for (section, text) in [("Verify", &verify), ("Review rounds", &rounds)] {
+        for rule in TRIAGE_BEFORE_LEAVING_THE_FILE {
+            assert!(text.contains(rule), "{section} misses {rule:?}");
+        }
+    }
+}
+
 fn assert_gathers_before_deleting(section: &str, text: &str, gather: &str, delete: &str) {
     let gathered = text
         .find(gather)

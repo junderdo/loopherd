@@ -280,6 +280,19 @@ Init never launches an agent.
    into that PR's scope. Nits go on the PR as a comment marked
    non-blocking and are not tasks; the PR doesn't wait on them.
 
+   Triage each finding before it leaves the review file: sort it into
+   blocking, follow-up, nit or drop against the bar above, both before a
+   failing round's blocking findings are forwarded and at the gathering
+   for minors and nits. Every re-sort and every drop carries a one-line
+   reason. In rounds after the first, a raise must be an unfixed earlier
+   blocker or a new correctness or safety bug in the fix diff. A round
+   whose blocking findings are all downgraded or dropped passes. There is
+   no fix-now bucket: minors go to the follow-up as above. The blocking
+   comment lists what goes back, then each downgraded or dropped finding
+   with its reason. The one gathered nit comment lists each minor's
+   follow-up, each nit and each drop with its reason; there is no separate
+   triage comment. The human reverses a triage call by telling the shepherd.
+
    When a round fails, number each blocking finding you forward
    `<round>.<k>` (`1.1`, `1.2`, …) in `review-<round>-blocking.md`, and the `loopherd tell` says: fix each, or
    reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the
@@ -1394,8 +1407,22 @@ What differs from the shepherd:
   earlier rounds' minors and
   nits, so a failed round's live only in its file. Your handoff records
   each PR whose minors and nits are gathered, so a restarted lead doesn't
-  refile them. When a round fails,
-  number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)
+  refile them.
+
+  Triage each finding before it leaves the review file: sort it into
+  blocking, follow-up, nit or drop against the bar above, both before a
+  failing round's blocking findings are forwarded and at the gathering for
+  minors and nits. Every re-sort and every drop carries a one-line reason.
+  In rounds after the first, a raise must be an unfixed earlier blocker or a
+  new correctness or safety bug in the fix diff. A round whose blocking
+  findings are all downgraded or dropped passes. There is no fix-now bucket:
+  minors go to the follow-up as above. The blocking comment lists what goes
+  back, then each downgraded or dropped finding with its reason. The one
+  gathered nit comment lists each minor's follow-up, each nit and each drop
+  with its reason; there is no separate triage comment. The human reverses a
+  triage call by telling the shepherd.
+
+  When a round fails, number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)
   in `review-<round>-blocking.md`, and the `loopherd tell` says: fix each, or
   reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the
   finding is wrong: the code doesn't fail as its scenario says, or (b) it
