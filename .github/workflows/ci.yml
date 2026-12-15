@@ -72,36 +72,6 @@ jobs:
           if (-not $running) { throw "herdr server did not start" }
           cargo test --locked --test windows_live -- --nocapture
 
-  events-stress:
-    name: events stress (windows-2025)
-    if: github.event_name == 'pull_request'
-    runs-on: windows-2025
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --locked --bin loopherd --no-run
-      - name: herdr::events tests, 20 runs in series then 20 in parallel
-        shell: bash
-        run: |
-          fails=0
-          for threads in 1 0; do
-            for i in $(seq 1 20); do
-              args=(--bin loopherd herdr::events)
-              flags=()
-              [ "$threads" = 1 ] && flags=(--test-threads=1)
-              if cargo test --locked "${args[@]}" -- "${flags[@]}" > out.txt 2>&1; then
-                echo "threads=$threads run $i: ok ($(grep 'test result' out.txt))"
-              else
-                fails=$((fails+1))
-                echo "threads=$threads run $i: FAILED"
-                grep -E 'FAILED|panicked' out.txt
-              fi
-            done
-          done
-          echo "failed runs: $fails of 40"
-          [ "$fails" = 0 ]
-
   windows:
     name: check (windows-2025)
     needs: changes
