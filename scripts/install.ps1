@@ -14,8 +14,9 @@
 # Unless it does, the installed tag is recorded in <config dir>\install.toml
 # for `loopherd update`. It takes no arguments.
 
-# Run as a file, its own arguments; piped into iex, it has none.
-if ($MyInvocation.MyCommand.CommandType -eq 'ExternalScript' -and $args.Count) {
+# Run as a file, its own arguments; piped into iex, it has none. Under iex this
+# runs in the caller's strict mode, so it reads no property that may be $null.
+if ((Test-Path variable:args) -and $args.Count -and $MyInvocation.MyCommand -is [System.Management.Automation.ExternalScriptInfo]) {
     throw "install: takes no arguments (given: $args); set LOOPHERD_VERSION=vX.Y.Z to pin a release"
 }
 
