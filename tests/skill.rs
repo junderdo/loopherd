@@ -22,13 +22,42 @@ fn skill(home: &Path) -> Vec<u8> {
     loopherd(home, &["--skill"]).stdout
 }
 
+/// The router and every role's core, as `--skill` and `--section` serve them.
+fn served_skill(home: &Path) -> String {
+    let mut served = skill(home);
+    for role in ["shepherd", "lead", "groom"] {
+        served.extend(loopherd(home, &["--skill", "--section", role]).stdout);
+    }
+    String::from_utf8(served).unwrap()
+}
+
 #[test]
-fn skill_prints_the_skill_md() {
+fn skill_prints_the_router_naming_each_roles_core() {
     let home = tempfile::tempdir().unwrap();
     let printed = String::from_utf8(skill(home.path())).unwrap();
     assert!(printed.starts_with("---\nname: loopherd\n"), "{printed}");
-    assert!(printed.contains("\n## Shepherd\n"));
-    assert!(printed.contains("\n## Lead\n"));
+    for role in ["shepherd", "lead", "groom"] {
+        let command = format!("`loopherd --skill --section {role}`");
+        assert!(printed.contains(&command), "{printed}");
+    }
+    for core in ["\n## Shepherd\n", "\n## Lead\n", "\n## Groom\n"] {
+        assert!(!printed.contains(core), "{printed}");
+    }
+}
+
+#[test]
+fn skill_section_prints_each_roles_core() {
+    let home = tempfile::tempdir().unwrap();
+    for (role, heading) in [
+        ("shepherd", "## Shepherd\n"),
+        ("lead", "## Lead\n"),
+        ("groom", "## Groom\n"),
+    ] {
+        let printed = loopherd(home.path(), &["--skill", "--section", role]).stdout;
+        let printed = String::from_utf8(printed).unwrap();
+        assert!(printed.starts_with(heading), "{printed}");
+        assert!(!printed.contains("\nname: loopherd\n"), "{printed}");
+    }
 }
 
 #[test]
@@ -51,6 +80,11 @@ fn install_hook_writes_the_skill_to_skills_dir_and_remove_deletes_it() {
 
     loopherd(home.path(), &args(&[]));
     assert_eq!(fs::read(&installed).unwrap(), skill(home.path()));
+    let installed_text = fs::read_to_string(&installed).unwrap();
+    assert!(
+        !installed_text.contains("\n## Shepherd\n"),
+        "{installed_text}"
+    );
     let again = loopherd(home.path(), &args(&[]));
     assert_eq!(fs::read(&installed).unwrap(), skill(home.path()));
     assert!(
@@ -336,7 +370,7 @@ fn skill_refuses_a_subcommand_beside_it() {
 #[test]
 fn the_skill_asks_for_a_reviewer_by_role() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         flat.contains(
@@ -349,7 +383,7 @@ fn the_skill_asks_for_a_reviewer_by_role() {
 #[test]
 fn the_skill_tells_the_shepherd_to_edit_herd_files_with_herd_set() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
     for usage in [
         "`loopherd herd get <herd> <key>`",
@@ -403,9 +437,9 @@ const MEMBER_PUSHBACK: [&str; 12] = [
 #[test]
 fn review_rounds_let_a_member_push_back_with_wont_fix_and_the_next_round_rules() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let verify = flat_section(&printed, "4. **Verify**", "5. **After merge**");
-    let brief = flat_section(&printed, "**Task life, in brief**", "5. **After merge**");
+    let brief = flat_section(&printed, "**Task life:**", "5. **After merge**");
     let rounds = flat_section(&printed, "- **Review rounds.**", "- **Heartbeat.**");
     for (section, text) in [("Verify", &verify), ("Review rounds", &rounds)] {
         for rule in MEMBER_PUSHBACK {
@@ -440,7 +474,7 @@ const NITS_COMMENT_ONCE: &str = "comment marked non-blocking";
 #[test]
 fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let verify = flat_section(&printed, "4. **Verify**", "5. **After merge**");
     for rule in SEND_BACK_ONLY_BLOCKING
         .into_iter()
@@ -456,7 +490,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         assert!(verify.contains(rule), "Verify misses {rule:?}");
     }
     assert!(!verify.contains("fits within the task's scope"), "{verify}");
-    let brief = flat_section(&printed, "**Task life, in brief**", "5. **After merge**");
+    let brief = flat_section(&printed, "**Task life:**", "5. **After merge**");
     for (section, text) in [("Verify", &verify), ("Task life", &brief)] {
         for rule in PASS_WHEN_NOTHING_BLOCKS {
             assert!(text.contains(rule), "{section} misses {rule:?}");
@@ -555,7 +589,7 @@ const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 9] = [
 #[test]
 fn triage_sorts_each_finding_before_it_leaves_the_review_file_in_verify_and_review_rounds() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let verify = flat_section(&printed, "4. **Verify**", "5. **After merge**");
     let rounds = flat_section(&printed, "- **Review rounds.**", "- **Heartbeat.**");
     for (section, text) in [("Verify", &verify), ("Review rounds", &rounds)] {
@@ -581,7 +615,7 @@ fn assert_gathers_before_deleting(section: &str, text: &str, gather: &str, delet
 #[test]
 fn cleanup_gathers_a_merged_prs_minors_and_nits_before_deleting_its_scratch_dir() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let gather = "gather the PR's minors and nits if not yet gathered";
     let shepherd = flat_section(&printed, "5. **After merge**", "6. **Triage**");
     assert_gathers_before_deleting(
@@ -600,7 +634,7 @@ fn cleanup_gathers_a_merged_prs_minors_and_nits_before_deleting_its_scratch_dir(
         shepherd.contains("Same for a PR closed unmerged, except that it gathers nothing"),
         "{shepherd}"
     );
-    let brief = flat_section(&printed, "**Task life, in brief**", "6. **Handoff:**");
+    let brief = flat_section(&printed, "**Task life:**", "6. **Handoff:**");
     let lead = flat_section(&brief, "5. **After merge**", "\u{0}");
     assert_gathers_before_deleting("Lead after merge", &lead, gather, "delete that directory");
     assert!(
@@ -710,7 +744,7 @@ fn section_needs_skill() {
 #[test]
 fn the_shepherd_runs_doctor_at_session_start_and_relays_failures() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let start = flat_section(&printed, "\n## Shepherd\n", "\n### Setting up a project\n");
     for rule in [
         "At the start of each session, run `loopherd doctor`",
@@ -723,7 +757,7 @@ fn the_shepherd_runs_doctor_at_session_start_and_relays_failures() {
 #[test]
 fn only_the_humans_shepherd_names_its_herdr_agent_at_session_start() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let start = flat_section(&printed, "\n## Shepherd\n", "\n### Setting up a project\n");
     let (_, naming) = start
         .split_once("The human's shepherd only, never a lead or member: ")
@@ -751,7 +785,7 @@ fn only_the_humans_shepherd_names_its_herdr_agent_at_session_start() {
 #[test]
 fn only_a_forced_restart_is_the_humans_call() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let handoffs = flat_section(&printed, "\n### Handoffs\n", "\n### Your own handoff\n");
     assert!(
         handoffs.contains(
@@ -778,7 +812,7 @@ fn only_a_forced_restart_is_the_humans_call() {
 #[test]
 fn a_lead_restarts_itself_after_its_handoff() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let lead = flat_section(&printed, "\n## Lead\n", "\n### ");
     assert!(
         lead.contains(
@@ -804,7 +838,7 @@ fn a_lead_restarts_itself_after_its_handoff() {
 #[test]
 fn the_shepherd_tells_the_human_to_clear_and_send_any_message_with_the_paste_line_as_fallback() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let own = flat_section(
         &printed,
         "\n### Your own handoff\n",
@@ -822,7 +856,7 @@ fn the_shepherd_tells_the_human_to_clear_and_send_any_message_with_the_paste_lin
 #[test]
 fn unless_self_restart_is_set_off_the_shepherd_arms_its_own_restart_and_warns_the_human() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let own = flat_section(
         &printed,
         "\n### Your own handoff\n",
@@ -844,7 +878,7 @@ fn unless_self_restart_is_set_off_the_shepherd_arms_its_own_restart_and_warns_th
 #[test]
 fn with_follow_ups_ready_on_a_lead_files_a_qualifying_follow_up_ready_and_blocked() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let lead = flat_section(&printed, "\n## Lead\n", "\n## ");
     for rule in [
         "Your prompt lists seven",
@@ -937,7 +971,7 @@ fn a_lead_running_low_starts_its_herds_groomer_when_it_has_one() {
 #[test]
 fn the_shepherd_starts_an_unled_herds_groomer_and_runs_only_the_approved_batch_lines() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let triage = flat_section(&printed, "6. **Triage**", "7. **Out of work.**");
     for rule in [
         "If it has a `[template.groom]`, run `loopherd add <herd> groom` (nothing while `groom-<herd>` is open)",
@@ -952,7 +986,7 @@ fn the_shepherd_starts_an_unled_herds_groomer_and_runs_only_the_approved_batch_l
 #[test]
 fn a_lead_getting_ready_for_a_revive_keeps_its_watch_and_reports_every_handoff() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let lead = flat_section(&printed, "\n## Lead\n", "\n## Groom\n");
     for rule in [
         "**Getting ready for a revive.** Keep your watch armed and keep working until the human quits your Claude",
@@ -970,10 +1004,10 @@ fn a_lead_getting_ready_for_a_revive_keeps_its_watch_and_reports_every_handoff()
 #[test]
 fn verify_tells_the_reviewer_to_bound_waits_and_stop_its_shells() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let rule = "every wait it runs has a timeout, and it stops every background shell it started before it returns";
     let verify = flat_section(&printed, "4. **Verify**", "5. **After merge**");
-    let brief = flat_section(&printed, "**Task life, in brief**", "5. **After merge**");
+    let brief = flat_section(&printed, "**Task life:**", "5. **After merge**");
     for (section, text) in [("Verify", &verify), ("Task life", &brief)] {
         assert!(text.contains(rule), "{section} misses {rule:?}");
     }
@@ -1029,7 +1063,7 @@ fn every_hand_written_hook_list_matches_the_hooks_install_hook_installs() {
         "scripts/install --help: {install:?}"
     );
     let install_help = flat(stdout(&install));
-    let printed = flat(String::from_utf8(skill(home.path())).unwrap());
+    let printed = flat(served_skill(home.path()));
 
     // The words before each list anchor it, so a hook added in front or dropped from the front fails.
     for (source, text, before) in [
@@ -1048,7 +1082,7 @@ fn every_hand_written_hook_list_matches_the_hooks_install_hook_installs() {
 #[test]
 fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let shepherd = flat_section(&printed, "\n## Shepherd\n", "\n## Lead\n");
     assert!(
         shepherd.contains(
@@ -1125,7 +1159,7 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
 #[test]
 fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_restarted() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let lead = flat_section(&printed, "\n## Lead\n", "\n## Groom\n");
     let revive = flat_section(&lead, "**Getting ready for a revive.**", "- **");
     assert!(
@@ -1185,7 +1219,7 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
 #[test]
 fn the_skill_gives_d178s_context_window_order() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
     for wording in [
         "never over 80% of the context window: that file's `context_windows.<model>` for the \
@@ -1205,7 +1239,7 @@ fn the_skill_gives_d178s_context_window_order() {
 #[test]
 fn the_shepherds_handoff_reads_reports_from_the_earlier_bound() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let own_handoff = flat_section(&printed, "\n### Your own handoff\n", "\n### ");
     assert!(
         own_handoff.contains(
@@ -1238,7 +1272,7 @@ fn config_keys(dir: &Path) -> BTreeSet<String> {
 #[test]
 fn the_skill_names_every_key_loopherd_config_takes_and_no_other() {
     let home = tempfile::tempdir().unwrap();
-    let printed = String::from_utf8(skill(home.path())).unwrap();
+    let printed = served_skill(home.path());
     let sentence = flat_section(
         &printed,
         "`loopherd config get|set|unset <key>`",
