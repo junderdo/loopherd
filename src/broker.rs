@@ -2522,20 +2522,31 @@ impl Client {
             }
             if Instant::now() >= given_up {
                 // Withdrawn before looking for the mark, so a broker that hasn't marked it won't run it.
-                let _ = std::fs::remove_file(self.requests.join(format!("{id}.json")));
+                let withdrawal = std::fs::remove_file(self.requests.join(format!("{id}.json")));
                 if reply.exists() {
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
                 }
                 let waited = humantime::format_duration(answer_within);
+                let check = match op {
+                    Op::Report { .. } => {
+                        format!("check loopherd reports --all {lead} before reporting again")
+                    }
+                    _ => "check before asking again".into(),
+                };
+                // Still there, as one held open without delete sharing stays on Windows, the broker may yet run it.
+                let kept = withdrawal
+                    .err()
+                    .filter(|e| e.kind() != std::io::ErrorKind::NotFound);
+                if let Some(e) = kept {
+                    bail!(
+                        "{lead}'s broker didn't start {} within {waited}, and it couldn't be \
+                         withdrawn ({e}), so the broker may still run it; {check}",
+                        op.command(),
+                    );
+                }
                 let started = self.replies.join(format!("{id}.started")).exists();
                 if started || !marks_starts(&self.lock) {
-                    let check = match op {
-                        Op::Report { .. } => {
-                            format!("check loopherd reports --all {lead} before reporting again")
-                        }
-                        _ => "check before asking again".into(),
-                    };
                     bail!(
                         "{lead}'s broker didn't answer {} within {waited}; it may still be carrying it out, \
                          so {check}, and check the broker with loopherd doctor",
@@ -5678,6 +5689,54 @@ mod tests {
         );
         let left = std::fs::read_dir(requests_dir(&world.paths, "lead-h")).unwrap();
         assert_eq!(left.count(), 0);
+    }
+
+    #[test]
+    fn a_request_that_cant_be_withdrawn_is_said_to_maybe_still_run() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let world = World::new();
+        let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        std::fs::write(lock_file(&world.paths, "lead-h"), "300\nmarks\n").unwrap();
+        let client = Client {
+            answer_within: Some(Duration::from_millis(500)),
+            ..world.client()
+        };
+        let requests = requests_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(&requests).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let locking = std::thread::spawn({
+            let requests = requests.clone();
+            move || {
+                wait_for("the client never wrote its request", || {
+                    std::fs::read_dir(&requests).unwrap().count() > 0
+                });
+                std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+            }
+        });
+
+        let err = client.call(&tell("lh-1", "hi")).unwrap_err();
+
+        locking.join().unwrap();
+        let left = std::fs::read_dir(&requests).unwrap().count();
+        mode(0o755);
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with(
+                "lead-h's broker didn't start tell within 500ms, and it couldn't be withdrawn ("
+            ),
+            "{err}"
+        );
+        assert!(
+            err.ends_with("so the broker may still run it; check before asking again"),
+            "{err}"
+        );
+        assert_eq!(left, 1);
     }
 
     #[test]
