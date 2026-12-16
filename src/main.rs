@@ -3193,7 +3193,7 @@ fn doctor_install(
         #[cfg(unix)]
         long_paths: None,
         #[cfg(windows)]
-        git_bash: Some(shell::git_bash().map_err(|e| format!("{e:#}"))),
+        git_bash: Some(shell::git_bash()),
         #[cfg(unix)]
         git_bash: None,
         in_broker_of: std::env::var(broker::BROKER_ENV).ok(),
