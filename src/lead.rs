@@ -39,6 +39,7 @@ pub fn lead(
     inherited_workspace: Option<&str>,
 ) -> Result<(String, Spawned, Vec<String>)> {
     let mut spawn_req = resolve(ledger, paths, req)?;
+    sandbox::refuse_on_windows(paths, &spawn_req.name, &req.herd)?;
     // Spawn's refusals, before the worktree and the launch files they would leave.
     crate::spawn::preview(herdr, &spawn_req, inherited_workspace)?;
     let kept = sandbox::Lead {
@@ -213,6 +214,7 @@ pub fn dry_run(
     inherited_workspace: Option<&str>,
 ) -> Result<String> {
     let spawn_req = resolve(ledger, paths, req)?;
+    sandbox::refuse_on_windows(paths, &spawn_req.name, &req.herd)?;
     let kept = sandbox::Lead {
         herd: req.herd.clone(),
         args: spawn_req.claude_args.clone(),
@@ -3444,6 +3446,205 @@ mod tests {
                 }),
             "{mailbox:?}"
         );
+    }
+
+    fn on_windows(setup: &Setup) -> Paths {
+        Paths {
+            native_windows: true,
+            ..setup.paths()
+        }
+    }
+
+    /// A request whose probe fails the test: native Windows has no sandbox to probe.
+    fn unprobed() -> LeadRequest {
+        LeadRequest {
+            sandbox: || panic!("the sandbox was probed"),
+            broker: |paths, lead| {
+                let dir = paths.state_dir();
+                fs::create_dir_all(dir)?;
+                fs::write(dir.join("broker-started"), lead)?;
+                Ok(true)
+            },
+            ..request(&[])
+        }
+    }
+
+    fn lead_on_windows(setup: &Setup, herdr: &FakeHerdr, ledger: &mut MemLedger) -> Result<String> {
+        let paths = on_windows(setup);
+        let mailboxes = Mailboxes::in_state(paths.state_dir());
+        let (out, code) = run(
+            herdr,
+            ledger,
+            &mailboxes,
+            &paths,
+            &unprobed(),
+            false,
+            Some("w1"),
+        )?;
+        assert_eq!(code, 0, "{out}");
+        Ok(out)
+    }
+
+    #[test]
+    fn on_windows_prefer_starts_a_hook_only_lead_with_its_settings_and_broker() {
+        let setup = Setup::with_lead("prompt = \"go\"\nsandbox = \"prefer\"");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+
+        let out = lead_on_windows(&setup, &herdr, &mut ledger).unwrap();
+
+        let why = "Claude Code has no sandbox on native Windows";
+        let warning =
+            format!("lead-h runs without its sandbox ({why}), guarded by its tool hook alone");
+        assert!(out.starts_with(&format!("warning: {warning}\n")), "{out}");
+        let sandbox = setup.root.join("config/sandbox");
+        assert!(sandbox.join("lead-h.lead.json").is_file());
+        let settings = sandbox.join("lead-h.json");
+        let args = &herdr.started()[0].args;
+        let at = args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("--settings passed");
+        assert_eq!(args[at + 1], settings.display().to_string());
+        assert_eq!(ledger.0["lead-h"].unsandboxed.as_deref(), Some(why));
+        assert_eq!(ledger.0["lead-h"].sockets_unblocked, None);
+        let (mailbox, _) = Mailboxes::at(&setup.root.join("state/reports"))
+            .history("lead-h")
+            .unwrap();
+        assert!(
+            mailbox.iter().any(|e| e.body
+                == Body::Note {
+                    text: warning.clone()
+                }),
+            "{mailbox:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(setup.root.join("state/broker-started")).unwrap(),
+            "lead-h"
+        );
+    }
+
+    #[test]
+    fn a_windows_lead_s_settings_deny_powershell_and_carry_no_sandbox_block() {
+        let setup = Setup::with_lead("prompt = \"go\"\nsandbox = \"prefer\"");
+
+        lead_on_windows(&setup, &herdr(), &mut MemLedger::default()).unwrap();
+
+        let text = fs::read_to_string(setup.root.join("config/sandbox/lead-h.json")).unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // Claude Code exits at start on native Windows with failIfUnavailable on.
+        assert_eq!(settings.get("sandbox"), None, "{settings}");
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.contains(&serde_json::json!("PowerShell")), "{deny:?}");
+        assert_eq!(settings["permissions"]["denyInsteadOfPrompting"], true);
+    }
+
+    #[test]
+    fn a_windows_lead_s_settings_pin_no_sandbox_temp_dirs() {
+        let (setup, paths) = Setup::in_claude_temp_dir("prompt = \"go\"\nsandbox = \"prefer\"");
+        let paths = Paths {
+            native_windows: true,
+            ..paths
+        };
+
+        run(
+            &herdr(),
+            &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
+            &paths,
+            &unprobed(),
+            false,
+            Some("w1"),
+        )
+        .unwrap();
+
+        let text = fs::read_to_string(setup.root.join("config/sandbox/lead-h.json")).unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(settings.get("env"), None, "{settings}");
+    }
+
+    #[test]
+    fn a_unix_lead_s_settings_leave_powershell_alone() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+
+        run(
+            &herdr(),
+            &mut MemLedger::default(),
+            &Mailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &request(&[]),
+            false,
+            Some("w1"),
+        )
+        .unwrap();
+
+        let text = fs::read_to_string(setup.root.join("config/sandbox/lead-h.json")).unwrap();
+        assert!(!text.contains("PowerShell"), "{text}");
+    }
+
+    #[test]
+    fn on_windows_require_refuses_a_lead_naming_wsl2_and_prefer() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let herdr = herdr();
+
+        let result = lead_on_windows(&setup, &herdr, &mut MemLedger::default());
+
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("WSL2"), "{err}");
+        assert!(
+            err.contains("loopherd herd set h lead.sandbox '\"prefer\"'"),
+            "{err}"
+        );
+        assert!(herdr.started().is_empty());
+        assert_left_nothing(&setup);
+    }
+
+    #[test]
+    fn on_windows_install_true_refuses_a_lead_naming_the_source_install() {
+        let setup = Setup::with_lead("prompt = \"go\"\nsandbox = \"prefer\"\ninstall = true");
+        let herdr = herdr();
+
+        let result = lead_on_windows(&setup, &herdr, &mut MemLedger::default());
+
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("source install"), "{err}");
+        assert!(
+            err.contains("loopherd herd set h lead.install false"),
+            "{err}"
+        );
+        assert!(herdr.started().is_empty());
+        assert_left_nothing(&setup);
+    }
+
+    #[test]
+    fn on_windows_a_credentials_lead_refuses_naming_the_hook_guard() {
+        let setup = Setup::with_lead(&credentials("sandbox = \"prefer\""));
+        origin_on_github(&setup, "git@github.com:me/repo.git");
+        store_credentials(&setup, true, Some("a token"));
+        let herdr = herdr();
+
+        let result = lead_on_windows(&setup, &herdr, &mut MemLedger::default());
+
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("GitHub credentials"), "{err}");
+        assert!(
+            err.contains("loopherd herd set h lead.merge_guard '\"hook\"'"),
+            "{err}"
+        );
+        assert!(herdr.started().is_empty());
+        assert!(!setup.root.join("config/sandbox/lead-h.json").exists());
+    }
+
+    #[test]
+    fn on_windows_unix_sockets_are_ignored() {
+        let setup =
+            Setup::with_lead("prompt = \"go\"\nsandbox = \"prefer\"\nunix_sockets = \"all\"");
+        let mut ledger = MemLedger::default();
+
+        let out = lead_on_windows(&setup, &herdr(), &mut ledger).unwrap();
+
+        assert!(!out.contains("Unix socket"), "{out}");
+        assert_eq!(ledger.0["lead-h"].sockets_unblocked, None);
     }
 
     #[test]

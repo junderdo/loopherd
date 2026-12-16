@@ -1104,10 +1104,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// The commands that exist only for leads, named: native Windows refuses them (D248).
+/// The lead commands native Windows doesn't run yet, named.
 fn lead_only(command: &Command) -> Option<&'static str> {
     match command {
-        Command::Lead(_) => Some("lead"),
         Command::BrokerRestart { .. } => Some("broker-restart"),
         Command::RestartWait { .. } => Some("restart-wait"),
         Command::Restart { own: true, .. } => Some("restart --self"),

@@ -210,6 +210,35 @@ fn a_leads_status_goes_through_its_broker_and_shows_its_own_herd_alone() {
 }
 
 #[test]
+fn a_leads_status_from_under_its_settings_goes_through_its_broker_outside_any_pane() {
+    let world = World::new();
+    let settings = world.root.path().join("config/sandbox/lead-k.json");
+    let loopherd = world.loopherd(None, &["status"]);
+    let mut shell = fakes::sh();
+    // The trailing exit keeps sh from exec'ing loopherd in its own place.
+    shell
+        .arg("-c")
+        .arg("\"$LOOPHERD\" status; exit $?")
+        .args(["sh", "--settings"])
+        .arg(&settings)
+        .env("LOOPHERD", env!("CARGO_BIN_EXE_loopherd"))
+        .env_remove("HERDR_PANE_ID")
+        .env_remove("LOOPHERD_BROKER_OF");
+    for (key, value) in loopherd.get_envs() {
+        if let Some(value) = value {
+            shell.env(key, value);
+        }
+    }
+
+    let status = shell.output().unwrap();
+
+    assert_eq!(
+        stdout(&status),
+        "k\n  lead-k (lead)  idle  -  -  w1:t1/w1:p1\n  lh-1           idle  -  -  w1:t1/w1:p2\n"
+    );
+}
+
+#[test]
 fn read_refuses_more_lines_than_its_cap() {
     let world = World::new();
 
