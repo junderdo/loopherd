@@ -295,6 +295,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D286](decisions/D286.md) | Amends D281. loopherd runs PATH's `herdr`, else `HERDR_BIN_PATH`'s, so the Windows plugin reaches herdr with no wrapper; `install.ps1` says to restart herdr's server when it added `bin` to the Path and offered the plugin (LH-1132). |
 | [D287](decisions/D287.md) | Refines D264 for member clones (LH-1022). No git loopherd runs in a member clone reads its `.git` config: catch-up and a worker clone's move run through the borrowed git dir, fetching into the clone's store and writing index, HEAD and refs back under git's `.lock` files, refusing a clone that changed or is symlinked, with auto gc off; Windows removal stops fsmonitor with an empty common dir; a planted `commondir` or `config.worktree` no longer refuses. |
 | [D288](decisions/D288.md) | A worker clone is its member's when its origin names the same repo in any URL form; a marked clone of another origin is reported, not passed over; a clone or worktree stuck on a submodule says to remove it by hand once pushed (LH-1048). |
+| [D289](decisions/D289.md) | Refines D264 and D287. A reused lead clone is moved to the base's head through the borrowed git dir, keeping its untracked files, and refused only where a worker clone's move refuses (LH-1054). |
 
 ## Emerging model
 

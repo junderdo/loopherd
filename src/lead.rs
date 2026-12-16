@@ -244,7 +244,7 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
     }
     Ok(SpawnRequest {
         repo: config.repo,
-        worktree: Some(Checkout::DetachedClone(name.clone())),
+        worktree: Some(Checkout::Detached(name.clone())),
         name,
         workspace: config.workspace,
         prompt: Some(with_review_rounds(config.prompt)?),
