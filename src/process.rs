@@ -789,6 +789,19 @@ impl Detached {
         // SAFETY: `self` keeps the process handle open for the call.
         unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_TIMEOUT }
     }
+
+    /// Ends it, if it still runs, and waits until it has.
+    pub fn end(&self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{
+            INFINITE, TerminateProcess, WaitForSingleObject,
+        };
+        // SAFETY: `self` keeps the process handle open for both calls.
+        unsafe {
+            TerminateProcess(self.0.as_raw_handle(), 1);
+            WaitForSingleObject(self.0.as_raw_handle(), INFINITE);
+        }
+    }
 }
 
 /// Starts `command`'s program, arguments and environment without a console
@@ -831,9 +844,10 @@ pub fn spawn_detached_inheriting(
             unsafe { DeleteProcThreadAttributeList(self.0) };
         }
     }
-    let _attributes = Attributes(list);
+    // Declared before the list's guard: the list must be deleted while it lives.
     let handles = [handle];
-    // SAFETY: `handles` outlives the list's use in CreateProcessW below.
+    let _attributes = Attributes(list);
+    // SAFETY: `handles` outlives the list.
     if unsafe {
         UpdateProcThreadAttribute(
             list,

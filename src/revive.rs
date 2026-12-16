@@ -37,7 +37,6 @@ watch as it says.";
 /// feed's may take hours, holding up every lead after it. A restart given up on is owed.
 const RESTART_WITHIN: Duration = Duration::from_secs(30);
 
-/// Why a lead's broker on native Windows still runs its old `PATH`.
 #[derive(Clone)]
 pub struct ReviveRequest {
     /// Only this entry.

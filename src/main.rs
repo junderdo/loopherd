@@ -2128,7 +2128,7 @@ fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
     let child = process::spawn_detached_inheriting(&command, waiter.as_handle())
         .with_context(|| format!("start {} restart-wait", exe.display()))?;
     waiter
-        .release_once_adopted(Duration::from_secs(10), || child.running())
+        .release_once_adopted(Duration::from_secs(10), &child)
         .with_context(|| format!("hand {name}'s self-restart claim to its waiter"))
 }
 

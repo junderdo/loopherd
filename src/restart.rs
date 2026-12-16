@@ -603,7 +603,7 @@ pub fn adopt_claim(state: &Path, name: &str, value: i32) -> Result<Lock> {
     // Read first: the open below could take the value of a handle that wasn't open.
     let passed_id = id(&passed).ok_or_else(not_held)?;
     let path = state.join("restarts").join(format!("{name}.waiter.lock"));
-    let lock = crate::lock::open(&path).map_err(|_| not_held())?;
+    let lock = std::fs::File::open(&path).map_err(|_| not_held())?;
     if id(&lock) != Some(passed_id) {
         return Err(not_held());
     }
@@ -3389,11 +3389,7 @@ mod tests {
 
     #[test]
     fn a_waiter_adopts_only_the_claim_its_self_restart_took() {
-        #[cfg(unix)]
         let passed = |file: fs::File| std::os::fd::IntoRawFd::into_raw_fd(file);
-        #[cfg(windows)]
-        let passed =
-            |file: fs::File| std::os::windows::io::IntoRawHandle::into_raw_handle(file) as i32;
         let w = World::new();
         w.put(Body::Handoff { text: "x".into() });
         let scheduled = schedule(&w, Some("w1:p1")).unwrap();
@@ -3427,5 +3423,31 @@ mod tests {
             format!("{:#}", lead.unwrap_err()),
             "lh-1 can't restart itself mid-turn; run `loopherd restart --self` to restart once this turn ends"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::os::windows::io::IntoRawHandle;
+
+    fn passed(file: std::fs::File) -> i32 {
+        file.into_raw_handle() as i32
+    }
+
+    #[test]
+    fn a_waiter_adopts_its_held_claim_and_refuses_another_held_lock_file() {
+        let state = tempfile::tempdir().unwrap();
+        let claim = take(state.path(), "lh-1", "waiter").unwrap().unwrap();
+        let other = take(state.path(), "lh-2", "waiter").unwrap().unwrap();
+
+        let refused = adopt_claim(state.path(), "lh-1", passed(other.try_clone().unwrap()));
+        let adopted = adopt_claim(state.path(), "lh-1", passed(claim.try_clone().unwrap()));
+
+        assert_eq!(
+            format!("{:#}", refused.unwrap_err()),
+            "this process doesn't hold lh-1's self-restart claim"
+        );
+        assert!(adopted.is_ok());
     }
 }

@@ -146,21 +146,23 @@ impl Lock {
         Ok(Some(Lock { file, record }))
     }
 
-    /// Lets go of this lock once another process has [adopted](Lock::adopt)
-    /// it, leaving that holder's record. Gives up after `bound`, or once
-    /// `running` says the process it was passed to has exited, keeping it.
+    /// Lets go of this lock once `heir`, the process it was passed to, has
+    /// [adopted](Lock::adopt) it, leaving that holder's record. Gives up
+    /// after `bound`, or once `heir` has exited, ending `heir` first so it
+    /// can't adopt the lock after this one reports failing.
     #[cfg(windows)]
     pub fn release_once_adopted(
         self,
         bound: Duration,
-        running: impl Fn() -> bool,
+        heir: &crate::process::Detached,
     ) -> io::Result<()> {
         let given_up = Instant::now() + bound;
         while !os::adopted(&self.file)? {
-            if !running() {
+            if !heir.running() {
                 return Err(io::Error::other("it exited without taking the lock"));
             }
             if Instant::now() >= given_up {
+                heir.end();
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -428,25 +430,17 @@ mod os {
     }
 
     pub fn probe_shared(file: &File) -> bool {
-        let mut at = at(LOCKED_BYTE);
-        // SAFETY: as in `try_lock_byte`.
-        if unsafe {
-            LockFileEx(
-                file.as_raw_handle(),
-                LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                1,
-                0,
-                &mut at,
-            )
-        } != 0
-        {
-            unlock_byte(file, LOCKED_BYTE);
-            return false;
-        }
-        io::Error::last_os_error().raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
+        [LOCKED_BYTE, HANDOVER_BYTE].into_iter().any(|byte| {
+            let mut at = at(byte);
+            let flags = LOCKFILE_FAIL_IMMEDIATELY;
+            // SAFETY: as in `try_lock_byte`.
+            if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut at) } != 0 {
+                unlock_byte(file, byte);
+                return false;
+            }
+            io::Error::last_os_error().raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
+        })
     }
-
     /// Whether another process holds `byte`, testing it by taking it.
     fn held_elsewhere(file: &File, byte: u64) -> io::Result<bool> {
         let free = try_lock_byte(file, byte)?;
@@ -957,7 +951,7 @@ mod tests {
                 }
                 taken
             });
-            lock.release_once_adopted(Duration::from_secs(30), || child.running())
+            lock.release_once_adopted(Duration::from_secs(30), &child)
                 .unwrap();
             std::thread::sleep(Duration::from_millis(200));
             handing_over.store(false, Ordering::SeqCst);
