@@ -29,6 +29,9 @@ pub enum Kind {
     Handoff,
     /// A lead's gate request, waiting like a question without being one.
     Gate,
+    /// A land waiter's word to its lead; never a member's own.
+    #[value(skip)]
+    Land,
 }
 
 impl Kind {
@@ -39,6 +42,7 @@ impl Kind {
             Kind::Note => "note",
             Kind::Handoff => "handoff",
             Kind::Gate => "gate",
+            Kind::Land => "land",
         }
     }
 }
@@ -85,6 +89,7 @@ impl Entry {
             Body::Note { text } => Some((Kind::Note, text)),
             Body::Handoff { text } => Some((Kind::Handoff, text)),
             Body::Gate { text } => Some((Kind::Gate, text)),
+            Body::Land { text } => Some((Kind::Land, text)),
             Body::Stop(_)
             | Body::Answered {}
             | Body::Start { .. }
@@ -114,6 +119,9 @@ pub enum Body {
         text: String,
     },
     Gate {
+        text: String,
+    },
+    Land {
         text: String,
     },
     /// A prompt in a lead's pane answered what it waited on.
@@ -166,6 +174,7 @@ impl Body {
             Kind::Note => Body::Note { text },
             Kind::Handoff => Body::Handoff { text },
             Kind::Gate => Body::Gate { text },
+            Kind::Land => Body::Land { text },
         }
     }
 }

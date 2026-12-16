@@ -400,11 +400,15 @@ pub fn watch(
             (wakes, wakes_read) = mailboxes.unread_wakes(&names)?;
             pending.push(wakes_read);
         }
-        if !names.is_empty() {
+        let mut report_names = names.clone();
+        if let Reader::Lead { name, .. } = &reader {
+            report_names.push(crate::land::mailbox(name));
+        }
+        if !report_names.is_empty() {
             let (mut read, reports_read) = mailboxes.peek_reports(
                 ledger,
                 &Filter {
-                    names: &names,
+                    names: &report_names,
                     herd: None,
                     all: false,
                     since: None,
@@ -2074,6 +2078,7 @@ fn stop_wakes(mailbox: &Mailbox, quiet: bool) -> Vec<String> {
             }
             Body::Note { .. }
             | Body::Gate { .. }
+            | Body::Land { .. }
             | Body::Answered {}
             | Body::Blocked { .. }
             | Body::Gone { .. }
@@ -4918,6 +4923,32 @@ mod tests {
         )
         .unwrap()
         .map(printed)
+    }
+
+    #[test]
+    fn a_land_report_wakes_its_own_lead_s_watch_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr) = quiet_led_world();
+        let at = humantime::parse_rfc3339("2026-11-01T09:00:00Z").unwrap();
+        let land = |lead: &str, text: &str| {
+            let entry = crate::report::Entry::new(at, Body::report(Kind::Land, text));
+            let mailboxes = crate::report::FileMailboxes::at(dir.path());
+            mailboxes
+                .append(&crate::land::mailbox(lead), &entry)
+                .unwrap();
+        };
+        land(
+            "lead-cards",
+            "PR 12 at abc: its gate failed: exit 1; not merged",
+        );
+        land("lead-prs", "PR 13 at def: it was closed; not merged");
+
+        assert_eq!(
+            run_dyn(&herdr, &ledger, dir.path(), &from_pane("w9:p0")).unwrap(),
+            [
+                "land+lead-cards land 2026-11-01 09:00 UTC PR 12 at abc: its gate failed: exit 1; not merged"
+            ]
+        );
     }
 
     /// `led_world` with the lead recorded on herdr socket `/run/live.sock`.

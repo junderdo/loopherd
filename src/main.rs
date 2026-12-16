@@ -24,6 +24,7 @@ mod herdr;
 mod herdr_keys;
 mod init;
 mod install_hook;
+mod land;
 mod lead;
 mod ledger;
 mod line_ending;
@@ -431,6 +432,21 @@ enum Command {
     /// The detached waiter `restart --self` starts.
     #[command(hide = true)]
     RestartWait { name: String },
+    /// Hand a PR's wait for CI, its gate and its merge to the lead's broker.
+    ///
+    /// The broker answers at once. A detached waiter waits for every check on the
+    /// head, gates it, then merges with `--squash --match-head-commit <SHA>`
+    /// when the herd's `[lead] merge` is on, else asks the human to. It wakes
+    /// the lead with a `land` report on a failed check, gate or merge, a
+    /// conflict, a moved head, or a merge no `merged` check will report.
+    Land {
+        pr: u64,
+        /// The PR's full head sha, the commit that is checked and merged.
+        sha: String,
+    },
+    /// The detached waiter `land` starts.
+    #[command(hide = true)]
+    LandWait { lead: String, pr: u64, sha: String },
     /// The detached broker `lead` and `revive` start for a lead (D98).
     #[command(hide = true)]
     Broker {
@@ -990,6 +1006,13 @@ fn main() -> ExitCode {
             state().and_then(|mut a| run_restart_self(&mut a)),
         ),
         Command::RestartWait { name } => ("restart-wait", run_restart_wait(state(), &name)),
+        Command::Land { pr, sha } => (
+            "land",
+            state().and_then(|mut a| run_routed(&mut a, &broker::Op::Land { pr, sha })),
+        ),
+        Command::LandWait { lead, pr, sha } => {
+            ("land-wait", run_land_wait(state(), &lead, pr, &sha))
+        }
         Command::Broker { lead, check } => ("broker", run_broker(state(), &lead, check)),
         Command::BrokerRestart { lead } => (
             "broker-restart",
@@ -1138,6 +1161,7 @@ fn refused_to_leads(command: &Command) -> Option<(&'static str, &'static str)> {
         Command::RestartWait { .. } => {
             ("restart-wait", "a lead's broker starts its restart waiter")
         }
+        Command::LandWait { .. } => ("land-wait", "a lead's broker starts its land waiter"),
         // --check changes nothing, as doctor doesn't.
         Command::Update { check: false, .. } => (
             "update",
@@ -1988,6 +2012,7 @@ fn run_restart(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Re
 }
 
 const WAITER_FD: &str = "LOOPHERD_RESTART_WAITER_FD";
+const LAND_FD: &str = "LOOPHERD_LAND_WAITER_FD";
 
 fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
     let caller =
@@ -1997,7 +2022,7 @@ fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
     {
         match arm_shepherd(authority, &place)? {
             shepherd_restart::Arm::Armed(armed) => {
-                spawn_waiter(context::SHEPHERD, armed.waiter)?;
+                spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), armed.waiter)?;
                 println!("{}", armed.message);
             }
             shepherd_restart::Arm::AlreadyArmed(message) => println!("{message}"),
@@ -2065,7 +2090,7 @@ fn arm_shepherd_at_stop(
                 place,
                 SystemTime::now(),
                 armed,
-                |waiter| spawn_waiter(context::SHEPHERD, waiter),
+                |waiter| spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), waiter),
             )?;
             match spawned {
                 shepherd_restart::Spawned::Started => {
@@ -2117,7 +2142,15 @@ fn label_shepherd(authority: &dyn Authority, place: &shepherd_resume::Place, lab
 /// `waiter` once the waiter holds it, since a broker lives on: the claim
 /// lasts as long as the waiter runs, and no longer.
 #[cfg(windows)]
-fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
+fn spawn_waiter(waiter: broker::Waiter, claim: lock::Lock) -> Result<()> {
+    let name = match waiter {
+        broker::Waiter::Restart(name) => name,
+        broker::Waiter::Land { lead, pr, sha } => {
+            let waiter = format!("{lead}'s land of PR {pr} at {sha}");
+            return Err(platform::unsupported(&waiter).into());
+        }
+    };
+    let waiter = claim;
     use std::os::windows::io::{AsHandle, AsRawHandle};
     let exe = broker::runnable_exe()?;
     let mut command = std::process::Command::new(&exe);
@@ -2132,21 +2165,30 @@ fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
         .with_context(|| format!("hand {name}'s self-restart claim to its waiter"))
 }
 
-/// Starts `restart-wait <name>` in a session of its own, handing it `waiter`.
-/// Closes this process's copy, since a broker lives on: the claim lasts as
-/// long as the waiter runs, and no longer.
+/// Starts `waiter` in a session of its own, handing it `claim`. Closes this
+/// process's copy, since a broker lives on: the claim lasts as long as the
+/// waiter runs, and no longer.
 #[cfg(unix)]
-fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
+fn spawn_waiter(waiter: broker::Waiter, claim: lock::Lock) -> Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
-    let file = waiter.into_file();
+    let file = claim.into_file();
     let fd = file.as_raw_fd();
     let exe = broker::runnable_exe()?;
     let mut command = std::process::Command::new(&exe);
+    let (args, fd_env) = match waiter {
+        broker::Waiter::Restart(name) => (vec!["restart-wait".to_string(), name.into()], WAITER_FD),
+        broker::Waiter::Land { lead, pr, sha } => (
+            vec!["land-wait".into(), lead.into(), pr.to_string(), sha.into()],
+            LAND_FD,
+        ),
+    };
+    let name = &args[0];
     command
-        .args(["restart-wait", name])
-        .env(WAITER_FD, fd.to_string())
+        .args(&args)
+        .env(fd_env, fd.to_string())
         .env_remove("HERDR_PANE_ID")
+        .env_remove(broker::BROKER_ENV)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -2172,9 +2214,11 @@ fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
     }
     let mut child = command
         .spawn()
-        .with_context(|| format!("start {} restart-wait", exe.display()))?;
+        .with_context(|| format!("start {} {name}", exe.display()))?;
     drop(file);
-    child.wait().context("reap the restart waiter's parent")?;
+    child
+        .wait()
+        .with_context(|| format!("reap the {name} waiter's parent"))?;
     Ok(())
 }
 
@@ -2277,6 +2321,53 @@ fn run_broker_restart(authority: &EmbeddedAuthority, lead: &str) -> Result<i32> 
         false,
     )?;
     broker::restart_broker(&paths, lead, &exe, broker::FEED_WITHIN, &mut Printed)?;
+    Ok(0)
+}
+
+fn run_land_wait(
+    authority: Result<EmbeddedAuthority>,
+    lead: &str,
+    pr: u64,
+    sha: &str,
+) -> Result<i32> {
+    let fd = std::env::var(LAND_FD)
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .context("land-wait runs only from a lead's broker, which holds its claim")?;
+    let authority = authority?;
+    let started = (|| -> Result<_> {
+        let claim = land::adopt_claim(authority.local_paths().state, lead, pr, fd)?;
+        let paths = Paths::of(&authority)?;
+        let herd = sandbox::Lead::kept(&paths, lead)?
+            .with_context(|| format!("{lead} has no launch record, so its land has no herd"))?
+            .herd;
+        let repo = herd::repo(&paths, &herd)?;
+        let created = (authority.ledger().entries()?.remove(lead))
+            .with_context(|| format!("{lead} has no record in the ledger"))?
+            .created;
+        Ok((claim, paths, herd, repo, created))
+    })();
+    // Its output goes nowhere, and the lead was told it would hear of trouble.
+    let (_claim, paths, herd, repo, created) = started.inspect_err(|e| {
+        let text = format!("PR {pr} at {sha}: land couldn't start: {e:#}; not merged");
+        let entry = report::Entry::new(SystemTime::now(), report::Body::Land { text });
+        let _ = authority.mailboxes().append(&land::mailbox(lead), &entry);
+    })?;
+    let mut lead_side = land::BrokerHerd {
+        paths: &paths,
+        ledger: authority.ledger(),
+        mailboxes: authority.mailboxes(),
+        lead,
+        created: &created,
+        herd: &herd,
+    };
+    land::land(
+        pr,
+        sha,
+        &land::GhCli::in_repo(repo),
+        &mut lead_side,
+        &mut watch::RealClock::start(),
+    );
     Ok(0)
 }
 
@@ -3830,7 +3921,7 @@ mod tests {
                 let file = std::fs::File::create(claim).unwrap();
                 let waiter = lock::Lock::try_take(file).unwrap().unwrap();
                 // The waiter is this test binary, which runs no test named "restart-wait".
-                spawn_waiter("no-such-test", waiter).unwrap();
+                spawn_waiter(broker::Waiter::Restart("no-such-test"), waiter).unwrap();
             }
             spawning.store(false, Ordering::SeqCst);
             forker.join().unwrap()

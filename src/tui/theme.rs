@@ -278,11 +278,11 @@ impl Theme {
         }
     }
 
-    /// A report's kind: questions and gate requests in the accent, done green, handoffs in the
+    /// A report's kind: questions, gate requests and land reports in the accent, done green, handoffs in the
     /// primary, notes muted.
     pub fn report(&self, kind: Kind) -> Style {
         let style = match kind {
-            Kind::Question | Kind::Gate => self.fg(self.colors().accent),
+            Kind::Question | Kind::Gate | Kind::Land => self.fg(self.colors().accent),
             Kind::Done => self.plain_fg(Color::Green),
             Kind::Handoff => self.fg(self.colors().primary),
             Kind::Note => self.fg(self.colors().muted),

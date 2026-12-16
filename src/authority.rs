@@ -2256,6 +2256,8 @@ fn c() {}
         ("main.rs", "arm_shepherd"),
         ("main.rs", "arm_shepherd_at_stop"),
         ("main.rs", "run_restart_wait"),
+        // Land claims, liveness locks kept on this host.
+        ("main.rs", "run_land_wait"),
         ("main.rs", "run_prompt_hook"),
         // Which sessions were asked to hand off, noted on this host.
         ("main.rs", "run_watch"),
@@ -2378,6 +2380,8 @@ fn c() {}
         ("broker.rs", "carry_out"),
         ("broker.rs", "restart"),
         ("broker.rs", "serve"),
+        // The broker's land claims, liveness locks kept on this host.
+        ("broker.rs", "land"),
         ("broker.rs", "requests_dir"),
         // The restart claims revive holds while it prompts a lead.
         ("revive.rs", "restart_lock"),

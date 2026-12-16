@@ -116,6 +116,11 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
     },
+    /// Starts a land waiter for PR `pr` at head `sha` and answers at once (D270).
+    Land {
+        pr: u64,
+        sha: String,
+    },
 }
 
 /// What an operation acts on, for the broker's reach rule.
@@ -150,8 +155,21 @@ pub struct Ctx<'a> {
 /// The session a Claude session lives on in, after any continuations.
 pub type LiveSession = fn(&str) -> String;
 
-/// Starts `restart-wait` for a member, handing it the claim it holds.
-pub type SpawnWaiter = fn(&str, Lock) -> Result<()>;
+/// A detached waiter a broker or the shepherd starts.
+#[derive(Debug, Clone, Copy)]
+pub enum Waiter<'a> {
+    /// `restart-wait` for the member or shepherd named.
+    Restart(&'a str),
+    /// `land-wait` for a lead's land of a PR.
+    Land {
+        lead: &'a str,
+        pr: u64,
+        sha: &'a str,
+    },
+}
+
+/// Starts a waiter, handing it the claim it holds.
+pub type SpawnWaiter = fn(Waiter, Lock) -> Result<()>;
 
 /// Where an operation runs: loopherd's own pane and process, or, in a
 /// broker, the pane of the lead it serves.
@@ -189,6 +207,7 @@ impl Op {
             Op::Status { .. } => "status",
             Op::Read { .. } => "read",
             Op::Gate { .. } => "gate",
+            Op::Land { .. } => "land",
         }
     }
 
@@ -200,9 +219,11 @@ impl Op {
             | Op::Read { name, .. } => Reach::Member(name),
             Op::Feed { herd, .. } | Op::Add { herd, .. } => Reach::Herd(herd),
             // Status reads the herd the launch record names, never one a request does.
-            Op::RestartSelf | Op::Report { .. } | Op::Status { .. } | Op::Gate { .. } => {
-                Reach::Lead
-            }
+            Op::RestartSelf
+            | Op::Report { .. }
+            | Op::Status { .. }
+            | Op::Gate { .. }
+            | Op::Land { .. } => Reach::Lead,
             Op::Retire { name, .. } | Op::Release { name, .. } => Reach::AnyMember(name),
         }
     }
@@ -220,7 +241,8 @@ impl Op {
             | Op::Read { .. }
             | Op::Prompt { .. }
             | Op::RestartSelf
-            | Op::Report { .. } => Lane::Quick,
+            | Op::Report { .. }
+            | Op::Land { .. } => Lane::Quick,
             Op::Status { .. } => Lane::Status,
             Op::Gate { .. } => Lane::Gate,
         }
@@ -234,7 +256,8 @@ impl Op {
             | Op::Prompt { .. }
             | Op::RestartSelf
             | Op::Read { .. }
-            | Op::Report { .. } => Duration::from_secs(120),
+            | Op::Report { .. }
+            | Op::Land { .. } => Duration::from_secs(120),
             // Its queue's source and backlog may each take the git timeout.
             Op::Status { .. } => remote * 2 + Duration::from_secs(120),
             // Its settle timeout, with room for herdr and the member's view.
@@ -310,7 +333,7 @@ impl Op {
                         ctx.handoffs,
                     )?,
                 };
-                (ctx.spawn_waiter)(&scheduled.name, scheduled.waiter)?;
+                (ctx.spawn_waiter)(Waiter::Restart(&scheduled.name), scheduled.waiter)?;
                 sink.out(&scheduled.message);
                 Ok(0)
             }
@@ -331,6 +354,7 @@ impl Op {
                 all, json, color, ..
             } => status(ctx, *all, *json, *color, sink),
             Op::Gate { rev, base } => gate(ctx, rev, base.as_deref(), sink),
+            Op::Land { pr, sha } => land(ctx, *pr, sha, sink),
             Op::Read { name, lines } => {
                 let read = crate::read::read(ctx.herdr, &*ctx.ledger, name, *lines)?;
                 // A reply drops empty output, so an empty screen prints nothing either way.
@@ -518,6 +542,31 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
             Ok(1)
         }
     }
+}
+
+/// Claims the land of `pr` and starts its waiter, which holds the claim
+/// while it runs; the waiter, not this request, waits on CI.
+fn land(ctx: &mut Ctx, pr: u64, sha: &str, sink: &mut dyn Sink) -> Result<i32> {
+    let lead =
+        ctx.caller.lead.as_ref().context(
+            "land runs in a lead's broker, from its pane; elsewhere merge with gh pr merge",
+        )?;
+    if sha.len() != 40 || !is_sha(sha) {
+        bail!("refused: {sha:?} is not a full 40-digit commit sha");
+    }
+    let claim = crate::land::claim(&ctx.paths.state, &lead.name, pr)?;
+    let sha = sha.to_ascii_lowercase();
+    let waiter = Waiter::Land {
+        lead: &lead.name,
+        pr,
+        sha: &sha,
+    };
+    (ctx.spawn_waiter)(waiter, claim)?;
+    sink.out(&format!(
+        "landing PR {pr} at {sha}: a waiter waits for its checks and gate; \
+         you are woken only if it needs you"
+    ));
+    Ok(0)
 }
 
 /// The unretired member of `herd` whose branch on origin points at `sha`,
@@ -856,8 +905,14 @@ impl Ctx<'_> {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Reply {
-    Done { out: String, err: String, code: i32 },
+    Done {
+        out: String,
+        err: String,
+        code: i32,
+    },
     Refused(String),
+    /// Refused for now, unrun: its lane was full, or the broker stopped before starting it.
+    Busy(String),
     Failed(String),
 }
 
@@ -1228,7 +1283,7 @@ pub fn serve<A: Authority + Clone + Send>(
                     };
                     let lane = job.op.lane();
                     if in_flight.values().filter(|&&l| l == lane).count() > LANE_WAITING {
-                        write_reply(&replies, &job.id, &Reply::Refused(lane.busy()));
+                        write_reply(&replies, &job.id, &Reply::Busy(lane.busy()));
                         requests.remove(&name);
                         continue;
                     }
@@ -1256,7 +1311,7 @@ fn abandon<'n>(requests: &Dir, replies: &Path, names: impl Iterator<Item = &'n S
         "the broker's leash died and this request ran past its {grace}s grace, so the broker \
          gave it up; it may have partly run"
     ));
-    let refused = Reply::Refused(format!(
+    let refused = Reply::Busy(format!(
         "the broker's leash died and it stopped after its {grace}s grace before starting \
          this request, so it never ran"
     ));
@@ -2248,6 +2303,28 @@ impl std::fmt::Display for TooOld {
 
 impl std::error::Error for TooOld {}
 
+/// How a broker that answered declined to carry a request out.
+#[derive(Debug)]
+pub enum Declined {
+    /// Not for now: its lane was full, or the broker stopped before starting it. Asking again may run it.
+    Busy(String),
+    Refused(String),
+    /// It ran and erred.
+    Failed(String),
+}
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Declined::Busy(why) | Declined::Refused(why) | Declined::Failed(why) => {
+                f.write_str(why)
+            }
+        }
+    }
+}
+
+impl std::error::Error for Declined {}
+
 /// The lead's side of the transport: writes requests, reads replies.
 pub struct Client {
     lead: String,
@@ -2337,10 +2414,17 @@ impl Client {
                         op.command()
                     ))
                     .into()),
-                    Reply::Refused(why) => {
-                        Err(anyhow!("{lead}'s broker refused {}: {why}", op.command()))
-                    }
-                    Reply::Failed(why) => Err(anyhow!("{why}")),
+                    Reply::Refused(why) => Err(Declined::Refused(format!(
+                        "{lead}'s broker refused {}: {why}",
+                        op.command()
+                    ))
+                    .into()),
+                    Reply::Busy(why) => Err(Declined::Busy(format!(
+                        "{lead}'s broker refused {}: {why}",
+                        op.command()
+                    ))
+                    .into()),
+                    Reply::Failed(why) => Err(Declined::Failed(why).into()),
                 };
             }
             if stopped {
@@ -3684,7 +3768,7 @@ fn gate_answer(path: &Path, marked: Option<&str>) -> Option<(String, bool)> {
             is_sha(sha).then(|| (sha.to_string(), code == 0))
         }
         Reply::Failed(_) => Some((marked?.to_string(), false)),
-        Reply::Refused(_) => None,
+        Reply::Refused(_) | Reply::Busy(_) => None,
     }
 }
 
@@ -3888,6 +3972,16 @@ mod tests {
             poll: Duration,
             ledger: L,
         ) -> JoinHandle<(Result<Served>, FakeHerdr)> {
+            self.serve_spawning(herdr, poll, ledger, no_waiter)
+        }
+
+        fn serve_spawning<L: Ledger + Clone + Send + 'static>(
+            &self,
+            herdr: FakeHerdr,
+            poll: Duration,
+            ledger: L,
+            spawn_waiter: SpawnWaiter,
+        ) -> JoinHandle<(Result<Served>, FakeHerdr)> {
             let paths = self.paths.clone();
             let serving = std::thread::spawn(move || {
                 let mailboxes = crate::report::local::dir(paths.state_dir());
@@ -3899,6 +3993,7 @@ mod tests {
                         handoffs: &handoffs,
                         paused: &paused,
                         gates: &gates,
+                        spawn_waiter,
                         ..host(&herdr)
                     },
                     &MemAuthority::new(ledger).with_mailboxes(&mailboxes),
@@ -4009,7 +4104,7 @@ mod tests {
     const NO_PRS: crate::github::fake::FakePrs =
         crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
 
-    fn no_waiter(_: &str, _: Lock) -> Result<()> {
+    fn no_waiter(_: Waiter, _: Lock) -> Result<()> {
         Ok(())
     }
 
@@ -5818,6 +5913,7 @@ mod tests {
 
         let refused = client.call(&release_op("lh-9", false)).unwrap_err();
 
+        assert!(matches!(refused.downcast_ref(), Some(Declined::Busy(_))));
         assert_eq!(
             format!("{refused:#}"),
             format!(
@@ -8946,6 +9042,379 @@ mod tests {
             rev: rev.into(),
             base: Some(base.into()),
         }
+    }
+
+    /// Starts no process, keeping the claim held for the rest of the test
+    /// process, as a land waiter that never finishes would.
+    fn waiting_forever(_: Waiter, claim: Lock) -> Result<()> {
+        std::mem::forget(claim);
+        Ok(())
+    }
+
+    fn land(pr: u64, sha: &str) -> Op {
+        Op::Land {
+            pr,
+            sha: sha.into(),
+        }
+    }
+
+    #[test]
+    fn a_land_answers_at_once_and_while_its_waiter_waits_other_requests_go_on() {
+        let (world, repo) = gating_world(&["true"]);
+        let text = format!(
+            "repo = {repo:?}\n\
+             [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"true\"\nmax = 2\n\
+             [lead]\nprompt = \"go\"\nsandbox = \"prefer\"\ngate = [\"true\"]\n"
+        );
+        std::fs::write(world.paths.herds_dir().join("h.toml"), text).unwrap();
+        world.add(member("lh-1", Some("h")));
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let serving = world.serve_spawning(telling_herdr(), POLL, world.ledger(), waiting_forever);
+
+        let (out, _, code) = world.client().call(&land(12, &pr)).unwrap();
+
+        assert_eq!(code, 0);
+        assert!(out.starts_with(&format!("landing PR 12 at {pr}")), "{out}");
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+        assert_eq!((code, out.ends_with(": pass")), (0, true), "{out}");
+        let status = Op::Status {
+            all: false,
+            strays: false,
+            json: false,
+            color: false,
+        };
+        world.client().call(&status).unwrap();
+        let (out, _, _) = world.client().call(&tell("lh-1", "hi")).unwrap();
+        assert_eq!(out, "told lh-1; it's working");
+        let (out, _, code) = world.client().call(&feed("h")).unwrap();
+        assert_eq!(code, 0, "{out}");
+        assert!(crate::land::claim(&world.paths.state, "lead-h", 12).is_err());
+        let second = world.client().call(&land(12, &pr)).unwrap_err();
+        assert!(
+            second.to_string().contains("a land of PR 12 already runs"),
+            "{second}"
+        );
+        world.client().call(&land(13, &pr)).unwrap();
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_land_refuses_a_short_sha_and_runs_only_in_a_lead_s_broker() {
+        let (world, _) = gating_world(&["true"]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let short = world.client().call(&land(12, &pr[..12])).unwrap_err();
+        let Err(direct) = run_here(&FakeHerdr::new(&[]), &world, None, &land(12, &pr)) else {
+            panic!("land ran outside a lead's broker");
+        };
+
+        assert!(
+            short
+                .to_string()
+                .contains("is not a full 40-digit commit sha"),
+            "{short}"
+        );
+        assert!(
+            direct.to_string().contains("land runs in a lead's broker"),
+            "{direct}"
+        );
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_waiting_land_doesn_t_hold_up_a_broker_restart() {
+        let (world, _) = gating_world(&["true"]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let old = world.serve_spawning(FakeHerdr::new(&[]), POLL, world.ledger(), waiting_forever);
+        world.client().call(&land(12, &pr)).unwrap();
+        let mut new = None;
+
+        restart_broker_with(
+            &world.paths,
+            "lead-h",
+            &lead_h_broker(),
+            Duration::from_secs(10),
+            &std::env::current_exe().unwrap(),
+            None,
+            &mut Kept::default(),
+            &mut || {
+                // Both brokers share this test's pid; a real stop names the old one alone.
+                write_replacing(&stop_file(&world.paths, "lead-h"), "0").unwrap();
+                new = Some(world.serve(FakeHerdr::new(&[])));
+                Ok(Started::Own(4242))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(old.join().unwrap().0.unwrap(), Served::Stopped);
+        world.retire("lead-h");
+        new.unwrap().join().unwrap().0.unwrap();
+    }
+
+    /// A green PR 12 from `feat/x` at `head`.
+    struct GreenPr {
+        head: String,
+        merged: Mutex<Vec<u64>>,
+    }
+
+    impl crate::land::Github for GreenPr {
+        fn view(&self, _: u64) -> Result<crate::land::View> {
+            use crate::land::{Check, CheckState, PrState, View};
+            Ok(View {
+                state: PrState::Open,
+                head: self.head.clone(),
+                head_branch: "feat/x".into(),
+                base: "main".into(),
+                conflicting: false,
+                checks: vec![Check {
+                    name: "check (windows-2025)".into(),
+                    state: CheckState::Passed,
+                }],
+            })
+        }
+
+        fn runs_pending(&self, _: &str) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn merge(&self, pr: u64, _: &str) -> Result<()> {
+            self.merged.lock().unwrap().push(pr);
+            Ok(())
+        }
+    }
+
+    /// Stands in for lead-h's broker, answering each request in turn with
+    /// the next of `replies`; the last answers every request after it.
+    fn answering(world: &World, replies: Vec<Reply>) -> (Lock, JoinHandle<()>) {
+        let held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        let requests = requests_dir(&world.paths, "lead-h");
+        let replies_at = replies_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies_at).unwrap();
+        let answering = std::thread::spawn(move || {
+            for (n, reply) in replies.iter().enumerate() {
+                let given_up = Instant::now() + Duration::from_secs(10);
+                let name = loop {
+                    let name = std::fs::read_dir(&requests)
+                        .unwrap()
+                        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                        .find(|n| n.ends_with(".json"));
+                    match name {
+                        Some(name) => break name,
+                        None if Instant::now() > given_up && n > 0 => return,
+                        None => std::thread::sleep(POLL),
+                    }
+                };
+                std::fs::remove_file(requests.join(&name)).unwrap();
+                let id = name.trim_end_matches(".json");
+                write_atomically(&replies_at, id, &serde_json::to_vec(reply).unwrap()).unwrap();
+            }
+        });
+        (held, answering)
+    }
+
+    /// Takes no time to sleep, so a waiter's polls run at once.
+    struct Instantly(Duration);
+
+    impl crate::watch::Clock for Instantly {
+        fn elapsed(&self) -> Duration {
+            self.0
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            self.0 += duration;
+        }
+
+        fn now(&self) -> SystemTime {
+            SystemTime::now()
+        }
+    }
+
+    #[test]
+    fn a_land_whose_gate_finds_the_gate_lane_busy_asks_again_and_lands() {
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let (_held, broker) = answering(
+            &world,
+            vec![
+                Reply::Busy(Lane::Gate.busy()),
+                Reply::Done {
+                    out: format!("gate {head} merged with origin/main {head}: pass"),
+                    err: String::new(),
+                    code: 0,
+                },
+                Reply::Done {
+                    out: String::new(),
+                    err: String::new(),
+                    code: 0,
+                },
+            ],
+        );
+        let github = GreenPr {
+            head: head.clone(),
+            merged: Mutex::new(vec![]),
+        };
+        let ledger = world.ledger();
+        let mailboxes = crate::report::FileMailboxes::in_state(world.paths.state_dir());
+        let created = ledger.entries().unwrap()["lead-h"].created.clone();
+        let mut lead_side = crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            created: &created,
+            herd: "h",
+        };
+
+        let ending = crate::land::land(
+            12,
+            &head,
+            &github,
+            &mut lead_side,
+            &mut Instantly(Duration::ZERO),
+        );
+
+        assert_eq!(
+            ending,
+            crate::land::Ending::Asked,
+            "a busy gate lane is asked again"
+        );
+        let (woken, _) = mailboxes.history(&crate::land::mailbox("lead-h")).unwrap();
+        assert_eq!(woken, vec![]);
+        broker.join().unwrap();
+    }
+
+    #[test]
+    fn a_land_s_gate_a_broker_refuses_or_fails_reads_as_unrun_not_failed() {
+        use crate::land::{Gated, Herd};
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let (_held, broker) = answering(
+            &world,
+            vec![
+                Reply::Refused("lead-h is retired, so its broker takes no new requests".into()),
+                Reply::Failed("fetch origin: Connection refused".into()),
+            ],
+        );
+        let ledger = world.ledger();
+        let mailboxes = crate::report::FileMailboxes::in_state(world.paths.state_dir());
+        let mut lead_side = crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            created: "",
+            herd: "h",
+        };
+
+        let refused = lead_side.gate(&head, "main").unwrap();
+        let failed = lead_side.gate(&head, "main").unwrap();
+
+        let unrun = |gated| match gated {
+            Gated::Unrun(why) => why,
+            Gated::Passed | Gated::Failed(_) => panic!("read as a gate that ran"),
+        };
+        assert_eq!(
+            unrun(refused),
+            "lead-h's broker refused gate: lead-h is retired, so its broker takes no new requests"
+        );
+        assert_eq!(unrun(failed), "fetch origin: Connection refused");
+        broker.join().unwrap();
+    }
+
+    #[test]
+    fn a_land_s_lead_side_retries_an_unreachable_broker_and_ends_with_its_lead() {
+        use crate::land::Herd;
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let ledger = world.ledger();
+        let mailboxes = crate::report::FileMailboxes::in_state(world.paths.state_dir());
+        let created = ledger.entries().unwrap()["lead-h"].created.clone();
+        let lead_side = |created| crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            created,
+            herd: "h",
+        };
+
+        let unreachable = lead_side(&created).gate(&head, "main");
+        let relaunched = lead_side("2020-01-01T00:00:00Z").retired();
+
+        assert!(
+            unreachable.is_err(),
+            "no broker runs, so the gate is asked again"
+        );
+        assert!(!lead_side(&created).retired());
+        assert!(
+            relaunched,
+            "a lead relaunched under its name ends the old land"
+        );
+    }
+
+    #[test]
+    fn a_land_gates_through_the_broker_s_gate_lane_and_with_merge_off_asks_the_human() {
+        use crate::authority::Gates;
+        let (world, _) = gating_world(&["true"]);
+        let mut worker = member("lh-1", Some("h"));
+        worker.branch = Some("feat/x".into());
+        world.add(worker);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let serving = world.serve(FakeHerdr::new(&[]));
+        let github = GreenPr {
+            head: head.clone(),
+            merged: Mutex::new(vec![]),
+        };
+        let ledger = world.ledger();
+        let mailboxes = crate::report::FileMailboxes::in_state(world.paths.state_dir());
+        let mut lead_side = crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            created: &ledger.entries().unwrap()["lead-h"].created,
+            herd: "h",
+        };
+
+        let ending = crate::land::land(
+            12,
+            &head,
+            &github,
+            &mut lead_side,
+            &mut crate::watch::RealClock::start(),
+        );
+
+        assert_eq!(ending, crate::land::Ending::Asked);
+        let (runs, _) = crate::gate_runs::FileGates::new(world.paths.state_dir()).read("h");
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.member.as_deref(), r.head.as_str(), r.base.as_str()))
+                .collect::<Vec<_>>(),
+            [(Some("lh-1"), head.as_str(), "origin/main")]
+        );
+        assert_eq!(github.merged.lock().unwrap().len(), 0);
+        let (history, _) = mailboxes.history("lead-h").unwrap();
+        let asked = history.iter().find_map(|e| match &e.body {
+            Body::Question { text } => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            asked.as_deref(),
+            Some(
+                format!(
+                    "PR 12 passed its checks and gate at {head}; merge it with: \
+                     gh pr merge 12 --squash --match-head-commit {head}"
+                )
+                .as_str()
+            )
+        );
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
     }
 
     #[test]

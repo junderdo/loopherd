@@ -480,6 +480,7 @@ fn gone_or_alive(body: &Body) -> bool {
         | Body::Moved {}
         | Body::Gone { .. } => true,
         Body::Note { .. }
+        | Body::Land { .. }
         | Body::Answered {}
         | Body::Usage { .. }
         | Body::SubagentStart(_)
