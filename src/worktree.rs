@@ -268,11 +268,7 @@ fn catch_up(repo: &Path, path: &Path, branch: &str, within: Duration) -> Result<
     if ours == theirs || !is_ancestor(repo, &ours, &theirs)? {
         return Ok(None);
     }
-    let merge = [
-        &no_hooks()?[..],
-        &["merge", "--quiet", "--ff-only", &theirs],
-    ]
-    .concat();
+    let merge = [&NO_HOOKS[..], &["merge", "--quiet", "--ff-only", &theirs]].concat();
     git_at(repo, path, &merge)?;
     Ok(None)
 }
@@ -1360,7 +1356,7 @@ impl Borrowed {
             // only they reach.
             .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(["-c", "core.fsmonitor=false"])
-            .args(no_hooks()?)
+            .args(NO_HOOKS)
             .args(NO_SUBMODULES);
         Ok(command)
     }
@@ -2189,52 +2185,14 @@ fn sparse_cone<'a>(
 }
 
 /// Turns off the hooks in the shared `.git`, which a lead can write.
-fn no_hooks() -> Result<[&'static str; 2]> {
-    Ok(["-c", hooks_path_off()?])
-}
+const NO_HOOKS: [&str; 2] = ["-c", HOOKS_PATH_OFF];
 
 #[cfg(unix)]
-fn hooks_path_off() -> Result<&'static str> {
-    Ok("core.hooksPath=/dev/null")
-}
+const HOOKS_PATH_OFF: &str = "core.hooksPath=/dev/null";
 
-/// Windows has no `/dev/null` for git to read as a folder, so hooks are
-/// looked for in an empty owner-only one under the temp dir instead.
+/// Unlike a folder, `NUL` is one git-lfs can't install its hooks into (D248).
 #[cfg(windows)]
-fn hooks_path_off() -> Result<&'static str> {
-    static OFF: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
-    let (dir, setting) = OFF.get_or_init(|| {
-        let dir = std::env::temp_dir().join("loopherd-no-hooks");
-        let setting = format!("core.hooksPath={}", dir.display());
-        (dir, setting)
-    });
-    check_no_hooks_dir(dir)?;
-    Ok(setting)
-}
-
-/// Makes `dir` this user's empty owner-only folder unless it already is one,
-/// on every call: a temp cleaner can remove it and someone else remake it.
-#[cfg(windows)]
-fn check_no_hooks_dir(dir: &Path) -> Result<()> {
-    if !crate::platform::is_private_dir_of_mine(dir).unwrap_or(false) {
-        crate::platform::create_private_dir(dir)
-            .with_context(|| format!("create {}", dir.display()))?;
-        if !crate::platform::is_private_dir_of_mine(dir)? {
-            bail!(
-                "{} isn't an owner-only folder of this user's, so others could put hooks in it; remove it",
-                dir.display()
-            );
-        }
-    }
-    let listed = std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?;
-    if listed.count() > 0 {
-        bail!(
-            "{} holds files, which git would run as hooks; empty it",
-            dir.display()
-        );
-    }
-    Ok(())
-}
+const HOOKS_PATH_OFF: &str = "core.hooksPath=NUL";
 
 /// Keeps git out of a member's submodules, whose config the member writes. A
 /// status still needs `--ignore-submodules=all`: `.gitmodules` can override
@@ -2252,7 +2210,7 @@ const NO_SUBMODULES: [&str; 6] = [
 /// branches origin lists; `None` when it names no commit there. Prunes no
 /// ref, so a branch gone from origin keeps its tracking ref.
 pub fn pushed_commit(repo: &Path, rev: &str) -> Result<Option<String>> {
-    let fetch = [&no_hooks()?[..], &["fetch", "--quiet", "origin"]].concat();
+    let fetch = [&NO_HOOKS[..], &["fetch", "--quiet", "origin"]].concat();
     remote_git_retrying_lost_race(repo, &fetch, remote_timeout()?)?;
     let Ok(sha) = git(
         repo,
@@ -2379,7 +2337,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
         let add = [
             "worktree", "add", "--quiet", "--detach", path_str, &base_sha,
         ];
-        git(repo, &[&no_hooks()?[..], &add].concat())?;
+        git(repo, &[&NO_HOOKS[..], &add].concat())?;
     } else if let Some(branch) = checked_out_branch(repo, &path)? {
         bail!(
             "refused: {} has branch {branch} checked out, so it isn't a gate's",
@@ -2388,7 +2346,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
     }
     // Gates run one at a time per lead, so a lock left here is a dead broker's.
     let _ = std::fs::remove_file(git_dir(&path)?.join("index.lock"));
-    let in_worktree = |args: &[&str]| git_at(repo, &path, &[&no_hooks()?[..], args].concat());
+    let in_worktree = |args: &[&str]| git_at(repo, &path, &[&NO_HOOKS[..], args].concat());
     in_worktree(&["reset", "--quiet", "--hard"])?;
     // Cleaned again after the checkout and the merge: a file the old
     // checkout ignored is untracked, not ignored, once the new one doesn't.
@@ -7472,11 +7430,29 @@ mod windows_tests {
     use super::*;
 
     #[test]
-    fn hooks_are_off_through_an_empty_folder() {
+    fn hooks_stay_off_after_git_lfs_installs_its_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         git(repo, &["init", "--quiet"]).unwrap();
-        std::fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("asset.bin"), "a large asset\n").unwrap();
+        git(repo, &["add", "."]).unwrap();
+        commit(repo, "asset");
+        let ran = repo.join("hook-ran");
+        std::fs::write(
+            repo.join(".git/hooks/pre-commit"),
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::remove_file(repo.join("asset.bin")).unwrap();
+
+        // The smudge is where git-lfs installs its hooks into core.hooksPath.
+        let smudge = ["checkout", "--quiet", "--", "asset.bin"];
+        git(repo, &[&NO_HOOKS[..], &smudge].concat()).unwrap();
         let commit = [
             "-c",
             "user.name=t",
@@ -7487,16 +7463,15 @@ mod windows_tests {
             "-qm",
             "x",
         ];
-        assert!(
-            git(repo, &commit).is_err(),
-            "the hook runs without no_hooks"
+        git(repo, &[&NO_HOOKS[..], &commit].concat()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(repo.join("asset.bin")).unwrap(),
+            "a large asset\n"
         );
-
-        git(repo, &[&no_hooks().unwrap()[..], &commit].concat()).unwrap();
-
-        let setting = no_hooks().unwrap()[1];
-        let folder = Path::new(setting.strip_prefix("core.hooksPath=").unwrap());
-        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+        assert!(!ran.exists(), "a hook ran with hooks off");
+        assert!(git(repo, &commit).is_err(), "the hook runs with hooks on");
+        assert!(ran.exists());
     }
 
     fn s(p: &Path) -> &str {
@@ -7720,40 +7695,5 @@ mod windows_tests {
             same_dir(Path::new(storage.trim()), &repo.join(".git/lfs")),
             "{storage}"
         );
-    }
-
-    #[test]
-    fn hooks_are_looked_for_in_an_owner_only_folder_of_this_users() {
-        let setting = hooks_path_off().unwrap();
-
-        let dir = Path::new(setting.strip_prefix("core.hooksPath=").unwrap());
-        assert!(crate::platform::is_private_dir_of_mine(dir).unwrap());
-        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_no_hooks_folder_swapped_for_one_others_can_reach_is_made_private_again() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("loopherd-no-hooks");
-        check_no_hooks_dir(&dir).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
-        std::fs::create_dir(&dir).unwrap();
-        assert!(!crate::platform::is_private_dir_of_mine(&dir).unwrap());
-
-        check_no_hooks_dir(&dir).unwrap();
-
-        assert!(crate::platform::is_private_dir_of_mine(&dir).unwrap());
-    }
-
-    #[test]
-    fn a_no_hooks_folder_holding_a_hook_is_refused_on_a_later_call() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("loopherd-no-hooks");
-        check_no_hooks_dir(&dir).unwrap();
-        std::fs::write(dir.join("post-checkout"), "#!/bin/sh\n").unwrap();
-
-        let err = check_no_hooks_dir(&dir).unwrap_err().to_string();
-
-        assert!(err.contains("holds files"), "{err}");
     }
 }

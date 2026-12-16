@@ -194,15 +194,6 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether `dir` is an owner-only folder owned by this user, or by
-/// Administrators as an elevated run of theirs leaves it.
-#[cfg(windows)]
-pub fn is_private_dir_of_mine(dir: &Path) -> io::Result<bool> {
-    let meta = std::fs::symlink_metadata(dir)?;
-    let mine = owned_by_me(dir, &meta)? || acl::owned_by_administrators(dir)?;
-    Ok(meta.is_dir() && mine && mode_of(dir)? & 0o077 == 0)
-}
-
 /// Whether this process's user owns `path`: its uid, or its owner SID on Windows.
 fn owned_by_me(path: &Path, meta: &std::fs::Metadata) -> io::Result<bool> {
     #[cfg(unix)]
