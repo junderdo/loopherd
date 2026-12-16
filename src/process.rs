@@ -1152,16 +1152,68 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn a_process_that_cant_be_opened_or_has_ended_reads_no_command_line() {
+    fn a_process_that_has_ended_reads_no_command_line() {
         let mut child = suspended_child(&["x"]);
         child.kill().unwrap();
         child.wait().unwrap();
 
-        assert_eq!(ProcFs.cmdline(0), None);
         assert_eq!(ProcFs.cmdline(child.id()), None);
-        for (pid, _) in os::listed() {
-            ProcFs.cmdline(pid);
-        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_refuses_access_reads_no_command_line() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS};
+        use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
+        use windows_sys::Win32::Security::{
+            ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, InitializeAcl,
+            PROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+
+        let mut child = suspended_child(&["x"]);
+        // An empty DACL grants no one anything; std's own handle keeps full access to kill it.
+        // SAFETY: ACL is plain data, valid all zeroes.
+        let mut empty: ACL = unsafe { std::mem::zeroed() };
+        // SAFETY: `empty` is an ACL-sized buffer for the call to initialize.
+        let ok = unsafe { InitializeAcl(&mut empty, size_of::<ACL>() as u32, ACL_REVISION) };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: the child's handle is open, and `empty` outlives the call.
+        let set = unsafe {
+            SetSecurityInfo(
+                child.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &empty,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(set, ERROR_SUCCESS);
+        // SAFETY: OpenProcess takes no pointers; a non-null handle is closed at once.
+        let refused = unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                child.id(),
+            );
+            if !handle.is_null() {
+                CloseHandle(handle);
+            }
+            handle.is_null().then(std::io::Error::last_os_error)
+        };
+
+        let read = ProcFs.cmdline(child.id());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let refused = refused.expect("the child's empty DACL refuses opening it");
+        assert_eq!(refused.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+        assert_eq!(read, None);
     }
 
     #[test]
