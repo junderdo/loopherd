@@ -662,6 +662,12 @@ pub(crate) mod tests {
             "`review-<round>-<axis>.md`",
             "hunt for safety gaps",
             "wait for its `finished` line, then `loopherd restart <name>`",
+            "never `loopherd spawn … --prompt-file`",
+            "severity (blocking, minor or nit), failure scenario and file:line",
+            "`<member> failed rate_limit`",
+            "`<herd> failing source",
+            "`<herd> recovered <what>`",
+            "`<herd> lead saturated waiting on lead: <n>, oldest <m>m`",
         ] {
             assert!(lead.contains(line), "the lead core misses {line:?}");
         }

@@ -1160,15 +1160,22 @@ own herd's workers. Its prompt file carries the project's facts.
 **Task life:**
 
 1. **Feed:** `loopherd feed <herd> --dry-run`, then `loopherd feed <herd>`
-   if it reads right.
+   if it reads right. Hand-spawn work outside the queue with `loopherd add
+   <herd> <template> <params…>`, never `loopherd spawn … --prompt-file`:
+   that records no herd, so your sandbox can't `retire --close` what it
+   spawns.
 2. **Watch:** keep `loopherd watch --timeout 3600` in the background (see
    Heartbeat).
 3. **On wake:** read the watch's lines and the member's reports; for a
    member that left none, `loopherd read <name>` shows its screen, not raw
-   `herdr agent read`.
+   `herdr agent read`. A `<member> failed  rate_limit` line is a turn that
+   ended on an API error: once that clears, `loopherd tell` the member to
+   carry on.
 4. **Verify** a `done` member's output with a read-only reviewer subagent
    (a groomer's `done` is relayed instead, see Running low)
-   against the task's acceptance criteria. Ask for it by role: the
+   against the task's acceptance criteria, each finding with severity
+   (blocking, minor or nit), failure scenario and file:line. Ask for it by
+   role: the
    `reviewer` agent type, else `loopherd-reviewer`, else a general-purpose
    subagent told to stay read-only. Give it no loopherd or mutating herdr
    commands, and a temp `XDG_STATE_HOME` and `LOOPHERD_CONFIG_DIR`. It
@@ -1523,7 +1530,15 @@ What differs from the shepherd:
   run the after-merge steps for it;
   or `<name> claimable` (feed would spawn `<name>`): feed; or `<member>
   interrupted` (a dead feed left its after_merge unnoted): feed, then do by
-  hand what its note says. Each wakes you
+  hand what its note says; or `<herd> failing  source "<command>": <stderr
+  line>` (also `failing  backlog …`, and `failing  <member> done …` for a
+  member's `done` or `merged` check): fix the cause, or tell the shepherd
+  with a `loopherd report --kind question`, since feeding stops until it
+  passes; `<herd> recovered  <what>` says it passes again. `<herd> lead
+  saturated  waiting on lead: <n>, oldest <m>m` means your members in
+  `done` or `in review` reached `[queue] max_waiting` (or, unset, every
+  slot-holding member waits on you): verify and close those out before
+  anything else; `<herd> lead no longer saturated` ends it. Each wakes you
   once, so a claimable task you don't feed then shows up again only in the
   heartbeat's dry run. On `<herd> drained` (your herd is paused and no
   worker is open), stop every background shell and Monitor you started,
