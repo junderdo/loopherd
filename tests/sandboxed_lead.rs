@@ -1,14 +1,18 @@
 //! Commands a lead's sandbox runs, where the state dir is read-only and the
 //! lead's Claude is out of sight of the parent-pid walk.
 
-#![cfg(unix)]
+#[allow(dead_code)]
+mod fakes;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
 /// A state dir whose ledger this process can't write, as inside a lead's sandbox.
+// Unix file modes; a read-only ledger on Windows would need an ACL.
+#[cfg(unix)]
 fn read_only_state(state: &Path) {
     let dir = state.join("loopherd");
     fs::create_dir_all(&dir).unwrap();
@@ -26,8 +30,9 @@ fn read_only_state(state: &Path) {
 }
 
 /// No herdr on PATH, so a command that got past its refusal fails on herdr instead.
+#[cfg(unix)]
 fn run(state: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_loopherd"))
+    without_console()
         .args(args)
         .env("XDG_STATE_HOME", state)
         .env("LOOPHERD_CONFIG_DIR", state.join("config"))
@@ -38,11 +43,27 @@ fn run(state: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// loopherd without a console on Windows, as Claude's Bash runs it, so a
+/// question can't wait on one.
+fn without_console() -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(env!("CARGO_BIN_EXE_loopherd"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x8;
+        command.creation_flags(DETACHED_PROCESS);
+    }
+    command
+}
+
 fn refused(out: &Output) -> String {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+// Unix file modes.
+#[cfg(unix)]
 #[test]
 fn commands_that_reach_herdr_refuse_a_run_that_cannot_write_the_ledger() {
     // Root writes past file modes, so the ledger can't be made read-only to it.
@@ -88,14 +109,7 @@ fn lead_s_state(state: &Path, socket: &Path, process: Option<serde_json::Value>)
 
 /// This test process, as the ledger records a live lead's Claude.
 fn alive() -> Option<serde_json::Value> {
-    let stat = fs::read_to_string("/proc/self/stat").unwrap();
-    let after_name = stat.rsplit_once(')').unwrap().1;
-    let start: u64 = after_name
-        .split_whitespace()
-        .nth(19)
-        .unwrap()
-        .parse()
-        .unwrap();
+    let start: u64 = fakes::own_start().parse().unwrap();
     Some(serde_json::json!({"pid": std::process::id(), "start": start}))
 }
 
@@ -104,6 +118,7 @@ fn dead() -> Option<serde_json::Value> {
     Some(serde_json::json!({"pid": std::process::id(), "start": 1}))
 }
 
+#[cfg(unix)]
 fn ledger_dir_shown(state: &Path) -> String {
     format!(
         "can't write the ledger (a lead's sandbox, or permissions on {})",
@@ -114,7 +129,7 @@ fn ledger_dir_shown(state: &Path) -> String {
 /// Runs `args` in lead-h's pane, found by its pane and socket alone, since
 /// the sandbox hides the lead's Claude from the parent-pid walk.
 fn run_in_lead_pane(state: &Path, socket: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_loopherd"))
+    without_console()
         .args(args)
         .env("XDG_STATE_HOME", state)
         .env("LOOPHERD_CONFIG_DIR", state.join("config"))
@@ -243,7 +258,11 @@ fn a_live_lead_s_pane_refuses_the_shepherd_s_and_human_s_commands_naming_why() {
     let socket = state.path().join("herdr.sock");
     lead_s_state(state.path(), &socket, alive());
 
-    for (args, why) in REFUSED_TO_LEADS {
+    // Native Windows refuses restart-wait before it asks who runs it.
+    let refusals = REFUSED_TO_LEADS
+        .iter()
+        .filter(|(args, _)| cfg!(unix) || args[0] != "restart-wait");
+    for (args, why) in refusals {
         let err = refused(&run_in_lead_pane(state.path(), &socket, args));
         assert!(
             err.contains(&format!(
@@ -255,6 +274,8 @@ fn a_live_lead_s_pane_refuses_the_shepherd_s_and_human_s_commands_naming_why() {
     assert!(!state.path().join("config").exists());
 }
 
+// Unix file modes.
+#[cfg(unix)]
 #[test]
 fn a_sandbox_whose_ledger_places_no_lead_in_its_pane_refuses_them_too() {
     if unsafe { libc::geteuid() } == 0 {
@@ -302,6 +323,8 @@ fn a_dead_lead_s_pane_runs_revive_lead_and_pause_for_the_human() {
     }
 }
 
+// Unix file modes.
+#[cfg(unix)]
 #[test]
 fn a_dead_lead_s_pane_that_cannot_write_the_ledger_names_the_ledger_not_a_running_lead() {
     if unsafe { libc::geteuid() } == 0 {
@@ -347,10 +370,14 @@ fn a_lead_s_pane_with_no_recorded_process_says_to_run_it_from_another_pane() {
 }
 
 /// A state dir whose ledger can't be checked for writing: its lock is a directory.
+#[cfg(unix)]
 fn unknowable_state(state: &Path) {
     fs::create_dir_all(state.join("loopherd/ledger.lock")).unwrap();
 }
 
+// Windows opens a directory for writing as Access denied, not EISDIR, so the
+// fixture reads as unwritable there rather than unknown.
+#[cfg(unix)]
 #[test]
 fn commands_that_never_touch_the_ledger_run_when_its_writability_is_unknown() {
     let state = tempfile::tempdir().unwrap();
@@ -437,6 +464,8 @@ fn revive_on_startup_turned_on_gets_past_the_refusal_in_a_lead_s_focused_pane() 
     assert!(!String::from_utf8_lossy(&out.stdout).contains("revive on startup is off"));
 }
 
+// Unix file modes.
+#[cfg(unix)]
 #[test]
 fn a_lead_s_own_revive_on_startup_is_refused_where_it_cannot_write_the_ledger() {
     if unsafe { libc::geteuid() } == 0 {
@@ -464,6 +493,8 @@ fn a_lead_s_own_revive_on_startup_is_refused_where_it_cannot_write_the_ledger() 
 
 /// Claude's Bash runs without a controlling terminal, so `/dev/tty` won't
 /// open there; plain setup must then name its flags rather than prompt.
+// setsid; on Windows, a run without a console is the same case, which `run` covers.
+#[cfg(unix)]
 #[test]
 fn setup_without_a_controlling_terminal_names_its_flags_instead_of_prompting() {
     use std::os::unix::process::CommandExt;
@@ -494,9 +525,11 @@ fn setup_without_a_controlling_terminal_names_its_flags_instead_of_prompting() {
     );
 }
 
+#[cfg(unix)]
 const BARE_INSTALL_HINT: &str =
     "if this runs inside a lead's sandbox, run `scripts/install` bare, as its own Bash call";
 
+#[cfg(unix)]
 fn install_hook(home: &Path, settings: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .args(["install-hook", "--settings"])
@@ -508,6 +541,8 @@ fn install_hook(home: &Path, settings: &Path) -> Output {
         .unwrap()
 }
 
+// Unix file modes.
+#[cfg(unix)]
 #[test]
 fn install_hook_that_cannot_write_the_skill_names_a_bare_scripts_install_and_leaves_the_settings() {
     if unsafe { libc::geteuid() } == 0 {
@@ -529,6 +564,8 @@ fn install_hook_that_cannot_write_the_skill_names_a_bare_scripts_install_and_lea
     assert_eq!(fs::read_to_string(&settings).unwrap(), "{}");
 }
 
+// Unix file modes.
+#[cfg(unix)]
 #[test]
 fn install_hook_that_cannot_write_the_settings_names_a_bare_scripts_install() {
     if unsafe { libc::geteuid() } == 0 {

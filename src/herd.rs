@@ -309,6 +309,9 @@ pub struct Paths {
     pub definitions_dir: PathBuf,
     /// The pauses' dir under `state`, which doctor's fix hint prints.
     pub paused: PathBuf,
+    /// Whether loopherd runs on native Windows, where Claude Code has no
+    /// sandbox (D248, D276); tests set it to act as Windows does.
+    pub native_windows: bool,
 }
 
 impl std::fmt::Debug for Paths {
@@ -358,6 +361,7 @@ impl Paths {
             home,
             paused: crate::pause::dir_in(&state),
             state,
+            native_windows: cfg!(windows),
         })
     }
 }
@@ -388,6 +392,7 @@ impl Paths {
             claude_json: state.join("claude.json"),
             state: state.to_path_buf(),
             paused: crate::pause::dir_in(state),
+            native_windows: cfg!(windows),
         }
     }
 
@@ -1269,6 +1274,16 @@ pub fn herds(
                     None => "paused no".into(),
                 };
                 lines.extend(describe(&herd, &parsed, &paused, defaults.as_ref()));
+                let installs = parsed.lead.as_ref().is_some_and(|lead| {
+                    lead.switches()
+                        .over(defaults.as_ref().unwrap_or(&SwitchValues::default()))
+                        .install
+                });
+                if paths.native_windows && installs {
+                    let (why, fix) =
+                        crate::sandbox::windows_install_refusal(&format!("lead-{herd}"), &herd);
+                    lines.push(format!("  warning: {why}; run {fix}"));
+                }
                 lines.extend(reading.warning(&herd).map(|w| format!("  {w}")));
                 valid.push(herd);
             }
@@ -4332,6 +4347,45 @@ args = ["--model", "opus"]
             "{report}"
         );
         assert_eq!(report.matches("switches:").count(), 1, "{report}");
+    }
+
+    #[test]
+    fn herds_on_windows_marks_a_lead_whose_install_is_on_wherever_it_is_set() {
+        let config = Config::with(&[
+            (
+                "own",
+                &format!("{LEAD_HERD}[lead]\nprompt = \"go\"\ninstall = true\n"),
+            ),
+            (
+                "off",
+                &format!("{LEAD_HERD}[lead]\nprompt = \"go\"\ninstall = false\n"),
+            ),
+            ("inherits", &format!("{LEAD_HERD}[lead]\nprompt = \"go\"\n")),
+        ]);
+        fs::write(
+            config.path().join("config.toml"),
+            "[lead_defaults]\ninstall = true\n",
+        )
+        .unwrap();
+        let paths = Paths {
+            native_windows: true,
+            ..config.paths()
+        };
+
+        let (report, _) = herds(&paths, &config.settings()).unwrap();
+        let (on_unix, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        let marked = |herd: &str| {
+            format!(
+                "  warning: lead-{herd} can't start on native Windows with install = true, \
+                 which runs a source install of loopherd that Windows doesn't have yet; run \
+                 loopherd herd set {herd} lead.install false"
+            )
+        };
+        assert!(report.contains(&marked("own")), "{report}");
+        assert!(report.contains(&marked("inherits")), "{report}");
+        assert!(!report.contains(&marked("off")), "{report}");
+        assert!(!on_unix.contains("native Windows"), "{on_unix}");
     }
 
     #[test]
