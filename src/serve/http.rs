@@ -1,6 +1,7 @@
 //! The HTTP/1.1 the authority speaks: a request head read byte by byte, so a WebSocket's first frame is never consumed, and JSON replies.
 
 use std::io::{self, Read, Write};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -21,9 +22,15 @@ impl Head {
     }
 }
 
-pub fn read_head(stream: &mut impl Read) -> io::Result<Head> {
+pub fn read_head(stream: &mut impl Read, deadline: Instant) -> io::Result<Head> {
     let mut raw = Vec::new();
     while !raw.ends_with(b"\r\n\r\n") {
+        if Instant::now() > deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request head too slow",
+            ));
+        }
         if raw.len() >= MAX_HEAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

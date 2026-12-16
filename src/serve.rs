@@ -9,12 +9,12 @@ mod socket;
 #[cfg(test)]
 mod tests;
 
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -28,6 +28,8 @@ pub use identity::hex;
 pub use journal::JournaledLog;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 pub struct Config {
     pub listen: Vec<SocketAddr>,
@@ -103,9 +105,10 @@ impl Drop for Running {
 
 /// An unspecified bind address can't be connected to on every platform; wake it through loopback.
 fn wake_address(bound: SocketAddr) -> SocketAddr {
-    match bound.ip().is_unspecified() {
-        true => (Ipv4Addr::LOCALHOST, bound.port()).into(),
-        false => bound,
+    match (bound.ip().is_unspecified(), bound) {
+        (false, _) => bound,
+        (true, SocketAddr::V4(_)) => (Ipv4Addr::LOCALHOST, bound.port()).into(),
+        (true, SocketAddr::V6(_)) => (Ipv6Addr::LOCALHOST, bound.port()).into(),
     }
 }
 
@@ -114,7 +117,13 @@ fn accept(listener: TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let Ok(tcp) = stream else { continue };
+        let tcp = match stream {
+            Ok(tcp) => tcp,
+            Err(_) => {
+                thread::sleep(ACCEPT_BACKOFF);
+                continue;
+            }
+        };
         let shared = shared.clone();
         thread::spawn(move || shared.connection(tcp));
     }
@@ -129,11 +138,12 @@ struct Shared {
 impl Shared {
     fn connection(&self, tcp: TcpStream) {
         let _ = tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        let _ = tcp.set_write_timeout(Some(WRITE_TIMEOUT));
         let Ok(conn) = ServerConnection::new(self.tls.clone()) else {
             return;
         };
         let mut stream = StreamOwned::new(conn, tcp);
-        let Ok(head) = http::read_head(&mut stream) else {
+        let Ok(head) = http::read_head(&mut stream, Instant::now() + HANDSHAKE_TIMEOUT) else {
             return;
         };
         match self.dispatch(&mut stream, &head) {

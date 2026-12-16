@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::{ServerConnection, StreamOwned};
 use serde_json::{Value, json};
@@ -16,6 +16,9 @@ pub type Socket = WebSocket<StreamOwned<ServerConnection, TcpStream>>;
 
 /// How long a read waits before the session polls the log for new events.
 const POLL: Duration = Duration::from_millis(20);
+/// How often an idle socket is pinged, and how long one may stay silent before it is dropped.
+const PING_EVERY: Duration = Duration::from_secs(30);
+const SILENCE: Duration = Duration::from_secs(90);
 
 pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog) {
     let _ = socket.get_ref().get_ref().set_read_timeout(Some(POLL));
@@ -25,6 +28,8 @@ pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog) {
         log,
         follow: None,
         opened: false,
+        heard: Instant::now(),
+        pinged: Instant::now(),
     };
     let end = session.run();
     if let Some(code) = end {
@@ -49,32 +54,44 @@ struct Session<'a> {
     /// The cursor the client has been sent through, once it has taken a snapshot or follow.
     follow: Option<u64>,
     opened: bool,
+    heard: Instant,
+    pinged: Instant,
 }
 
 impl Session<'_> {
     fn run(&mut self) -> End {
         loop {
-            match self.socket.read() {
-                Ok(Message::Text(text)) => {
-                    if let Some(end) = self.message(text.as_str()) {
-                        return end;
-                    }
-                }
-                Ok(Message::Binary(_)) => {
-                    if let Some(end) = self.bad_message("send JSON text frames") {
-                        return end;
-                    }
-                }
-                Ok(Message::Close(_)) | Err(Error::ConnectionClosed | Error::AlreadyClosed) => {
+            if self.heard.elapsed() > SILENCE {
+                return None;
+            }
+            if self.pinged.elapsed() > PING_EVERY {
+                self.pinged = Instant::now();
+                if self.socket.send(Message::Ping(Default::default())).is_err() {
                     return None;
                 }
-                Ok(_) => {}
+            }
+            match self.socket.read() {
+                Ok(message) => {
+                    self.heard = Instant::now();
+                    if let Some(end) = self.received(message) {
+                        return end;
+                    }
+                }
                 Err(Error::Io(e)) if is_timeout(&e) => {}
                 Err(_) => return None,
             }
             if let Some(end) = self.poll() {
                 return end;
             }
+        }
+    }
+
+    fn received(&mut self, message: Message) -> Flow {
+        match message {
+            Message::Text(text) => self.message(text.as_str()),
+            Message::Binary(_) => self.bad_message("send JSON text frames"),
+            Message::Close(_) => Some(None),
+            _ => None,
         }
     }
 

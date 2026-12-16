@@ -176,3 +176,41 @@ fn the_certificate_and_key_are_kept_and_owner_only() {
         0o600
     );
 }
+
+#[test]
+fn a_herd_name_no_file_can_hold_is_refused_and_the_journal_keeps_writing() {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    let nul = "bad\0name";
+    assert_eq!(
+        log.append(nul, "w1", json!(1)),
+        Err(LogError::BadHerdName(nul.into()))
+    );
+    assert_eq!(log.herds().unwrap(), Vec::<String>::new());
+    assert_eq!(log.append("alpha", "a1", json!(2)), Ok(Appended::New(1)));
+}
+
+#[test]
+fn a_second_authority_on_the_same_dir_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let _first = JournaledLog::open(dir.path(), bodies).unwrap();
+    let second = JournaledLog::open(dir.path(), bodies);
+    assert!(second.is_err());
+}
+
+#[test]
+fn a_last_line_cut_short_by_a_crash_is_dropped_on_restart() {
+    let dir = TempDir::new().unwrap();
+    {
+        let log = JournaledLog::open(dir.path(), bodies).unwrap();
+        log.append("alpha", "a1", json!(1)).unwrap();
+        log.append("alpha", "a2", json!(2)).unwrap();
+    }
+    let journal = dir.path().join("alpha.jsonl");
+    let mut text = std::fs::read_to_string(&journal).unwrap();
+    text.push_str(r#"{"write_id":"a3","bo"#);
+    std::fs::write(&journal, text).unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(log.snapshot("alpha").unwrap().cursor, 2);
+    assert_eq!(log.append("alpha", "a3", json!(3)), Ok(Appended::New(3)));
+}

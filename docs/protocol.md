@@ -221,6 +221,9 @@ Clients act on `code` and these fields, never on `message`.
 | `bad_pairing_code` | 403 | | Pairing code wrong, used or expired |
 | `device_exists` | 409 | | Pairing with a device name already in use |
 | `bad_herd_name` | 400 | | The path's herd isn't a herd name |
+| `not_found` | 404 | | No such path |
+| `method_not_allowed` | 405 | | A method other than `GET` |
+| `bad_message` | 426 | | A log path requested without a WebSocket upgrade |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
 | `cursor_compacted` | | frame, then close `4410` | `follow` cursor below the log's compaction; carries `cursor` and `compacted` |
