@@ -608,7 +608,11 @@ fn plain_file(path: &Path, options: &mut OpenOptions, create: Create) -> std::io
         options,
         windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
     );
-    let file = open_with_mode(options, path, MARK_MODE, create)?;
+    let file = match open_with_mode(options, path, MARK_MODE, create) {
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(not_plain()),
+        file => file?,
+    };
     if !file.metadata()?.is_file() || links(&file)? != 1 {
         return Err(not_plain());
     }
@@ -626,7 +630,31 @@ fn links(file: &fs::File) -> std::io::Result<u64> {
 }
 
 fn not_plain() -> std::io::Error {
-    std::io::Error::other("isn't a plain file")
+    std::io::Error::other(NotPlain)
+}
+
+#[derive(Debug)]
+struct NotPlain;
+
+impl std::fmt::Display for NotPlain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("isn't a plain file")
+    }
+}
+
+impl std::error::Error for NotPlain {}
+
+/// How to fix a mailbox file at `path` that `e` couldn't read. A planted
+/// link, FIFO, hard link or directory is readable already, so it has to go.
+pub fn unreadable_fix(path: impl std::fmt::Display, e: &anyhow::Error) -> String {
+    let not_plain = (e.chain())
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>()?.get_ref())
+        .any(|inner| inner.is::<NotPlain>());
+    if not_plain {
+        format!("remove or replace {path} with a plain file")
+    } else {
+        format!("make {path} readable")
+    }
 }
 
 #[cfg(windows)]

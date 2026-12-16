@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::herd_view::{Member, View};
 use crate::herdr::{AgentStatus, Herdr};
 use crate::pane_event::{block_reason, retracted};
-use crate::report::{Body, Entry, MailboxFile, Mailboxes, Unreadable, local};
+use crate::report::{Body, Entry, MailboxFile, Mailboxes, Unreadable, local, unreadable_fix};
 
 #[derive(Debug, Default)]
 pub struct Mail {
@@ -193,9 +193,9 @@ pub enum Why {
 pub use crate::github::Pr;
 
 fn unreadable(name: &str, path: &Path, e: &anyhow::Error) -> String {
-    let path = path.display();
+    let (path, fix) = (path.display(), unreadable_fix(path.display(), e));
     format!(
-        "warning: {name}: unreadable {path}: {}; fix: make {path} readable",
+        "warning: {name}: unreadable {path}: {}; fix: {fix}",
         e.root_cause()
     )
 }
