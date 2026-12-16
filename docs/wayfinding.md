@@ -312,7 +312,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D303](decisions/D303.md) | A member's workspace is found by its recorded ID, not its label, in retire, feed's reap, release, herd remove and revive, so a workspace herdr relabelled still closes or resumes the member's tab; an entry with no ID falls back to its label. |
 | [D304](decisions/D304.md) | From LH-1192, building out D296. `land` wakes the lead on a workflow run that failed without starting a job (`failure`, `startup_failure`, `timed_out`, `action_required`; not `cancelled`), gates a fork's PR whatever its branch name, keeps refusing a second land of a PR but says to land the new head once the old land reports, and calls a gate that erred or was given up after starting interrupted. |
 | [D305](decisions/D305.md) | Amends D276: on Windows the broker and the `restart --self` waiter start with `CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP` instead of `DETACHED_PROCESS`, so the herdr, git, gh and Git Bash they run inherit a hidden console and open no window. |
-| [D306](decisions/D306.md) | Amends D193: a reader takes each read of a broker's lock record in one `read` call into a 64 KiB buffer, as `read_to_string`'s 32-byte first read of a file it saw empty let a clear cut a first record short, which doctor read as a broker naming no build (LH-1085). |
+| [D306](decisions/D306.md) | Amends D193: a reader takes each read of a broker's lock record in one `read` call into a 64 KiB buffer, as `read_to_string`'s 32-byte first read of a file it saw empty let a clear cut a first record short, which doctor read as a broker naming no build; a record still empty past doctor's grace is reported as unrecorded, not as a broker from before builds were recorded (LH-1085). |
 
 ## Emerging model
 
