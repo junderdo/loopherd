@@ -812,10 +812,10 @@ impl Detached {
     }
 }
 
-/// Starts `command`'s program, arguments and environment without a console
-/// or stdio, in a process group of its own and out of this process's job
-/// where the job lets it break away, as a broker starts. `inherited` is the
-/// one handle it inherits, under the same value.
+/// Starts `command`'s program, arguments and environment without stdio, on a
+/// console no window shows, in a process group of its own and out of this
+/// process's job where the job lets it break away, as a broker starts.
+/// `inherited` is the one handle it inherits, under the same value.
 #[cfg(windows)]
 pub fn spawn_detached_inheriting(
     command: &std::process::Command,
@@ -826,8 +826,8 @@ pub fn spawn_detached_inheriting(
         CloseHandle, ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, SetHandleInformation,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT,
-        CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
         EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
         LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
         STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
@@ -881,7 +881,7 @@ pub fn spawn_detached_inheriting(
     if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let detached = DETACHED_PROCESS
+    let detached = CREATE_NO_WINDOW
         | CREATE_NEW_PROCESS_GROUP
         | CREATE_UNICODE_ENVIRONMENT
         | EXTENDED_STARTUPINFO_PRESENT;
@@ -1110,6 +1110,21 @@ pub fn suspended_child(args: &[&str]) -> std::process::Child {
         .creation_flags(CREATE_SUSPENDED)
         .spawn()
         .unwrap()
+}
+
+/// Whether this process is alone on a console, which its children inherit,
+/// and no window shows that console.
+#[cfg(all(test, windows))]
+pub fn alone_on_a_hidden_console() -> bool {
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    let mut pids = [0u32; 1];
+    // SAFETY: `pids` holds the one entry the call is told it holds; a
+    // longer list only makes it return the count.
+    let alone = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 1) } == 1;
+    // SAFETY: neither call takes a pointer, and a null window is never visible.
+    let shown = unsafe { IsWindowVisible(GetConsoleWindow()) } != 0;
+    alone && !shown
 }
 
 #[cfg(test)]
@@ -1883,5 +1898,45 @@ mod tests {
         assert!(live(&p, at(30, 301)).is_none());
         assert!(live(&p, at(31, 300)).is_none());
         assert!(live(&p, None).is_none());
+    }
+
+    #[cfg(windows)]
+    const CONSOLE_REPORT: &str = "LOOPHERD_TEST_CONSOLE_REPORT";
+
+    #[test]
+    #[cfg(windows)]
+    fn a_detached_start_inheriting_a_handle_runs_alone_on_a_console_no_window_shows() {
+        use std::os::windows::io::AsHandle;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report");
+        let handed = std::fs::File::create(dir.path().join("handed")).unwrap();
+        let mut inner = std::process::Command::new(std::env::current_exe().unwrap());
+        inner
+            .args(["--exact", "process::tests::console_of_a_detached_start"])
+            .env(CONSOLE_REPORT, &report);
+
+        let child = spawn_detached_inheriting(&inner, handed.as_handle()).unwrap();
+
+        let given_up = Instant::now() + Duration::from_secs(30);
+        while child.running() {
+            assert!(Instant::now() < given_up, "the child never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&report).unwrap(),
+            "alone on a hidden console true"
+        );
+    }
+
+    /// Run by the test above; elsewhere it has nothing to check.
+    #[test]
+    #[cfg(windows)]
+    fn console_of_a_detached_start() {
+        let Some(report) = std::env::var_os(CONSOLE_REPORT) else {
+            return;
+        };
+        let hidden = alone_on_a_hidden_console();
+        std::fs::write(report, format!("alone on a hidden console {hidden}")).unwrap();
     }
 }
