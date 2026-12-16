@@ -1855,7 +1855,7 @@ fn run_pr(authority: &dyn Authority, url: Option<String>, popup: bool) -> Result
 /// Starts the opener without waiting: a browser it launches would hold this
 /// action's output pipes, and herdr its log entry, open until it quits.
 fn open_in_browser(url: &str) -> Result<()> {
-    let (opener, args) = browser_opener(std::env::consts::OS, url);
+    let (opener, args) = browser_opener(std::env::consts::OS, url)?;
     std::process::Command::new(opener)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -1866,14 +1866,22 @@ fn open_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// On Windows the URL goes to rundll32, not through `cmd /c start`, where an
-/// `&` in it would end the command.
-fn browser_opener<'a>(os: &str, url: &'a str) -> (&'static str, Vec<&'a str>) {
-    match os {
+/// Refuses anything but http(s): every opener also launches local files and
+/// programs. On Windows the URL goes to rundll32, not through `cmd /c start`,
+/// where an `&` in it would end the command.
+fn browser_opener<'a>(os: &str, url: &'a str) -> Result<(&'static str, Vec<&'a str>)> {
+    let web = ["http://", "https://"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
+    if !web {
+        bail!("won't open {url}: only http(s) links open in the browser");
+    }
+    Ok(match os {
         "macos" => ("open", vec![url]),
         "windows" => ("rundll32", vec!["url.dll,FileProtocolHandler", url]),
         _ => ("xdg-open", vec![url]),
-    }
+    })
 }
 
 fn run_prompt(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Result<i32> {
@@ -3806,8 +3814,32 @@ mod tests {
             ("windows", "rundll32", &["url.dll,FileProtocolHandler", url]),
         ];
         for (os, program, args) in cases {
-            let (got_program, got_args) = browser_opener(os, url);
+            let (got_program, got_args) = browser_opener(os, url).unwrap();
             assert_eq!((got_program, got_args.as_slice()), (program, args), "{os}");
+        }
+    }
+
+    #[test]
+    fn no_os_opens_a_link_that_is_not_http_or_https() {
+        let refused = [
+            "file:///C:/Users/me/setup.exe",
+            r"C:\Users\me\setup.exe",
+            "/usr/bin/xterm",
+            "javascript:alert(1)",
+        ];
+        for os in ["macos", "linux", "windows"] {
+            for url in refused {
+                let err = browser_opener(os, url).unwrap_err();
+                assert!(format!("{err:#}").contains(url), "{os}: {err:#}");
+            }
+            assert!(
+                browser_opener(os, "http://example.com/pull/1").is_ok(),
+                "{os}"
+            );
+            assert!(
+                browser_opener(os, "HTTPS://github.com/o/r/pull/7").is_ok(),
+                "{os}"
+            );
         }
     }
 
