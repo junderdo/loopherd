@@ -2147,7 +2147,8 @@ pub fn check_running(
              [lead] mcp_servers; {resume}"
         ));
     }
-    // Only install = true, which Windows refuses, changes these settings, so they can't go stale there.
+    // Only install = true, which Windows refuses, changes a herd's switches there; settings an
+    // older loopherd wrote go unreported.
     if paths.native_windows {
         if !launched_with_settings(paths, name, claude_args) {
             warnings.push(format!(
@@ -2221,10 +2222,19 @@ pub fn check_running(
     }
     warnings.extend(loosened.iter().map(|line| loosened_warning(name, line)));
     let switched = on_disk.as_ref().map(|s| switch_settings(s, paths));
-    if switched != Some(switch_settings(&current, paths)) {
+    let current = switch_settings(&current, paths);
+    if switched.as_ref() != Some(&current) {
+        let cause = match switched.map(|s| without_routine_allows(&s))
+            == Some(without_routine_allows(&current))
+        {
+            true => format!(
+                "{name}'s settings were written by an older loopherd, without the allows its \
+                 routine loopherd commands now get"
+            ),
+            false => format!("{name}'s sandbox was set before herd {herd}'s current switches"),
+        };
         warnings.push(format!(
-            "{name}'s sandbox was set before herd {herd}'s current switches, \
-             which reach it only when its Claude starts again; {resume}"
+            "{cause}, which reach it only when its Claude starts again; {resume}"
         ));
     }
     Ok(Running::Sandboxed(warnings))
@@ -2381,6 +2391,14 @@ pub fn this_machine(paths: &Paths) -> crate::credentials::Machine<'_> {
     }
 }
 
+/// The loopherd commands a lead runs routinely, allowed in its settings so auto mode
+/// doesn't deny them (D274). `watch` is allowed beside them as an excluded command.
+/// tool-hook's denies (D17) still outrank these for the human's forms.
+pub(crate) const LEAD_ROUTINE_COMMANDS: [&str; 16] = [
+    "herds", "feed", "add", "tell", "report", "reports", "status", "read", "retire", "revive",
+    "restart", "release", "gate", "handoff", "herd get", "--skill",
+];
+
 fn settings_on(
     paths: &Paths,
     name: &str,
@@ -2484,6 +2502,7 @@ fn settings_on(
     sandbox["excludedCommands"] = json!(excluded);
     let mut allow = vec!["WebFetch(domain:*)".to_string()];
     allow.extend(excluded.iter().map(|command| format!("Bash({command})")));
+    allow.extend(routine_allows());
     if herd::merge_guard(paths, herd)? == Some(MergeGuard::Credentials) {
         if switches.install {
             return Err(credentials_refusal(
@@ -2644,6 +2663,31 @@ pub fn entries_but(dir: &Path, skip: &str) -> Result<Vec<(PathBuf, bool)>> {
     }
     found.sort();
     Ok(found)
+}
+
+fn routine_allows() -> Vec<String> {
+    LEAD_ROUTINE_COMMANDS
+        .iter()
+        .flat_map(|command| {
+            [
+                format!("Bash(loopherd {command})"),
+                format!("Bash(loopherd {command} *)"),
+            ]
+        })
+        .collect()
+}
+
+fn without_routine_allows(settings: &Value) -> Value {
+    let routine = routine_allows();
+    let mut settings = settings.clone();
+    if let Some(allow) = settings["permissions"]["allow"].as_array_mut() {
+        allow.retain(|rule| {
+            !rule
+                .as_str()
+                .is_some_and(|rule| routine.iter().any(|r| r == rule))
+        });
+    }
+    settings
 }
 
 /// `settings` without the denies naming paths in `<state>/broker/` and

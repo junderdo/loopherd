@@ -2180,6 +2180,37 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_started_by_an_older_loopherd_without_its_routine_allows_is_told_so_on_restart() {
+        let w = World::new();
+        w.handed_off();
+        w.prepared();
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(w.settings()).unwrap()).unwrap();
+        settings["permissions"]["allow"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| !rule.as_str().unwrap().starts_with("Bash(loopherd feed"));
+        fs::write(w.settings(), settings.to_string()).unwrap();
+
+        let (result, _) = w.restart_as(false, true, None, &as_lead);
+
+        assert!(
+            result.as_ref().unwrap().ends_with(
+                "\nwarning: lh-1's settings were written by an older loopherd, without the \
+                 allows its routine loopherd commands now get, which reach it only when its \
+                 Claude starts again; quit its Claude and run loopherd revive --name lh-1"
+            ),
+            "{result:?}"
+        );
+        assert!(
+            !fs::read_to_string(w.settings())
+                .unwrap()
+                .contains("loopherd feed"),
+            "restart checks the running lead's settings and doesn't rewrite them"
+        );
+    }
+
+    #[test]
     fn a_lead_s_writable_state_dirs_exist_when_it_is_cleared() {
         let mut w = World::new();
         w.handed_off();
