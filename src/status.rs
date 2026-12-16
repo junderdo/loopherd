@@ -2426,7 +2426,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     fn shows_the_branch_a_members_clone_has_checked_out() {
         let root = tempfile::tempdir().unwrap();
         let repo = crate::worktree::testing::repo_with_origin(root.path());
-        let clone = crate::worktree::ensure_worktree(&repo, "feat/x").unwrap();
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
         let mut e = entry("a", None, "x");
         e.repo = repo;
         e.worktree = Some(clone);

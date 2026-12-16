@@ -336,7 +336,7 @@ mod tests {
 
         /// A retired `name` whose worktree is on its own `branch`.
         fn retired_on(&mut self, name: &str, branch: &str) -> PathBuf {
-            let wt = ensure_worktree(&self.repo, branch).unwrap();
+            let wt = ensure_worktree(&self.repo, branch, None).unwrap();
             self.retired_in(name, branch, wt)
         }
 
@@ -422,7 +422,7 @@ mod tests {
         let wt = s.root.path().join("elsewhere").join(name);
         let path = wt.to_str().unwrap();
         git_in(&s.repo, &["worktree", "add", "--quiet", "-b", branch, path]);
-        assert_eq!(ensure_worktree(&s.repo, branch).unwrap(), wt);
+        assert_eq!(ensure_worktree(&s.repo, branch, None).unwrap(), wt);
         let mut r = record(name, s.repo.clone(), true);
         r.worktree = Some(wt.clone());
         r.branch = Some(branch.into());

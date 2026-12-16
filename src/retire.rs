@@ -4547,7 +4547,7 @@ mod windows_tests {
         let root = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let repo = crate::worktree::testing::repo_with_origin(root.path());
-        let clone = crate::worktree::ensure_worktree(&repo, "feat/held").unwrap();
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/held", None).unwrap();
         let (herdr, mut ledger, pane) = retired_in_a_busy_pane(&repo, Some((&clone, "feat/held")));
         let mut shell = std::process::Command::new("cmd")
             .args(["/c", "ping -n 60 127.0.0.1 >NUL"])
