@@ -54,9 +54,10 @@ case "$1 $2" in
   "issue view") fixture=issue.json ;;
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
-# gh's own --jq writes LF; a Windows jq writes CRLF.
-out=$(jq -r "$filter" < "$dir/$fixture") || exit
-[ -z "$out" ] || printf '%s\n' "$out" | tr -d '\r'
+# gh's own --jq writes LF; a Windows jq writes CRLF. sh has no pipefail, so
+# jq's status goes through a file.
+{ jq -r "$filter" < "$dir/$fixture"; echo $? > "$dir/jq-status.$$"; } | tr -d '\r'
+status=$(cat "$dir/jq-status.$$"); rm -f "$dir/jq-status.$$"; exit "$status"
 "#;
 
 struct Fixture {
@@ -7777,6 +7778,26 @@ impl Fixture {
         assert_ok(&out);
         text(&out.stdout)
     }
+}
+
+#[test]
+fn the_fake_gh_prints_blank_and_newline_ended_jq_results_as_jq_does_and_fails_with_it() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.gh_json("issues.json", r#"[{"body": "line\n\n"}, {"body": ""}]"#);
+    // As loopherd runs gh: Git Bash crashed running the Windows fake as a lone `bash -c` command.
+    let gh = |filter: &str| {
+        Command::new("gh")
+            .args(["issue", "list", "--jq", filter])
+            .env("PATH", fakes::path_before([fixture.gh_dir()]))
+            .output()
+            .unwrap()
+    };
+
+    let out = gh(".[].body");
+    assert_ok(&out);
+    assert_eq!(text(&out.stdout), "line\n\n\n\n");
+
+    assert!(!gh(".[] | error").status.success());
 }
 
 #[test]
