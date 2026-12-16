@@ -148,8 +148,9 @@ pub fn serve(
     }
 }
 
-/// Each worker's local and origin branch heads, by its record's repo: a gated
-/// commit is one of them. Detached or unknown branches have none.
+/// Each worker's local and origin branch heads, read in its record's repo and
+/// in its worktree, as a clone keeps refs of its own: a gated commit is one
+/// of them. Detached or unknown branches have none.
 fn branch_heads(ledger: &dyn Ledger) -> impl Fn(&Member) -> Vec<String> + '_ {
     let repos = std::cell::OnceCell::new();
     move |member| {
@@ -161,21 +162,26 @@ fn branch_heads(ledger: &dyn Ledger) -> impl Fn(&Member) -> Vec<String> + '_ {
                 .map(|(name, record)| (name, record.repo))
                 .collect()
         });
-        let (Some(repo), Some(branch)) = (repos.get(&member.name), member.branch.as_deref()) else {
+        let Some(branch) = member.branch.as_deref().filter(|b| *b != "detached") else {
             return vec![];
         };
-        if branch == "detached" {
-            return vec![];
-        }
         let refs = [
             format!("refs/heads/{branch}"),
             format!("refs/remotes/origin/{branch}"),
         ];
         let mut args = vec!["for-each-ref", "--format=%(objectname)"];
         args.extend(refs.iter().map(String::as_str));
-        crate::worktree::git(repo, &args)
-            .map(|out| out.lines().map(str::to_string).collect())
-            .unwrap_or_default()
+        let worktree = member.worktree_path.as_ref().filter(|dir| dir.is_dir());
+        let mut heads: Vec<String> = repos
+            .get(&member.name)
+            .into_iter()
+            .chain(worktree)
+            .filter_map(|dir| crate::worktree::git(dir, &args).ok())
+            .flat_map(|out| out.lines().map(str::to_string).collect::<Vec<_>>())
+            .collect();
+        heads.sort();
+        heads.dedup();
+        heads
     }
 }
 
@@ -1469,6 +1475,31 @@ mod tests {
     use crate::ledger::{AgentRecord, MemLedger};
     use crate::report::{self, Body, Entry};
     use std::time::SystemTime;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_clone_workers_heads_include_its_unpushed_commit_and_the_main_checkouts() {
+        use crate::worktree::testing::{commit, git_in, head, repo_with_origin};
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        commit(&clone, "unpushed");
+        git_in(&repo, &["checkout", "-B", "feat/x"]);
+        commit(&repo, "only in the main checkout");
+        let record = AgentRecord {
+            repo: repo.clone(),
+            worktree: Some(clone.clone()),
+            branch: Some("feat/x".into()),
+            ..entry("w", None)
+        };
+        let member = crate::herd_view::member(&record, None, |r| r.branch.clone());
+        let ledger = MemLedger([("w".to_string(), record)].into(), vec![]);
+
+        let heads = branch_heads(&ledger)(&member);
+
+        assert!(heads.contains(&head(&clone)), "{heads:?}");
+        assert!(heads.contains(&head(&repo)), "{heads:?}");
+    }
 
     fn entry(name: &str, herd: Option<&str>) -> AgentRecord {
         AgentRecord {
