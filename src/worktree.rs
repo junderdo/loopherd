@@ -968,6 +968,34 @@ fn remote_branch_head(repo: &Path, branch: &str, within: Duration) -> Result<Opt
     ))
 }
 
+/// Whether `commit` is on a branch origin has now, as last fetched. Asks
+/// origin, since a fetch never prunes a deleted branch's tracking ref.
+fn on_an_origin_branch(repo: &Path, commit: &str) -> Result<bool> {
+    if !has_commit(repo, commit) {
+        return Ok(false);
+    }
+    let containing = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname:lstrip=3)",
+            "--contains",
+            commit,
+            "refs/remotes/origin",
+        ],
+    )?;
+    let listed = remote_git(repo, &["ls-remote", "--heads", "origin"])?;
+    let on_origin: BTreeSet<(&str, &str)> = listed
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter_map(|(sha, name)| Some((sha, name.strip_prefix("refs/heads/")?)))
+        .collect();
+    Ok(containing
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .any(|tracked| on_origin.contains(&tracked)))
+}
+
 /// Why `branch` at `head` isn't merged into origin's default branch, by merge or
 /// squash, if it isn't.
 fn unmerged(repo: &Path, branch: &str, head: &str) -> Result<Option<String>> {
@@ -1374,15 +1402,16 @@ impl Borrowed {
         Ok(unclean_in(&status))
     }
 
-    /// Why the clone holds a branch, the checked-out one first, whose changes
-    /// aren't all on origin's default branch; removing the clone would lose them.
+    /// Why the clone holds a branch, the checked-out one first, or a detached
+    /// HEAD on no branch origin has, whose changes aren't all on origin's
+    /// default branch; removing the clone would lose them.
     fn unmerged(&self, repo: &Path) -> Result<Option<String>> {
         let mut branches = self.branch_heads()?;
         branches.sort_by_key(|(name, _)| Some(name) != self.branch.as_ref());
-        if self.branch.is_none() {
+        fetch(repo)?;
+        if self.branch.is_none() && !on_an_origin_branch(repo, &self.head)? {
             branches.push(("its detached HEAD".into(), self.head.clone()));
         }
-        fetch(repo)?;
         let base = default_branch(repo)?;
         for (branch, head) in branches {
             // The main checkout has every commit still on origin once fetched;
@@ -1908,7 +1937,7 @@ fn detached_clone(repo: &Path, slug: &str, reuse: Reuse) -> Result<PathBuf> {
 }
 
 /// Detaches `clone` at `sha`, `base`'s head, unless it has tracked changes,
-/// commits not on `base`, or an untracked file where `sha` tracks one.
+/// a HEAD on no branch origin has, or an untracked file where `sha` tracks one.
 fn move_detached_clone(
     repo: &Path,
     clone: &Borrowed,
@@ -1917,9 +1946,11 @@ fn move_detached_clone(
     sha: &str,
 ) -> Result<()> {
     let path = clone.clone.display();
-    let on_base = clone.head == sha
-        || (has_commit(repo, &clone.head) && is_ancestor(repo, &clone.head, sha)?);
-    if !clean || !on_base {
+    let on_origin = clone.head == sha
+        || (has_commit(repo, &clone.head) && is_ancestor(repo, &clone.head, sha)?)
+        // A PR reviewer's clone, left at the PR's head.
+        || on_an_origin_branch(repo, &clone.head)?;
+    if !clean || !on_origin {
         bail!(
             "{path} has commits or changes not on {base}; save or drop them, \
              or remove the clone, so it can start at {base}"
@@ -4583,6 +4614,56 @@ mod tests {
             assert_eq!(head(&wt), start);
             assert_eq!(std::fs::read_to_string(wt.join("README")).ok(), readme);
         }
+    }
+
+    /// A worker clone checked out at the head of `feat/pr`, an open PR's
+    /// branch on origin, as `gh pr checkout --detach` leaves it.
+    fn detach_at_open_pr(repo: &Path, wt: &Path) {
+        let pr = ensure_worktree(repo, "feat/pr", None).unwrap();
+        commit_file(&pr, "reviewed.txt", "under review\n");
+        push_head(&pr, "feat/pr");
+        git_in(wt, &["fetch", "--quiet", "origin", "feat/pr"]);
+        git_in(wt, &["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
+    }
+
+    #[test]
+    fn a_reused_detached_worker_clone_at_an_open_prs_head_moves_to_origins_default_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worker_clone(&repo, "pr-review-7").unwrap();
+        detach_at_open_pr(&repo, &wt);
+
+        ensure_detached_worker_clone(&repo, "pr-review-7").unwrap();
+
+        assert_eq!(head(&wt), head_of(&repo, "origin/main"));
+        assert_eq!(current_branch(&wt), "");
+    }
+
+    #[test]
+    fn a_detached_clone_at_an_open_prs_head_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worker_clone(&repo, "pr-review-7").unwrap();
+        detach_at_open_pr(&repo, &wt);
+
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_detached_clone_at_the_head_of_a_branch_since_deleted_from_origin_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_worker_clone(&repo, "pr-review-7").unwrap();
+        detach_at_open_pr(&repo, &wt);
+        git_in(&repo, &["fetch", "--quiet", "origin"]);
+        git_in(&wt, &["push", "--quiet", "origin", "--delete", "feat/pr"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("its detached HEAD's changes aren't all in origin/main".into())
+        );
+        assert!(wt.exists());
     }
 
     #[test]

@@ -296,6 +296,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D287](decisions/D287.md) | Refines D264 for member clones (LH-1022). No git loopherd runs in a member clone reads its `.git` config: catch-up and a worker clone's move run through the borrowed git dir, fetching into the clone's store and writing index, HEAD and refs back under git's `.lock` files, refusing a clone that changed or is symlinked, with auto gc off; Windows removal stops fsmonitor with an empty common dir; a planted `commondir` or `config.worktree` no longer refuses. |
 | [D288](decisions/D288.md) | A worker clone is its member's when its origin names the same repo in any URL form; a marked clone of another origin is reported, not passed over; a clone or worktree stuck on a submodule says to remove it by hand once pushed (LH-1048). |
 | [D289](decisions/D289.md) | A kept lead record that can't be read never wedges a launch (LH-1051): `lead` and a relaunch overwrite it and owe a broker restart; `revive` treats it as no record, adopting the ledger only under `--name`; doctor says an owed restart failed or never began. |
+| [D290](decisions/D290.md) | Refines D267. A clean template clone detached at a commit on a branch origin still has (as `gh pr checkout --detach` leaves a PR reviewer) moves to the base on the next feed and is removable; local branches don't decide it (LH-1058). |
 
 ## Emerging model
 
