@@ -7357,8 +7357,6 @@ fn local_mark_ready_and_close_lines_rewrite_only_the_first_status_line_in_any_fo
     }
 }
 
-// On Windows, the groom snippets write a CRLF issue file back with LF.
-#[cfg(unix)]
 #[test]
 fn local_mark_ready_and_close_lines_add_a_status_line_above_the_comments_when_none_exists() {
     let crlf = ".scratch/auth/issues/05-crlf.md";
@@ -7538,8 +7536,6 @@ fn a_local_rewrite_of_an_unreadable_issue_file_alone_exits_non_zero() {
     }
 }
 
-// On Windows, the groom snippets write a CRLF issue file back with LF.
-#[cfg(unix)]
 #[test]
 fn local_mark_ready_and_close_lines_keep_the_crlf_of_a_status_line_they_rewrite() {
     let crlf = ".scratch/auth/issues/05-crlf-status.md";
