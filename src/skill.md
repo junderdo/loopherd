@@ -854,7 +854,11 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   in its mailbox, and `(lead, unsandboxed)` in `loopherd view`. `restart`
   refuses, under `require`, a lead started without its sandbox (before it
   existed, or on `prefer`): quit its Claude and run `loopherd revive
-  --name <lead>` to resume it sandboxed. The human's own
+  --name <lead>` to resume it sandboxed. Native Windows has no sandbox,
+  so a lead there needs `prefer` and runs flagged `unsandboxed`, its
+  settings denying the PowerShell tool its hook can't read; `install =
+  true` is refused there, and `restart --self` isn't available yet, so
+  the shepherd restarts a Windows lead. The human's own
   `~/.claude/settings.json` can loosen every lead's sandbox
   (`excludedCommands`, `allowWrite` and the like), and the permissions in
   a lead worktree's `.claude` settings can widen its file tools: `lead`,

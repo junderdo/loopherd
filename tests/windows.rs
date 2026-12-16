@@ -1,5 +1,6 @@
-//! Native Windows runs herds without leads (D248): the lead-only commands refuse,
-//! and install-hook, setup and doctor run with their files in Windows's own places.
+//! Native Windows runs leads hook-only (D276), refusing the lead commands it
+//! can't run yet, and install-hook, setup and doctor run with their files in
+//! Windows's own places.
 
 #![cfg(windows)]
 
@@ -20,10 +21,9 @@ fn loopherd(args: &[&str]) -> Output {
 }
 
 #[test]
-fn the_lead_only_commands_refuse_naming_the_decision() {
+fn the_lead_commands_windows_cant_run_yet_refuse_naming_the_decision() {
     for args in [
-        &["lead", "h"][..],
-        &["broker-restart", "lead-h"],
+        &["broker-restart", "lead-h"][..],
         &["restart", "--self"],
         &["restart-wait", "lh-1"],
     ] {
@@ -32,10 +32,39 @@ fn the_lead_only_commands_refuse_naming_the_decision() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{args:?} succeeded");
         assert!(
-            stderr.contains("isn't available on native Windows") && stderr.contains("(D248)"),
+            stderr.contains("isn't available on native Windows yet") && stderr.contains("(D276)"),
             "{args:?}: {stderr}"
         );
     }
+}
+
+#[test]
+fn lead_under_require_refuses_naming_wsl2_and_prefer() {
+    let dir = tempfile::tempdir().unwrap();
+    let herds = dir.path().join("config/herds");
+    std::fs::create_dir_all(&herds).unwrap();
+    let repo = dir.path().join("repo").display().to_string();
+    std::fs::write(
+        herds.join("h.toml"),
+        format!("repo = {repo:?}\n[lead]\nprompt = \"go\"\n"),
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .args(["lead", "h"])
+        .env("LOOPHERD_CONFIG_DIR", dir.path().join("config"))
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .env_remove("HERDR_PANE_ID")
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("WSL2") && stderr.contains("loopherd herd set h lead.sandbox '\"prefer\"'"),
+        "{stderr}"
+    );
+    assert!(!dir.path().join("config/sandbox").exists());
 }
 
 /// loopherd with only Windows's own dirs set, under `profile`, and no
