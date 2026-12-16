@@ -57,7 +57,11 @@ pub fn lead(
         .filter(|file| !file.exists())
         .collect();
     let checkout = spawn_req.worktree.take().context("a lead has a worktree")?;
-    spawn_req.worktree = Some(checkout.ensured(&spawn_req.repo).context("worktree")?);
+    spawn_req.worktree = Some(
+        checkout
+            .ensured(&spawn_req.repo, herdr)
+            .context("worktree")?,
+    );
     let launch = match sandbox::prepare(paths, &spawn_req.name, &kept, req.sandbox) {
         Ok(launch) => launch,
         // A retry would reuse the worktree as it is, not as origin then has it.

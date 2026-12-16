@@ -1644,7 +1644,7 @@ mod tests {
     fn a_worker_in_a_clone_has_its_trust_given_again_before_it_resumes() {
         let root = tempfile::tempdir().unwrap();
         let repo = crate::worktree::testing::repo_with_origin(root.path());
-        let clone = crate::worktree::ensure_worktree(&repo, "feat/x").unwrap();
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
         let herdr = herdr();
         let req = request();
         let worker = AgentRecord {
