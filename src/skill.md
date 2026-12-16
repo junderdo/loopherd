@@ -1046,9 +1046,10 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   The plugin's event hooks run `loopherd herdr-event-hook`, recording a
   member going `blocked` or `gone` in its mailbox for the next watch, and
   following a member's pane moved to another tab or workspace in the
-  ledger. The plugin needs the `loopherd` on PATH or in `~/.local/bin` and
-  never installs loopherd or its hooks; installing stays as above. It
-  needs herdr 0.7.5+.
+  ledger. On Linux and macOS the plugin needs the `loopherd` on PATH or
+  in `~/.local/bin`; on Windows it needs `loopherd` on PATH, with no
+  fallback (D281). It never installs loopherd or its hooks; installing
+  stays as above. It needs herdr 0.7.5+.
   Its startup hook runs `loopherd revive --startup` each time herdr
   restores a session or a new server takes over. It touches only
   members recorded on the socket herdr gives the hook
