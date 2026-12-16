@@ -302,8 +302,17 @@ fn release(base: &Path, tag: &str, with_extras: bool) {
     ));
 }
 
+/// powershell.exe on a console of its own that no window shows.
+fn hidden_powershell() -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = Command::new("powershell.exe");
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 fn powershell(script: &str) -> String {
-    let out = Command::new("powershell.exe")
+    let out = hidden_powershell()
         .args([
             "-NoProfile",
             "-Command",
@@ -345,7 +354,7 @@ impl PathKey {
 
 impl Drop for PathKey {
     fn drop(&mut self) {
-        let _ = Command::new("powershell.exe")
+        let _ = hidden_powershell()
             .args([
                 "-NoProfile",
                 "-Command",
@@ -376,7 +385,7 @@ fn install_ps1(profile: &Path, releases: &Path, key: &PathKey, envs: &[(&str, &s
         "{}",
         String::from_utf8_lossy(&seeded.stderr)
     );
-    let mut command = Command::new("powershell.exe");
+    let mut command = hidden_powershell();
     command
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(script)

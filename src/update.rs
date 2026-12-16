@@ -412,6 +412,19 @@ fn record_release(config_dir: &Path, tag: &str) -> Result<()> {
         .with_context(|| format!("record {tag} in {}", path.display()))
 }
 
+/// Gives `command` a hidden console when this process has none, where Windows
+/// would otherwise open a window for it; with a console it inherits ours.
+#[cfg(windows)]
+fn hide_window_without_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    // SAFETY: GetConsoleWindow takes no arguments.
+    if unsafe { GetConsoleWindow() }.is_null() {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
 /// Downloads `tag`'s own installer and runs it pinned to `tag`.
 fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
     let (name, shell, shell_args): (_, _, &[&str]) = match cfg!(windows) {
@@ -439,6 +452,8 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
     if cfg!(windows) {
         command.stderr(Stdio::piped());
     }
+    #[cfg(windows)]
+    hide_window_without_console(&mut command);
     let mut child = command
         .spawn()
         .with_context(|| format!("run the installer with {shell}"))?;
