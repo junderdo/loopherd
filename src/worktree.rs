@@ -1806,6 +1806,7 @@ pub fn ensure_detached_worktree(repo: &Path, slug: &str) -> Result<PathBuf> {
         let in_the_way = untracked_in_the_way(
             &path,
             &base,
+            false,
             |args| git_at(repo, &path, args),
             |paths| sparse_cone(repo, &path, paths),
         )?;
@@ -1906,7 +1907,14 @@ fn move_detached_clone(
         return Ok(());
     }
     // A clone's sparse-checkout config is its member's, so every path counts.
-    let in_the_way = untracked_in_the_way(&clone.clone, sha, |args| clone.git(args), |_| Ok(None))?;
+    // Retire keeps a clone for the human's files, ignored ones included.
+    let in_the_way = untracked_in_the_way(
+        &clone.clone,
+        sha,
+        true,
+        |args| clone.git(args),
+        |_| Ok(None),
+    )?;
     if let Some((untracked, tracked)) = in_the_way {
         bail!(
             "{path} has untracked file {untracked} where {base} tracks {tracked}; \
@@ -1917,17 +1925,22 @@ fn move_detached_clone(
     clone.update(repo, &tracking, &["checkout", "--quiet", "--detach", sha])
 }
 
-/// The first untracked, not ignored, file in the worktree at `path` that
-/// checking out `rev` would overwrite, with the path `rev` tracks there: the
-/// file itself, a file where its directory is, or a file inside it. `git`
-/// runs git there, and `cone` gives the paths its sparse checkout writes.
+/// The first untracked file in the worktree at `path` that checking out
+/// `rev` would overwrite, with the path `rev` tracks there: the file itself,
+/// a file where its directory is, or a file inside it. Ignored files count
+/// only `with_ignored`. `git` runs git there, and `cone` gives the paths its
+/// sparse checkout writes.
 fn untracked_in_the_way(
     path: &Path,
     rev: &str,
+    with_ignored: bool,
     git: impl Fn(&[&str]) -> Result<String>,
     cone: impl FnOnce(&mut dyn Iterator<Item = &str>) -> Result<Option<BTreeSet<String>>>,
 ) -> Result<Option<(String, String)>> {
-    let untracked = git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+    let untracked = match with_ignored {
+        true => git(&["ls-files", "-z", "--others"])?,
+        false => git(&["ls-files", "-z", "--others", "--exclude-standard"])?,
+    };
     let tree = git(&["ls-tree", "-r", "-z", rev])?;
     let tracked: BTreeMap<&str, bool> = tree
         .split('\0')
@@ -4357,6 +4370,33 @@ mod tests {
         assert_eq!(head(&wt), head_of(&repo, "origin/main"));
         let settings = std::fs::read_to_string(wt.join(".claude/settings.local.json")).unwrap();
         assert_eq!(settings, "{}");
+    }
+
+    #[test]
+    fn a_reused_lead_clone_with_an_ignored_file_origin_now_tracks_is_refused_and_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+        std::fs::write(wt.join(".git/info/exclude"), "secret.json\n").unwrap();
+        std::fs::write(wt.join("secret.json"), "mine").unwrap();
+        let start = head(&wt);
+        land_tracked_file(root.path(), &repo, "secret.json");
+
+        let err = ensure_detached_clone(&repo, "lead-h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "{} has untracked file secret.json where origin/main tracks secret.json; \
+                 save or remove it, or remove the clone, so it can start at origin/main",
+                wt.display()
+            )
+        );
+        assert_eq!(head(&wt), start);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("secret.json")).unwrap(),
+            "mine"
+        );
     }
 
     #[test]
