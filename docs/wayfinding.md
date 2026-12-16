@@ -293,6 +293,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D284](decisions/D284.md) | From LH-1114. Repo paths loopherd hands git or writes to a herd file carry no Windows `\\?\` prefix (`dunce`); git fails on a verbatim `GIT_COMMON_DIR`. |
 | [D285](decisions/D285.md) | Amends D235. Revive checks a waiting handoff before waiting on a lead's pane, so an alive waiting lead isn't held for herdr to start it; a watch-lock fault on a waiting lead still fails revive, its line naming the fault then the restart step (LH-925). |
 | [D286](decisions/D286.md) | Amends D281. loopherd runs PATH's `herdr`, else `HERDR_BIN_PATH`'s, so the Windows plugin reaches herdr with no wrapper; `install.ps1` says to restart herdr's server when it added `bin` to the Path and offered the plugin (LH-1132). |
+| [D287](decisions/D287.md) | Refines D237 and D267. A clone's ref is held elsewhere when a main-checkout ref or an origin branch or tag contains its commit (origin asked only when needed); branches still need their changes in the base; a kept clone says "neither the main checkout nor origin holds"; `release --drop-branch` refuses a clone with another ref neither held elsewhere nor in the base, and counts only the member's heads as dropped (LH-1047). |
 
 ## Emerging model
 
