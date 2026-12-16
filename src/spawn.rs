@@ -751,6 +751,7 @@ mod tests {
         let spawned = spawn(
             &herdr,
             &mut MemLedger::default(),
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust),

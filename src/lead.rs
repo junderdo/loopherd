@@ -1203,7 +1203,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
-            &Mailboxes::in_state(paths.state_dir()),
+            &FileMailboxes::in_state(paths.state_dir()),
             &paths,
             &request(&[]),
             Some("w1"),
