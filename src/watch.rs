@@ -184,8 +184,8 @@ impl Wake {
         warn: &mut dyn FnMut(String),
     ) -> Result<()> {
         self.pending.into_iter().try_for_each(Pending::save)?;
-        if let Some(Err(e)) = self.fired.map(Fired::save) {
-            warn(format!("warning: {e:#}"));
+        if let Some(fired) = self.fired {
+            fired.save(&mut |w| warn(w.to_string()));
         }
         self.handoff.map_or(Ok(()), |h| h.mark(shepherd, warn))
     }
@@ -1546,9 +1546,11 @@ struct Fired {
     header: String,
     keys: HashSet<String>,
     new: Vec<String>,
-    /// Why the mark was last refused, cleared by a good read: a planted
-    /// link or FIFO warns, keeping the keys last read, and never ends a watch.
-    refused: Option<String>,
+    /// Why the mark's last read was refused. A planted link or FIFO warns,
+    /// keeping the keys last read, and never ends a watch.
+    unread: Option<String>,
+    /// Why the mark's last write was refused, kept until a write succeeds.
+    unwritten: Option<String>,
     /// What [`Fired::warn`] last said.
     warned: Option<String>,
 }
@@ -1571,7 +1573,8 @@ impl Fired {
             header,
             keys: HashSet::new(),
             new: vec![],
-            refused: None,
+            unread: None,
+            unwritten: None,
             warned: None,
         };
         fired.reload();
@@ -1583,28 +1586,30 @@ impl Fired {
         let marks = self.mailboxes.marks();
         let text = match marks.read(&self.member, FIRED) {
             Ok(text) => text.unwrap_or_default(),
-            Err(e) => return self.refuse(&e),
+            Err(e) => {
+                self.unread = Some(refused(&e));
+                return;
+            }
         };
-        self.refused = None;
+        self.unread = None;
         match keys_under(&text, &self.header) {
             Some(keys) => self.keys = keys,
             None => {
                 self.keys.clear();
                 let header = format!("{}\n", self.header);
-                if let Err(e) = marks.write(&self.member, FIRED, &header) {
-                    self.refuse(&e);
-                }
+                self.wrote(marks.write(&self.member, FIRED, &header));
             }
         }
     }
 
-    fn refuse(&mut self, e: &anyhow::Error) {
-        self.refused = Some(format!("warning: {e:#}"));
+    fn wrote(&mut self, written: Result<()>) {
+        self.unwritten = written.err().map(|e| refused(&e));
     }
 
     /// Warns once a streak that the mark was refused.
     fn warn(&mut self, warn: &mut dyn FnMut(&str)) {
-        warn_once(&mut self.warned, self.refused.clone(), warn);
+        let problem = self.unread.clone().or_else(|| self.unwritten.clone());
+        warn_once(&mut self.warned, problem, warn);
     }
 
     /// Whether the lead `lead`'s fired file holds `key`, open or retired.
@@ -1631,8 +1636,9 @@ impl Fired {
             member: self.member.clone(),
             header: self.header.clone(),
             keys: HashSet::new(),
-            refused: None,
-            warned: None,
+            unread: None,
+            unwritten: None,
+            warned: self.warned.clone(),
             new: (events.iter())
                 .flat_map(|e| [Some(&e.key), e.covers.as_ref()])
                 .flatten()
@@ -1666,10 +1672,9 @@ impl Fired {
     }
 
     fn end(&mut self, key: &str) {
-        if self.keys.remove(key)
-            && let Err(e) = self.append(&format!("{key}{ENDED}\n"))
-        {
-            self.refuse(&e);
+        if self.keys.remove(key) {
+            let ended = self.append(&format!("{key}{ENDED}\n"));
+            self.wrote(ended);
         }
     }
 
@@ -1709,10 +1714,13 @@ impl Fired {
         })
     }
 
-    /// Appends, so keys another watch saved meanwhile survive.
-    fn save(self) -> Result<()> {
+    /// Appends, so keys another watch saved meanwhile survive; a refusal
+    /// warns unless the watch already said it.
+    fn save(mut self, warn: &mut dyn FnMut(&str)) {
         let text: String = self.new.iter().map(|k| format!("{k}\n")).collect();
-        self.append(&text)
+        let saved = self.append(&text);
+        self.wrote(saved);
+        self.warn(warn);
     }
 
     fn append(&self, text: &str) -> Result<()> {
@@ -1736,6 +1744,11 @@ const SHEPHERD: (&str, &str) = ("watch", "shepherd");
 
 /// The mark a watch keeps its fired keys in.
 const FIRED: &str = "fired";
+
+/// The warning for a fired mark refused with `e`.
+fn refused(e: &anyhow::Error) -> String {
+    format!("warning: {e:#}; until this mark can be kept, a watch repeats what it said")
+}
 
 fn lead_member(lead: &str) -> String {
     format!("watch-{lead}")
@@ -6339,17 +6352,79 @@ mod tests {
         let second = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0");
         first
             .with(&[Event::new("lh-1 merged".into())])
-            .save()
-            .unwrap();
+            .save(&mut |w| panic!("{w}"));
         second
             .with(&[Event::new("lh-2 claimable".into())])
-            .save()
-            .unwrap();
+            .save(&mut |w| panic!("{w}"));
         let keys = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0").keys;
         assert_eq!(
             keys,
             HashSet::from(["lh-1 merged".to_string(), "lh-2 claimable".to_string()])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fired_mark_that_reads_but_refuses_writes_warns_once_across_rounds() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root writes a mode 0444 file");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("watch-lead-cards.fired");
+        fs::write(&mark, "lead t0\nlh-1 stalled since t1\n").unwrap();
+        fs::set_permissions(&mark, fs::Permissions::from_mode(0o444)).unwrap();
+        let mut fired = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0");
+        let mut warnings = vec![];
+
+        // A round's reload and a later poll's stall end each finish a poll.
+        for _round in 0..3 {
+            fired.reload();
+            fired.warn(&mut |w| warnings.push(w.to_string()));
+            fired.end_stall("lh-1");
+            fired.warn(&mut |w| warnings.push(w.to_string()));
+        }
+
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("watch-lead-cards.fired"),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_a_leads_own_fired_mark_warns_once_over_a_quiet_watch() {
+        let world = Checked::new();
+        let dir = world.reports();
+        fs::create_dir_all(&dir).unwrap();
+        let target = world.config.path().join("settings.json");
+        fs::write(&target, "lead\n").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("watch-lead-cards.fired")).unwrap();
+        let req = Request {
+            timeout: Some(Duration::from_secs(130)),
+            ..world.request("w9:p0")
+        };
+        let mut warnings = vec![];
+
+        let woke = watch(
+            &world.herdr,
+            &world.ledger,
+            &Mailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
+            &req,
+            &mut steps(|_| {}),
+            &mut |w| warnings.push(w.to_string()),
+        );
+
+        assert!(woke.unwrap().is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("watch-lead-cards.fired"),
+            "{warnings:?}"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "lead\n");
     }
 
     #[test]
