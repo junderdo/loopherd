@@ -6355,16 +6355,15 @@ mod tests {
     #[test]
     fn fired_keys_saved_by_overlapping_watches_are_all_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = FileMailboxes::at(dir.path());
-        let first = Fired::load(&mailboxes, "lead-cards", "t0");
-        let second = Fired::load(&mailboxes, "lead-cards", "t0");
+        let first = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
+        let second = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
         first
             .with(&[Event::new("lh-1 merged".into())])
             .save(&mut |w| panic!("{w}"));
         second
             .with(&[Event::new("lh-2 claimable".into())])
             .save(&mut |w| panic!("{w}"));
-        let keys = Fired::load(&mailboxes, "lead-cards", "t0").keys;
+        let keys = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0").keys;
         assert_eq!(
             keys,
             HashSet::from(["lh-1 merged".to_string(), "lh-2 claimable".to_string()])
@@ -6383,8 +6382,7 @@ mod tests {
         let mark = dir.path().join("watch-lead-cards.fired");
         fs::write(&mark, "lead t0\nlh-1 stalled since t1\n").unwrap();
         fs::set_permissions(&mark, fs::Permissions::from_mode(0o444)).unwrap();
-        let mailboxes = FileMailboxes::at(dir.path());
-        let mut fired = Fired::load(&mailboxes, "lead-cards", "t0");
+        let mut fired = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
         let mut warnings = vec![];
 
         // A round's reload and a later poll's stall end each finish a poll.
@@ -6686,8 +6684,7 @@ mod tests {
 
         forget_member(&FileMailboxes::at(dir.path()), "lead-cards", "lh-2").unwrap();
 
-        let mailboxes = FileMailboxes::at(dir.path());
-        let fired = Fired::load(&mailboxes, "lead-cards", "t");
+        let fired = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t");
         let mut kept: Vec<&str> = fired.keys.iter().map(String::as_str).collect();
         kept.sort();
         assert_eq!(
@@ -7526,8 +7523,7 @@ mod tests {
         let (mut world, _, _) = guarded("", vec![]);
         world.broker = None;
         let reports = world.reports();
-        let mailboxes = FileMailboxes::at(&reports);
-        let mut fired = Fired::shepherds(&mailboxes);
+        let mut fired = Fired::shepherds(&FileMailboxes::at(&reports));
         let mut down = HashSet::new();
         let mut poll = |world: &Checked| {
             let events = no_broker(
@@ -7553,8 +7549,7 @@ mod tests {
         let (mut world, _, _) = guarded("", vec![]);
         world.broker = None;
         let reports = world.reports();
-        let mailboxes = FileMailboxes::at(&reports);
-        let mut fired = Fired::shepherds(&mailboxes);
+        let mut fired = Fired::shepherds(&FileMailboxes::at(&reports));
         let mut down = HashSet::new();
         let mut poll = |world: &Checked| {
             let events = no_broker(
