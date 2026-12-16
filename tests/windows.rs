@@ -1,42 +1,11 @@
-//! Native Windows runs leads hook-only (D276), refusing the lead commands it
-//! can't run yet, and install-hook, setup and doctor run with their files in
-//! Windows's own places.
+//! Native Windows runs leads hook-only (D276), and install-hook, setup and
+//! doctor run with their files in Windows's own places.
 
 #![cfg(windows)]
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
-
-fn loopherd(args: &[&str]) -> Output {
-    let dir = tempfile::tempdir().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_loopherd"))
-        .args(args)
-        .env("LOOPHERD_CONFIG_DIR", dir.path().join("config"))
-        .env("XDG_STATE_HOME", dir.path().join("state"))
-        .env("HOME", dir.path())
-        .env_remove("HERDR_PANE_ID")
-        .output()
-        .unwrap()
-}
-
-#[test]
-fn the_lead_commands_windows_cant_run_yet_refuse_naming_the_decision() {
-    for args in [
-        &["broker-restart", "lead-h"][..],
-        &["restart", "--self"],
-        &["restart-wait", "lh-1"],
-    ] {
-        let out = loopherd(args);
-
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{args:?} succeeded");
-        assert!(
-            stderr.contains("isn't available on native Windows yet") && stderr.contains("(D276)"),
-            "{args:?}: {stderr}"
-        );
-    }
-}
 
 #[test]
 fn lead_under_require_refuses_naming_wsl2_and_prefer() {

@@ -16,17 +16,6 @@ pub fn unsupported(what: &str) -> io::Error {
     )
 }
 
-/// Refuses `what`, a lead's command native Windows doesn't run yet.
-pub fn refuse_lead_on_windows(what: &str) -> anyhow::Result<()> {
-    if cfg!(windows) {
-        anyhow::bail!(
-            "{what} isn't available on native Windows yet, where a lead's broker can't be \
-             restarted (D276)"
-        );
-    }
-    Ok(())
-}
-
 /// Whether a file's mode lets someone run it; on Windows any file does.
 pub fn executable(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
@@ -490,6 +479,7 @@ pub fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<
 /// Where a file sits on its volume, and how many names it has there.
 #[cfg(windows)]
 pub struct FileId {
+    pub volume: u32,
     pub index: u64,
     pub links: u64,
 }
@@ -508,6 +498,7 @@ pub fn file_id(file: &std::fs::File) -> io::Result<FileId> {
         return Err(io::Error::last_os_error());
     }
     Ok(FileId {
+        volume: info.dwVolumeSerialNumber,
         index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
         links: u64::from(info.nNumberOfLinks),
     })

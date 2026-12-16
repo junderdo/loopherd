@@ -148,7 +148,8 @@ pub fn serve(
     }
 }
 
-/// Each worker's local and origin branch heads, by its record's repo: a gated
+/// Each worker's local and origin branch heads, by git in its record's repo,
+/// and from the ref files of its clone, which keeps refs of its own: a gated
 /// commit is one of them. Detached or unknown branches have none.
 fn branch_heads(ledger: &dyn Ledger) -> impl Fn(&Member) -> Vec<String> + '_ {
     let repos = std::cell::OnceCell::new();
@@ -161,21 +162,26 @@ fn branch_heads(ledger: &dyn Ledger) -> impl Fn(&Member) -> Vec<String> + '_ {
                 .map(|(name, record)| (name, record.repo))
                 .collect()
         });
-        let (Some(repo), Some(branch)) = (repos.get(&member.name), member.branch.as_deref()) else {
+        let Some(branch) = member.branch.as_deref().filter(|b| *b != "detached") else {
             return vec![];
         };
-        if branch == "detached" {
-            return vec![];
-        }
         let refs = [
             format!("refs/heads/{branch}"),
             format!("refs/remotes/origin/{branch}"),
         ];
         let mut args = vec!["for-each-ref", "--format=%(objectname)"];
         args.extend(refs.iter().map(String::as_str));
-        crate::worktree::git(repo, &args)
+        let mut heads: Vec<String> = repos
+            .get(&member.name)
+            .and_then(|repo| crate::worktree::git(repo, &args).ok())
             .map(|out| out.lines().map(str::to_string).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(clone) = &member.worktree_path {
+            heads.extend(crate::worktree::clone_heads(clone, branch));
+        }
+        heads.sort();
+        heads.dedup();
+        heads
     }
 }
 
@@ -1455,7 +1461,7 @@ where
 mod tests {
     use std::time::Duration;
 
-    use crate::report::Mailboxes;
+    use crate::report::{FileMailboxes, Mailboxes};
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1469,6 +1475,91 @@ mod tests {
     use crate::ledger::{AgentRecord, MemLedger};
     use crate::report::{self, Body, Entry};
     use std::time::SystemTime;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_clone_workers_heads_include_its_unpushed_commit_and_the_main_checkouts() {
+        use crate::worktree::testing::{commit, git_in, head, repo_with_origin};
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        commit(&clone, "unpushed");
+        git_in(&repo, &["checkout", "-B", "feat/x"]);
+        commit(&repo, "only in the main checkout");
+        let record = AgentRecord {
+            repo: repo.clone(),
+            worktree: Some(clone.clone()),
+            branch: Some("feat/x".into()),
+            ..entry("w", None)
+        };
+        let member = crate::herd_view::member(&record, None, |r| r.branch.clone());
+        let ledger = MemLedger([("w".to_string(), record)].into(), vec![]);
+
+        let heads = branch_heads(&ledger)(&member);
+
+        assert!(heads.contains(&head(&clone)), "{heads:?}");
+        assert!(heads.contains(&head(&repo)), "{heads:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_clone_workers_packed_heads_are_read() {
+        use crate::worktree::testing::{commit, git_in, head, repo_with_origin};
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        commit(&clone, "unpushed");
+        git_in(&clone, &["pack-refs", "--all"]);
+        let (ledger, member) = clone_worker(&repo, &clone);
+
+        let heads = branch_heads(&ledger)(&member);
+
+        assert!(heads.contains(&head(&clone)), "{heads:?}");
+    }
+
+    /// A worker can swap its clone's `.git`, or a ref in it, for a FIFO; the
+    /// view's read must not block on one.
+    #[test]
+    #[cfg(unix)]
+    fn a_fifo_planted_in_a_clone_doesnt_hang_the_gate_lookup() {
+        use crate::worktree::testing::{head, repo_with_origin};
+        for planted in [".git", ".git/refs/heads/feat/x"] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+            let fifo = clone.join(planted);
+            if planted == ".git" {
+                std::fs::rename(&fifo, clone.join(".git2")).unwrap();
+            } else {
+                std::fs::remove_file(&fifo).unwrap();
+            }
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(made.unwrap().success(), "{planted}");
+            crate::worktree::testing::git_in(&repo, &["checkout", "-B", "feat/x"]);
+            let main_head = head(&repo);
+            let (ledger, member) = clone_worker(&repo, &clone);
+            let (sent, read) = std::sync::mpsc::channel();
+
+            std::thread::spawn(move || sent.send(branch_heads(&ledger)(&member)).unwrap());
+
+            let heads = read.recv_timeout(Duration::from_secs(20));
+            assert_eq!(heads, Ok(vec![main_head]), "{planted}");
+        }
+    }
+
+    fn clone_worker(repo: &std::path::Path, clone: &std::path::Path) -> (MemLedger, Member) {
+        let record = AgentRecord {
+            repo: repo.to_path_buf(),
+            worktree: Some(clone.to_path_buf()),
+            branch: Some("feat/x".into()),
+            ..entry("w", None)
+        };
+        let member = crate::herd_view::member(&record, None, |r| r.branch.clone());
+        (
+            MemLedger([("w".to_string(), record)].into(), vec![]),
+            member,
+        )
+    }
 
     fn entry(name: &str, herd: Option<&str>) -> AgentRecord {
         AgentRecord {
@@ -1836,7 +1927,7 @@ max = 3
     }
 
     fn post(dir: &std::path::Path, name: &str, body: Body) {
-        Mailboxes::at(dir)
+        FileMailboxes::at(dir)
             .append(name, &Entry::new(SystemTime::now(), body))
             .unwrap();
     }
@@ -2240,7 +2331,7 @@ max = 3
             since: None,
             tail: None,
         };
-        let printed = Mailboxes::at(mail.path())
+        let printed = FileMailboxes::at(mail.path())
             .reports(&ledger, &filter)
             .unwrap();
         assert!(
@@ -2544,7 +2635,7 @@ max = 3
     }
 
     fn record_block(mail: &std::path::Path, name: &str, reason: &str) {
-        let mailboxes = Mailboxes::at(mail);
+        let mailboxes = FileMailboxes::at(mail);
         crate::pane_event::note_block_reason(&mailboxes, name, reason, SystemTime::now()).unwrap();
         crate::pane_event::record_blocked(&mailboxes, name, SystemTime::now()).unwrap();
     }
@@ -2570,7 +2661,7 @@ max = 3
         let mail = quiet_mail(&ledger);
         herdr.set_screen("w1:pb", "Do you want to proceed?\n");
         record_block(mail.path(), "b", "permission: Bash rm a");
-        let mailboxes = Mailboxes::at(mail.path());
+        let mailboxes = FileMailboxes::at(mail.path());
         crate::pane_event::note_block_reason(
             &mailboxes,
             "b",
@@ -4146,7 +4237,7 @@ max = 3
 
     fn post_at(dir: &std::path::Path, name: &str, at: &str, body: Body) {
         let at = humantime::parse_rfc3339(at).unwrap();
-        Mailboxes::at(dir)
+        FileMailboxes::at(dir)
             .append(name, &Entry::new(at, body))
             .unwrap();
     }
@@ -4491,7 +4582,7 @@ max = 3
             since: None,
             tail: None,
         };
-        let printed = Mailboxes::at(mail.path())
+        let printed = FileMailboxes::at(mail.path())
             .reports(&ledger, &filter)
             .unwrap();
         assert!(
@@ -4978,7 +5069,7 @@ max = 3
             since: None,
             tail: None,
         };
-        let printed = Mailboxes::at(mail.path())
+        let printed = FileMailboxes::at(mail.path())
             .reports(&ledger, &filter)
             .unwrap();
         assert!(

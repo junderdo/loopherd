@@ -117,6 +117,8 @@ struct State {
     /// The pane each tab started focused on, its first, by tab.
     roots: Vec<(String, String)>,
     splits: Vec<Split>,
+    /// The env each [`Herdr::create_tab`] gave its tab's shell, by root pane.
+    tab_envs: Vec<(String, Vec<(String, String)>)>,
     docks: Vec<Dock>,
     moves: u32,
     plugin_panes: Vec<PluginPane>,
@@ -575,6 +577,13 @@ impl FakeHerdr {
         Ok(())
     }
 
+    /// The env [`Herdr::create_tab`] gave the shell of the tab rooted at `pane_id`.
+    pub fn tab_env(&self, pane_id: &str) -> Vec<(String, String)> {
+        let state = self.state.lock().unwrap();
+        let found = state.tab_envs.iter().find(|(pane, _)| pane == pane_id);
+        found.map(|(_, env)| env.clone()).unwrap_or_default()
+    }
+
     pub fn splits(&self) -> Vec<Split> {
         self.state.lock().unwrap().splits.clone()
     }
@@ -1005,7 +1014,13 @@ impl Herdr for FakeHerdr {
             .collect())
     }
 
-    fn create_tab(&self, workspace_id: &str, cwd: &Path, label: &str) -> Result<NewTab> {
+    fn create_tab(
+        &self,
+        workspace_id: &str,
+        cwd: &Path,
+        label: &str,
+        env: &[(&str, &str)],
+    ) -> Result<NewTab> {
         self.called();
         self.mutating();
         if self.fail_create_tab {
@@ -1018,6 +1033,8 @@ impl Herdr for FakeHerdr {
         let mut state = self.state.lock().unwrap();
         let pane = state.panes.last_mut().unwrap();
         pane.polls_until_prompt = self.new_tab_prompt_after;
+        let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        state.tab_envs.push((tab.pane_id.clone(), env.collect()));
         Ok(tab)
     }
 

@@ -3,7 +3,7 @@
 # tests/herdr_plugin_windows.rs keeps them equal but for the commands.
 id = "loopherd"
 name = "loopherd"
-version = "0.2.8"
+version = "0.2.9"
 min_herdr_version = "0.7.5"
 description = "Group coding agents into herds that keep working across sessions. Needs loopherd on PATH."
 platforms = ["windows"]

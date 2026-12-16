@@ -24,7 +24,7 @@ impl Mail {
     /// The mailboxes of `view`'s members. Retired ones, listed only with
     /// `all`, are read for the detail pane and never warned about. A warning
     /// names a file under `local_dir`, the mailboxes' directory on this machine.
-    pub fn read(mailboxes: &Mailboxes, local_dir: &Path, view: &View) -> Mail {
+    pub fn read(mailboxes: &dyn Mailboxes, local_dir: &Path, view: &View) -> Mail {
         let mut mail = Mail::default();
         for member in view.retired.iter().flatten() {
             if let Ok((entries, _)) = mailboxes.history(&member.name) {

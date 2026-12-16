@@ -48,8 +48,8 @@ cloned as its main checkout. Then, in order:
    its questions to you.
 
 The guide a shepherd or lead follows, from setting up a herd to cleaning up
-after merges, is the loopherd skill: `loopherd --skill` prints it
-(`--section lead` prints one section).
+after merges, is the loopherd skill: `loopherd --skill` prints its router, which names
+each role's core (`--section shepherd`, `--section lead`, `--section groom`).
 
 ## The lead's sandbox
 

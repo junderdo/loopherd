@@ -1233,6 +1233,47 @@ fn remove_clone(path: &Path) -> Result<()> {
     std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
 }
 
+/// The heads of `branch` and of origin's `branch` in `clone`, read from its
+/// ref files and `packed-refs` without running git there: its member can plant
+/// a config, symlink or FIFO in its `.git`. A linked worktree, whose `.git` is
+/// a file, has none of its own.
+pub fn clone_heads(clone: &Path, branch: &str) -> Vec<String> {
+    let git = clone.join(".git");
+    let is_dir = git.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    if !is_dir
+        || branch
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.'))
+    {
+        return vec![];
+    }
+    let read = |path: &Path| {
+        let mut text = String::new();
+        let file = crate::report::plain_file_to_read(path).ok()?;
+        std::io::Read::read_to_string(&mut std::io::Read::take(file, 1 << 20), &mut text).ok()?;
+        Some(text)
+    };
+    let packed = read(&git.join("packed-refs")).unwrap_or_default();
+    let names = [
+        format!("refs/heads/{branch}"),
+        format!("refs/remotes/origin/{branch}"),
+    ];
+    names
+        .iter()
+        .filter_map(|name| {
+            let loose = read(&git.join(name)).map(|text| text.trim().to_string());
+            let in_packed = || {
+                packed.lines().find_map(|line| {
+                    let (head, packed_name) = line.split_once(' ')?;
+                    (packed_name == name).then(|| head.to_string())
+                })
+            };
+            loose.or_else(in_packed)
+        })
+        .filter(|head| head.len() >= 40 && head.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect()
+}
+
 const NOT_HELD: &str = "neither the main checkout nor origin holds";
 
 /// A clone's state, read by git through a git dir loopherd makes: copies of
@@ -2019,7 +2060,8 @@ pub fn ensure_detached_clone(repo: &Path, slug: &str) -> Result<PathBuf> {
 }
 
 /// Detaches `clone` at `sha`, `base`'s head, unless it has tracked changes,
-/// commits not on `base`, or an untracked file where `sha` tracks one.
+/// a HEAD neither the main checkout nor origin holds, or an untracked file
+/// where `sha` tracks one.
 fn move_detached_clone(
     repo: &Path,
     clone: &Borrowed,
@@ -2028,9 +2070,11 @@ fn move_detached_clone(
     sha: &str,
 ) -> Result<()> {
     let path = clone.clone.display();
-    let on_base = clone.head == sha
-        || (has_commit(repo, &clone.head) && is_ancestor(repo, &clone.head, sha)?);
-    if !clean || !on_base {
+    let held = clone.head == sha
+        || (has_commit(repo, &clone.head) && is_ancestor(repo, &clone.head, sha)?)
+        // A PR reviewer's clone, left at the PR's head.
+        || clone.held_elsewhere(repo, &clone.head, None, &mut None)?;
+    if !clean || !held {
         bail!(
             "{path} has commits or changes not on {base}; save or drop them, \
              or remove the clone, so it can start at {base}"
@@ -4846,6 +4890,40 @@ mod tests {
             assert_eq!(head(&wt), start);
             assert_eq!(std::fs::read_to_string(wt.join("README")).ok(), readme);
         }
+    }
+
+    /// A worker clone checked out at the head of `feat/pr`, an open PR's
+    /// branch on origin, as `gh pr checkout --detach` leaves it.
+    fn detach_at_open_pr(repo: &Path, wt: &Path) {
+        let pr = ensure_worktree(repo, "feat/pr", None).unwrap();
+        commit_file(&pr, "reviewed.txt", "under review\n");
+        push_head(&pr, "feat/pr");
+        git_in(wt, &["fetch", "--quiet", "origin", "feat/pr"]);
+        git_in(wt, &["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
+    }
+
+    #[test]
+    fn a_reused_detached_worker_clone_at_an_open_prs_head_moves_to_origins_default_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "pr-review-7").unwrap();
+        detach_at_open_pr(&repo, &wt);
+
+        ensure_detached_clone(&repo, "pr-review-7").unwrap();
+
+        assert_eq!(head(&wt), head_of(&repo, "origin/main"));
+        assert_eq!(current_branch(&wt), "");
+    }
+
+    #[test]
+    fn a_detached_clone_at_an_open_prs_head_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "pr-review-7").unwrap();
+        detach_at_open_pr(&repo, &wt);
+
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+        assert!(!wt.exists());
     }
 
     #[test]

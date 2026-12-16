@@ -416,7 +416,7 @@ fn judge_args_and_mcp(
             return Err(NotStarted(refused).into());
         }
     }
-    // An unreadable ~/.claude.json refuses this worker alone, so a feed goes on.
+    // An unreadable .claude.json refuses this worker alone, so a feed goes on.
     let mcp_config = crate::sandbox::user_scope_mcp_config(paths, &worker.mcp_servers)
         .map_err(|e| NotStarted(format!("{name} can't start: its MCP servers: {e:#}")))?
         .map_err(|server| {
@@ -586,7 +586,7 @@ pub fn configured_arg_findings(paths: &Paths, herd: &str) -> Result<ArgFindings>
 pub fn spawn(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     paths: &Paths,
     req: &SpawnRequest,
     inherited_workspace: Option<&str>,
@@ -622,6 +622,7 @@ pub fn spawn(
             let spawned = crate::spawn::spawn(
                 herdr,
                 ledger,
+                mailboxes,
                 req,
                 inherited_workspace,
                 Some(&Trust::of(paths)),
@@ -648,6 +649,7 @@ pub fn spawn(
     let spawned = match crate::spawn::spawn(
         herdr,
         ledger,
+        mailboxes,
         &req,
         inherited_workspace,
         Some(&Trust::of(paths)),
@@ -945,8 +947,13 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
     // A clone's own git dir; a linked worktree's `.git` is a file naming the shared one.
     let own_git = worktree.join(".git");
     let git_dirs = std::iter::once(git).chain((!own_git.is_file()).then_some(own_git));
-    let mut deny_write = vec![config.to_path_buf(), claude.clone()];
-    let mut deny = vec![edit_rule(config), edit_rule(&claude)];
+    let claude_dirs: Vec<&Path> = std::iter::once(claude.as_path())
+        .chain(paths.claude_config_dir.as_deref())
+        .collect();
+    let mut deny_write = vec![config.to_path_buf()];
+    deny_write.extend(claude_dirs.iter().map(|dir| dir.to_path_buf()));
+    let mut deny = vec![edit_rule(config)];
+    deny.extend(claude_dirs.iter().map(|dir| edit_rule(dir)));
     for dir in git_dirs {
         deny_write.extend([dir.join("hooks"), dir.join("config")]);
         deny.extend([
@@ -1172,6 +1179,35 @@ mod tests {
 
     fn read_json(file: &Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_workers_claude_config_dir_is_denied_beside_the_homes() {
+        let mut h = herd("sandbox = \"require\"");
+        let moved = PathBuf::from("/elsewhere/claude");
+        h.paths.claude_config_dir = Some(moved.clone());
+        let worktree = h.repo.parent().unwrap().join("worktrees/feat-x");
+
+        prepare(
+            &h.paths,
+            "w1",
+            &member(Some(&worktree)),
+            ArgsFrom::Fresh,
+            &blocked,
+        )
+        .unwrap();
+
+        let settings = read_json(&settings_file(&h.paths, "w1"));
+        let deny_write = strings(&settings["sandbox"]["filesystem"]["denyWrite"]);
+        let deny = strings(&settings["permissions"]["deny"]);
+        for dir in ["/home/me/.claude", "/elsewhere/claude"] {
+            assert!(
+                deny_write.contains(&dir.to_string()),
+                "{dir}: {deny_write:?}"
+            );
+            let rule = format!("Edit(/{dir}/**)");
+            assert!(deny.contains(&rule), "{rule}: {deny:?}");
+        }
     }
 
     #[test]
@@ -1569,6 +1605,7 @@ mod tests {
         )
         .unwrap();
         h.paths.home = h._root.path().join("home");
+        h.paths.claude_json = h.paths.home.join(".claude.json");
         std::fs::create_dir_all(h.paths.home.join(".claude")).unwrap();
         h
     }

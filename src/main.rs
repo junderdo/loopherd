@@ -111,10 +111,10 @@ use crate::worktree::{REMOTE_TIMEOUT, remote_timeout, repo_root};
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Print the shepherd's and lead's guide as a Claude SKILL.md.
+    /// Print the skill's router, the SKILL.md install-hook writes; --section prints a role's core.
     #[arg(long)]
     skill: bool,
-    /// With --skill, print only the `## <SECTION>` section, e.g. `lead`.
+    /// With --skill, print only the `## <SECTION>` section: `shepherd`, `lead` or `groom`.
     #[arg(long, requires = "skill")]
     section: Option<String>,
     #[command(subcommand)]
@@ -599,7 +599,7 @@ enum Command {
         version: Option<String>,
     },
     /// Add loopherd's Stop, StopFailure, SessionStart, PreToolUse, UserPromptSubmit, SubagentStart,
-    /// SubagentStop and PermissionRequest hooks to Claude's user settings, calling this binary, and write the `--skill` guide as the loopherd
+    /// SubagentStop and PermissionRequest hooks to Claude's user settings, calling this binary, and write the `--skill` router as the loopherd
     /// skill; safe to re-run. Backs the settings file up before changing it.
     InstallHook {
         /// Take loopherd's hooks and skill out instead.
@@ -867,7 +867,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.skill {
         let Some(name) = cli.section else {
-            print!("{}", skill::SKILL);
+            print!("{}", skill::router());
             return ExitCode::SUCCESS;
         };
         return match skill::section(&name) {
@@ -892,12 +892,6 @@ fn main() -> ExitCode {
             )
             .exit();
     };
-    if let Some(name) = lead_only(&command)
-        && let Err(e) = platform::refuse_lead_on_windows(name)
-    {
-        eprintln!("loopherd {name}: {e:#}");
-        return ExitCode::FAILURE;
-    }
     let authority = EmbeddedAuthority::from_env().context("ledger");
     if let Some((name, why)) = refused_to_leads(&command)
         && let Ok(authority) = &authority
@@ -1101,16 +1095,6 @@ fn main() -> ExitCode {
             eprintln!("loopherd {command}: {e:#}");
             ExitCode::FAILURE
         }
-    }
-}
-
-/// The lead commands native Windows doesn't run yet, named.
-fn lead_only(command: &Command) -> Option<&'static str> {
-    match command {
-        Command::BrokerRestart { .. } => Some("broker-restart"),
-        Command::RestartWait { .. } => Some("restart-wait"),
-        Command::Restart { own: true, .. } => Some("restart --self"),
-        _ => None,
     }
 }
 
@@ -1469,7 +1453,7 @@ fn run_revive(
         settle_timeout: Duration::from_secs(30),
         poll_interval: Duration::from_millis(250),
         start_timeout: Duration::from_secs(60),
-        mailboxes: authority.mailboxes().clone(),
+        mailboxes: authority.mailboxes().shared(),
         watch_locks: authority.watch_locks(),
         lock_timeout: Duration::from_secs(600),
         locks: authority.shared_locks(),
@@ -2129,9 +2113,23 @@ fn label_shepherd(authority: &EmbeddedAuthority, place: &shepherd_resume::Place,
     }
 }
 
+/// Starts `restart-wait <name>` detached, handing it `waiter`, and lets go of
+/// `waiter` once the waiter holds it, since a broker lives on: the claim
+/// lasts as long as the waiter runs, and no longer.
 #[cfg(windows)]
-fn spawn_waiter(_: &str, _: lock::Lock) -> Result<()> {
-    Err(platform::unsupported("restart --self's waiter").into())
+fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    let exe = broker::runnable_exe()?;
+    let mut command = std::process::Command::new(&exe);
+    command
+        .args(["restart-wait", name])
+        .env(WAITER_FD, (waiter.as_raw_handle() as usize).to_string())
+        .env_remove("HERDR_PANE_ID");
+    let child = process::spawn_detached_inheriting(&command, waiter.as_handle())
+        .with_context(|| format!("start {} restart-wait", exe.display()))?;
+    waiter
+        .release_once_adopted(Duration::from_secs(10), &child)
+        .with_context(|| format!("hand {name}'s self-restart claim to its waiter"))
 }
 
 /// Starts `restart-wait <name>` in a session of its own, handing it `waiter`.
@@ -2290,7 +2288,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
     let mut authority = authority?;
     // Restart claims are liveness locks, kept on this host.
     let state = authority.local_paths().state.to_path_buf();
-    let mailboxes = authority.mailboxes().clone();
+    let mailboxes = authority.mailboxes().shared();
     // A second handle, since the ledger is borrowed mutably below.
     let handoffs = authority.clone();
     // No member may be named `shepherd`.
@@ -2310,7 +2308,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         own_lineage: &[],
         pane_shell: &pane_shell,
         state: &state,
-        mailboxes: &mailboxes,
+        mailboxes: &*mailboxes,
         handoffs: handoffs.handoffs(),
         paths: &paths,
         caller: None,
@@ -2380,7 +2378,7 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
 }
 
 /// Sends `text` as the shepherd's `self_restart` notification.
-fn notify_self_restart(text: &str, config: &Path, mailboxes: &report::Mailboxes) {
+fn notify_self_restart(text: &str, config: &Path, mailboxes: &dyn report::Mailboxes) {
     let waiting = notify::Waiting {
         herd: None,
         member: context::SHEPHERD.into(),
@@ -2645,7 +2643,7 @@ fn merge_lookups<'a>(config: &Path, gh: &'a dyn github::Merges) -> Option<&'a dy
 
 /// Launches each notification `config` asks for as its own `notify-run`,
 /// so neither a slow command nor its failure holds up the watch.
-fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &report::Mailboxes) {
+fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &dyn report::Mailboxes) {
     if waiting.is_empty() {
         return;
     }
@@ -2778,7 +2776,7 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         claude_pid: process::claude_pid_from_env(&process::ProcFs),
     };
     let mut authority = authority?;
-    let mailboxes = authority.mailboxes().clone();
+    let mailboxes = authority.mailboxes().shared();
     // The ask names where the member writes its handoff.
     let local = authority.local_paths().state.to_path_buf();
     let state = local.clone();
@@ -2807,7 +2805,7 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
             &input,
             &limit,
             &state,
-            &mailboxes,
+            &*mailboxes,
             handoffs.handoffs(),
             &local,
             &note,
@@ -2816,7 +2814,7 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let stopped = stop_hook::stop_hook(
         authority.ledger_mut(),
         &process::ProcFs,
-        &mailboxes,
+        &*mailboxes,
         &pane,
         &input,
         SystemTime::now(),
@@ -2841,10 +2839,10 @@ fn run_herdr_event_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         let json =
             std::env::var("HERDR_PLUGIN_EVENT_JSON").context("no HERDR_PLUGIN_EVENT_JSON")?;
         let mut authority = authority?;
-        let mailboxes = authority.mailboxes().clone();
+        let mailboxes = authority.mailboxes().shared();
         pane_event::event_hook(
             authority.ledger_mut(),
-            &mailboxes,
+            &*mailboxes,
             &event,
             &json,
             socket_from_env().as_deref(),
@@ -2947,7 +2945,7 @@ fn run_subagent_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         .context("read hook input")?;
     let socket = socket_from_env();
     let mut authority = authority?;
-    let mailboxes = authority.mailboxes().clone();
+    let mailboxes = authority.mailboxes().shared();
     let pane = subagent_hook::Pane {
         id: &pane,
         lineage: &own_lineage(),
@@ -2955,7 +2953,7 @@ fn run_subagent_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     };
     subagent_hook::subagent_hook(
         authority.ledger_mut(),
-        &mailboxes,
+        &*mailboxes,
         &pane,
         &input,
         SystemTime::now(),
@@ -3510,10 +3508,12 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
         Some(_) => Some(trust::Trust::of(&Paths::of(authority)?)),
         None => None,
     };
+    let mailboxes = authority.mailboxes().shared();
     let ledger = authority.ledger_mut();
     let spawned = spawn(
         &CliHerdr,
         ledger,
+        &*mailboxes,
         &req,
         inherited.as_deref(),
         trust.as_ref(),
@@ -3545,13 +3545,13 @@ fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
         sandbox: sandbox::probe,
         broker: broker::start,
     };
-    let mailboxes = authority.mailboxes().clone();
+    let mailboxes = authority.mailboxes().shared();
     let ledger = authority.ledger_mut();
     let inherited = inherited_workspace(ledger)?;
     let (message, code) = lead::run(
         &CliHerdr,
         ledger,
-        &mailboxes,
+        &*mailboxes,
         &paths,
         &req,
         args.dry_run,

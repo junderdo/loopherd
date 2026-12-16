@@ -37,7 +37,7 @@ pub struct MergeAlerts {
     lead: String,
     /// The lead's ledger `created`, telling its state from a predecessor's.
     created: String,
-    mailboxes: Mailboxes,
+    mailboxes: std::sync::Arc<dyn Mailboxes>,
     /// Whether the last lookup failed, so a streak warns once.
     failing: bool,
     /// This watch's last lookup, which holds the next off when the window
@@ -61,12 +61,12 @@ struct State {
 }
 
 impl MergeAlerts {
-    pub fn new(herd: &str, lead: &str, created: &str, mailboxes: &Mailboxes) -> MergeAlerts {
+    pub fn new(herd: &str, lead: &str, created: &str, mailboxes: &dyn Mailboxes) -> MergeAlerts {
         MergeAlerts {
             herd: herd.into(),
             lead: lead.into(),
             created: created.into(),
-            mailboxes: mailboxes.clone(),
+            mailboxes: mailboxes.shared(),
             failing: false,
             looked: None,
         }
@@ -184,7 +184,7 @@ impl MergeAlerts {
         // unmarked, and under one lock, so two watches don't each count a part.
         let urls: Vec<&str> = prs.iter().map(|pr| pr.url.as_str()).collect();
         let marked =
-            notify::first_to_notify_each(&self.mailboxes, &self.lead, Kind::MergeAlert, &urls);
+            notify::first_to_notify_each(&*self.mailboxes, &self.lead, Kind::MergeAlert, &urls);
         let unsent = match marked {
             Ok(unsent) => unsent,
             Err(e) => {
@@ -309,6 +309,7 @@ mod rfc3339 {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Barrier};
@@ -348,7 +349,7 @@ mod tests {
                 "cards",
                 "lead-cards",
                 CREATED,
-                &Mailboxes::at(&self.mailboxes()),
+                &FileMailboxes::at(&self.mailboxes()),
             )
         }
 

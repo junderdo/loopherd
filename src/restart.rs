@@ -32,7 +32,7 @@ pub struct RestartRequest<'a> {
     pub pane_shell: &'a dyn Fn(&str) -> Result<Option<Process>>,
     /// loopherd's state dir, holding the `restarts/` claims.
     pub state: &'a Path,
-    pub mailboxes: &'a Mailboxes,
+    pub mailboxes: &'a dyn Mailboxes,
     pub handoffs: &'a dyn Handoffs,
     /// Where a lead's switches and review-round limit are read from.
     pub paths: &'a Paths,
@@ -239,7 +239,7 @@ pub fn restart(
         .err()
         .map(|e| format!("its ledger entry wasn't updated with its pane: {e:#}"));
     let uncleared = ledger
-        .started(name, now, false)
+        .started(req.mailboxes, name, now, false)
         .unwrap_or_else(|e| Some(format!("no start entry in its mailbox: {e:#}")));
     herdr.prompt(name, &resume_prompt(lead, &read))?;
     let unread = match shell {
@@ -266,13 +266,17 @@ pub fn restart(
 
 /// Whether `name`'s handoff waits for a plain restart: its file is there and
 /// it stopped finished since reporting it. Neither herdr's status nor its herd's pause is read.
-pub fn handoff_waiting(mailboxes: &Mailboxes, handoffs: &dyn Handoffs, name: &str) -> Result<bool> {
+pub fn handoff_waiting(
+    mailboxes: &dyn Mailboxes,
+    handoffs: &dyn Handoffs,
+    name: &str,
+) -> Result<bool> {
     Ok(handoffs.find(name).is_some() && not_handed_off(mailboxes, name)?.is_none())
 }
 
 /// Why `name` hasn't handed off cleanly: it must have reported a handoff
 /// since its last start, then stopped finished with nothing in flight.
-fn not_handed_off(mailboxes: &Mailboxes, name: &str) -> Result<Option<String>> {
+fn not_handed_off(mailboxes: &dyn Mailboxes, name: &str) -> Result<Option<String>> {
     Ok(match mailboxes.since_handoff(name)? {
         SinceHandoff::None => Some(format!(
             "{name} hasn't handed off since it started (after a revive, check `loopherd reports --all {name}` for its handoff)"
@@ -290,7 +294,11 @@ fn not_handed_off(mailboxes: &Mailboxes, name: &str) -> Result<Option<String>> {
 
 /// Why `name` can't be restarted without `--force` yet, if anything: it must
 /// have handed off cleanly and show idle or done in herdr.
-fn unfinished(mailboxes: &Mailboxes, name: &str, status: AgentStatus) -> Result<Option<String>> {
+fn unfinished(
+    mailboxes: &dyn Mailboxes,
+    name: &str,
+    status: AgentStatus,
+) -> Result<Option<String>> {
     if let Some(why) = not_handed_off(mailboxes, name)? {
         return Ok(Some(why));
     }
@@ -498,7 +506,7 @@ pub fn schedule_self(
     own_pane: Option<&str>,
     own_lineage: &[Process],
     state: &Path,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     handoffs: &dyn Handoffs,
 ) -> Result<Scheduled> {
     let pane = own_pane.ok_or_else(|| {
@@ -521,7 +529,7 @@ pub fn schedule_self(
 pub fn schedule_member(
     member: &crate::ledger::AgentRecord,
     state: &Path,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     handoffs: &dyn Handoffs,
 ) -> Result<Scheduled> {
     let name = member.name.clone();
@@ -555,11 +563,6 @@ pub fn schedule_member(
     })
 }
 
-#[cfg(windows)]
-pub fn adopt_claim(_: &Path, _: &str, _: i32) -> Result<Lock> {
-    Err(crate::platform::unsupported("restart --self's claim").into())
-}
-
 /// Takes over the self-restart claim for `name` that `restart --self` passed
 /// down as `fd`, refusing any descriptor that isn't that held lock file.
 #[cfg(unix)]
@@ -581,12 +584,42 @@ pub fn adopt_claim(state: &Path, name: &str, fd: std::os::fd::RawFd) -> Result<L
     }
     // SAFETY: fstat showed `fd` open, and nothing else in this process owns it.
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    // Re-locking through the shared open file succeeds only for the holder.
-    let claim = Lock::try_take(file)?.ok_or_else(not_held)?;
+    let claim = Lock::adopt(file)?.ok_or_else(not_held)?;
     // Kept here, but not passed on to the herdr calls the waiter makes.
     // SAFETY: fcntl only sets close-on-exec on a descriptor `claim` owns.
     unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     Ok(claim)
+}
+
+/// Takes over the self-restart claim for `name` that `restart --self` passed
+/// down as the handle `value`, refusing any handle that isn't that lock file,
+/// by volume serial and file index, held by another process.
+#[cfg(windows)]
+pub fn adopt_claim(state: &Path, name: &str, value: i32) -> Result<Lock> {
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let not_held = || anyhow!("this process doesn't hold {name}'s self-restart claim");
+    let id = |file: &std::fs::File| {
+        crate::platform::file_id(file)
+            .ok()
+            .map(|id| (id.volume, id.index))
+    };
+    let handle = value as isize as RawHandle;
+    // SAFETY: not dropped, so a handle this process owns elsewhere stays open;
+    // reading a value that isn't an open file handle fails.
+    let passed = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
+    // Read first: the open below could take the value of a handle that wasn't open.
+    let passed_id = id(&passed).ok_or_else(not_held)?;
+    let path = state.join("restarts").join(format!("{name}.waiter.lock"));
+    let lock = std::fs::File::open(&path).map_err(|_| not_held())?;
+    if id(&lock) != Some(passed_id) {
+        return Err(not_held());
+    }
+    let file = std::mem::ManuallyDrop::into_inner(passed);
+    // Kept here, but not passed on to the herdr calls the waiter makes.
+    // SAFETY: only clears the inherit flag of a handle `file` owns.
+    unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    Lock::adopt(file)?.ok_or_else(not_held)
 }
 
 /// `name`'s `kind` lock under the state dir, or `None` while another holds it.
@@ -657,6 +690,7 @@ fn wait_for_new_session(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::collections::BTreeMap;
     use std::fs;
 
@@ -773,9 +807,15 @@ mod tests {
         ) -> anyhow::Result<crate::ledger::RemovedHerd> {
             unreachable!()
         }
-        fn started(&mut self, n: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            self.ledger.started(n, at, resumed)?;
-            FileLedger::new(self.state.join("ledger.json")).started(n, at, resumed)
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            n: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.ledger.started(mailboxes, n, at, resumed)?;
+            FileLedger::new(self.state.join("ledger.json")).started(mailboxes, n, at, resumed)
         }
     }
 
@@ -848,7 +888,7 @@ mod tests {
 
         fn put_at(&self, at: &str, body: Body) {
             let at = humantime::parse_rfc3339(at).unwrap();
-            Mailboxes::at(&self.state.path().join("reports"))
+            FileMailboxes::at(&self.state.path().join("reports"))
                 .append("lh-1", &Entry::new(at, body))
                 .unwrap();
         }
@@ -910,7 +950,7 @@ mod tests {
                 force,
                 own_pane,
                 state: self.state.path(),
-                mailboxes: &Mailboxes::in_state(self.state.path()),
+                mailboxes: &FileMailboxes::in_state(self.state.path()),
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
                 caller: self.caller,
@@ -1009,7 +1049,7 @@ mod tests {
                 own_lineage: &[],
                 pane_shell: &|_| Ok(Some(crate::process::PANE_SHELL)),
                 state: self.state.path(),
-                mailboxes: &Mailboxes::in_state(self.state.path()),
+                mailboxes: &FileMailboxes::in_state(self.state.path()),
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
                 caller: None,
@@ -1028,7 +1068,7 @@ mod tests {
         }
 
         fn notes(&self) -> Vec<String> {
-            Mailboxes::at(&self.state.path().join("reports"))
+            FileMailboxes::at(&self.state.path().join("reports"))
                 .history("lh-1")
                 .unwrap()
                 .0
@@ -1150,7 +1190,7 @@ mod tests {
         let w = World::new();
         w.handed_off();
         let reports = w.state.path().join("reports");
-        crate::awaiting::mark(&Mailboxes::at(&reports), "p-stuck", "lh-1").unwrap();
+        crate::awaiting::mark(&FileMailboxes::at(&reports), "p-stuck", "lh-1").unwrap();
         fs::remove_file(reports.join(".awaiting-p-stuck.lock")).unwrap();
         fs::create_dir(reports.join(".awaiting-p-stuck.lock")).unwrap();
 
@@ -1515,7 +1555,7 @@ mod tests {
             stop.as_bytes(),
             &crate::context::fixed_limit(100),
             w.state.path(),
-            &Mailboxes::in_state(w.state.path()),
+            &FileMailboxes::in_state(w.state.path()),
             &crate::handoff::FileHandoffs::new(w.state.path()),
             w.state.path(),
             &|_| Ok(()),
@@ -2906,7 +2946,7 @@ mod tests {
             own_pane,
             &[],
             w.state.path(),
-            &Mailboxes::in_state(w.state.path()),
+            &FileMailboxes::in_state(w.state.path()),
             &crate::handoff::FileHandoffs::new(w.state.path()),
         )
     }
@@ -3350,7 +3390,7 @@ mod tests {
                 Some("w1:p1"),
                 &[],
                 w.state.path(),
-                &Mailboxes::in_state(w.state.path()),
+                &FileMailboxes::in_state(w.state.path()),
                 &crate::handoff::FileHandoffs::new(w.state.path())
             )
             .err()
@@ -3364,15 +3404,13 @@ mod tests {
 
     #[test]
     fn a_waiter_adopts_only_the_claim_its_self_restart_took() {
-        use std::os::fd::IntoRawFd;
+        let passed = |file: fs::File| std::os::fd::IntoRawFd::into_raw_fd(file);
         let w = World::new();
         w.put(Body::Handoff { text: "x".into() });
         let scheduled = schedule(&w, Some("w1:p1")).unwrap();
-        let shared = scheduled.waiter.try_clone().unwrap().into_raw_fd();
+        let shared = passed(scheduled.waiter.try_clone().unwrap());
         assert!(adopt_claim(w.state.path(), "lh-1", shared).is_ok());
-        let other = fs::File::create(w.state.path().join("other"))
-            .unwrap()
-            .into_raw_fd();
+        let other = passed(fs::File::create(w.state.path().join("other")).unwrap());
         let err = format!(
             "{:#}",
             adopt_claim(w.state.path(), "lh-1", other).unwrap_err()
@@ -3400,5 +3438,31 @@ mod tests {
             format!("{:#}", lead.unwrap_err()),
             "lh-1 can't restart itself mid-turn; run `loopherd restart --self` to restart once this turn ends"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::os::windows::io::IntoRawHandle;
+
+    fn passed(file: std::fs::File) -> i32 {
+        file.into_raw_handle() as i32
+    }
+
+    #[test]
+    fn a_waiter_adopts_its_held_claim_and_refuses_another_held_lock_file() {
+        let state = tempfile::tempdir().unwrap();
+        let claim = take(state.path(), "lh-1", "waiter").unwrap().unwrap();
+        let other = take(state.path(), "lh-2", "waiter").unwrap().unwrap();
+
+        let refused = adopt_claim(state.path(), "lh-1", passed(other.try_clone().unwrap()));
+        let adopted = adopt_claim(state.path(), "lh-1", passed(claim.try_clone().unwrap()));
+
+        assert_eq!(
+            format!("{:#}", refused.unwrap_err()),
+            "this process doesn't hold lh-1's self-restart claim"
+        );
+        assert!(adopted.is_ok());
     }
 }

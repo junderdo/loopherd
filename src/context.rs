@@ -384,7 +384,7 @@ pub fn handoff_block(
     input: &[u8],
     limit: &dyn Fn(Option<&str>) -> Result<SessionLimit>,
     state: &Path,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     handoffs: &dyn Handoffs,
     local: &Path,
     note: &dyn Fn(String) -> Result<()>,
@@ -459,7 +459,7 @@ fn ask(
     session: &str,
     limit: u64,
     state: &Path,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     handoffs: &dyn Handoffs,
     local: &Path,
     note: &dyn Fn(String) -> Result<()>,
@@ -510,7 +510,7 @@ fn ask(
 fn written_this_run(
     handoffs: &dyn Handoffs,
     handoff: &Path,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     name: &str,
 ) -> Result<bool> {
     let (entries, _) = mailboxes.history(name)?;
@@ -808,6 +808,7 @@ fn last_turn(transcript: &Path) -> Option<Turn> {
 mod tests {
     use super::*;
     use crate::ledger::Role;
+    use crate::report::FileMailboxes;
 
     /// [`super::handoff_block`] with the handoffs in `state`.
     fn handoff_block(
@@ -815,7 +816,7 @@ mod tests {
         input: &[u8],
         limit: &dyn Fn(Option<&str>) -> Result<SessionLimit>,
         state: &Path,
-        mailboxes: &Mailboxes,
+        mailboxes: &dyn Mailboxes,
         note: &dyn Fn(String) -> Result<()>,
     ) -> Check {
         let handoffs = crate::handoff::FileHandoffs::new(state);
@@ -1096,7 +1097,7 @@ mod tests {
                 input,
                 &fixed_limit(limit),
                 &self.state(),
-                &Mailboxes::in_state(&self.state()),
+                &FileMailboxes::in_state(&self.state()),
                 &|_| Ok(()),
             )
             .reason
@@ -1229,7 +1230,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &fixed_limit(100),
             &w.state(),
-            &Mailboxes::in_state(&w.state()),
+            &FileMailboxes::in_state(&w.state()),
             &|_| Ok(()),
         );
 
@@ -1331,7 +1332,7 @@ mod tests {
 
     fn posted(state: &Path, name: &str, at: &str, body: Body) {
         let at = humantime::parse_rfc3339(at).unwrap();
-        Mailboxes::at(&state.join("reports"))
+        FileMailboxes::at(&state.join("reports"))
             .append(name, &crate::report::Entry::new(at, body))
             .unwrap();
     }
@@ -1486,7 +1487,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &fixed_limit(100),
             &w.state(),
-            &Mailboxes::in_state(&w.state()),
+            &FileMailboxes::in_state(&w.state()),
             &note,
         )
         .reason
@@ -1553,7 +1554,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &fixed_limit(100),
             &w.state(),
-            &Mailboxes::in_state(&w.state()),
+            &FileMailboxes::in_state(&w.state()),
             &|text| panic!("noted {text}"),
         )
         .reason
@@ -1582,7 +1583,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &fixed_limit(100),
             &w.state(),
-            &Mailboxes::in_state(&w.state()),
+            &FileMailboxes::in_state(&w.state()),
             &|_| anyhow::bail!("mailbox full"),
         )
         .reason
@@ -1606,7 +1607,7 @@ mod tests {
                 &w.stop("s1", &t, ""),
                 &fixed_limit(100),
                 &w.state(),
-                &Mailboxes::in_state(&w.state()),
+                &FileMailboxes::in_state(&w.state()),
                 &|_| Ok(())
             )
             .reason
@@ -1627,7 +1628,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &broken,
             &w.state(),
-            &Mailboxes::in_state(&w.state()),
+            &FileMailboxes::in_state(&w.state()),
             &|_| anyhow::bail!("mailbox full"),
         )
         .reason
@@ -1649,7 +1650,7 @@ mod tests {
                     &stop,
                     &broken,
                     &w.state(),
-                    &Mailboxes::in_state(&w.state()),
+                    &FileMailboxes::in_state(&w.state()),
                     &note
                 )
                 .reason
@@ -1675,7 +1676,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &|_| Err(anyhow::anyhow!("bad")),
             &w.state(),
-            &Mailboxes::in_state(&w.state()),
+            &FileMailboxes::in_state(&w.state()),
             &|_| anyhow::bail!("mailbox full"),
         )
         .reason
@@ -1697,7 +1698,7 @@ mod tests {
             &w.stop("s1", &t, ""),
             &|_| Err(anyhow::anyhow!("bad")),
             &w.state(),
-            &Mailboxes::in_state(&w.state()),
+            &FileMailboxes::in_state(&w.state()),
             &|_| anyhow::bail!("mailbox full"),
         );
         assert!(noted.reason.is_err());
@@ -1712,7 +1713,7 @@ mod tests {
             &w.stop("s2", &t, ""),
             &fixed_limit(100),
             &w.state(),
-            &Mailboxes::in_state(&w.state()),
+            &FileMailboxes::in_state(&w.state()),
             &|_| Ok(()),
         );
         assert!(asked.reason.is_err());
@@ -1736,7 +1737,7 @@ mod tests {
                 input,
                 limit,
                 &w.state(),
-                &Mailboxes::in_state(&w.state()),
+                &FileMailboxes::in_state(&w.state()),
                 &|_| Ok(()),
             )
             .measured
@@ -1888,7 +1889,7 @@ mod tests {
                 &w.stop("s1", &t, ""),
                 &limit,
                 &w.state(),
-                &Mailboxes::in_state(&w.state()),
+                &FileMailboxes::in_state(&w.state()),
                 &|_| Ok(()),
             );
             assert_eq!(
@@ -1919,7 +1920,7 @@ mod tests {
                 &w.stop(session, &t, ""),
                 &limit,
                 &w.state(),
-                &Mailboxes::in_state(&w.state()),
+                &FileMailboxes::in_state(&w.state()),
                 &|text| {
                     noted.borrow_mut().push(text);
                     Ok(())
@@ -1956,7 +1957,7 @@ mod tests {
                 &w.stop("s1", &t, ""),
                 &limit,
                 &w.state(),
-                &Mailboxes::in_state(&w.state()),
+                &FileMailboxes::in_state(&w.state()),
                 &|text| {
                     noted.borrow_mut().push(text);
                     Ok(())
@@ -2007,7 +2008,7 @@ mod tests {
             input,
             &|_| Err(anyhow::anyhow!("bad")),
             &w.state(),
-            &Mailboxes::in_state(&w.state()),
+            &FileMailboxes::in_state(&w.state()),
             &|text| {
                 noted.borrow_mut().push(text);
                 Ok(())

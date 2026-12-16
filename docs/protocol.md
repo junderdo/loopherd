@@ -107,7 +107,7 @@ same fold.
 ### Compaction
 
 An authority may **compact** a herd's log through a `seq` it chooses, from
-0 to the log's last `seq` (D292); compacting through 0 drops nothing.
+0 to the log's last `seq` (D295); compacting through 0 drops nothing.
 The events up to that `seq` are folded into a stored snapshot and dropped. When to compact is the authority's policy;
 this page fixes only what compaction must keep:
 

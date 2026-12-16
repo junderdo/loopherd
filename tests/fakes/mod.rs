@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 /// `.exe`, runs it through Git Bash, so `Command::new("<name>")` finds it
 /// when the command sets `PATH`; otherwise Windows looks in System32 first.
 /// Killing the launcher leaves its Git Bash running.
+#[allow(dead_code)] // Not every test file that reads fakes' helpers writes a fake.
 pub fn executable(path: &Path, contents: impl AsRef<[u8]>) {
     #[cfg(unix)]
     unix::executable(path, contents.as_ref());
@@ -157,6 +158,7 @@ mod unix {
     /// Writes from a child process: a file this process held open for
     /// writing can leak into a sibling test's fork and make running `path`
     /// fail with ETXTBSY.
+    #[allow(dead_code)]
     pub fn executable(path: &Path, contents: &[u8]) {
         let mut child = Command::new("/bin/sh")
             .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
@@ -190,6 +192,7 @@ mod windows {
     const GIT_BASH_PATH: &str = include_str!("git_bash_path.rs");
     include!("git_bash_path.rs");
 
+    #[allow(dead_code)]
     pub fn executable(path: &Path, contents: &[u8]) {
         std::fs::write(path, contents).unwrap();
         let mut exe = path.as_os_str().to_owned();

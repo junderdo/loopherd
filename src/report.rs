@@ -242,7 +242,7 @@ pub enum Unknown {
 /// Appends a report from the member `who` resolves to; returns its name.
 pub fn report(
     ledger: &dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     who: &Reporter,
     kind: Kind,
     text: &str,
@@ -255,85 +255,144 @@ pub fn report(
 
 const DIR: &str = "reports";
 
-/// The members' mailboxes and the cursors that read them, in one directory.
-#[derive(Clone, Debug)]
-pub struct Mailboxes {
-    dir: PathBuf,
-}
-
-impl Mailboxes {
-    /// The mailboxes under `reports` in the state dir.
-    pub fn in_state(state: &Path) -> Mailboxes {
-        Mailboxes::at(&local::dir(state))
-    }
-
-    /// The mailboxes kept directly in `dir`.
-    pub fn at(dir: &Path) -> Mailboxes {
-        Mailboxes {
-            dir: dir.to_path_buf(),
-        }
-    }
-
+/// The members' mailboxes and the cursors that read them.
+pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     /// Whether `name` has a mailbox in either layout.
-    pub fn has(&self, name: &str) -> bool {
-        has_mailbox(&self.dir, name)
-    }
-
-    pub fn append(&self, name: &str, entry: &Entry) -> Result<()> {
-        append(&self.dir, name, entry)
-    }
-
+    fn has(&self, name: &str) -> bool;
+    fn append(&self, name: &str, entry: &Entry) -> Result<()>;
     /// Appends `entry` unless `already` holds for the entries there, read
     /// under the same lock. Returns whether it appended.
-    pub fn append_unless(
+    fn append_unless(
         &self,
         name: &str,
         entry: &Entry,
-        already: impl Fn(&[Entry]) -> bool,
-    ) -> Result<bool> {
-        append_unless(&self.dir, name, entry, already)
-    }
-
+        already: &dyn Fn(&[Entry]) -> bool,
+    ) -> Result<bool>;
     /// Every entry in `name`'s mailbox in file order, and what it skipped.
     /// Reads no cursor and takes no lock.
-    pub fn history(&self, name: &str) -> Result<(Vec<Entry>, Skipped)> {
-        history(&self.dir, name)
-    }
-
+    fn history(&self, name: &str) -> Result<(Vec<Entry>, Skipped)>;
     /// Reads `name`'s mailbox back to its last handoff or start.
-    pub fn since_handoff(&self, name: &str) -> Result<SinceHandoff> {
-        since_handoff(&self.dir, name)
-    }
-
+    fn since_handoff(&self, name: &str) -> Result<SinceHandoff>;
     /// The reports `filter` selects, one rendered line each, unread only
     /// unless `filter.all`; marks those read. Unread, questions come first.
-    pub fn reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<Read> {
-        reports(ledger, &self.dir, filter)
-    }
-
+    fn reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<Read>;
     /// [`Mailboxes::reports`], leaving the cursor where it was until the
     /// caller saves `Pending`, once what was read is safely out.
-    pub fn peek_reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<(Read, Pending)> {
-        reports_with(ledger, &self.dir, filter, Locked::Take)
-    }
-
+    fn peek_reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<(Read, Pending)>;
     /// Each of `names` with an unread `stop`, `blocked` or `gone` entry,
     /// with its whole mailbox so a stop can be judged against what came
     /// before. Saving `Pending` marks everything read on the watch cursor,
     /// which `reports` never moves.
-    pub fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
-        unread_wakes(&self.dir, names)
+    fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)>;
+    /// The small per-member marks kept beside the mailboxes.
+    fn marks(&self) -> Box<dyn Marks + '_>;
+    /// Another handle on the same mailboxes, for a holder that outlives this borrow.
+    fn shared(&self) -> std::sync::Arc<dyn Mailboxes>;
+}
+
+/// The mailboxes as files in one directory.
+#[derive(Clone, Debug)]
+pub struct FileMailboxes {
+    dir: PathBuf,
+}
+
+impl FileMailboxes {
+    /// The mailboxes under `reports` in the state dir.
+    pub fn in_state(state: &Path) -> FileMailboxes {
+        FileMailboxes::at(&local::dir(state))
     }
 
-    /// The small per-member files kept beside the mailboxes.
-    pub fn marks(&self) -> Marks<'_> {
-        Marks { dir: &self.dir }
+    /// The mailboxes kept directly in `dir`.
+    pub fn at(dir: &Path) -> FileMailboxes {
+        FileMailboxes {
+            dir: dir.to_path_buf(),
+        }
     }
 }
 
-/// Per-member marks beside the mailboxes: each `<member>.<kind>` is one
-/// file. An empty `member` names a mark of the whole store, `.<kind>`.
-pub struct Marks<'a> {
+impl Mailboxes for FileMailboxes {
+    fn has(&self, name: &str) -> bool {
+        has_mailbox(&self.dir, name)
+    }
+
+    fn append(&self, name: &str, entry: &Entry) -> Result<()> {
+        append(&self.dir, name, entry)
+    }
+
+    fn append_unless(
+        &self,
+        name: &str,
+        entry: &Entry,
+        already: &dyn Fn(&[Entry]) -> bool,
+    ) -> Result<bool> {
+        append_unless(&self.dir, name, entry, already)
+    }
+
+    fn history(&self, name: &str) -> Result<(Vec<Entry>, Skipped)> {
+        history(&self.dir, name)
+    }
+
+    fn since_handoff(&self, name: &str) -> Result<SinceHandoff> {
+        since_handoff(&self.dir, name)
+    }
+
+    fn reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<Read> {
+        reports(ledger, &self.dir, filter)
+    }
+
+    fn peek_reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<(Read, Pending)> {
+        reports_with(ledger, &self.dir, filter, Locked::Take)
+    }
+
+    fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
+        unread_wakes(&self.dir, names)
+    }
+
+    fn marks(&self) -> Box<dyn Marks + '_> {
+        Box::new(FileMarks { dir: &self.dir })
+    }
+
+    fn shared(&self) -> std::sync::Arc<dyn Mailboxes> {
+        std::sync::Arc::new(self.clone())
+    }
+}
+
+/// Per-member marks beside the mailboxes, each `<member>.<kind>`. An empty
+/// `member` names a mark of the whole store, `.<kind>`.
+pub trait Marks {
+    /// Makes the mark unless it exists. Returns whether this call made it.
+    fn create_new(&self, member: &str, kind: &str) -> Result<bool>;
+    fn exists(&self, member: &str, kind: &str) -> bool;
+    /// The mark's stamp, or `None` when there is no mark.
+    fn stamp(&self, member: &str, kind: &str) -> Result<Option<Stamp>>;
+    /// Removes the mark; one that isn't there is already removed.
+    fn remove(&self, member: &str, kind: &str) -> Result<()>;
+    /// Every member with a `kind` mark, and its stamp.
+    fn list(&self, kind: &str) -> Result<Vec<(String, Stamp)>>;
+    /// The mark's text, or `None` when there is no mark.
+    fn read(&self, member: &str, kind: &str) -> Result<Option<String>>;
+    /// Replaces the mark's text whole, so a writer killed midway leaves the
+    /// old text.
+    fn write(&self, member: &str, kind: &str, text: &str) -> Result<()>;
+    /// Takes the mark's lock, `<member>.<kind>.lock`, within `wait`, for a
+    /// read and change that no other holder interleaves with.
+    fn hold(&self, member: &str, kind: &str, wait: Duration) -> Result<Held>;
+    /// Takes the mark's lock as [`Marks::hold`] does, or `None` at once if
+    /// another holder has it, without looking that holder up.
+    fn try_hold(&self, member: &str, kind: &str) -> Result<Option<Held>>;
+    /// The store marks named `.<prefix><name>`, as each `name`.
+    fn named(&self, prefix: &str) -> Result<Vec<String>>;
+    /// Appends `text`, making the mark if there is none. Refuses what
+    /// [`Held`]'s writes refuse.
+    fn append(&self, member: &str, kind: &str, text: &str) -> Result<()>;
+    /// Appends each of `lines` the mark doesn't hold yet, under its lock, so
+    /// two calls never split a set of lines between them. Returns how many
+    /// it appended.
+    fn add_lines(&self, member: &str, kind: &str, lines: &[String]) -> Result<usize>;
+}
+
+/// The marks as `<member>.<kind>` files in the mailboxes' directory.
+struct FileMarks<'a> {
     dir: &'a Path,
 }
 
@@ -344,148 +403,13 @@ pub struct Stamp {
     pub modified: SystemTime,
 }
 
-impl Marks<'_> {
+impl FileMarks<'_> {
     fn path(&self, member: &str, kind: &str) -> PathBuf {
         self.dir.join(format!("{member}.{kind}"))
     }
 
     fn create_dir(&self) -> Result<()> {
         fs::create_dir_all(self.dir).with_context(|| format!("create {}", self.dir.display()))
-    }
-
-    /// Makes the mark unless it exists. Returns whether this call made it.
-    pub fn create_new(&self, member: &str, kind: &str) -> Result<bool> {
-        self.create_dir()?;
-        let path = self.path(member, kind);
-        let mut options = OpenOptions::new();
-        options.write(true);
-        match open_with_mode(&mut options, &path, MARK_MODE, Create::New) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
-        }
-    }
-
-    pub fn exists(&self, member: &str, kind: &str) -> bool {
-        self.path(member, kind).exists()
-    }
-
-    /// The mark's stamp, or `None` when there is no mark.
-    pub fn stamp(&self, member: &str, kind: &str) -> Result<Option<Stamp>> {
-        stamp(&self.path(member, kind))
-    }
-
-    /// Removes the mark; one that isn't there is already removed.
-    pub fn remove(&self, member: &str, kind: &str) -> Result<()> {
-        let path = self.path(member, kind);
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                Err(e).with_context(|| format!("remove {}", path.display()))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Every member with a `kind` mark, and its stamp.
-    pub fn list(&self, kind: &str) -> Result<Vec<(String, Stamp)>> {
-        let entries = match fs::read_dir(self.dir) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
-            entries => entries.with_context(|| format!("read {}", self.dir.display()))?,
-        };
-        let mut marks = vec![];
-        for entry in entries {
-            let entry = entry.with_context(|| format!("read {}", self.dir.display()))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(member) = name.strip_suffix(kind).and_then(|n| n.strip_suffix('.')) else {
-                continue;
-            };
-            if let Some(stamp) = stamp(&entry.path())? {
-                marks.push((member.to_string(), stamp));
-            }
-        }
-        Ok(marks)
-    }
-
-    /// The mark's text, or `None` when there is no mark.
-    pub fn read(&self, member: &str, kind: &str) -> Result<Option<String>> {
-        read_regular(&self.path(member, kind))
-    }
-
-    /// Replaces the mark's text whole, so a writer killed midway leaves the
-    /// old text.
-    pub fn write(&self, member: &str, kind: &str, text: &str) -> Result<()> {
-        self.hold(member, kind, crate::lock::BRIEF)?.write(text)
-    }
-
-    /// Takes the mark's lock, `<member>.<kind>.lock`, within `wait`, for a
-    /// read and change that no other holder interleaves with.
-    pub fn hold(&self, member: &str, kind: &str, wait: Duration) -> Result<Held> {
-        let given_up = Instant::now() + wait;
-        loop {
-            if let Some(held) = self.try_hold(member, kind)? {
-                return Ok(held);
-            }
-            if Instant::now() >= given_up {
-                let lock = self.path(member, &format!("{kind}.lock"));
-                let holder =
-                    open_regular(&lock).map_or_else(|_| String::new(), |f| crate::lock::holder(&f));
-                bail!(
-                    "{} stayed locked for {}{holder}",
-                    lock.display(),
-                    humantime::format_duration(wait)
-                );
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// Takes the mark's lock as [`Marks::hold`] does, or `None` at once if
-    /// another holder has it, without looking that holder up.
-    pub fn try_hold(&self, member: &str, kind: &str) -> Result<Option<Held>> {
-        self.create_dir()?;
-        let lock = self.path(member, &format!("{kind}.lock"));
-        let file = open_regular(&lock)?;
-        let taken = Lock::try_take(file).with_context(|| format!("lock {}", lock.display()))?;
-        Ok(taken.map(|lock| Held {
-            path: self.path(member, kind),
-            new: self.path(member, &format!("{kind}.new")),
-            _lock: lock,
-        }))
-    }
-
-    /// The store marks named `.<prefix><name>`, as each `name`.
-    pub fn named(&self, prefix: &str) -> Result<Vec<String>> {
-        let entries = match fs::read_dir(self.dir) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
-            entries => entries.with_context(|| format!("read {}", self.dir.display()))?,
-        };
-        let mut names = vec![];
-        for entry in entries {
-            let entry = entry.with_context(|| format!("read {}", self.dir.display()))?;
-            let file = entry.file_name();
-            let name = (file.to_str())
-                .and_then(|n| n.strip_prefix('.')?.strip_prefix(prefix))
-                .filter(|n| !n.ends_with(".lock") && !n.ends_with(".new"));
-            names.extend(name.map(str::to_string));
-        }
-        Ok(names)
-    }
-
-    /// Appends `text`, making the mark if there is none. Refuses what
-    /// [`Held`]'s writes refuse.
-    pub fn append(&self, member: &str, kind: &str, text: &str) -> Result<()> {
-        self.create_dir()?;
-        let path = self.path(member, kind);
-        open_plain(&path, OpenOptions::new().append(true))?
-            .write_all(text.as_bytes())
-            .with_context(|| format!("write {}", path.display()))
-    }
-
-    /// Appends each of `lines` the mark doesn't hold yet, under its lock, so
-    /// two calls never split a set of lines between them. Returns how many
-    /// it appended.
-    pub fn add_lines(&self, member: &str, kind: &str, lines: &[String]) -> Result<usize> {
-        self.add_lines_within(member, kind, lines, crate::lock::BRIEF)
     }
 
     fn add_lines_within(
@@ -516,6 +440,126 @@ impl Marks<'_> {
                 .with_context(|| format!("write {}", path.display()))?;
         }
         Ok(new.len())
+    }
+}
+
+impl Marks for FileMarks<'_> {
+    fn create_new(&self, member: &str, kind: &str) -> Result<bool> {
+        self.create_dir()?;
+        let path = self.path(member, kind);
+        let mut options = OpenOptions::new();
+        options.write(true);
+        match open_with_mode(&mut options, &path, MARK_MODE, Create::New) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
+        }
+    }
+
+    fn exists(&self, member: &str, kind: &str) -> bool {
+        self.path(member, kind).exists()
+    }
+
+    fn stamp(&self, member: &str, kind: &str) -> Result<Option<Stamp>> {
+        stamp(&self.path(member, kind))
+    }
+
+    fn remove(&self, member: &str, kind: &str) -> Result<()> {
+        let path = self.path(member, kind);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn list(&self, kind: &str) -> Result<Vec<(String, Stamp)>> {
+        let entries = match fs::read_dir(self.dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+            entries => entries.with_context(|| format!("read {}", self.dir.display()))?,
+        };
+        let mut marks = vec![];
+        for entry in entries {
+            let entry = entry.with_context(|| format!("read {}", self.dir.display()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(member) = name.strip_suffix(kind).and_then(|n| n.strip_suffix('.')) else {
+                continue;
+            };
+            if let Some(stamp) = stamp(&entry.path())? {
+                marks.push((member.to_string(), stamp));
+            }
+        }
+        Ok(marks)
+    }
+
+    fn read(&self, member: &str, kind: &str) -> Result<Option<String>> {
+        read_regular(&self.path(member, kind))
+    }
+
+    fn write(&self, member: &str, kind: &str, text: &str) -> Result<()> {
+        self.hold(member, kind, crate::lock::BRIEF)?.write(text)
+    }
+
+    fn hold(&self, member: &str, kind: &str, wait: Duration) -> Result<Held> {
+        let given_up = Instant::now() + wait;
+        loop {
+            if let Some(held) = self.try_hold(member, kind)? {
+                return Ok(held);
+            }
+            if Instant::now() >= given_up {
+                let lock = self.path(member, &format!("{kind}.lock"));
+                let holder =
+                    open_regular(&lock).map_or_else(|_| String::new(), |f| crate::lock::holder(&f));
+                bail!(
+                    "{} stayed locked for {}{holder}",
+                    lock.display(),
+                    humantime::format_duration(wait)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn try_hold(&self, member: &str, kind: &str) -> Result<Option<Held>> {
+        self.create_dir()?;
+        let lock = self.path(member, &format!("{kind}.lock"));
+        let file = open_regular(&lock)?;
+        let taken = Lock::try_take(file).with_context(|| format!("lock {}", lock.display()))?;
+        Ok(taken.map(|lock| Held {
+            path: self.path(member, kind),
+            new: self.path(member, &format!("{kind}.new")),
+            _lock: lock,
+        }))
+    }
+
+    fn named(&self, prefix: &str) -> Result<Vec<String>> {
+        let entries = match fs::read_dir(self.dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+            entries => entries.with_context(|| format!("read {}", self.dir.display()))?,
+        };
+        let mut names = vec![];
+        for entry in entries {
+            let entry = entry.with_context(|| format!("read {}", self.dir.display()))?;
+            let file = entry.file_name();
+            let name = (file.to_str())
+                .and_then(|n| n.strip_prefix('.')?.strip_prefix(prefix))
+                .filter(|n| !n.ends_with(".lock") && !n.ends_with(".new"));
+            names.extend(name.map(str::to_string));
+        }
+        Ok(names)
+    }
+
+    fn append(&self, member: &str, kind: &str, text: &str) -> Result<()> {
+        self.create_dir()?;
+        let path = self.path(member, kind);
+        open_plain(&path, OpenOptions::new().append(true))?
+            .write_all(text.as_bytes())
+            .with_context(|| format!("write {}", path.display()))
+    }
+
+    fn add_lines(&self, member: &str, kind: &str, lines: &[String]) -> Result<usize> {
+        self.add_lines_within(member, kind, lines, crate::lock::BRIEF)
     }
 }
 
@@ -1576,7 +1620,7 @@ mod portable_tests {
     #[test]
     fn a_marks_stamp_holds_while_it_is_unchanged_and_moves_when_it_is_rewritten() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         let marks = mailboxes.marks();
         marks.write("lh-1", "merges", "one").unwrap();
 
@@ -1689,8 +1733,7 @@ mod tests {
     #[test]
     fn adding_lines_to_a_mark_that_stays_locked_names_its_holder() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
-        let marks = mailboxes.marks();
+        let marks = FileMarks { dir: dir.path() };
         let line = ["line".to_string()];
         marks.add_lines("lh-1", "notified", &line).unwrap();
         let path = marks.path("lh-1", "notified");
@@ -1726,7 +1769,7 @@ mod tests {
 
         let name = report(
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &from_pane("w1:p2"),
             Kind::Done,
             "opened PR #9",
@@ -1757,7 +1800,7 @@ mod tests {
 
         let name = report(
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &who,
             Kind::Note,
             "hi",
@@ -1807,7 +1850,7 @@ mod tests {
             };
             let err = report(
                 &ledger,
-                &Mailboxes::at(dir.path()),
+                &FileMailboxes::at(dir.path()),
                 &who,
                 Kind::Note,
                 "hi",
@@ -1826,7 +1869,7 @@ mod tests {
             as_name: Some(name),
             own_lineage: &[],
         };
-        report(ledger, &Mailboxes::at(dir), &who, kind, text, at(time)).unwrap();
+        report(ledger, &FileMailboxes::at(dir), &who, kind, text, at(time)).unwrap();
     }
 
     const UNREAD: Filter = Filter {
@@ -2675,7 +2718,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, dir.path().join("lh-1/mailbox.jsonl")).unwrap();
         let entry = Entry::new(at("2026-11-01T10:00:00Z"), Body::report(Kind::Note, "hi"));
 
-        let err = Mailboxes::at(dir.path())
+        let err = FileMailboxes::at(dir.path())
             .append("lh-1", &entry)
             .unwrap_err();
 
@@ -2692,7 +2735,7 @@ mod tests {
         fs::hard_link(&target, dir.path().join("lh-1/mailbox.jsonl")).unwrap();
         let entry = Entry::new(at("2026-11-01T10:00:00Z"), Body::report(Kind::Note, "hi"));
 
-        let err = Mailboxes::at(dir.path())
+        let err = FileMailboxes::at(dir.path())
             .append("lh-1", &entry)
             .unwrap_err();
 
@@ -2707,7 +2750,7 @@ mod tests {
         fs::write(&target, "the human's settings").unwrap();
         std::os::unix::fs::symlink(&target, dir.path().join("watch-lead.fired")).unwrap();
 
-        let err = Mailboxes::at(dir.path())
+        let err = FileMailboxes::at(dir.path())
             .marks()
             .append("watch-lead", "fired", "resumed\n")
             .unwrap_err();
@@ -2723,7 +2766,7 @@ mod tests {
         fs::write(&target, "the human's settings").unwrap();
         fs::hard_link(&target, dir.path().join("watch-lead.fired")).unwrap();
 
-        let err = Mailboxes::at(dir.path())
+        let err = FileMailboxes::at(dir.path())
             .marks()
             .append("watch-lead", "fired", "resumed\n")
             .unwrap_err();
@@ -2747,7 +2790,7 @@ mod tests {
             .open(&path)
             .unwrap();
 
-        let err = Mailboxes::at(dir.path())
+        let err = FileMailboxes::at(dir.path())
             .marks()
             .append("watch-lead", "fired", "resumed\n")
             .unwrap_err();
@@ -2762,7 +2805,7 @@ mod tests {
         fs::write(&target, "the human's settings").unwrap();
         std::os::unix::fs::symlink(&target, dir.path().join("lh-1.notified")).unwrap();
 
-        let err = Mailboxes::at(dir.path())
+        let err = FileMailboxes::at(dir.path())
             .marks()
             .add_lines("lh-1", "notified", &["merged".to_string()])
             .unwrap_err();
@@ -2781,7 +2824,7 @@ mod tests {
 
         let reports = dir.path().to_path_buf();
         let added = within_a_second(move || {
-            Mailboxes::at(&reports)
+            FileMailboxes::at(&reports)
                 .marks()
                 .add_lines("lh-1", "notified", &["merged".to_string()])
                 .map_err(|e| format!("{e:#}"))
@@ -2829,7 +2872,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         let marks = mailboxes.marks();
 
         marks.create_new("lh-1", "created").unwrap();
@@ -2874,7 +2917,7 @@ mod tests {
     #[test]
     fn a_mark_append_adds_to_the_text_already_there() {
         let dir = tempfile::tempdir().unwrap();
-        let marks = Mailboxes::at(dir.path());
+        let marks = FileMailboxes::at(dir.path());
         let marks = marks.marks();
 
         marks.append("watch-lead", "fired", "one\n").unwrap();
@@ -3378,13 +3421,13 @@ mod tests {
 
         let (stops, _unsaved) = unread_wakes(dir.path(), &names).unwrap();
         assert_eq!(stops.len(), 1);
-        let (_, pending) = Mailboxes::at(dir.path())
+        let (_, pending) = FileMailboxes::at(dir.path())
             .peek_reports(&ledger, &UNREAD)
             .unwrap();
         drop(pending);
         assert_eq!(read_stops(dir.path(), &names).len(), 1);
 
-        let (read, stale) = Mailboxes::at(dir.path())
+        let (read, stale) = FileMailboxes::at(dir.path())
             .peek_reports(&ledger, &UNREAD)
             .unwrap();
         assert_eq!(read.lines.len(), 1);
@@ -3632,7 +3675,7 @@ mod tests {
         };
         let name = report(
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &who,
             Kind::Note,
             "hi",
