@@ -37,10 +37,6 @@ watch as it says.";
 /// feed's may take hours, holding up every lead after it. A restart given up on is owed.
 const RESTART_WITHIN: Duration = Duration::from_secs(30);
 
-/// Why a lead's broker on native Windows still runs its old `PATH`.
-const WINDOWS_BROKER_KEPT: &str = "its broker keeps the PATH it started with, since native \
-     Windows can't restart a lead's broker yet; a later revive retries once it can";
-
 #[derive(Clone)]
 pub struct ReviveRequest {
     /// Only this entry.
@@ -314,19 +310,12 @@ pub fn revive(
             && !elsewhere(here.as_deref(), &record)
             && (!req.brokers_only || matches!(outcome, Outcome::Alive { .. }))
             && let Err(e) = match restart {
-                true if req.paths.native_windows => {
-                    (req.broker)(&req.paths, &record.name).map(|started| {
-                        if !started {
-                            warnings.push(WINDOWS_BROKER_KEPT.into());
-                        }
-                    })
-                }
                 true => (req.restart_broker)(&req.paths, &record.name, RESTART_WITHIN),
                 false => (req.broker)(&req.paths, &record.name).map(|_| ()),
             }
         {
             warnings.push(match e.downcast_ref::<LockHeld>() {
-                _ if restart && !req.paths.native_windows => format!(
+                _ if restart => format!(
                     "its broker wasn't restarted onto its PATH, which a later revive retries: {e:#}"
                 ),
                 Some(held) => format!(
@@ -4588,13 +4577,16 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_lead_whose_broker_restart_is_owed_keeps_its_running_broker_with_a_warning() {
+    fn a_windows_lead_whose_broker_restart_is_owed_has_its_broker_restarted() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            broker: |_, _| Ok(false),
-            restart_broker: |_, _, _| panic!("a broker was restarted"),
+            broker: |_, _| panic!("a broker was started, not restarted"),
+            restart_broker: |paths, lead, _| {
+                std::fs::create_dir_all(paths.state_dir())?;
+                Ok(std::fs::write(paths.state_dir().join("restarted"), lead)?)
+            },
             ..windows_request("sandbox = \"prefer\"")
         };
         broker::owe_restart(&req.paths, "lead-h").unwrap();
@@ -4602,11 +4594,8 @@ mod tests {
         let (out, code) = run(&herdr, &mut ledger, &req);
 
         assert_eq!(code, 0, "{out}");
-        assert!(
-            out.contains("its broker keeps the PATH it started with"),
-            "{out}"
-        );
-        assert!(broker::restart_owed(&req.paths, "lead-h"));
+        let restarted = req.paths.state_dir().join("restarted");
+        assert_eq!(std::fs::read_to_string(restarted).unwrap(), "lead-h");
     }
 
     #[test]
