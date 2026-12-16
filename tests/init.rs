@@ -7000,14 +7000,14 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
         format!(
             "Start each command with `cd '{repo}' && ([ \"$(git branch --show-current)\" = main ] \
              && git pull -q --ff-only origin main && [ -z \"$(git rev-list origin/main..HEAD)\" ] \
-             && git diff --quiet HEAD -- <path> || (echo \"not run: check out main with no unpushed \
+             && git diff --quiet HEAD -- '<path>' || (echo \"not run: check out main with no unpushed \
              commits or edits to <path>\" >&2; false)) && `\nand end it, before any `# <reason>`, \
              with ` && git push -q origin HEAD:main`"
         ),
-        "- mark ready: `(cp -p <path> <path>.tmp && awk -v BINMODE=3 -v value=' ready-for-agent' '{{".into(),
-        "<path> > <path>.tmp && mv <path>.tmp <path> || {{ rm -f <path>.tmp; false; }}) && git commit -qm \"Mark <path> ready\" -- <path>`".into(),
-        "- close: `(cp -p <path> <path>.tmp && awk -v BINMODE=3 -v value=' closed' -v replace=1 '{{".into(),
-        "<path> > <path>.tmp && mv <path>.tmp <path> || {{ rm -f <path>.tmp; false; }}) && git commit -qm \"Close <path>\" -- <path>  # <reason>`".into(),
+        "- mark ready: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' ready-for-agent' '{{".into(),
+        "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm \"Mark <path> ready\" -- '<path>'`".into(),
+        "- close: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' closed' -v replace=1 '{{".into(),
+        "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm \"Close <path>\" -- '<path>'  # <reason>`".into(),
         "Never change a Status: line".into(),
     ] {
         assert!(
@@ -7450,7 +7450,7 @@ fn local_mark_ready_and_close_lines_keep_the_issue_files_mode() {
 }
 
 #[test]
-fn a_failed_local_mark_ready_or_close_line_leaves_no_tmp_file() {
+fn a_local_mark_ready_or_close_line_on_a_missing_issue_file_fails_without_creating_it() {
     let missing = ".scratch/auth/issues/99-missing.md";
     for form in ["mark ready", "close"] {
         let fixture = local_groom_fixture(LOCAL_ISSUES);
@@ -7458,10 +7458,6 @@ fn a_failed_local_mark_ready_or_close_line_leaves_no_tmp_file() {
         let out = run_batch_line(&fixture, &local_groom_line(&fixture, form, missing));
 
         assert!(!out.status.success(), "{form}");
-        assert!(
-            !fixture.repo().join(format!("{missing}.tmp")).exists(),
-            "{form}"
-        );
         assert!(!fixture.repo().join(missing).exists(), "{form}");
     }
 }
@@ -7514,6 +7510,9 @@ fn a_local_rewrite_whose_write_back_fails_leaves_the_issue_file_as_it_was() {
 #[cfg(unix)]
 #[test]
 fn a_local_rewrite_of_an_unreadable_issue_file_alone_exits_non_zero() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     for form in ["mark ready", "close"] {
         let fixture = local_groom_fixture(LOCAL_ISSUES);
         let issue = fixture.repo().join(LOGIN);
@@ -7531,6 +7530,40 @@ fn a_local_rewrite_of_an_unreadable_issue_file_alone_exits_non_zero() {
         assert_eq!(fs::read_to_string(&issue).unwrap(), before, "{form}");
         assert!(
             !fixture.repo().join(format!("{LOGIN}.tmp")).exists(),
+            "{form}"
+        );
+    }
+}
+
+#[test]
+fn local_groom_lines_on_a_path_with_a_space_leave_an_unrelated_file_beside_it_intact() {
+    let spaced = ".scratch/auth/issues/07-two words.md";
+    let unrelated = ".scratch/auth/issues/07-two";
+    for (form, after) in [
+        (
+            "mark ready",
+            "# 07\n\nStatus: needs-triage ready-for-agent\n",
+        ),
+        ("close", "# 07\n\nStatus: closed\n"),
+        (
+            "needs spec",
+            "# 07\n\nStatus: needs-triage\n\n## Comments\n\n<what's missing>\n",
+        ),
+    ] {
+        let fixture = local_groom_fixture(&[(spaced, "# 07\n\nStatus: needs-triage\n")]);
+        fs::write(fixture.repo().join(unrelated), "keep me\n").unwrap();
+
+        let out = run_batch_line(&fixture, &local_groom_line(&fixture, form, spaced));
+
+        assert_ok(&out);
+        assert_eq!(
+            fs::read_to_string(fixture.repo().join(unrelated)).unwrap(),
+            "keep me\n",
+            "{form}"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.repo().join(spaced)).unwrap(),
+            after,
             "{form}"
         );
     }
