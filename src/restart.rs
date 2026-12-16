@@ -786,6 +786,7 @@ mod tests {
         caller: Option<&'static str>,
         /// Whether the ledger refuses every update, as a read-only ledger.json does.
         fails_update: bool,
+        native_windows: bool,
     }
 
     impl World {
@@ -804,6 +805,7 @@ mod tests {
                 herdr: FakeHerdr::new(&[("w1", "loopherd")]).with_agent("lh-1"),
                 caller: None,
                 fails_update: false,
+                native_windows: false,
             }
         }
 
@@ -1068,6 +1070,7 @@ mod tests {
             let config = self.state.path().join("config");
             Paths {
                 home: self.state.path().join("home"),
+                native_windows: self.native_windows,
                 ..Paths::under(&config)
             }
         }
@@ -2425,6 +2428,51 @@ mod tests {
             ledger.0["lh-1"].unsandboxed.as_deref(),
             Some("it was started without its sandbox")
         );
+    }
+
+    #[test]
+    fn a_windows_lead_on_prefer_launched_with_its_settings_stays_flagged_unsandboxed() {
+        let w = World {
+            native_windows: true,
+            ..World::new()
+        };
+        w.handed_off();
+        fs::write(
+            w.paths().herds_dir().join("h.toml"),
+            "repo = \"/src/repo\"\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
+        )
+        .unwrap();
+
+        let (result, ledger) = w.restart_as(false, true, None, &as_lead);
+
+        let out = result.unwrap();
+        let why = "Claude Code has no sandbox on native Windows";
+        assert!(
+            out.ends_with(&format!(
+                "\nwarning: lh-1 runs without its sandbox ({why}), guarded by its tool hook alone"
+            )),
+            "{out}"
+        );
+        assert_eq!(ledger.0["lh-1"].unsandboxed.as_deref(), Some(why));
+    }
+
+    #[test]
+    fn a_windows_lead_under_require_is_not_cleared() {
+        let w = World {
+            native_windows: true,
+            ..World::new()
+        };
+        w.handed_off();
+
+        let (result, _) = w.restart_as(false, true, None, &as_lead);
+
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("WSL2"), "{err}");
+        assert!(
+            err.contains("loopherd herd set h lead.sandbox '\"prefer\"'"),
+            "{err}"
+        );
+        assert!(w.herdr.prompts().is_empty());
     }
 
     #[test]

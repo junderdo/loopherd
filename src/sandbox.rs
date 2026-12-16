@@ -443,18 +443,19 @@ fn plantable_path_entry(path: Option<&std::ffi::OsStr>, writable: &[&Path]) -> O
         } else if dir.is_relative() {
             Some(format!("the relative entry {}", dir.display()))
         } else {
-            let inside = writable.iter().find(|w| dir.starts_with(w))?;
+            let inside = writable.iter().find(|w| within(&dir, w))?;
             Some(format!("{}, inside {}", dir.display(), inside.display()))
         }
     })
 }
 
 /// `path` less every entry a lead could plant a binary in: those
-/// [`plantable_path_entry`] names, and any in the temp dir or under a
-/// world-writable dir, such as its sandbox's temp dir, judged as written, where
-/// it resolves, at each link on the way and at each dir a `..` leaves; and any
-/// not UTF-8. `None` when unset or when no entry is left, since an empty `PATH`
-/// searches the cwd.
+/// [`plantable_path_entry`] names, and any in the temp dir or, on Unix, under
+/// a world-writable dir, such as its sandbox's temp dir, judged as written,
+/// where it resolves, at each link on the way and at each dir a `..` leaves;
+/// and any not UTF-8. Native Windows has no mode bits to read, and a lead
+/// there runs unsandboxed, so it judges each entry as written alone. `None`
+/// when unset or when no entry is left, since an empty `PATH` searches the cwd.
 fn recorded_path(path: Option<&std::ffi::OsStr>, writable: &[&Path]) -> Option<String> {
     let temp = std::env::temp_dir();
     let off_limits: Vec<PathBuf> = writable
@@ -463,20 +464,32 @@ fn recorded_path(path: Option<&std::ffi::OsStr>, writable: &[&Path]) -> Option<S
         .chain([temp.as_path()])
         .flat_map(|dir| [dir.to_path_buf(), real_path(dir)])
         .collect();
+    let reachable = |at: &Path| off_limits.iter().any(|w| within(at, w));
     let kept: Vec<String> = std::env::split_paths(path?)
         .filter(|dir| plantable_path_entry(Some(dir.as_os_str()), writable).is_none())
-        .filter(|dir| {
-            path_walk(dir).is_some_and(|points| {
+        .filter(|dir| match cfg!(windows) {
+            true => !reachable(dir),
+            false => path_walk(dir).is_some_and(|points| {
                 std::iter::once(dir.as_path())
                     .chain(points.iter().map(PathBuf::as_path))
-                    .all(|at| {
-                        !off_limits.iter().any(|w| at.starts_with(w)) && !under_world_writable(at)
-                    })
-            })
+                    .all(|at| !reachable(at) && !under_world_writable(at))
+            }),
         })
         .filter_map(|dir| dir.into_os_string().into_string().ok())
         .collect();
-    (!kept.is_empty()).then(|| kept.join(":"))
+    let joined = std::env::join_paths(&kept).ok()?.into_string().ok()?;
+    (!kept.is_empty()).then_some(joined)
+}
+
+/// Whether `dir` is `root` or inside it; on Windows, whatever their case.
+fn within(dir: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        lower(dir).starts_with(lower(root))
+    }
+    #[cfg(unix)]
+    dir.starts_with(root)
 }
 
 /// Every place entry `dir` passes through: where it lands, with its symlinks
@@ -531,11 +544,9 @@ fn under_world_writable(dir: &Path) -> bool {
     })
 }
 
-/// Windows has no mode bits to read, and its ACLs aren't read yet, so every
-/// dir counts as one: a lead's PATH keeps nothing rather than an unchecked dir.
 #[cfg(windows)]
 fn under_world_writable(_: &Path) -> bool {
-    true
+    false
 }
 
 /// The sandbox dir and lead name a lead's settings file `file` names.
@@ -823,6 +834,8 @@ pub enum Launch {
     /// `prefer`, with why the sandbox can't start, and the args that may loosen it.
     HookOnly {
         why: String,
+        /// Its permission rules, on native Windows, where no sandbox ever starts.
+        settings: Option<PathBuf>,
         warnings: Vec<String>,
         mcp: PathBuf,
     },
@@ -832,7 +845,7 @@ impl Launch {
     pub fn args(&self) -> Vec<String> {
         let (settings, mcp) = match self {
             Launch::Sandboxed { settings, mcp, .. } => (Some(settings), mcp),
-            Launch::HookOnly { mcp, .. } => (None, mcp),
+            Launch::HookOnly { settings, mcp, .. } => (settings.as_ref(), mcp),
         };
         let mut args: Vec<String> = settings
             .map(|file| vec!["--settings".into(), file.display().to_string()])
@@ -1051,6 +1064,7 @@ fn start(
 ) -> Result<Launch> {
     let arg_warnings = arg_warnings(paths, name, lead, from)?;
     let (_, mode) = herd::lead_sandbox(paths, &lead.herd)?;
+    refuse_on_windows(paths, name, &lead.herd)?;
     let dir = paths.config_dir().join("sandbox");
     let mcp = mcp_file(paths, name);
     let mcp_text = serde_json::to_string_pretty(&mcp_config(paths, name, &lead.herd)?)? + "\n";
@@ -1072,6 +1086,20 @@ fn start(
             .with_context(|| format!("write {}", file.display()))?;
         write_private(&mcp, &mcp_text).with_context(|| format!("write {}", mcp.display()))
     };
+    if paths.native_windows {
+        create_state(paths, name)?;
+        let own = settings(paths, name, &lead.herd)?;
+        keep_launch()?;
+        let file = settings_file(paths, name);
+        let text = serde_json::to_string_pretty(&own)? + "\n";
+        write_private(&file, &text).with_context(|| format!("write {}", file.display()))?;
+        return Ok(Launch::HookOnly {
+            why: no_windows_sandbox().why,
+            settings: Some(file),
+            warnings: arg_warnings,
+            mcp,
+        });
+    }
     let by_credentials = herd::merge_guard(paths, &lead.herd)? == Some(MergeGuard::Credentials);
     let sockets = probe();
     if let Err(Unavailable { why, fix }) = sockets.clone() {
@@ -1088,6 +1116,7 @@ fn start(
         return match mode {
             SandboxMode::Prefer => keep_launch().map(|()| Launch::HookOnly {
                 why,
+                settings: None,
                 warnings: arg_warnings,
                 mcp,
             }),
@@ -2092,6 +2121,7 @@ pub fn check_running(
     sockets_unblocked: Option<&str>,
 ) -> Result<Running> {
     let (_, mode) = herd::lead_sandbox(paths, herd)?;
+    refuse_on_windows(paths, name, herd)?;
     let file = settings_file(paths, name);
     let resume = format!("quit its Claude and run loopherd revive --name {name}");
     let args = match Lead::kept(paths, name)? {
@@ -2111,6 +2141,9 @@ pub fn check_running(
             "{name} was started with every MCP server you configure, not only its herd's \
              [lead] mcp_servers; {resume}"
         ));
+    }
+    if paths.native_windows {
+        return Ok(Running::HookOnly(no_windows_sandbox().why, warnings));
     }
     if !launched_with_settings(paths, name, claude_args) {
         let why = "it was started without its sandbox";
@@ -2183,6 +2216,40 @@ pub fn check_running(
         ));
     }
     Ok(Running::Sandboxed(warnings))
+}
+
+/// Refuses lead `name` of `herd` on native Windows when `install = true`,
+/// which needs a source install Windows doesn't have, or under `require`,
+/// since Claude Code has a sandbox there only in WSL2.
+pub fn refuse_on_windows(paths: &Paths, name: &str, herd: &str) -> Result<()> {
+    if !paths.native_windows {
+        return Ok(());
+    }
+    let (switches, mode) = herd::lead_sandbox(paths, herd)?;
+    if switches.install {
+        let (why, fix) = windows_install_refusal(name, herd);
+        bail!("{why}; run {fix}");
+    }
+    if mode == SandboxMode::Require {
+        let Unavailable { why, .. } = no_windows_sandbox();
+        bail!(
+            "{name} can't run sandboxed: {why}; run the herd in WSL2 to sandbox it, or run \
+             loopherd herd set {herd} lead.sandbox '\"prefer\"' to run it guarded by its tool \
+             hook alone"
+        );
+    }
+    Ok(())
+}
+
+/// Why lead `name` can't install on native Windows, and the command that turns it off.
+pub fn windows_install_refusal(name: &str, herd: &str) -> (String, String) {
+    (
+        format!(
+            "{name} can't start on native Windows with install = true, which runs a source \
+             install of loopherd that Windows doesn't have yet"
+        ),
+        format!("loopherd herd set {herd} lead.install false"),
+    )
 }
 
 fn refusal(name: &str, herd: &str, why: &str) -> anyhow::Error {
@@ -2414,14 +2481,21 @@ fn settings_on(
             ));
         }
     }
+    if paths.native_windows {
+        // The hook matches Bash only.
+        deny.push("PowerShell".into());
+    }
     let mut settings = json!({
-        "sandbox": sandbox,
         "permissions": {
             "denyInsteadOfPrompting": true,
             "allow": allow,
             "deny": deny,
         },
     });
+    // Claude Code exits at start on native Windows when its sandbox must run.
+    if !paths.native_windows {
+        settings["sandbox"] = sandbox;
+    }
     if herd::merge_guard(paths, herd)? == Some(MergeGuard::Credentials) {
         // Its broker's lock, stop file and replies, which its own loopherd reads.
         confine_credentials(
@@ -2546,8 +2620,8 @@ pub fn entries_but(dir: &Path, skip: &str) -> Result<Vec<(PathBuf, bool)>> {
 /// go, nor the copies Claude Code leaves beside `.claude.json`, which come as
 /// it runs; neither changes with the switches.
 fn switch_settings(settings: &Value, paths: &Paths) -> Value {
-    let dirs = ["broker", "handoffs"]
-        .map(|dir| format!("Edit(/{}/", paths.state.as_path().join(dir).display()));
+    let dirs =
+        ["broker", "handoffs"].map(|dir| format!("Edit(/{}/", rule_path(&paths.state.join(dir))));
     let named = |rule: &str| {
         dirs.iter().any(|dir| {
             rule.strip_prefix(dir.as_str())
@@ -2596,17 +2670,49 @@ fn switch_settings(settings: &Value, paths: &Paths) -> Value {
 
 /// A deny for the file tools; `//` marks the path absolute, not relative to the settings file.
 pub fn edit_rule(dir: &Path) -> String {
-    format!("Edit(/{}/**)", dir.display())
+    format!("Edit(/{}/**)", rule_path(dir))
 }
 
 pub fn file_rule(file: &Path) -> String {
-    format!("Edit(/{})", file.display())
+    format!("Edit(/{})", rule_path(file))
+}
+
+/// `path` as Claude Code matches it: a Windows drive path in POSIX form,
+/// `C:\Users` as `/c/Users`.
+fn rule_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let mut chars = text.chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some(drive), Some(':'), Some('\\')) if drive.is_ascii_alphabetic() => format!(
+            "/{}{}",
+            drive.to_ascii_lowercase(),
+            text[2..].replace('\\', "/")
+        ),
+        _ => text.to_string(),
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::ledger::Role;
+
+    #[test]
+    fn a_windows_path_in_a_rule_takes_the_posix_form_claude_code_matches() {
+        assert_eq!(
+            edit_rule(Path::new(r"C:\Users\me\AppData\Roaming\loopherd")),
+            "Edit(//c/Users/me/AppData/Roaming/loopherd/**)"
+        );
+        assert_eq!(
+            file_rule(Path::new(r"\\?\D:\repo\.git\config")),
+            "Edit(//d/repo/.git/config)"
+        );
+        assert_eq!(
+            edit_rule(Path::new("/home/me/.claude")),
+            "Edit(//home/me/.claude/**)"
+        );
+    }
 
     #[test]
     fn a_launch_flag_only_on_the_command_line_is_dropped_there_beside_one_in_the_herds_args() {
@@ -3811,10 +3917,29 @@ mod windows_tests {
     }
 
     #[test]
-    fn a_lead_path_keeps_no_entry_while_world_writable_dirs_go_unchecked() {
-        let dir = std::env::current_dir().unwrap();
+    fn a_lead_path_drops_what_it_could_plant_in_and_joins_the_rest_with_semicolons() {
+        let root = tempfile::tempdir().unwrap();
+        let (worktree, state) = (root.path().join("wt"), root.path().join("state"));
+        let temp = std::env::temp_dir().join("bin");
+        let shouty_temp = PathBuf::from(temp.display().to_string().to_uppercase());
+        let kept = [r"C:\Windows\System32", r"C:\Program Files\Git\cmd"];
+        let entries: Vec<PathBuf> = [
+            PathBuf::from(kept[0]),
+            PathBuf::from("bin"),
+            worktree.join("bin"),
+            state.join("bin"),
+            temp,
+            shouty_temp,
+            PathBuf::from(kept[1]),
+        ]
+        .into();
+        let path = std::env::join_paths(&entries).unwrap();
+        // An empty entry, which join_paths won't write.
+        let path = format!(";{}", path.to_str().unwrap());
 
-        assert_eq!(super::recorded_path(Some(dir.as_os_str()), &[]), None);
+        let recorded = super::recorded_path(Some(path.as_ref()), &[&worktree, &state]);
+
+        assert_eq!(recorded, Some(kept.join(";")));
     }
 
     /// The real process table, with `me` started by `parent`.

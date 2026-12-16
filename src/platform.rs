@@ -16,11 +16,12 @@ pub fn unsupported(what: &str) -> io::Error {
     )
 }
 
-/// Refuses `what`, which needs a lead, on Windows, where herds run without leads.
+/// Refuses `what`, a lead's command native Windows doesn't run yet.
 pub fn refuse_lead_on_windows(what: &str) -> anyhow::Result<()> {
     if cfg!(windows) {
         anyhow::bail!(
-            "{what} isn't available on native Windows, which runs herds without leads (D248)"
+            "{what} isn't available on native Windows yet, where a lead's broker can't be \
+             restarted (D276)"
         );
     }
     Ok(())

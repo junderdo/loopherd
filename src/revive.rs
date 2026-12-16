@@ -37,6 +37,10 @@ watch as it says.";
 /// feed's may take hours, holding up every lead after it. A restart given up on is owed.
 const RESTART_WITHIN: Duration = Duration::from_secs(30);
 
+/// Why a lead's broker on native Windows still runs its old `PATH`.
+const WINDOWS_BROKER_KEPT: &str = "its broker keeps the PATH it started with, since native \
+     Windows can't restart a lead's broker yet; a later revive retries once it can";
+
 #[derive(Clone)]
 pub struct ReviveRequest {
     /// Only this entry.
@@ -310,6 +314,13 @@ pub fn revive(
             && !elsewhere(here.as_deref(), &record)
             && (!req.brokers_only || matches!(outcome, Outcome::Alive { .. }))
             && let Err(e) = match restart {
+                true if req.paths.native_windows => {
+                    (req.broker)(&req.paths, &record.name).map(|started| {
+                        if !started {
+                            warnings.push(WINDOWS_BROKER_KEPT.into());
+                        }
+                    })
+                }
                 true => (req.restart_broker)(&req.paths, &record.name, RESTART_WITHIN),
                 false => (req.broker)(&req.paths, &record.name).map(|_| ()),
             }
@@ -4412,6 +4423,106 @@ mod tests {
                 "bubblewrap not installed"
             ))
         );
+    }
+
+    /// A revive on native Windows of herd `h` with `lead` as its `[lead]`,
+    /// whose probe fails the test, since Windows has no sandbox to probe.
+    fn windows_request(lead: &str) -> ReviveRequest {
+        let req = ReviveRequest {
+            paths: Paths {
+                native_windows: true,
+                ..own_paths()
+            },
+            sandbox: || panic!("the sandbox was probed"),
+            ..request()
+        };
+        std::fs::write(
+            req.paths.herds_dir().join("h.toml"),
+            format!("repo = {:?}\n[lead]\nprompt = \"go\"\n{lead}\n", own_repo()),
+        )
+        .unwrap();
+        req
+    }
+
+    #[test]
+    fn a_windows_lead_on_prefer_is_revived_hook_only_with_its_settings() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = windows_request("sandbox = \"prefer\"\nunix_sockets = \"all\"");
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        let args = &herdr.started()[0].args;
+        let settings = sandbox::settings_file(&req.paths, "lead-h");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--settings", &settings.display().to_string()]),
+            "{args:?}"
+        );
+        let revived = &ledger.0["lead-h"];
+        let why = "Claude Code has no sandbox on native Windows";
+        assert_eq!(revived.unsandboxed.as_deref(), Some(why));
+        assert_eq!(revived.sockets_unblocked, None);
+    }
+
+    #[test]
+    fn a_windows_lead_under_require_fails_naming_wsl2_and_prefer() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+
+        let (out, code) = run(&herdr, &mut ledger, &windows_request(""));
+
+        assert_eq!(code, 1, "{out}");
+        assert!(out.starts_with("failed lead-h"), "{out}");
+        assert!(out.contains("WSL2"), "{out}");
+        assert!(
+            out.contains("loopherd herd set h lead.sandbox '\"prefer\"'"),
+            "{out}"
+        );
+        assert!(herdr.started().is_empty());
+    }
+
+    #[test]
+    fn a_windows_lead_with_install_on_fails_naming_the_source_install() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = windows_request("sandbox = \"prefer\"\ninstall = true");
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 1, "{out}");
+        assert!(out.starts_with("failed lead-h"), "{out}");
+        assert!(
+            out.contains("loopherd herd set h lead.install false"),
+            "{out}"
+        );
+        assert!(herdr.started().is_empty());
+    }
+
+    #[test]
+    fn a_windows_lead_whose_broker_restart_is_owed_keeps_its_running_broker_with_a_warning() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            broker: |_, _| Ok(false),
+            restart_broker: |_, _, _| panic!("a broker was restarted"),
+            ..windows_request("sandbox = \"prefer\"")
+        };
+        broker::owe_restart(&req.paths, "lead-h").unwrap();
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains("its broker keeps the PATH it started with"),
+            "{out}"
+        );
+        assert!(broker::restart_owed(&req.paths, "lead-h"));
     }
 
     #[test]

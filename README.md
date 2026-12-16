@@ -108,8 +108,10 @@ It unpacks each release into its own folder under
 `%LOCALAPPDATA%\Programs\loopherd` and puts that folder's `bin` junction,
 which points at the current release, on your user `Path`. Then it does
 what `install.sh` does, running the extras' offers through Git Bash.
-`loopherd update` runs it too. Windows herds run without leads
-([D248](docs/decisions/D248.md)).
+`loopherd update` runs it too. Windows herds are trusted herds with no
+sandbox ([D248](docs/decisions/D248.md)); a lead runs there under
+`[lead] sandbox = "prefer"`, guarded by its tool hook alone
+([D276](docs/decisions/D276.md)).
 
 A Group Policy execution policy that blocks unsigned scripts blocks
 `loopherd update`, which runs `install.ps1` as a file, but not the
