@@ -184,7 +184,9 @@ impl Wake {
         warn: &mut dyn FnMut(String),
     ) -> Result<()> {
         self.pending.into_iter().try_for_each(Pending::save)?;
-        self.fired.map_or(Ok(()), Fired::save)?;
+        if let Some(Err(e)) = self.fired.map(Fired::save) {
+            warn(format!("warning: {e:#}"));
+        }
         self.handoff.map_or(Ok(()), |h| h.mark(shepherd, warn))
     }
 }
@@ -231,7 +233,7 @@ pub fn watch(
             locks: req.locks,
             procs: req.procs,
             timeout: (req.check_timeout)()?,
-            fired: Fired::load(mailboxes, name, created)?,
+            fired: Fired::load(mailboxes, name, created),
             next: Duration::ZERO,
             merges_due: false,
             problem: None,
@@ -248,7 +250,7 @@ pub fn watch(
             mailboxes,
             herds: req.herds,
             check_timeout: req.check_timeout,
-            fired: Fired::shepherds(mailboxes)?,
+            fired: Fired::shepherds(mailboxes),
             next: Duration::ZERO,
             bad_timeout: None,
             failing: HashSet::new(),
@@ -386,7 +388,7 @@ pub fn watch(
                 let fired = (checks.as_mut().map(|c| &mut c.fired))
                     .or(unled.as_mut().map(|u| &mut u.fired));
                 if let Some(fired) = fired {
-                    fired.end_stall(&member.name)?;
+                    fired.end_stall(&member.name);
                 }
             }
         }
@@ -619,6 +621,12 @@ pub fn watch(
                 notify_own(&merged);
             }
         }
+        if let Some(checks) = checks.as_mut() {
+            checks.fired.warn(warn);
+        }
+        if let Some(unled) = unled.as_mut() {
+            unled.fired.warn(warn);
+        }
         let left = req.timeout.map(|t| t.saturating_sub(clock.elapsed()));
         let exiting = !lines.is_empty() || left == Some(Duration::ZERO);
         let handoff = exiting
@@ -797,7 +805,7 @@ impl Stalls<'_> {
                 .cloned()
                 .collect();
             for key in ended {
-                fired.end(&key)?;
+                fired.end(&key);
             }
             events.extend(event);
         }
@@ -915,7 +923,7 @@ impl Checks<'_> {
         warn_once(&mut self.unreadable_pause, warning, warn);
         let paused = reading.pause().is_some();
         // After the pause, so a resume during the member checks counts now.
-        self.fired.reload()?;
+        self.fired.reload();
         if let (false, Some(queue), Some(timeout)) = (paused, queue, budget.left()) {
             match run_source(&queue, timeout) {
                 Ok((tasks, _)) => {
@@ -927,12 +935,12 @@ impl Checks<'_> {
                     let entries = ledger.entries()?;
                     let no_worker = !open(&entries, &self.herd, holds_slot);
                     if queue.backlog.is_none() {
-                        low = self.running_low(&entries, claimable, 0, queue.low_at)?;
+                        low = self.running_low(&entries, claimable, 0, queue.low_at);
                         out = (self.fired).out_of_work(
                             &self.herd,
                             &entries,
                             claimable == 0 && no_worker,
-                        )?;
+                        );
                     }
                     if let Some(backlog) = &queue.backlog
                         && let Some(timeout) = budget.left()
@@ -942,13 +950,12 @@ impl Checks<'_> {
                                 passing.push("backlog".into());
                                 let unready = unready.lines().filter(|l| !l.trim().is_empty());
                                 let unready = unready.count();
-                                low =
-                                    self.running_low(&entries, claimable, unready, queue.low_at)?;
+                                low = self.running_low(&entries, claimable, unready, queue.low_at);
                                 out = self.fired.out_of_work(
                                     &self.herd,
                                     &entries,
                                     claimable == 0 && unready == 0 && no_worker,
-                                )?;
+                                );
                             }
                             Err(_) if budget.cut(timeout) => {}
                             Err(e) => {
@@ -1008,7 +1015,7 @@ impl Checks<'_> {
         claimable: usize,
         unready: usize,
         low_at: usize,
-    ) -> Result<Option<Event>> {
+    ) -> Option<Event> {
         let herd = &self.herd;
         let key = format!("{herd} {}", line::RUNNING_LOW);
         let counts = format!("{key}  {claimable} claimable, {unready} unready");
@@ -1019,14 +1026,14 @@ impl Checks<'_> {
             herd,
             entries,
             claimable == 0 && unready > 0 && no_worker,
-        )?;
-        let low = (self.fired).streak(key, counts, claimable <= low_at && unready > 0)?;
+        );
+        let low = (self.fired).streak(key, counts, claimable <= low_at && unready > 0);
         match (starved, low) {
-            (Some(starved), Some(low)) => Ok(Some(Event {
+            (Some(starved), Some(low)) => Some(Event {
                 covers: Some(low.key),
                 ..starved
-            })),
-            (starved, low) => Ok(starved.or(low)),
+            }),
+            (starved, low) => starved.or(low),
         }
     }
 }
@@ -1181,7 +1188,7 @@ impl Unled<'_> {
         let Ok(names) = names else {
             return Ok(vec![]);
         };
-        self.fired.reload()?;
+        self.fired.reload();
         let entries = ledger.entries()?;
         let mut unled = vec![];
         let mut unwatched = HashSet::new();
@@ -1205,7 +1212,7 @@ impl Unled<'_> {
             }
             let worker = open(&entries, &herd, holds_slot);
             if led || worker {
-                self.fired.out_of_work(&herd, &entries, false)?;
+                self.fired.out_of_work(&herd, &entries, false);
             }
             let attended = open(&entries, &herd, |e| e.attended.is_some());
             if in_scope && led && attended && unwatched_twice {
@@ -1280,7 +1287,7 @@ impl Unled<'_> {
             let entries = ledger.entries()?;
             let worker = open(&entries, &herd, holds_slot);
             let out = claimable == 0 && unready == 0 && !worker;
-            let Some(event) = self.fired.out_of_work(&herd, &entries, out)? else {
+            let Some(event) = self.fired.out_of_work(&herd, &entries, out) else {
                 continue;
             };
             if !self.lead_said(&entries, &herd, &event.key, warn) {
@@ -1383,7 +1390,7 @@ fn no_broker(
         let key = format!("{} {} since {}", lead.name, line::NO_BROKER, lead.created);
         let running = crate::broker::running(paths, &lead.name);
         if running {
-            fired.end(&key)?;
+            fired.end(&key);
         }
         let polled = (herds.is_empty() || lead.herd.as_ref().is_some_and(|h| herds.contains(h)))
             && !crate::revive::elsewhere(here, &lead);
@@ -1539,43 +1546,65 @@ struct Fired {
     header: String,
     keys: HashSet<String>,
     new: Vec<String>,
+    /// Why the mark was last refused, cleared by a good read: a planted
+    /// link or FIFO warns, keeping the keys last read, and never ends a watch.
+    refused: Option<String>,
+    /// What [`Fired::warn`] last said.
+    warned: Option<String>,
 }
 
 impl Fired {
     /// Called holding the lead's watch lock, so no other watch writes meanwhile.
-    fn load(mailboxes: &Mailboxes, lead: &str, created: &str) -> Result<Fired> {
+    fn load(mailboxes: &Mailboxes, lead: &str, created: &str) -> Fired {
         Fired::open(mailboxes, lead_member(lead), format!("lead {created}"))
     }
 
     /// The shepherd's, called holding its watch lock.
-    fn shepherds(mailboxes: &Mailboxes) -> Result<Fired> {
+    fn shepherds(mailboxes: &Mailboxes) -> Fired {
         Fired::open(mailboxes, SHEPHERD.0.into(), SHEPHERD.1.into())
     }
 
-    fn open(mailboxes: &Mailboxes, member: String, header: String) -> Result<Fired> {
+    fn open(mailboxes: &Mailboxes, member: String, header: String) -> Fired {
         let mut fired = Fired {
             mailboxes: mailboxes.clone(),
             member,
             header,
             keys: HashSet::new(),
             new: vec![],
+            refused: None,
+            warned: None,
         };
-        fired.reload()?;
-        Ok(fired)
+        fired.reload();
+        fired
     }
 
     /// Re-reads the keys, so a resume since the last read counts.
-    fn reload(&mut self) -> Result<()> {
+    fn reload(&mut self) {
         let marks = self.mailboxes.marks();
-        let text = marks.read(&self.member, FIRED)?.unwrap_or_default();
+        let text = match marks.read(&self.member, FIRED) {
+            Ok(text) => text.unwrap_or_default(),
+            Err(e) => return self.refuse(&e),
+        };
+        self.refused = None;
         match keys_under(&text, &self.header) {
             Some(keys) => self.keys = keys,
             None => {
                 self.keys.clear();
-                marks.write(&self.member, FIRED, &format!("{}\n", self.header))?;
+                let header = format!("{}\n", self.header);
+                if let Err(e) = marks.write(&self.member, FIRED, &header) {
+                    self.refuse(&e);
+                }
             }
         }
-        Ok(())
+    }
+
+    fn refuse(&mut self, e: &anyhow::Error) {
+        self.refused = Some(format!("warning: {e:#}"));
+    }
+
+    /// Warns once a streak that the mark was refused.
+    fn warn(&mut self, warn: &mut dyn FnMut(&str)) {
+        warn_once(&mut self.warned, self.refused.clone(), warn);
     }
 
     /// Whether the lead `lead`'s fired file holds `key`, open or retired.
@@ -1602,6 +1631,8 @@ impl Fired {
             member: self.member.clone(),
             header: self.header.clone(),
             keys: HashSet::new(),
+            refused: None,
+            warned: None,
             new: (events.iter())
                 .flat_map(|e| [Some(&e.key), e.covers.as_ref()])
                 .flatten()
@@ -1612,33 +1643,34 @@ impl Fired {
 
     /// An event keyed `key` while `on`, printed once per streak since the
     /// caller drops fired keys; while off, ends the streak.
-    fn streak(&mut self, key: String, line: String, on: bool) -> Result<Option<Event>> {
+    fn streak(&mut self, key: String, line: String, on: bool) -> Option<Event> {
         if !on {
-            self.end(&key)?;
-            return Ok(None);
+            self.end(&key);
+            return None;
         }
-        Ok(Some(Event {
+        Some(Event {
             key,
             line,
             covers: None,
-        }))
+        })
     }
 
     /// Ends `name`'s `stalled` streak, if one is open.
-    fn end_stall(&mut self, name: &str) -> Result<()> {
+    fn end_stall(&mut self, name: &str) {
         let prefix = stall_prefix(name);
         let open: Vec<String> = (self.keys.iter())
             .filter(|k| k.starts_with(&prefix))
             .cloned()
             .collect();
-        open.iter().try_for_each(|key| self.end(key))
+        open.iter().for_each(|key| self.end(key));
     }
 
-    fn end(&mut self, key: &str) -> Result<()> {
-        if self.keys.remove(key) {
-            self.append(&format!("{key}{ENDED}\n"))?;
+    fn end(&mut self, key: &str) {
+        if self.keys.remove(key)
+            && let Err(e) = self.append(&format!("{key}{ENDED}\n"))
+        {
+            self.refuse(&e);
         }
-        Ok(())
     }
 
     fn out_of_work(
@@ -1646,7 +1678,7 @@ impl Fired {
         herd: &str,
         entries: &BTreeMap<String, AgentRecord>,
         out: bool,
-    ) -> Result<Option<Event>> {
+    ) -> Option<Event> {
         let line = format!("{herd} {}", line::OUT_OF_WORK);
         self.since_newest_member(line.clone(), line, herd, entries, out)
     }
@@ -1660,7 +1692,7 @@ impl Fired {
         herd: &str,
         entries: &BTreeMap<String, AgentRecord>,
         on: bool,
-    ) -> Result<Option<Event>> {
+    ) -> Option<Event> {
         let key = since_newest_member(&base, herd, entries);
         let ended: Vec<String> = (self.keys.iter())
             .filter(|k| **k != key || !on)
@@ -1668,13 +1700,13 @@ impl Fired {
             .cloned()
             .collect();
         for old in ended {
-            self.end(&old)?;
+            self.end(&old);
         }
-        Ok(on.then_some(Event {
+        on.then_some(Event {
             key,
             line,
             covers: None,
-        }))
+        })
     }
 
     /// Appends, so keys another watch saved meanwhile survive.
@@ -6303,8 +6335,8 @@ mod tests {
     #[test]
     fn fired_keys_saved_by_overlapping_watches_are_all_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let first = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0").unwrap();
-        let second = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0").unwrap();
+        let first = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0");
+        let second = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0");
         first
             .with(&[Event::new("lh-1 merged".into())])
             .save()
@@ -6313,9 +6345,7 @@ mod tests {
             .with(&[Event::new("lh-2 claimable".into())])
             .save()
             .unwrap();
-        let keys = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0")
-            .unwrap()
-            .keys;
+        let keys = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0").keys;
         assert_eq!(
             keys,
             HashSet::from(["lh-1 merged".to_string(), "lh-2 claimable".to_string()])
@@ -6572,7 +6602,7 @@ mod tests {
 
         forget_member(&Mailboxes::at(dir.path()), "lead-cards", "lh-2").unwrap();
 
-        let fired = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t").unwrap();
+        let fired = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t");
         let mut kept: Vec<&str> = fired.keys.iter().map(String::as_str).collect();
         kept.sort();
         assert_eq!(
@@ -7411,7 +7441,7 @@ mod tests {
         let (mut world, _, _) = guarded("", vec![]);
         world.broker = None;
         let reports = world.reports();
-        let mut fired = Fired::shepherds(&Mailboxes::at(&reports)).unwrap();
+        let mut fired = Fired::shepherds(&Mailboxes::at(&reports));
         let mut down = HashSet::new();
         let mut poll = |world: &Checked| {
             let events = no_broker(
@@ -7437,7 +7467,7 @@ mod tests {
         let (mut world, _, _) = guarded("", vec![]);
         world.broker = None;
         let reports = world.reports();
-        let mut fired = Fired::shepherds(&Mailboxes::at(&reports)).unwrap();
+        let mut fired = Fired::shepherds(&Mailboxes::at(&reports));
         let mut down = HashSet::new();
         let mut poll = |world: &Checked| {
             let events = no_broker(
@@ -8034,6 +8064,49 @@ mod tests {
         );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("watch.fired"), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_fifo_at_the_shepherds_own_fired_mark_warns_and_its_watch_still_wakes() {
+        let link = |mark: &Path, target: &Path| std::os::unix::fs::symlink(target, mark).unwrap();
+        let fifo = |mark: &Path, _: &Path| {
+            let mark = std::ffi::CString::new(mark.to_str().unwrap()).unwrap();
+            // SAFETY: mkfifo on a path this test owns.
+            assert_eq!(unsafe { libc::mkfifo(mark.as_ptr(), 0o600) }, 0);
+        };
+        for plant in [&link as &dyn Fn(&Path, &Path), &fifo] {
+            let world = Checked::unled();
+            let dir = world.reports();
+            fs::create_dir_all(&dir).unwrap();
+            let target = world.config.path().join("settings.json");
+            fs::write(&target, "shepherd\n").unwrap();
+            plant(&dir.join("watch.fired"), &target);
+            let mut warnings = vec![];
+
+            let woke = watch(
+                &world.herdr,
+                &world.ledger,
+                &Mailboxes::at(&dir),
+                &WatchLocks::in_dir(&dir),
+                &world.shepherd_request(),
+                &mut steps(|_| {}),
+                &mut |w| warnings.push(w.to_string()),
+            )
+            .unwrap()
+            .unwrap();
+            let lines = woke.lines.clone();
+            woke.mark_read(&MemShepherd::default(), &mut |w| warnings.push(w))
+                .unwrap();
+
+            assert_eq!(lines, ["cards out of work"]);
+            assert_eq!(warnings.len(), 2, "a read and a save: {warnings:?}");
+            assert!(
+                warnings.iter().all(|w| w.contains("watch.fired")),
+                "{warnings:?}"
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "shepherd\n");
+        }
     }
 
     #[cfg(unix)]
@@ -8821,7 +8894,7 @@ mod tests {
                 watching: &watching,
             }
             .events(
-                &mut Fired::shepherds(&mailboxes).unwrap(),
+                &mut Fired::shepherds(&mailboxes),
                 &world.ledger,
                 &members,
                 &|_| Duration::from_secs(30 * 60),
