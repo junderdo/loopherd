@@ -2072,19 +2072,30 @@ fn herdr_checks(
             (checks, true, socket.clone(), socket)
         }
         Ok(Server::NoAnswer { socket }) => {
-            let check = unreached(Ok(Server::NoAnswer {
-                socket: socket.clone(),
-            }));
+            let check = unreached(
+                Ok(Server::NoAnswer {
+                    socket: socket.clone(),
+                }),
+                install,
+            );
             (vec![check], false, socket.clone(), socket)
         }
         Ok(Server::NotRunning { socket }) => {
-            let check = unreached(Ok(Server::NotRunning {
-                socket: socket.clone(),
-            }));
+            let check = unreached(
+                Ok(Server::NotRunning {
+                    socket: socket.clone(),
+                }),
+                install,
+            );
             (vec![check], false, None, socket)
         }
-        Ok(Server::Missing) => (vec![missing(install)], false, None, herdr.socket()),
-        not_running => (vec![unreached(not_running)], false, None, None),
+        Ok(Server::Missing) => (
+            vec![unreached(Ok(Server::Missing), install)],
+            false,
+            None,
+            herdr.socket(),
+        ),
+        not_running => (vec![unreached(not_running, install)], false, None, None),
     }
 }
 
@@ -2095,7 +2106,7 @@ fn on(socket: Option<PathBuf>) -> String {
     }
 }
 
-fn unreached(server: Result<Server>) -> Check {
+fn unreached(server: Result<Server>, install: &Install) -> Check {
     match server {
         Ok(Server::Running { .. }) => unreachable!("a running server is reached"),
         Ok(Server::NotRunning { socket }) => {
@@ -2110,21 +2121,21 @@ fn unreached(server: Result<Server>) -> Check {
             );
             failure("herdr", detail, "restart herdr's server".into())
         }
-        Ok(Server::Missing) => unreachable!("a missing herdr has its own check"),
+        Ok(Server::Missing) => missing(install),
         Err(e) => failure("herdr", message(&e), "restart herdr's server".into()),
     }
 }
 
 fn missing(install: &Install) -> Check {
-    let named = |app: bool| -> Vec<String> {
+    let at = |kind: &str| -> Vec<String> {
         (install.herdr_lookalikes.iter())
-            .filter(|path| is_herdr_app(path) == app)
+            .filter(|path| lookalike_kind(path) == kind)
             .map(|path| path.display().to_string())
             .collect()
     };
-    let found: Vec<String> = [(true, "herdr's desktop app"), (false, "herdr-core")]
+    let found: Vec<String> = [DESKTOP_APP, CORE, MAYBE_CORE]
         .into_iter()
-        .map(|(app, what)| (what, named(app)))
+        .map(|kind| (kind, at(kind)))
         .filter(|(_, at)| !at.is_empty())
         .map(|(what, at)| format!("{what} at {}", at.join(" and ")))
         .collect();
@@ -2148,12 +2159,20 @@ fn missing(install: &Install) -> Check {
     )
 }
 
-// By text, not file_stem, so a Windows path reads the same on any host.
-fn is_herdr_app(path: &Path) -> bool {
-    let path = path.to_string_lossy();
-    path.strip_suffix(".exe")
-        .unwrap_or(&path)
-        .ends_with("herdr-app")
+const DESKTOP_APP: &str = "herdr's desktop app";
+const CORE: &str = "herdr-core";
+// hc is also other tools' name, Holochain's among them.
+const MAYBE_CORE: &str = "an hc that may be herdr-core";
+
+// By text, not file_name, so a Windows path reads the same on any host.
+fn lookalike_kind(path: &Path) -> &'static str {
+    let text = path.to_string_lossy();
+    let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
+    match name.strip_suffix(".exe").unwrap_or(name) {
+        "herdr-app" => DESKTOP_APP,
+        "hc" => MAYBE_CORE,
+        _ => CORE,
+    }
 }
 
 /// herdr's desktop app and herdr-core on `path`, and, on Windows, the app
@@ -2164,7 +2183,8 @@ pub fn herdr_lookalikes(
     windows: bool,
 ) -> Vec<PathBuf> {
     let suffix = if windows { ".exe" } else { "" };
-    let on_path = (path.into_iter().flat_map(std::env::split_paths)).flat_map(|dir| {
+    let dirs = path.into_iter().flat_map(std::env::split_paths);
+    let on_path = dirs.filter(|dir| dir.is_absolute()).flat_map(|dir| {
         ["hc", "herdr-core", "herdr-app"].map(|name| dir.join(format!("{name}{suffix}")))
     });
     let installed = (local_app_data.filter(|_| windows)).map(|local| {
@@ -3628,15 +3648,16 @@ mod tests {
         assert_eq!(
             missing_herdr_failure(true, &[core, hc]),
             format!(
-                "failure herdr: no herdr on PATH; found herdr-core at {core} and {hc}, \
+                "failure herdr: no herdr on PATH; found herdr-core at {core} and \
+                 an hc that may be herdr-core at {hc}, \
                  not the herdr CLI loopherd needs; fix: {WINDOWS_CLI}"
             )
         );
         assert_eq!(
             missing_herdr_failure(false, &["/opt/bin/hc"]),
             format!(
-                "failure herdr: no herdr on PATH; found herdr-core at /opt/bin/hc, \
-                 not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
+                "failure herdr: no herdr on PATH; found an hc that may be herdr-core at \
+                 /opt/bin/hc, not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
             )
         );
     }
@@ -3690,10 +3711,13 @@ mod tests {
         touch(&bin.join("herdr-core.exe"));
         let local = dir.path().join("local");
         touch(&local.join("Programs/herdr-app/herdr-app.exe"));
-        let path = std::env::join_paths([&bin]).unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&bin, &linked).unwrap();
+        let path = std::env::join_paths([&bin, &linked]).unwrap();
         assert_eq!(
             herdr_lookalikes(Some(&path), Some(&local), false),
-            vec![hc, app]
+            vec![hc, app],
+            "a dir on PATH twice under another name is searched once"
         );
     }
 
