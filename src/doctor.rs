@@ -1537,8 +1537,8 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
         return Some(warning(
             &name,
             format!(
-                "a restart of {lead}'s broker failed, so it may serve an older PATH or loopherd \
-                 than its lead's"
+                "a restart of {lead}'s broker is owed, as one failed or never began, so it may \
+                 serve an older PATH or loopherd than its lead's"
             ),
             format!("the shepherd runs loopherd broker-restart {lead}"),
         ));
@@ -4114,7 +4114,7 @@ mod tests {
     }
 
     #[test]
-    fn a_broker_whose_restart_failed_is_warned_about_until_one_succeeds() {
+    fn a_broker_owed_a_restart_that_failed_or_never_began_is_warned_about() {
         let mut m = machine(&ALL);
         let (_held, lock, current) = lead_on_an_earlier_build(&mut m);
         std::fs::write(&lock, current).unwrap();
@@ -4125,9 +4125,9 @@ mod tests {
         assert_eq!(
             brokers,
             [
-                "warning broker lead-h: a restart of lead-h's broker failed, so it may serve an \
-                 older PATH or loopherd than its lead's; fix: the shepherd runs loopherd \
-                 broker-restart lead-h"
+                "warning broker lead-h: a restart of lead-h's broker is owed, as one failed or \
+                 never began, so it may serve an older PATH or loopherd than its lead's; fix: \
+                 the shepherd runs loopherd broker-restart lead-h"
             ]
         );
     }
