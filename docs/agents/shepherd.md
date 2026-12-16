@@ -415,6 +415,61 @@ lead-loopherd-cards` if its Claude is gone, which prompts it to re-arm). A lead 
 stops on `drained` with no handoff in its reports; `loopherd tell` that one
 to re-arm instead.
 
+## GitHub issues
+
+Triage issues reported on `junderdo/loopherd` only when the human asks
+("triage GitHub issues"); never on a schedule or at session start, and
+never through a lead (D302). Run every `gh` command, and so every comment,
+as junderdo, as Gotchas says for pushing.
+
+1. **List** the untriaged ones, open with no label:
+
+   ```bash
+   GH_TOKEN=$(gh auth token --user junderdo) gh issue list -R junderdo/loopherd --state open --search 'no:label'
+   ```
+
+2. **Read** each with `gh issue view <n> -R junderdo/loopherd --comments`
+   and check its claim against the code, read-only; anything bigger than a
+   grep goes to a subagent. An issue that discloses a vulnerability goes to
+   the human first, before any public comment.
+3. **Propose** one call per issue to the human, with the reason and any
+   draft comment: accept (bug or enhancement), needs-info, duplicate (of an
+   issue or an LH card), or decline (wontfix or invalid). The human
+   decides.
+4. **Act** on the human's call. Post a comment only once the human has
+   approved its text, never otherwise.
+   - **Accept.** Write the card with the template in
+     [issue-tracker.md](issue-tracker.md); the description's first line is
+     `github: <issue URL> (reported by <login>)`, and the acceptance
+     criteria end with "The PR body says `Fixes #<n>`, so its merge closes
+     the GitHub issue." The kind is `impl:fix` for a bug, `impl:feat` for
+     an enhancement, or a wayfinding kind if it needs one first.
+
+     ```bash
+     scripts/trello create Backlog "<title> (GitHub #<n>)" --label <kind> [--label ready-for-agent] --desc-file card.md
+     GH_TOKEN=$(gh auth token --user junderdo) gh issue edit <n> -R junderdo/loopherd --add-label bug   # or enhancement
+     ```
+
+     Place the card in Backlog by priority like any other (reorder with
+     curl, see Gotchas).
+   - **Needs-info.** Label `question` and comment asking exactly what's
+     missing. When the reporter answers, it waits for the human to ask
+     again.
+   - **Duplicate or decline.** Label `duplicate`, `wontfix` or `invalid`,
+     then close with a comment giving the reason and naming the other issue
+     or card:
+
+     ```bash
+     GH_TOKEN=$(gh auth token --user junderdo) gh issue edit <n> -R junderdo/loopherd --add-label duplicate
+     GH_TOKEN=$(gh auth token --user junderdo) gh issue close <n> -R junderdo/loopherd --comment "<approved text>"
+     ```
+
+   A needs-info comment is `gh issue comment <n> -R junderdo/loopherd
+   --body "<approved text>"`, as junderdo.
+5. **Closing an accepted issue** is the card's PR merging, through
+   `Fixes #<n>`. If it merged without that line, close the issue by hand
+   with an approved comment naming the PR.
+
 ## Notify
 
 The human's `[notify]` table in `~/.config/loopherd/config.toml` decides
