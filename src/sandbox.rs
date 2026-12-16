@@ -1062,9 +1062,13 @@ fn start(
             ..lead.clone()
         };
         let set = |path: &Option<String>| path.clone().filter(|p| !p.is_empty());
-        let before = Lead::kept(paths, name)?;
+        // An unreadable record hides the PATH the broker serves, so it owes a restart too.
+        let changed = match Lead::kept(paths, name) {
+            Ok(before) => before.is_some_and(|before| set(&before.path) != set(&kept.path)),
+            Err(_) => true,
+        };
         // Owed before the new PATH is kept, so a caller killed before restarting the broker still owes it.
-        if before.is_some_and(|before| set(&before.path) != set(&kept.path)) {
+        if changed {
             crate::broker::owe_restart(paths, name)?;
         }
         let file = lead_file(paths, name);
@@ -3000,6 +3004,47 @@ mod tests {
 
         let kept = Lead::kept(&paths, "lead-h").unwrap().unwrap();
         assert_eq!(kept.path.as_deref(), Some("/usr/bin:/bin"));
+    }
+
+    #[test]
+    fn a_corrupt_kept_record_is_replaced_and_owes_its_broker_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
+        let repo = root.path().join("repo");
+        std::fs::write(
+            paths.herds_dir().join("h.toml"),
+            format!(
+                "repo = {repo:?}\nworkspace = \"w1\"\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(paths.config_dir().join("sandbox")).unwrap();
+        std::fs::write(lead_file(&paths, "lead-h"), "{\"herd\": \"h\", \"ar").unwrap();
+        let lead = Lead {
+            herd: "h".into(),
+            args: vec![],
+            path: None,
+        };
+
+        start(
+            &paths,
+            "lead-h",
+            &lead,
+            &|| {
+                Err(Unavailable {
+                    why: "none".into(),
+                    fix: "none".into(),
+                })
+            },
+            ArgsFrom::Fresh,
+            Some("/usr/bin".as_ref()),
+        )
+        .unwrap();
+
+        let kept = Lead::kept(&paths, "lead-h").unwrap().unwrap();
+        assert_eq!(kept.path.as_deref(), Some("/usr/bin"));
+        assert!(crate::broker::restart_owed(&paths, "lead-h"));
     }
 
     #[test]
