@@ -3248,13 +3248,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_private_dir_falls_back_to_the_target_dir_without_runtime_dir_or_home() {
+        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+
+        assert_eq!(private_dir_parents(|_| None), [target]);
+        assert_eq!(
+            private_dir_parents(|var| (var == "CARGO_TARGET_DIR").then(|| "/t".into())),
+            [PathBuf::from("/t")]
+        );
+    }
+
+    fn private_dir_parents(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+        let target = var("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+        ["XDG_RUNTIME_DIR", "HOME"]
+            .into_iter()
+            .filter_map(&var)
+            .map(PathBuf::from)
+            .chain([target])
+            .collect()
+    }
+
     /// A dir no world-writable dir holds, unlike the temp dir.
     fn private_dir() -> tempfile::TempDir {
-        let candidates = ["XDG_RUNTIME_DIR", "HOME"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .map(PathBuf::from);
-        for parent in candidates {
+        for parent in private_dir_parents(|var| std::env::var_os(var)) {
             let Ok(dir) = tempfile::tempdir_in(&parent) else {
                 continue;
             };
@@ -3263,7 +3282,7 @@ mod tests {
                 return dir;
             }
         }
-        panic!("needs $XDG_RUNTIME_DIR or $HOME set to a dir no world-writable dir holds");
+        panic!("needs $XDG_RUNTIME_DIR, $HOME or the target dir outside any world-writable dir");
     }
 
     #[test]
