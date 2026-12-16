@@ -3217,7 +3217,7 @@ mod tests {
             matches!(&removal, Removal::Kept(why) if why.contains("/somewhere/else.git")),
             "{removal:?}"
         );
-        let err = ensure_worktree(&repo, "feat/new").unwrap_err();
+        let err = ensure_worktree(&repo, "feat/new", None).unwrap_err();
         assert!(
             format!("{err:#}").contains("a clone of /somewhere/else.git"),
             "{err:#}"
@@ -3229,7 +3229,7 @@ mod tests {
     fn a_clone_stays_its_members_after_origins_url_changes_form() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/new").unwrap();
+        let wt = ensure_worktree(&repo, "feat/new", None).unwrap();
         let origin = root.path().join("origin.git");
         let origin = origin.to_str().unwrap();
 
@@ -3237,7 +3237,11 @@ mod tests {
         for url in [format!("file://{origin}"), format!("{origin}/"), dotted] {
             git_in(&repo, &["remote", "set-url", "origin", &url]);
 
-            assert_eq!(ensure_worktree(&repo, "feat/new").unwrap(), wt, "{url}");
+            assert_eq!(
+                ensure_worktree(&repo, "feat/new", None).unwrap(),
+                wt,
+                "{url}"
+            );
         }
         assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
     }
@@ -3279,7 +3283,7 @@ mod tests {
     fn a_clone_holding_a_gitlink_is_kept_saying_how_to_remove_it() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
         let sub = wt.join("sub");
         std::fs::create_dir(&sub).unwrap();
         git_in(&sub, &["init", "--quiet"]);
