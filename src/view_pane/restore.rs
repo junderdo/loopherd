@@ -344,7 +344,7 @@ mod tests {
     fn restarted() -> FakeHerdr {
         let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
         let shepherd = herdr
-            .create_tab("w1", Path::new("/src"), "shepherd")
+            .create_tab("w1", Path::new("/src"), "shepherd", &[])
             .unwrap()
             .pane_id;
         assert_eq!(shepherd, "w1:p1");
@@ -954,7 +954,7 @@ mod tests {
     fn restarted_typed() -> FakeHerdr {
         let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
         herdr
-            .create_tab("w1", Path::new("/src"), "shepherd")
+            .create_tab("w1", Path::new("/src"), "shepherd", &[])
             .unwrap();
         assert_eq!(herdr.split("w1:t1", Path::new("/src")), "w1:p2");
         herdr

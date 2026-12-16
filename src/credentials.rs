@@ -276,13 +276,11 @@ pub fn git_credential_helpers(home: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The `.claude.json` Claude Code reads: in `CLAUDE_CONFIG_DIR` when `env`
-/// sets it, else in `home`.
-pub fn claude_json(home: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
-    env("CLAUDE_CONFIG_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(|| home.to_path_buf(), PathBuf::from)
-        .join(".claude.json")
+/// The `CLAUDE_CONFIG_DIR` `env` sets, made absolute against the current dir,
+/// as a Claude started from elsewhere must be given it.
+pub fn claude_config_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let dir = PathBuf::from(env("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty())?);
+    Some(std::path::absolute(&dir).unwrap_or(dir))
 }
 
 /// Where gh, git, ssh and the other tools that hold a GitHub token keep the
@@ -676,18 +674,21 @@ mod tests {
     }
 
     #[test]
-    fn claudes_config_is_in_its_config_dir_when_set_else_home() {
-        let home = Path::new("/home/me");
-        let moved = |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| "/elsewhere/claude".into());
+    fn claudes_config_dir_is_the_set_one_made_absolute() {
+        let set = |value: &'static str| {
+            move |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| value.into())
+        };
 
         assert_eq!(
-            claude_json(home, &moved),
-            Path::new("/elsewhere/claude/.claude.json")
+            claude_config_dir(&set("/elsewhere/claude")),
+            Some(PathBuf::from("/elsewhere/claude"))
         );
         assert_eq!(
-            claude_json(home, &|_| None),
-            Path::new("/home/me/.claude.json")
+            claude_config_dir(&set("cfg")),
+            Some(std::env::current_dir().unwrap().join("cfg"))
         );
+        assert_eq!(claude_config_dir(&set("")), None);
+        assert_eq!(claude_config_dir(&|_| None), None);
     }
 
     #[test]

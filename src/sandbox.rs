@@ -1176,7 +1176,7 @@ fn start(
 
 /// The only MCP servers lead `name` gets, by `--strict-mcp-config`: those its
 /// herd's `[lead] mcp_servers` names, from the human's user scope in
-/// `~/.claude.json`. Local and project scope are the repo's, which members
+/// their `.claude.json`. Local and project scope are the repo's, which members
 /// and the lead can write.
 fn mcp_config(paths: &Paths, name: &str, herd: &str) -> Result<Value> {
     let wanted = herd::lead_mcp_servers(paths, herd)?;
@@ -1235,11 +1235,11 @@ pub fn mcp_file(paths: &Paths, name: &str) -> PathBuf {
 }
 
 pub fn user_mcp_file(paths: &Paths) -> PathBuf {
-    paths.home.join(".claude.json")
+    paths.claude_json.clone()
 }
 
 /// The MCP servers the human's user scope configures, by name; none when
-/// `~/.claude.json` is missing.
+/// its `.claude.json` is missing.
 pub fn user_mcp_servers(paths: &Paths) -> Result<serde_json::Map<String, Value>> {
     let file = user_mcp_file(paths);
     let config: Value = match std::fs::read_to_string(&file) {
@@ -2312,9 +2312,14 @@ fn settings_on(
     if switches.install {
         allow_write.push(paths.home.join(".local/bin"));
     }
-    let mut deny_write = vec![config.to_path_buf(), claude.clone()];
+    let claude_dirs: Vec<&Path> = std::iter::once(claude.as_path())
+        .chain(paths.claude_config_dir.as_deref())
+        .collect();
+    let mut deny_write = vec![config.to_path_buf()];
+    deny_write.extend(claude_dirs.iter().map(|dir| dir.to_path_buf()));
     let own_claude = worktree.join(".claude");
-    let mut deny = vec![edit_rule(config), edit_rule(&claude)];
+    let mut deny = vec![edit_rule(config)];
+    deny.extend(claude_dirs.iter().map(|dir| edit_rule(dir)));
     deny.extend(PROTECTED_IN_CLAUDE.map(|(path, dir)| match dir {
         true => edit_rule(&own_claude.join(path)),
         false => file_rule(&own_claude.join(path)),

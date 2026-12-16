@@ -2299,6 +2299,7 @@ mod tests {
         let setup = Setup {
             paths: Paths {
                 home: dir.path().to_path_buf(),
+                claude_json: dir.path().join(".claude.json"),
                 ..Paths::configured(&dir.path().join("config"), &dir.path().join("state"))
             },
             authority: EmbeddedAuthority::new(

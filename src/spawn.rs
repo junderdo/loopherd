@@ -287,8 +287,12 @@ pub fn spawn(
         _ => None,
     };
     let cwd = worktree.as_ref().unwrap_or(&req.repo);
+    let env = match (clone, trust) {
+        (Some(_), Some(trust)) => trust.pane_env().context("trust")?,
+        _ => vec![],
+    };
     let tab = herdr
-        .create_tab(&workspace.id, cwd, &req.name)
+        .create_tab(&workspace.id, cwd, &req.name, &env)
         .context("tab")?;
 
     let prompt = match template {
@@ -722,6 +726,67 @@ mod tests {
             trusted(&repo)["projects"][key]["hasTrustDialogAccepted"],
             true
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_members_claude_reads_the_config_dir_its_clone_was_trusted_in() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let config_dir = root.path().join("claude-config");
+        let paths = crate::herd::Paths {
+            claude_json: config_dir.join(".claude.json"),
+            claude_config_dir: Some(config_dir.clone()),
+            ..crate::herd::Paths::under(root.path())
+        };
+        let trust = Trust::of(&paths);
+        let herdr = herdr();
+        let req = SpawnRequest {
+            repo,
+            worktree: Some("feat/new".into()),
+            ..request("a")
+        };
+
+        let spawned = spawn(
+            &herdr,
+            &mut MemLedger::default(),
+            &req,
+            Some("w1"),
+            Some(&trust),
+        )
+        .unwrap();
+
+        let dir = config_dir.to_str().unwrap().to_string();
+        assert_eq!(
+            herdr.tab_env(&spawned.pane_id),
+            [("CLAUDE_CONFIG_DIR".to_string(), dir)]
+        );
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(config_dir.join(".claude.json")).unwrap(),
+        )
+        .unwrap();
+        let wt = root.path().join("proj/worktrees/feat-new");
+        assert_eq!(
+            config["projects"][wt.to_str().unwrap()]["hasTrustDialogAccepted"],
+            true
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_member_trusted_in_the_homes_config_gets_no_config_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let herdr = herdr();
+        let req = SpawnRequest {
+            repo,
+            worktree: Some("feat/new".into()),
+            ..request("a")
+        };
+
+        let spawned = run(&herdr, &mut MemLedger::default(), &req).unwrap();
+
+        assert!(herdr.tab_env(&spawned.pane_id).is_empty());
     }
 
     #[test]
