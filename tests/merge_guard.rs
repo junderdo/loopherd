@@ -294,6 +294,8 @@ fn a_rerun_keeps_the_key_already_added_and_updates_the_rulesets_in_place() {
     assert_eq!(hosts.matches("loopherd-h\n").count(), 1, "{hosts}");
 }
 
+// Native Windows refuses a credentials herd's setup.
+#[cfg(not(windows))]
 #[test]
 fn a_key_and_rulesets_on_a_later_page_are_found() {
     let first = Setup::new(CREDENTIALS, "[]", "[]");
@@ -333,6 +335,8 @@ fn a_key_and_rulesets_on_a_later_page_are_found() {
     assert!(!calls.contains("--method POST"), "{calls}");
 }
 
+// Native Windows refuses a credentials herd's setup.
+#[cfg(not(windows))]
 #[test]
 fn a_deploy_key_added_read_only_is_refused_with_how_to_replace_it() {
     let first = Setup::new(CREDENTIALS, "[]", "[]");
@@ -361,6 +365,8 @@ fn a_deploy_key_added_read_only_is_refused_with_how_to_replace_it() {
     assert_eq!(setup.calls(), "gh api --paginate repos/acme/widgets/keys\n");
 }
 
+// Native Windows refuses a credentials herd's setup.
+#[cfg(not(windows))]
 #[test]
 fn a_deploy_key_without_its_public_half_says_how_to_make_it() {
     let setup = Setup::new(CREDENTIALS, "[]", "[]");
@@ -378,6 +384,25 @@ fn a_deploy_key_without_its_public_half_says_how_to_make_it() {
         )
     );
     assert_eq!(setup.calls(), "");
+}
+
+#[cfg(windows)]
+#[test]
+fn on_native_windows_a_credentials_herd_is_refused_before_any_call() {
+    let setup = Setup::new(CREDENTIALS, "[]", "[]");
+
+    let out = setup.run();
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "loopherd merge-guard: lead-h can't start with merge_guard = \"credentials\": Claude \
+         Code has no sandbox on native Windows, and without its sandbox the lead could read \
+         your GitHub credentials; run loopherd herd set h lead.merge_guard '\"hook\"', or run \
+         the herd in WSL2\n"
+    );
+    assert_eq!(setup.calls(), "");
+    assert!(!setup.key().exists());
 }
 
 #[test]

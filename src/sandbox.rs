@@ -908,6 +908,15 @@ pub fn sockets_unblocked_warning(name: &str, why: &str) -> String {
     )
 }
 
+/// A Windows lead started without its settings, which hold its permission rules
+/// and name it to its loopherd commands.
+pub fn without_settings_warning(name: &str) -> String {
+    format!(
+        "{name} was started without its settings, so its permission rules don't hold and its \
+         loopherd commands skip its broker"
+    )
+}
+
 pub fn hook_only_warning(name: &str, why: &str) -> String {
     format!("{name} runs without its sandbox ({why}), guarded by its tool hook alone")
 }
@@ -2151,10 +2160,7 @@ pub fn check_running(
     // older loopherd wrote go unreported.
     if paths.native_windows {
         if !launched_with_settings(paths, name, claude_args) {
-            warnings.push(format!(
-                "{name} was started without its settings, so its permission rules don't hold \
-                 and its loopherd commands skip its broker; {resume}"
-            ));
+            warnings.push(format!("{}; {resume}", without_settings_warning(name)));
         }
         return Ok(Running::HookOnly(no_windows_sandbox().why, warnings));
     }
@@ -2261,17 +2267,21 @@ pub fn refuse_on_windows(paths: &Paths, name: &str, herd: &str) -> Result<()> {
         );
     }
     if herd::merge_guard(paths, herd)? == Some(MergeGuard::Credentials) {
-        let Unavailable { why, .. } = no_windows_sandbox();
-        return Err(credentials_refusal(
-            name,
-            &format!(
-                "{why}, and without its sandbox the lead could read your GitHub credentials; \
-                 run the herd in WSL2, or run loopherd herd set {herd} lead.merge_guard \
-                 '\"hook\"'"
-            ),
-        ));
+        let (why, fix) = windows_credentials_refusal(name, herd);
+        bail!("{why}; run {fix}");
     }
     Ok(())
+}
+
+/// Why lead `name` can't guard merges by credentials on native Windows, and the
+/// command that guards them by its hook instead.
+pub fn windows_credentials_refusal(name: &str, herd: &str) -> (String, String) {
+    let Unavailable { why, .. } = no_windows_sandbox();
+    let why = format!("{why}, and without its sandbox the lead could read your GitHub credentials");
+    (
+        credentials_refusal(name, &why).to_string(),
+        format!("loopherd herd set {herd} lead.merge_guard '\"hook\"', or run the herd in WSL2"),
+    )
 }
 
 /// Why lead `name` can't install on native Windows, and the command that turns it off.

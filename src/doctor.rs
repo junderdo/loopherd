@@ -304,12 +304,21 @@ fn sockets_check(why: &str, fix: &str, setup: &Result<Setup>) -> Check {
 
 /// A running lead without its sandbox, by `prefer` or from before it had one.
 pub(crate) fn lead_sandbox_check(paths: &Paths, lead: &AgentRecord) -> Option<Check> {
-    // The sandbox fact says it: Windows has no sandbox to resume a lead in.
-    if paths.native_windows {
-        return None;
-    }
     let started_with_it =
         crate::sandbox::launched_with_settings(paths, &lead.name, &lead.claude_args);
+    // The sandbox fact says the rest: Windows has no sandbox to resume a lead in.
+    if paths.native_windows {
+        return (!started_with_it).then(|| {
+            warning(
+                &format!("lead {}", lead.name),
+                crate::sandbox::without_settings_warning(&lead.name),
+                format!(
+                    "quit its Claude and run loopherd revive --name {}",
+                    lead.name
+                ),
+            )
+        });
+    }
     let why = match &lead.unsandboxed {
         Some(why) => why.as_str(),
         None if started_with_it => {
@@ -898,6 +907,11 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
                      loopherd merge-guard {herd}"
                 ),
             )),
+            Ok(Some(MergeGuard::Credentials)) if paths.native_windows => {
+                let (why, fix) =
+                    crate::sandbox::windows_credentials_refusal(&format!("lead-{herd}"), &herd);
+                checks.push(failure(&format!("herd {herd} merge_guard"), why, fix));
+            }
             Ok(Some(MergeGuard::Credentials)) => {
                 let missing = crate::credentials::missing(paths, &herd)
                     .or_else(|| crate::credentials::ssh_missing(paths, &herd));
@@ -4059,6 +4073,31 @@ mod tests {
     }
 
     #[test]
+    fn on_native_windows_a_lead_started_without_its_settings_warns_naming_revive() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"");
+        let mut running = member("lead-h", "h", "w1:p1", None);
+        running.role = Some(crate::ledger::Role::Lead);
+        running.unsandboxed = Some(crate::sandbox::no_windows_sandbox().why);
+        m.ledger(&[running]);
+
+        let found: Vec<String> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.starts_with("warning lead lead-h"))
+            .collect();
+
+        assert_eq!(
+            found,
+            [
+                "warning lead lead-h: lead-h was started without its settings, so its \
+                 permission rules don't hold and its loopherd commands skip its broker; fix: \
+                 quit its Claude and run loopherd revive --name lead-h"
+            ]
+        );
+    }
+
+    #[test]
     fn on_native_windows_settings_that_would_loosen_a_lead_s_sandbox_say_nothing() {
         let mut m = machine(&ALL);
         on_windows(&mut m);
@@ -4111,6 +4150,36 @@ mod tests {
                 "failure herd h install: lead-h can't start on native Windows with install = \
                  true, which runs a source install of loopherd that Windows doesn't have yet; \
                  fix: loopherd herd set h lead.install false"
+            ]
+        );
+    }
+
+    #[test]
+    fn on_native_windows_a_credentials_herd_fails_before_its_lead_starts() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n\
+                 merge_guard = \"credentials\"\n[worker]\nsandbox = \"require\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        let found: Vec<String> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.contains("herd h"))
+            .collect();
+
+        assert_eq!(
+            found,
+            [
+                "failure herd h merge_guard: lead-h can't start with merge_guard = \
+                 \"credentials\": Claude Code has no sandbox on native Windows, and without \
+                 its sandbox the lead could read your GitHub credentials; fix: loopherd herd \
+                 set h lead.merge_guard '\"hook\"', or run the herd in WSL2"
             ]
         );
     }
