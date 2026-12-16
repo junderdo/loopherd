@@ -1923,9 +1923,10 @@ pub fn forget_claimable(
     )
 }
 
-/// Appends `to_lead` to the fired file of `herd`'s open lead; with none, to
-/// each retired lead's, whose keys the shepherd's watch takes over, and
-/// `to_shepherd` to the shepherd's. A file that doesn't exist is skipped.
+/// Appends `to_shepherd` to the shepherd's fired file, which keeps keys from
+/// before a lead, and `to_lead` to the open lead's of `herd`, or with none to
+/// each retired lead's, whose keys the shepherd's watch takes over. A file
+/// that doesn't exist is skipped.
 fn forget(
     mailboxes: &dyn Mailboxes,
     entries: &BTreeMap<String, AgentRecord>,
@@ -1936,13 +1937,12 @@ fn forget(
     let leads: Vec<&AgentRecord> = (entries.values())
         .filter(|e| e.is_lead() && e.herd.as_deref() == Some(herd))
         .collect();
-    if let Some(open) = leads.iter().find(|e| !e.retired) {
-        return append_if_fired(mailboxes, &lead_member(&open.name), to_lead);
-    }
-    for lead in leads {
+    append_if_fired(mailboxes, SHEPHERD.0, to_shepherd)?;
+    let open = leads.iter().find(|e| !e.retired);
+    for lead in open.map_or(leads.clone(), |open| vec![*open]) {
         append_if_fired(mailboxes, &lead_member(&lead.name), to_lead)?;
     }
-    append_if_fired(mailboxes, SHEPHERD.0, to_shepherd)
+    Ok(())
 }
 
 fn append_if_fired(mailboxes: &dyn Mailboxes, member: &str, text: &str) -> Result<()> {
@@ -8140,6 +8140,30 @@ mod tests {
             self.touch("prs", "5\n");
             self
         }
+    }
+
+    #[test]
+    fn a_member_released_while_the_herd_is_led_is_said_merged_again_once_the_lead_retires() {
+        let mut world = Checked::lead_retired();
+        world.touch("merged-1", "");
+        assert_eq!(world.shepherd().unwrap(), ["lh-1 merged"]);
+
+        let lead = world.ledger.0.get_mut("lead-cards").unwrap();
+        lead.retired = false;
+        lead.created = "2026-11-02T00:00:00Z".into();
+        world.retire("lh-1");
+        let entries = world.ledger.0.clone();
+        forget_member(
+            &FileMailboxes::at(&world.reports()),
+            &entries,
+            "cards",
+            "lh-1",
+        )
+        .unwrap();
+        world.retire("lead-cards");
+        world.ledger.0.get_mut("lh-1").unwrap().retired = false;
+
+        assert_eq!(world.shepherd().unwrap(), ["lh-1 merged"]);
     }
 
     #[test]
