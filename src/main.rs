@@ -1577,7 +1577,7 @@ fn run_status(
 }
 
 fn run_stats(
-    authority: Result<EmbeddedAuthority>,
+    authority: Result<impl Authority>,
     herd: Option<String>,
     window: usage::Window,
     json: bool,
@@ -1724,7 +1724,7 @@ fn workspace_cwd() -> Result<PathBuf> {
     }
 }
 
-fn run_view_beside_shepherd(authority: &EmbeddedAuthority) -> Result<i32> {
+fn run_view_beside_shepherd(authority: &dyn Authority) -> Result<i32> {
     let current = std::env::var("HERDR_PANE_ID")
         .ok()
         .filter(|p| !p.is_empty());
@@ -1768,7 +1768,7 @@ fn view_outcome(how: &view_pane::How) -> String {
     }
 }
 
-fn run_pr(authority: &EmbeddedAuthority, url: Option<String>, popup: bool) -> Result<i32> {
+fn run_pr(authority: &dyn Authority, url: Option<String>, popup: bool) -> Result<i32> {
     let ledger = authority.ledger();
     let mailboxes = authority.mailboxes();
     if popup {
@@ -2105,7 +2105,7 @@ fn armed_label(switches: &shepherd_restart::Switches) -> String {
 }
 
 /// A failed label only warns: the restart is armed either way.
-fn label_shepherd(authority: &EmbeddedAuthority, place: &shepherd_resume::Place, label: &str) {
+fn label_shepherd(authority: &dyn Authority, place: &shepherd_resume::Place, label: &str) {
     if let Err(e) =
         pane_label::label_until_prompted(&CliHerdr, authority.mailboxes(), &place.pane, label)
     {
@@ -2491,7 +2491,7 @@ fn at_least_one(value: &str) -> Result<NonZeroUsize> {
 }
 
 fn run_reports(
-    authority: &EmbeddedAuthority,
+    authority: &dyn Authority,
     names: Vec<String>,
     herd: Option<String>,
     all: bool,
@@ -2709,7 +2709,7 @@ fn keep_std_handles_from_children() {
 }
 
 fn run_notify(
-    authority: &EmbeddedAuthority,
+    authority: &dyn Authority,
     member: String,
     sender: notify::Sender,
     args: Vec<String>,
@@ -2833,7 +2833,7 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
 
 /// Exits 0 on every error, after printing it: a running watch's poll
 /// still covers a missed `blocked` or `gone`, though not a missed move.
-fn run_herdr_event_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
+fn run_herdr_event_hook(authority: Result<impl Authority>) -> Result<i32> {
     let record = || -> Result<()> {
         let event = std::env::var("HERDR_PLUGIN_EVENT").context("no HERDR_PLUGIN_EVENT")?;
         let json =
@@ -2856,7 +2856,7 @@ fn run_herdr_event_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     Ok(0)
 }
 
-fn run_session_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
+fn run_session_hook(authority: Result<impl Authority>) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -2935,7 +2935,7 @@ fn own_place(pane: Option<&str>) -> Option<shepherd_resume::Place> {
     })
 }
 
-fn run_subagent_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
+fn run_subagent_hook(authority: Result<impl Authority>) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -2962,7 +2962,7 @@ fn run_subagent_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     Ok(0)
 }
 
-fn run_permission_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
+fn run_permission_hook(authority: Result<impl Authority>) -> Result<i32> {
     let Some(pane) = own_pane() else {
         return Ok(0);
     };
@@ -3638,7 +3638,7 @@ fn init_or_diff(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<
 }
 
 /// The herds whose lead is in the ledger and not retired.
-fn running_leads(authority: &EmbeddedAuthority) -> Result<std::collections::BTreeSet<String>> {
+fn running_leads(authority: &dyn Authority) -> Result<std::collections::BTreeSet<String>> {
     let ledger = authority.ledger();
     Ok(ledger
         .entries()?
@@ -3675,6 +3675,35 @@ fn inherited_workspace(ledger: &dyn Ledger) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    /// The `run_*` names that follow `marker` in `text` and pass `keep`.
+    fn run_names(text: &str, marker: &str, keep: impl Fn(&str) -> bool) -> BTreeSet<String> {
+        text.split(marker)
+            .skip(1)
+            .filter(|rest| keep(rest))
+            .filter_map(|rest| {
+                rest.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+            })
+            .map(|name| format!("run_{name}"))
+            .collect()
+    }
+
+    #[test]
+    fn the_host_only_commands_d277_lists_are_the_ones_taking_an_embedded_authority() {
+        let (code, _) = include_str!("main.rs").split_once("mod tests {").unwrap();
+        let taking_embedded = run_names(code, "fn run_", |rest| {
+            rest.split_once('{')
+                .is_some_and(|(signature, _)| signature.contains("EmbeddedAuthority"))
+        });
+        let decision = include_str!("../docs/decisions/D277.md");
+        let (_, section) = decision.split_once("## Host-only commands").unwrap();
+        let section = section.split("\n## ").next().unwrap();
+        let (_, section) = section.split_once("\n- ").unwrap();
+        let listed = run_names(section, "`run_", |_| true);
+        assert_eq!(listed, taking_embedded);
+    }
 
     #[test]
     fn each_os_opens_a_link_with_its_own_opener_keeping_the_url_whole() {
