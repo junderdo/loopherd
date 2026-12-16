@@ -176,7 +176,10 @@ alone, and a lead's watch also on its `merged`.
 
 A grill runs interactively or in batch: the `grill:batch` label picks
 batch, where it answers every question with its pick and the human accepts
-or overrides by number once ([D132](decisions/D132.md)).
+or overrides by number once ([D132](decisions/D132.md)). The human adds the
+label, or the shepherd at the human's request, and a batch grill always runs
+unattended as `grill-batch`, never through `add`
+([D298](decisions/D298.md)).
 
 ### Slotless templates
 
