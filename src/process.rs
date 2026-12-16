@@ -776,6 +776,208 @@ pub fn stop_tree(tree: &[Process]) {
     }
 }
 
+/// A process [`spawn_detached_inheriting`] started.
+#[cfg(windows)]
+pub struct Detached(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl Detached {
+    pub fn running(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: `self` keeps the process handle open for the call.
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+}
+
+/// Starts `command`'s program, arguments and environment without a console
+/// or stdio, in a process group of its own and out of this process's job
+/// where the job lets it break away, as a broker starts. `inherited` is the
+/// one handle it inherits, under the same value.
+#[cfg(windows)]
+pub fn spawn_detached_inheriting(
+    command: &std::process::Command,
+    inherited: std::os::windows::io::BorrowedHandle,
+) -> std::io::Result<Detached> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT,
+        CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+        EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    };
+    let handle = inherited.as_raw_handle();
+    let program = wide(command.get_program());
+    let mut line = wide(&command_line(command));
+    let environment = environment_block(command);
+    let mut size = 0;
+    // SAFETY: a null list only asks for the size it needs.
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+    let mut buffer = vec![0u64; size.div_ceil(8)];
+    let list: LPPROC_THREAD_ATTRIBUTE_LIST = buffer.as_mut_ptr().cast();
+    // SAFETY: `buffer` holds `size` bytes, aligned for the list.
+    if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    struct Attributes(LPPROC_THREAD_ATTRIBUTE_LIST);
+    impl Drop for Attributes {
+        fn drop(&mut self) {
+            // SAFETY: initialized above, and deleted only here.
+            unsafe { DeleteProcThreadAttributeList(self.0) };
+        }
+    }
+    let _attributes = Attributes(list);
+    let handles = [handle];
+    // SAFETY: `handles` outlives the list's use in CreateProcessW below.
+    if unsafe {
+        UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_ptr().cast(),
+            std::mem::size_of_val(&handles),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: plain data, valid all zeroes; null std handles leave it no stdio.
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.lpAttributeList = list;
+    // A handle in the list must be inheritable; any other process this one
+    // starts meanwhile may copy it, which holds the file but not its lock.
+    // SAFETY: `inherited` keeps the handle open for both calls.
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let detached = DETACHED_PROCESS
+        | CREATE_NEW_PROCESS_GROUP
+        | CREATE_UNICODE_ENVIRONMENT
+        | EXTENDED_STARTUPINFO_PRESENT;
+    let mut create = |flags| {
+        // SAFETY: plain data, valid all zeroes.
+        let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: every pointer is to a live, nul-terminated buffer or struct above.
+        let created = unsafe {
+            CreateProcessW(
+                program.as_ptr(),
+                line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                flags,
+                environment.as_ptr().cast(),
+                std::ptr::null(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        };
+        match created {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(info),
+        }
+    };
+    let created = match create(detached | CREATE_BREAKAWAY_FROM_JOB) {
+        // A job without JOB_OBJECT_LIMIT_BREAKAWAY_OK refuses the breakaway itself.
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => create(detached),
+        created => created,
+    };
+    // SAFETY: as above.
+    unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    let info = created?;
+    // SAFETY: CreateProcessW returned both handles for this process to close.
+    unsafe { CloseHandle(info.hThread) };
+    // SAFETY: as above; `Detached` owns it from here.
+    Ok(Detached(unsafe {
+        OwnedHandle::from_raw_handle(info.hProcess)
+    }))
+}
+
+#[cfg(windows)]
+fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    text.encode_wide().chain([0]).collect()
+}
+
+/// `command`'s program and arguments as one line, quoted as the C runtime splits it.
+#[cfg(windows)]
+fn command_line(command: &std::process::Command) -> std::ffi::OsString {
+    let mut line = std::ffi::OsString::new();
+    for (n, arg) in std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .enumerate()
+    {
+        if n > 0 {
+            line.push(" ");
+        }
+        line.push(quoted(&arg.to_string_lossy()));
+    }
+    line
+}
+
+#[cfg(windows)]
+fn quoted(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            // Backslashes before a quote are escaped, and so is the quote.
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes + 1));
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+        out.push(c);
+    }
+    // And before the closing quote.
+    out.extend(std::iter::repeat_n('\\', backslashes));
+    out.push('"');
+    out
+}
+
+/// This process's environment with `command`'s changes, as a sorted UTF-16 block.
+#[cfg(windows)]
+fn environment_block(command: &std::process::Command) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let key = |name: &std::ffi::OsStr| name.to_string_lossy().to_uppercase();
+    let mut vars: std::collections::BTreeMap<String, (std::ffi::OsString, std::ffi::OsString)> =
+        std::env::vars_os()
+            .map(|(name, value)| (key(&name), (name, value)))
+            .collect();
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => vars.insert(key(name), (name.into(), value.into())),
+            None => vars.remove(&key(name)),
+        };
+    }
+    let mut block = vec![];
+    for (name, value) in vars.into_values() {
+        block.extend(name.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 #[cfg(windows)]
 fn kill(pid: u32) -> Result<()> {
     Ok(os::terminate(pid)?)

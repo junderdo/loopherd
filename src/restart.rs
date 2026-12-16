@@ -555,11 +555,6 @@ pub fn schedule_member(
     })
 }
 
-#[cfg(windows)]
-pub fn adopt_claim(_: &Path, _: &str, _: i32) -> Result<Lock> {
-    Err(crate::platform::unsupported("restart --self's claim").into())
-}
-
 /// Takes over the self-restart claim for `name` that `restart --self` passed
 /// down as `fd`, refusing any descriptor that isn't that held lock file.
 #[cfg(unix)]
@@ -581,12 +576,42 @@ pub fn adopt_claim(state: &Path, name: &str, fd: std::os::fd::RawFd) -> Result<L
     }
     // SAFETY: fstat showed `fd` open, and nothing else in this process owns it.
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    // Re-locking through the shared open file succeeds only for the holder.
-    let claim = Lock::try_take(file)?.ok_or_else(not_held)?;
+    let claim = Lock::adopt(file)?.ok_or_else(not_held)?;
     // Kept here, but not passed on to the herdr calls the waiter makes.
     // SAFETY: fcntl only sets close-on-exec on a descriptor `claim` owns.
     unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     Ok(claim)
+}
+
+/// Takes over the self-restart claim for `name` that `restart --self` passed
+/// down as the handle `value`, refusing any handle that isn't that lock file,
+/// by volume serial and file index, held by another process.
+#[cfg(windows)]
+pub fn adopt_claim(state: &Path, name: &str, value: i32) -> Result<Lock> {
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let not_held = || anyhow!("this process doesn't hold {name}'s self-restart claim");
+    let id = |file: &std::fs::File| {
+        crate::platform::file_id(file)
+            .ok()
+            .map(|id| (id.volume, id.index))
+    };
+    let handle = value as isize as RawHandle;
+    // SAFETY: not dropped, so a handle this process owns elsewhere stays open;
+    // reading a value that isn't an open file handle fails.
+    let passed = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
+    // Read first: the open below could take the value of a handle that wasn't open.
+    let passed_id = id(&passed).ok_or_else(not_held)?;
+    let path = state.join("restarts").join(format!("{name}.waiter.lock"));
+    let lock = crate::lock::open(&path).map_err(|_| not_held())?;
+    if id(&lock) != Some(passed_id) {
+        return Err(not_held());
+    }
+    let file = std::mem::ManuallyDrop::into_inner(passed);
+    // Kept here, but not passed on to the herdr calls the waiter makes.
+    // SAFETY: only clears the inherit flag of a handle `file` owns.
+    unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    Lock::adopt(file)?.ok_or_else(not_held)
 }
 
 /// `name`'s `kind` lock under the state dir, or `None` while another holds it.
@@ -3364,15 +3389,17 @@ mod tests {
 
     #[test]
     fn a_waiter_adopts_only_the_claim_its_self_restart_took() {
-        use std::os::fd::IntoRawFd;
+        #[cfg(unix)]
+        let passed = |file: fs::File| std::os::fd::IntoRawFd::into_raw_fd(file);
+        #[cfg(windows)]
+        let passed =
+            |file: fs::File| std::os::windows::io::IntoRawHandle::into_raw_handle(file) as i32;
         let w = World::new();
         w.put(Body::Handoff { text: "x".into() });
         let scheduled = schedule(&w, Some("w1:p1")).unwrap();
-        let shared = scheduled.waiter.try_clone().unwrap().into_raw_fd();
+        let shared = passed(scheduled.waiter.try_clone().unwrap());
         assert!(adopt_claim(w.state.path(), "lh-1", shared).is_ok());
-        let other = fs::File::create(w.state.path().join("other"))
-            .unwrap()
-            .into_raw_fd();
+        let other = passed(fs::File::create(w.state.path().join("other")).unwrap());
         let err = format!(
             "{:#}",
             adopt_claim(w.state.path(), "lh-1", other).unwrap_err()

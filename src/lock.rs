@@ -130,6 +130,55 @@ impl Lock {
         drop(record);
         file
     }
+
+    /// Takes over the lock another process holds on `file` and passed to this
+    /// one, recording this process as its holder; `None` when another process
+    /// took it over already, or, on Windows, when `file` isn't held. Unix's
+    /// lock can't tell a free file from one held through `file`, so takes it.
+    pub fn adopt(file: File) -> io::Result<Option<Lock>> {
+        if !os::adopt(&file)? {
+            return Ok(None);
+        }
+        let record = match write_record(&file) {
+            true => Record::InLock,
+            false => Record::None,
+        };
+        Ok(Some(Lock { file, record }))
+    }
+
+    /// Lets go of this lock once another process has [adopted](Lock::adopt)
+    /// it, leaving that holder's record. Gives up after `bound`, or once
+    /// `running` says the process it was passed to has exited, keeping it.
+    #[cfg(windows)]
+    pub fn release_once_adopted(
+        self,
+        bound: Duration,
+        running: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let given_up = Instant::now() + bound;
+        while !os::adopted(&self.file)? {
+            if !running() {
+                return Err(io::Error::other("it exited without taking the lock"));
+            }
+            if Instant::now() >= given_up {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "it didn't take the lock within {}",
+                        humantime::format_duration(bound)
+                    ),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lock = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `lock` is never dropped, so each field is read out exactly once.
+        let (file, record) = unsafe { (std::ptr::read(&lock.file), std::ptr::read(&lock.record)) };
+        drop(record);
+        // Unlocked by hand: closing leaves a lock held while another process shares the file.
+        os::unlock(&file);
+        Ok(())
+    }
 }
 
 /// Opens `beside` as [`open`] does, made with `like`'s mode, so a record
@@ -227,6 +276,12 @@ impl Drop for Lock {
     }
 }
 
+/// Whether another holder has `file` locked. Probed shared, so probes
+/// running at once never mistake each other for a holder.
+pub fn held_by_another(file: &File) -> bool {
+    os::probe_shared(file)
+}
+
 /// ` by pid <n>` naming the holder `file` records, or `; holder not recorded`.
 pub fn holder(file: &File) -> String {
     held_by(file)
@@ -305,6 +360,17 @@ mod os {
         }
     }
 
+    pub fn probe_shared(file: &File) -> bool {
+        // Closing `file` drops a shared lock taken here.
+        matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+    }
+
+    /// Locks again through a description another process locked and passed
+    /// on, which succeeds only for a description that holds the lock.
+    pub fn adopt(file: &File) -> io::Result<bool> {
+        try_lock(file)
+    }
+
     pub fn unlock(file: &File) {
         let _ = file.unlock();
     }
@@ -313,6 +379,10 @@ mod os {
 /// Windows locks are mandatory, so locking the contents would hide the
 /// holder's record and a data file's bytes from every other reader. Each lock
 /// takes one byte past any end a file reaches instead.
+///
+/// A lock there belongs to the process that took it and ends with it, even
+/// while a child it handed the file to runs. So a handed-over lock is held on
+/// a second byte, and a file is locked while either byte is (D289).
 #[cfg(windows)]
 mod os {
     use std::fs::File;
@@ -326,17 +396,18 @@ mod os {
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
     const LOCKED_BYTE: u64 = i64::MAX as u64 - 1;
+    const HANDOVER_BYTE: u64 = LOCKED_BYTE - 1;
 
-    fn at_locked_byte() -> OVERLAPPED {
+    fn at(byte: u64) -> OVERLAPPED {
         // SAFETY: OVERLAPPED is plain data, valid all zeroes.
         let mut at: OVERLAPPED = unsafe { std::mem::zeroed() };
-        at.Anonymous.Anonymous.Offset = LOCKED_BYTE as u32;
-        at.Anonymous.Anonymous.OffsetHigh = (LOCKED_BYTE >> 32) as u32;
+        at.Anonymous.Anonymous.Offset = byte as u32;
+        at.Anonymous.Anonymous.OffsetHigh = (byte >> 32) as u32;
         at
     }
 
-    pub fn try_lock(file: &File) -> io::Result<bool> {
-        let mut at = at_locked_byte();
+    fn try_lock_byte(file: &File, byte: u64) -> io::Result<bool> {
+        let mut at = at(byte);
         let flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
         // SAFETY: `file` keeps its handle open for the call, and the handle is
         // synchronous, so `at` is done with when the call returns.
@@ -350,10 +421,77 @@ mod os {
         }
     }
 
-    pub fn unlock(file: &File) {
-        let mut at = at_locked_byte();
-        // SAFETY: as in `try_lock`.
+    fn unlock_byte(file: &File, byte: u64) {
+        let mut at = at(byte);
+        // SAFETY: as in `try_lock_byte`; unlocking a byte not held fails harmlessly.
         unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut at) };
+    }
+
+    pub fn probe_shared(file: &File) -> bool {
+        let mut at = at(LOCKED_BYTE);
+        // SAFETY: as in `try_lock_byte`.
+        if unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut at,
+            )
+        } != 0
+        {
+            unlock_byte(file, LOCKED_BYTE);
+            return false;
+        }
+        io::Error::last_os_error().raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
+    }
+
+    /// Whether another process holds `byte`, testing it by taking it.
+    fn held_elsewhere(file: &File, byte: u64) -> io::Result<bool> {
+        let free = try_lock_byte(file, byte)?;
+        if free {
+            unlock_byte(file, byte);
+        }
+        Ok(!free)
+    }
+
+    pub fn try_lock(file: &File) -> io::Result<bool> {
+        if !try_lock_byte(file, LOCKED_BYTE)? {
+            return Ok(false);
+        }
+        match held_elsewhere(file, HANDOVER_BYTE) {
+            Ok(false) => Ok(true),
+            handing_over => {
+                unlock_byte(file, LOCKED_BYTE);
+                handing_over.map(|_| false)
+            }
+        }
+    }
+
+    /// Takes the handover byte of a lock another process holds. Retried
+    /// briefly, as the holder tests that byte by taking it while it waits.
+    pub fn adopt(file: &File) -> io::Result<bool> {
+        let given_up = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while held_elsewhere(file, LOCKED_BYTE)? {
+            if try_lock_byte(file, HANDOVER_BYTE)? {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= given_up {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(false)
+    }
+
+    pub fn adopted(file: &File) -> io::Result<bool> {
+        held_elsewhere(file, HANDOVER_BYTE)
+    }
+
+    pub fn unlock(file: &File) {
+        unlock_byte(file, LOCKED_BYTE);
+        unlock_byte(file, HANDOVER_BYTE);
     }
 }
 
@@ -746,5 +884,107 @@ mod tests {
             }
         }
         assert!(found.is_empty(), "unbounded lock:\n{}", found.join("\n"));
+    }
+
+    /// Names the handle the [`adopter`] child adopts, the file it reports to,
+    /// and an inheritable handle it must not have been given.
+    #[cfg(windows)]
+    const ADOPT_ENV: &str = "LOOPHERD_TEST_ADOPT";
+
+    /// Not a test of its own: the child the handover test starts. Adopts the
+    /// lock passed down, reports whether a stray handle reached it, and holds
+    /// the lock until its report file is removed.
+    #[test]
+    #[cfg(windows)]
+    fn adopter() {
+        use std::os::windows::io::{FromRawHandle, RawHandle};
+        let Ok(passed) = std::env::var(ADOPT_ENV) else {
+            return;
+        };
+        let fields: Vec<&str> = passed.split('|').collect();
+        let handle = |value: &str| value.parse::<usize>().unwrap() as RawHandle;
+        // SAFETY: the handle this child was started inheriting.
+        let file = unsafe { File::from_raw_handle(handle(fields[0])) };
+        let lock = Lock::adopt(file).unwrap();
+        // SAFETY: not dropped; reading a value that isn't an open handle fails.
+        let stray =
+            std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(handle(fields[2])) });
+        let report = Path::new(fields[1]);
+        let said = format!(
+            "adopted {}, stray {}",
+            lock.is_some(),
+            crate::platform::file_id(&stray).is_ok()
+        );
+        std::fs::write(report, said).unwrap();
+        let given_up = Instant::now() + Duration::from_secs(30);
+        while report.exists() && Instant::now() < given_up {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_lock_handed_to_another_process_is_never_free_to_take_during_the_handover() {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let report = dir.path().join("report");
+        let stray = File::create(dir.path().join("stray")).unwrap();
+        // SAFETY: only sets the inherit flag of a handle `stray` owns.
+        unsafe {
+            windows_sys::Win32::Foundation::SetHandleInformation(
+                stray.as_raw_handle(),
+                windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
+                windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
+            )
+        };
+        let lock = Lock::try_take(open_at(&path)).unwrap().unwrap();
+        let value = |file: &File| (file.as_raw_handle() as usize).to_string();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "lock::tests::adopter"]).env(
+            ADOPT_ENV,
+            [value(&lock), report.display().to_string(), value(&stray)].join("|"),
+        );
+        let child = crate::process::spawn_detached_inheriting(&child, lock.as_handle()).unwrap();
+
+        let handing_over = AtomicBool::new(true);
+        let taken_meanwhile = std::thread::scope(|scope| {
+            let taker = scope.spawn(|| {
+                let mut taken = 0;
+                while handing_over.load(Ordering::SeqCst) {
+                    taken += usize::from(Lock::try_take(open_at(&path)).unwrap().is_some());
+                }
+                taken
+            });
+            lock.release_once_adopted(Duration::from_secs(30), || child.running())
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            handing_over.store(false, Ordering::SeqCst);
+            taker.join().unwrap()
+        });
+
+        assert_eq!(taken_meanwhile, 0);
+        assert_eq!(
+            std::fs::read_to_string(&report).unwrap(),
+            "adopted true, stray false"
+        );
+        std::fs::remove_file(&report).unwrap();
+        let given_up = Instant::now() + Duration::from_secs(10);
+        while child.running() {
+            assert!(Instant::now() < given_up, "the adopter never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(Lock::try_take(open_at(&path)).unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn adopting_a_lock_no_other_holder_has_takes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+
+        assert!(Lock::adopt(open_at(&path)).unwrap().is_none());
+        assert!(Lock::try_take(open_at(&path)).unwrap().is_some());
     }
 }

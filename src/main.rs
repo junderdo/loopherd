@@ -892,12 +892,6 @@ fn main() -> ExitCode {
             )
             .exit();
     };
-    if let Some(name) = lead_only(&command)
-        && let Err(e) = platform::refuse_lead_on_windows(name)
-    {
-        eprintln!("loopherd {name}: {e:#}");
-        return ExitCode::FAILURE;
-    }
     let authority = EmbeddedAuthority::from_env().context("ledger");
     if let Some((name, why)) = refused_to_leads(&command)
         && let Ok(authority) = &authority
@@ -1101,16 +1095,6 @@ fn main() -> ExitCode {
             eprintln!("loopherd {command}: {e:#}");
             ExitCode::FAILURE
         }
-    }
-}
-
-/// The lead commands native Windows doesn't run yet, named.
-fn lead_only(command: &Command) -> Option<&'static str> {
-    match command {
-        Command::BrokerRestart { .. } => Some("broker-restart"),
-        Command::RestartWait { .. } => Some("restart-wait"),
-        Command::Restart { own: true, .. } => Some("restart --self"),
-        _ => None,
     }
 }
 
@@ -2129,9 +2113,23 @@ fn label_shepherd(authority: &EmbeddedAuthority, place: &shepherd_resume::Place,
     }
 }
 
+/// Starts `restart-wait <name>` detached, handing it `waiter`, and lets go of
+/// `waiter` once the waiter holds it, since a broker lives on: the claim
+/// lasts as long as the waiter runs, and no longer.
 #[cfg(windows)]
-fn spawn_waiter(_: &str, _: lock::Lock) -> Result<()> {
-    Err(platform::unsupported("restart --self's waiter").into())
+fn spawn_waiter(name: &str, waiter: lock::Lock) -> Result<()> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    let exe = broker::runnable_exe()?;
+    let mut command = std::process::Command::new(&exe);
+    command
+        .args(["restart-wait", name])
+        .env(WAITER_FD, (waiter.as_raw_handle() as usize).to_string())
+        .env_remove("HERDR_PANE_ID");
+    let child = process::spawn_detached_inheriting(&command, waiter.as_handle())
+        .with_context(|| format!("start {} restart-wait", exe.display()))?;
+    waiter
+        .release_once_adopted(Duration::from_secs(10), || child.running())
+        .with_context(|| format!("hand {name}'s self-restart claim to its waiter"))
 }
 
 /// Starts `restart-wait <name>` in a session of its own, handing it `waiter`.

@@ -2,16 +2,19 @@
 //! the current binary, refused from the lead's own pane; and brokers that
 //! move onto a reinstalled loopherd by themselves.
 
-#![cfg(unix)]
-
 mod brokers;
 mod fakes;
 
 use brokers::{Broker, LEASH_ENV, held, leashed};
-use fakes::{copied, executable};
+#[cfg(unix)]
+use fakes::copied;
+use fakes::{executable, own_start, path_with, sh_path};
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -54,7 +57,7 @@ impl World {
                  'agent read') n=0; while [ -e '{}' ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done; echo served ;;\nesac\n",
                 agent("lead-k", "w1:p1"),
                 agent("lh-1", "w1:p2"),
-                root.path().join("hold").display()
+                sh_path(&root.path().join("hold"))
             ),
         );
         World { root, process }
@@ -77,10 +80,7 @@ impl World {
         cmd.env("XDG_STATE_HOME", self.root.path().join("state"))
             .env("LOOPHERD_CONFIG_DIR", self.config())
             .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin", self.root.path().join("bin").display()),
-            )
+            .env("PATH", path_with([self.root.path().join("bin")]))
             .env("HERDR_SOCKET_PATH", SOCKET)
             .env_remove("CLAUDE_PID");
         cmd.env_remove("LOOPHERD_BROKER_OF");
@@ -133,10 +133,11 @@ fn ledger(retired: bool, process: &str) -> String {
 
 /// This test process, as the ledger records a live lead's Claude.
 fn alive() -> String {
-    let stat = fs::read_to_string("/proc/self/stat").unwrap();
-    let (_, fields) = stat.rsplit_once(')').unwrap();
-    let start: u64 = fields.split_whitespace().nth(19).unwrap().parse().unwrap();
-    format!(r#"{{"pid": {}, "start": {start}}}"#, std::process::id())
+    format!(
+        r#"{{"pid": {}, "start": {}}}"#,
+        std::process::id(),
+        own_start()
+    )
 }
 
 /// This test's pid with a start it never had: a lead's Claude that exited.
@@ -155,8 +156,28 @@ fn pid_in(text: &str, before: &str) -> u32 {
     head.rsplit("pid ").next().unwrap().trim().parse().unwrap()
 }
 
+#[cfg(unix)]
 fn exited(pid: u32) -> bool {
     !Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(windows)]
+fn exited(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: OpenProcess takes no pointers; the handle is closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return true;
+    }
+    let mut code = 0;
+    // SAFETY: `process` is open, and `code` is the call's to fill.
+    let read = unsafe { GetExitCodeProcess(process, &mut code) };
+    // SAFETY: opened above, and closed only here.
+    unsafe { CloseHandle(process) };
+    read != 0 && code != STILL_ACTIVE as u32
 }
 
 /// How many entries in `dir` are whole, not a dotted temp file still being written.
@@ -184,6 +205,7 @@ fn wait_with_timeout(mut child: Child, within: Duration) -> Output {
     child.wait_with_output().unwrap()
 }
 
+#[cfg(unix)] // bwrap makes the lead's sandbox
 /// `bwrap` with the filesystem read-only and a pid namespace of its own, as a
 /// lead's sandbox; `None` where bwrap can't make one.
 fn sandboxed() -> Option<Command> {
@@ -208,6 +230,7 @@ fn sandboxed() -> Option<Command> {
         .then(bwrap)
 }
 
+#[cfg(unix)] // bwrap makes the lead's sandbox
 fn inside(mut sandbox: Command, loopherd: &Command) -> Command {
     for (removed, _) in loopherd.get_envs().filter(|(_, v)| v.is_none()) {
         sandbox.arg("--unsetenv").arg(removed);
@@ -222,6 +245,7 @@ fn inside(mut sandbox: Command, loopherd: &Command) -> Command {
     sandbox
 }
 
+#[cfg(unix)] // bwrap makes the lead's sandbox
 #[test]
 fn a_command_run_inside_a_sandbox_lacks_the_variables_it_removes() {
     let Some(mut sandbox) = sandboxed() else {
@@ -265,6 +289,7 @@ fn broker_restart_replaces_a_running_broker_with_one_from_this_binary() {
     assert!(world.serving());
 }
 
+#[cfg(unix)] // replaces a running exe
 #[test]
 fn a_reinstall_while_broker_restart_waits_still_leaves_a_broker_serving() {
     let world = World::new();
@@ -352,6 +377,7 @@ fn broker_restart_from_a_dead_leads_pane_runs_for_the_human() {
     assert!(world.serving());
 }
 
+#[cfg(unix)] // file modes
 #[test]
 fn broker_restart_that_cannot_write_the_ledger_names_the_ledger_not_a_running_lead() {
     use std::os::unix::fs::PermissionsExt;
@@ -422,6 +448,7 @@ fn restarts_behave_the_same_when_the_tests_run_inside_a_broker() {
     assert!(report.contains("2 passed"), "{report}");
 }
 
+#[cfg(unix)] // bwrap makes the lead's sandbox
 #[test]
 fn a_sandboxed_leads_request_waits_out_a_restarts_gap_though_it_cant_see_the_restarts_pid() {
     let Some(mut sandbox) = sandboxed() else {
@@ -523,6 +550,7 @@ fn broker_restart_waits_for_the_old_brokers_pid_while_another_broker_takes_its_l
     let _ = revived.wait();
 }
 
+#[cfg(unix)] // bwrap makes the lead's sandbox
 #[test]
 fn broker_restart_from_inside_a_leads_sandbox_is_refused_with_or_without_its_pane() {
     let Some(_) = sandboxed() else {
@@ -561,6 +589,7 @@ fn broker_restart_from_inside_a_leads_sandbox_is_refused_with_or_without_its_pan
     assert!(world.serving());
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 /// The device and inode of the file at `path`.
 fn file_id(path: &Path) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
@@ -568,6 +597,7 @@ fn file_id(path: &Path) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 impl World {
     /// Installs this build as `loopherd` on the broker's PATH, renaming over
     /// any there, as `scripts/install` does, and returns its path.
@@ -628,6 +658,7 @@ impl World {
     }
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn a_broker_moves_onto_a_reinstalled_loopherd_after_its_next_request_keeping_its_pid() {
     let world = World::new();
@@ -645,6 +676,7 @@ fn a_broker_moves_onto_a_reinstalled_loopherd_after_its_next_request_keeping_its
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn a_broker_keeps_its_lock_held_through_the_exec_onto_a_reinstall() {
     if Command::new("flock").arg("--version").output().is_err() {
@@ -694,9 +726,9 @@ impl World {
         let gated = format!(
             "touch {}; n=0; until [ -e {} ] || [ ! -d {} ] || [ $n -ge 1200 ]; \
              do sleep 0.05; n=$((n+1)); done; echo served",
-            started.display(),
-            release.display(),
-            self.root.path().display()
+            sh_path(&started),
+            sh_path(&release),
+            sh_path(self.root.path())
         );
         executable(&herdr, stub.replace("echo served", &gated));
         (started, release)
@@ -762,6 +794,7 @@ impl World {
     }
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn a_reinstall_mid_request_answers_that_request_then_moves_the_broker() {
     let world = World::new();
@@ -781,6 +814,7 @@ fn a_reinstall_mid_request_answers_that_request_then_moves_the_broker() {
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn two_quick_reinstalls_end_with_the_newest_serving() {
     let world = World::new();
@@ -799,6 +833,7 @@ fn two_quick_reinstalls_end_with_the_newest_serving() {
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 fn notes(world: &World) -> Vec<String> {
     let mailbox = world
         .root
@@ -811,6 +846,7 @@ fn notes(world: &World) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn an_install_that_exits_at_once_is_noted_once_and_the_old_broker_serves_until_the_next_install() {
     let world = World::new();
@@ -851,6 +887,7 @@ fn an_install_that_exits_at_once_is_noted_once_and_the_old_broker_serves_until_t
     world.wait_until_runs(fixed);
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn a_broker_started_from_another_loopherd_than_paths_stays_on_it() {
     let world = World::new();
@@ -866,6 +903,7 @@ fn a_broker_started_from_another_loopherd_than_paths_stays_on_it() {
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 /// Waits until the lead's mailbox holds a note, failing after 10 seconds.
 fn wait_for_a_note(world: &World) {
     let given_up = Instant::now() + Duration::from_secs(10);
@@ -878,6 +916,7 @@ fn wait_for_a_note(world: &World) {
     }
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn an_install_landing_while_the_new_image_starts_still_ends_with_the_newest_serving() {
     let world = World::new();
@@ -926,6 +965,7 @@ fn an_install_landing_while_the_new_image_starts_still_ends_with_the_newest_serv
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn an_install_replaced_during_its_check_is_followed_without_a_note() {
     let world = World::new();
@@ -959,6 +999,7 @@ fn an_install_replaced_during_its_check_is_followed_without_a_note() {
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn an_install_replaced_while_its_check_fails_is_followed_without_a_note() {
     let world = World::new();
@@ -992,6 +1033,7 @@ fn an_install_replaced_while_its_check_fails_is_followed_without_a_note() {
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn an_install_that_vanishes_during_its_check_is_noted() {
     let world = World::new();
@@ -1027,6 +1069,7 @@ fn an_install_that_vanishes_during_its_check_is_noted() {
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn an_install_that_vanishes_during_its_check_and_comes_back_is_followed() {
     let world = World::new();
@@ -1063,6 +1106,7 @@ fn an_install_that_vanishes_during_its_check_and_comes_back_is_followed() {
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn an_install_that_cant_serve_the_leads_config_is_noted_and_the_old_broker_serves_on() {
     let world = World::new();
@@ -1091,6 +1135,7 @@ fn an_install_that_cant_serve_the_leads_config_is_noted_and_the_old_broker_serve
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn a_non_executable_install_is_noted_once_and_the_old_broker_serves_on() {
     use std::os::unix::fs::PermissionsExt;
@@ -1115,6 +1160,7 @@ fn a_non_executable_install_is_noted_once_and_the_old_broker_serves_on() {
     assert_eq!(world.serving_pid(), broker.pid());
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn a_non_executable_loopherd_earlier_on_path_doesnt_stop_the_broker_following() {
     use std::os::unix::fs::PermissionsExt;
@@ -1144,6 +1190,7 @@ fn a_non_executable_loopherd_earlier_on_path_doesnt_stop_the_broker_following() 
     assert!(notes(&world).is_empty(), "{:?}", notes(&world));
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 /// What credentials a guarded lead's broker sets, as `credentials::lead_env` and `broker::lead_env` do.
 const CREDENTIALS_VARIABLES: [&str; 5] = [
     "GH_TOKEN",
@@ -1153,6 +1200,7 @@ const CREDENTIALS_VARIABLES: [&str; 5] = [
     "GIT_SSH_COMMAND",
 ];
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 impl World {
     /// Makes herd k guard merges by credentials, with its key, token and
     /// ssh Host block in place and a repo whose origin is on github.com.
@@ -1216,6 +1264,7 @@ impl World {
     }
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn a_move_after_the_herd_left_the_credentials_guard_leaves_no_credentials_in_the_new_broker() {
     let world = World::new();
@@ -1243,6 +1292,7 @@ fn a_move_after_the_herd_left_the_credentials_guard_leaves_no_credentials_in_the
     }
 }
 
+#[cfg(unix)] // /proc
 /// The state letter and parent of process `pid`, while it is in /proc.
 fn state_and_parent(pid: u32) -> Option<(String, u32)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -1252,6 +1302,7 @@ fn state_and_parent(pid: u32) -> Option<(String, u32)> {
     Some((state, parent))
 }
 
+#[cfg(unix)] // /proc
 /// Children of `pid` left as zombies.
 fn zombies_of(pid: u32) -> Vec<u32> {
     fs::read_dir("/proc")
@@ -1263,6 +1314,7 @@ fn zombies_of(pid: u32) -> Vec<u32> {
         .collect()
 }
 
+#[cfg(unix)] // /proc
 /// Processes other than this test with `path` open.
 fn holders_of(path: &Path) -> Vec<u32> {
     fs::read_dir("/proc")
@@ -1278,6 +1330,7 @@ fn holders_of(path: &Path) -> Vec<u32> {
         .collect()
 }
 
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn a_restart_waiter_spawned_before_a_move_is_reaped_once_it_exits() {
     let world = World::new();
@@ -1333,8 +1386,22 @@ fn a_restart_waiter_spawned_before_a_move_is_reaped_once_it_exits() {
 struct Leash(Child);
 
 impl Leash {
+    #[cfg(unix)]
     fn new() -> Leash {
         Leash(Command::new("sleep").arg("600").spawn().unwrap())
+    }
+
+    /// This test binary, suspended, so it runs nothing until killed.
+    #[cfg(windows)]
+    fn new() -> Leash {
+        use std::os::windows::process::CommandExt;
+        let idle = Command::new(std::env::current_exe().unwrap())
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        Leash(idle)
     }
 
     fn pid(&self) -> String {
@@ -1347,6 +1414,7 @@ impl Leash {
     }
 
     /// SIGKILLs the leash and leaves it unreaped, as a stopped parent would.
+    #[cfg(unix)]
     fn kill_leaving_a_zombie(&mut self) {
         let pid = libc::pid_t::try_from(self.0.id()).unwrap();
         // SAFETY: SIGKILL to a child this test spawned and has not reaped.
@@ -1400,6 +1468,7 @@ fn a_broker_exits_and_frees_its_lock_once_the_process_it_is_leashed_to_is_killed
     assert!(!world.serving());
 }
 
+#[cfg(unix)] // a zombie
 #[test]
 fn a_broker_exits_once_the_process_it_is_leashed_to_dies_unreaped() {
     let world = World::new();
@@ -1546,6 +1615,7 @@ fn a_broker_broker_restart_starts_carries_the_leash_it_was_run_with() {
     }
 }
 
+#[cfg(unix)] // PR_SET_PDEATHSIG
 #[test]
 fn a_broker_with_no_usable_leash_serves_as_it_did_before() {
     let world = World::new();

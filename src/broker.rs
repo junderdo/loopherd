@@ -2924,7 +2924,6 @@ pub fn restart_broker(
     within: Duration,
     sink: &mut dyn Sink,
 ) -> Result<()> {
-    crate::platform::refuse_lead_on_windows("a lead's broker")?;
     let path = std::env::var_os("PATH");
     restart_broker_with(
         paths,
@@ -3341,23 +3340,9 @@ const RECORD_SETTLES_WITHIN: Duration = Duration::from_millis(100);
 /// A record whose reads still disagree this long is taken as last read.
 const RECORD_GIVEN_UP: Duration = Duration::from_secs(1);
 
-#[cfg(windows)]
-fn restarting(_: &Path) -> bool {
-    false
-}
-
-/// Whether a restart holds `restart` exclusively. Probed shared, so probes
-/// running at once never mistake each other for a restart.
-#[cfg(unix)]
+/// Whether a restart holds `restart`.
 fn restarting(restart: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(restart) else {
-        return false;
-    };
-    // Closing `file` drops a shared lock taken here.
-    matches!(
-        file.try_lock_shared(),
-        Err(std::fs::TryLockError::WouldBlock)
-    )
+    std::fs::File::open(restart).is_ok_and(|file| crate::lock::held_by_another(&file))
 }
 
 fn held(lock: &Path) -> bool {
