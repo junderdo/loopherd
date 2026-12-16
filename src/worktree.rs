@@ -511,7 +511,8 @@ pub enum Removal {
 
 /// Removes the clone or linked worktree at `path` when it's clean, with no
 /// ignored files outside build directories, no rebase, merge or bisect in
-/// progress, and either detached or merged into origin's default branch, then
+/// progress, and either detached or merged into origin's default branch (a
+/// clone: or each of its refs held by the main checkout or origin), then
 /// deletes a linked worktree's branch. Never forces.
 pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
     if is_clone(repo, path)? {
@@ -744,7 +745,8 @@ fn lease_refused(err: &anyhow::Error) -> bool {
 /// changing nothing. `in_use` names the live member using a worktree. Never
 /// plans removing a worktree with changes, mid-operation or locked, nor
 /// touching the main checkout, one in use, another worktree on the branch,
-/// or origin's default branch, whatever the fate. [`Fate::Keep`] never asks origin.
+/// or origin's default branch, whatever the fate, nor a clone holding another
+/// ref with commits on no origin branch. [`Fate::Keep`] never asks origin.
 pub fn plan_clear(
     repo: &Path,
     worktree: Option<&Path>,
@@ -902,9 +904,9 @@ pub fn plan_clear(
              pass --keep-branch to release it without clearing"
         )));
     }
-    let count = |not: &[&str]| -> Result<usize> {
+    let count = |heads: &[&str], not: &[&str]| -> Result<usize> {
         let mut args = vec!["rev-list", "--count"];
-        args.extend(&heads);
+        args.extend(heads);
         args.push("--not");
         args.extend(not);
         git_seeing(repo, &objects, &args)?
@@ -924,17 +926,52 @@ pub fn plan_clear(
                 "can't tell whether its changes are all in {base}: {why}"
             )));
         }
-        InBase::Not | InBase::Unknown(_) => count(&[&base])?,
+        InBase::Not | InBase::Unknown(_) => count(&heads, &[&base])?,
     };
     if ahead > 0 && fate == Fate::Clear {
         return Ok(Plan::Ahead { count: ahead, base });
     }
+    if ahead > 0 {
+        for clone in &clones {
+            let lost = clone.lost_refs(repo, branch, &base)?;
+            if !lost.is_empty() {
+                return Ok(Plan::Taken(format!(
+                    "{} also holds {}, with commits nothing else on origin holds; \
+                     push or delete them, then rerun",
+                    clone.clone.display(),
+                    crate::init::and_list(&lost)
+                )));
+            }
+        }
+    }
+    // Past the refusal above, every other ref a clone holds is safe elsewhere.
+    let mut own_heads: Vec<String> = worktrees
+        .iter()
+        .filter(|w| {
+            w.clone
+                .as_ref()
+                .is_none_or(|c| c.branch.as_deref() == branch)
+        })
+        .map(|w| w.head.clone())
+        .chain(branch_head.clone())
+        .chain(remote_head.clone())
+        .collect();
+    for clone in &clones {
+        let heads = clone.branch_heads()?.into_iter();
+        own_heads.extend(
+            heads
+                .filter(|(n, _)| Some(n.as_str()) == branch)
+                .map(|(_, h)| h),
+        );
+    }
+    own_heads.retain(|h| !h.is_empty());
+    let own_heads: Vec<&str> = own_heads.iter().map(String::as_str).collect();
     let dropped = match (ahead, branch) {
         (0, _) => 0,
-        (_, None) => ahead,
+        (_, None) => count(&own_heads, &[&base])?,
         (_, Some(b)) => {
             let exclude = format!("--exclude=origin/{b}");
-            count(&[&base, &exclude, "--remotes=origin"])?
+            count(&own_heads, &[&base, &exclude, "--remotes=origin"])?
         }
     };
     Ok(Plan::Clear(Clearing {
@@ -966,34 +1003,6 @@ fn remote_branch_head(repo: &Path, branch: &str, within: Duration) -> Result<Opt
     Ok(Some(
         git(repo, &["rev-parse", &tracking])?.trim().to_string(),
     ))
-}
-
-/// Whether `commit` is on a branch origin has now, as last fetched. Asks
-/// origin, since a fetch never prunes a deleted branch's tracking ref.
-fn on_an_origin_branch(repo: &Path, commit: &str) -> Result<bool> {
-    if !has_commit(repo, commit) {
-        return Ok(false);
-    }
-    let containing = git(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(objectname) %(refname:lstrip=3)",
-            "--contains",
-            commit,
-            "refs/remotes/origin",
-        ],
-    )?;
-    let listed = remote_git(repo, &["ls-remote", "--heads", "origin"])?;
-    let on_origin: BTreeSet<(&str, &str)> = listed
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .filter_map(|(sha, name)| Some((sha, name.strip_prefix("refs/heads/")?)))
-        .collect();
-    Ok(containing
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .any(|tracked| on_origin.contains(&tracked)))
 }
 
 /// Why `branch` at `head` isn't merged into origin's default branch, by merge or
@@ -1179,7 +1188,11 @@ fn nul_fields(out: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// Runs git in `dir` with `input` on its stdin. A failed write counts only
 /// when git succeeds, since a failing git may stop reading.
 fn git_fed(repo: &Path, dir: &Path, args: &[&str], input: Vec<u8>) -> Result<std::process::Output> {
-    let mut child = git_command(repo, dir)?
+    fed(git_command(repo, dir)?, args, input)
+}
+
+fn fed(mut command: Command, args: &[&str], input: Vec<u8>) -> Result<std::process::Output> {
+    let mut child = command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1219,6 +1232,8 @@ fn remove_clone(path: &Path) -> Result<()> {
     #[cfg(unix)]
     std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
 }
+
+const NOT_HELD: &str = "neither the main checkout nor origin holds";
 
 /// A clone's state, read by git through a git dir loopherd makes: copies of
 /// the clone's HEAD, branches and index, its objects borrowed read-only. The
@@ -1402,33 +1417,32 @@ impl Borrowed {
         Ok(unclean_in(&status))
     }
 
-    /// Why the clone holds a branch, the checked-out one first, or a detached
-    /// HEAD on no branch origin has, whose changes aren't all on origin's
-    /// default branch; removing the clone would lose them.
+    /// Why the clone holds a branch, the checked-out one first, or another
+    /// ref, that removing the clone would lose: its changes aren't in origin's
+    /// default branch and neither the main checkout nor origin holds it.
     fn unmerged(&self, repo: &Path) -> Result<Option<String>> {
         let mut branches = self.branch_heads()?;
         branches.sort_by_key(|(name, _)| Some(name) != self.branch.as_ref());
-        fetch(repo)?;
-        if self.branch.is_none() && !on_an_origin_branch(repo, &self.head)? {
+        if self.branch.is_none() {
             branches.push(("its detached HEAD".into(), self.head.clone()));
         }
+        fetch(repo)?;
         let base = default_branch(repo)?;
+        let mut origin_tips = None;
         for (branch, head) in branches {
-            // The main checkout has every commit still on origin once fetched;
-            // one it lacks may be a squash-merged branch origin has since deleted.
-            let pushed = has_commit(repo, &head);
-            let objects = match pushed {
+            // A head the main checkout lacks may be a squash-merged branch origin has since deleted.
+            let objects = match has_commit(repo, &head) {
                 true => vec![],
-                false => vec![std::path::absolute(self.clone.join(".git/objects"))?],
+                false => vec![self.objects()?],
             };
             match all_in(repo, &objects, &[&head], &base)? {
                 InBase::All => {}
-                InBase::Not if !pushed => {
-                    return Ok(Some(format!("{branch} has commits not pushed to origin")));
-                }
+                InBase::Not if self.held_elsewhere(repo, &head, None, &mut origin_tips)? => {}
                 InBase::Not => {
-                    return Ok(Some(format!("{branch}'s changes aren't all in {base}")));
+                    return Ok(Some(format!("{branch} has commits {NOT_HELD}")));
                 }
+                InBase::Unknown(_)
+                    if self.held_elsewhere(repo, &head, None, &mut origin_tips)? => {}
                 InBase::Unknown(why) => {
                     return Ok(Some(format!(
                         "can't tell whether {branch}'s changes are all in {base}: {why}"
@@ -1437,11 +1451,101 @@ impl Borrowed {
             }
         }
         for (name, commit) in self.other_refs()? {
-            if !has_commit(repo, &commit) {
-                return Ok(Some(format!("{name} is on commits not pushed to origin")));
+            if !self.held_elsewhere(repo, &commit, None, &mut origin_tips)? {
+                return Ok(Some(format!("{name} is on commits {NOT_HELD}")));
             }
         }
         Ok(None)
+    }
+
+    fn objects(&self) -> Result<PathBuf> {
+        Ok(std::path::absolute(self.clone.join(".git/objects"))?)
+    }
+
+    /// Whether a ref of the main checkout, or a branch or tag origin lists, holds
+    /// commit `sha`, counting neither the main checkout's nor origin's `except`
+    /// branch. Asks origin once, filling `origin_tips`, and only when needed.
+    fn held_elsewhere(
+        &self,
+        repo: &Path,
+        sha: &str,
+        except: Option<&str>,
+        origin_tips: &mut Option<Vec<(String, String)>>,
+    ) -> Result<bool> {
+        let objects = [self.objects()?];
+        let commit = format!("{sha}^{{commit}}");
+        if git_seeing(repo, &objects, &["cat-file", "-e", &commit]).is_err() {
+            return Ok(false);
+        }
+        let excepted = except
+            .map(|b| {
+                [
+                    format!("refs/heads/{b}"),
+                    format!("refs/remotes/origin/{b}"),
+                ]
+            })
+            .unwrap_or_default();
+        if has_commit(repo, sha) {
+            let containing = git(
+                repo,
+                &["for-each-ref", "--format=%(refname)", "--contains", sha],
+            )?;
+            if containing.lines().any(|r| !excepted.iter().any(|e| e == r)) {
+                return Ok(true);
+            }
+        }
+        let tips = match origin_tips {
+            Some(tips) => tips,
+            None => origin_tips.insert(origin_refs(repo)?),
+        };
+        let input: String = tips
+            .iter()
+            .filter(|(_, name)| Some(name.as_str()) != except)
+            .map(|(tip, _)| format!("^{tip}\n"))
+            .collect();
+        if input.is_empty() {
+            return Ok(false);
+        }
+        // Tips go on stdin, past Windows' command-line limit; one neither repo has is skipped.
+        let args = ["rev-list", "--count", "--ignore-missing", "--stdin", sha];
+        let out = fed(
+            git_seeing_command(repo, &objects)?,
+            &args,
+            input.into_bytes(),
+        )?;
+        if !out.status.success() {
+            bail!(
+                "git rev-list: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim() == "0")
+    }
+
+    /// The refs besides `branch`, the member's, that hold changes no other
+    /// branch of the main checkout or origin holds and that aren't in `base`:
+    /// other branches, tags, notes, and a HEAD detached while `branch` is named.
+    fn lost_refs(&self, repo: &Path, branch: Option<&str>, base: &str) -> Result<Vec<String>> {
+        let mut side: Vec<(String, String)> = self
+            .branch_heads()?
+            .into_iter()
+            .filter(|(name, _)| Some(name.as_str()) != branch)
+            .collect();
+        if branch.is_some() && self.branch.is_none() {
+            side.push(("its detached HEAD".into(), self.head.clone()));
+        }
+        side.extend(self.other_refs()?);
+        let objects = [self.objects()?];
+        let mut origin_tips = None;
+        let mut lost = vec![];
+        for (name, sha) in side {
+            let held = self.held_elsewhere(repo, &sha, branch, &mut origin_tips)?
+                || all_in(repo, &objects, &[&sha], base)? == InBase::All;
+            if !held {
+                lost.push(name);
+            }
+        }
+        Ok(lost)
     }
 
     fn has_ref(&self, name: &str) -> Result<bool> {
@@ -1937,7 +2041,8 @@ fn detached_clone(repo: &Path, slug: &str, reuse: Reuse) -> Result<PathBuf> {
 }
 
 /// Detaches `clone` at `sha`, `base`'s head, unless it has tracked changes,
-/// a HEAD on no branch origin has, or an untracked file where `sha` tracks one.
+/// a HEAD neither the main checkout nor origin holds, or an untracked file
+/// where `sha` tracks one.
 fn move_detached_clone(
     repo: &Path,
     clone: &Borrowed,
@@ -1946,11 +2051,11 @@ fn move_detached_clone(
     sha: &str,
 ) -> Result<()> {
     let path = clone.clone.display();
-    let on_origin = clone.head == sha
+    let held = clone.head == sha
         || (has_commit(repo, &clone.head) && is_ancestor(repo, &clone.head, sha)?)
         // A PR reviewer's clone, left at the PR's head.
-        || on_an_origin_branch(repo, &clone.head)?;
-    if !clean || !on_origin {
+        || clone.held_elsewhere(repo, &clone.head, None, &mut None)?;
+    if !clean || !held {
         bail!(
             "{path} has commits or changes not on {base}; save or drop them, \
              or remove the clone, so it can start at {base}"
@@ -2156,6 +2261,21 @@ pub fn origin_branches_containing(repo: &Path, sha: &str) -> Result<Vec<(String,
         .filter_map(|line| line.split_once(' '))
         .filter(|(_, name)| *name != "HEAD")
         .map(|(tip, name)| (tip.to_string(), name.to_string()))
+        .collect())
+}
+
+/// Each branch and tag origin lists, as its sha and its name: a branch's
+/// bare, a tag's as `refs/tags/<tag>`.
+fn origin_refs(repo: &Path) -> Result<Vec<(String, String)>> {
+    let refs = remote_git(repo, &["ls-remote", "--heads", "--tags", "origin"])?;
+    Ok(refs
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(_, name)| !name.ends_with("^{}"))
+        .map(|(sha, name)| {
+            let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+            (sha.to_string(), name.to_string())
+        })
         .collect())
 }
 
@@ -3469,9 +3589,90 @@ mod tests {
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
-            Removal::Kept("feat/x has commits not pushed to origin".into())
+            Removal::Kept("feat/x has commits neither the main checkout nor origin holds".into())
         );
         assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_clone_tagging_a_commit_only_origin_holds_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = single_branch_repo(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        commit_file(&wt, "f", "one\n");
+        push_head(&wt, "feat/y");
+        git_in(&wt, &["tag", "v1"]);
+        git_in(&wt, &["reset", "--quiet", "--hard", "origin/main"]);
+
+        assert!(!has_commit(&repo, &git(&wt, &["rev-parse", "v1"]).unwrap()));
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_clone_tagging_a_blob_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        std::fs::write(wt.join("secret"), "unique\n").unwrap();
+        let blob = git(&wt, &["hash-object", "-w", "secret"]).unwrap();
+        std::fs::remove_file(wt.join("secret")).unwrap();
+        git_in(&wt, &["tag", "blobtag", blob.trim()]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept(
+                "refs/tags/blobtag is on commits neither the main checkout nor origin holds".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_clone_on_a_pushed_unmerged_branch_the_main_checkout_lacks_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = single_branch_repo(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        commit_file(&wt, "f", "one\n");
+        push_head(&wt, "feat/x");
+
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_clone_on_a_pushed_unmerged_branch_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        commit_file(&wt, "f", "one\n");
+        push_head(&wt, "feat/x");
+
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_clone_tagging_a_commit_the_main_checkout_holds_only_unreachably_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
+        commit(&wt, "tagged");
+        git_in(&wt, &["tag", "v1"]);
+        git_in(&wt, &["checkout", "--quiet", "feat/x"]);
+        let wt_path = wt.to_str().unwrap();
+        git_in(
+            &repo,
+            &["fetch", "--quiet", "--no-tags", wt_path, "v1:refs/tmp/v1"],
+        );
+        git_in(&repo, &["update-ref", "-d", "refs/tmp/v1"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept(
+                "refs/tags/v1 is on commits neither the main checkout nor origin holds".into()
+            )
+        );
     }
 
     #[test]
@@ -3483,7 +3684,7 @@ mod tests {
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
-            Removal::Kept("feat/x has commits not pushed to origin".into())
+            Removal::Kept("feat/x has commits neither the main checkout nor origin holds".into())
         );
         assert!(wt.exists());
     }
@@ -3499,7 +3700,7 @@ mod tests {
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
-            Removal::Kept("side has commits not pushed to origin".into())
+            Removal::Kept("side has commits neither the main checkout nor origin holds".into())
         );
     }
 
@@ -3547,7 +3748,9 @@ mod tests {
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
-            Removal::Kept("its detached HEAD has commits not pushed to origin".into())
+            Removal::Kept(
+                "its detached HEAD has commits neither the main checkout nor origin holds".into()
+            )
         );
     }
 
@@ -3576,7 +3779,9 @@ mod tests {
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
-            Removal::Kept("refs/tags/v1 is on commits not pushed to origin".into())
+            Removal::Kept(
+                "refs/tags/v1 is on commits neither the main checkout nor origin holds".into()
+            )
         );
     }
 
@@ -4648,22 +4853,6 @@ mod tests {
 
         assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
         assert!(!wt.exists());
-    }
-
-    #[test]
-    fn a_detached_clone_at_the_head_of_a_branch_since_deleted_from_origin_is_kept() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = repo_with_origin(root.path());
-        let wt = ensure_detached_worker_clone(&repo, "pr-review-7").unwrap();
-        detach_at_open_pr(&repo, &wt);
-        git_in(&repo, &["fetch", "--quiet", "origin"]);
-        git_in(&wt, &["push", "--quiet", "origin", "--delete", "feat/pr"]);
-
-        assert_eq!(
-            remove_if_merged(&repo, &wt).unwrap(),
-            Removal::Kept("its detached HEAD's changes aren't all in origin/main".into())
-        );
-        assert!(wt.exists());
     }
 
     #[test]

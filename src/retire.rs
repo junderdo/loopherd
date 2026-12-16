@@ -1615,7 +1615,7 @@ mod tests {
     #[test]
     fn close_judges_merged_against_origins_current_default_not_a_stale_origin_head() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, _repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, _repo) = spawned_in_linked_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         move_origin_default(root.path(), "staging");
         commit_file(&wt, "f", "work");
@@ -1643,7 +1643,11 @@ mod tests {
 
         let out = close(&herdr, &mut ledger);
 
-        kept_line(&out, &wt, "feat/new has commits not pushed to origin");
+        kept_line(
+            &out,
+            &wt,
+            "feat/new has commits neither the main checkout nor origin holds",
+        );
         assert!(has_branch(&wt, "feat/new"));
         assert!(herdr.tabs().is_empty());
     }
@@ -1700,7 +1704,11 @@ mod tests {
 
         let out = close(&herdr, &mut ledger);
 
-        kept_line(&out, &wt, "feat/new has commits not pushed to origin");
+        kept_line(
+            &out,
+            &wt,
+            "feat/new has commits neither the main checkout nor origin holds",
+        );
     }
 
     #[test]
@@ -1716,7 +1724,7 @@ mod tests {
         kept_line(
             &out,
             &wt,
-            "its detached HEAD has commits not pushed to origin",
+            "its detached HEAD has commits neither the main checkout nor origin holds",
         );
     }
 

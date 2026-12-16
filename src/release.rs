@@ -912,6 +912,140 @@ mod tests {
     }
 
     #[test]
+    fn drop_branch_refuses_a_clone_holding_another_branch_and_a_tag_with_unpushed_commits() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        commit_file(&wt, "f", "the member's own");
+        git_in(&wt, &["checkout", "--quiet", "-b", "feat/x-experiment"]);
+        commit_file(&wt, "g", "an experiment");
+        git_in(&wt, &["tag", "v1"]);
+        git_in(&wt, &["checkout", "--quiet", "feat/zpr-1"]);
+
+        let err = s.release("zpr-1", Fate::Drop).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "refused: {} also holds feat/x-experiment and refs/tags/v1, with commits \
+                 nothing else on origin holds; push or delete them, then rerun",
+                wt.display()
+            )
+        );
+        assert!(has_branch(&wt, "feat/x-experiment"));
+        assert!(s.ledger.0["zpr-1"].released_at.is_none());
+    }
+
+    #[test]
+    fn drop_branch_removes_a_clone_whose_other_branch_is_on_origin() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        git_in(&wt, &["checkout", "--quiet", "-b", "feat/x-experiment"]);
+        commit_file(&wt, "g", "an experiment");
+        push_head(&wt, "feat/x-experiment");
+        git_in(&wt, &["checkout", "--quiet", "feat/zpr-1"]);
+        commit_file(&wt, "f", "the member's own");
+
+        let out = s.release("zpr-1", Fate::Drop).unwrap();
+
+        assert_eq!(
+            out[1..],
+            [
+                "dropped 1 commit not on origin/main or another origin branch".to_string(),
+                "released zpr-1: feed may spawn it again".into(),
+            ]
+        );
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn drop_branch_refuses_a_clone_left_on_another_branch_with_unpushed_commits() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        git_in(&wt, &["checkout", "--quiet", "-b", "feat/x-experiment"]);
+        commit_file(&wt, "g", "an experiment");
+
+        let err = s.release("zpr-1", Fate::Drop).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "refused: {} also holds feat/x-experiment, with commits nothing else on origin holds; \
+                 push or delete them, then rerun",
+                wt.display()
+            )
+        );
+    }
+
+    #[test]
+    fn drop_branch_refuses_a_clone_detached_on_unpushed_commits() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
+        commit_file(&wt, "g", "work no branch holds");
+
+        let err = s.release("zpr-1", Fate::Drop).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "refused: {} also holds its detached HEAD, with commits nothing else on origin holds; \
+                 push or delete them, then rerun",
+                wt.display()
+            )
+        );
+    }
+
+    #[test]
+    fn drop_branch_removes_a_clone_holding_origins_tag_from_a_deleted_branch() {
+        let mut s = Setup::new();
+        let other = s.root.path().join("tagger");
+        let origin = s.root.path().join("origin.git");
+        git_in(
+            s.root.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        git_in(&other, &["checkout", "--quiet", "-b", "rel"]);
+        commit_file(&other, "r", "release fix");
+        git_in(&other, &["tag", "v1"]);
+        git_in(&other, &["push", "--quiet", "origin", "v1"]);
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        assert!(crate::worktree::git(&wt, &["rev-parse", "--verify", "--quiet", "v1"]).is_ok());
+        commit_file(&wt, "f", "the member's own");
+
+        let out = s.release("zpr-1", Fate::Drop).unwrap();
+
+        assert_eq!(
+            out[1..],
+            [
+                "dropped 1 commit not on origin/main or another origin branch".to_string(),
+                "released zpr-1: feed may spawn it again".into(),
+            ]
+        );
+    }
+
+    #[test]
+    fn drop_branch_removes_a_clone_whose_other_branch_was_squash_merged_and_deleted() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        git_in(&wt, &["checkout", "--quiet", "-b", "feat/side"]);
+        commit_file(&wt, "g", "side work");
+        push_head(&wt, "feat/side");
+        land_on_origin(s.root.path(), "feat/side", "--squash");
+        git_in(&wt, &["push", "--quiet", "origin", "--delete", "feat/side"]);
+        git_in(&wt, &["checkout", "--quiet", "feat/zpr-1"]);
+        commit_file(&wt, "f", "the member's own");
+
+        let out = s.release("zpr-1", Fate::Drop).unwrap();
+
+        assert!(!wt.exists(), "{out:?}");
+    }
+
+    #[test]
     fn refuses_a_worktree_a_live_entry_is_in() {
         let mut s = Setup::new();
         s.retired_on("zpr-1", "feat/zpr-1");
