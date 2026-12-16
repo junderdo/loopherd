@@ -2976,7 +2976,7 @@ args = ["--model", "opus"]
             let root = tempfile::tempdir().unwrap();
             let repo = crate::worktree::testing::repo_with_origin(root.path());
             let calls = crate::worktree::testing::count_origin_calls(root.path(), &repo);
-            crate::worktree::ensure_detached_worker_clone(&repo, "x").unwrap();
+            crate::worktree::ensure_detached_clone(&repo, "x").unwrap();
             calls()
         };
         let root = tempfile::tempdir().unwrap();
