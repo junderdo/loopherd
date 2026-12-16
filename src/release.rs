@@ -195,15 +195,11 @@ fn mark_released(
             }
         }
     }
-    let lead = others
-        .values()
-        .find(|r| r.is_lead() && !r.retired && r.herd.is_some() && r.herd == record.herd);
-    if let Some(lead) = lead
-        && let Err(e) = forget_member(mailboxes, &lead.name, name)
+    if let Some(herd) = &record.herd
+        && let Err(e) = forget_member(mailboxes, others, herd, name)
     {
         out.push(format!(
-            "warning: {}'s watch won't announce {name} claimable: {e:#}; rerun to retry",
-            lead.name
+            "warning: {herd}'s watch won't announce {name} claimable: {e:#}; rerun to retry"
         ));
     }
     Ok(())
