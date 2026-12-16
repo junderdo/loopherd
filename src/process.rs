@@ -57,8 +57,8 @@ mod os {
         NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree, UNICODE_STRING,
-        WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        UNICODE_STRING, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -163,9 +163,12 @@ mod os {
         listed
     }
 
-    /// Whether `pid` runs.
+    /// Whether `pid` runs; one this process may not open runs too, as EPERM says on Unix.
     pub fn alive(pid: u32) -> bool {
-        running(pid, 0).is_some()
+        match open(pid, 0) {
+            Ok(handle) => handle.is_some(),
+            Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32),
+        }
     }
 
     /// When `pid` started, in 100ns ticks since 1601.
