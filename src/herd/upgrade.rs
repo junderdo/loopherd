@@ -547,7 +547,7 @@ fn offered(
     defaults: &SwitchValues,
     local_tracker: &dyn Fn(&Path) -> Option<bool>,
 ) -> Result<Vec<&'static Migration>> {
-    let declined = load(&*paths.definitions, herd)?.declined;
+    let declined = load(paths, herd)?.declined;
     let file = paths.definitions.location(herd)?;
     let doc: DocumentMut = paths
         .definitions
