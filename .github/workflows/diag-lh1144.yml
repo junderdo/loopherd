@@ -1,0 +1,45 @@
+name: diag-lh1144
+
+on:
+  push:
+    branches: ["diag/LH-1144-**", "fix/LH-1144-windows-groom-snippets-write-a"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: windows-2025
+    steps:
+      - name: diagnose
+        shell: bash
+        run: |
+          set +e
+          echo "== env"; uname -a; which awk sh git cp mv; readlink -f "$(which awk)"
+          echo "== awk version"; awk --version 2>&1 | head -2; awk -W version 2>&1 | head -2
+          echo "== git version"; git --version; git config --show-origin --list | grep -i -E 'crlf|eol' || echo "no autocrlf/eol config"
+          echo "== plain awk on CRLF"
+          d=$(mktemp -d); cd "$d"
+          printf 'a\r\nb\r\n' > in.txt
+          awk '{print}' in.txt | od -c
+          echo "== awk with \\r regex"
+          awk '{ cr = sub(/\r$/, "", $0) ? "R" : "N"; print cr }' in.txt
+          echo "== redirect to file"
+          awk '{print}' in.txt > out.txt; od -c out.txt
+          echo "== cp -p and mv"
+          cp -p in.txt in2.txt && od -c in2.txt; mv in2.txt in3.txt && od -c in3.txt
+          echo "== git round trip"
+          git init -q -b main r && cd r
+          printf '# 05\r\n\r\nBody.\r\n' > 05.md
+          git add 05.md && git -c user.name=t -c user.email=t@t commit -qm x && git ls-files --eol 05.md
+          od -c 05.md | head -3
+          git -c user.name=t -c user.email=t@t commit -q --allow-empty -m y
+          od -c 05.md | head -3
+          echo "== the status awk on CRLF"
+          cat > /dev/null <<'EOF'
+          EOF
+          printf '# 05\r\n\r\nStatus: x\r\n' > s.md
+          awk '{ line = tolower($0); cr = sub(/\r$/, "", line) ? "\r" : "" } { print }' s.md | od -c | head -3
+          echo "== run through sh -c like the test does"
+          sh -c "awk '{ print }' s.md > s2.md && od -c s2.md | head -3"
