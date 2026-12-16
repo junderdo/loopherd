@@ -179,7 +179,7 @@ batch, where it answers every question with its pick and the human accepts
 or overrides by number once ([D132](decisions/D132.md)). The human adds the
 label, or the shepherd at the human's request, and a batch grill always runs
 unattended as `grill-batch`, never through `add`
-([D297](decisions/D297.md)).
+([D298](decisions/D298.md)).
 
 ### Slotless templates
 

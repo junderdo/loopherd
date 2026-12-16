@@ -43,7 +43,7 @@ Mode: add these to a `wayfinding:grilling` card.
 
 | Label | Meaning |
 |---|---|
-| `grill:batch` | Grill in batch mode (D132). The grill answers every question with its own pick, then the human accepts all or overrides by number, in one round. Added by the human, or by the shepherd when the human asks for batch (D297); a lead never adds it on its own. A batch grill always runs unattended through the `grill-batch` route. |
+| `grill:batch` | Grill in batch mode (D132). The grill answers every question with its own pick, then the human accepts all or overrides by number, in one round. Added by the human, or by the shepherd when the human asks for batch (D298); a lead never adds it on its own. A batch grill always runs unattended through the `grill-batch` route. |
 
 Without `grill:batch` a grill is interactive: one question at a time, live
 with the human. Pick batch when the human trusts the grill's picks enough to

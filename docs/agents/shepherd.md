@@ -163,7 +163,7 @@ when the conversation ends.
 
 ### Interactive or batch
 
-A grill runs in one of two modes (D132, D297), picked by the human with the
+A grill runs in one of two modes (D132, D298), picked by the human with the
 `grill:batch` label or by asking you for batch
 (docs/agents/issue-tracker.md says when each fits):
 
@@ -186,7 +186,7 @@ A grill runs in one of two modes (D132, D297), picked by the human with the
   ```bash
   loopherd retire --force --close grill-<n>
   scripts/trello move LH-<n> Backlog
-  scripts/trello comment LH-<n> "attended grill retired for a batch grill (D297)"
+  scripts/trello comment LH-<n> "attended grill retired for a batch grill (D298)"
   ```
 
   If the human has answered some, ask them whether to say "batch the rest"

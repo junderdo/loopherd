@@ -20,7 +20,7 @@ settle gets `wayfinding:grilling` as its kind label
 `ready-for-agent`; never leave "needs grilling" only in its text. A grill is
 the human's unless the card also carries `grill:batch`, which the human
 adds, or the shepherd at the human's request, and never you on your own: feed
-then starts a batch grill as an ordinary member (D132, D297). It posts
+then starts a batch grill as an ordinary member (D132, D298). It posts
 its batch on the card under `need-human` and stops, and feed reaps it. Never
 answer a batch, or drop its `need-human`, for the human; silence is never a
 yes, whatever your merge switch.
