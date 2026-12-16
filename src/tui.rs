@@ -2138,7 +2138,7 @@ max = 3
         let path = path.display();
         let warning = format!(
             "warning: old: unreadable {path}: isn't a plain file; \
-             fix: make {path} readable"
+             fix: remove or replace {path} with a plain file"
         );
         assert!(shown.contains(&warning), "{shown:#?}");
     }
@@ -2154,7 +2154,7 @@ max = 3
         let flat = flat.display();
         let warning = format!(
             "warning: old: unreadable {flat}: isn't a plain file; \
-             fix: make {flat} readable"
+             fix: remove or replace {flat} with a plain file"
         );
         assert!(shown.contains(&warning), "{shown:#?}");
         assert!(!shown.iter().any(|l| l.contains("bad line")), "{shown:#?}");
@@ -2177,7 +2177,7 @@ max = 3
         let path = path.display();
         let warning = format!(
             "warning: old: unreadable {path}: isn't a plain file; \
-             fix: make {path} readable"
+             fix: remove or replace {path} with a plain file"
         );
         assert!(shown.contains(&warning), "{shown:#?}");
     }
@@ -2194,7 +2194,7 @@ max = 3
         let flat = flat.display();
         let warning = format!(
             "warning: old: unreadable {flat}: isn't a plain file; \
-             fix: make {flat} readable"
+             fix: remove or replace {flat} with a plain file"
         );
         assert!(shown.contains(&warning), "{shown:#?}");
     }

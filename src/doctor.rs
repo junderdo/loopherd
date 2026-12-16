@@ -18,7 +18,7 @@ use crate::ledger::AgentRecord;
 use crate::merge_guard::{DEFAULT_BRANCH_RULESET, FORCE_PUSH_RULESET};
 use crate::pause::Reading;
 use crate::process::Procs;
-use crate::report::{Mailboxes, local};
+use crate::report::{Mailboxes, local, unreadable_fix};
 use crate::sandbox::{SandboxMode, Sockets, Unavailable};
 use crate::worker_sandbox::WorkerSandbox;
 use serde_json::Value;
@@ -1593,14 +1593,14 @@ fn mailbox_checks(mailboxes: &Mailboxes, local_dir: &Path, name: &str) -> Vec<Ch
     let skipped = match mailboxes.history(name) {
         Ok((_, skipped)) => skipped,
         Err(e) => {
-            let fix = format!("make {} readable", local::shown_mailbox(local_dir, name));
+            let fix = unreadable_fix(local::shown_mailbox(local_dir, name), &e);
             return vec![failure(&check, message(&e), fix)];
         }
     };
     let mut checks = vec![];
     if let Some(e) = skipped.unreadable_flat_file {
         let flat = local::flat_mailbox(local_dir, name);
-        let fix = format!("make {} readable", flat.display());
+        let fix = unreadable_fix(flat.display(), &e);
         checks.push(failure(&check, message(&e), fix));
     }
     let bad_lines = match skipped.bad_lines.as_slice() {
@@ -6579,7 +6579,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mailbox_that_cannot_be_read_fails_asking_for_a_readable_file() {
+    fn a_mailbox_that_isnt_a_plain_file_fails_asking_to_remove_or_replace_it() {
         let m = machine(&ALL);
         let herdr = herdr().with_live_agent(Some("a"), None, "w1:p1");
         m.ledger(&[member("a", "h", "w1:p1", None)]);
@@ -6591,6 +6591,52 @@ mod tests {
             problems[0].starts_with("failure mailbox a: "),
             "{problems:?}"
         );
+        assert!(
+            problems[0].ends_with(&format!(
+                "; fix: remove or replace {} with a plain file",
+                mailbox.display()
+            )),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_symlinked_mailbox_fails_asking_to_remove_or_replace_it() {
+        let m = machine(&ALL);
+        let herdr = herdr().with_live_agent(Some("a"), None, "w1:p1");
+        m.ledger(&[member("a", "h", "w1:p1", None)]);
+        let mailbox = m.state().join("reports/a/mailbox.jsonl");
+        std::fs::create_dir_all(mailbox.parent().unwrap()).unwrap();
+        let target = m.state().join("elsewhere.jsonl");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &mailbox).unwrap();
+        let problems = problems(&m, &herdr);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].ends_with(&format!(
+                "isn't a plain file; fix: remove or replace {} with a plain file",
+                mailbox.display()
+            )),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_mailbox_without_read_access_fails_asking_to_make_it_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        let m = machine(&ALL);
+        let herdr = herdr().with_live_agent(Some("a"), None, "w1:p1");
+        m.ledger(&[member("a", "h", "w1:p1", None)]);
+        let mailbox = m.state().join("reports/a/mailbox.jsonl");
+        std::fs::create_dir_all(mailbox.parent().unwrap()).unwrap();
+        std::fs::write(&mailbox, "").unwrap();
+        std::fs::set_permissions(&mailbox, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let problems = problems(&m, &herdr);
+        assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(
             problems[0].ends_with(&format!("; fix: make {} readable", mailbox.display())),
             "{problems:?}"
@@ -6617,7 +6663,10 @@ mod tests {
             "{problems:?}"
         );
         assert!(
-            problems[0].ends_with(&format!("; fix: make {} readable", flat.display())),
+            problems[0].ends_with(&format!(
+                "; fix: remove or replace {} with a plain file",
+                flat.display()
+            )),
             "{problems:?}"
         );
     }
@@ -6635,7 +6684,10 @@ mod tests {
         let problems = problems(&m, &herdr);
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(
-            problems[0].ends_with(&format!("; fix: make {} readable", flat.display())),
+            problems[0].ends_with(&format!(
+                "; fix: remove or replace {} with a plain file",
+                flat.display()
+            )),
             "{problems:?}"
         );
         assert!(
