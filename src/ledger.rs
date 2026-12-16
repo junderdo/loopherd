@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::lock::Lock;
-use crate::report::{self, Body, Entry};
+use crate::report::{self, Body, Entry, Mailboxes as _};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecord {
@@ -488,7 +488,7 @@ impl Ledger for FileLedger {
     }
 
     fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-        let mailboxes = report::Mailboxes::in_state(&self.dir()?);
+        let mailboxes = report::FileMailboxes::in_state(&self.dir()?);
         mailboxes.append(name, &Entry::new(at, Body::Start { resumed }))?;
         Ok(crate::awaiting::started(&mailboxes, name)
             .map(|e| format!("its awaiting marks weren't all cleared: {e}")))
@@ -612,7 +612,7 @@ impl Ledger for NoUpdate {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::report::Mailboxes;
+    use crate::report::{FileMailboxes, Mailboxes};
 
     fn record(name: &str, prompt_sent: bool) -> AgentRecord {
         AgentRecord {
@@ -1111,8 +1111,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = FileLedger::new(dir.path().join("loopherd/ledger.json"));
         let reports = dir.path().join("loopherd/reports");
-        crate::awaiting::mark(&report::Mailboxes::at(&reports), "w1:p1", "lh-1").unwrap();
-        crate::awaiting::mark(&report::Mailboxes::at(&reports), "w1:p2", "lh-2").unwrap();
+        crate::awaiting::mark(&report::FileMailboxes::at(&reports), "w1:p1", "lh-1").unwrap();
+        crate::awaiting::mark(&report::FileMailboxes::at(&reports), "w1:p2", "lh-2").unwrap();
         let at = humantime::parse_rfc3339("2026-11-02T09:00:00Z").unwrap();
 
         assert_eq!(ledger.started("lh-1", at, true).unwrap(), None);
@@ -1126,7 +1126,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = FileLedger::new(dir.path().join("loopherd/ledger.json"));
         let reports = dir.path().join("loopherd/reports");
-        crate::awaiting::mark(&report::Mailboxes::at(&reports), "w1:p1", "lh-1").unwrap();
+        crate::awaiting::mark(&report::FileMailboxes::at(&reports), "w1:p1", "lh-1").unwrap();
         fs::remove_file(reports.join(".awaiting-w1:p1.lock")).unwrap();
         fs::create_dir(reports.join(".awaiting-w1:p1.lock")).unwrap();
         let at = humantime::parse_rfc3339("2026-11-02T09:00:00Z").unwrap();
@@ -1137,7 +1137,7 @@ mod tests {
             warning.starts_with("its awaiting marks weren't all cleared: "),
             "{warning}"
         );
-        let (entries, _) = Mailboxes::at(&reports).history("lh-1").unwrap();
+        let (entries, _) = FileMailboxes::at(&reports).history("lh-1").unwrap();
         assert!(matches!(
             entries[..],
             [Entry {

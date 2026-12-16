@@ -18,7 +18,7 @@ use crate::subagent_hook::Pane;
 /// block of the member in `pane`; returns the member's name if it did.
 pub fn permission_hook(
     ledger: &dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     pane: &Pane,
     input: &[u8],
     now: SystemTime,
@@ -54,6 +54,7 @@ fn reason(input: &[u8]) -> Option<String> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::path::Path;
     use std::time::Duration;
 
@@ -97,11 +98,11 @@ mod tests {
             socket: Some(Path::new(SOCKET)),
             lineage: &[],
         };
-        permission_hook(ledger, &Mailboxes::at(dir), &pane, input, at(0)).unwrap()
+        permission_hook(ledger, &FileMailboxes::at(dir), &pane, input, at(0)).unwrap()
     }
 
     fn reasons(dir: &Path, name: &str) -> Vec<Option<String>> {
-        Mailboxes::at(dir)
+        FileMailboxes::at(dir)
             .history(name)
             .unwrap()
             .0
@@ -114,7 +115,7 @@ mod tests {
     }
 
     fn sighted(dir: &Path) -> bool {
-        crate::pane_event::record_blocked(&Mailboxes::at(dir), "lh-1", at(1)).unwrap()
+        crate::pane_event::record_blocked(&FileMailboxes::at(dir), "lh-1", at(1)).unwrap()
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub const BLOCK_RECORDED: &str = "block-recorded";
 /// else records nothing. `pane_shell` reads a pane's shell process from herdr.
 pub fn event_hook(
     ledger: &mut dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     event: &str,
     json: &str,
     socket: Option<&Path>,
@@ -69,7 +69,7 @@ pub fn event_hook(
 fn follow_move(
     ledger: &mut dyn Ledger,
     entries: &BTreeMap<String, AgentRecord>,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     data: &Value,
     socket: Option<&Path>,
     now: SystemTime,
@@ -132,7 +132,7 @@ fn follow_move(
         } => Some(w.as_str()) == previous_workspace,
         _ => false,
     };
-    mailboxes.append_unless(&member.name, &Entry::new(now, Body::Moved {}), |entries| {
+    mailboxes.append_unless(&member.name, &Entry::new(now, Body::Moved {}), &|entries| {
         // A gone for a place this live pane left is false whatever came after it.
         let last = entries
             .iter()
@@ -155,7 +155,7 @@ fn follow_move(
 
 fn pane_event(
     entries: &BTreeMap<String, AgentRecord>,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     event: &str,
     data: &Value,
     socket: Option<&Path>,
@@ -189,17 +189,21 @@ fn pane_event(
 /// already has one, carrying the reason [`note_block_reason`] left for it
 /// if that is fresh. Returns whether it appended. A note it couldn't remove
 /// is an error after the entry is appended, and the block stays recorded.
-pub fn record_blocked(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Result<bool> {
+pub fn record_blocked(mailboxes: &dyn Mailboxes, name: &str, now: SystemTime) -> Result<bool> {
     record(mailboxes, name, now, false)
 }
 
 /// [`record_blocked`] for a block a watch reads at its first poll, which may
 /// not be the block a `block-recorded` mark left from before it is for.
-pub fn record_blocked_at_start(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> Result<bool> {
+pub fn record_blocked_at_start(
+    mailboxes: &dyn Mailboxes,
+    name: &str,
+    now: SystemTime,
+) -> Result<bool> {
     record(mailboxes, name, now, true)
 }
 
-fn record(mailboxes: &Mailboxes, name: &str, now: SystemTime, at_start: bool) -> Result<bool> {
+fn record(mailboxes: &dyn Mailboxes, name: &str, now: SystemTime, at_start: bool) -> Result<bool> {
     let marks = mailboxes.marks();
     // The hook notes under this lock too, so a note lands wholly before or after the sighting.
     let noted = marks.hold(name, BLOCK_REASON, crate::lock::BRIEF)?;
@@ -236,7 +240,7 @@ fn record(mailboxes: &Mailboxes, name: &str, now: SystemTime, at_start: bool) ->
 
 /// Whether `note` was made after `name`'s last `blocked` entry, or it has
 /// none. A note or mailbox it can't read counts as not later.
-fn noted_since_last_block(mailboxes: &Mailboxes, name: &str, note: &str) -> bool {
+fn noted_since_last_block(mailboxes: &dyn Mailboxes, name: &str, note: &str) -> bool {
     let at = |at: &str| humantime::parse_rfc3339(at).ok();
     let Some(noted) = serde_json::from_str::<Entry>(note)
         .ok()
@@ -260,7 +264,7 @@ fn noted_since_last_block(mailboxes: &Mailboxes, name: &str, note: &str) -> bool
 /// already recorded bare gets the reason appended, one recorded with a
 /// reason is left. Returns whether it appended.
 pub fn record_blocked_with(
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     name: &str,
     reason: &str,
     now: SystemTime,
@@ -315,7 +319,7 @@ const DIALOG_GRACE: Duration = Duration::from_secs(15);
 /// one, without waking a watch: the request may never show a dialog. A block
 /// herdr saw first, recorded bare within the grace, gets the reason appended.
 pub fn note_block_reason(
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     name: &str,
     reason: &str,
     now: SystemTime,
@@ -337,7 +341,7 @@ pub fn note_block_reason(
 
 /// Whether `name`'s marked block has a `blocked` entry with no reason, made
 /// under [`DIALOG_GRACE`] before `now`.
-fn just_recorded_bare(mailboxes: &Mailboxes, name: &str, now: SystemTime) -> bool {
+fn just_recorded_bare(mailboxes: &dyn Mailboxes, name: &str, now: SystemTime) -> bool {
     if !mailboxes.marks().exists(name, BLOCK_RECORDED) {
         return false;
     }
@@ -358,7 +362,7 @@ fn fresh(entry: &Entry, now: SystemTime) -> bool {
 
 /// Whether `name` has a readable reason noted and not yet taken, however
 /// old: its dialog may have shown while no watch ran.
-pub fn block_noted(mailboxes: &Mailboxes, name: &str) -> bool {
+pub fn block_noted(mailboxes: &dyn Mailboxes, name: &str) -> bool {
     matches!(mailboxes.marks().read(name, BLOCK_REASON), Ok(Some(_)))
 }
 
@@ -377,7 +381,7 @@ fn fresh_reason(note: &str, now: SystemTime) -> Option<String> {
 /// The reason `name` is blocked, as `entries` (its mailbox) last recorded it
 /// for the block still marked beside the mailboxes.
 pub fn block_reason<'a>(
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     name: &str,
     entries: &'a [Entry],
 ) -> Option<&'a str> {
@@ -395,7 +399,7 @@ pub fn block_reason<'a>(
 /// pane was closed, unless one is there with no sign of life after it.
 /// Returns whether it appended.
 fn record_gone(
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     name: &str,
     closed: Option<&str>,
     now: SystemTime,
@@ -408,7 +412,7 @@ fn record_gone(
             workspace: None,
         },
     );
-    mailboxes.append_unless(name, &gone, already_gone)
+    mailboxes.append_unless(name, &gone, &already_gone)
 }
 
 #[derive(Clone, Copy)]
@@ -421,7 +425,7 @@ enum Closed<'a> {
 /// the ledger, read under the mailbox lock, no longer holds it there.
 fn record_closed_gone(
     ledger: &dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     name: &str,
     closed: Closed,
     now: SystemTime,
@@ -445,7 +449,7 @@ fn record_closed_gone(
         ),
     };
     let (Closed::Tab(id) | Closed::Workspace(id)) = closed;
-    mailboxes.append_unless(name, &Entry::new(now, body), |entries| {
+    mailboxes.append_unless(name, &Entry::new(now, body), &|entries| {
         let moved_out = ledger
             .entries()
             .is_ok_and(|e| e.get(name).is_some_and(|m| !still_in(m, id)));
@@ -496,7 +500,7 @@ pub fn retracted(later: &[Entry]) -> bool {
 /// last saw the member live: a member back in its pane without a start can
 /// go again. A retracted `gone` doesn't count.
 pub fn record_gone_after(
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     name: &str,
     now: SystemTime,
     seen_live: SystemTime,
@@ -510,7 +514,7 @@ pub fn record_gone_after(
             workspace: None,
         },
     );
-    mailboxes.append_unless(name, &gone, |entries| {
+    mailboxes.append_unless(name, &gone, &|entries| {
         entries.iter().enumerate().any(|(i, e)| {
             matches!(e.body, Body::Gone { .. })
                 && !retracted(&entries[i + 1..])
@@ -520,6 +524,7 @@ pub fn record_gone_after(
 }
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::cell::Cell;
     use std::fs;
     use std::time::Duration;
@@ -549,7 +554,7 @@ mod tests {
         let socket = Some(Path::new(SOCKET));
         event_hook(
             ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "pane.moved",
             moved,
             socket,
@@ -690,7 +695,7 @@ mod tests {
         let socket = Some(Path::new(SOCKET));
         event_hook(
             &mut ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "tab.closed",
             closed,
             socket,
@@ -715,7 +720,7 @@ mod tests {
             "previous_tab_id":"w1:t1","previous_workspace_id":"w1"}}"#;
         event_hook(
             &mut ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "tab.closed",
             closed,
             socket,
@@ -725,7 +730,7 @@ mod tests {
         .unwrap();
         event_hook(
             &mut ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "pane.moved",
             moved,
             socket,
@@ -734,8 +739,14 @@ mod tests {
         )
         .unwrap();
 
-        let recorded =
-            record_gone_after(&Mailboxes::at(dir.path()), "lh-1", then, seen_live, None).unwrap();
+        let recorded = record_gone_after(
+            &FileMailboxes::at(dir.path()),
+            "lh-1",
+            then,
+            seen_live,
+            None,
+        )
+        .unwrap();
 
         assert!(recorded);
         assert_eq!(kinds(dir.path()), [r#""gone""#, r#""moved""#, r#""gone""#]);
@@ -749,7 +760,7 @@ mod tests {
         let socket = Some(Path::new(SOCKET));
         event_hook(
             ledger,
-            &Mailboxes::at(dir),
+            &FileMailboxes::at(dir),
             event,
             &json,
             socket,
@@ -760,8 +771,8 @@ mod tests {
     }
 
     fn reason_now(dir: &Path) -> Option<String> {
-        let (entries, _) = Mailboxes::at(dir).history("lh-1").unwrap();
-        block_reason(&Mailboxes::at(dir), "lh-1", &entries).map(str::to_string)
+        let (entries, _) = FileMailboxes::at(dir).history("lh-1").unwrap();
+        block_reason(&FileMailboxes::at(dir), "lh-1", &entries).map(str::to_string)
     }
 
     #[test]
@@ -770,7 +781,7 @@ mod tests {
         let mut ledger = lh_1_in("w1:t1");
 
         note_block_reason(
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "lh-1",
             "permission: Bash rm x",
             SystemTime::now(),
@@ -795,7 +806,7 @@ mod tests {
         let mut ledger = lh_1_in("w1:t1");
 
         note_block_reason(
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "lh-1",
             "permission: Bash rm x",
             SystemTime::now(),
@@ -817,7 +828,7 @@ mod tests {
         let mut ledger = lh_1_in("w1:t1");
         let note = |reason| {
             note_block_reason(
-                &Mailboxes::at(dir.path()),
+                &FileMailboxes::at(dir.path()),
                 "lh-1",
                 reason,
                 SystemTime::now(),
@@ -840,7 +851,7 @@ mod tests {
     #[test]
     fn a_reason_noted_longer_ago_than_the_grace_is_not_the_blocks() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         let then = SystemTime::now();
 
         note_block_reason(&mailboxes, "lh-1", "permission: Bash ls", then).unwrap();
@@ -853,7 +864,7 @@ mod tests {
     #[test]
     fn a_sighting_waits_for_a_reason_being_noted_and_takes_it() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         let noting = mailboxes
             .marks()
             .hold("lh-1", BLOCK_REASON, Duration::from_secs(1))
@@ -885,7 +896,7 @@ mod tests {
     #[test]
     fn a_block_seen_with_its_reason_is_recorded_carrying_it() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
 
         assert!(
             record_blocked_with(&mailboxes, "lh-1", "at the dialog", SystemTime::now()).unwrap()
@@ -898,7 +909,7 @@ mod tests {
     #[test]
     fn a_block_recorded_bare_long_ago_gets_the_reason_seen_with_it_appended() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         let then = SystemTime::now() - Duration::from_secs(600);
         record_blocked(&mailboxes, "lh-1", then).unwrap();
 
@@ -913,7 +924,7 @@ mod tests {
     #[test]
     fn a_block_seen_again_by_another_watch_adds_nothing_and_leaves_no_note_to_rewake() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         let now = SystemTime::now();
         record_blocked(&mailboxes, "lh-1", now).unwrap();
         record_blocked_with(&mailboxes, "lh-1", "at the dialog", now).unwrap();
@@ -931,7 +942,7 @@ mod tests {
     #[test]
     fn a_fresh_hook_reason_wins_over_the_reason_seen_with_the_block() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         let now = SystemTime::now();
         note_block_reason(&mailboxes, "lh-1", "permission: Bash rm -rf x", now).unwrap();
 
@@ -947,7 +958,7 @@ mod tests {
     #[test]
     fn a_stale_hook_note_gives_way_to_the_reason_seen_with_the_block() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         let then = SystemTime::now() - Duration::from_secs(600);
         note_block_reason(&mailboxes, "lh-1", "permission: Bash ls", then).unwrap();
 
@@ -962,7 +973,7 @@ mod tests {
     #[test]
     fn an_unreadable_note_is_recorded_as_a_block_with_no_reason() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         fs::write(dir.path().join("lh-1.block-reason"), [0xff, 0xfe, 0x00]).unwrap();
 
         assert!(record_blocked(&mailboxes, "lh-1", SystemTime::now()).unwrap());
@@ -974,7 +985,7 @@ mod tests {
     #[test]
     fn a_note_that_cant_be_removed_still_records_its_block_once() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         fs::create_dir(dir.path().join("lh-1.block-reason")).unwrap();
 
         let first = record_blocked(&mailboxes, "lh-1", SystemTime::now());
@@ -992,7 +1003,7 @@ mod tests {
     #[test]
     fn a_note_older_than_the_recorded_block_is_not_recorded_again_at_a_watchs_start() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         let then = SystemTime::now();
         let note = Entry::new(
             then,
@@ -1022,7 +1033,7 @@ mod tests {
     #[test]
     fn a_note_that_doesnt_parse_beside_a_recorded_block_is_not_recorded_at_a_watchs_start() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         record_blocked(&mailboxes, "lh-1", SystemTime::now()).unwrap();
         fs::write(dir.path().join("lh-1.block-reason"), "").unwrap();
 
@@ -1035,7 +1046,7 @@ mod tests {
     #[test]
     fn a_reason_noted_while_a_sighting_records_is_appended_to_its_entry() {
         let dir = tempfile::tempdir().unwrap();
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         let sighting = mailboxes
             .marks()
             .hold("lh-1", BLOCK_REASON, Duration::from_secs(1))
@@ -1076,7 +1087,7 @@ mod tests {
 
         status_changed(&mut ledger, dir.path(), "blocked");
         note_block_reason(
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "lh-1",
             "permission: Bash rm x",
             SystemTime::now(),

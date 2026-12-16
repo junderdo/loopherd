@@ -52,7 +52,7 @@ pub fn total(usage: &Usage) -> Tokens {
 /// entry, unless its run has one; a warning line when that fails. Leads, and
 /// workers with no transcript left, get none.
 pub fn record_at_retire(
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     claude_dir: Option<&Path>,
     member: &AgentRecord,
     now: SystemTime,
@@ -65,7 +65,7 @@ pub fn record_at_retire(
 }
 
 fn record(
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     claude_dir: &Path,
     member: &AgentRecord,
     now: SystemTime,
@@ -85,7 +85,7 @@ fn record(
         .and_then(parse_time)
         .unwrap_or(now);
     let entry = Entry::new(at, Body::Usage { models });
-    mailboxes.append_unless(&member.name, &entry, |entries| {
+    mailboxes.append_unless(&member.name, &entry, &|entries| {
         entries
             .iter()
             .filter(in_run)

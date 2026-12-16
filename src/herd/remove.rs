@@ -821,7 +821,7 @@ mod tests {
         };
         let (herds, _) = crate::stats::stats(
             &s.ledger,
-            &crate::report::Mailboxes::at(&s.path("state/reports")),
+            &crate::report::FileMailboxes::at(&s.path("state/reports")),
             &query,
         )
         .unwrap();

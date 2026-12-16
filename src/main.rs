@@ -1469,7 +1469,7 @@ fn run_revive(
         settle_timeout: Duration::from_secs(30),
         poll_interval: Duration::from_millis(250),
         start_timeout: Duration::from_secs(60),
-        mailboxes: authority.mailboxes().clone(),
+        mailboxes: authority.mailboxes().shared(),
         watch_locks: authority.watch_locks(),
         lock_timeout: Duration::from_secs(600),
         locks: authority.shared_locks(),
@@ -2290,7 +2290,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
     let mut authority = authority?;
     // Restart claims are liveness locks, kept on this host.
     let state = authority.local_paths().state.to_path_buf();
-    let mailboxes = authority.mailboxes().clone();
+    let mailboxes = authority.mailboxes().shared();
     // A second handle, since the ledger is borrowed mutably below.
     let handoffs = authority.clone();
     // No member may be named `shepherd`.
@@ -2310,7 +2310,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         own_lineage: &[],
         pane_shell: &pane_shell,
         state: &state,
-        mailboxes: &mailboxes,
+        mailboxes: &*mailboxes,
         handoffs: handoffs.handoffs(),
         paths: &paths,
         caller: None,
@@ -2380,7 +2380,7 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
 }
 
 /// Sends `text` as the shepherd's `self_restart` notification.
-fn notify_self_restart(text: &str, config: &Path, mailboxes: &report::Mailboxes) {
+fn notify_self_restart(text: &str, config: &Path, mailboxes: &dyn report::Mailboxes) {
     let waiting = notify::Waiting {
         herd: None,
         member: context::SHEPHERD.into(),
@@ -2645,7 +2645,7 @@ fn merge_lookups<'a>(config: &Path, gh: &'a dyn github::Merges) -> Option<&'a dy
 
 /// Launches each notification `config` asks for as its own `notify-run`,
 /// so neither a slow command nor its failure holds up the watch.
-fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &report::Mailboxes) {
+fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &dyn report::Mailboxes) {
     if waiting.is_empty() {
         return;
     }
@@ -2778,7 +2778,7 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         claude_pid: process::claude_pid_from_env(&process::ProcFs),
     };
     let mut authority = authority?;
-    let mailboxes = authority.mailboxes().clone();
+    let mailboxes = authority.mailboxes().shared();
     // The ask names where the member writes its handoff.
     let local = authority.local_paths().state.to_path_buf();
     let state = local.clone();
@@ -2807,7 +2807,7 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
             &input,
             &limit,
             &state,
-            &mailboxes,
+            &*mailboxes,
             handoffs.handoffs(),
             &local,
             &note,
@@ -2816,7 +2816,7 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let stopped = stop_hook::stop_hook(
         authority.ledger_mut(),
         &process::ProcFs,
-        &mailboxes,
+        &*mailboxes,
         &pane,
         &input,
         SystemTime::now(),
@@ -2841,10 +2841,10 @@ fn run_herdr_event_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         let json =
             std::env::var("HERDR_PLUGIN_EVENT_JSON").context("no HERDR_PLUGIN_EVENT_JSON")?;
         let mut authority = authority?;
-        let mailboxes = authority.mailboxes().clone();
+        let mailboxes = authority.mailboxes().shared();
         pane_event::event_hook(
             authority.ledger_mut(),
-            &mailboxes,
+            &*mailboxes,
             &event,
             &json,
             socket_from_env().as_deref(),
@@ -2947,7 +2947,7 @@ fn run_subagent_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         .context("read hook input")?;
     let socket = socket_from_env();
     let mut authority = authority?;
-    let mailboxes = authority.mailboxes().clone();
+    let mailboxes = authority.mailboxes().shared();
     let pane = subagent_hook::Pane {
         id: &pane,
         lineage: &own_lineage(),
@@ -2955,7 +2955,7 @@ fn run_subagent_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     };
     subagent_hook::subagent_hook(
         authority.ledger_mut(),
-        &mailboxes,
+        &*mailboxes,
         &pane,
         &input,
         SystemTime::now(),
@@ -3545,13 +3545,13 @@ fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
         sandbox: sandbox::probe,
         broker: broker::start,
     };
-    let mailboxes = authority.mailboxes().clone();
+    let mailboxes = authority.mailboxes().shared();
     let ledger = authority.ledger_mut();
     let inherited = inherited_workspace(ledger)?;
     let (message, code) = lead::run(
         &CliHerdr,
         ledger,
-        &mailboxes,
+        &*mailboxes,
         &paths,
         &req,
         args.dry_run,

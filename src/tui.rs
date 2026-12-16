@@ -1455,7 +1455,7 @@ where
 mod tests {
     use std::time::Duration;
 
-    use crate::report::Mailboxes;
+    use crate::report::{FileMailboxes, Mailboxes};
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1836,7 +1836,7 @@ max = 3
     }
 
     fn post(dir: &std::path::Path, name: &str, body: Body) {
-        Mailboxes::at(dir)
+        FileMailboxes::at(dir)
             .append(name, &Entry::new(SystemTime::now(), body))
             .unwrap();
     }
@@ -2240,7 +2240,7 @@ max = 3
             since: None,
             tail: None,
         };
-        let printed = Mailboxes::at(mail.path())
+        let printed = FileMailboxes::at(mail.path())
             .reports(&ledger, &filter)
             .unwrap();
         assert!(
@@ -2544,7 +2544,7 @@ max = 3
     }
 
     fn record_block(mail: &std::path::Path, name: &str, reason: &str) {
-        let mailboxes = Mailboxes::at(mail);
+        let mailboxes = FileMailboxes::at(mail);
         crate::pane_event::note_block_reason(&mailboxes, name, reason, SystemTime::now()).unwrap();
         crate::pane_event::record_blocked(&mailboxes, name, SystemTime::now()).unwrap();
     }
@@ -2570,7 +2570,7 @@ max = 3
         let mail = quiet_mail(&ledger);
         herdr.set_screen("w1:pb", "Do you want to proceed?\n");
         record_block(mail.path(), "b", "permission: Bash rm a");
-        let mailboxes = Mailboxes::at(mail.path());
+        let mailboxes = FileMailboxes::at(mail.path());
         crate::pane_event::note_block_reason(
             &mailboxes,
             "b",
@@ -4146,7 +4146,7 @@ max = 3
 
     fn post_at(dir: &std::path::Path, name: &str, at: &str, body: Body) {
         let at = humantime::parse_rfc3339(at).unwrap();
-        Mailboxes::at(dir)
+        FileMailboxes::at(dir)
             .append(name, &Entry::new(at, body))
             .unwrap();
     }
@@ -4491,7 +4491,7 @@ max = 3
             since: None,
             tail: None,
         };
-        let printed = Mailboxes::at(mail.path())
+        let printed = FileMailboxes::at(mail.path())
             .reports(&ledger, &filter)
             .unwrap();
         assert!(
@@ -4978,7 +4978,7 @@ max = 3
             since: None,
             tail: None,
         };
-        let printed = Mailboxes::at(mail.path())
+        let printed = FileMailboxes::at(mail.path())
             .reports(&ledger, &filter)
             .unwrap();
         assert!(

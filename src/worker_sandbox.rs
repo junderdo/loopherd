@@ -586,7 +586,7 @@ pub fn configured_arg_findings(paths: &Paths, herd: &str) -> Result<ArgFindings>
 pub fn spawn(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     paths: &Paths,
     req: &SpawnRequest,
     inherited_workspace: Option<&str>,
