@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -2819,9 +2820,24 @@ fn create_labels(
     Ok(created)
 }
 
+/// How long gh gets to report its logins, which it checks against GitHub.
+const GH_LOGINS_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// The github.com logins gh holds that are usable GitHub names. A gh too old
 /// for `auth status --json` is read from its plain `auth status` lines instead.
 pub(crate) fn gh_logins() -> Result<Vec<String>> {
+    gh_logins_from(Path::new("gh"), GH_LOGINS_TIMEOUT)
+}
+
+/// [`gh_logins`] from the gh at `program`, failing if a call outlasts `timeout`.
+fn gh_logins_from(program: &Path, timeout: Duration) -> Result<Vec<String>> {
+    let gh_output = |args: &[&str]| -> Result<std::process::Output> {
+        let mut command = Command::new(program);
+        command.args(args).env_remove("GH_TOKEN");
+        crate::shell::run_tree_within(&mut command, timeout)
+            .context("run gh; is the GitHub CLI installed?")?
+            .with_context(|| format!("gh {} timed out after {timeout:?}", args.join(" ")))
+    };
     let args = [
         "auth",
         "status",
@@ -2830,7 +2846,7 @@ pub(crate) fn gh_logins() -> Result<Vec<String>> {
         "--jq",
         r#".hosts["github.com"][]?.login"#,
     ];
-    let output = gh_output(None, &args)?;
+    let output = gh_output(&args)?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout)
@@ -2846,7 +2862,7 @@ pub(crate) fn gh_logins() -> Result<Vec<String>> {
     // and gh before 2.54 exits 0 even when every account fails, so the exit
     // code says nothing; any output without a login is gh's failure.
     let args = ["auth", "status", "--hostname", "github.com"];
-    let output = gh_output(None, &args)?;
+    let output = gh_output(&args)?;
     let text = [output.stdout, output.stderr].concat();
     let text = String::from_utf8_lossy(&text);
     let logins: Vec<String> = text
@@ -2942,4 +2958,35 @@ fn fill(text: &str, values: &[(&str, &str)]) -> String {
 
 fn toml_string(value: &str) -> String {
     toml_edit::Value::from(value).to_string().trim().to_string()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn fake_gh(dir: &Path, script: &str) -> PathBuf {
+        let gh = dir.join("gh");
+        crate::test_fakes::executable(&gh, format!("#!/bin/sh\n{script}\n"));
+        gh
+    }
+
+    #[test]
+    fn a_gh_that_hangs_fails_the_logins_once_its_time_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), "sleep 30");
+        let started = std::time::Instant::now();
+        let err = gh_logins_from(&gh, Duration::from_millis(200)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    }
+
+    #[test]
+    fn a_gh_that_answers_in_time_gives_its_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), "echo junderdo");
+        assert_eq!(
+            gh_logins_from(&gh, Duration::from_secs(10)).unwrap(),
+            ["junderdo"]
+        );
+    }
 }

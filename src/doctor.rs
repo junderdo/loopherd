@@ -99,10 +99,10 @@ pub fn checks(
     let mut checks = hook_checks(install);
     checks.extend(skill_check(install));
     checks.push(running_binary(install));
-    let hidden = setup
-        .as_ref()
-        .is_ok_and(|setup| credentials_hidden(&setup.paths));
-    checks.push(claude_login_check(logins, hidden));
+    checks.push(claude_login_check(
+        logins,
+        setup.as_ref().ok().map(|s| &s.paths),
+    ));
     checks.push(sandbox_check(install, setup));
     checks.extend(install.git_bash.as_ref().map(git_bash_check));
     checks.extend(release_check(install, setup));
@@ -537,23 +537,41 @@ impl Logins for CliLogins {
     }
 }
 
-/// Whether a sandbox hides Claude's credentials file from this process,
-/// as a char device (`/dev/null`) or one it can't open.
+/// Whether a sandbox mounts `/dev/null` over `file`, hiding it from this process.
+fn hidden_by_sandbox(file: &Path) -> bool {
+    std::fs::metadata(file).is_ok_and(|meta| crate::platform::is_char_device(&meta))
+}
+
+/// Whether a sandbox hides Claude's credentials file: as `/dev/null`, an
+/// empty file, or one this process can't open.
 fn credentials_hidden(paths: &Paths) -> bool {
     let dir = paths
         .claude_config_dir
         .clone()
         .unwrap_or_else(|| paths.home.join(".claude"));
     let file = dir.join(".credentials.json");
-    match std::fs::metadata(&file) {
-        Ok(meta) => crate::platform::is_char_device(&meta) || std::fs::File::open(&file).is_err(),
-        Err(_) => false,
-    }
+    hidden_by_sandbox(&file)
+        || std::fs::metadata(&file).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+        || (file.exists() && std::fs::File::open(&file).is_err())
 }
 
 /// With the credentials hidden, `claude auth status` reports a logout that
-/// isn't there, so that case only warns.
-fn claude_login_check(logins: &dyn Logins, hidden: bool) -> Check {
+/// isn't there, so that case only warns. Without a Claude config Claude isn't
+/// asked: `claude auth status` would create one, and doctor writes nothing.
+fn claude_login_check(logins: &dyn Logins, paths: Option<&Paths>) -> Check {
+    if let Some(paths) = paths
+        && paths.claude_json.try_exists().is_ok_and(|exists| !exists)
+    {
+        return failure(
+            "claude login",
+            format!(
+                "Claude has never run here: {} doesn't exist",
+                paths.claude_json.display()
+            ),
+            "run `claude`, then `/login`".into(),
+        );
+    }
+    let hidden = paths.is_some_and(credentials_hidden);
     match logins.claude_logged_in() {
         Ok(true) => ok("claude login", "logged in".into()),
         Ok(false) if hidden => warning(
@@ -584,11 +602,15 @@ fn herds_in(paths: &Paths, only: Option<&str>) -> Vec<String> {
 /// A herd's main checkout (its `repo`) that Claude doesn't trust warns.
 fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
     let trust = crate::trust::Trust::of(paths);
+    let hidden = hidden_by_sandbox(&paths.claude_json);
     herds_in(paths, only)
         .into_iter()
         .filter_map(|herd| {
             let repo = crate::herd::checked_repo(paths, &herd).ok()?;
             let name = format!("herd {herd} trust");
+            if hidden {
+                return Some(hidden_check(&name, &paths.claude_json));
+            }
             let shown = repo.display();
             Some(match trust.trusts(&repo) {
                 Ok(true) => ok(&name, shown.to_string()),
@@ -651,6 +673,17 @@ fn github_login_checks(paths: &Paths, only: Option<&str>, logins: &dyn Logins) -
         .collect()
 }
 
+fn hidden_check(name: &str, file: &Path) -> Check {
+    warning(
+        name,
+        format!(
+            "{} is hidden from this sandbox, so this check didn't run",
+            file.display()
+        ),
+        "run loopherd doctor from your own shell".into(),
+    )
+}
+
 /// One warning per clone loopherd trusted that is gone while Claude's
 /// trust in it remains; removes nothing, as the next feed does.
 fn trust_checks(paths: &Paths) -> Vec<Check> {
@@ -667,6 +700,9 @@ fn trust_checks(paths: &Paths) -> Vec<Check> {
                 )
             })
             .collect(),
+        Err(_) if hidden_by_sandbox(&paths.claude_json) => {
+            vec![hidden_check("trusted clones", &paths.claude_json)]
+        }
         Err(e) => vec![warning(
             "trusted clones",
             format!("can't tell whether trust in gone clones remains: {e:#}"),
@@ -1034,15 +1070,8 @@ fn mcp_server_checks(
     }
     let file = crate::sandbox::user_mcp_file(paths);
     // A credentials member's sandbox mounts /dev/null over the file, hiding the tokens it holds.
-    if std::fs::metadata(&file).is_ok_and(|meta| crate::platform::is_char_device(&meta)) {
-        return vec![warning(
-            check,
-            format!(
-                "{} is hidden from this sandbox, so this check didn't run",
-                file.display()
-            ),
-            "run loopherd doctor from your own shell".into(),
-        )];
+    if hidden_by_sandbox(&file) {
+        return vec![hidden_check(check, &file)];
     }
     let configured = match crate::sandbox::user_mcp_servers(paths) {
         Ok(configured) => configured,
@@ -2545,6 +2574,7 @@ mod tests {
             link: dir.path().join("skills"),
         };
         crate::skill::install(&skill).unwrap();
+        std::fs::write(dir.path().join(".claude.json"), "{}").unwrap();
         let setup = Setup {
             paths: Paths {
                 home: dir.path().to_path_buf(),
@@ -5966,6 +5996,42 @@ mod tests {
     }
 
     #[test]
+    fn credentials_hidden_as_an_empty_file_warns_instead_of_failing_a_logged_in_claude() {
+        let mut m = machine(&ALL);
+        m.logins.claude = false;
+        let file = m.paths().home.join("empty");
+        std::fs::write(&file, "").unwrap();
+        hide_claude_credentials(&m, file.to_str().unwrap());
+        assert!(problems(&m, &herdr()).contains(
+            &"warning claude login: Claude's sign-in is hidden from this sandbox, so this check \
+               didn't run; fix: run loopherd doctor from your own shell"
+                .to_string()
+        ));
+    }
+
+    #[test]
+    fn without_a_claude_config_the_login_check_fails_without_asking_claude() {
+        let m = machine(&ALL);
+        let file = m.paths().claude_json.clone();
+        std::fs::remove_file(&file).unwrap();
+        let checks = checks(&m.install, &m.setup, None, &herdr(), &m.procs, &m.logins).unwrap();
+        let claude = checks.iter().find(|c| c.name == "claude login").unwrap();
+        assert_eq!(
+            (claude.status, claude.detail.as_str(), claude.fix.as_deref()),
+            (
+                Status::Failure,
+                format!(
+                    "Claude has never run here: {} doesn't exist",
+                    file.display()
+                )
+                .as_str(),
+                Some("run `claude`, then `/login`"),
+            )
+        );
+        assert!(!file.exists());
+    }
+
+    #[test]
     fn claude_not_logged_in_fails_naming_claude_then_login() {
         let mut m = machine(&ALL);
         m.logins.claude = false;
@@ -6033,6 +6099,36 @@ mod tests {
     }
 
     #[test]
+    fn a_herd_checkout_under_a_trusted_parent_is_ok() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        let parent = std::fs::canonicalize(repo.parent().unwrap()).unwrap();
+        let config = json!({"projects": {
+            parent.to_str().unwrap(): {"hasTrustDialogAccepted": true},
+            std::fs::canonicalize(&repo).unwrap().to_str().unwrap(): {"hasTrustDialogAccepted": false},
+        }});
+        std::fs::write(&m.paths().claude_json, config.to_string()).unwrap();
+        let checks = m.checks(None, &herdr()).unwrap();
+        let trust = checks.iter().find(|c| c.name == "herd h trust").unwrap();
+        assert_eq!(trust.status, Status::Ok, "{}", trust.detail);
+    }
+
+    #[test]
+    fn a_trusted_home_folder_doesnt_trust_a_checkout_under_it() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        let home = std::fs::canonicalize(&m.paths().home).unwrap();
+        let config = json!({"projects": {
+            home.to_str().unwrap(): {"hasTrustDialogAccepted": true},
+            std::fs::canonicalize(&repo).unwrap().to_str().unwrap(): {"hasTrustDialogAccepted": false},
+        }});
+        std::fs::write(&m.paths().claude_json, config.to_string()).unwrap();
+        let checks = m.checks(None, &herdr()).unwrap();
+        let trust = checks.iter().find(|c| c.name == "herd h trust").unwrap();
+        assert_eq!(trust.status, Status::Warning, "{}", trust.detail);
+    }
+
+    #[test]
     fn a_herd_argument_narrows_the_trust_checks_to_that_herd() {
         let m = machine(&ALL);
         let one = m.herd("one");
@@ -6062,14 +6158,44 @@ mod tests {
             ),
         );
         let file = m.paths().home.join(".claude.json");
+        std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink("/dev/null", &file).unwrap();
 
-        let expected = format!(
-            "warning herd h mcp_servers: {} is hidden from this sandbox, so this check \
-             didn't run; fix: run loopherd doctor from your own shell",
-            file.display()
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                format!(
+                    "warning herd h trust: {} is hidden from this sandbox, so this check didn't \
+                     run; fix: run loopherd doctor from your own shell",
+                    file.display()
+                ),
+                format!(
+                    "warning herd h mcp_servers: {} is hidden from this sandbox, so this check \
+                     didn't run; fix: run loopherd doctor from your own shell",
+                    file.display()
+                ),
+            ]
         );
-        assert!(problems(&m, &herdr()).contains(&expected));
+    }
+
+    #[test]
+    fn trust_in_gone_clones_hidden_by_a_credentials_sandbox_warns_that_the_check_didnt_run() {
+        let m = machine(&ALL);
+        std::fs::create_dir_all(m.state()).unwrap();
+        let gone = m.dir.path().join("gone-clone");
+        std::fs::write(
+            m.state().join("trusted.json"),
+            json!([gone.to_str().unwrap()]).to_string(),
+        )
+        .unwrap();
+        let file = m.paths().claude_json.clone();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+        assert!(problems(&m, &herdr()).contains(&format!(
+            "warning trusted clones: {} is hidden from this sandbox, so this check didn't run; \
+             fix: run loopherd doctor from your own shell",
+            file.display()
+        )));
     }
 
     #[test]

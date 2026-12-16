@@ -21,6 +21,8 @@ pub struct Trust {
     /// The `CLAUDE_CONFIG_DIR` that put `config` outside the home, if one did.
     config_dir: Option<PathBuf>,
     record: PathBuf,
+    /// Claude keeps no trust for the home folder, so an entry for it trusts nothing below.
+    home: Option<PathBuf>,
     /// How long an entry that held must go on holding: another Claude may
     /// still save what it read before the write.
     settle: Duration,
@@ -47,6 +49,7 @@ impl Trust {
             config: paths.claude_json.clone(),
             config_dir: paths.claude_config_dir.clone(),
             record: paths.state.join("trusted.json"),
+            home: Some(paths.home.clone()),
             settle: SETTLE,
         }
     }
@@ -74,6 +77,7 @@ impl Trust {
             config: root.join("claude.json"),
             config_dir: None,
             record: root.join("trusted.json"),
+            home: None,
             settle: Duration::ZERO,
         }
     }
@@ -112,7 +116,11 @@ impl Trust {
         for _ in 0..WRITES {
             let mut config = self.read_config()?;
             let projects = object_at(&mut config, "projects")?;
-            let entry = object_at(projects, &key)?;
+            let written = projects
+                .as_object()
+                .and_then(|p| entry_key(p, &key))
+                .unwrap_or_else(|| key.clone());
+            let entry = object_at(projects, &written)?;
             entry["hasTrustDialogAccepted"] = Value::Bool(true);
             write_json(&self.config, &config)?;
             between();
@@ -127,9 +135,21 @@ impl Trust {
         Ok(false)
     }
 
-    /// Whether Claude has accepted `dir`'s folder trust, whoever wrote it.
+    /// Whether Claude has accepted `dir`'s folder trust, whoever wrote it:
+    /// Claude trusts a dir under any folder it trusts but the home folder.
     pub fn trusts(&self, dir: &Path) -> Result<bool> {
-        self.holds(&key(dir)?)
+        let config = self.read_config()?;
+        let home = (self.home.as_deref())
+            .and_then(|home| key(home).ok())
+            .map(|home| comparable(&home));
+        let dir = key(dir)?;
+        let trusted = Path::new(&dir)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .map(comparable)
+            .filter(|dir| Some(dir) != home.as_ref())
+            .any(|dir| accepted(&config, &dir));
+        Ok(trusted)
     }
 
     /// Removes `dir`'s whole `projects` entry and loopherd's record of it,
@@ -141,18 +161,23 @@ impl Trust {
         }
         let _lock = self.lock()?;
         let mut recorded = self.recorded()?;
-        if !recorded.contains(&key) {
+        // A record from before keys were made comparable may be spelled otherwise.
+        let Some(recorded_key) = recorded
+            .iter()
+            .find(|r| comparable(r) == comparable(&key))
+            .cloned()
+        else {
             return Ok(());
-        }
+        };
         let mut config = self.read_config()?;
         let removed = config
             .get_mut("projects")
             .and_then(Value::as_object_mut)
-            .and_then(|projects| projects.remove(&key));
+            .and_then(|projects| projects.remove(&entry_key(projects, &key)?));
         if removed.is_some() {
             write_json(&self.config, &config)?;
         }
-        recorded.retain(|p| p != &key);
+        recorded.retain(|p| p != &recorded_key);
         write_json(&self.record, &Value::from(recorded))
     }
 
@@ -177,7 +202,8 @@ impl Trust {
                 continue;
             }
             let projects = config.get_mut("projects").and_then(Value::as_object_mut);
-            if projects.is_some_and(|p| p.remove(&key).is_some()) {
+            if projects.is_some_and(|p| entry_key(p, &key).is_some_and(|k| p.remove(&k).is_some()))
+            {
                 removed = true;
                 kept.push(key);
             }
@@ -188,22 +214,25 @@ impl Trust {
         write_json(&self.record, &Value::from(kept))
     }
 
-    /// Each recorded dir that is gone while its `projects` entry remains.
+    /// The `projects` key of each recorded dir that is gone while its entry remains.
     pub fn left_behind(&self) -> Result<Vec<String>> {
         let recorded = self.recorded()?;
         if recorded.is_empty() {
             return Ok(vec![]);
         }
         let config = self.read_config()?;
+        let Some(projects) = config["projects"].as_object() else {
+            return Ok(vec![]);
+        };
         Ok(recorded
-            .into_iter()
-            .filter(|key| gone(key) && config["projects"].get(key).is_some())
+            .iter()
+            .filter(|key| gone(key))
+            .filter_map(|key| entry_key(projects, key))
             .collect())
     }
 
     fn holds(&self, key: &str) -> Result<bool> {
-        let config = self.read_config()?;
-        Ok(config["projects"][key]["hasTrustDialogAccepted"] == Value::Bool(true))
+        Ok(accepted(&self.read_config()?, &comparable(key)))
     }
 
     fn read_config(&self) -> Result<Value> {
@@ -273,9 +302,60 @@ fn key(dir: &Path) -> Result<String> {
         Some(parent.join(dir.file_name()?))
     });
     let dir = real.unwrap_or(dir);
-    dir.to_str()
-        .map(str::to_string)
-        .with_context(|| format!("{} is not UTF-8", dir.display()))
+    let key = dir
+        .to_str()
+        .with_context(|| format!("{} is not UTF-8", dir.display()))?;
+    Ok(if cfg!(windows) {
+        windows_key(key)
+    } else {
+        key.to_string()
+    })
+}
+
+/// A Windows path as Claude writes it: without the `\\?\` prefix
+/// `canonicalize` adds, and with forward slashes.
+fn windows_key(path: &str) -> String {
+    let path = match path.strip_prefix(r"\\?\") {
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => rest.to_string(),
+        },
+        None => path.to_string(),
+    };
+    path.replace('\\', "/")
+}
+
+/// `key` in a form equal for every spelling Claude may have written it in.
+fn comparable(key: &str) -> String {
+    if cfg!(windows) {
+        windows_comparable(key)
+    } else {
+        key.to_string()
+    }
+}
+
+/// A Windows key with either slash and either drive-letter case made one.
+fn windows_comparable(key: &str) -> String {
+    let mut key = windows_key(key);
+    if key.as_bytes().get(1) == Some(&b':') {
+        key[..1].make_ascii_uppercase();
+    }
+    key
+}
+
+/// The key in `projects` naming the same dir as `key`, however it's spelled.
+fn entry_key(projects: &Map<String, Value>, key: &str) -> Option<String> {
+    let wanted = comparable(key);
+    projects.keys().find(|k| comparable(k) == wanted).cloned()
+}
+
+/// Whether `config` holds accepted trust for the dir whose comparable key is `wanted`.
+fn accepted(config: &Value, wanted: &str) -> bool {
+    config["projects"].as_object().is_some_and(|projects| {
+        projects.iter().any(|(k, entry)| {
+            comparable(k) == wanted && entry["hasTrustDialogAccepted"] == Value::Bool(true)
+        })
+    })
 }
 
 /// `value[key]` as an object, made one when missing.
@@ -379,6 +459,7 @@ mod tests {
                 config: config.clone(),
                 config_dir: None,
                 record: root.path().join(format!("state-{n}/trusted.json")),
+                home: None,
                 settle: Duration::ZERO,
             })
             .collect();
@@ -667,5 +748,59 @@ mod tests {
         trust(root.path()).revoke(Path::new("/w/mine")).unwrap();
 
         assert_eq!(std::fs::read_to_string(&file).unwrap(), humans);
+    }
+}
+
+#[cfg(test)]
+mod windows_keys {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_dir_is_trusted_under_the_key_claude_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("clone");
+        std::fs::create_dir(&dir).unwrap();
+        let trust = Trust::under(root.path());
+        trust.grant(&dir).unwrap();
+        let file = root.path().join("claude.json");
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let keys: Vec<String> = config["projects"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        assert!(keys[0].ends_with("/clone"), "{keys:?}");
+        assert!(
+            !keys[0].starts_with("//?/") && !keys[0].contains('\\'),
+            "{keys:?}"
+        );
+
+        let backslashed = keys[0].replace('/', "\\");
+        let claudes =
+            serde_json::json!({"projects": {backslashed: {"hasTrustDialogAccepted": true}}});
+        std::fs::write(&file, claudes.to_string()).unwrap();
+        assert!(trust.trusts(&dir).unwrap());
+    }
+
+    #[test]
+    fn a_canonical_windows_path_is_keyed_as_claude_writes_it() {
+        assert_eq!(windows_key(r"\\?\C:\Users\me\repo"), "C:/Users/me/repo");
+        assert_eq!(
+            windows_key(r"\\?\UNC\server\share\repo"),
+            "//server/share/repo"
+        );
+        assert_eq!(windows_key(r"C:\Users\me\repo"), "C:/Users/me/repo");
+    }
+
+    #[test]
+    fn either_slash_and_drive_letter_case_name_the_same_windows_dir() {
+        let ours = windows_comparable(r"\\?\C:\Users\me\repo");
+        for claudes in [r"C:\Users\me\repo", "C:/Users/me/repo", "c:/Users/me/repo"] {
+            assert_eq!(windows_comparable(claudes), ours, "{claudes}");
+        }
+        assert_ne!(windows_comparable("D:/Users/me/repo"), ours);
     }
 }
