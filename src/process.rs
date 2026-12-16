@@ -800,10 +800,13 @@ pub fn is_herdr(exe: &Path) -> bool {
 }
 
 const CLAUDE_CODE_PACKAGE: &str = "@anthropic-ai/claude-code/";
+const CLAUDE_CODE_WRAPPER: &str = "@anthropic-ai/claude-code/cli-wrapper.cjs";
 
 /// A native install runs from `…/claude/versions/`; an npm install runs the
-/// package's own `bin/claude.exe`, or in versions before 2.1.113 is `node`
-/// running its `cli.js`, often through npm's `bin/claude` symlink.
+/// package's own `bin/claude.exe`, or its platform package's `claude` when
+/// postinstall didn't place that, or in versions before 2.1.113 is `node`
+/// running its `cli.js`, often through npm's `bin/claude` symlink. `node`
+/// running `cli-wrapper.cjs` only launches the platform package's Claude.
 fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     let dirs: Vec<_> = exe
         .parent()
@@ -816,7 +819,7 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     {
         return true;
     }
-    if names_claude_code(&exe.to_string_lossy()) {
+    if names_claude_code(&exe.to_string_lossy()) || is_platform_package_claude(exe) {
         return true;
     }
     let is_node = exe
@@ -829,22 +832,43 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     let Some(args) = procs.cmdline(pid) else {
         return false;
     };
-    if args.iter().any(|a| names_claude_code(a)) {
-        return true;
-    }
-    // A shebang launch puts the invoked path, not the symlink's target, in argv.
     let script = args.iter().skip(1).find(|a| !a.starts_with('-'));
-    script
-        .and_then(|s| procs.resolve(pid, s))
-        .is_some_and(|r| names_claude_code(&r.to_string_lossy()))
+    // A shebang launch puts the invoked path, not the symlink's target, in argv.
+    let resolved = script.and_then(|s| procs.resolve(pid, s));
+    let names_wrapper = |path: &str| package_path(path).ends_with(CLAUDE_CODE_WRAPPER);
+    if script.is_some_and(|s| names_wrapper(s))
+        || resolved
+            .as_ref()
+            .is_some_and(|r| names_wrapper(&r.to_string_lossy()))
+    {
+        return false;
+    }
+    args.iter().any(|a| names_claude_code(a))
+        || resolved.is_some_and(|r| names_claude_code(&r.to_string_lossy()))
 }
 
 fn names_claude_code(path: &str) -> bool {
+    package_path(path).contains(CLAUDE_CODE_PACKAGE)
+}
+
+fn package_path(path: &str) -> std::borrow::Cow<'_, str> {
     if cfg!(windows) {
-        path.replace('\\', "/").contains(CLAUDE_CODE_PACKAGE)
+        path.replace('\\', "/").into()
     } else {
-        path.contains(CLAUDE_CODE_PACKAGE)
+        path.into()
     }
+}
+
+/// `…/@anthropic-ai/claude-code-<platform>/claude[.exe]`, the native binary
+/// npm's `bin/claude.exe` is a hard link to or copy of.
+fn is_platform_package_claude(exe: &Path) -> bool {
+    fn named(p: Option<&Path>) -> Option<&str> {
+        p.and_then(Path::file_name).and_then(|n| n.to_str())
+    }
+    let package = exe.parent();
+    matches!(named(Some(exe)), Some("claude" | "claude.exe"))
+        && named(package).is_some_and(|n| n.starts_with("claude-code-"))
+        && named(package.and_then(Path::parent)) == Some("@anthropic-ai")
 }
 
 #[cfg(test)]
@@ -1344,6 +1368,14 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn a_claude_run_from_its_platform_package_is_recognised_by_its_windows_path() {
+        let exe = r"C:\Users\u\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code-win32-x64\claude.exe";
+
+        assert!(is_claude(&FakeProcs::default(), 1, Path::new(exe)));
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn a_native_claude_and_herdr_are_recognised_by_their_windows_paths() {
         let procs = FakeProcs::default();
         let claude = Path::new(r"C:\Users\u\.local\share\claude\versions\2.1.316.exe");
@@ -1479,6 +1511,42 @@ mod tests {
 
         assert!(is_claude(&p, 30, Path::new(exe)));
         assert!(is_top_level(&p, 30));
+    }
+
+    /// Without postinstall, npm's `node …/claude-code/cli-wrapper.cjs`
+    /// spawns the platform package's native binary and waits on it.
+    #[test]
+    fn a_claude_run_from_its_platform_package_is_the_claude_not_its_node_wrapper() {
+        let wrapper = "/usr/lib/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs";
+        let native = "/usr/lib/node_modules/@anthropic-ai/claude-code-linux-x64/claude";
+        let mut p = FakeProcs::default();
+        p.add(10, "/usr/bin/herdr", 1, 100);
+        p.add(20, "/bin/bash", 10, 200);
+        p.add(25, NODE, 20, 250);
+        p.set_cmdline(25, &["node", wrapper]);
+        p.add(30, native, 25, 300);
+        p.add(40, "/bin/sh", 30, 400);
+
+        assert!(is_top_level(&p, 30));
+        assert_eq!(
+            nearest_claude(&p, &lineage(&p, 40)),
+            Some(Process {
+                pid: 30,
+                start: 300
+            })
+        );
+    }
+
+    #[test]
+    fn only_the_claude_binary_of_a_platform_package_is_claude() {
+        let p = FakeProcs::default();
+        let musl = "/usr/lib/node_modules/@anthropic-ai/claude-code-linux-x64-musl/claude";
+        let other = "/usr/lib/node_modules/@anthropic-ai/claude-code-linux-x64/rg";
+        let unrelated = "/usr/lib/node_modules/@other/claude-code-linux-x64/claude";
+
+        assert!(is_claude(&p, 1, Path::new(musl)));
+        assert!(!is_claude(&p, 1, Path::new(other)));
+        assert!(!is_claude(&p, 1, Path::new(unrelated)));
     }
 
     #[test]

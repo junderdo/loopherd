@@ -12,6 +12,12 @@ use anyhow::{Context, Result};
 
 /// `script` run by `sh -c`, or on Windows by Git Bash's `bash.exe -c`.
 pub fn posix(script: &str) -> Result<Command> {
+    posix_under(script, std::env::var_os("MSYS"))
+}
+
+/// [`posix`] for a user whose `MSYS` setting is `msys`.
+#[cfg_attr(unix, allow(unused_variables))]
+fn posix_under(script: &str, msys: Option<std::ffi::OsString>) -> Result<Command> {
     #[cfg(unix)]
     {
         let mut shell = Command::new("sh");
@@ -25,6 +31,10 @@ pub fn posix(script: &str) -> Result<Command> {
         // MSYS unescapes \\ and \" inside quotes, where std's MSVC quoting leaves \\ as is.
         let escaped = script.replace('\\', r"\\").replace('"', r#"\""#);
         shell.arg("-c").raw_arg(format!("\"{escaped}\""));
+        // MSYS unescapes only with globbing on; a later option overrides the user's noglob.
+        let mut msys = msys.unwrap_or_default();
+        msys.push(" glob");
+        shell.env("MSYS", msys);
         Ok(shell)
     }
 }
@@ -671,6 +681,25 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             "a\\\\b\nx\\\"y\nc\\d\nq\ne\\\n"
         );
+    }
+
+    #[test]
+    fn a_snippet_reaches_the_shell_as_written_whatever_msys_the_user_sets() {
+        let snippet = r#"printf '%s\n' 'a b' c\d 'x\\y' "q\"""#;
+
+        for msys in [None, Some("noglob"), Some("winsymlinks:nativestrict")] {
+            let mut shell = posix_under(snippet, msys.map(Into::into)).unwrap();
+            let out = run_tree_within(&mut shell, Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+
+            assert!(out.status.success(), "MSYS={msys:?}: {out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "a b\ncd\nx\\\\y\nq\"\n",
+                "MSYS={msys:?}"
+            );
+        }
     }
 
     #[test]

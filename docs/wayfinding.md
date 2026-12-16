@@ -30,7 +30,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D13](decisions/D13.md) | Slice 4b: `loopherd view`, a ratatui TUI that polls status's core every 2s; `s` toggles strays (now `x`, D153). |
 | [D14](decisions/D14.md) | Slice 5: `loopherd feed <herd>`, a one-shot run that reaps finished members and spawns fresh ones up to `max`. |
 | [D15](decisions/D15.md) | Slice 6: the shepherd's tools first: a mailbox (`report`/`reports`) and `watch`. |
-| [D16](decisions/D16.md) | Stops land in the mailbox through user-level Claude hooks, matched to members by socket, pane and process. |
+| [D16](decisions/D16.md) | Stops land in the mailbox through user-level Claude hooks, matched to members by socket, pane and process. A Claude is a native install's `claude/versions/` binary, npm's `bin/claude.exe` or its platform package's `claude`, or `node` running the package's `cli.js`; `node` running `cli-wrapper.cjs` is only its launcher (LH-986, LH-1112). |
 | [D17](decisions/D17.md) | A lead is a loopherd-run member that runs one herd's loop unattended, within switches the human sets. |
 | [D18](decisions/D18.md) | A D-number collision between two PRs is fixed by the PR that merges second, renumbering on the add/add conflict. |
 | [D19](decisions/D19.md) | The shepherd's and lead's guide ships with the binary as `loopherd --skill`, installed as a Claude skill; repos keep only their runbook. |
