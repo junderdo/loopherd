@@ -499,14 +499,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unanswered_subscribe_times_out_rather_than_hanging() {
+    fn an_unanswered_subscribe_times_out_and_closes_rather_than_hanging() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("herdr.sock");
         let listener = listen(&socket);
-        let (held, hold) = mpsc::channel::<()>();
+        let (gave_up, given_up) = mpsc::channel::<()>();
+        let (closed, saw_close) = mpsc::channel();
         std::thread::spawn(move || {
-            let _stream = listener.accept().unwrap();
-            let _ = hold.recv();
+            let mut stream = listener.accept().unwrap();
+            let _ = given_up.recv();
+            // Never reads the request, so only a client that closes without
+            // waiting for it to be read makes a write fail.
+            while stream.write_all(b"\n").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = closed.send(());
         });
         let request = json!({"id": "loopherd", "method": "events.subscribe"});
         let started = Instant::now();
@@ -515,7 +522,10 @@ mod tests {
             .unwrap();
         assert!(e.to_string().contains("didn't answer"), "{e:#}");
         assert!(started.elapsed() < Duration::from_secs(3));
-        drop(held);
+        gave_up.send(()).unwrap();
+        saw_close
+            .recv_timeout(Duration::from_secs(2))
+            .expect("herdr never saw the abandoned connection close");
     }
 
     #[test]
