@@ -116,7 +116,7 @@ pub struct Spread {
 /// Herds by name, from members with a herd; leads and attended members are left out.
 pub fn stats(
     ledger: &dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     query: &Query,
 ) -> Result<(Vec<Herd>, Vec<String>)> {
     let mut by_herd: BTreeMap<String, Vec<AgentRecord>> = BTreeMap::new();

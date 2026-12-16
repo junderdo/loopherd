@@ -305,7 +305,7 @@ pub struct Waiter<'a> {
     pub local: &'a Path,
     pub shepherd: &'a dyn ShepherdRecord,
     /// Where pane labels are marked, so the human's next prompt clears one.
-    pub mailboxes: &'a Mailboxes,
+    pub mailboxes: &'a dyn Mailboxes,
     pub place: &'a Place,
     pub alive: &'a dyn Fn(&Process) -> bool,
     /// Reads `[shepherd] self_restart` afresh, so turning it off stops the waiter.
@@ -633,6 +633,7 @@ fn parse_time(text: &str) -> Option<SystemTime> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::cell::{Cell, RefCell};
     use std::fs;
     use std::rc::Rc;
@@ -861,7 +862,7 @@ mod tests {
                 }
                 Ok(self.enabled.get())
             };
-            let mailboxes = Mailboxes::at(&self.path().join("reports"));
+            let mailboxes = FileMailboxes::at(&self.path().join("reports"));
             let authority = EmbeddedAuthority::at(self.path());
             let waiter = Waiter {
                 herdr: &self.herdr,
@@ -1615,7 +1616,7 @@ mod tests {
         let input = br#"{"prompt":"ok, I'll do it"}"#;
         pane_label::prompted(
             &w.herdr,
-            &Mailboxes::at(&w.path().join("reports")),
+            &FileMailboxes::at(&w.path().join("reports")),
             PANE,
             input,
         )

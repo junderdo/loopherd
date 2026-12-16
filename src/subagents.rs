@@ -11,7 +11,7 @@ use crate::subagent_hook::description;
 
 /// Where members' running subagents are read, and the time their ages run to.
 pub struct Subagents<'a> {
-    pub mailboxes: &'a Mailboxes,
+    pub mailboxes: &'a dyn Mailboxes,
     pub now: SystemTime,
 }
 

@@ -37,7 +37,7 @@ pub struct FeedRequest<'a> {
     /// `$HERDR_SOCKET_PATH`: which herdr `own_pane` is in.
     pub own_socket: Option<PathBuf>,
     /// Where members' mailboxes live, for after_merge's notes and spawn warnings.
-    pub mailboxes: Mailboxes,
+    pub mailboxes: &'a dyn Mailboxes,
     /// Where Claude keeps transcripts, to record a retired member's tokens.
     pub claude_dir: Option<PathBuf>,
     /// How long each after_merge command may run.
@@ -210,7 +210,7 @@ pub fn feed(
         let started = crate::worker_sandbox::spawn(
             herdr,
             ledger,
-            &req.mailboxes,
+            req.mailboxes,
             paths,
             &spawn_req,
             inherited_workspace,
@@ -298,7 +298,7 @@ fn lead_hold(
     let (wait, problem) = crate::status::lead_wait_of(
         herdr,
         ledger,
-        &req.mailboxes,
+        req.mailboxes,
         SystemTime::now(),
         &req.herd,
         leaving,
@@ -571,7 +571,7 @@ fn reap(
                     name,
                     now,
                     outcome,
-                    &req.mailboxes,
+                    req.mailboxes,
                     req.claude_dir.as_deref(),
                     own_pane.as_ref(),
                     None,
@@ -1148,6 +1148,7 @@ mod shell_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::fs;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1269,7 +1270,7 @@ mod tests {
                         own_pane: None,
                         own_lineage: vec![],
                         own_socket: None,
-                        mailboxes: Mailboxes::at(&PathBuf::from("/nonexistent/reports")),
+                        mailboxes: &FileMailboxes::at(&PathBuf::from("/nonexistent/reports")),
                         claude_dir: None,
                         after_merge_timeout: Duration::from_secs(5),
                         after_merge_wait: Duration::from_secs(5),
@@ -1525,7 +1526,7 @@ mod tests {
             claude_dir: None,
         };
         let (herds, _) =
-            crate::stats::stats(&ledger, &Mailboxes::at(reports.path()), &query).unwrap();
+            crate::stats::stats(&ledger, &FileMailboxes::at(reports.path()), &query).unwrap();
         let earlier: Vec<_> = herds[0]
             .retired
             .iter()
@@ -2113,7 +2114,7 @@ mod tests {
             ledger.0["zpr-1"].unsandboxed.as_deref(),
             Some("it has no worktree of its own, and its sandbox won't open the main checkout")
         );
-        let (mailbox, _) = Mailboxes::at(&setup.config.path().join("reports"))
+        let (mailbox, _) = FileMailboxes::at(&setup.config.path().join("reports"))
             .history("zpr-1")
             .unwrap();
         assert!(
@@ -2148,7 +2149,7 @@ mod tests {
             "{:?}",
             fed.lines
         );
-        let (mailbox, _) = Mailboxes::at(&setup.config.path().join("reports"))
+        let (mailbox, _) = FileMailboxes::at(&setup.config.path().join("reports"))
             .history("zpr-1")
             .unwrap();
         let notes: Vec<_> = (mailbox.iter())
@@ -2204,7 +2205,7 @@ mod tests {
         )
         .unwrap();
 
-        let (mailbox, _) = Mailboxes::at(&setup.config.path().join("reports"))
+        let (mailbox, _) = FileMailboxes::at(&setup.config.path().join("reports"))
             .history("zpr-1")
             .unwrap();
         let notes: Vec<_> = (mailbox.iter())
@@ -2694,7 +2695,7 @@ mod tests {
             own_pane: None,
             own_lineage: vec![],
             own_socket: None,
-            mailboxes: Mailboxes::at(&config.path().join("reports")),
+            mailboxes: &FileMailboxes::at(&config.path().join("reports")),
             claude_dir: None,
             after_merge_timeout: Duration::from_secs(5),
             after_merge_wait: Duration::from_secs(5),
@@ -2826,7 +2827,7 @@ mod tests {
             command_timeout: Duration::from_secs(1),
             own_pane: Some(ledger.0["zpr-1"].pane_id.clone()),
             own_socket: None,
-            mailboxes: Mailboxes::at(&PathBuf::from("/nonexistent/reports")),
+            mailboxes: &FileMailboxes::at(&PathBuf::from("/nonexistent/reports")),
             claude_dir: None,
             after_merge_timeout: Duration::from_secs(5),
             after_merge_wait: Duration::from_secs(5),
@@ -2877,6 +2878,7 @@ mod tests {
         }
         fn started(
             &mut self,
+            _: &dyn crate::report::Mailboxes,
             _: &str,
             _: std::time::SystemTime,
             _resumed: bool,
@@ -2899,7 +2901,7 @@ mod tests {
             own_pane: None,
             own_lineage: vec![],
             own_socket: None,
-            mailboxes: Mailboxes::at(&PathBuf::from("/nonexistent/reports")),
+            mailboxes: &FileMailboxes::at(&PathBuf::from("/nonexistent/reports")),
             claude_dir: None,
             after_merge_timeout: Duration::from_secs(5),
             after_merge_wait: Duration::from_secs(5),
@@ -3047,7 +3049,7 @@ mod tests {
             own_pane: None,
             own_lineage: vec![],
             own_socket: None,
-            mailboxes: Mailboxes::at(&PathBuf::from("/nonexistent/reports")),
+            mailboxes: &FileMailboxes::at(&PathBuf::from("/nonexistent/reports")),
             claude_dir: None,
             after_merge_timeout: Duration::from_secs(5),
             after_merge_wait: Duration::from_secs(5),
@@ -3116,7 +3118,7 @@ mod tests {
             &setup.paths(),
             &crate::pause::FilePaused::new(&setup.paths().paused),
             &ledger,
-            &crate::report::Mailboxes::at(&reports),
+            &crate::report::FileMailboxes::at(&reports),
             &crate::watch::WatchLocks::in_dir(&reports),
             &crate::handoff::FileHandoffs::new(&setup.paths().state),
             herds,
@@ -3866,7 +3868,7 @@ mod tests {
             command_timeout: Duration::from_secs(1),
             own_pane: pane.map(str::to_string),
             own_socket: pane.map(|_| PathBuf::from("/s")),
-            mailboxes: Mailboxes::at(&mailboxes),
+            mailboxes: Box::leak(Box::new(FileMailboxes::at(&mailboxes))),
             claude_dir: None,
             after_merge_timeout: Duration::from_secs(2),
             after_merge_wait: Duration::from_secs(10),
@@ -4315,11 +4317,12 @@ mod tests {
 
         fn started(
             &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
             name: &str,
             at: std::time::SystemTime,
             resumed: bool,
         ) -> Result<Option<String>> {
-            self.0.started(name, at, resumed)
+            self.0.started(mailboxes, name, at, resumed)
         }
     }
 
@@ -4711,7 +4714,7 @@ mod tests {
     /// Writes a start and a done report for each of `names`, and lists them
     /// idle in herdr, so each waits on the lead.
     fn waiting_on_lead(setup: &Setup, names: &[&str]) -> (FakeHerdr, MemLedger) {
-        let mailboxes = Mailboxes::at(&setup.config.path().join("reports"));
+        let mailboxes = FileMailboxes::at(&setup.config.path().join("reports"));
         let at = |s| humantime::parse_rfc3339(s).unwrap();
         let mut members = vec![];
         let mut herdr = herdr();
@@ -4915,6 +4918,7 @@ mod tests {
 /// Runs on every OS, Windows's CI included.
 #[cfg(test)]
 mod clone_tests {
+    use crate::report::FileMailboxes;
     use std::fs;
     use std::time::Duration;
 
@@ -4951,7 +4955,7 @@ mod clone_tests {
             own_pane: None,
             own_lineage: vec![],
             own_socket: None,
-            mailboxes: Mailboxes::at(&config.path().join("reports")),
+            mailboxes: &FileMailboxes::at(&config.path().join("reports")),
             claude_dir: None,
             after_merge_timeout: Duration::from_secs(5),
             after_merge_wait: Duration::from_secs(5),

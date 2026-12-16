@@ -32,7 +32,7 @@ pub struct RestartRequest<'a> {
     pub pane_shell: &'a dyn Fn(&str) -> Result<Option<Process>>,
     /// loopherd's state dir, holding the `restarts/` claims.
     pub state: &'a Path,
-    pub mailboxes: &'a Mailboxes,
+    pub mailboxes: &'a dyn Mailboxes,
     pub handoffs: &'a dyn Handoffs,
     /// Where a lead's switches and review-round limit are read from.
     pub paths: &'a Paths,
@@ -239,7 +239,7 @@ pub fn restart(
         .err()
         .map(|e| format!("its ledger entry wasn't updated with its pane: {e:#}"));
     let uncleared = ledger
-        .started(name, now, false)
+        .started(req.mailboxes, name, now, false)
         .unwrap_or_else(|e| Some(format!("no start entry in its mailbox: {e:#}")));
     herdr.prompt(name, &resume_prompt(lead, &read))?;
     let unread = match shell {
@@ -266,13 +266,17 @@ pub fn restart(
 
 /// Whether `name`'s handoff waits for a plain restart: its file is there and
 /// it stopped finished since reporting it. Neither herdr's status nor its herd's pause is read.
-pub fn handoff_waiting(mailboxes: &Mailboxes, handoffs: &dyn Handoffs, name: &str) -> Result<bool> {
+pub fn handoff_waiting(
+    mailboxes: &dyn Mailboxes,
+    handoffs: &dyn Handoffs,
+    name: &str,
+) -> Result<bool> {
     Ok(handoffs.find(name).is_some() && not_handed_off(mailboxes, name)?.is_none())
 }
 
 /// Why `name` hasn't handed off cleanly: it must have reported a handoff
 /// since its last start, then stopped finished with nothing in flight.
-fn not_handed_off(mailboxes: &Mailboxes, name: &str) -> Result<Option<String>> {
+fn not_handed_off(mailboxes: &dyn Mailboxes, name: &str) -> Result<Option<String>> {
     Ok(match mailboxes.since_handoff(name)? {
         SinceHandoff::None => Some(format!(
             "{name} hasn't handed off since it started (after a revive, check `loopherd reports --all {name}` for its handoff)"
@@ -290,7 +294,11 @@ fn not_handed_off(mailboxes: &Mailboxes, name: &str) -> Result<Option<String>> {
 
 /// Why `name` can't be restarted without `--force` yet, if anything: it must
 /// have handed off cleanly and show idle or done in herdr.
-fn unfinished(mailboxes: &Mailboxes, name: &str, status: AgentStatus) -> Result<Option<String>> {
+fn unfinished(
+    mailboxes: &dyn Mailboxes,
+    name: &str,
+    status: AgentStatus,
+) -> Result<Option<String>> {
     if let Some(why) = not_handed_off(mailboxes, name)? {
         return Ok(Some(why));
     }
@@ -498,7 +506,7 @@ pub fn schedule_self(
     own_pane: Option<&str>,
     own_lineage: &[Process],
     state: &Path,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     handoffs: &dyn Handoffs,
 ) -> Result<Scheduled> {
     let pane = own_pane.ok_or_else(|| {
@@ -521,7 +529,7 @@ pub fn schedule_self(
 pub fn schedule_member(
     member: &crate::ledger::AgentRecord,
     state: &Path,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     handoffs: &dyn Handoffs,
 ) -> Result<Scheduled> {
     let name = member.name.clone();
@@ -682,6 +690,7 @@ fn wait_for_new_session(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::collections::BTreeMap;
     use std::fs;
 
@@ -798,9 +807,15 @@ mod tests {
         ) -> anyhow::Result<crate::ledger::RemovedHerd> {
             unreachable!()
         }
-        fn started(&mut self, n: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            self.ledger.started(n, at, resumed)?;
-            FileLedger::new(self.state.join("ledger.json")).started(n, at, resumed)
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            n: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.ledger.started(mailboxes, n, at, resumed)?;
+            FileLedger::new(self.state.join("ledger.json")).started(mailboxes, n, at, resumed)
         }
     }
 
@@ -873,7 +888,7 @@ mod tests {
 
         fn put_at(&self, at: &str, body: Body) {
             let at = humantime::parse_rfc3339(at).unwrap();
-            Mailboxes::at(&self.state.path().join("reports"))
+            FileMailboxes::at(&self.state.path().join("reports"))
                 .append("lh-1", &Entry::new(at, body))
                 .unwrap();
         }
@@ -935,7 +950,7 @@ mod tests {
                 force,
                 own_pane,
                 state: self.state.path(),
-                mailboxes: &Mailboxes::in_state(self.state.path()),
+                mailboxes: &FileMailboxes::in_state(self.state.path()),
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
                 caller: self.caller,
@@ -1034,7 +1049,7 @@ mod tests {
                 own_lineage: &[],
                 pane_shell: &|_| Ok(Some(crate::process::PANE_SHELL)),
                 state: self.state.path(),
-                mailboxes: &Mailboxes::in_state(self.state.path()),
+                mailboxes: &FileMailboxes::in_state(self.state.path()),
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
                 caller: None,
@@ -1053,7 +1068,7 @@ mod tests {
         }
 
         fn notes(&self) -> Vec<String> {
-            Mailboxes::at(&self.state.path().join("reports"))
+            FileMailboxes::at(&self.state.path().join("reports"))
                 .history("lh-1")
                 .unwrap()
                 .0
@@ -1175,7 +1190,7 @@ mod tests {
         let w = World::new();
         w.handed_off();
         let reports = w.state.path().join("reports");
-        crate::awaiting::mark(&Mailboxes::at(&reports), "p-stuck", "lh-1").unwrap();
+        crate::awaiting::mark(&FileMailboxes::at(&reports), "p-stuck", "lh-1").unwrap();
         fs::remove_file(reports.join(".awaiting-p-stuck.lock")).unwrap();
         fs::create_dir(reports.join(".awaiting-p-stuck.lock")).unwrap();
 
@@ -1540,7 +1555,7 @@ mod tests {
             stop.as_bytes(),
             &crate::context::fixed_limit(100),
             w.state.path(),
-            &Mailboxes::in_state(w.state.path()),
+            &FileMailboxes::in_state(w.state.path()),
             &crate::handoff::FileHandoffs::new(w.state.path()),
             w.state.path(),
             &|_| Ok(()),
@@ -2931,7 +2946,7 @@ mod tests {
             own_pane,
             &[],
             w.state.path(),
-            &Mailboxes::in_state(w.state.path()),
+            &FileMailboxes::in_state(w.state.path()),
             &crate::handoff::FileHandoffs::new(w.state.path()),
         )
     }
@@ -3375,7 +3390,7 @@ mod tests {
                 Some("w1:p1"),
                 &[],
                 w.state.path(),
-                &Mailboxes::in_state(w.state.path()),
+                &FileMailboxes::in_state(w.state.path()),
                 &crate::handoff::FileHandoffs::new(w.state.path())
             )
             .err()
