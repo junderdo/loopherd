@@ -69,14 +69,39 @@ pub fn posix_path(path: &std::path::Path) -> std::ffi::OsString {
 
 /// Git for Windows's `bash.exe`, by absolute path.
 #[cfg(windows)]
-pub fn git_bash() -> Result<PathBuf> {
-    find_git_bash(&BashSources::of_this_machine()).map_err(|why| {
-        anyhow::anyhow!(
-            "{why}: herd commands run through Git for Windows's bash.exe; \
-             install Git for Windows, or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe"
-        )
-    })
+pub fn git_bash() -> Result<PathBuf, NoGitBash> {
+    find_git_bash(&BashSources::of_this_machine())
 }
+
+/// Why no Git Bash was found, and the remedy for that case.
+#[derive(Debug, PartialEq)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub struct NoGitBash {
+    pub why: String,
+    pub remedy: &'static str,
+}
+
+impl std::fmt::Display for NoGitBash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: herd commands run through Git for Windows's bash.exe; {}",
+            self.why, self.remedy
+        )
+    }
+}
+
+impl std::error::Error for NoGitBash {}
+
+#[cfg(any(windows, test))]
+const INSTALL_GIT: &str = "install Git for Windows (https://gitforwindows.org), or set \
+    CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe in loopherd's own environment: Claude \
+    Code's settings.json \"env\" reaches only what Claude Code starts";
+
+#[cfg(any(windows, test))]
+const FIX_SETTING: &str = "correct CLAUDE_CODE_GIT_BASH_PATH to Git for Windows's \
+    bin\\bash.exe, or unset it so loopherd finds Git Bash itself, in loopherd's own \
+    environment: Claude Code's settings.json \"env\" reaches only what Claude Code starts";
 
 /// Where Git Bash may be, in the order [`find_git_bash`] tries them.
 #[cfg(any(windows, test))]
@@ -112,13 +137,16 @@ impl BashSources {
 /// `System32`, whose `bash.exe` is WSL's launcher. A setting that names no
 /// such file is an error, not skipped, so a typo can't pass unnoticed.
 #[cfg(any(windows, test))]
-pub(crate) fn find_git_bash(sources: &BashSources) -> Result<PathBuf, String> {
+pub(crate) fn find_git_bash(sources: &BashSources) -> Result<PathBuf, NoGitBash> {
     if let Some(bash) = &sources.explicit {
         return match unusable(bash) {
-            Some(why) => Err(format!(
-                "CLAUDE_CODE_GIT_BASH_PATH is {}, which {why}",
-                bash.display()
-            )),
+            Some(why) => Err(NoGitBash {
+                why: format!(
+                    "CLAUDE_CODE_GIT_BASH_PATH is {}, which {why}",
+                    bash.display()
+                ),
+                remedy: FIX_SETTING,
+            }),
             None => Ok(bash.clone()),
         };
     }
@@ -141,7 +169,10 @@ pub(crate) fn find_git_bash(sources: &BashSources) -> Result<PathBuf, String> {
         .chain(beside_git)
         .chain([sources.default.clone()])
         .find(|bash| unusable(bash).is_none())
-        .ok_or_else(|| "no Git Bash found".into())
+        .ok_or_else(|| NoGitBash {
+            why: "no Git Bash found".into(),
+            remedy: INSTALL_GIT,
+        })
 }
 
 #[cfg(any(windows, test))]
@@ -591,14 +622,14 @@ mod lookup_tests {
             path: path_of(&[root.path().join("Windows").join("System32")]),
             default: PathBuf::from("bash.exe"),
         });
-        assert_eq!(found, Err("no Git Bash found".into()));
+        assert_eq!(found.map_err(|e| e.why), Err("no Git Bash found".into()));
 
         let found = find_git_bash(&BashSources {
             explicit: Some(wsl.clone()),
             ..sources(root.path())
         });
         assert_eq!(
-            found,
+            found.map_err(|e| e.why),
             Err(format!(
                 "CLAUDE_CODE_GIT_BASH_PATH is {}, which is WSL's bash, not Git Bash",
                 wsl.display()
@@ -618,7 +649,7 @@ mod lookup_tests {
         });
 
         assert_eq!(
-            found,
+            found.map_err(|e| e.why),
             Err(format!(
                 "CLAUDE_CODE_GIT_BASH_PATH is {}, which is not a file",
                 typo.display()
@@ -629,8 +660,41 @@ mod lookup_tests {
             ..sources(root.path())
         });
         assert_eq!(
-            relative,
+            relative.map_err(|e| e.why),
             Err("CLAUDE_CODE_GIT_BASH_PATH is bash.exe, which is not an absolute path".into())
+        );
+    }
+
+    #[test]
+    fn an_unusable_setting_says_to_correct_or_unset_it_and_no_setting_says_to_install_git() {
+        let root = tempfile::tempdir().unwrap();
+        let typo = root.path().join("Gti").join("bin").join("bash.exe");
+
+        let set = find_git_bash(&BashSources {
+            explicit: Some(typo.clone()),
+            ..sources(root.path())
+        })
+        .unwrap_err();
+        let unset = find_git_bash(&sources(root.path())).unwrap_err();
+
+        assert_eq!(
+            set.to_string(),
+            format!(
+                "CLAUDE_CODE_GIT_BASH_PATH is {}, which is not a file: herd commands run \
+                 through Git for Windows's bash.exe; correct CLAUDE_CODE_GIT_BASH_PATH to \
+                 Git for Windows's bin\\bash.exe, or unset it so loopherd finds Git Bash \
+                 itself, in loopherd's own environment: Claude Code's settings.json \"env\" \
+                 reaches only what Claude Code starts",
+                typo.display()
+            )
+        );
+        assert_eq!(
+            unset.to_string(),
+            "no Git Bash found: herd commands run through Git for Windows's bash.exe; \
+             install Git for Windows (https://gitforwindows.org), or set \
+             CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe in loopherd's own \
+             environment: Claude Code's settings.json \"env\" reaches only what Claude \
+             Code starts"
         );
     }
 
