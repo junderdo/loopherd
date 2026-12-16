@@ -675,19 +675,20 @@ mod tests {
 
     #[test]
     fn claudes_config_dir_is_the_set_one_made_absolute() {
-        let set = |value: &'static str| {
-            move |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| value.into())
+        let set = |value: OsString| {
+            move |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| value.clone())
         };
+        let elsewhere = std::env::temp_dir().join("elsewhere").join("claude");
 
         assert_eq!(
-            claude_config_dir(&set("/elsewhere/claude")),
-            Some(PathBuf::from("/elsewhere/claude"))
+            claude_config_dir(&set(elsewhere.clone().into())),
+            Some(elsewhere)
         );
         assert_eq!(
-            claude_config_dir(&set("cfg")),
+            claude_config_dir(&set("cfg".into())),
             Some(std::env::current_dir().unwrap().join("cfg"))
         );
-        assert_eq!(claude_config_dir(&set("")), None);
+        assert_eq!(claude_config_dir(&set("".into())), None);
         assert_eq!(claude_config_dir(&|_| None), None);
     }
 
