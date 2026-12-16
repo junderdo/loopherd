@@ -27,8 +27,9 @@ pub struct Asker {
 impl Asker {
     /// `given` when set. Else on a terminal the answer to `question`, shown
     /// below `explanation` when not empty, Enter taking `default` (shown when
-    /// not empty), re-asked until `parse` takes it. Else `default`, failing
-    /// with `missing` when there is none.
+    /// not empty), re-asked until `parse` takes it. Enter without a default
+    /// shows `parse`'s error for an empty answer, saying what to type. Else
+    /// `default`, failing with `missing` when there is none.
     pub fn value<T>(
         &self,
         question: &str,
@@ -59,7 +60,13 @@ impl Asker {
             let answer = line(&format!("{question}{shown}: "))?;
             let answer = match (answer.trim(), default) {
                 ("", Some(default)) => default,
-                ("", None) => continue,
+                ("", None) => {
+                    match parse("") {
+                        Err(e) => eprintln!("{e:#}"),
+                        Ok(_) => eprintln!("type an answer; Enter has no default here"),
+                    }
+                    continue;
+                }
                 (answer, _) => answer,
             };
             match parse(answer) {

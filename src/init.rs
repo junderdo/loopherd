@@ -2683,7 +2683,7 @@ fn is_github_name(name: &str) -> bool {
 
 /// `wanted` if gh is logged in as it, else the logged-in account named
 /// `owner` (the remote's owner, or a re-run's account), asked on a terminal
-/// from the logged-in ones.
+/// from the logged-in ones, defaulting to the only one when none matches.
 fn account(owner: &str, wanted: Option<&str>, ask: &ask::Asker) -> Result<String> {
     let logins = gh_logins()?;
     let logins: Vec<&str> = logins.iter().map(String::as_str).collect();
@@ -2699,15 +2699,24 @@ fn account(owner: &str, wanted: Option<&str>, ask: &ask::Asker) -> Result<String
     if wanted.is_none() && !ask.terminal && logged_in(owner).is_none() {
         return Err(unmatched.into());
     }
+    let default = match (logged_in(owner), logins.as_slice()) {
+        (Some(login), _) => Some(*login),
+        (None, [only]) => Some(*only),
+        (None, _) => None,
+    };
     ask.value(
         &format!("gh account (logged in: {found})"),
         explain::GH_ACCOUNT,
         wanted,
-        logged_in(owner).copied(),
-        &unmatched.to_string(),
-        |wanted| match logged_in(wanted) {
-            Some(login) => Ok(login.to_string()),
-            None => bail!("gh has no logged-in account {wanted} (found: {found})"),
+        default,
+        &format!(
+            "{}; type one of those logins at the prompt, or pass --gh-account <login>",
+            unmatched.reason()
+        ),
+        |wanted| match (wanted, logged_in(wanted)) {
+            ("", _) => bail!("type one of the logged-in logins: {found}"),
+            (_, Some(login)) => Ok(login.to_string()),
+            (_, None) => bail!("gh has no logged-in account {wanted} (found: {found})"),
         },
     )
 }

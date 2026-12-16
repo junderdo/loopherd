@@ -2691,6 +2691,46 @@ fn on_a_terminal_an_unmatched_account_is_asked_from_the_logged_in_ones() {
 
 #[cfg(unix)]
 #[test]
+fn on_a_terminal_an_unmatched_account_says_a_login_can_be_typed_and_enter_says_what_to_type() {
+    let fixture = Fixture::new(&["bot", "other"]);
+
+    let out = fixture.init_on_terminal(&[], "\n\n\n\n\n\n\nother\n");
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains(
+            "no logged-in gh account matches the remote owner acme (found: bot, other); \
+             type one of those logins at the prompt, or pass --gh-account <login>"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("type one of the logged-in logins: bot, other"),
+        "{shown}"
+    );
+    assert!(fixture.gh_calls().contains("auth token --user other"));
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_the_one_logged_in_account_is_the_default_when_none_matches_the_owner() {
+    let fixture = Fixture::new(&["snuedev"]);
+
+    let out = fixture.init_on_terminal(&[], "\n");
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("gh account (logged in: snuedev) (snuedev): "),
+        "{shown}"
+    );
+    let herd = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+    assert!(herd.contains("gh auth token --user snuedev)"), "{herd}");
+}
+
+#[cfg(unix)]
+#[test]
 fn on_a_terminal_flags_answer_their_questions() {
     let fixture = Fixture::new(&["acme"]);
 
