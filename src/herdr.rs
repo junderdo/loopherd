@@ -466,12 +466,23 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 /// herdr's longest `agent start --timeout`.
 const MAX_START_TIMEOUT: Duration = Duration::from_millis(300_000);
 
+/// The `herdr` to run: PATH's, else `HERDR_BIN_PATH`, which herdr sets for
+/// the plugin commands its server runs, a server whose PATH may lack herdr.
+pub fn program() -> PathBuf {
+    if crate::on_path("herdr").is_some() {
+        return "herdr".into();
+    }
+    std::env::var_os("HERDR_BIN_PATH")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| "herdr".into(), PathBuf::from)
+}
+
 /// The `herdr` CLI. It talks to whichever session its environment points at.
 pub struct CliHerdr;
 
 impl CliHerdr {
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new("herdr");
+        let mut cmd = Command::new(program());
         cmd.args(args);
         cmd
     }
@@ -1407,6 +1418,7 @@ mod tests {
             .env("PATH", &no_herdr)
             .env("HOME", home.path())
             .env("APPDATA", home.path())
+            .env_remove("HERDR_BIN_PATH")
             .env_remove("HERDR_SOCKET_PATH")
             .env_remove("HERDR_SESSION")
             .env_remove("XDG_CONFIG_HOME")
@@ -1422,6 +1434,15 @@ mod tests {
             false => "None".to_string(),
         };
         assert_eq!(socket.as_deref(), Some(expected.as_str()), "{out:?}");
+    }
+
+    #[test]
+    fn tests_never_inherit_a_panes_herdr_bin_path() {
+        assert_eq!(
+            std::env::var_os("HERDR_BIN_PATH").as_deref(),
+            Some(std::ffi::OsStr::new("")),
+            ".cargo/config.toml must blank HERDR_BIN_PATH for tests"
+        );
     }
 
     #[test]
