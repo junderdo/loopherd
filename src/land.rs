@@ -338,15 +338,24 @@ fn retried<T>(
 /// GitHub through gh, run in the herd's repo with the broker's environment:
 /// a `credentials` lead's narrowed token.
 pub struct GhCli {
-    pub repo: PathBuf,
+    repo: PathBuf,
+    /// Origin's `owner/repo` on github.com, so gh never picks another remote.
+    slug: Option<String>,
 }
 
 impl GhCli {
+    pub fn in_repo(repo: PathBuf) -> GhCli {
+        let slug = crate::github::github_com_origin(&repo).ok().map(|o| o.slug);
+        GhCli { repo, slug }
+    }
+
     fn gh(&self, args: &[&str]) -> Result<String> {
         let mut gh = Command::new("gh");
-        gh.args(args)
-            .current_dir(&self.repo)
-            .env("GH_PROMPT_DISABLED", "1");
+        gh.args(args);
+        if let Some(slug) = &self.slug {
+            gh.args(["-R", slug]);
+        }
+        gh.current_dir(&self.repo).env("GH_PROMPT_DISABLED", "1");
         let shown = format!("gh {}", args.join(" "));
         let output = crate::shell::run_within(&mut gh, GH_TIMEOUT)
             .with_context(|| format!("run {shown}"))?
@@ -366,7 +375,10 @@ impl Github for GhCli {
     }
 
     fn runs_pending(&self, sha: &str) -> Result<bool> {
-        let runs = self.gh(&["run", "list", "--commit", sha, "--json", "status"])?;
+        let args = [
+            "run", "list", "--commit", sha, "--json", "status", "--limit", "100",
+        ];
+        let runs = self.gh(&args)?;
         parse_runs_pending(&runs)
     }
 
@@ -428,7 +440,7 @@ fn check(entry: RollupJson) -> Check {
         ("", "PENDING" | "EXPECTED") => CheckState::Pending,
         ("", state) => CheckState::Failed(state.to_lowercase()),
         ("COMPLETED", _) => match entry.conclusion.as_str() {
-            // A job a docs-only PR skips, as its windows job, passes.
+            // A job skipped by its `if`, say on a docs-only change, passes.
             "SUCCESS" | "SKIPPED" | "NEUTRAL" => CheckState::Passed,
             conclusion => CheckState::Failed(conclusion.to_lowercase()),
         },
@@ -456,16 +468,19 @@ pub struct BrokerHerd<'a> {
     pub ledger: &'a dyn Ledger,
     pub mailboxes: &'a Mailboxes,
     pub lead: &'a str,
+    /// The lead's ledger `created` when the land began: a lead relaunched
+    /// under its name since is another lead, so this land's ended.
+    pub created: &'a str,
     pub herd: &'a str,
 }
 
 impl BrokerHerd<'_> {
-    /// `op`'s answer from the lead's broker. A broker that is running and
-    /// still fails it refused it, which is no reason to ask again.
+    /// `op`'s answer from the lead's broker, or its refusal; any other
+    /// failure, as a stopped, busy or unreachable broker, errs to be retried.
     fn call(&self, op: &Op) -> Result<Result<(String, String, i32), String>> {
         match Client::for_lead(self.paths, self.lead).call(op) {
             Ok(answer) => Ok(Ok(answer)),
-            Err(e) if crate::broker::running(self.paths, self.lead) => Ok(Err(format!("{e:#}"))),
+            Err(e) if format!("{e:#}").contains("refused") => Ok(Err(format!("{e:#}"))),
             Err(e) => Err(e),
         }
     }
@@ -474,7 +489,9 @@ impl BrokerHerd<'_> {
 impl Herd for BrokerHerd<'_> {
     fn retired(&self) -> bool {
         match self.ledger.entries() {
-            Ok(mut entries) => entries.remove(self.lead).is_none_or(|r| r.retired),
+            Ok(mut entries) => {
+                (entries.remove(self.lead)).is_none_or(|r| r.retired || r.created != self.created)
+            }
             // A ledger mid-write reads again on the next poll.
             Err(_) => false,
         }

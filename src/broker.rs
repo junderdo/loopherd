@@ -9121,6 +9121,37 @@ mod tests {
     }
 
     #[test]
+    fn a_land_s_lead_side_retries_an_unreachable_broker_and_ends_with_its_lead() {
+        use crate::land::Herd;
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let ledger = world.ledger();
+        let mailboxes = Mailboxes::in_state(world.paths.state_dir());
+        let created = ledger.entries().unwrap()["lead-h"].created.clone();
+        let lead_side = |created| crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            created,
+            herd: "h",
+        };
+
+        let unreachable = lead_side(&created).gate(&head, "main");
+        let relaunched = lead_side("2020-01-01T00:00:00Z").retired();
+
+        assert!(
+            unreachable.is_err(),
+            "no broker runs, so the gate is asked again"
+        );
+        assert!(!lead_side(&created).retired());
+        assert!(
+            relaunched,
+            "a lead relaunched under its name ends the old land"
+        );
+    }
+
+    #[test]
     fn a_land_gates_through_the_broker_s_gate_lane_and_with_merge_off_asks_the_human() {
         use crate::authority::Gates;
         let (world, _) = gating_world(&["true"]);
@@ -9140,6 +9171,7 @@ mod tests {
             ledger: &ledger,
             mailboxes: &mailboxes,
             lead: "lead-h",
+            created: &ledger.entries().unwrap()["lead-h"].created,
             herd: "h",
         };
 

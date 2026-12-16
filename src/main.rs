@@ -2335,23 +2335,36 @@ fn run_land_wait(
         .and_then(|v| v.parse::<i32>().ok())
         .context("land-wait runs only from a lead's broker, which holds its claim")?;
     let authority = authority?;
-    let _claim = land::adopt_claim(authority.local_paths().state, lead, pr, fd)?;
-    let paths = Paths::of(&authority)?;
-    let herd = sandbox::Lead::kept(&paths, lead)?
-        .with_context(|| format!("{lead} has no launch record, so its land has no herd"))?
-        .herd;
-    let repo = herd::repo(&paths, &herd)?;
+    let started = (|| -> Result<_> {
+        let claim = land::adopt_claim(authority.local_paths().state, lead, pr, fd)?;
+        let paths = Paths::of(&authority)?;
+        let herd = sandbox::Lead::kept(&paths, lead)?
+            .with_context(|| format!("{lead} has no launch record, so its land has no herd"))?
+            .herd;
+        let repo = herd::repo(&paths, &herd)?;
+        let created = (authority.ledger().entries()?.remove(lead))
+            .with_context(|| format!("{lead} has no record in the ledger"))?
+            .created;
+        Ok((claim, paths, herd, repo, created))
+    })();
+    // Its output goes nowhere, and the lead was told it would hear of trouble.
+    let (_claim, paths, herd, repo, created) = started.inspect_err(|e| {
+        let text = format!("PR {pr} at {sha}: land couldn't start: {e:#}; not merged");
+        let entry = report::Entry::new(SystemTime::now(), report::Body::Land { text });
+        let _ = authority.mailboxes().append(&land::mailbox(lead), &entry);
+    })?;
     let mut lead_side = land::BrokerHerd {
         paths: &paths,
         ledger: authority.ledger(),
         mailboxes: authority.mailboxes(),
         lead,
+        created: &created,
         herd: &herd,
     };
     land::land(
         pr,
         sha,
-        &land::GhCli { repo },
+        &land::GhCli::in_repo(repo),
         &mut lead_side,
         &mut watch::RealClock::start(),
     );
