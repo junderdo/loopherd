@@ -1,9 +1,10 @@
 //! Release notes: the publish step's notes arguments, and the template and
 //! shipped notes the version-bump PR writes from.
 
+mod fakes;
+
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
 const NOTES_ARGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/release-notes-args");
@@ -17,7 +18,7 @@ const SECTIONS: [&str; 5] = [
 ];
 
 fn notes_args(cwd: &Path, tag: &str) -> Vec<String> {
-    let out = Command::new("bash")
+    let out = fakes::bash()
         .arg(NOTES_ARGS)
         .arg(tag)
         .current_dir(cwd)
