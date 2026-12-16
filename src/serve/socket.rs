@@ -1,0 +1,239 @@
+//! One log socket: a snapshot or a follow, then writes, per `docs/protocol.md` ("The log socket").
+
+use std::io;
+use std::net::TcpStream;
+use std::time::Duration;
+
+use rustls::{ServerConnection, StreamOwned};
+use serde_json::{Value, json};
+use tungstenite::protocol::frame::coding::CloseCode;
+use tungstenite::protocol::{CloseFrame, Message};
+use tungstenite::{Error, WebSocket};
+
+use crate::herd_log::{Appended, Event, HerdLog, LogError};
+
+pub type Socket = WebSocket<StreamOwned<ServerConnection, TcpStream>>;
+
+/// How long a read waits before the session polls the log for new events.
+const POLL: Duration = Duration::from_millis(20);
+
+pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog) {
+    let _ = socket.get_ref().get_ref().set_read_timeout(Some(POLL));
+    let mut session = Session {
+        socket,
+        herd,
+        log,
+        follow: None,
+        opened: false,
+    };
+    let end = session.run();
+    if let Some(code) = end {
+        let _ = session.socket.close(Some(CloseFrame {
+            code: CloseCode::from(code),
+            reason: "".into(),
+        }));
+    }
+    let _ = session.socket.flush();
+}
+
+/// Where the session stops: `Some(code)` closes the socket with that code, `None` just drops it.
+type End = Option<u16>;
+
+/// `None` keeps the session going; `Some(end)` stops it.
+type Flow = Option<End>;
+
+struct Session<'a> {
+    socket: Socket,
+    herd: &'a str,
+    log: &'a dyn HerdLog,
+    /// The cursor the client has been sent through, once it has taken a snapshot or follow.
+    follow: Option<u64>,
+    opened: bool,
+}
+
+impl Session<'_> {
+    fn run(&mut self) -> End {
+        loop {
+            match self.socket.read() {
+                Ok(Message::Text(text)) => {
+                    if let Some(end) = self.message(text.as_str()) {
+                        return end;
+                    }
+                }
+                Ok(Message::Binary(_)) => {
+                    if let Some(end) = self.bad_message("send JSON text frames") {
+                        return end;
+                    }
+                }
+                Ok(Message::Close(_)) | Err(Error::ConnectionClosed | Error::AlreadyClosed) => {
+                    return None;
+                }
+                Ok(_) => {}
+                Err(Error::Io(e)) if is_timeout(&e) => {}
+                Err(_) => return None,
+            }
+            if let Some(end) = self.poll() {
+                return end;
+            }
+        }
+    }
+
+    fn message(&mut self, text: &str) -> Flow {
+        let Ok(message) = serde_json::from_str::<Value>(text) else {
+            return self.bad_message("a message is one JSON object");
+        };
+        match (message["type"].as_str(), self.opened) {
+            (Some("write"), _) => self.write(&message),
+            (Some("snapshot"), false) => self.snapshot(),
+            (Some("follow"), false) => self.follow(&message),
+            (Some("snapshot" | "follow"), true) => {
+                self.bad_message("a socket takes one snapshot or follow")
+            }
+            _ => self.bad_message("unknown message type"),
+        }
+    }
+
+    fn write(&mut self, message: &Value) -> Flow {
+        let (Some(write_id), Some(body)) = (message["write_id"].as_str(), message.get("body"))
+        else {
+            return self.bad_message("a write has a write_id and a body");
+        };
+        if write_id.starts_with("authority:") {
+            let frame = error_frame(
+                "bad_write_id",
+                "write IDs starting authority: belong to the authority",
+                Some(write_id),
+            );
+            return self.reply(&frame);
+        }
+        match self.log.append(self.herd, write_id, body.clone()) {
+            Ok(outcome) => {
+                let (seq, duplicate) = match outcome {
+                    Appended::New(seq) => (seq, false),
+                    Appended::Duplicate(seq) => (seq, true),
+                };
+                let ack = json!({"type": "ack", "write_id": write_id, "seq": seq, "duplicate": duplicate});
+                self.reply(&ack)
+            }
+            Err(error) => self.refuse(&error, Some(write_id)),
+        }
+    }
+
+    fn snapshot(&mut self) -> Flow {
+        self.opened = true;
+        match self.log.snapshot(self.herd) {
+            Ok(snapshot) => {
+                let frame =
+                    json!({"type": "snapshot", "cursor": snapshot.cursor, "state": snapshot.state});
+                self.follow = Some(snapshot.cursor);
+                self.reply(&frame)
+            }
+            Err(error) => self.refuse(&error, None),
+        }
+    }
+
+    fn follow(&mut self, message: &Value) -> Flow {
+        let Some(cursor) = message["cursor"].as_u64() else {
+            return self.bad_message("a follow has a cursor");
+        };
+        self.opened = true;
+        match self.log.read_after(self.herd, cursor) {
+            Ok(events) => {
+                let Some(last) = self.send_events(cursor, &events) else {
+                    return Some(None);
+                };
+                self.follow = Some(last);
+                self.reply(&json!({"type": "caught_up", "cursor": last}))
+            }
+            Err(error) => self.refuse(&error, None),
+        }
+    }
+
+    /// Sends each event and returns the last one's `seq`, or `cursor` if there were none; `None` if the socket is gone.
+    fn send_events(&mut self, cursor: u64, events: &[Event]) -> Option<u64> {
+        let mut last = cursor;
+        for event in events {
+            let frame = json!({"type": "event", "seq": event.seq, "write_id": event.write_id, "body": event.body});
+            if !self.send(&frame) {
+                return None;
+            }
+            last = event.seq;
+        }
+        Some(last)
+    }
+
+    fn poll(&mut self) -> Flow {
+        let sent = self.follow?;
+        match self.log.read_after(self.herd, sent) {
+            Ok(events) if events.is_empty() => None,
+            Ok(events) => match self.send_events(sent, &events) {
+                Some(last) => {
+                    self.follow = Some(last);
+                    None
+                }
+                None => Some(None),
+            },
+            Err(error) => self.refuse(&error, None),
+        }
+    }
+
+    fn bad_message(&mut self, message: &str) -> Flow {
+        self.reply(&error_frame("bad_message", message, None))
+    }
+
+    fn refuse(&mut self, error: &LogError, write_id: Option<&str>) -> Flow {
+        let mut frame = error_frame(error.code(), &error.to_string(), write_id);
+        match error {
+            LogError::CursorAhead { cursor, head } => {
+                frame["cursor"] = json!(cursor);
+                frame["head"] = json!(head);
+            }
+            LogError::CursorCompacted { cursor, compacted } => {
+                frame["cursor"] = json!(cursor);
+                frame["compacted"] = json!(compacted);
+            }
+            _ => {}
+        }
+        if !self.send(&frame) {
+            return Some(None);
+        }
+        close_code(error.code()).map(Some)
+    }
+
+    fn reply(&mut self, frame: &Value) -> Flow {
+        match self.send(frame) {
+            true => None,
+            false => Some(None),
+        }
+    }
+
+    fn send(&mut self, frame: &Value) -> bool {
+        self.socket.send(Message::text(frame.to_string())).is_ok()
+    }
+}
+
+fn error_frame(code: &str, message: &str, write_id: Option<&str>) -> Value {
+    let mut frame = json!({"type": "error", "code": code, "message": message});
+    if let Some(write_id) = write_id {
+        frame["write_id"] = json!(write_id);
+    }
+    frame
+}
+
+/// The close code each error ends the socket with; refusals that keep it open have none.
+fn close_code(code: &str) -> Option<u16> {
+    match code {
+        "unknown_herd" => Some(4404),
+        "cursor_ahead" => Some(4409),
+        "cursor_compacted" => Some(4410),
+        "internal" => Some(1011),
+        _ => None,
+    }
+}
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}

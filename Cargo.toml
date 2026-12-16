@@ -5,17 +5,24 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
+base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"] }
 dunce = "1.0.5"
+getrandom = "0.4.4"
+httparse = "1.10.1"
 humantime = "2.4.0"
 interprocess = "2.4.11"
 ratatui = "0.30.2"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.11.3"
 similar = "3.2.1"
 tempfile = "3.27.0"
 toml = "1.1.8"
 toml_edit = "0.25.19"
+tungstenite = "0.30.0"
 unicode-width = "0.2.3"
 
 [target.'cfg(unix)'.dependencies]
