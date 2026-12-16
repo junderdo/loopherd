@@ -4597,6 +4597,7 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
+    use crate::report::FileMailboxes;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
