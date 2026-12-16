@@ -2021,8 +2021,9 @@ mod windows_dir {
         NtCreateFile,
     };
     use windows_sys::Win32::Foundation::{
-        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, OBJ_CASE_INSENSITIVE,
-        RtlNtStatusToDosError, UNICODE_STRING,
+        ERROR_DELETE_PENDING, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_DELETE_PENDING,
+        UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -2155,7 +2156,7 @@ mod windows_dir {
     }
 
     /// The access [`remove_at`] opens an entry with.
-    pub const REMOVING: FILE_ACCESS_RIGHTS = DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    pub const REMOVING: FILE_ACCESS_RIGHTS = DELETE | FILE_READ_ATTRIBUTES;
 
     /// Removes entry `name` of `dir` by handle; a folder that isn't empty stays.
     pub fn remove_at(dir: &File, name: &str) -> io::Result<()> {
@@ -2208,10 +2209,25 @@ mod windows_dir {
                 FileAttributes: writable,
                 ..Default::default()
             };
-            // SAFETY: `basic` is the struct this class takes, sized to match, and `entry` is open.
+            // Asked for only here: unlike DELETE, the folder's rights can't grant it.
+            // SAFETY: `entry` keeps its handle open for the call.
+            let writing = unsafe {
+                ReOpenFile(
+                    entry.as_raw_handle(),
+                    FILE_WRITE_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                )
+            };
+            if writing == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: ReOpenFile just returned this handle, owned by nothing else.
+            let writing = unsafe { File::from_raw_handle(writing) };
+            // SAFETY: `basic` is the struct this class takes, sized to match, and `writing` is open.
             if unsafe {
                 SetFileInformationByHandle(
-                    entry.as_raw_handle(),
+                    writing.as_raw_handle(),
                     FileBasicInfo,
                     (&raw const basic).cast(),
                     std::mem::size_of_val(&basic) as u32,
