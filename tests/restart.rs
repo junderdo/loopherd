@@ -1,8 +1,7 @@
 //! `loopherd restart --self` through the binary.
 
-#![cfg(unix)]
-
 mod brokers;
+mod fakes;
 
 use brokers::{Broker, held};
 use std::fs::{self, File};
@@ -58,6 +57,7 @@ fn start_broker(state: &Path) -> Broker {
 }
 
 /// Whether process `pid` has `path` open.
+#[cfg(unix)]
 fn has_open(pid: u32, path: &Path) -> bool {
     fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
@@ -86,7 +86,9 @@ fn self_restart_returns_at_once_and_leaves_a_detached_waiter_holding_the_claim()
     );
     assert!(waiter_holds_its_claim(state.path()));
     // The broker lives on, so only the waiter may keep the claim open.
+    #[cfg(unix)]
     let claim = state.path().join("loopherd/restarts/lh-1.waiter.lock");
+    #[cfg(unix)]
     assert!(!has_open(broker.pid(), &claim.canonicalize().unwrap()));
 
     let again = run(state.path(), &["restart", "--self"]);
@@ -95,13 +97,15 @@ fn self_restart_returns_at_once_and_leaves_a_detached_waiter_holding_the_claim()
         "loopherd restart: lh-1 already has a restart waiting for its stop"
     );
 
-    // As if another restart consumed the handoff: the waiter exits and lets go.
+    // As if another restart consumed the handoff: the waiter exits and lets
+    // go, which it couldn't while the broker still held the claim.
     fs::remove_file(state.path().join("loopherd/handoffs/lh-1/handoff.md")).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while waiter_holds_its_claim(state.path()) {
         assert!(Instant::now() < deadline, "the waiter never exited");
         std::thread::sleep(Duration::from_millis(100));
     }
+    drop(broker);
 }
 
 #[test]
@@ -127,14 +131,7 @@ fn restart_wait_refuses_without_the_claim_self_restart_hands_it() {
 /// with no `self_restart` key, so the switch is on by default.
 fn write_shepherd(state: &Path) {
     let me = std::process::id();
-    let stat = fs::read_to_string(format!("/proc/{me}/stat")).unwrap();
-    let start = stat
-        .rsplit(") ")
-        .next()
-        .unwrap()
-        .split(' ')
-        .nth(19)
-        .unwrap();
+    let start = fakes::own_start();
     fs::create_dir_all(state.join("loopherd/handoffs/lh-1")).unwrap();
     fs::create_dir_all(state.join("loopherd/handoffs/shepherd")).unwrap();
     fs::write(
@@ -303,7 +300,11 @@ fn a_lead_whose_claude_pid_places_it_as_the_shepherd_is_not_armed_as_the_shepher
     write_shepherd(state.path());
     write_member(state.path());
     let settings = state.path().join("config/sandbox/lh-1.json");
+    // By full path: the shell runs with loopherd's empty PATH.
+    #[cfg(unix)]
     let mut shell = Command::new("/bin/sh");
+    #[cfg(windows)]
+    let mut shell = fakes::sh();
     // The trailing exit keeps sh from exec'ing loopherd in its own place.
     shell
         .arg("-c")
