@@ -3279,7 +3279,7 @@ mod tests {
     fn a_clone_tagging_a_commit_only_origin_holds_is_removed() {
         let root = tempfile::tempdir().unwrap();
         let repo = single_branch_repo(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
         commit_file(&wt, "f", "one\n");
         push_head(&wt, "feat/y");
         git_in(&wt, &["tag", "v1"]);
@@ -3294,7 +3294,7 @@ mod tests {
     fn a_clone_tagging_a_blob_is_kept() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
         std::fs::write(wt.join("secret"), "unique\n").unwrap();
         let blob = git(&wt, &["hash-object", "-w", "secret"]).unwrap();
         std::fs::remove_file(wt.join("secret")).unwrap();
@@ -3312,7 +3312,7 @@ mod tests {
     fn a_clone_on_a_pushed_unmerged_branch_the_main_checkout_lacks_says_it_isnt_merged() {
         let root = tempfile::tempdir().unwrap();
         let repo = single_branch_repo(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
         commit_file(&wt, "f", "one\n");
         push_head(&wt, "feat/x");
 
@@ -3326,7 +3326,7 @@ mod tests {
     fn a_clone_tagging_a_commit_the_main_checkout_holds_only_unreachably_is_kept() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/x").unwrap();
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
         git_in(&wt, &["checkout", "--quiet", "--detach"]);
         commit(&wt, "tagged");
         git_in(&wt, &["tag", "v1"]);
