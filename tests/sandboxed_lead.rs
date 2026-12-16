@@ -30,6 +30,7 @@ fn read_only_state(state: &Path) {
 }
 
 /// No herdr on PATH, so a command that got past its refusal fails on herdr instead.
+#[cfg(unix)]
 fn run(state: &Path, args: &[&str]) -> Output {
     without_console()
         .args(args)
@@ -369,10 +370,14 @@ fn a_lead_s_pane_with_no_recorded_process_says_to_run_it_from_another_pane() {
 }
 
 /// A state dir whose ledger can't be checked for writing: its lock is a directory.
+#[cfg(unix)]
 fn unknowable_state(state: &Path) {
     fs::create_dir_all(state.join("loopherd/ledger.lock")).unwrap();
 }
 
+// Windows opens a directory for writing as Access denied, not EISDIR, so the
+// fixture reads as unwritable there rather than unknown.
+#[cfg(unix)]
 #[test]
 fn commands_that_never_touch_the_ledger_run_when_its_writability_is_unknown() {
     let state = tempfile::tempdir().unwrap();
