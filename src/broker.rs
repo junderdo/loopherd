@@ -2846,8 +2846,9 @@ fn spawn_detached(command: &mut std::process::Command) -> std::io::Result<std::p
     command.spawn()
 }
 
-/// Starts `command` without a console, in a process group of its own, and out
-/// of this process's job where the job lets it break away.
+/// Starts `command` on a console no window shows, which the console programs
+/// it starts inherit, in a process group of its own, and out of this process's
+/// job where the job lets it break away.
 #[cfg(windows)]
 fn spawn_detached(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
@@ -2858,7 +2859,7 @@ fn spawn_detached(command: &mut std::process::Command) -> std::io::Result<std::p
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
     };
     // An inherited handle stays inheritable, so a piping caller of this process
     // would wait on its output until the broker exits; std re-duplicates stdio per child.
@@ -2871,7 +2872,8 @@ fn spawn_detached(command: &mut std::process::Command) -> std::io::Result<std::p
             }
         }
     }
-    let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    // Without a console, each console program it starts would open a window.
+    let detached = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
     match command
         .creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
@@ -10467,7 +10469,7 @@ mod windows_tests {
     const CONSOLE_CHECK: &str = "LOOPHERD_TEST_STARTED_BY_A_BROKER";
 
     #[test]
-    fn a_detached_start_runs_on_a_console_no_window_shows() {
+    fn a_detached_start_runs_alone_on_a_console_no_window_shows() {
         let mut inner = std::process::Command::new(std::env::current_exe().unwrap());
         inner
             .args([
@@ -10478,10 +10480,16 @@ mod windows_tests {
             .env(CONSOLE_CHECK, "1")
             .stdout(std::process::Stdio::piped());
 
-        let out = spawn_detached(&mut inner)
-            .unwrap()
-            .wait_with_output()
-            .unwrap();
+        let mut child = spawn_detached(&mut inner).unwrap();
+        let given_up = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > given_up {
+                let _ = child.kill();
+                panic!("the child never exited");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = child.wait_with_output().unwrap();
 
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{said}");
@@ -10494,6 +10502,6 @@ mod windows_tests {
         if std::env::var_os(CONSOLE_CHECK).is_none() {
             return;
         }
-        assert!(crate::process::on_a_hidden_console());
+        assert!(crate::process::alone_on_a_hidden_console());
     }
 }
