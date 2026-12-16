@@ -5712,8 +5712,13 @@ mod tests {
         let locking = std::thread::spawn({
             let requests = requests.clone();
             move || {
+                // The rename, not the dotted temp file before it, so the chmod can't fail the write.
                 wait_for("the client never wrote its request", || {
-                    std::fs::read_dir(&requests).unwrap().count() > 0
+                    std::fs::read_dir(&requests).unwrap().any(|entry| {
+                        let name = entry.unwrap().file_name();
+                        let name = name.to_string_lossy();
+                        name.ends_with(".json") && !name.starts_with('.')
+                    })
                 });
                 std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(0o555))
                     .unwrap();
