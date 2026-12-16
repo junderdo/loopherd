@@ -2502,6 +2502,31 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_credentials_lead_on_prefer_is_not_cleared() {
+        let w = World {
+            native_windows: true,
+            ..World::new()
+        };
+        w.handed_off();
+        fs::write(
+            w.paths().herds_dir().join("h.toml"),
+            "repo = \"/src/repo\"\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n\
+             merge_guard = \"credentials\"\n[worker]\nsandbox = \"require\"\n",
+        )
+        .unwrap();
+
+        let (result, _) = w.restart_as(false, true, None, &as_lead);
+
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("GitHub credentials"), "{err}");
+        assert!(
+            err.contains("loopherd herd set h lead.merge_guard '\"hook\"'"),
+            "{err}"
+        );
+        assert!(w.herdr.prompts().is_empty());
+    }
+
+    #[test]
     fn a_lead_on_prefer_keeps_its_recorded_reason_for_running_without_its_sandbox() {
         let w = World::new();
         w.handed_off();

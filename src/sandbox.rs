@@ -2227,8 +2227,8 @@ pub fn check_running(
 }
 
 /// Refuses lead `name` of `herd` on native Windows when `install = true`,
-/// which needs a source install Windows doesn't have, or under `require`,
-/// since Claude Code has a sandbox there only in WSL2.
+/// which needs a source install Windows doesn't have, or under `require` or
+/// `merge_guard = "credentials"`, since Claude Code has a sandbox there only in WSL2.
 pub fn refuse_on_windows(paths: &Paths, name: &str, herd: &str) -> Result<()> {
     if !paths.native_windows {
         return Ok(());
@@ -2245,6 +2245,17 @@ pub fn refuse_on_windows(paths: &Paths, name: &str, herd: &str) -> Result<()> {
              loopherd herd set {herd} lead.sandbox '\"prefer\"' to run it guarded by its tool \
              hook alone"
         );
+    }
+    if herd::merge_guard(paths, herd)? == Some(MergeGuard::Credentials) {
+        let Unavailable { why, .. } = no_windows_sandbox();
+        return Err(credentials_refusal(
+            name,
+            &format!(
+                "{why}, and without its sandbox the lead could read your GitHub credentials; \
+                 run the herd in WSL2, or run loopherd herd set {herd} lead.merge_guard \
+                 '\"hook\"'"
+            ),
+        ));
     }
     Ok(())
 }

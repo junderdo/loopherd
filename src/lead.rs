@@ -3578,6 +3578,25 @@ mod tests {
     }
 
     #[test]
+    fn on_windows_a_credentials_lead_refuses_naming_the_hook_guard() {
+        let setup = Setup::with_lead(&credentials("sandbox = \"prefer\""));
+        origin_on_github(&setup, "git@github.com:me/repo.git");
+        store_credentials(&setup, true, Some("a token"));
+        let herdr = herdr();
+
+        let result = lead_on_windows(&setup, &herdr, &mut MemLedger::default());
+
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("GitHub credentials"), "{err}");
+        assert!(
+            err.contains("loopherd herd set h lead.merge_guard '\"hook\"'"),
+            "{err}"
+        );
+        assert!(herdr.started().is_empty());
+        assert!(!setup.root.join("config/sandbox/lead-h.json").exists());
+    }
+
+    #[test]
     fn on_windows_unix_sockets_are_ignored() {
         let setup =
             Setup::with_lead("prompt = \"go\"\nsandbox = \"prefer\"\nunix_sockets = \"all\"");
