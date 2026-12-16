@@ -1576,8 +1576,8 @@ struct Broker<'a> {
 impl Broker<'_> {
     /// Request `name` as a job for its lane, or `None` once it is answered
     /// here: refused unread, or because the lead is retired. A request whose
-    /// name can't name a reply is only removed; one that can't be opened yet
-    /// is left for a later round.
+    /// name can't name a reply, or that has a reply already, is only removed;
+    /// one that can't be opened yet is left for a later round.
     fn job(
         &self,
         requests: &Arc<Dir>,
@@ -1589,6 +1589,11 @@ impl Broker<'_> {
             requests.remove(name);
             return None;
         };
+        // Answered already, but its removal failed, as a reader without delete sharing makes it on Windows.
+        if replies.join(format!("{id}.json")).exists() {
+            requests.remove(name);
+            return None;
+        }
         let reply = match requests.read_request(name) {
             Ok(None) => return None,
             Ok(Some(_)) if retired() => Reply::Refused(self.retired()),
@@ -5933,6 +5938,38 @@ mod tests {
     fn reply_to(world: &World, id: &str) -> Option<Reply> {
         let text = std::fs::read(replies_dir(&world.paths, "lead-h").join(format!("{id}.json")));
         Some(serde_json::from_slice(&text.ok()?).unwrap())
+    }
+
+    #[test]
+    fn a_reply_already_written_is_not_overwritten_by_a_refusal_once_its_lead_retires() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let replies = replies_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(requests_dir(&world.paths, "lead-h")).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        let done = Reply::Done {
+            out: "told lh-1".into(),
+            err: String::new(),
+            code: 0,
+        };
+        write_reply(&replies, "0-001", &done);
+        hand_over(&world, "0-001", &tell("lh-1", "hi"));
+        world.retire("lead-h");
+
+        let (served, herdr) = world.serve(telling_herdr()).join().unwrap();
+
+        assert_eq!(served.unwrap(), Served::Retired);
+        let reply = reply_to(&world, "0-001");
+        assert!(
+            matches!(&reply, Some(Reply::Done { out, code: 0, .. }) if out == "told lh-1"),
+            "{reply:?}"
+        );
+        assert!(
+            !requests_dir(&world.paths, "lead-h")
+                .join("0-001.json")
+                .exists()
+        );
+        assert!(herdr.prompts().is_empty());
     }
 
     #[test]
