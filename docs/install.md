@@ -235,11 +235,13 @@ reports; q or Esc closes it). A PR no open member owns opens in the
 browser. Clicks reach the plugin only while herdr's `ui.mouse_capture`
 is on; with it off, the terminal handles them.
 
-The plugin runs the `loopherd` on `PATH`, else `~/.local/bin/loopherd`, and
-never installs loopherd or its hooks; without one, its commands fail with a
-pointer to the README's install section. herdr shows no action output on
-screen: read it, errors included, with `herdr plugin log list --plugin
-loopherd`.
+On Linux and macOS the plugin runs the `loopherd` on `PATH`, else
+`~/.local/bin/loopherd`; without one, its commands fail with a pointer to
+the README's install section. On Windows it needs `loopherd` on `PATH`, with
+no fallback and no message: a missing `loopherd.exe` shows only as a spawn
+failure in herdr's plugin log (D281). Either way the plugin never installs
+loopherd or its hooks. herdr shows no action output on screen: read it,
+errors included, with `herdr plugin log list --plugin loopherd`.
 
 ### Startup revive
 

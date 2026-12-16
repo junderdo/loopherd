@@ -1176,16 +1176,148 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn a_process_that_cant_be_opened_or_has_ended_reads_no_command_line() {
+    fn a_process_that_has_ended_reads_no_command_line() {
         let mut child = suspended_child(&["x"]);
         child.kill().unwrap();
         child.wait().unwrap();
 
-        assert_eq!(ProcFs.cmdline(0), None);
         assert_eq!(ProcFs.cmdline(child.id()), None);
-        for (pid, _) in os::listed() {
-            ProcFs.cmdline(pid);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_refuses_access_reads_no_command_line() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, LUID,
+        };
+        use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
+        use windows_sys::Win32::Security::{
+            ACL, ACL_REVISION, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, DuplicateTokenEx,
+            InitializeAcl, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+            PROTECTED_DACL_SECURITY_INFORMATION, RevertToSelf, SE_DEBUG_NAME, SE_PRIVILEGE_REMOVED,
+            SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+            TOKEN_PRIVILEGES, TOKEN_QUERY, TokenImpersonation,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, SetThreadToken,
+        };
+
+        struct Killed(std::process::Child);
+        impl Drop for Killed {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
         }
+        struct Impersonating(HANDLE);
+        impl Drop for Impersonating {
+            fn drop(&mut self) {
+                // SAFETY: undoes this thread's impersonation and closes the token once.
+                unsafe {
+                    RevertToSelf();
+                    CloseHandle(self.0);
+                }
+            }
+        }
+
+        let child = Killed(suspended_child(&["x"]));
+        // An empty DACL grants no one anything; std's own handle keeps full access to kill it.
+        // SAFETY: ACL is plain data, valid all zeroes.
+        let mut empty: ACL = unsafe { std::mem::zeroed() };
+        // SAFETY: `empty` is an ACL-sized buffer for the call to initialize.
+        let ok = unsafe { InitializeAcl(&mut empty, size_of::<ACL>() as u32, ACL_REVISION) };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: the child's handle is open, and `empty` outlives the call.
+        let set = unsafe {
+            SetSecurityInfo(
+                child.0.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &empty,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(set, ERROR_SUCCESS);
+
+        // SeDebugPrivilege opens any process whatever its DACL, and an elevated
+        // runner holds it, so this thread drops it by impersonating a copy without it.
+        let (mut token, mut copy): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let mut debug = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        // SAFETY: each call writes only the out-pointer it is given; handles are closed below.
+        unsafe {
+            assert_ne!(
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_DUPLICATE | TOKEN_QUERY,
+                    &mut token
+                ),
+                0
+            );
+            let duplicated = DuplicateTokenEx(
+                token,
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE | TOKEN_QUERY,
+                std::ptr::null(),
+                SecurityImpersonation,
+                TokenImpersonation,
+                &mut copy,
+            );
+            CloseHandle(token);
+            assert_ne!(duplicated, 0, "{}", std::io::Error::last_os_error());
+            assert_ne!(
+                LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME, &mut debug),
+                0
+            );
+        }
+        let removed = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: debug,
+                Attributes: SE_PRIVILEGE_REMOVED,
+            }],
+        };
+        // SAFETY: `removed` holds the one privilege it counts; `copy` is open.
+        // A token without the privilege succeeds with ERROR_NOT_ALL_ASSIGNED, which is fine.
+        let ok = unsafe {
+            AdjustTokenPrivileges(
+                copy,
+                0,
+                &removed,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: a null thread means this one; `copy` is an impersonation token.
+        let ok = unsafe { SetThreadToken(std::ptr::null(), copy) };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        let impersonating = Impersonating(copy);
+
+        // SAFETY: OpenProcess takes no pointers; a non-null handle is closed at once.
+        let refused = unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                child.0.id(),
+            );
+            if !handle.is_null() {
+                CloseHandle(handle);
+            }
+            handle.is_null().then(std::io::Error::last_os_error)
+        };
+        let read = ProcFs.cmdline(child.0.id());
+        drop(impersonating);
+
+        let refused = refused.expect("the child's empty DACL refuses opening it");
+        assert_eq!(refused.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+        assert_eq!(read, None);
     }
 
     #[test]
