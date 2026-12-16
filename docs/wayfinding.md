@@ -298,6 +298,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D289](decisions/D289.md) | A kept lead record that can't be read never wedges a launch (LH-1051): `lead` and a relaunch overwrite it and owe a broker restart; `revive` treats it as no record, adopting the ledger only under `--name`; doctor says an owed restart failed or never began. |
 | [D290](decisions/D290.md) | Refines D237 and D267. A clone's ref is held elsewhere when a main-checkout ref or an origin branch or tag contains its commit (origin asked only when needed); a clone is removed once each ref is held elsewhere or merged, so a pushed unmerged branch no longer keeps it; a kept clone says "neither the main checkout nor origin holds"; `release --drop-branch` refuses a clone with another ref neither held elsewhere nor in the base, and counts only the member's heads as dropped (LH-1047). |
 | [D291](decisions/D291.md) | Refines D264 and D287. A reused lead clone is moved to the base's head through the borrowed git dir, keeping its untracked files; moving any clone refuses an ignored file where the base tracks one, as it does an untracked one (LH-1054). |
+| [D292](decisions/D292.md) | Refines D223 and D279. An authority may compact a herd's log through a `seq`: numbering, snapshots and write-ID dedupe are unchanged; a `follow` from below it is refused with `cursor_compacted` (close `4410`) carrying `compacted`; compacting below an earlier compaction changes nothing (LH-1120). |
 
 ## Emerging model
 
