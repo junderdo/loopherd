@@ -237,7 +237,7 @@ pub fn land(
             Retried::GaveUp(e) => return wake(herd, format!("no broker took its gate: {e:#}")),
         },
     };
-    match still_ready(pr, sha, github) {
+    match still_ready(pr, sha, &view.base, github, clock) {
         Ok(()) => {}
         Err(Waited::Stopped) => return Ending::Stopped,
         Err(Waited::Woken(why)) => return wake(herd, why),
@@ -270,15 +270,39 @@ enum Waited {
     Woken(String),
 }
 
-/// One re-read after the gate: a check that failed or went pending while it ran blocks the merge.
-fn still_ready(pr: u64, sha: &str, github: &dyn Github) -> Result<(), Waited> {
-    match read(pr, sha, github) {
-        Err(e) => Err(Waited::Woken(format!("GitHub can't be read: {e:#}"))),
-        Ok(Read::Ready(_)) => Ok(()),
-        Ok(Read::Pending) => Err(Waited::Woken(
-            "its checks went pending again while its gate ran".into(),
-        )),
-        Ok(Read::Over(waited)) => Err(waited),
+/// The re-read after the gate: a check that failed or went pending, or a
+/// head or base that moved, while it ran blocks the merge.
+fn still_ready(
+    pr: u64,
+    sha: &str,
+    base: &str,
+    github: &dyn Github,
+    clock: &mut dyn Clock,
+) -> Result<(), Waited> {
+    let mut unread = 0;
+    loop {
+        match read(pr, sha, github) {
+            Err(e) => {
+                unread += 1;
+                if unread >= UNREAD_LIMIT {
+                    return Err(Waited::Woken(format!("GitHub can't be read: {e:#}")));
+                }
+                clock.sleep(POLL);
+            }
+            Ok(Read::Ready(view)) if view.base != base => {
+                return Err(Waited::Woken(format!(
+                    "its base changed from {base} to {} while its gate ran",
+                    view.base
+                )));
+            }
+            Ok(Read::Ready(_)) => return Ok(()),
+            Ok(Read::Pending) => {
+                return Err(Waited::Woken(
+                    "its checks went pending again while its gate ran".into(),
+                ));
+            }
+            Ok(Read::Over(waited)) => return Err(waited),
+        }
     }
 }
 
@@ -640,9 +664,10 @@ mod tests {
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
-    /// GitHub answering each `view` with the next of `views`, then the last again.
+    /// GitHub answering each `view` with the next of `views`, then the last
+    /// again; a `None` fails the read.
     struct FakeGithub {
-        views: RefCell<Vec<View>>,
+        views: RefCell<Vec<Option<View>>>,
         runs: RefCell<Vec<Runs>>,
         merged: RefCell<Vec<(u64, String)>>,
         merge_fails: bool,
@@ -650,6 +675,10 @@ mod tests {
 
     impl FakeGithub {
         fn answering(views: Vec<View>) -> FakeGithub {
+            FakeGithub::reading(views.into_iter().map(Some).collect())
+        }
+
+        fn reading(views: Vec<Option<View>>) -> FakeGithub {
             FakeGithub {
                 views: RefCell::new(views),
                 runs: RefCell::new(vec![Runs::default()]),
@@ -673,7 +702,7 @@ mod tests {
 
     impl Github for FakeGithub {
         fn view(&self, _: u64) -> Result<View> {
-            Ok(next(&self.views))
+            next(&self.views).context("gh pr view: HTTP 502")
         }
 
         fn runs(&self, _: &str) -> Result<Runs> {
@@ -875,6 +904,76 @@ mod tests {
         assert_eq!(ending, Ending::Woke(text.into()));
         assert_eq!(herd.gated.len(), 1, "the gate ran before the re-read");
         assert_eq!(github.merges(), Vec::<(u64, String)>::new());
+    }
+
+    #[test]
+    fn a_pending_check_a_moved_head_or_a_new_base_after_the_gate_wakes_the_lead_unmerged() {
+        let moved = View {
+            head: "fedcba9876543210fedcba9876543210fedcba98".into(),
+            ..green()
+        };
+        let retargeted = View {
+            base: "stack/base".into(),
+            ..green()
+        };
+        let cases = [
+            (
+                windows(CheckState::Pending),
+                "its checks went pending again while its gate ran",
+            ),
+            (
+                moved,
+                "its head moved to fedcba9876543210fedcba9876543210fedcba98",
+            ),
+            (
+                retargeted,
+                "its base changed from main to stack/base while its gate ran",
+            ),
+        ];
+        for (reread, why) in cases {
+            let github = FakeGithub::answering(vec![green(), reread]);
+            let mut herd = FakeHerd::merging();
+
+            let ending = run(&github, &mut herd);
+
+            let text = format!("PR 12 at 0123456789ab: {why}; not merged");
+            assert_eq!(ending, Ending::Woke(text.clone()));
+            assert_eq!(herd.woken, [text]);
+            assert_eq!(herd.gated, [(SHA.to_string(), "main".to_string())]);
+            assert_eq!(github.merges(), Vec::<(u64, String)>::new(), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_re_read_github_keeps_failing_wakes_the_lead_after_retries() {
+        let github = FakeGithub::reading(vec![Some(green()), None]);
+        let mut herd = FakeHerd::merging();
+        let mut clock = FakeClock(Duration::ZERO);
+
+        let ending = land(12, SHA, &github, &mut herd, &mut clock);
+
+        let text = "PR 12 at 0123456789ab: GitHub can't be read: gh pr view: HTTP 502; not merged";
+        assert_eq!(ending, Ending::Woke(text.into()));
+        assert_eq!(herd.woken, [text]);
+        assert_eq!(
+            clock.0,
+            POLL * (UNREAD_LIMIT - 1),
+            "it read {UNREAD_LIMIT} times"
+        );
+        assert_eq!(github.merges(), Vec::<(u64, String)>::new());
+    }
+
+    #[test]
+    fn a_re_read_that_fails_then_reads_green_merges() {
+        let github = FakeGithub::reading(vec![Some(green()), None, None, Some(green())]);
+        let mut herd = FakeHerd::merging();
+        let mut clock = FakeClock(Duration::ZERO);
+
+        let ending = land(12, SHA, &github, &mut herd, &mut clock);
+
+        assert_eq!(ending, Ending::Merged);
+        assert_eq!(clock.0, POLL * 2);
+        assert_eq!(github.merges(), [(12, SHA.to_string())]);
     }
 
     #[test]
