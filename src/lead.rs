@@ -1099,6 +1099,23 @@ mod tests {
             assert!(!has_broker_glob(&by_platform), "{by_platform}");
         }
         assert_eq!(path, setup.root.join("config/sandbox/lead-h.json"));
+        let allow = [
+            "WebFetch(domain:*)".to_string(),
+            "Bash(loopherd watch)".into(),
+            "Bash(loopherd watch *)".into(),
+        ]
+        .into_iter()
+        .chain(
+            crate::sandbox::LEAD_ROUTINE_COMMANDS
+                .iter()
+                .flat_map(|command| {
+                    [
+                        format!("Bash(loopherd {command})"),
+                        format!("Bash(loopherd {command} *)"),
+                    ]
+                }),
+        )
+        .collect::<Vec<_>>();
         assert_eq!(
             settings,
             serde_json::json!({
@@ -1125,11 +1142,7 @@ mod tests {
                 },
                 "permissions": {
                     "denyInsteadOfPrompting": true,
-                    "allow": [
-                        "WebFetch(domain:*)",
-                        "Bash(loopherd watch)",
-                        "Bash(loopherd watch *)",
-                    ],
+                    "allow": allow,
                     "deny": [
                         format!("Edit(/{root}/config/**)"),
                         "Edit(//home/me/.claude/**)",
@@ -1464,7 +1477,6 @@ mod tests {
 
         let (_, settings) = started_settings(&herdr);
         let excluded = settings["sandbox"]["excludedCommands"].as_array().unwrap();
-        let allow = settings["permissions"]["allow"].as_array().unwrap();
         for command in [
             "loopherd restart *",
             "loopherd prompt *",
@@ -1472,10 +1484,84 @@ mod tests {
             "loopherd release *",
         ] {
             assert!(!excluded.contains(&command.into()), "{excluded:?}");
-            assert!(
-                !allow.contains(&format!("Bash({command})").into()),
-                "{allow:?}"
-            );
+        }
+    }
+
+    fn started_allow(herdr: &FakeHerdr) -> Vec<String> {
+        let (_, settings) = started_settings(herdr);
+        serde_json::from_value(settings["permissions"]["allow"].clone()).unwrap()
+    }
+
+    #[test]
+    fn a_leads_settings_allow_its_routine_loopherd_commands_in_both_forms() {
+        let setup = Setup::with_lead(PROMPT);
+        let herdr = herdr();
+
+        lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        let mut expected = vec![
+            "WebFetch(domain:*)".to_string(),
+            "Bash(loopherd watch)".into(),
+            "Bash(loopherd watch *)".into(),
+        ];
+        for command in [
+            "herds", "feed", "add", "tell", "report", "reports", "status", "read", "retire",
+            "revive", "restart", "release", "gate", "handoff", "herd get", "--skill",
+        ] {
+            expected.push(format!("Bash(loopherd {command})"));
+            expected.push(format!("Bash(loopherd {command} *)"));
+        }
+        assert_eq!(started_allow(&herdr), expected);
+    }
+
+    #[test]
+    fn a_leads_settings_leave_the_humans_loopherd_commands_to_the_permission_flow() {
+        let setup = Setup::with_lead(PROMPT);
+        let herdr = herdr();
+
+        lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        let allow = started_allow(&herdr);
+        for command in [
+            "pause",
+            "resume",
+            "herd set",
+            "herd unset",
+            "herd remove",
+            "config",
+            "setup",
+            "lead-defaults",
+            "merge-guard",
+            "install-hook",
+            "update",
+            "init",
+            "spawn",
+            "broker-restart",
+            "lead",
+            "prompt",
+        ] {
+            for rule in [
+                format!("Bash(loopherd {command})"),
+                format!("Bash(loopherd {command} *)"),
+            ] {
+                assert!(!allow.contains(&rule), "{rule} in {allow:?}");
+            }
         }
     }
 
