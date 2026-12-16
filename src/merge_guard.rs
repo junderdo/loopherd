@@ -30,6 +30,10 @@ pub fn setup(paths: &Paths, herd: &str) -> Result<Vec<String>> {
             bail!("herd {herd}'s lead has merge on, so merge_guard doesn't apply")
         }
     }
+    if paths.native_windows {
+        let (why, fix) = crate::sandbox::windows_credentials_refusal(&format!("lead-{herd}"), herd);
+        bail!("{why}; run {fix}");
+    }
     let rebase = herd::lead_switches(paths, herd)?.rebase;
     let slug = crate::github::github_com_origin(&herd::repo(paths, herd)?)?.slug;
     let files = credentials::files(paths, herd);
@@ -244,4 +248,35 @@ fn token_steps(slug: &str, herd: &str, token: &Path) -> String {
          through gh pr view --json or the Actions API.",
         token = token.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_native_windows_setup_refuses_before_making_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::under(dir.path());
+        paths.native_windows = true;
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
+        std::fs::write(
+            paths.herds_dir().join("h.toml"),
+            "repo = \"/r\"\n[template.t]\nparams = []\nprompt = \"go\"\n[lead]\nprompt = \
+             \"go\"\nsandbox = \"prefer\"\nmerge_guard = \"credentials\"\n[worker]\nsandbox = \
+             \"require\"\n",
+        )
+        .unwrap();
+
+        let refusal = setup(&paths, "h").unwrap_err();
+
+        assert_eq!(
+            format!("{refusal:#}"),
+            "lead-h can't start with merge_guard = \"credentials\": Claude Code has no sandbox \
+             on native Windows, and without its sandbox the lead could read your GitHub \
+             credentials; run loopherd herd set h lead.merge_guard '\"hook\"', or run the herd \
+             in WSL2"
+        );
+        assert!(!credentials::files(&paths, "h").key.exists());
+    }
 }

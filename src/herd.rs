@@ -1296,6 +1296,15 @@ pub fn herds(
                         crate::sandbox::windows_install_refusal(&format!("lead-{herd}"), &herd);
                     lines.push(format!("  warning: {why}; run {fix}"));
                 }
+                let credentials = parsed
+                    .lead
+                    .as_ref()
+                    .is_some_and(|lead| lead.guards_by_credentials(paths));
+                if paths.native_windows && credentials {
+                    let (why, fix) =
+                        crate::sandbox::windows_credentials_refusal(&format!("lead-{herd}"), &herd);
+                    lines.push(format!("  warning: {why}; run {fix}"));
+                }
                 lines.extend(reading.warning(&herd).map(|w| format!("  {w}")));
                 valid.push(herd);
             }
@@ -4524,6 +4533,36 @@ args = ["--model", "opus"]
         assert!(report.contains(&marked("own")), "{report}");
         assert!(report.contains(&marked("inherits")), "{report}");
         assert!(!report.contains(&marked("off")), "{report}");
+        assert!(!on_unix.contains("native Windows"), "{on_unix}");
+    }
+
+    #[test]
+    fn herds_on_windows_marks_a_credentials_lead() {
+        let lead = |guard: &str| {
+            format!(
+                "{LEAD_HERD}[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\nmerge_guard = \
+                 \"{guard}\"\n[worker]\nsandbox = \"require\"\n"
+            )
+        };
+        let config = Config::with(&[("creds", &lead("credentials")), ("hooked", &lead("hook"))]);
+        let paths = Paths {
+            native_windows: true,
+            ..config.paths()
+        };
+
+        let (report, _) = herds(&paths, &config.settings()).unwrap();
+        let (on_unix, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        let marked = |herd: &str| {
+            format!(
+                "  warning: lead-{herd} can't start with merge_guard = \"credentials\": Claude \
+                 Code has no sandbox on native Windows, and without its sandbox the lead could \
+                 read your GitHub credentials; run loopherd herd set {herd} lead.merge_guard \
+                 '\"hook\"', or run the herd in WSL2"
+            )
+        };
+        assert!(report.contains(&marked("creds")), "{report}");
+        assert!(!report.contains(&marked("hooked")), "{report}");
         assert!(!on_unix.contains("native Windows"), "{on_unix}");
     }
 
