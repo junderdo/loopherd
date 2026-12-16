@@ -401,7 +401,8 @@ Checked 2026-11-19 against herdr 0.9.5 on the `loopherd-dev` server through
   --no-focus` answers the new pane as `.result.pane.pane_id`. Its shell
   gets the server's environment plus each `--env K=V`, not the caller's: a
   variable set on the calling `herdr` was unset in the new pane, and one
-  passed with `--env` was set.
+  passed with `--env` was set. `tab create --env K=V` does the same for a
+  new tab's shell (checked 2026-12-15 on herdr 0.9.5).
 - **Starting the shepherd.** `agent start shepherd --kind claude --pane
   <new> -- <prompt>` once the new shell is at its prompt. The prompt resumes
   from `handoffs/shepherd.md` when it was written after `shepherd.json`'s

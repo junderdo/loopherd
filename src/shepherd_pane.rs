@@ -700,7 +700,7 @@ mod tests {
     /// shepherd's Claude (pid 4242) there under that shell.
     fn recorded_under_the_pane_shell(state: &Path, herdr: FakeHerdr) -> (FakeHerdr, String) {
         let pane = herdr
-            .create_tab("w1", Path::new("/repo"), "shepherd")
+            .create_tab("w1", Path::new("/repo"), "shepherd", &[])
             .unwrap()
             .pane_id;
         assert_eq!(pane, "w1:p1");
