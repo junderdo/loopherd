@@ -4865,10 +4865,10 @@ mod tests {
     fn a_reused_detached_worker_clone_at_an_open_prs_head_moves_to_origins_default_branch() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_detached_worker_clone(&repo, "pr-review-7").unwrap();
+        let wt = ensure_detached_clone(&repo, "pr-review-7").unwrap();
         detach_at_open_pr(&repo, &wt);
 
-        ensure_detached_worker_clone(&repo, "pr-review-7").unwrap();
+        ensure_detached_clone(&repo, "pr-review-7").unwrap();
 
         assert_eq!(head(&wt), head_of(&repo, "origin/main"));
         assert_eq!(current_branch(&wt), "");
@@ -4878,7 +4878,7 @@ mod tests {
     fn a_detached_clone_at_an_open_prs_head_is_removed() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let wt = ensure_detached_worker_clone(&repo, "pr-review-7").unwrap();
+        let wt = ensure_detached_clone(&repo, "pr-review-7").unwrap();
         detach_at_open_pr(&repo, &wt);
 
         assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
