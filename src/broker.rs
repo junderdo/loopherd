@@ -2004,11 +2004,12 @@ mod windows_dir {
         RtlNtStatusToDosError, UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-        FILE_FULL_DIR_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
+        DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FULL_DIR_INFO, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+        FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
         FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
         SetFileInformationByHandle,
     };
@@ -2128,7 +2129,7 @@ mod windows_dir {
     }
 
     /// The access [`remove_at`] opens an entry with.
-    pub const REMOVING: FILE_ACCESS_RIGHTS = DELETE | FILE_READ_ATTRIBUTES;
+    pub const REMOVING: FILE_ACCESS_RIGHTS = DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
 
     /// Removes entry `name` of `dir` by handle; a folder that isn't empty stays.
     pub fn remove_at(dir: &File, name: &str) -> io::Result<()> {
@@ -2167,6 +2168,33 @@ mod windows_dir {
 
     /// Deletes `entry` the pre-POSIX way: its name stays listed until its last handle closes.
     pub fn mark_deleted(entry: &File) -> io::Result<()> {
+        // This class can't ignore the read-only attribute, so it is cleared first; never
+        // through a hard link, whose attributes are its other names' too.
+        let attributes = entry.metadata()?.file_attributes();
+        if attributes & FILE_ATTRIBUTE_READONLY != 0 && crate::platform::file_id(entry)?.links == 1
+        {
+            let writable = match attributes & !FILE_ATTRIBUTE_READONLY {
+                0 => FILE_ATTRIBUTE_NORMAL,
+                left => left,
+            };
+            // Zero times leave them as they are.
+            let basic = FILE_BASIC_INFO {
+                FileAttributes: writable,
+                ..Default::default()
+            };
+            // SAFETY: `basic` is the struct this class takes, sized to match, and `entry` is open.
+            if unsafe {
+                SetFileInformationByHandle(
+                    entry.as_raw_handle(),
+                    FileBasicInfo,
+                    (&raw const basic).cast(),
+                    std::mem::size_of_val(&basic) as u32,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
         let plain = FILE_DISPOSITION_INFO { DeleteFile: true };
         // SAFETY: `plain` is the struct this class takes, sized to match, and `entry` is open.
         if unsafe {
