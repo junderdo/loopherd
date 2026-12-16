@@ -16,6 +16,17 @@ working across sessions. Three roles:
 - **Member** (worker): an agent spawned from a herd file's template to do one
   task. It finishes with `loopherd report`.
 
+This file is the router; each role's guide is a core you read whole before
+acting in that role:
+
+- **Shepherd**: `loopherd --skill --section shepherd`, which also holds
+  Setting up a project.
+- **Lead**: `loopherd --skill --section lead`.
+- **Groom** (member `groom-<herd>`, grooming a herd's unready tasks):
+  `loopherd --skill --section groom`.
+
+A worker needs none of them; its prompt carries what it needs.
+
 The project you're in supplies the rest: its tracker and commands, how it
 installs loopherd and runs its checks, its GitHub account and merge line.
 Those live in the project's runbook or the lead's prompt file, never here.
@@ -1143,11 +1154,10 @@ A lead is member `lead-<herd>`, started by the shepherd with `loopherd lead
 name, detached at origin's default branch. A kept clone is moved there on
 the next `lead`, keeping its untracked files, unless it holds work not on
 that branch or a file, ignored or not, where that branch now tracks one;
-the error names what is in the way. It runs the Shepherd section's task life for its own herd's
-workers. Its prompt file carries the project's facts.
+the error names what is in the way. It runs the task life below for its
+own herd's workers. Its prompt file carries the project's facts.
 
-**Task life, in brief**, for a lead that read only this section (the
-Shepherd section has the detail):
+**Task life:**
 
 1. **Feed:** `loopherd feed <herd> --dry-run`, then `loopherd feed <herd>`
    if it reads right.
@@ -1158,8 +1168,15 @@ Shepherd section has the detail):
    `herdr agent read`.
 4. **Verify** a `done` member's output with a read-only reviewer subagent
    (a groomer's `done` is relayed instead, see Running low)
-   against the task's acceptance criteria, with a temp `XDG_STATE_HOME` and
-   `LOOPHERD_CONFIG_DIR`, building under `<scratch>/pr<n>/`. Put `PR <n>` in
+   against the task's acceptance criteria. Ask for it by role: the
+   `reviewer` agent type, else `loopherd-reviewer`, else a general-purpose
+   subagent told to stay read-only. Give it no loopherd or mutating herdr
+   commands, and a temp `XDG_STATE_HOME` and `LOOPHERD_CONFIG_DIR`. It
+   builds everything under one directory per PR, `<scratch>/pr<n>/`, where
+   `<scratch>` is your session's own temp directory: its detached
+   worktrees, build target dirs and any copies, so one removal cleans up.
+   For anything that deletes or closes, have it hunt for safety gaps and
+   name the test covering each rule. Put `PR <n>` in
    the subagent's description (`Review PR 630 round 1`): the view ties a
    reviewer to its member by that number. Tell it every
    wait it runs has a timeout, and it stops every background shell it
@@ -1167,7 +1184,8 @@ Shepherd section has the detail):
    findings to `<scratch>/pr<n>/review-<round>.md` and returns one line:
    `pass <head sha>: <m> minor, <k> nit` when nothing is blocking, else
    `fail <head sha>: <b> blocking, <m> minor, <k> nit`, plus the file's
-   path. Read the file only to forward findings, to gather minors and nits,
+   path. Parallel reviews of one PR write `review-<round>-<axis>.md`.
+   Read the file only to forward findings, to gather minors and nits,
    or to write a merge question. Gather minors and nits once, at the first
    of: the PR passes, you write its merge question, the human answers its
    round-limit question with merge as-is, or it merges; when the human
@@ -1224,7 +1242,7 @@ Shepherd section has the detail):
    Then report `--kind handoff`, stop every background shell and Monitor
    you started (your watch among them), run `loopherd restart --self`,
    and end your turn: you restart in this pane once your stop reads
-   finished, with no shepherd needed (see Handoffs).
+   finished, with no shepherd needed.
 
 What differs from the shepherd:
 
@@ -1537,10 +1555,14 @@ What differs from the shepherd:
   re-read the Lead section too (`loopherd --skill --section lead`, not the
   whole skill).
 - **Your own handoff.** Past your limit, your Stop hook asks you for a
-  handoff like any member's (see Handoffs): stop every background shell
+  handoff like any member's: stop every background shell
   and Monitor you started (TaskStop each), your watch among them, write it, report `--kind handoff`, run `loopherd restart
   --self`, and end your turn; you restart in this pane once that turn
-  stops. Restart your workers when they hand off; never with `--force`.
+  stops. Restart a worker when it hands off: wait for its `finished`
+  line, then `loopherd restart <name>`, which refuses unless it reported a
+  handoff since its last start, its last stop since is `finished` with
+  nothing in flight, and herdr shows it idle or done. Never with
+  `--force`; forcing is the human's call.
 - **Getting ready for a revive.** Keep your watch armed and keep working
   until the human quits your Claude: a quit Claude ends its watch and
   frees its lock, and `loopherd revive` has no check that a running shell
@@ -1552,7 +1574,7 @@ What differs from the shepherd:
   plain `note`: the revive's start makes a plain `loopherd restart` refuse
   you anyway, so the report is what the shepherd or human checks in
   `loopherd reports --all <name>` before `loopherd restart <name> --force`,
-  which it runs only as Handoffs allows.
+  which the human runs only when you show no work since the revive.
 - **Your checkout** is detached; refresh it with `git fetch origin && git
   checkout --detach origin/<default branch>` rather than `git pull`, and
   never commit in it.

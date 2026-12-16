@@ -2492,7 +2492,7 @@ mod tests {
         let m = machine(&ALL);
         std::fs::remove_file(skill_link(&m)).unwrap();
         std::fs::create_dir(skill_link(&m)).unwrap();
-        std::fs::write(skill_link(&m).join("SKILL.md"), crate::skill::SKILL).unwrap();
+        std::fs::write(skill_link(&m).join("SKILL.md"), crate::skill::router()).unwrap();
         let warning = skill_warning(&m);
         assert!(warning.contains("isn't a symlink"), "{warning}");
         assert!(warning.contains("loopherd install-hook"), "{warning}");
