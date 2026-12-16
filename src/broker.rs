@@ -8048,6 +8048,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn abandoning_a_request_no_lane_started_answers_it_busy_and_removes_it() {
+        let (requests, replies) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(requests.path().join("1-1-0.json"), "{}").unwrap();
+
+        let requests_dir = Dir::open(requests.path(), &[]).unwrap();
+        abandon(
+            &requests_dir,
+            replies.path(),
+            ["1-1-0.json".to_string()].iter(),
+        );
+
+        let answer: Reply =
+            serde_json::from_slice(&std::fs::read(replies.path().join("1-1-0.json")).unwrap())
+                .unwrap();
+        assert!(
+            matches!(&answer, Reply::Busy(why) if why.contains("it never ran")),
+            "{answer:?}"
+        );
+        assert!(!requests.path().join("1-1-0.json").exists());
+    }
+
     /// Herd `c` on a GitHub repo, whose lead `lead-c` guards merges by
     /// credentials, with its deploy key and `token`, if any.
     fn credentials_herd(world: &World, token: Option<&str>) {
@@ -9394,6 +9416,7 @@ mod tests {
                 head_branch: "feat/x".into(),
                 base: "main".into(),
                 conflicting: false,
+                cross_repository: false,
                 checks: vec![Check {
                     name: "check (windows-2025)".into(),
                     state: CheckState::Passed,
@@ -9401,8 +9424,8 @@ mod tests {
             })
         }
 
-        fn runs_pending(&self, _: &str) -> Result<bool> {
-            Ok(false)
+        fn runs(&self, _: &str) -> Result<crate::land::Runs> {
+            Ok(crate::land::Runs::default())
         }
 
         fn merge(&self, pr: u64, _: &str) -> Result<()> {
@@ -9513,7 +9536,7 @@ mod tests {
     }
 
     #[test]
-    fn a_land_s_gate_a_broker_refuses_or_fails_reads_as_unrun_not_failed() {
+    fn a_land_s_gate_a_broker_refuses_reads_as_unrun_and_one_it_fails_as_interrupted() {
         use crate::land::{Gated, Herd};
         let (world, _) = gating_world(&["true"]);
         let head = push_file(&world, "feat/x", "from-pr");
@@ -9538,15 +9561,15 @@ mod tests {
         let refused = lead_side.gate(&head, "main").unwrap();
         let failed = lead_side.gate(&head, "main").unwrap();
 
-        let unrun = |gated| match gated {
-            Gated::Unrun(why) => why,
-            Gated::Passed | Gated::Failed(_) => panic!("read as a gate that ran"),
-        };
-        assert_eq!(
-            unrun(refused),
-            "lead-h's broker refused gate: lead-h is retired, so its broker takes no new requests"
+        assert!(
+            matches!(&refused, Gated::Unrun(why) if why == "lead-h's broker refused gate: \
+                lead-h is retired, so its broker takes no new requests"),
+            "{refused:?}"
         );
-        assert_eq!(unrun(failed), "fetch origin: Connection refused");
+        assert!(
+            matches!(&failed, Gated::Interrupted(why) if why == "fetch origin: Connection refused"),
+            "{failed:?}"
+        );
         broker.join().unwrap();
     }
 
