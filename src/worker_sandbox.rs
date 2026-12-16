@@ -752,7 +752,7 @@ fn checkout_before_prepare(
         _ => None,
     };
     let fresh = !planned.exists();
-    req.worktree = Some(checkout.ensured(&req.repo).context("worktree")?);
+    req.worktree = Some(checkout.ensured(&req.repo, herdr).context("worktree")?);
     Ok(fresh.then(|| Fresh {
         dir: planned.clone(),
         branch,
