@@ -1,6 +1,7 @@
 //! herdr key bindings for the loopherd plugin's actions, added to and taken
 //! out of the human's herdr `config.toml` as text, so every other byte stays.
 
+use std::ffi::OsString;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -54,16 +55,19 @@ pub struct Outcome<S> {
 }
 
 /// The file herdr reads: `$HERDR_CONFIG_PATH`, else `herdr/config.toml` in
-/// `$XDG_CONFIG_HOME` or `~/.config`.
-pub fn config_path() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("HERDR_CONFIG_PATH") {
-        return Ok(PathBuf::from(path));
+/// `$XDG_CONFIG_HOME`, else in `%APPDATA%` on Windows or `~/.config`
+/// elsewhere. `var` reads the environment; an empty variable counts as unset.
+pub fn config_path(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    let var = |name: &str| var(name).filter(|v| !v.is_empty());
+    if let Some(path) = var("HERDR_CONFIG_PATH") {
+        return Ok(path.into());
     }
-    let dir = match std::env::var_os("XDG_CONFIG_HOME") {
+    let dir = match var("XDG_CONFIG_HOME") {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
+        None if cfg!(windows) => var("APPDATA").context("APPDATA is not set")?.into(),
+        None => PathBuf::from(var("HOME").context("HOME is not set")?).join(".config"),
     };
-    Ok(dir.join("herdr/config.toml"))
+    Ok(dir.join("herdr").join("config.toml"))
 }
 
 /// Binds each of [`BINDINGS`] whose action has no key yet and whose key
@@ -397,4 +401,77 @@ fn line_start(text: &str, at: usize) -> usize {
 
 fn line_end(text: &str, at: usize) -> usize {
     text[at..].find('\n').map_or(text.len(), |i| at + i + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path_with(vars: &[(&str, &str)]) -> Result<PathBuf> {
+        config_path(|name| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| OsString::from(v))
+        })
+    }
+
+    #[test]
+    fn herdr_config_path_wins_and_an_empty_one_counts_as_unset() {
+        let all = [
+            ("HERDR_CONFIG_PATH", "/env/config.toml"),
+            ("XDG_CONFIG_HOME", "/xdg"),
+            ("APPDATA", "/roaming"),
+            ("HOME", "/home/me"),
+        ];
+        assert_eq!(path_with(&all).unwrap(), PathBuf::from("/env/config.toml"));
+        assert_eq!(
+            path_with(&[("HERDR_CONFIG_PATH", ""), ("XDG_CONFIG_HOME", "/xdg")]).unwrap(),
+            PathBuf::from("/xdg/herdr/config.toml")
+        );
+    }
+
+    #[test]
+    fn xdg_config_home_wins_over_the_os_default() {
+        let vars = [
+            ("XDG_CONFIG_HOME", "/xdg"),
+            ("APPDATA", "/roaming"),
+            ("HOME", "/home/me"),
+        ];
+        assert_eq!(
+            path_with(&vars).unwrap(),
+            PathBuf::from("/xdg/herdr/config.toml")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_the_config_sits_in_home_and_its_absence_names_home() {
+        let vars = [
+            ("XDG_CONFIG_HOME", ""),
+            ("APPDATA", "/roaming"),
+            ("HOME", "/home/me"),
+        ];
+        assert_eq!(
+            path_with(&vars).unwrap(),
+            PathBuf::from("/home/me/.config/herdr/config.toml")
+        );
+        let err = path_with(&[("APPDATA", "/roaming"), ("HOME", "")]).unwrap_err();
+        assert_eq!(err.to_string(), "HOME is not set");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_the_config_sits_in_appdata_with_no_home_set() {
+        let vars = [
+            ("XDG_CONFIG_HOME", ""),
+            ("APPDATA", r"C:\Users\me\AppData\Roaming"),
+            ("USERPROFILE", r"C:\Users\me"),
+        ];
+        assert_eq!(
+            path_with(&vars).unwrap(),
+            PathBuf::from(r"C:\Users\me\AppData\Roaming\herdr\config.toml")
+        );
+        let err = path_with(&[("HOME", r"C:\msys\home"), ("APPDATA", "")]).unwrap_err();
+        assert_eq!(err.to_string(), "APPDATA is not set");
+    }
 }

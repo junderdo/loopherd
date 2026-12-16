@@ -3186,6 +3186,7 @@ fn run_doctor(
             herd.as_deref(),
             &CliHerdr,
             &process::ProcFs,
+            &doctor::CliLogins,
         )?;
         if let Ok(setup) = &setup {
             let rules = github::GhCli::default();
@@ -3462,7 +3463,7 @@ fn hint_a_bare_install(err: anyhow::Error) -> anyhow::Error {
 }
 
 fn run_install_herdr_keys(remove: bool) -> Result<i32> {
-    let path = herdr_keys::config_path()?;
+    let path = herdr_keys::config_path(dirs::env)?;
     let now = SystemTime::now();
     let written = if remove {
         let outcome = herdr_keys::remove(&path, now)?;

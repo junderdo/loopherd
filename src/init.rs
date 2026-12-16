@@ -1660,7 +1660,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
 }
 
 /// The gh account `[template.issue]`'s checks run as, from their `--user <login>`.
-fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
+pub(crate) fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
     let herd: toml::Table = paths.definitions.read(herd).ok()?.parse().ok()?;
     let issue = herd.get("template")?.get("issue")?;
     ["done", "merged"]
@@ -2821,7 +2821,7 @@ fn create_labels(
 
 /// The github.com logins gh holds that are usable GitHub names. A gh too old
 /// for `auth status --json` is read from its plain `auth status` lines instead.
-fn gh_logins() -> Result<Vec<String>> {
+pub(crate) fn gh_logins() -> Result<Vec<String>> {
     let args = [
         "auth",
         "status",
