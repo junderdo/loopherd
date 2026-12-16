@@ -7004,9 +7004,9 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
              commits or edits to <path>\" >&2; false)) && `\nand end it, before any `# <reason>`, \
              with ` && git push -q origin HEAD:main`"
         ),
-        "- mark ready: `(cp -p <path> <path>.tmp && awk -v value=' ready-for-agent' '{{".into(),
+        "- mark ready: `(cp -p <path> <path>.tmp && awk -v BINMODE=3 -v value=' ready-for-agent' '{{".into(),
         "<path> > <path>.tmp && mv <path>.tmp <path> || {{ rm -f <path>.tmp; false; }}) && git commit -qm \"Mark <path> ready\" -- <path>`".into(),
-        "- close: `(cp -p <path> <path>.tmp && awk -v value=' closed' -v replace=1 '{{".into(),
+        "- close: `(cp -p <path> <path>.tmp && awk -v BINMODE=3 -v value=' closed' -v replace=1 '{{".into(),
         "<path> > <path>.tmp && mv <path>.tmp <path> || {{ rm -f <path>.tmp; false; }}) && git commit -qm \"Close <path>\" -- <path>  # <reason>`".into(),
         "Never change a Status: line".into(),
     ] {
