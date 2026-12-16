@@ -45,6 +45,9 @@ pub struct Install {
     pub long_paths: Option<bool>,
     /// Where Git Bash is, or why it wasn't found; `None` off Windows, which needs none.
     pub git_bash: Option<Result<PathBuf, crate::shell::NoGitBash>>,
+    /// herdr's desktop app and herdr-core, which a missing herdr CLI is easily
+    /// mistaken for; from [`herdr_lookalikes`].
+    pub herdr_lookalikes: Vec<PathBuf>,
     /// Where `install-hook` puts the skill for these settings; `None` without `HOME`.
     pub skill: Option<crate::skill::Layout>,
     /// The lead whose broker runs this doctor, as an `after_merge` of its feed.
@@ -99,17 +102,17 @@ pub fn checks(
     let mut checks = hook_checks(install);
     checks.extend(skill_check(install));
     checks.push(running_binary(install));
-    let hidden = setup
-        .as_ref()
-        .is_ok_and(|setup| credentials_hidden(&setup.paths));
-    checks.push(claude_login_check(logins, hidden));
+    checks.push(claude_login_check(
+        logins,
+        setup.as_ref().ok().map(|s| &s.paths),
+    ));
     checks.push(sandbox_check(install, setup));
     checks.extend(install.git_bash.as_ref().map(git_bash_check));
     checks.extend(release_check(install, setup));
     if install.long_paths == Some(false) {
         checks.push(long_paths_off());
     }
-    let (herdr_checks, answered, here, retire_from) = herdr_checks(herdr);
+    let (herdr_checks, answered, here, retire_from) = herdr_checks(herdr, install);
     checks.extend(herdr_checks);
     match setup {
         Ok(setup) => {
@@ -537,23 +540,41 @@ impl Logins for CliLogins {
     }
 }
 
-/// Whether a sandbox hides Claude's credentials file from this process,
-/// as a char device (`/dev/null`) or one it can't open.
+/// Whether a sandbox mounts `/dev/null` over `file`, hiding it from this process.
+fn hidden_by_sandbox(file: &Path) -> bool {
+    std::fs::metadata(file).is_ok_and(|meta| crate::platform::is_char_device(&meta))
+}
+
+/// Whether a sandbox hides Claude's credentials file: as `/dev/null`, an
+/// empty file, or one this process can't open.
 fn credentials_hidden(paths: &Paths) -> bool {
     let dir = paths
         .claude_config_dir
         .clone()
         .unwrap_or_else(|| paths.home.join(".claude"));
     let file = dir.join(".credentials.json");
-    match std::fs::metadata(&file) {
-        Ok(meta) => crate::platform::is_char_device(&meta) || std::fs::File::open(&file).is_err(),
-        Err(_) => false,
-    }
+    hidden_by_sandbox(&file)
+        || std::fs::metadata(&file).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+        || (file.exists() && std::fs::File::open(&file).is_err())
 }
 
 /// With the credentials hidden, `claude auth status` reports a logout that
-/// isn't there, so that case only warns.
-fn claude_login_check(logins: &dyn Logins, hidden: bool) -> Check {
+/// isn't there, so that case only warns. Without a Claude config Claude isn't
+/// asked: `claude auth status` would create one, and doctor writes nothing.
+fn claude_login_check(logins: &dyn Logins, paths: Option<&Paths>) -> Check {
+    if let Some(paths) = paths
+        && paths.claude_json.try_exists().is_ok_and(|exists| !exists)
+    {
+        return failure(
+            "claude login",
+            format!(
+                "Claude has never run here: {} doesn't exist",
+                paths.claude_json.display()
+            ),
+            "run `claude`, then `/login`".into(),
+        );
+    }
+    let hidden = paths.is_some_and(credentials_hidden);
     match logins.claude_logged_in() {
         Ok(true) => ok("claude login", "logged in".into()),
         Ok(false) if hidden => warning(
@@ -584,11 +605,15 @@ fn herds_in(paths: &Paths, only: Option<&str>) -> Vec<String> {
 /// A herd's main checkout (its `repo`) that Claude doesn't trust warns.
 fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
     let trust = crate::trust::Trust::of(paths);
+    let hidden = hidden_by_sandbox(&paths.claude_json);
     herds_in(paths, only)
         .into_iter()
         .filter_map(|herd| {
             let repo = crate::herd::checked_repo(paths, &herd).ok()?;
             let name = format!("herd {herd} trust");
+            if hidden {
+                return Some(hidden_check(&name, &paths.claude_json));
+            }
             let shown = repo.display();
             Some(match trust.trusts(&repo) {
                 Ok(true) => ok(&name, shown.to_string()),
@@ -651,6 +676,17 @@ fn github_login_checks(paths: &Paths, only: Option<&str>, logins: &dyn Logins) -
         .collect()
 }
 
+fn hidden_check(name: &str, file: &Path) -> Check {
+    warning(
+        name,
+        format!(
+            "{} is hidden from this sandbox, so this check didn't run",
+            file.display()
+        ),
+        "run loopherd doctor from your own shell".into(),
+    )
+}
+
 /// One warning per clone loopherd trusted that is gone while Claude's
 /// trust in it remains; removes nothing, as the next feed does.
 fn trust_checks(paths: &Paths) -> Vec<Check> {
@@ -667,6 +703,9 @@ fn trust_checks(paths: &Paths) -> Vec<Check> {
                 )
             })
             .collect(),
+        Err(_) if hidden_by_sandbox(&paths.claude_json) => {
+            vec![hidden_check("trusted clones", &paths.claude_json)]
+        }
         Err(e) => vec![warning(
             "trusted clones",
             format!("can't tell whether trust in gone clones remains: {e:#}"),
@@ -1034,15 +1073,8 @@ fn mcp_server_checks(
     }
     let file = crate::sandbox::user_mcp_file(paths);
     // A credentials member's sandbox mounts /dev/null over the file, hiding the tokens it holds.
-    if std::fs::metadata(&file).is_ok_and(|meta| crate::platform::is_char_device(&meta)) {
-        return vec![warning(
-            check,
-            format!(
-                "{} is hidden from this sandbox, so this check didn't run",
-                file.display()
-            ),
-            "run loopherd doctor from your own shell".into(),
-        )];
+    if hidden_by_sandbox(&file) {
+        return vec![hidden_check(check, &file)];
     }
     let configured = match crate::sandbox::user_mcp_servers(paths) {
         Ok(configured) => configured,
@@ -2058,7 +2090,10 @@ const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
 /// The herdr checks, whether its server answered, the socket of a herdr that
 /// is running, answering or not, and the socket `retire` here would compare a
 /// record's against, running or not.
-fn herdr_checks(herdr: &dyn Herdr) -> (Vec<Check>, bool, Option<PathBuf>, Option<PathBuf>) {
+fn herdr_checks(
+    herdr: &dyn Herdr,
+    install: &Install,
+) -> (Vec<Check>, bool, Option<PathBuf>, Option<PathBuf>) {
     match herdr.server(HERDR_TIMEOUT) {
         Ok(Server::Running { socket, version }) => {
             let mut checks = running_checks(socket.clone(), version);
@@ -2066,24 +2101,30 @@ fn herdr_checks(herdr: &dyn Herdr) -> (Vec<Check>, bool, Option<PathBuf>, Option
             (checks, true, socket.clone(), socket)
         }
         Ok(Server::NoAnswer { socket }) => {
-            let check = unreached(Ok(Server::NoAnswer {
-                socket: socket.clone(),
-            }));
+            let check = unreached(
+                Ok(Server::NoAnswer {
+                    socket: socket.clone(),
+                }),
+                install,
+            );
             (vec![check], false, socket.clone(), socket)
         }
         Ok(Server::NotRunning { socket }) => {
-            let check = unreached(Ok(Server::NotRunning {
-                socket: socket.clone(),
-            }));
+            let check = unreached(
+                Ok(Server::NotRunning {
+                    socket: socket.clone(),
+                }),
+                install,
+            );
             (vec![check], false, None, socket)
         }
         Ok(Server::Missing) => (
-            vec![unreached(Ok(Server::Missing))],
+            vec![unreached(Ok(Server::Missing), install)],
             false,
             None,
             herdr.socket(),
         ),
-        not_running => (vec![unreached(not_running)], false, None, None),
+        not_running => (vec![unreached(not_running, install)], false, None, None),
     }
 }
 
@@ -2094,7 +2135,7 @@ fn on(socket: Option<PathBuf>) -> String {
     }
 }
 
-fn unreached(server: Result<Server>) -> Check {
+fn unreached(server: Result<Server>, install: &Install) -> Check {
     match server {
         Ok(Server::Running { .. }) => unreachable!("a running server is reached"),
         Ok(Server::NotRunning { socket }) => {
@@ -2109,9 +2150,85 @@ fn unreached(server: Result<Server>) -> Check {
             );
             failure("herdr", detail, "restart herdr's server".into())
         }
-        Ok(Server::Missing) => failure("herdr", "no herdr on PATH".into(), "install herdr".into()),
+        Ok(Server::Missing) => missing(install),
         Err(e) => failure("herdr", message(&e), "restart herdr's server".into()),
     }
+}
+
+fn missing(install: &Install) -> Check {
+    let at = |kind: &str| -> Vec<String> {
+        (install.herdr_lookalikes.iter())
+            .filter(|path| lookalike_kind(path) == kind)
+            .map(|path| path.display().to_string())
+            .collect()
+    };
+    let found: Vec<String> = [DESKTOP_APP, CORE, MAYBE_CORE]
+        .into_iter()
+        .map(|kind| (kind, at(kind)))
+        .filter(|(_, at)| !at.is_empty())
+        .map(|(what, at)| format!("{what} at {}", at.join(" and ")))
+        .collect();
+    let detail = match found.is_empty() {
+        true => "no herdr on PATH".into(),
+        false => format!(
+            "no herdr on PATH; found {}, not the herdr CLI loopherd needs",
+            found.join(" and ")
+        ),
+    };
+    let install_cli = match install.native_windows {
+        true => {
+            r#"powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex""#
+        }
+        false => "curl -fsSL https://herdr.dev/install.sh | sh",
+    };
+    failure(
+        "herdr",
+        detail,
+        format!("install the herdr CLI: {install_cli}"),
+    )
+}
+
+const DESKTOP_APP: &str = "herdr's desktop app";
+const CORE: &str = "herdr-core";
+// hc is also other tools' name, Holochain's among them.
+const MAYBE_CORE: &str = "an hc that may be herdr-core";
+
+// By text, not file_name, so a Windows path reads the same on any host.
+fn lookalike_kind(path: &Path) -> &'static str {
+    let text = path.to_string_lossy();
+    let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
+    match name.strip_suffix(".exe").unwrap_or(name) {
+        "herdr-app" => DESKTOP_APP,
+        "hc" => MAYBE_CORE,
+        _ => CORE,
+    }
+}
+
+/// herdr's desktop app and herdr-core on `path`, and, on Windows, the app
+/// where its installer puts it under `local_app_data`.
+pub fn herdr_lookalikes(
+    path: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&Path>,
+    windows: bool,
+) -> Vec<PathBuf> {
+    let suffix = if windows { ".exe" } else { "" };
+    let dirs = path.into_iter().flat_map(std::env::split_paths);
+    let on_path = dirs.filter(|dir| dir.is_absolute()).flat_map(|dir| {
+        ["herdr-core", "herdr-app", "hc"].map(|name| dir.join(format!("{name}{suffix}")))
+    });
+    let installed = (local_app_data.filter(|_| windows)).map(|local| {
+        local
+            .join("Programs")
+            .join("herdr-app")
+            .join("herdr-app.exe")
+    });
+    let mut found: Vec<PathBuf> = Vec::new();
+    for candidate in on_path.chain(installed).filter(|p| p.is_file()) {
+        if !found.iter().any(|seen| same_file(seen, &candidate)) {
+            found.push(candidate);
+        }
+    }
+    found
 }
 
 fn running_checks(socket: Option<PathBuf>, version: Option<String>) -> Vec<Check> {
@@ -2545,6 +2662,7 @@ mod tests {
             link: dir.path().join("skills"),
         };
         crate::skill::install(&skill).unwrap();
+        std::fs::write(dir.path().join(".claude.json"), "{}").unwrap();
         let setup = Setup {
             paths: Paths {
                 home: dir.path().to_path_buf(),
@@ -2568,6 +2686,7 @@ mod tests {
                 native_windows: false,
                 long_paths: None,
                 git_bash: None,
+                herdr_lookalikes: vec![],
                 skill: Some(skill.clone()),
                 in_broker_of: None,
                 broker_move_grace: Duration::ZERO,
@@ -3506,12 +3625,152 @@ mod tests {
         );
     }
 
+    fn missing_herdr_failure(native_windows: bool, lookalikes: &[&str]) -> String {
+        let mut m = machine(&ALL);
+        m.install.native_windows = native_windows;
+        m.install.herdr_lookalikes = lookalikes.iter().map(PathBuf::from).collect();
+        let mut herdr = herdr();
+        herdr.server = Some(Server::Missing);
+        let (out, code) = run(&m, &herdr);
+        assert_eq!(code, 1, "{out}");
+        let line = out.lines().find(|l| l.starts_with("failure herdr:"));
+        line.unwrap_or_else(|| panic!("{out}")).to_string()
+    }
+
+    const WINDOWS_CLI: &str = r#"install the herdr CLI: powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex""#;
+    const UNIX_CLI: &str = "install the herdr CLI: curl -fsSL https://herdr.dev/install.sh | sh";
+
     #[test]
-    fn a_missing_herdr_or_one_without_a_version_fails_saying_which() {
+    fn a_missing_herdr_with_nothing_herdr_like_found_gives_the_cli_install_command() {
         assert_eq!(
-            herdr_failure(Server::Missing),
-            "failure herdr: no herdr on PATH; fix: install herdr"
+            missing_herdr_failure(true, &[]),
+            format!("failure herdr: no herdr on PATH; fix: {WINDOWS_CLI}")
         );
+        assert_eq!(
+            missing_herdr_failure(false, &[]),
+            format!("failure herdr: no herdr on PATH; fix: {UNIX_CLI}")
+        );
+    }
+
+    #[test]
+    fn a_missing_herdr_beside_herdrs_desktop_app_says_the_app_is_not_the_cli() {
+        let app = r"C:\Users\h\AppData\Local\Programs\herdr-app\herdr-app.exe";
+        assert_eq!(
+            missing_herdr_failure(true, &[app]),
+            format!(
+                "failure herdr: no herdr on PATH; found herdr's desktop app at {app}, \
+                 not the herdr CLI loopherd needs; fix: {WINDOWS_CLI}"
+            )
+        );
+        assert_eq!(
+            missing_herdr_failure(false, &["/usr/local/bin/herdr-app"]),
+            format!(
+                "failure herdr: no herdr on PATH; found herdr's desktop app at \
+                 /usr/local/bin/herdr-app, not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_missing_herdr_beside_herdr_core_says_core_is_not_the_cli() {
+        let core = r"C:\Users\h\.local\bin\herdr-core.exe";
+        let hc = r"C:\Users\h\.local\bin\hc.exe";
+        assert_eq!(
+            missing_herdr_failure(true, &[core, hc]),
+            format!(
+                "failure herdr: no herdr on PATH; found herdr-core at {core} and \
+                 an hc that may be herdr-core at {hc}, \
+                 not the herdr CLI loopherd needs; fix: {WINDOWS_CLI}"
+            )
+        );
+        assert_eq!(
+            missing_herdr_failure(false, &["/opt/bin/hc"]),
+            format!(
+                "failure herdr: no herdr on PATH; found an hc that may be herdr-core at \
+                 /opt/bin/hc, not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_missing_herdr_beside_both_names_each() {
+        assert_eq!(
+            missing_herdr_failure(false, &["/opt/bin/herdr-core", "/opt/bin/herdr-app"]),
+            format!(
+                "failure herdr: no herdr on PATH; found herdr's desktop app at \
+                 /opt/bin/herdr-app and herdr-core at /opt/bin/herdr-core, \
+                 not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
+            )
+        );
+    }
+
+    fn touch(path: &Path) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn herdr_lookalikes_on_windows_are_found_on_path_and_under_local_app_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let core = touch(&bin.join("herdr-core.exe"));
+        touch(&bin.join("herdr-core"));
+        let local = dir.path().join("local");
+        let app = touch(&local.join("Programs/herdr-app/herdr-app.exe"));
+        let path = std::env::join_paths([&bin, &dir.path().join("empty")]).unwrap();
+        assert_eq!(
+            herdr_lookalikes(Some(&path), Some(&local), true),
+            vec![core.clone(), app.clone()]
+        );
+        let app_on_path =
+            std::env::join_paths([&bin, &app.parent().unwrap().to_path_buf()]).unwrap();
+        assert_eq!(
+            herdr_lookalikes(Some(&app_on_path), Some(&local), true),
+            vec![core, app],
+            "the app found twice is named once"
+        );
+    }
+
+    #[test]
+    fn herdr_lookalikes_off_windows_are_found_on_path_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let hc = touch(&bin.join("hc"));
+        let app = touch(&bin.join("herdr-app"));
+        touch(&bin.join("herdr-core.exe"));
+        let local = dir.path().join("local");
+        touch(&local.join("Programs/herdr-app/herdr-app.exe"));
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&bin, &linked).unwrap();
+        let path = std::env::join_paths([&bin, &linked]).unwrap();
+        assert_eq!(
+            herdr_lookalikes(Some(&path), Some(&local), false),
+            vec![app, hc],
+            "a dir on PATH twice under another name is searched once"
+        );
+    }
+
+    #[test]
+    fn herdr_lookalikes_name_herdr_core_over_its_hc_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let core = touch(&bin.join("herdr-core"));
+        std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
+        let path = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(herdr_lookalikes(Some(&path), None, false), vec![core]);
+    }
+
+    #[test]
+    fn herdr_lookalikes_finds_nothing_without_path_or_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        assert!(herdr_lookalikes(Some(&path), Some(dir.path()), true).is_empty());
+        assert!(herdr_lookalikes(None, None, false).is_empty());
+    }
+
+    #[test]
+    fn a_herdr_without_a_version_fails_saying_so() {
         let socket = Some(PathBuf::from("/run/s.sock"));
         assert_eq!(
             herdr_failure(Server::Running {
@@ -5966,6 +6225,42 @@ mod tests {
     }
 
     #[test]
+    fn credentials_hidden_as_an_empty_file_warns_instead_of_failing_a_logged_in_claude() {
+        let mut m = machine(&ALL);
+        m.logins.claude = false;
+        let file = m.paths().home.join("empty");
+        std::fs::write(&file, "").unwrap();
+        hide_claude_credentials(&m, file.to_str().unwrap());
+        assert!(problems(&m, &herdr()).contains(
+            &"warning claude login: Claude's sign-in is hidden from this sandbox, so this check \
+               didn't run; fix: run loopherd doctor from your own shell"
+                .to_string()
+        ));
+    }
+
+    #[test]
+    fn without_a_claude_config_the_login_check_fails_without_asking_claude() {
+        let m = machine(&ALL);
+        let file = m.paths().claude_json.clone();
+        std::fs::remove_file(&file).unwrap();
+        let checks = checks(&m.install, &m.setup, None, &herdr(), &m.procs, &m.logins).unwrap();
+        let claude = checks.iter().find(|c| c.name == "claude login").unwrap();
+        assert_eq!(
+            (claude.status, claude.detail.as_str(), claude.fix.as_deref()),
+            (
+                Status::Failure,
+                format!(
+                    "Claude has never run here: {} doesn't exist",
+                    file.display()
+                )
+                .as_str(),
+                Some("run `claude`, then `/login`"),
+            )
+        );
+        assert!(!file.exists());
+    }
+
+    #[test]
     fn claude_not_logged_in_fails_naming_claude_then_login() {
         let mut m = machine(&ALL);
         m.logins.claude = false;
@@ -6033,6 +6328,36 @@ mod tests {
     }
 
     #[test]
+    fn a_herd_checkout_under_a_trusted_parent_is_ok() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        let parent = std::fs::canonicalize(repo.parent().unwrap()).unwrap();
+        let config = json!({"projects": {
+            parent.to_str().unwrap(): {"hasTrustDialogAccepted": true},
+            std::fs::canonicalize(&repo).unwrap().to_str().unwrap(): {"hasTrustDialogAccepted": false},
+        }});
+        std::fs::write(&m.paths().claude_json, config.to_string()).unwrap();
+        let checks = m.checks(None, &herdr()).unwrap();
+        let trust = checks.iter().find(|c| c.name == "herd h trust").unwrap();
+        assert_eq!(trust.status, Status::Ok, "{}", trust.detail);
+    }
+
+    #[test]
+    fn a_trusted_home_folder_doesnt_trust_a_checkout_under_it() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        let home = std::fs::canonicalize(&m.paths().home).unwrap();
+        let config = json!({"projects": {
+            home.to_str().unwrap(): {"hasTrustDialogAccepted": true},
+            std::fs::canonicalize(&repo).unwrap().to_str().unwrap(): {"hasTrustDialogAccepted": false},
+        }});
+        std::fs::write(&m.paths().claude_json, config.to_string()).unwrap();
+        let checks = m.checks(None, &herdr()).unwrap();
+        let trust = checks.iter().find(|c| c.name == "herd h trust").unwrap();
+        assert_eq!(trust.status, Status::Warning, "{}", trust.detail);
+    }
+
+    #[test]
     fn a_herd_argument_narrows_the_trust_checks_to_that_herd() {
         let m = machine(&ALL);
         let one = m.herd("one");
@@ -6062,14 +6387,44 @@ mod tests {
             ),
         );
         let file = m.paths().home.join(".claude.json");
+        std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink("/dev/null", &file).unwrap();
 
-        let expected = format!(
-            "warning herd h mcp_servers: {} is hidden from this sandbox, so this check \
-             didn't run; fix: run loopherd doctor from your own shell",
-            file.display()
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                format!(
+                    "warning herd h trust: {} is hidden from this sandbox, so this check didn't \
+                     run; fix: run loopherd doctor from your own shell",
+                    file.display()
+                ),
+                format!(
+                    "warning herd h mcp_servers: {} is hidden from this sandbox, so this check \
+                     didn't run; fix: run loopherd doctor from your own shell",
+                    file.display()
+                ),
+            ]
         );
-        assert!(problems(&m, &herdr()).contains(&expected));
+    }
+
+    #[test]
+    fn trust_in_gone_clones_hidden_by_a_credentials_sandbox_warns_that_the_check_didnt_run() {
+        let m = machine(&ALL);
+        std::fs::create_dir_all(m.state()).unwrap();
+        let gone = m.dir.path().join("gone-clone");
+        std::fs::write(
+            m.state().join("trusted.json"),
+            json!([gone.to_str().unwrap()]).to_string(),
+        )
+        .unwrap();
+        let file = m.paths().claude_json.clone();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+        assert!(problems(&m, &herdr()).contains(&format!(
+            "warning trusted clones: {} is hidden from this sandbox, so this check didn't run; \
+             fix: run loopherd doctor from your own shell",
+            file.display()
+        )));
     }
 
     #[test]

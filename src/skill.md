@@ -746,7 +746,14 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   shows each command's exit status and task count, never the tasks.
   A herd with migrations `loopherd herd upgrade` would offer, declined
   ones left out, gets one `info` line naming them, never a failure.
-  `<herd>` limits the herd, repo, state and tracker checks to that herd.
+  Claude not logged in fails, as does a machine with no `.claude.json`
+  (doctor doesn't ask `claude auth status` there, which would create one);
+  a sandbox hiding Claude's credentials warns instead. A herd with a
+  github.com repo whose account (or, naming none, any account) has no gh
+  login fails; gh gets 20s. A herd checkout Claude doesn't trust, itself
+  or through a trusted parent folder, warns, naming `claude` there once.
+  `<herd>` limits the herd, repo, state, gh, trust and tracker checks to
+  that herd.
   It prints only problems and info lines, each with its fix, then `doctor: <n> ok, <n>
   warnings, <n> failures`; `--verbose` lists every check, `--json` gives
   them as data, `--settings <file>` checks another settings file. Exits 0

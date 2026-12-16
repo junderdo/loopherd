@@ -62,6 +62,9 @@ fn sandbox_with(status: &str) -> Sandbox {
         "#!/bin/sh\ncase \"$*\" in\n'auth status') echo '{\"loggedIn\": true}' ;;\n\
          *) echo '2.1.319 (Claude Code)' ;;\nesac\n",
     );
+    // Claude has run here, under the CLAUDE_CONFIG_DIR doctor is given.
+    fs::create_dir_all(dir.path().join("claude")).unwrap();
+    fs::write(dir.path().join("claude/.claude.json"), "{}").unwrap();
     // Where an npm-installed Claude Code looks for its seccomp filter, refusing as it would.
     let arch = if cfg!(target_arch = "aarch64") {
         "arm64"
