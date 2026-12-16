@@ -10463,4 +10463,37 @@ mod windows_tests {
 
         assert!(status.success());
     }
+
+    const CONSOLE_CHECK: &str = "LOOPHERD_TEST_STARTED_BY_A_BROKER";
+
+    #[test]
+    fn a_detached_start_runs_on_a_console_no_window_shows() {
+        let mut inner = std::process::Command::new(std::env::current_exe().unwrap());
+        inner
+            .args([
+                "--exact",
+                "broker::windows_tests::console_of_a_detached_start",
+                "--nocapture",
+            ])
+            .env(CONSOLE_CHECK, "1")
+            .stdout(std::process::Stdio::piped());
+
+        let out = spawn_detached(&mut inner)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+    }
+
+    /// Run by the test above; elsewhere it has nothing to check.
+    #[test]
+    fn console_of_a_detached_start() {
+        if std::env::var_os(CONSOLE_CHECK).is_none() {
+            return;
+        }
+        assert!(crate::process::on_a_hidden_console());
+    }
 }
