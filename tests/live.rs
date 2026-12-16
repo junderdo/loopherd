@@ -3594,6 +3594,9 @@ fn view_opens_beside_the_recorded_shepherd(with_shell: bool, layout: Option<&str
 
     let (pid, env) = server.view();
     assert_eq!(var(&env, "LOOPHERD_VIEW_NOTE"), None);
+    // The view starts before the action has swapped and resized it; the action
+    // is done once its loopherd exits, leaving the view's alone.
+    server.wait_for_loopherds(1);
     match layout {
         None => {
             let panes = panes_across(&server);
@@ -3609,7 +3612,6 @@ fn view_opens_beside_the_recorded_shepherd(with_shell: bool, layout: Option<&str
             assert!(view_w < shepherd_w, "{panes:?}");
         }
         Some(_) => {
-            // The view starts before the action has swapped and resized it.
             let stacked = |layout: &Value| {
                 let panes = layout["result"]["layout"]["panes"].as_array()?;
                 let rect =
@@ -3623,14 +3625,7 @@ fn view_opens_beside_the_recorded_shepherd(with_shell: bool, layout: Option<&str
                     && view["height"].as_u64() < shepherd["height"].as_u64())
                 .then_some(())
             };
-            let mut layout = server.json(&["pane", "layout"]);
-            for _ in 0..50 {
-                if stacked(&layout).is_some() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                layout = server.json(&["pane", "layout"]);
-            }
+            let layout = server.json(&["pane", "layout"]);
             assert!(
                 stacked(&layout).is_some(),
                 "view not above a taller shepherd: {layout}"

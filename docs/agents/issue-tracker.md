@@ -157,6 +157,22 @@ scripts/trello create Backlog "Spawn a herd member from a template" \
   --label impl:feat --label ready-for-agent --desc-file card.md
 ```
 
+## GitHub issues
+
+Issues reported on GitHub (`junderdo/loopherd`) reach the board only as
+cards the shepherd mirrors from them after triage (D302); nobody works an
+issue directly. A mirrored card's title ends `(GitHub #<n>)`, and its
+description starts with:
+
+```text
+github: <issue URL> (reported by <login>)
+```
+
+Its last acceptance criterion is "The PR body says `Fixes #<n>`, so its
+merge closes the GitHub issue." Put that line in the PR body as written.
+Otherwise the card is worked like any other; questions go on the card, not
+the issue, which only the shepherd comments on.
+
 ## Setup
 
 `scripts/trello` reads `TRELLO_API_KEY` and `TRELLO_TOKEN` from the
