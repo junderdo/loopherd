@@ -3510,10 +3510,12 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
         Some(_) => Some(trust::Trust::of(&Paths::of(authority)?)),
         None => None,
     };
+    let mailboxes = authority.mailboxes().shared();
     let ledger = authority.ledger_mut();
     let spawned = spawn(
         &CliHerdr,
         ledger,
+        &*mailboxes,
         &req,
         inherited.as_deref(),
         trust.as_ref(),

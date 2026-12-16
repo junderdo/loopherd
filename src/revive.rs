@@ -220,7 +220,7 @@ pub fn revive(
                                 .into(),
                         );
                     }
-                    match ledger.started(&record.name, SystemTime::now(), true) {
+                    match ledger.started(&*req.mailboxes, &record.name, SystemTime::now(), true) {
                         Ok(uncleared) => warnings.extend(uncleared),
                         Err(e) => warnings.push(format!("no start entry in its mailbox: {e:#}")),
                     }
@@ -2529,7 +2529,12 @@ mod tests {
         fs::remove_file(reports.join(".awaiting-w1:p7.lock")).unwrap();
         fs::create_dir(reports.join(".awaiting-w1:p7.lock")).unwrap();
 
-        let out = revive(&herdr(), &herdr_server(), &mut ledger, &request(), &|s| {
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(&reports)),
+            ..request()
+        };
+
+        let out = revive(&herdr(), &herdr_server(), &mut ledger, &req, &|s| {
             s.to_string()
         })
         .unwrap()
@@ -5081,8 +5086,14 @@ mod tests {
         ) -> Result<crate::ledger::RemovedHerd> {
             self.0.remove_herd(herd, before)
         }
-        fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            self.0.started(name, at, resumed)
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            name: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.0.started(mailboxes, name, at, resumed)
         }
     }
 
@@ -5460,8 +5471,14 @@ mod tests {
         ) -> Result<crate::ledger::RemovedHerd> {
             self.current.remove_herd(herd, before)
         }
-        fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            self.current.started(name, at, resumed)
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            name: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.current.started(mailboxes, name, at, resumed)
         }
     }
 

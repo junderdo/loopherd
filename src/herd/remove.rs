@@ -1685,11 +1685,12 @@ mod tests {
         }
         fn started(
             &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
             name: &str,
             at: std::time::SystemTime,
             resumed: bool,
         ) -> Result<Option<String>> {
-            self.inner.started(name, at, resumed)
+            self.inner.started(mailboxes, name, at, resumed)
         }
     }
 }

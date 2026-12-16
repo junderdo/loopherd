@@ -1815,6 +1815,7 @@ fn validate(template: &TemplateFile) -> Result<()> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, UNIX_EPOCH};
@@ -2366,6 +2367,7 @@ args = ["--model", "opus"]
         crate::spawn::spawn(
             &spawned,
             &mut MemLedger::default(),
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &spawn_req,
             Some("w1"),
             Some(&crate::trust::Trust::of(&config.paths())),

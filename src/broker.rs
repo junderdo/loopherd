@@ -5944,8 +5944,14 @@ mod tests {
         ) -> Result<crate::ledger::RemovedHerd> {
             self.file.remove_herd(herd, before)
         }
-        fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            self.file.started(name, at, resumed)
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            name: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.file.started(mailboxes, name, at, resumed)
         }
     }
 
@@ -7631,8 +7637,14 @@ mod tests {
         ) -> Result<crate::ledger::RemovedHerd> {
             self.0.remove_herd(herd, before)
         }
-        fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            self.0.started(name, at, resumed)
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            name: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.0.started(mailboxes, name, at, resumed)
         }
     }
 

@@ -622,6 +622,7 @@ pub fn spawn(
             let spawned = crate::spawn::spawn(
                 herdr,
                 ledger,
+                mailboxes,
                 req,
                 inherited_workspace,
                 Some(&Trust::of(paths)),
@@ -648,6 +649,7 @@ pub fn spawn(
     let spawned = match crate::spawn::spawn(
         herdr,
         ledger,
+        mailboxes,
         &req,
         inherited_workspace,
         Some(&Trust::of(paths)),

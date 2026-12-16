@@ -80,6 +80,7 @@ pub fn lead(
     let spawned = match spawn(
         herdr,
         ledger,
+        mailboxes,
         &spawn_req,
         inherited_workspace,
         Some(&Trust::of(paths)),
@@ -658,11 +659,12 @@ mod tests {
 
         fn started(
             &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
             name: &str,
             at: std::time::SystemTime,
             resumed: bool,
         ) -> Result<Option<String>> {
-            self.ledger.started(name, at, resumed)
+            self.ledger.started(mailboxes, name, at, resumed)
         }
     }
 

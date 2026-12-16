@@ -6076,11 +6076,12 @@ mod tests {
         }
         fn started(
             &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
             name: &str,
             at: std::time::SystemTime,
             resumed: bool,
         ) -> Result<Option<String>> {
-            self.0.borrow_mut().started(name, at, resumed)
+            self.0.borrow_mut().started(mailboxes, name, at, resumed)
         }
     }
 

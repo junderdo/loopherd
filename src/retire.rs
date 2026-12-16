@@ -1195,6 +1195,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -1236,6 +1237,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -1307,6 +1309,7 @@ mod tests {
         spawn(
             herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -2024,6 +2027,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -2075,6 +2079,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -2118,6 +2123,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -2260,6 +2266,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -2411,6 +2418,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),

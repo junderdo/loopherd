@@ -668,7 +668,13 @@ mod tests {
         ) -> Result<RemovedHerd> {
             unreachable!()
         }
-        fn started(&mut self, _: &str, _: SystemTime, _: bool) -> Result<Option<String>> {
+        fn started(
+            &mut self,
+            _: &dyn crate::report::Mailboxes,
+            _: &str,
+            _: SystemTime,
+            _: bool,
+        ) -> Result<Option<String>> {
             unreachable!()
         }
     }

@@ -920,11 +920,12 @@ mod tests {
             }
             fn started(
                 &mut self,
+                mailboxes: &dyn crate::report::Mailboxes,
                 n: &str,
                 at: SystemTime,
                 resumed: bool,
             ) -> anyhow::Result<Option<String>> {
-                self.1.started(n, at, resumed)
+                self.1.started(mailboxes, n, at, resumed)
             }
         }
         let mut l = Raced(in_session(Some("stub")), in_session(Some("fresh")));

@@ -239,7 +239,7 @@ pub fn restart(
         .err()
         .map(|e| format!("its ledger entry wasn't updated with its pane: {e:#}"));
     let uncleared = ledger
-        .started(name, now, false)
+        .started(req.mailboxes, name, now, false)
         .unwrap_or_else(|e| Some(format!("no start entry in its mailbox: {e:#}")));
     herdr.prompt(name, &resume_prompt(lead, &read))?;
     let unread = match shell {
@@ -782,9 +782,15 @@ mod tests {
         ) -> anyhow::Result<crate::ledger::RemovedHerd> {
             unreachable!()
         }
-        fn started(&mut self, n: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            self.ledger.started(n, at, resumed)?;
-            FileLedger::new(self.state.join("ledger.json")).started(n, at, resumed)
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            n: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.ledger.started(mailboxes, n, at, resumed)?;
+            FileLedger::new(self.state.join("ledger.json")).started(mailboxes, n, at, resumed)
         }
     }
 
