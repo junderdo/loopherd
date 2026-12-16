@@ -3186,6 +3186,7 @@ fn run_doctor(
             herd.as_deref(),
             &CliHerdr,
             &process::ProcFs,
+            &doctor::CliLogins,
         )?;
         if let Ok(setup) = &setup {
             let rules = github::GhCli::default();
