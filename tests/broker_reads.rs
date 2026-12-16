@@ -23,17 +23,18 @@ struct World {
 impl World {
     /// lead-k leads herd k from w1:p1 with lh-1 in w1:p2; lh-9 works in herd g.
     fn new() -> World {
-        World::with_herdr_on(Started::Path, None)
+        World::with_herdr_on(Started::Path, None, |_| {})
     }
 
     /// As [`World::new`], with the broker leashed to `pid`, not this test.
     fn leashed_to(pid: u32) -> World {
-        World::with_herdr_on(Started::Path, Some(pid))
+        World::with_herdr_on(Started::Path, Some(pid), |_| {})
     }
 
     /// As [`World::new`], with the stub herdr's dir on the broker's PATH where
-    /// `on` says, and the broker leashed to `leash` if given.
-    fn with_herdr_on(on: Started, leash: Option<u32>) -> World {
+    /// `on` says, the broker leashed to `leash` if given, and `before` run on
+    /// the state dir before the broker starts.
+    fn with_herdr_on(on: Started, leash: Option<u32>, before: impl FnOnce(&Path)) -> World {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state/loopherd");
         fs::create_dir_all(&state).unwrap();
@@ -82,6 +83,7 @@ impl World {
             loopherd.env(LEASH_ENV, pid.to_string());
         }
         let config = root.path().join("config");
+        before(&state);
         let broker = match on {
             Started::Path => {
                 set_env(&mut loopherd, root.path(), Some(&bin));
@@ -177,7 +179,7 @@ fn a_leads_read_goes_through_its_broker_for_its_own_herds_workers_alone() {
 
 #[test]
 fn a_leads_broker_runs_herdr_from_its_recorded_path_not_the_one_it_started_with() {
-    let world = World::with_herdr_on(Started::RecordedPath, None);
+    let world = World::with_herdr_on(Started::RecordedPath, None, |_| {});
 
     let read = world.run(Some("w1:p1"), &["read", "lh-1"]);
 
@@ -355,6 +357,54 @@ fn a_broker_exits_once_the_process_it_is_leashed_to_is_killed() {
 }
 
 /// A process that runs until killed and starts nothing that could outlive it.
+#[cfg(windows)]
+#[test]
+fn a_request_held_open_without_delete_sharing_is_answered_once_and_removed_once_let_go() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let mut held = None;
+    let world = World::with_herdr_on(Started::Path, None, |state| {
+        let requests = state.join("broker/lead-k/requests");
+        fs::create_dir_all(&requests).unwrap();
+        let mut request = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(requests.join("0-001.json"))
+            .unwrap();
+        std::io::Write::write_all(
+            &mut request,
+            br#"{"op":{"read":{"name":"lh-1","lines":5}}}"#,
+        )
+        .unwrap();
+        held = Some((request, requests.join("0-001.json")));
+    });
+    let (request, path) = held.unwrap();
+    let reply = world
+        .root
+        .path()
+        .join("config/broker/lead-k/replies/0-001.json");
+    wait_for("the broker never answered", || reply.exists());
+
+    std::thread::sleep(Duration::from_secs(1));
+    let reads_while_held = world.calls().matches("agent read").count();
+    drop(request);
+    wait_for("the broker never removed the request", || !path.exists());
+
+    assert_eq!(reads_while_held, 1);
+    assert_eq!(world.calls().matches("agent read").count(), 1);
+}
+
+/// Polls until `done` holds, failing with `what` after ten seconds.
+#[cfg(windows)]
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let given_up = std::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < given_up, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[cfg(unix)]
 fn idle_process() -> std::process::Child {
     Command::new("sleep")

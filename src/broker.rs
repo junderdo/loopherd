@@ -1269,25 +1269,27 @@ pub fn serve<A: Authority + Clone + Send>(
                 record.failed(failed);
             }
             // Reopened each round: the lead can replace any folder on the way.
+            let mut listed = vec![];
             if let Ok(requests) = Dir::open(paths.state.as_path(), &["broker", lead, "requests"]) {
                 let requests = Arc::new(requests);
                 // Read per request, after listing: a retire or relaunch just before it was written decides it.
                 // A failed reread keeps the round's read rather than undo a retirement it saw.
                 let retired = || unleashed || retirement(ledger, lead).unwrap_or(stopping);
-                for name in requests.names() {
-                    if in_flight.contains_key(&name) {
+                listed = requests.names();
+                for name in &listed {
+                    if in_flight.contains_key(name) {
                         continue;
                     }
-                    let Some(job) = broker.job(&requests, &name, &replies, &retired) else {
+                    let Some(job) = broker.job(&requests, name, &replies, &retired) else {
                         continue;
                     };
                     let lane = job.op.lane();
                     if in_flight.values().filter(|&&l| l == lane).count() > LANE_WAITING {
                         write_reply(&replies, &job.id, &Reply::Busy(lane.busy()));
-                        requests.remove(&name);
+                        requests.remove(name);
                         continue;
                     }
-                    in_flight.insert(name, lane);
+                    in_flight.insert(name.clone(), lane);
                     let _ = senders[lane as usize].send(job);
                 }
             }
@@ -1296,7 +1298,7 @@ pub fn serve<A: Authority + Clone + Send>(
             if read.is_ok() {
                 notes.sweep(round, &in_flight);
             }
-            prune(&replies, &in_flight);
+            prune(&replies, &in_flight, &listed);
             std::thread::sleep(poll);
         }
     })
@@ -1574,7 +1576,7 @@ struct Broker<'a> {
 impl Broker<'_> {
     /// Request `name` as a job for its lane, or `None` once it is answered
     /// here: refused unread, or because the lead is retired. A request whose
-    /// name can't name a reply is only removed.
+    /// name can't name a reply, or that has a reply already, is only removed.
     fn job(
         &self,
         requests: &Arc<Dir>,
@@ -1586,6 +1588,11 @@ impl Broker<'_> {
             requests.remove(name);
             return None;
         };
+        // Answered already, but its removal failed, as a reader without delete sharing makes it on Windows.
+        if replies.join(format!("{id}.json")).exists() {
+            requests.remove(name);
+            return None;
+        }
         let reply = match requests.read_request(name) {
             Ok(_) if retired() => Reply::Refused(self.retired()),
             Ok(op) => {
@@ -3475,8 +3482,8 @@ fn take_lock_at(path: &Path) -> Result<Option<Lock>> {
 }
 
 /// Removes replies, start marks and held notes past [`REPLY_KEPT`], but not the mark
-/// of a request still in flight.
-fn prune(replies: &Path, in_flight: &HashMap<String, Lane>) {
+/// of a request still in flight, nor the reply of one still `listed`, which keeps it from running again.
+fn prune(replies: &Path, in_flight: &HashMap<String, Lane>, listed: &[String]) {
     let Ok(entries) = std::fs::read_dir(replies) else {
         return;
     };
@@ -3492,7 +3499,8 @@ fn prune(replies: &Path, in_flight: &HashMap<String, Lane>) {
             .ok()
             .and_then(|at| SystemTime::now().duration_since(at).ok())
             .is_some_and(|age| age > REPLY_KEPT);
-        if old && !running {
+        let answers_listed = listed.iter().any(|name| entry.file_name() == name.as_str());
+        if old && !running && !answers_listed {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -6296,6 +6304,52 @@ mod tests {
         let (served, herdr) = serving.join().unwrap();
         assert_eq!(served.unwrap(), Served::Retired);
         assert_eq!(herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn a_request_answered_but_not_removed_is_not_run_again_and_is_removed_later() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let requests = requests_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(&requests).unwrap();
+        hand_over(&world, "0-001", &tell("lh-1", "hi"));
+        let mode = |mode| {
+            std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o555);
+        let serving = world.serve_on(telling_herdr(), POLL, world.ledger());
+
+        let answer = answer_to(&world, "0-001");
+        std::thread::sleep(POLL * 20);
+        mode(0o755);
+        wait_for("the broker never removed the request", || {
+            !requests.join("0-001.json").exists()
+        });
+
+        assert!(matches!(&answer, Reply::Done { code: 0, .. }), "{answer:?}");
+        world.retire("lead-h");
+        let (served, herdr) = serving.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert_eq!(herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn an_old_reply_is_kept_while_its_request_is_still_listed() {
+        let replies = tempfile::tempdir().unwrap();
+        let long_ago = SystemTime::now() - REPLY_KEPT * 2;
+        for name in ["0-001.json", "0-002.json"] {
+            let reply = std::fs::File::create(replies.path().join(name)).unwrap();
+            reply.set_modified(long_ago).unwrap();
+        }
+
+        prune(replies.path(), &HashMap::new(), &["0-001.json".into()]);
+
+        assert!(replies.path().join("0-001.json").exists());
+        assert!(!replies.path().join("0-002.json").exists());
     }
 
     /// Polls until `done` holds, failing with `what` after a bound generous for a loaded host.
