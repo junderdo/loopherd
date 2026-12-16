@@ -3454,6 +3454,27 @@ mod tests {
     }
 
     #[test]
+    fn a_second_default_herd_on_the_repo_is_an_error() {
+        let setup = Setup::new("echo 1", 1);
+        let herds = setup.config.path().join("herds");
+        let prs = fs::read_to_string(herds.join("prs.toml")).unwrap();
+        fs::write(herds.join("prs.toml"), format!("default = true\n{prs}")).unwrap();
+        let repo = setup.repo.path().display().to_string();
+        fs::write(
+            herds.join("cards.toml"),
+            format!("default = true\nrepo = {repo:?}\n"),
+        )
+        .unwrap();
+
+        let err = setup
+            .feed(&herdr(), &mut MemLedger::default(), false)
+            .unwrap_err();
+
+        let message = format!("default: herd cards also sets default = true for repo {repo}");
+        assert!(format!("{err:#}").ends_with(&message), "{err:#}");
+    }
+
+    #[test]
     fn a_routed_queues_claimable_names_each_tasks_member_whatever_its_template() {
         let setup = Setup::routed("printf 'research 1\\nnope 2\\ncard 2\\ncard 3\\n'", 2);
         let paths = setup.paths();

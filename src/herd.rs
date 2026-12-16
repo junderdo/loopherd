@@ -32,6 +32,9 @@ pub use upgrade::{
 #[serde(deny_unknown_fields)]
 struct HerdFile {
     repo: String,
+    /// Whether unlabeled cards on `repo` go to this herd (D280).
+    #[serde(default)]
+    default: bool,
     workspace: Option<String>,
     #[serde(default)]
     args: Vec<String>,
@@ -465,7 +468,7 @@ pub fn add(
     let attended = member_of.is_some_and(|m| m.attended.is_some());
     let max = match member_of.is_some_and(|m| m.no_slot) {
         true => None,
-        false => load(&*paths.definitions, &req.herd)
+        false => load(paths, &req.herd)
             .context("herd")?
             .queue
             .map(|q| q.max as usize),
@@ -601,14 +604,14 @@ pub struct Queue {
 }
 
 pub fn queue(paths: &Paths, herd: &str) -> Result<Queue> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     queue_in(&file, paths, herd)?.with_context(|| format!("herd: {herd} has no [queue]"))
 }
 
 /// What a lead's watch checks in `herd`: its members' checks, and its
 /// queue if it has one.
 pub fn lead_checks(paths: &Paths, herd: &str) -> Result<(MemberChecks, Option<Queue>)> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     let checks = MemberChecks {
         repo: expand_home(&file.repo, &paths.home),
         done: checks_of(&file, "done", |t| t.done.as_deref())?,
@@ -753,7 +756,7 @@ impl MemberCheck {
 
 /// The spawn request for `req`, from the named herd file alone.
 pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
-    let herd = load(&*paths.definitions, &req.herd).context("herd")?;
+    let herd = load(paths, &req.herd).context("herd")?;
     let template = herd.template.get(&req.template).with_context(|| {
         let known: Vec<&str> = herd.template.keys().map(String::as_str).collect();
         format!(
@@ -929,7 +932,7 @@ pub struct LeadConfig {
 pub const LEAD_KEYS: [&str; 5] = ["name", "herd", "worktree", "switches", "review_rounds"];
 
 pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -955,10 +958,10 @@ pub fn context_limit(
     model: Option<&str>,
 ) -> Result<crate::context::SessionLimit> {
     let own = match (&member.herd, &member.template) {
-        (Some(herd), _) if member.is_lead() => load(&*paths.definitions, herd)?
-            .lead
-            .and_then(|lead| lead.context_limit),
-        (Some(herd), Some(template)) => load(&*paths.definitions, herd)?
+        (Some(herd), _) if member.is_lead() => {
+            load(paths, herd)?.lead.and_then(|lead| lead.context_limit)
+        }
+        (Some(herd), Some(template)) => load(paths, herd)?
             .template
             .get(template)
             .and_then(|t| t.context_limit),
@@ -974,7 +977,7 @@ pub fn config_file(paths: &Paths) -> PathBuf {
 /// Whether `herd`'s file defines `template`.
 /// Whether a herd's template is attended; `None` when the herd has no such template.
 pub fn template_attended(paths: &Paths, herd: &str, template: &str) -> Result<Option<bool>> {
-    Ok(load(&*paths.definitions, herd)?
+    Ok(load(paths, herd)?
         .template
         .get(template)
         .map(|t| t.attended))
@@ -995,7 +998,7 @@ fn load_unchecked(paths: &Paths, herd: &str) -> Result<HerdFile> {
 
 /// A herd's lead's switches and sandbox mode, without reading its prompt.
 pub fn lead_sandbox(paths: &Paths, herd: &str) -> Result<(Switches, SandboxMode)> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -1005,7 +1008,7 @@ pub fn lead_sandbox(paths: &Paths, herd: &str) -> Result<(Switches, SandboxMode)
 /// The args a herd's lead starts with before the command line's: `[lead].args`,
 /// else the herd's `args`, which `true` marks as also its workers'.
 pub fn lead_args(paths: &Paths, herd: &str) -> Result<(Vec<String>, bool)> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -1017,7 +1020,7 @@ pub fn lead_args(paths: &Paths, herd: &str) -> Result<(Vec<String>, bool)> {
 
 /// The MCP servers a herd's `[lead]` names, which its lead alone gets.
 pub fn lead_mcp_servers(paths: &Paths, herd: &str) -> Result<Vec<String>> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -1026,7 +1029,7 @@ pub fn lead_mcp_servers(paths: &Paths, herd: &str) -> Result<Vec<String>> {
 
 /// The Unix sockets a herd's `[lead]` opens to its lead; `None` is none.
 pub fn lead_unix_sockets(paths: &Paths, herd: &str) -> Result<Option<UnixSockets>> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -1035,7 +1038,7 @@ pub fn lead_unix_sockets(paths: &Paths, herd: &str) -> Result<Option<UnixSockets
 
 /// The commands a herd's `[lead]` gates a merge with; empty when it sets none.
 pub fn lead_gate(paths: &Paths, herd: &str) -> Result<Vec<String>> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
@@ -1052,7 +1055,7 @@ pub struct Worker {
 
 /// A herd's `[worker]`; off with no Unix sockets when the herd has none.
 pub fn worker(paths: &Paths, herd: &str) -> Result<Worker> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     let worker = file.worker.unwrap_or_default();
     Ok(Worker {
         sandbox: worker.sandbox,
@@ -1068,7 +1071,7 @@ pub fn member_args(
     herd: &str,
     template: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let mut file = load(&*paths.definitions, herd).context("herd")?;
+    let mut file = load(paths, herd).context("herd")?;
     let template = file
         .template
         .remove(template)
@@ -1078,7 +1081,7 @@ pub fn member_args(
 
 /// The herd's `args` and each template's, each named by where it's set.
 pub fn args_by_source(paths: &Paths, herd: &str) -> Result<Vec<(Vec<String>, String)>> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     let templates =
         (file.template.into_iter()).map(|(name, t)| (t.args, format!("template {name}'s args")));
     Ok(std::iter::once((file.args, format!("herd {herd}'s args")))
@@ -1094,7 +1097,7 @@ pub fn lead_switches(paths: &Paths, herd: &str) -> Result<Switches> {
 /// How `herd`'s lead is kept from merging: `None` without a `[lead]`, or
 /// with `merge` on, which ignores `merge_guard`.
 pub fn merge_guard(paths: &Paths, herd: &str) -> Result<Option<MergeGuard>> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     let Some(lead) = file.lead else {
         return Ok(None);
     };
@@ -1106,7 +1109,7 @@ pub fn merge_guard(paths: &Paths, herd: &str) -> Result<Option<MergeGuard>> {
 /// workers are confined from the human's. A broken `config.toml`, which
 /// `herds` and doctor report, counts as merge off, keeping the confinement.
 pub fn guards_by_credentials(paths: &Paths, herd: &str) -> Result<bool> {
-    let file = load(&*paths.definitions, herd).context("herd")?;
+    let file = load(paths, herd).context("herd")?;
     Ok(file
         .lead
         .is_some_and(|lead| lead.guards_by_credentials(paths)))
@@ -1134,7 +1137,7 @@ pub struct Outline {
 }
 
 pub fn outline(paths: &Paths, herd: &str) -> Result<Outline> {
-    let file = load(&*paths.definitions, herd)?;
+    let file = load(paths, herd)?;
     let (switches, defaults_problem) = match &file.lead {
         None => (None, None),
         Some(lead) => match lead_defaults(paths) {
@@ -1351,6 +1354,7 @@ fn checked(herd: &str, paths: &Paths) -> std::result::Result<HerdFile, String> {
         // The store's read names the file; this message names it already.
         .map_err(|e| anyhow::anyhow!("{}", e.root_cause()))
         .and_then(|text| check(herd, &text, paths, Fix::Commands))
+        .and_then(|parsed| one_default(paths, herd, &parsed).map(|()| parsed))
         .map_err(|e| {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
             format!("invalid {name}: {}", format!("{e:#}").trim_end())
@@ -1663,8 +1667,44 @@ pub fn is_name(herd: &str) -> bool {
     !(herd.is_empty() || herd.starts_with('.') || herd.contains('/'))
 }
 
-fn load(herds: &dyn Herds, herd: &str) -> Result<HerdFile> {
-    parse(&herds.read(herd)?).with_context(|| shown(herds, herd))
+fn load(paths: &Paths, herd: &str) -> Result<HerdFile> {
+    let herds = &*paths.definitions;
+    let file = parse(&herds.read(herd)?).with_context(|| shown(herds, herd))?;
+    one_default(paths, herd, &file).with_context(|| shown(herds, herd))?;
+    Ok(file)
+}
+
+/// Fails when another herd file on `file`'s repo also sets `default` (D280).
+fn one_default(paths: &Paths, herd: &str, file: &HerdFile) -> Result<()> {
+    if !file.default {
+        return Ok(());
+    }
+    let repo = expand_home(&file.repo, &paths.home);
+    let names = paths.definitions.names()?;
+    // Where the filesystem ignores case, a name in another case reads this herd's file.
+    let own = (names.iter().find(|name| *name == herd))
+        .or_else(|| names.iter().find(|name| name.eq_ignore_ascii_case(herd)));
+    let others: Vec<&str> = (names.iter())
+        .filter(|other| Some(*other) != own)
+        .filter(|other| {
+            load_unchecked(paths, other).is_ok_and(|o| {
+                o.default && crate::worktree::same_dir(&expand_home(&o.repo, &paths.home), &repo)
+            })
+        })
+        .map(String::as_str)
+        .collect();
+    match others.as_slice() {
+        [] => Ok(()),
+        [other] => bail!(
+            "default: herd {other} also sets default = true for repo {}",
+            file.repo
+        ),
+        _ => bail!(
+            "default: herds {} also set default = true for repo {}",
+            others.join(", "),
+            file.repo
+        ),
+    }
 }
 
 /// Where `herd`'s definition is, for a message about one already read.
@@ -3500,7 +3540,7 @@ args = ["--model", "opus"]
             ("b", "repo = \"/r\"\nstalled_after = 0\n"),
         ]);
 
-        assert!(load(&*config.paths().definitions, "a").is_err());
+        assert!(load(&config.paths(), "a").is_err());
         assert_eq!(
             stalled_after(&config.paths(), "a"),
             (Duration::from_secs(5 * 60), None)
@@ -3613,6 +3653,79 @@ args = ["--model", "opus"]
             ]
         );
         assert_eq!(code, 1);
+    }
+
+    fn herd_on(repo: &str, default: &str) -> String {
+        format!("repo = {repo:?}\n{default}\n[template.t]\nparams = []\nprompt = \"go\"\n")
+    }
+
+    #[test]
+    fn herds_accepts_one_default_per_repo_or_none() {
+        let config = Config::with(&[
+            ("a", &herd_on("/r", "default = true")),
+            ("b", &herd_on("/r", "default = false")),
+            ("c", &herd_on("/r", "")),
+            ("d", &herd_on("/other", "")),
+        ]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(!report.contains("default"), "{report}");
+        assert_eq!(code, 0, "{report}");
+    }
+
+    #[test]
+    fn herds_reports_a_non_boolean_default_as_invalid() {
+        let config = Config::with(&[("a", &herd_on("/r", "default = \"yes\""))]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(report.starts_with("invalid a.toml: "), "{report}");
+        assert!(report.contains("default"), "{report}");
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn herds_reports_each_of_two_defaults_on_one_repo_naming_the_other() {
+        let config = Config::with(&[
+            ("a", &herd_on("/home/me/r", "default = true")),
+            ("b", &herd_on("~/r", "default = true")),
+            ("c", &herd_on("/other", "default = true")),
+        ]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        let invalid: Vec<&str> = report
+            .lines()
+            .filter(|l| l.starts_with("invalid"))
+            .collect();
+        assert_eq!(
+            invalid,
+            [
+                "invalid a.toml: default: herd b also sets default = true for repo /home/me/r",
+                "invalid b.toml: default: herd a also sets default = true for repo ~/r",
+            ]
+        );
+        assert!(report.contains("\nc  repo /other"), "{report}");
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn herds_names_every_other_default_on_the_repo() {
+        let config = Config::with(&[
+            ("a", &herd_on("/r", "default = true")),
+            ("b", &herd_on("/r", "default = true")),
+            ("c", &herd_on("/r", "default = true")),
+        ]);
+
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(
+            report.contains(
+                "invalid a.toml: default: herds b, c also set default = true for repo /r"
+            ),
+            "{report}"
+        );
     }
 
     fn herds_line(template: &str, files: &[(&str, &str)]) -> (String, i32) {
@@ -4109,6 +4222,21 @@ args = ["--model", "opus"]
 
             assert!(format!("{err:#}").ends_with(message), "{err:#}");
         }
+    }
+
+    #[test]
+    fn a_watchs_lead_checks_report_a_second_default_herd_on_the_repo() {
+        let config = Config::with(&[
+            ("a", &herd_on("/r", "default = true")),
+            ("b", &herd_on("/r", "default = true")),
+        ]);
+
+        let err = lead_checks(&config.paths(), "a").err().unwrap();
+
+        assert!(
+            format!("{err:#}").ends_with("default: herd b also sets default = true for repo /r"),
+            "{err:#}"
+        );
     }
 
     #[test]

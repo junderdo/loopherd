@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Key, Table, TableLike, Value};
 
-use super::{Fix, Paths, check};
+use super::{Fix, Paths, check, one_default};
 use crate::line_ending::LineEnding;
 
 /// The value at dotted `key` in `herd`'s file, as TOML; an error when unset.
@@ -126,6 +126,7 @@ fn checked(paths: &Paths, herd: &str, file: &Path, original: &str, text: &str) -
         Err(_) => Fix::Commands,
     };
     check(herd, &text, paths, fix)
+        .and_then(|parsed| one_default(paths, herd, &parsed))
         .with_context(|| format!("refused, {} is unchanged", file.display()))?;
     Ok(text)
 }
@@ -272,6 +273,27 @@ merge = false
             assert!(err.contains(expected), "{key} = {value}: {err}");
             assert_eq!(text(&paths), HERD, "{key} = {value}");
         }
+    }
+
+    #[test]
+    fn set_refuses_a_second_default_on_the_repo_and_unset_clears_one() {
+        let (_dir, paths) = herds(HERD);
+        let other = "default = true\nrepo = \"/src/repo\"\n";
+        fs::write(paths.herds_dir().join("other.toml"), other).unwrap();
+
+        let err = format!("{:#}", set(&paths, "h", "default", "true").unwrap_err());
+
+        assert!(
+            err.contains("default: herd other also sets default = true for repo /src/repo"),
+            "{err}"
+        );
+        assert_eq!(text(&paths), HERD);
+        fs::write(
+            paths.herds_dir().join("h.toml"),
+            format!("default = true\n{HERD}"),
+        )
+        .unwrap();
+        set(&paths, "h", "default", "false").unwrap();
     }
 
     const CREDENTIALS_HERD: &str = r#"repo = "/src/repo"
