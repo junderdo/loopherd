@@ -454,7 +454,8 @@ fn plantable_path_entry(path: Option<&std::ffi::OsStr>, writable: &[&Path]) -> O
 /// a world-writable dir, such as its sandbox's temp dir, judged as written,
 /// where it resolves, at each link on the way and at each dir a `..` leaves;
 /// and any not UTF-8. Native Windows has no mode bits to read, and a lead
-/// there runs unsandboxed, so it judges each entry as written alone. `None`
+/// there runs unsandboxed, so it judges each entry as written alone, missing
+/// another spelling of the same dir (a short name, a junction). `None`
 /// when unset or when no entry is left, since an empty `PATH` searches the cwd.
 fn recorded_path(path: Option<&std::ffi::OsStr>, writable: &[&Path]) -> Option<String> {
     let temp = std::env::temp_dir();
@@ -2142,7 +2143,14 @@ pub fn check_running(
              [lead] mcp_servers; {resume}"
         ));
     }
+    // Only install = true, which Windows refuses, changes these settings, so they can't go stale there.
     if paths.native_windows {
+        if !launched_with_settings(paths, name, claude_args) {
+            warnings.push(format!(
+                "{name} was started without its settings, so its permission rules don't hold \
+                 and its loopherd commands skip its broker; {resume}"
+            ));
+        }
         return Ok(Running::HookOnly(no_windows_sandbox().why, warnings));
     }
     if !launched_with_settings(paths, name, claude_args) {
@@ -2507,7 +2515,10 @@ fn settings_on(
             machine,
         )?;
     }
-    pin_temp_dirs(paths, &mut settings);
+    // The pins keep the sandbox's open temp dirs where it was checked.
+    if !paths.native_windows {
+        pin_temp_dirs(paths, &mut settings);
+    }
     Ok(settings)
 }
 
@@ -2678,13 +2689,13 @@ pub fn file_rule(file: &Path) -> String {
 }
 
 /// `path` as Claude Code matches it: a Windows drive path in POSIX form,
-/// `C:\Users` as `/c/Users`.
+/// `C:\Users` or `C:/Users` as `/c/Users`.
 fn rule_path(path: &Path) -> String {
     let text = path.display().to_string();
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
     let mut chars = text.chars();
     match (chars.next(), chars.next(), chars.next()) {
-        (Some(drive), Some(':'), Some('\\')) if drive.is_ascii_alphabetic() => format!(
+        (Some(drive), Some(':'), Some('\\' | '/')) if drive.is_ascii_alphabetic() => format!(
             "/{}{}",
             drive.to_ascii_lowercase(),
             text[2..].replace('\\', "/")
@@ -2707,6 +2718,10 @@ mod tests {
         assert_eq!(
             file_rule(Path::new(r"\\?\D:\repo\.git\config")),
             "Edit(//d/repo/.git/config)"
+        );
+        assert_eq!(
+            edit_rule(Path::new(r"C:/Users/me/cfg\sandbox")),
+            "Edit(//c/Users/me/cfg/sandbox/**)"
         );
         assert_eq!(
             edit_rule(Path::new("/home/me/.claude")),

@@ -750,8 +750,11 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
                 format!("loopherd herd set {herd} worker.sandbox '\"require\"'"),
             ));
         }
-        checks.extend(loosened_checks(paths, &herd));
-        checks.extend(exposure_checks(paths, &herd, runs));
+        // Both judge a sandbox native Windows doesn't have.
+        if !paths.native_windows {
+            checks.extend(loosened_checks(paths, &herd));
+            checks.extend(exposure_checks(paths, &herd, runs));
+        }
         checks.extend(lead_arg_checks(paths, &herd));
         if let Ok(wanted) = crate::herd::lead_mcp_servers(paths, &herd) {
             let check = format!("herd {herd} mcp_servers");
@@ -3574,6 +3577,21 @@ mod tests {
                 "info sandbox: no Claude Code sandbox on native Windows; leads and members run \
                  with your credentials and reach herdr's pipe"
             ]
+        );
+    }
+
+    #[test]
+    fn on_native_windows_settings_that_would_loosen_a_lead_s_sandbox_say_nothing() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"");
+        user_settings(&m, r#"{"sandbox": {"excludedCommands": ["docker *"]}}"#);
+
+        let problems = problems(&m, &herdr());
+
+        assert!(
+            !problems.iter().any(|p| p.contains("herd h sandbox")),
+            "{problems:?}"
         );
     }
 

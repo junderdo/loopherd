@@ -326,7 +326,7 @@ pub fn revive(
             }
         {
             warnings.push(match e.downcast_ref::<LockHeld>() {
-                _ if restart => format!(
+                _ if restart && !req.paths.native_windows => format!(
                     "its broker wasn't restarted onto its PATH, which a later revive retries: {e:#}"
                 ),
                 Some(held) => format!(

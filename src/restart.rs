@@ -2457,6 +2457,32 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_lead_started_without_its_settings_is_restarted_with_a_warning() {
+        let w = World {
+            native_windows: true,
+            ..World::new()
+        };
+        w.handed_off();
+        fs::write(
+            w.paths().herds_dir().join("h.toml"),
+            "repo = \"/src/repo\"\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
+        )
+        .unwrap();
+
+        let (result, _) = w.restart_as(false, true, None, &unsandboxed);
+
+        let out = result.unwrap();
+        assert!(
+            out.contains(
+                "warning: lh-1 was started without its settings, so its permission rules don't \
+                 hold and its loopherd commands skip its broker; quit its Claude and run loopherd \
+                 revive --name lh-1"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn a_windows_lead_under_require_is_not_cleared() {
         let w = World {
             native_windows: true,

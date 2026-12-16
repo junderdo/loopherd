@@ -3497,6 +3497,30 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_lead_s_settings_pin_no_sandbox_temp_dirs() {
+        let (setup, paths) = Setup::in_claude_temp_dir("prompt = \"go\"\nsandbox = \"prefer\"");
+        let paths = Paths {
+            native_windows: true,
+            ..paths
+        };
+
+        run(
+            &herdr(),
+            &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
+            &paths,
+            &unprobed(),
+            false,
+            Some("w1"),
+        )
+        .unwrap();
+
+        let text = fs::read_to_string(setup.root.join("config/sandbox/lead-h.json")).unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(settings.get("env"), None, "{settings}");
+    }
+
+    #[test]
     fn a_unix_lead_s_settings_leave_powershell_alone() {
         let setup = Setup::with_lead("prompt = \"go\"");
 
