@@ -146,6 +146,23 @@ impl JournaledLog {
         }
     }
 
+    /// On a case-insensitive filesystem `Web` and `web` share one journal file, so a second spelling is refused.
+    fn refuse_case_twin(&self, journals: &Journals, herd: &str) -> Result<(), LogError> {
+        if journals.contains_key(herd) {
+            return Ok(());
+        }
+        let folded = herd.to_lowercase();
+        let entries = fs::read_dir(&self.dir).map_err(storage)?;
+        let twin = entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter_map(|name| name.strip_suffix(".jsonl").map(str::to_string))
+            .any(|stem| stem != herd && stem.to_lowercase() == folded);
+        match twin {
+            true => Err(LogError::BadHerdName(herd.into())),
+            false => Ok(()),
+        }
+    }
+
     fn journal(&self, journals: &mut Journals, herd: &str, line: &Line) -> Result<(), LogError> {
         self.write_line(journals, herd, line)
             .inspect_err(|_| self.broken.store(true, Ordering::SeqCst))
@@ -181,6 +198,7 @@ impl HerdLog for JournaledLog {
             return Err(LogError::BadHerdName(herd.into()));
         }
         let mut journals = self.guard()?;
+        self.refuse_case_twin(&journals, herd)?;
         let outcome = self.memory.append(herd, write_id, body.clone())?;
         if let Appended::New(_) = outcome {
             let line = Line::Event {
@@ -212,6 +230,7 @@ impl HerdLog for JournaledLog {
             return Err(LogError::BadHerdName(herd.into()));
         }
         let mut journals = self.guard()?;
+        self.refuse_case_twin(&journals, herd)?;
         self.memory.compact(herd, through)?;
         self.journal(&mut journals, herd, &Line::Compact { compact: through })
     }

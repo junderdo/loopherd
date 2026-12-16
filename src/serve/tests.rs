@@ -191,6 +191,25 @@ fn a_herd_name_no_file_can_hold_is_refused_and_the_journal_keeps_writing() {
 }
 
 #[test]
+fn a_herd_named_like_a_held_one_in_another_case_is_refused_even_after_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(log.append("web", "w1", json!(1)), Ok(Appended::New(1)));
+    assert_eq!(
+        log.append("Web", "w1", json!(2)),
+        Err(LogError::BadHerdName("Web".into()))
+    );
+    assert_eq!(log.herds().unwrap(), vec!["web".to_string()]);
+    drop(log);
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(
+        log.compact("Web", 0),
+        Err(LogError::BadHerdName("Web".into()))
+    );
+    assert_eq!(log.append("web", "w2", json!(3)), Ok(Appended::New(2)));
+}
+
+#[test]
 fn a_second_authority_on_the_same_dir_is_refused() {
     let dir = TempDir::new().unwrap();
     let _first = JournaledLog::open(dir.path(), bodies).unwrap();
