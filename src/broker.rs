@@ -1946,11 +1946,14 @@ impl Dir {
     /// Request `name`, refusing anything but a small regular file of one known op,
     /// or `None` while it can't be opened yet.
     fn read_request(&self, name: &str) -> Result<Option<Op>> {
-        use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_OPEN};
+        use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
         use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_READ_DATA};
         let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
-        let file = windows_dir::open_at(&self.0, name, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE)
-            .map_err(|_| anyhow!("not a request: not a plain file"))?;
+        // Opened as any entry, so a failed open says nothing of what it is: a scanner
+        // holding it, or a delete still pending, leaves it for a later round.
+        let Ok(file) = windows_dir::open_at(&self.0, name, access, FILE_OPEN, 0) else {
+            return Ok(None);
+        };
         let meta = file.metadata().context("not a request")?;
         // A hard link would hand the broker a file the lead can't read itself.
         let links = crate::platform::file_id(&file)
