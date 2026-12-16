@@ -116,6 +116,11 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
     },
+    /// Starts a land waiter for PR `pr` at head `sha` and answers at once (D270).
+    Land {
+        pr: u64,
+        sha: String,
+    },
 }
 
 /// What an operation acts on, for the broker's reach rule.
@@ -150,8 +155,21 @@ pub struct Ctx<'a> {
 /// The session a Claude session lives on in, after any continuations.
 pub type LiveSession = fn(&str) -> String;
 
-/// Starts `restart-wait` for a member, handing it the claim it holds.
-pub type SpawnWaiter = fn(&str, Lock) -> Result<()>;
+/// A detached waiter a broker or the shepherd starts.
+#[derive(Debug, Clone, Copy)]
+pub enum Waiter<'a> {
+    /// `restart-wait` for the member or shepherd named.
+    Restart(&'a str),
+    /// `land-wait` for a lead's land of a PR.
+    Land {
+        lead: &'a str,
+        pr: u64,
+        sha: &'a str,
+    },
+}
+
+/// Starts a waiter, handing it the claim it holds.
+pub type SpawnWaiter = fn(Waiter, Lock) -> Result<()>;
 
 /// Where an operation runs: loopherd's own pane and process, or, in a
 /// broker, the pane of the lead it serves.
@@ -189,6 +207,7 @@ impl Op {
             Op::Status { .. } => "status",
             Op::Read { .. } => "read",
             Op::Gate { .. } => "gate",
+            Op::Land { .. } => "land",
         }
     }
 
@@ -200,9 +219,11 @@ impl Op {
             | Op::Read { name, .. } => Reach::Member(name),
             Op::Feed { herd, .. } | Op::Add { herd, .. } => Reach::Herd(herd),
             // Status reads the herd the launch record names, never one a request does.
-            Op::RestartSelf | Op::Report { .. } | Op::Status { .. } | Op::Gate { .. } => {
-                Reach::Lead
-            }
+            Op::RestartSelf
+            | Op::Report { .. }
+            | Op::Status { .. }
+            | Op::Gate { .. }
+            | Op::Land { .. } => Reach::Lead,
             Op::Retire { name, .. } | Op::Release { name, .. } => Reach::AnyMember(name),
         }
     }
@@ -220,7 +241,8 @@ impl Op {
             | Op::Read { .. }
             | Op::Prompt { .. }
             | Op::RestartSelf
-            | Op::Report { .. } => Lane::Quick,
+            | Op::Report { .. }
+            | Op::Land { .. } => Lane::Quick,
             Op::Status { .. } => Lane::Status,
             Op::Gate { .. } => Lane::Gate,
         }
@@ -234,7 +256,8 @@ impl Op {
             | Op::Prompt { .. }
             | Op::RestartSelf
             | Op::Read { .. }
-            | Op::Report { .. } => Duration::from_secs(120),
+            | Op::Report { .. }
+            | Op::Land { .. } => Duration::from_secs(120),
             // Its queue's source and backlog may each take the git timeout.
             Op::Status { .. } => remote * 2 + Duration::from_secs(120),
             // Its settle timeout, with room for herdr and the member's view.
@@ -310,7 +333,7 @@ impl Op {
                         ctx.handoffs,
                     )?,
                 };
-                (ctx.spawn_waiter)(&scheduled.name, scheduled.waiter)?;
+                (ctx.spawn_waiter)(Waiter::Restart(&scheduled.name), scheduled.waiter)?;
                 sink.out(&scheduled.message);
                 Ok(0)
             }
@@ -331,6 +354,7 @@ impl Op {
                 all, json, color, ..
             } => status(ctx, *all, *json, *color, sink),
             Op::Gate { rev, base } => gate(ctx, rev, base.as_deref(), sink),
+            Op::Land { pr, sha } => land(ctx, *pr, sha, sink),
             Op::Read { name, lines } => {
                 let read = crate::read::read(ctx.herdr, &*ctx.ledger, name, *lines)?;
                 // A reply drops empty output, so an empty screen prints nothing either way.
@@ -518,6 +542,31 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
             Ok(1)
         }
     }
+}
+
+/// Claims the land of `pr` and starts its waiter, which holds the claim
+/// while it runs; the waiter, not this request, waits on CI.
+fn land(ctx: &mut Ctx, pr: u64, sha: &str, sink: &mut dyn Sink) -> Result<i32> {
+    let lead =
+        ctx.caller.lead.as_ref().context(
+            "land runs in a lead's broker, from its pane; elsewhere merge with gh pr merge",
+        )?;
+    if sha.len() != 40 || !is_sha(sha) {
+        bail!("refused: {sha:?} is not a full 40-digit commit sha");
+    }
+    let claim = crate::land::claim(&ctx.paths.state, &lead.name, pr)?;
+    let sha = sha.to_ascii_lowercase();
+    let waiter = Waiter::Land {
+        lead: &lead.name,
+        pr,
+        sha: &sha,
+    };
+    (ctx.spawn_waiter)(waiter, claim)?;
+    sink.out(&format!(
+        "landing PR {pr} at {sha}: a waiter waits for its checks and gate; \
+         you are woken only if it needs you"
+    ));
+    Ok(0)
 }
 
 /// The unretired member of `herd` whose branch on origin points at `sha`,
@@ -3881,6 +3930,16 @@ mod tests {
             poll: Duration,
             ledger: L,
         ) -> JoinHandle<(Result<Served>, FakeHerdr)> {
+            self.serve_spawning(herdr, poll, ledger, no_waiter)
+        }
+
+        fn serve_spawning<L: Ledger + Clone + Send + 'static>(
+            &self,
+            herdr: FakeHerdr,
+            poll: Duration,
+            ledger: L,
+            spawn_waiter: SpawnWaiter,
+        ) -> JoinHandle<(Result<Served>, FakeHerdr)> {
             let paths = self.paths.clone();
             let serving = std::thread::spawn(move || {
                 let mailboxes = crate::report::local::dir(paths.state_dir());
@@ -3892,6 +3951,7 @@ mod tests {
                         handoffs: &handoffs,
                         paused: &paused,
                         gates: &gates,
+                        spawn_waiter,
                         ..host(&herdr)
                     },
                     &MemAuthority::new(ledger).with_mailboxes(&mailboxes),
@@ -4002,7 +4062,7 @@ mod tests {
     const NO_PRS: crate::github::fake::FakePrs =
         crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
 
-    fn no_waiter(_: &str, _: Lock) -> Result<()> {
+    fn no_waiter(_: Waiter, _: Lock) -> Result<()> {
         Ok(())
     }
 
@@ -8927,6 +8987,196 @@ mod tests {
             rev: rev.into(),
             base: Some(base.into()),
         }
+    }
+
+    /// Starts no process, keeping the claim held for the rest of the test
+    /// process, as a land waiter that never finishes would.
+    fn waiting_forever(_: Waiter, claim: Lock) -> Result<()> {
+        std::mem::forget(claim);
+        Ok(())
+    }
+
+    fn land(pr: u64, sha: &str) -> Op {
+        Op::Land {
+            pr,
+            sha: sha.into(),
+        }
+    }
+
+    #[test]
+    fn a_land_answers_at_once_and_while_its_waiter_waits_other_requests_go_on() {
+        let (world, _) = gating_world(&["true"]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let serving =
+            world.serve_spawning(FakeHerdr::new(&[]), POLL, world.ledger(), waiting_forever);
+
+        let (out, _, code) = world.client().call(&land(12, &pr)).unwrap();
+
+        assert_eq!(code, 0);
+        assert!(out.starts_with(&format!("landing PR 12 at {pr}")), "{out}");
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+        assert_eq!((code, out.ends_with(": pass")), (0, true), "{out}");
+        let status = Op::Status {
+            all: false,
+            strays: false,
+            json: false,
+            color: false,
+        };
+        world.client().call(&status).unwrap();
+        let second = world.client().call(&land(12, &pr)).unwrap_err();
+        assert!(
+            second.to_string().contains("a land of PR 12 already runs"),
+            "{second}"
+        );
+        world.client().call(&land(13, &pr)).unwrap();
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_land_refuses_a_short_sha_and_runs_only_in_a_lead_s_broker() {
+        let (world, _) = gating_world(&["true"]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let short = world.client().call(&land(12, &pr[..12])).unwrap_err();
+        let Err(direct) = run_here(&FakeHerdr::new(&[]), &world, None, &land(12, &pr)) else {
+            panic!("land ran outside a lead's broker");
+        };
+
+        assert!(
+            short
+                .to_string()
+                .contains("is not a full 40-digit commit sha"),
+            "{short}"
+        );
+        assert!(
+            direct.to_string().contains("land runs in a lead's broker"),
+            "{direct}"
+        );
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_waiting_land_doesn_t_hold_up_a_broker_restart() {
+        let (world, _) = gating_world(&["true"]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let old = world.serve_spawning(FakeHerdr::new(&[]), POLL, world.ledger(), waiting_forever);
+        world.client().call(&land(12, &pr)).unwrap();
+        let mut new = None;
+
+        restart_broker_with(
+            &world.paths,
+            "lead-h",
+            &lead_h_broker(),
+            Duration::from_secs(10),
+            &std::env::current_exe().unwrap(),
+            None,
+            &mut Kept::default(),
+            &mut || {
+                // Both brokers share this test's pid; a real stop names the old one alone.
+                write_replacing(&stop_file(&world.paths, "lead-h"), "0").unwrap();
+                new = Some(world.serve(FakeHerdr::new(&[])));
+                Ok(Started::Own(4242))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(old.join().unwrap().0.unwrap(), Served::Stopped);
+        world.retire("lead-h");
+        new.unwrap().join().unwrap().0.unwrap();
+    }
+
+    /// A green PR 12 from `feat/x` at `head`.
+    struct GreenPr {
+        head: String,
+        merged: Mutex<Vec<u64>>,
+    }
+
+    impl crate::land::Github for GreenPr {
+        fn view(&self, _: u64) -> Result<crate::land::View> {
+            use crate::land::{Check, CheckState, PrState, View};
+            Ok(View {
+                state: PrState::Open,
+                head: self.head.clone(),
+                head_branch: "feat/x".into(),
+                base: "main".into(),
+                conflicting: false,
+                checks: vec![Check {
+                    name: "check (windows-2025)".into(),
+                    state: CheckState::Passed,
+                }],
+            })
+        }
+
+        fn runs_pending(&self, _: &str) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn merge(&self, pr: u64, _: &str) -> Result<()> {
+            self.merged.lock().unwrap().push(pr);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_land_gates_through_the_broker_s_gate_lane_and_with_merge_off_asks_the_human() {
+        use crate::authority::Gates;
+        let (world, _) = gating_world(&["true"]);
+        let mut worker = member("lh-1", Some("h"));
+        worker.branch = Some("feat/x".into());
+        world.add(worker);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let serving = world.serve(FakeHerdr::new(&[]));
+        let github = GreenPr {
+            head: head.clone(),
+            merged: Mutex::new(vec![]),
+        };
+        let ledger = world.ledger();
+        let mailboxes = Mailboxes::in_state(world.paths.state_dir());
+        let mut lead_side = crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            herd: "h",
+        };
+
+        let ending = crate::land::land(
+            12,
+            &head,
+            &github,
+            &mut lead_side,
+            &mut crate::watch::RealClock::start(),
+        );
+
+        assert_eq!(ending, crate::land::Ending::Asked);
+        let (runs, _) = crate::gate_runs::FileGates::new(world.paths.state_dir()).read("h");
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.member.as_deref(), r.head.as_str(), r.base.as_str()))
+                .collect::<Vec<_>>(),
+            [(Some("lh-1"), head.as_str(), "origin/main")]
+        );
+        assert_eq!(github.merged.lock().unwrap().len(), 0);
+        let (history, _) = mailboxes.history("lead-h").unwrap();
+        let asked = history.iter().find_map(|e| match &e.body {
+            Body::Question { text } => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            asked.as_deref(),
+            Some(
+                format!(
+                    "PR 12 passed its checks and gate at {head}; merge it with: \
+                     gh pr merge 12 --squash --match-head-commit {head}"
+                )
+                .as_str()
+            )
+        );
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
     }
 
     #[test]

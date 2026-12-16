@@ -1,0 +1,1026 @@
+//! `loopherd land <pr> <sha>` (D270): a detached waiter, started by a lead's
+//! broker, that waits for every check reported on the PR's head, gates the
+//! head through the broker's Gate lane, then squash-merges pinned to it, or
+//! with `[lead] merge` off asks the human to. It wakes the lead with a `land`
+//! report when the land needs it.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+use crate::broker::{Client, Op};
+use crate::herd::Paths;
+use crate::ledger::Ledger;
+use crate::lock::Lock;
+use crate::report::{Body, Entry, Kind, Mailboxes};
+use crate::watch::Clock;
+
+/// How often the waiter asks GitHub, and asks again after a broker it can't reach.
+const POLL: Duration = Duration::from_secs(30);
+/// How long the waiter waits on checks, or on a broker to take its gate or question.
+const GIVE_UP_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
+/// GitHub reads failing in a row before the waiter gives up on the land.
+const UNREAD_LIMIT: u32 = 10;
+const GH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The mailbox a lead's land waiters write to and its watch reads. No
+/// member is named so, as a name holds no `+`.
+pub fn mailbox(lead: &str) -> String {
+    format!("land+{lead}")
+}
+
+#[cfg(unix)]
+fn claim_path(state: &Path, lead: &str, pr: u64) -> PathBuf {
+    state.join("lands").join(lead).join(format!("{pr}.lock"))
+}
+
+#[cfg(windows)]
+pub fn claim(_: &Path, _: &str, _: u64) -> Result<Lock> {
+    bail!("refused: land's waiter runs on Linux and macOS only; merge with gh pr merge")
+}
+
+/// Takes the claim one land of `pr` holds while it runs, refusing while another holds it.
+#[cfg(unix)]
+pub fn claim(state: &Path, lead: &str, pr: u64) -> Result<Lock> {
+    let path = claim_path(state, lead, pr);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+    match Lock::try_take(file).with_context(|| format!("lock {}", path.display()))? {
+        Some(lock) => Ok(lock),
+        None => bail!("refused: a land of PR {pr} already runs; it reports when it needs you"),
+    }
+}
+
+#[cfg(windows)]
+pub fn adopt_claim(_: &Path, _: &str, _: u64, _: i32) -> Result<Lock> {
+    Err(crate::platform::unsupported("land's waiter").into())
+}
+
+/// Takes over the claim for `pr` that the broker passed down as `fd`,
+/// refusing any descriptor that isn't that held lock file.
+#[cfg(unix)]
+pub fn adopt_claim(state: &Path, lead: &str, pr: u64, fd: std::os::fd::RawFd) -> Result<Lock> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let not_held =
+        || anyhow::anyhow!("this process doesn't hold the claim on {lead}'s land of PR {pr}");
+    // SAFETY: fstat only reads the descriptor's metadata; a closed one fails.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return Err(not_held());
+    }
+    let lock = std::fs::metadata(claim_path(state, lead, pr)).map_err(|_| not_held())?;
+    #[allow(clippy::unnecessary_cast)] // st_dev is i32 on macOS
+    if (lock.dev(), lock.ino()) != (stat.st_dev as u64, stat.st_ino) {
+        return Err(not_held());
+    }
+    // SAFETY: fstat showed `fd` open, and nothing else in this process owns it.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let claim = Lock::try_take(file)?.ok_or_else(not_held)?;
+    // SAFETY: fcntl only sets close-on-exec on a descriptor `claim` owns.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    Ok(claim)
+}
+
+/// A PR as GitHub reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    pub state: PrState,
+    pub head: String,
+    pub head_branch: String,
+    pub base: String,
+    pub conflicting: bool,
+    pub checks: Vec<Check>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrState {
+    Open,
+    Merged,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    pub state: CheckState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckState {
+    Pending,
+    Passed,
+    /// Its conclusion, as GitHub spells it.
+    Failed(String),
+}
+
+pub trait Github {
+    fn view(&self, pr: u64) -> Result<View>;
+    /// Whether a workflow run on `sha` has yet to finish, which may still
+    /// add checks: a job waiting on another reports none until it starts.
+    fn runs_pending(&self, sha: &str) -> Result<bool>;
+    fn merge(&self, pr: u64, sha: &str) -> Result<()>;
+}
+
+/// The member whose branch a PR is from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owner {
+    /// An attended grill's PR runs no gate (D250).
+    pub attended: bool,
+    /// Its template's `merged` check wakes the lead once the PR merges.
+    pub merged_check: bool,
+}
+
+pub enum Gated {
+    Passed,
+    Failed(String),
+}
+
+/// The lead's side of a land. `gate` and `ask` err only when no broker
+/// took the request, which the waiter retries.
+pub trait Herd {
+    fn retired(&self) -> bool;
+    /// `[lead] merge`, else `[lead_defaults]`; off when unreadable.
+    fn merges(&self) -> bool;
+    /// Whether the herd sets a `[lead] gate`.
+    fn gates(&self) -> bool;
+    fn owner(&self, branch: &str) -> Option<Owner>;
+    fn gate(&mut self, sha: &str, base: &str) -> Result<Gated>;
+    /// Files a question for the human, as the lead's own.
+    fn ask(&mut self, text: &str) -> Result<()>;
+    /// Files a `land` report that wakes the lead.
+    fn wake(&mut self, text: &str);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ending {
+    Merged,
+    Asked,
+    /// The lead was woken with this, and nothing merged.
+    Woke(String),
+    /// The lead retired, or the PR merged by other means.
+    Stopped,
+}
+
+/// Lands `pr` at `sha`: see the module's doc.
+pub fn land(
+    pr: u64,
+    sha: &str,
+    github: &dyn Github,
+    herd: &mut dyn Herd,
+    clock: &mut dyn Clock,
+) -> Ending {
+    let short = &sha[..sha.len().min(12)];
+    let wake = |herd: &mut dyn Herd, why: String| {
+        let text = format!("PR {pr} at {short}: {why}; not merged");
+        herd.wake(&text);
+        Ending::Woke(text)
+    };
+    let view = match ready(pr, sha, github, herd, clock) {
+        Ok(view) => view,
+        Err(Waited::Stopped) => return Ending::Stopped,
+        Err(Waited::Woken(why)) => return wake(herd, why),
+    };
+    let owner = herd.owner(&view.head_branch);
+    let gated = match owner.is_some_and(|o| o.attended) {
+        true => "its checks",
+        false if !herd.gates() => {
+            return wake(
+                herd,
+                "its checks passed, but the herd sets no [lead] gate, so land ran none; \
+                 gate it as before"
+                    .into(),
+            );
+        }
+        false => match retried(herd, clock, |h| h.gate(sha, &view.base)) {
+            Retried::Done(Gated::Passed) => "its checks and gate",
+            Retried::Done(Gated::Failed(out)) => {
+                return wake(herd, format!("its gate failed: {out}"));
+            }
+            Retried::Stopped => return Ending::Stopped,
+            Retried::GaveUp(e) => return wake(herd, format!("no broker took its gate: {e:#}")),
+        },
+    };
+    if herd.retired() {
+        return Ending::Stopped;
+    }
+    if !herd.merges() {
+        let text = format!(
+            "PR {pr} passed {gated} at {sha}; merge it with: \
+             gh pr merge {pr} --squash --match-head-commit {sha}"
+        );
+        return match retried(herd, clock, |h| h.ask(&text)) {
+            Retried::Done(()) => Ending::Asked,
+            Retried::Stopped => Ending::Stopped,
+            Retried::GaveUp(e) => wake(herd, format!("no broker took its merge question: {e:#}")),
+        };
+    }
+    if let Err(e) = github.merge(pr, sha) {
+        return wake(herd, format!("the merge failed: {e:#}"));
+    }
+    if !owner.is_some_and(|o| o.merged_check) {
+        herd.wake(&format!("PR {pr} merged at {short}, after {gated} passed"));
+    }
+    Ending::Merged
+}
+
+enum Waited {
+    Stopped,
+    Woken(String),
+}
+
+/// The PR's view once every check on `sha` passed and no workflow run on it is unfinished.
+fn ready(
+    pr: u64,
+    sha: &str,
+    github: &dyn Github,
+    herd: &dyn Herd,
+    clock: &mut dyn Clock,
+) -> Result<View, Waited> {
+    let mut unread = 0;
+    loop {
+        if herd.retired() {
+            return Err(Waited::Stopped);
+        }
+        match read(pr, sha, github) {
+            Err(e) => {
+                unread += 1;
+                if unread >= UNREAD_LIMIT {
+                    return Err(Waited::Woken(format!("GitHub can't be read: {e:#}")));
+                }
+            }
+            Ok(Read::Ready(view)) => return Ok(view),
+            Ok(Read::Over(waited)) => return Err(waited),
+            Ok(Read::Pending) => unread = 0,
+        }
+        if clock.elapsed() >= GIVE_UP_AFTER {
+            let waited = humantime::format_duration(GIVE_UP_AFTER);
+            return Err(Waited::Woken(format!(
+                "its checks hadn't finished after {waited}"
+            )));
+        }
+        clock.sleep(POLL);
+    }
+}
+
+enum Read {
+    Ready(View),
+    Pending,
+    Over(Waited),
+}
+
+fn read(pr: u64, sha: &str, github: &dyn Github) -> Result<Read> {
+    let view = github.view(pr)?;
+    match view.state {
+        PrState::Merged => return Ok(Read::Over(Waited::Stopped)),
+        PrState::Closed => return Ok(Read::Over(Waited::Woken("it was closed".into()))),
+        PrState::Open => {}
+    }
+    if !view.head.eq_ignore_ascii_case(sha) {
+        let moved = format!("its head moved to {}", view.head);
+        return Ok(Read::Over(Waited::Woken(moved)));
+    }
+    if view.conflicting {
+        let why = format!("it conflicts with {}", view.base);
+        return Ok(Read::Over(Waited::Woken(why)));
+    }
+    let failed: Vec<String> = (view.checks.iter())
+        .filter_map(|c| match &c.state {
+            CheckState::Failed(conclusion) => Some(format!("{} ({})", c.name, conclusion)),
+            _ => None,
+        })
+        .collect();
+    if !failed.is_empty() {
+        let why = format!("checks failed: {}", failed.join(", "));
+        return Ok(Read::Over(Waited::Woken(why)));
+    }
+    // An empty rollup is a push GitHub hasn't started checking yet.
+    let pending = view.checks.is_empty()
+        || view.checks.iter().any(|c| c.state == CheckState::Pending)
+        || github.runs_pending(&view.head)?;
+    Ok(match pending {
+        true => Read::Pending,
+        false => Read::Ready(view),
+    })
+}
+
+enum Retried<T> {
+    Done(T),
+    Stopped,
+    GaveUp(anyhow::Error),
+}
+
+/// `f` once a broker takes it, asking again while none does until the
+/// lead retires or [`GIVE_UP_AFTER`] passes; a broker restart takes a moment.
+fn retried<T>(
+    herd: &mut dyn Herd,
+    clock: &mut dyn Clock,
+    mut f: impl FnMut(&mut dyn Herd) -> Result<T>,
+) -> Retried<T> {
+    let given_up = clock.elapsed() + GIVE_UP_AFTER;
+    loop {
+        if herd.retired() {
+            return Retried::Stopped;
+        }
+        match f(herd) {
+            Ok(done) => return Retried::Done(done),
+            Err(e) if clock.elapsed() >= given_up => return Retried::GaveUp(e),
+            Err(_) => clock.sleep(POLL),
+        }
+    }
+}
+
+/// GitHub through gh, run in the herd's repo with the broker's environment:
+/// a `credentials` lead's narrowed token.
+pub struct GhCli {
+    pub repo: PathBuf,
+}
+
+impl GhCli {
+    fn gh(&self, args: &[&str]) -> Result<String> {
+        let mut gh = Command::new("gh");
+        gh.args(args)
+            .current_dir(&self.repo)
+            .env("GH_PROMPT_DISABLED", "1");
+        let shown = format!("gh {}", args.join(" "));
+        let output = crate::shell::run_within(&mut gh, GH_TIMEOUT)
+            .with_context(|| format!("run {shown}"))?
+            .with_context(|| format!("{shown} didn't answer in time"))?;
+        if !output.status.success() {
+            let said = String::from_utf8_lossy(&output.stderr);
+            bail!("{shown}: {}", said.trim());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+impl Github for GhCli {
+    fn view(&self, pr: u64) -> Result<View> {
+        let fields = "state,headRefOid,headRefName,baseRefName,mergeable,statusCheckRollup";
+        parse_view(&self.gh(&["pr", "view", &pr.to_string(), "--json", fields])?)
+    }
+
+    fn runs_pending(&self, sha: &str) -> Result<bool> {
+        let runs = self.gh(&["run", "list", "--commit", sha, "--json", "status"])?;
+        parse_runs_pending(&runs)
+    }
+
+    fn merge(&self, pr: u64, sha: &str) -> Result<()> {
+        let pr = pr.to_string();
+        let args = ["pr", "merge", &pr, "--squash", "--match-head-commit", sha];
+        self.gh(&args).map(drop)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewJson {
+    state: String,
+    head_ref_oid: String,
+    head_ref_name: String,
+    base_ref_name: String,
+    mergeable: String,
+    #[serde(default)]
+    status_check_rollup: Vec<RollupJson>,
+}
+
+/// A check run's or a commit status's entry in `statusCheckRollup`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RollupJson {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    context: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: String,
+    #[serde(default)]
+    state: String,
+}
+
+fn parse_view(json: &str) -> Result<View> {
+    let view: ViewJson = serde_json::from_str(json).context("read gh pr view's answer")?;
+    Ok(View {
+        state: match view.state.as_str() {
+            "MERGED" => PrState::Merged,
+            "CLOSED" => PrState::Closed,
+            _ => PrState::Open,
+        },
+        head: view.head_ref_oid,
+        head_branch: view.head_ref_name,
+        base: view.base_ref_name,
+        conflicting: view.mergeable == "CONFLICTING",
+        checks: view.status_check_rollup.into_iter().map(check).collect(),
+    })
+}
+
+fn check(entry: RollupJson) -> Check {
+    let state = match (entry.status.as_str(), entry.state.as_str()) {
+        // A commit status carries a state and no status.
+        ("", "SUCCESS") => CheckState::Passed,
+        ("", "PENDING" | "EXPECTED") => CheckState::Pending,
+        ("", state) => CheckState::Failed(state.to_lowercase()),
+        ("COMPLETED", _) => match entry.conclusion.as_str() {
+            // A job a docs-only PR skips, as its windows job, passes.
+            "SUCCESS" | "SKIPPED" | "NEUTRAL" => CheckState::Passed,
+            conclusion => CheckState::Failed(conclusion.to_lowercase()),
+        },
+        _ => CheckState::Pending,
+    };
+    let name = match entry.name.is_empty() {
+        true => entry.context,
+        false => entry.name,
+    };
+    Check { name, state }
+}
+
+fn parse_runs_pending(json: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Run {
+        status: String,
+    }
+    let runs: Vec<Run> = serde_json::from_str(json).context("read gh run list's answer")?;
+    Ok(runs.iter().any(|r| r.status != "completed"))
+}
+
+/// A lead's side of its land, through its broker and the state dir.
+pub struct BrokerHerd<'a> {
+    pub paths: &'a Paths,
+    pub ledger: &'a dyn Ledger,
+    pub mailboxes: &'a Mailboxes,
+    pub lead: &'a str,
+    pub herd: &'a str,
+}
+
+impl BrokerHerd<'_> {
+    /// `op`'s answer from the lead's broker. A broker that is running and
+    /// still fails it refused it, which is no reason to ask again.
+    fn call(&self, op: &Op) -> Result<Result<(String, String, i32), String>> {
+        match Client::for_lead(self.paths, self.lead).call(op) {
+            Ok(answer) => Ok(Ok(answer)),
+            Err(e) if crate::broker::running(self.paths, self.lead) => Ok(Err(format!("{e:#}"))),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Herd for BrokerHerd<'_> {
+    fn retired(&self) -> bool {
+        match self.ledger.entries() {
+            Ok(mut entries) => entries.remove(self.lead).is_none_or(|r| r.retired),
+            // A ledger mid-write reads again on the next poll.
+            Err(_) => false,
+        }
+    }
+
+    fn merges(&self) -> bool {
+        crate::herd::lead_switches(self.paths, self.herd).is_ok_and(|s| s.merge)
+    }
+
+    fn gates(&self) -> bool {
+        crate::herd::lead_gate(self.paths, self.herd).is_ok_and(|gate| !gate.is_empty())
+    }
+
+    fn owner(&self, branch: &str) -> Option<Owner> {
+        let entries = self.ledger.entries().ok()?;
+        let record = entries.into_values().find(|r| {
+            !r.retired
+                && r.herd.as_deref() == Some(self.herd)
+                && r.branch.as_deref() == Some(branch)
+        })?;
+        let merged = crate::herd::lead_checks(self.paths, self.herd)
+            .ok()?
+            .0
+            .merged;
+        Some(Owner {
+            attended: record.attended.is_some(),
+            merged_check: (record.template.as_ref()).is_some_and(|t| merged.contains_key(t)),
+        })
+    }
+
+    fn gate(&mut self, sha: &str, base: &str) -> Result<Gated> {
+        let op = Op::Gate {
+            rev: sha.into(),
+            base: Some(base.into()),
+        };
+        Ok(match self.call(&op)? {
+            Ok((_, _, 0)) => Gated::Passed,
+            Ok((out, err, _)) => Gated::Failed([out, err].join("\n").trim().to_string()),
+            Err(refused) => Gated::Failed(refused),
+        })
+    }
+
+    fn ask(&mut self, text: &str) -> Result<()> {
+        let op = Op::Report {
+            kind: Kind::Question,
+            text: text.into(),
+        };
+        match self.call(&op)? {
+            Ok(_) => Ok(()),
+            // Refused, the question still reaches the human through the lead.
+            Err(refused) => {
+                self.wake(&format!("{text}; its broker refused to ask: {refused}"));
+                Ok(())
+            }
+        }
+    }
+
+    fn wake(&mut self, text: &str) {
+        let entry = Entry::new(SystemTime::now(), Body::report(Kind::Land, text));
+        let _ = self.mailboxes.append(&mailbox(self.lead), &entry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// GitHub answering each `view` with the next of `views`, then the last again.
+    struct FakeGithub {
+        views: RefCell<Vec<View>>,
+        runs_pending: RefCell<Vec<bool>>,
+        merged: RefCell<Vec<(u64, String)>>,
+        merge_fails: bool,
+    }
+
+    impl FakeGithub {
+        fn answering(views: Vec<View>) -> FakeGithub {
+            FakeGithub {
+                views: RefCell::new(views),
+                runs_pending: RefCell::new(vec![false]),
+                merged: RefCell::new(vec![]),
+                merge_fails: false,
+            }
+        }
+
+        fn merges(&self) -> Vec<(u64, String)> {
+            self.merged.borrow().clone()
+        }
+    }
+
+    fn next<T: Clone>(answers: &RefCell<Vec<T>>) -> T {
+        let mut answers = answers.borrow_mut();
+        match answers.len() {
+            1 => answers[0].clone(),
+            _ => answers.remove(0),
+        }
+    }
+
+    impl Github for FakeGithub {
+        fn view(&self, _: u64) -> Result<View> {
+            Ok(next(&self.views))
+        }
+
+        fn runs_pending(&self, _: &str) -> Result<bool> {
+            Ok(next(&self.runs_pending))
+        }
+
+        fn merge(&self, pr: u64, sha: &str) -> Result<()> {
+            if self.merge_fails {
+                bail!("gh pr merge: Head branch was modified");
+            }
+            self.merged.borrow_mut().push((pr, sha.into()));
+            Ok(())
+        }
+    }
+
+    struct FakeHerd {
+        merges: bool,
+        gates: bool,
+        owner: Option<Owner>,
+        /// Each gate's answer in turn; `None` is no broker to take it.
+        gate_answers: Vec<Option<Gated>>,
+        gated: Vec<(String, String)>,
+        asked: Vec<String>,
+        woken: Vec<String>,
+        /// Polls left before the lead retires.
+        retires_after: Option<RefCell<u32>>,
+    }
+
+    impl FakeHerd {
+        fn merging() -> FakeHerd {
+            FakeHerd {
+                merges: true,
+                gates: true,
+                owner: Some(Owner {
+                    attended: false,
+                    merged_check: true,
+                }),
+                gate_answers: vec![],
+                gated: vec![],
+                asked: vec![],
+                woken: vec![],
+                retires_after: None,
+            }
+        }
+    }
+
+    impl Herd for FakeHerd {
+        fn retired(&self) -> bool {
+            let Some(left) = &self.retires_after else {
+                return false;
+            };
+            let mut left = left.borrow_mut();
+            *left = left.saturating_sub(1);
+            *left == 0
+        }
+
+        fn merges(&self) -> bool {
+            self.merges
+        }
+
+        fn gates(&self) -> bool {
+            self.gates
+        }
+
+        fn owner(&self, _: &str) -> Option<Owner> {
+            self.owner
+        }
+
+        fn gate(&mut self, sha: &str, base: &str) -> Result<Gated> {
+            self.gated.push((sha.into(), base.into()));
+            match self.gate_answers.is_empty() {
+                true => Ok(Gated::Passed),
+                false => self.gate_answers.remove(0).context("no broker is running"),
+            }
+        }
+
+        fn ask(&mut self, text: &str) -> Result<()> {
+            self.asked.push(text.into());
+            Ok(())
+        }
+
+        fn wake(&mut self, text: &str) {
+            self.woken.push(text.into());
+        }
+    }
+
+    struct FakeClock(Duration);
+
+    impl Clock for FakeClock {
+        fn elapsed(&self) -> Duration {
+            self.0
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            self.0 += duration;
+        }
+
+        fn now(&self) -> SystemTime {
+            SystemTime::UNIX_EPOCH + self.0
+        }
+    }
+
+    fn checked(name: &str, state: CheckState) -> Check {
+        Check {
+            name: name.into(),
+            state,
+        }
+    }
+
+    fn view(checks: Vec<Check>) -> View {
+        View {
+            state: PrState::Open,
+            head: SHA.into(),
+            head_branch: "feat/x".into(),
+            base: "main".into(),
+            conflicting: false,
+            checks,
+        }
+    }
+
+    fn green() -> View {
+        view(vec![
+            checked("check (ubuntu-latest)", CheckState::Passed),
+            checked("check (windows-2025)", CheckState::Passed),
+        ])
+    }
+
+    fn windows(state: CheckState) -> View {
+        view(vec![
+            checked("check (ubuntu-latest)", CheckState::Passed),
+            checked("check (windows-2025)", state),
+        ])
+    }
+
+    fn run(github: &FakeGithub, herd: &mut FakeHerd) -> Ending {
+        land(12, SHA, github, herd, &mut FakeClock(Duration::ZERO))
+    }
+
+    #[test]
+    fn a_green_pr_whose_gate_passes_merges_once_pinned_to_its_head() {
+        let github = FakeGithub::answering(vec![green()]);
+        let mut herd = FakeHerd::merging();
+
+        let ending = run(&github, &mut herd);
+
+        assert_eq!(ending, Ending::Merged);
+        assert_eq!(github.merges(), [(12, SHA.to_string())]);
+        assert_eq!(herd.gated, [(SHA.to_string(), "main".to_string())]);
+        assert_eq!(herd.woken, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_pending_windows_check_holds_the_merge_until_it_passes() {
+        let github = FakeGithub::answering(vec![
+            windows(CheckState::Pending),
+            windows(CheckState::Pending),
+            windows(CheckState::Passed),
+        ]);
+        let mut herd = FakeHerd::merging();
+        let mut clock = FakeClock(Duration::ZERO);
+
+        let ending = land(12, SHA, &github, &mut herd, &mut clock);
+
+        assert_eq!(ending, Ending::Merged);
+        assert_eq!(
+            clock.0,
+            POLL * 2,
+            "it merged on the first read with windows passed"
+        );
+        assert_eq!(github.merges().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_windows_check_wakes_the_lead_and_merges_nothing() {
+        let github = FakeGithub::answering(vec![windows(CheckState::Failed("failure".into()))]);
+        let mut herd = FakeHerd::merging();
+
+        let ending = run(&github, &mut herd);
+
+        let text =
+            "PR 12 at 0123456789ab: checks failed: check (windows-2025) (failure); not merged";
+        assert_eq!(ending, Ending::Woke(text.into()));
+        assert_eq!(herd.woken, [text]);
+        assert_eq!(herd.gated, Vec::<(String, String)>::new());
+        assert_eq!(github.merges(), Vec::<(u64, String)>::new());
+    }
+
+    #[test]
+    fn an_empty_rollup_or_an_unfinished_run_waits_rather_than_reads_as_green() {
+        let github = FakeGithub::answering(vec![view(vec![]), green()]);
+        github.runs_pending.replace(vec![true, false]);
+        let mut herd = FakeHerd::merging();
+        let mut clock = FakeClock(Duration::ZERO);
+
+        land(12, SHA, &github, &mut herd, &mut clock);
+
+        assert_eq!(
+            clock.0,
+            POLL * 2,
+            "empty, then green with a run unfinished, then green"
+        );
+        assert_eq!(github.merges().len(), 1);
+    }
+
+    #[test]
+    fn a_moved_head_a_conflict_a_closed_pr_or_a_failed_gate_wakes_the_lead_without_a_merge() {
+        let moved = View {
+            head: "fedcba9876543210fedcba9876543210fedcba98".into(),
+            ..green()
+        };
+        let conflicting = View {
+            conflicting: true,
+            ..green()
+        };
+        let closed = View {
+            state: PrState::Closed,
+            ..green()
+        };
+        let cases = [
+            (
+                moved,
+                None,
+                "its head moved to fedcba9876543210fedcba9876543210fedcba98",
+            ),
+            (conflicting, None, "it conflicts with main"),
+            (closed, None, "it was closed"),
+            (
+                green(),
+                Some("`cargo test` exit 101"),
+                "its gate failed: `cargo test` exit 101",
+            ),
+        ];
+        for (view, gate, why) in cases {
+            let github = FakeGithub::answering(vec![view]);
+            let mut herd = FakeHerd::merging();
+            herd.gate_answers = gate
+                .map(|out| Some(Gated::Failed(out.into())))
+                .into_iter()
+                .collect();
+
+            let ending = run(&github, &mut herd);
+
+            let text = format!("PR 12 at 0123456789ab: {why}; not merged");
+            assert_eq!(ending, Ending::Woke(text.clone()));
+            assert_eq!(herd.woken, [text]);
+            assert_eq!(github.merges(), Vec::<(u64, String)>::new(), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_merge_gh_refuses_wakes_the_lead() {
+        let mut github = FakeGithub::answering(vec![green()]);
+        github.merge_fails = true;
+        let mut herd = FakeHerd::merging();
+
+        let ending = run(&github, &mut herd);
+
+        let text = "PR 12 at 0123456789ab: the merge failed: \
+                    gh pr merge: Head branch was modified; not merged";
+        assert_eq!(ending, Ending::Woke(text.into()));
+    }
+
+    #[test]
+    fn with_merge_off_it_asks_with_the_pinned_merge_line_and_merges_nothing() {
+        let github = FakeGithub::answering(vec![green()]);
+        let mut herd = FakeHerd {
+            merges: false,
+            ..FakeHerd::merging()
+        };
+
+        let ending = run(&github, &mut herd);
+
+        assert_eq!(ending, Ending::Asked);
+        assert_eq!(
+            herd.asked,
+            [format!(
+                "PR 12 passed its checks and gate at {SHA}; merge it with: \
+                 gh pr merge 12 --squash --match-head-commit {SHA}"
+            )]
+        );
+        assert_eq!(github.merges(), Vec::<(u64, String)>::new());
+        assert_eq!(herd.woken, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_grill_s_pr_runs_no_gate() {
+        let github = FakeGithub::answering(vec![green()]);
+        let mut herd = FakeHerd {
+            owner: Some(Owner {
+                attended: true,
+                merged_check: true,
+            }),
+            ..FakeHerd::merging()
+        };
+
+        assert_eq!(run(&github, &mut herd), Ending::Merged);
+        assert_eq!(herd.gated, Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn a_herd_with_no_gate_hands_the_gate_back_rather_than_failing_it() {
+        let github = FakeGithub::answering(vec![green()]);
+        let mut herd = FakeHerd {
+            gates: false,
+            ..FakeHerd::merging()
+        };
+
+        run(&github, &mut herd);
+
+        assert_eq!(
+            herd.woken,
+            [
+                "PR 12 at 0123456789ab: its checks passed, but the herd sets no [lead] gate, \
+              so land ran none; gate it as before; not merged"
+            ]
+        );
+        assert_eq!(github.merges(), Vec::<(u64, String)>::new());
+    }
+
+    #[test]
+    fn a_merge_no_merged_check_will_report_wakes_the_lead() {
+        for owner in [
+            None,
+            Some(Owner {
+                attended: false,
+                merged_check: false,
+            }),
+        ] {
+            let github = FakeGithub::answering(vec![green()]);
+            let mut herd = FakeHerd {
+                owner,
+                ..FakeHerd::merging()
+            };
+
+            assert_eq!(run(&github, &mut herd), Ending::Merged);
+            assert_eq!(
+                herd.woken,
+                ["PR 12 merged at 0123456789ab, after its checks and gate passed"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_gate_waits_out_a_restarting_broker_then_merges() {
+        let github = FakeGithub::answering(vec![green()]);
+        let mut herd = FakeHerd {
+            gate_answers: vec![None, None, Some(Gated::Passed)],
+            ..FakeHerd::merging()
+        };
+
+        assert_eq!(run(&github, &mut herd), Ending::Merged);
+        assert_eq!(herd.gated.len(), 3);
+    }
+
+    #[test]
+    fn a_retiring_lead_stops_the_wait_without_a_merge_or_a_wake() {
+        let github = FakeGithub::answering(vec![windows(CheckState::Pending)]);
+        let mut herd = FakeHerd {
+            retires_after: Some(RefCell::new(3)),
+            ..FakeHerd::merging()
+        };
+
+        assert_eq!(run(&github, &mut herd), Ending::Stopped);
+        assert_eq!(github.merges(), Vec::<(u64, String)>::new());
+        assert_eq!(herd.woken, Vec::<String>::new());
+    }
+
+    #[test]
+    fn checks_that_never_finish_wake_the_lead_once_it_gives_up() {
+        let github = FakeGithub::answering(vec![windows(CheckState::Pending)]);
+        let mut herd = FakeHerd::merging();
+
+        let ending = run(&github, &mut herd);
+
+        assert_eq!(
+            ending,
+            Ending::Woke(
+                "PR 12 at 0123456789ab: its checks hadn't finished after 6h; not merged".into()
+            )
+        );
+    }
+
+    #[test]
+    fn gh_s_rollup_reads_skipped_as_passing_and_names_commit_statuses() {
+        let json = r#"{"state":"OPEN","headRefOid":"abc","headRefName":"feat/x",
+            "baseRefName":"stack/base","mergeable":"MERGEABLE","statusCheckRollup":[
+            {"__typename":"CheckRun","name":"check (windows-2025)","status":"COMPLETED","conclusion":"SKIPPED"},
+            {"__typename":"CheckRun","name":"check (ubuntu-latest)","status":"IN_PROGRESS","conclusion":""},
+            {"__typename":"CheckRun","name":"changes","status":"COMPLETED","conclusion":"CANCELLED"},
+            {"__typename":"StatusContext","context":"ci/external","state":"ERROR"}]}"#;
+
+        let view = parse_view(json).unwrap();
+
+        assert_eq!(
+            view.checks,
+            [
+                checked("check (windows-2025)", CheckState::Passed),
+                checked("check (ubuntu-latest)", CheckState::Pending),
+                checked("changes", CheckState::Failed("cancelled".into())),
+                checked("ci/external", CheckState::Failed("error".into())),
+            ]
+        );
+        assert_eq!(
+            (view.base.as_str(), view.conflicting),
+            ("stack/base", false)
+        );
+    }
+
+    #[test]
+    fn a_run_not_completed_is_pending() {
+        assert!(parse_runs_pending(r#"[{"status":"completed"},{"status":"queued"}]"#).unwrap());
+        assert!(!parse_runs_pending(r#"[{"status":"completed"}]"#).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_land_is_refused_saying_where_it_runs() {
+        let state = tempfile::tempdir().unwrap();
+
+        let refused = claim(state.path(), "lead-h", 12).unwrap_err();
+
+        assert_eq!(
+            refused.to_string(),
+            "refused: land's waiter runs on Linux and macOS only; merge with gh pr merge"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_claim_on_a_pr_is_refused_while_the_first_is_held() {
+        let state = tempfile::tempdir().unwrap();
+        let held = claim(state.path(), "lead-h", 12).unwrap();
+
+        let second = claim(state.path(), "lead-h", 12).unwrap_err();
+
+        assert_eq!(
+            second.to_string(),
+            "refused: a land of PR 12 already runs; it reports when it needs you"
+        );
+        claim(state.path(), "lead-h", 13).unwrap();
+        drop(held);
+        claim(state.path(), "lead-h", 12).unwrap();
+    }
+}
