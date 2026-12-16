@@ -16,8 +16,7 @@ use crate::report::member_of_own_pane;
 use crate::template::Template;
 use crate::trust::Trust;
 use crate::worktree::{
-    ensure_detached_clone, ensure_detached_worker_clone, ensure_worktree, is_clone,
-    planned_worktree, worktree_path,
+    ensure_detached_clone, ensure_worktree, is_clone, planned_worktree, worktree_path,
 };
 
 pub const BLOCKED_EXIT: i32 = 3;
@@ -58,8 +57,6 @@ pub enum Checkout {
     /// A clone at this slug's path, detached at origin's default branch: a
     /// reused one is moved there, a linked worktree already there kept.
     Detached(String),
-    /// [`Checkout::Detached`] for a lead, whose reused clone is never moved.
-    DetachedClone(String),
     /// A worktree [`Checkout::ensured`] already checked out, used as is.
     Ensured {
         path: PathBuf,
@@ -71,7 +68,7 @@ impl Checkout {
     fn branch(&self) -> Option<&str> {
         match self {
             Checkout::Branch(branch) => Some(branch),
-            Checkout::Detached(_) | Checkout::DetachedClone(_) => None,
+            Checkout::Detached(_) => None,
             Checkout::Ensured { branch, .. } => branch.as_deref(),
         }
     }
@@ -91,8 +88,7 @@ impl Checkout {
                 let held_by = live_agent_in(herdr, &worktree_path(repo, branch))?;
                 ensure_worktree(repo, branch, held_by.as_deref())
             }
-            Checkout::Detached(slug) => ensure_detached_worker_clone(repo, slug),
-            Checkout::DetachedClone(slug) => ensure_detached_clone(repo, slug),
+            Checkout::Detached(slug) => ensure_detached_clone(repo, slug),
             Checkout::Ensured { path, .. } => Ok(path.clone()),
         }
     }
@@ -100,9 +96,7 @@ impl Checkout {
     fn planned(&self, repo: &Path) -> Result<PathBuf> {
         match self {
             Checkout::Branch(branch) => planned_worktree(repo, branch),
-            Checkout::Detached(slug) | Checkout::DetachedClone(slug) => {
-                Ok(worktree_path(repo, slug))
-            }
+            Checkout::Detached(slug) => Ok(worktree_path(repo, slug)),
             Checkout::Ensured { path, .. } => Ok(path.clone()),
         }
     }
