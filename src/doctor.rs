@@ -43,7 +43,7 @@ pub struct Install {
     /// (`LongPathsEnabled`); `None` off Windows, or when unreadable.
     pub long_paths: Option<bool>,
     /// Where Git Bash is, or why it wasn't found; `None` off Windows, which needs none.
-    pub git_bash: Option<Result<PathBuf, String>>,
+    pub git_bash: Option<Result<PathBuf, crate::shell::NoGitBash>>,
     /// Where `install-hook` puts the skill for these settings; `None` without `HOME`.
     pub skill: Option<crate::skill::Layout>,
     /// The lead whose broker runs this doctor, as an `after_merge` of its feed.
@@ -175,17 +175,10 @@ fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {
     })
 }
 
-fn git_bash_check(found: &Result<PathBuf, String>) -> Check {
+fn git_bash_check(found: &Result<PathBuf, crate::shell::NoGitBash>) -> Check {
     match found {
         Ok(bash) => ok("git bash", bash.display().to_string()),
-        Err(why) => failure(
-            "git bash",
-            why.clone(),
-            "install Git for Windows (https://gitforwindows.org), \
-             or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe in loopherd's own \
-             environment: Claude Code's settings.json \"env\" reaches only what Claude Code starts"
-                .into(),
-        ),
+        Err(missing) => failure("git bash", missing.why.clone(), missing.remedy.into()),
     }
 }
 
@@ -3683,17 +3676,18 @@ mod tests {
     }
 
     #[test]
-    fn on_native_windows_doctor_fails_without_git_bash_naming_git_for_windows() {
+    fn on_native_windows_doctor_fails_without_git_bash_giving_the_lookups_remedy_once() {
         let mut m = machine(&ALL);
-        m.install.git_bash = Some(Err("no Git Bash found".into()));
+        m.install.git_bash = Some(Err(crate::shell::NoGitBash {
+            why: r"CLAUDE_CODE_GIT_BASH_PATH is C:\Gti\bin\bash.exe, which is not a file".into(),
+            remedy: "correct CLAUDE_CODE_GIT_BASH_PATH, or unset it",
+        }));
 
         assert_eq!(
             problems(&m, &herdr()),
             [
-                "failure git bash: no Git Bash found; fix: install Git for Windows \
-              (https://gitforwindows.org), or set CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe \
-              in loopherd's own environment: Claude Code's settings.json \"env\" reaches \
-              only what Claude Code starts"
+                "failure git bash: CLAUDE_CODE_GIT_BASH_PATH is C:\\Gti\\bin\\bash.exe, which is \
+              not a file; fix: correct CLAUDE_CODE_GIT_BASH_PATH, or unset it"
             ]
         );
 
