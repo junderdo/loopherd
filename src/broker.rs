@@ -34,6 +34,8 @@ use crate::herd::{AddRequest, Paths};
 use crate::herdr::Herdr;
 use crate::ledger::{Ledger, Process};
 use crate::lock::Lock;
+#[cfg(windows)]
+use crate::process::alive;
 use crate::process::{self, Procs};
 use crate::report::{Body, Kind, Mailboxes};
 use crate::restart::RestartRequest;
@@ -1576,7 +1578,8 @@ struct Broker<'a> {
 impl Broker<'_> {
     /// Request `name` as a job for its lane, or `None` once it is answered
     /// here: refused unread, or because the lead is retired. A request whose
-    /// name can't name a reply, or that has a reply already, is only removed.
+    /// name can't name a reply, or that has a reply already, is only removed;
+    /// one that can't be opened yet is left for a later round.
     fn job(
         &self,
         requests: &Arc<Dir>,
@@ -1594,8 +1597,9 @@ impl Broker<'_> {
             return None;
         }
         let reply = match requests.read_request(name) {
-            Ok(_) if retired() => Reply::Refused(self.retired()),
-            Ok(op) => {
+            Ok(None) => return None,
+            Ok(Some(_)) if retired() => Reply::Refused(self.retired()),
+            Ok(Some(op)) => {
                 return Some(Job {
                     requests: requests.clone(),
                     name: name.into(),
@@ -1946,13 +1950,31 @@ impl Dir {
         names
     }
 
-    /// Request `name`, refusing anything but a small regular file of one known op.
-    fn read_request(&self, name: &str) -> Result<Op> {
-        use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_OPEN};
+    /// Request `name`, refusing anything but a small regular file of one known op,
+    /// or `None` while it can't be opened yet.
+    fn read_request(&self, name: &str) -> Result<Option<Op>> {
+        use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+        use windows_sys::Win32::Foundation::{
+            ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION,
+        };
         use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_READ_DATA};
         let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
-        let file = windows_dir::open_at(&self.0, name, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE)
-            .map_err(|_| anyhow!("not a request: not a plain file"))?;
+        // Opened as any entry, so only what it is refuses it as not a plain file.
+        let file = match windows_dir::open_at(&self.0, name, access, FILE_OPEN, 0) {
+            Ok(file) => file,
+            Err(e)
+                if [
+                    ERROR_SHARING_VIOLATION,
+                    ERROR_DELETE_PENDING,
+                    ERROR_FILE_NOT_FOUND,
+                ]
+                .map(|code| Some(code as i32))
+                .contains(&e.raw_os_error()) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => bail!("not a request: it can't be opened: {e}"),
+        };
         let meta = file.metadata().context("not a request")?;
         // A hard link would hand the broker a file the lead can't read itself.
         let links = crate::platform::file_id(&file)
@@ -1967,7 +1989,7 @@ impl Dir {
         let mut text = vec![];
         file.take(MAX_REQUEST + 1).read_to_end(&mut text)?;
         let request: Request = serde_json::from_slice(&text).context(MALFORMED)?;
-        Ok(request.op)
+        Ok(Some(request.op))
     }
 
     /// Whether entry `name` is still there, reparse point or not.
@@ -1999,16 +2021,19 @@ mod windows_dir {
         NtCreateFile,
     };
     use windows_sys::Win32::Foundation::{
-        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, OBJ_CASE_INSENSITIVE,
-        RtlNtStatusToDosError, UNICODE_STRING,
+        ERROR_DELETE_PENDING, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_DELETE_PENDING,
+        UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-        FILE_FULL_DIR_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
-        FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
+        DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+        FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
+        FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, ReOpenFile, SYNCHRONIZE,
         SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -2062,6 +2087,10 @@ mod windows_dir {
                 0,
             )
         };
+        // Mapped apart, as RtlNtStatusToDosError makes it ERROR_ACCESS_DENIED.
+        if status == STATUS_DELETE_PENDING {
+            return Err(io::Error::from_raw_os_error(ERROR_DELETE_PENDING as i32));
+        }
         if status < 0 {
             // SAFETY: takes no pointers.
             let code = unsafe { RtlNtStatusToDosError(status) };
@@ -2126,9 +2155,12 @@ mod windows_dir {
         }
     }
 
+    /// The access [`remove_at`] opens an entry with.
+    pub const REMOVING: FILE_ACCESS_RIGHTS = DELETE | FILE_READ_ATTRIBUTES;
+
     /// Removes entry `name` of `dir` by handle; a folder that isn't empty stays.
     pub fn remove_at(dir: &File, name: &str) -> io::Result<()> {
-        let entry = open_at(dir, name, DELETE | FILE_READ_ATTRIBUTES, FILE_OPEN, 0)?;
+        let entry = open_at(dir, name, REMOVING, FILE_OPEN, 0)?;
         let posix = FILE_DISPOSITION_INFO_EX {
             Flags: FILE_DISPOSITION_FLAG_DELETE
                 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
@@ -2158,8 +2190,55 @@ mod windows_dir {
         if !unsupported {
             return Err(e);
         }
+        mark_deleted(&entry)
+    }
+
+    /// Deletes `entry` the pre-POSIX way: its name stays listed until its last handle closes.
+    pub fn mark_deleted(entry: &File) -> io::Result<()> {
+        // This class can't ignore the read-only attribute, so it is cleared first; never
+        // through a hard link, whose attributes are its other names' too.
+        let attributes = entry.metadata()?.file_attributes();
+        if attributes & FILE_ATTRIBUTE_READONLY != 0 && crate::platform::file_id(entry)?.links == 1
+        {
+            let writable = match attributes & !FILE_ATTRIBUTE_READONLY {
+                0 => FILE_ATTRIBUTE_NORMAL,
+                left => left,
+            };
+            // Zero times leave them as they are.
+            let basic = FILE_BASIC_INFO {
+                FileAttributes: writable,
+                ..Default::default()
+            };
+            // Asked for only here: unlike DELETE, the folder's rights can't grant it.
+            // SAFETY: `entry` keeps its handle open for the call.
+            let writing = unsafe {
+                ReOpenFile(
+                    entry.as_raw_handle(),
+                    FILE_WRITE_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                )
+            };
+            if writing == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: ReOpenFile just returned this handle, owned by nothing else.
+            let writing = unsafe { File::from_raw_handle(writing) };
+            // SAFETY: `basic` is the struct this class takes, sized to match, and `writing` is open.
+            if unsafe {
+                SetFileInformationByHandle(
+                    writing.as_raw_handle(),
+                    FileBasicInfo,
+                    (&raw const basic).cast(),
+                    std::mem::size_of_val(&basic) as u32,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
         let plain = FILE_DISPOSITION_INFO { DeleteFile: true };
-        // SAFETY: as above, with the older class's struct.
+        // SAFETY: `plain` is the struct this class takes, sized to match, and `entry` is open.
         if unsafe {
             SetFileInformationByHandle(
                 entry.as_raw_handle(),
@@ -2236,7 +2315,7 @@ impl Dir {
     }
 
     /// Request `name`, refusing anything but a small regular file of one known op.
-    fn read_request(&self, name: &str) -> Result<Op> {
+    fn read_request(&self, name: &str) -> Result<Option<Op>> {
         let c_name = CString::new(name)?;
         // SAFETY: openat on a descriptor `self` keeps open and a C string.
         let fd = unsafe {
@@ -2262,7 +2341,7 @@ impl Dir {
         let mut text = vec![];
         file.take(MAX_REQUEST + 1).read_to_end(&mut text)?;
         let request: Request = serde_json::from_slice(&text).context(MALFORMED)?;
-        Ok(request.op)
+        Ok(Some(request.op))
     }
 
     /// Whether entry `name` is still there, symlink or not.
@@ -2443,20 +2522,31 @@ impl Client {
             }
             if Instant::now() >= given_up {
                 // Withdrawn before looking for the mark, so a broker that hasn't marked it won't run it.
-                let _ = std::fs::remove_file(self.requests.join(format!("{id}.json")));
+                let withdrawal = std::fs::remove_file(self.requests.join(format!("{id}.json")));
                 if reply.exists() {
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
                 }
                 let waited = humantime::format_duration(answer_within);
+                let check = match op {
+                    Op::Report { .. } => {
+                        format!("check loopherd reports --all {lead} before reporting again")
+                    }
+                    _ => "check before asking again".into(),
+                };
+                // Still there, as one held open without delete sharing stays on Windows, the broker may yet run it.
+                let kept = withdrawal
+                    .err()
+                    .filter(|e| e.kind() != std::io::ErrorKind::NotFound);
+                if let Some(e) = kept {
+                    bail!(
+                        "{lead}'s broker didn't start {} within {waited}, and it couldn't be \
+                         withdrawn ({e}), so the broker may still run it; {check}",
+                        op.command(),
+                    );
+                }
                 let started = self.replies.join(format!("{id}.started")).exists();
                 if started || !marks_starts(&self.lock) {
-                    let check = match op {
-                        Op::Report { .. } => {
-                            format!("check loopherd reports --all {lead} before reporting again")
-                        }
-                        _ => "check before asking again".into(),
-                    };
                     bail!(
                         "{lead}'s broker didn't answer {} within {waited}; it may still be carrying it out, \
                          so {check}, and check the broker with loopherd doctor",
@@ -3235,11 +3325,6 @@ fn not_a_broker(recorded: Option<u32>, lead: &str) -> String {
     recorded
         .map(|pid| format!(" (pid {pid}, which its pid file names, isn't loopherd broker {lead})"))
         .unwrap_or_default()
-}
-
-#[cfg(windows)]
-fn alive(pid: u32) -> bool {
-    process::ProcFs.start(pid).is_some()
 }
 
 #[cfg(unix)]
@@ -5607,6 +5692,59 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_cant_be_withdrawn_is_said_to_maybe_still_run() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let world = World::new();
+        let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        std::fs::write(lock_file(&world.paths, "lead-h"), "300\nmarks\n").unwrap();
+        let client = Client {
+            answer_within: Some(Duration::from_millis(500)),
+            ..world.client()
+        };
+        let requests = requests_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(&requests).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let locking = std::thread::spawn({
+            let requests = requests.clone();
+            move || {
+                // The rename, not the dotted temp file before it, so the chmod can't fail the write.
+                wait_for("the client never wrote its request", || {
+                    std::fs::read_dir(&requests).unwrap().any(|entry| {
+                        let name = entry.unwrap().file_name();
+                        let name = name.to_string_lossy();
+                        name.ends_with(".json") && !name.starts_with('.')
+                    })
+                });
+                std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+            }
+        });
+
+        let err = client.call(&tell("lh-1", "hi")).unwrap_err();
+
+        locking.join().unwrap();
+        let left = std::fs::read_dir(&requests).unwrap().count();
+        mode(0o755);
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with(
+                "lead-h's broker didn't start tell within 500ms, and it couldn't be withdrawn ("
+            ),
+            "{err}"
+        );
+        assert!(
+            err.ends_with("so the broker may still run it; check before asking again"),
+            "{err}"
+        );
+        assert_eq!(left, 1);
+    }
+
+    #[test]
     fn a_broker_that_writes_no_start_marks_may_still_be_running_what_timed_out() {
         let world = World::new();
         let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
@@ -5902,6 +6040,38 @@ mod tests {
     fn reply_to(world: &World, id: &str) -> Option<Reply> {
         let text = std::fs::read(replies_dir(&world.paths, "lead-h").join(format!("{id}.json")));
         Some(serde_json::from_slice(&text.ok()?).unwrap())
+    }
+
+    #[test]
+    fn a_reply_already_written_is_not_overwritten_by_a_refusal_once_its_lead_retires() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let replies = replies_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(requests_dir(&world.paths, "lead-h")).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        let done = Reply::Done {
+            out: "told lh-1".into(),
+            err: String::new(),
+            code: 0,
+        };
+        write_reply(&replies, "0-001", &done);
+        hand_over(&world, "0-001", &tell("lh-1", "hi"));
+        world.retire("lead-h");
+
+        let (served, herdr) = world.serve(telling_herdr()).join().unwrap();
+
+        assert_eq!(served.unwrap(), Served::Retired);
+        let reply = reply_to(&world, "0-001");
+        assert!(
+            matches!(&reply, Some(Reply::Done { out, code: 0, .. }) if out == "told lh-1"),
+            "{reply:?}"
+        );
+        assert!(
+            !requests_dir(&world.paths, "lead-h")
+                .join("0-001.json")
+                .exists()
+        );
+        assert!(herdr.prompts().is_empty());
     }
 
     #[test]
@@ -10078,15 +10248,17 @@ mod windows_tests {
         std::fs::hard_link(&secret, folder.join("hard.json")).unwrap();
         crate::platform::link_dir(&victim, &folder.join("junction.json")).unwrap();
         std::fs::write(folder.join("plain.json"), TELL).unwrap();
+        std::fs::create_dir(folder.join("folder.json")).unwrap();
 
         let refusal = |name| format!("{:#}", requests.read_request(name).unwrap_err());
 
+        assert_eq!(refusal("folder.json"), "not a request: not a plain file");
         assert_eq!(refusal("hard.json"), "not a request: not a plain file");
         assert_eq!(refusal("junction.json"), "not a request: not a plain file");
-        assert!(requests.read_request("plain.json").is_ok());
+        assert!(matches!(requests.read_request("plain.json"), Ok(Some(_))));
         assert_eq!(
             requests.names(),
-            ["hard.json", "junction.json", "plain.json"]
+            ["folder.json", "hard.json", "junction.json", "plain.json"]
         );
         for name in requests.names() {
             requests.remove(&name);
@@ -10098,6 +10270,95 @@ mod windows_tests {
             std::fs::read_to_string(victim.join("kept.json")).unwrap(),
             TELL
         );
+    }
+
+    /// A requests folder under a fresh root, holding `0-001.json`, whose path comes back too.
+    fn one_request() -> (tempfile::TempDir, Dir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let requests = Dir::open(root.path(), &["broker", "lead-h", "requests"]).unwrap();
+        let path = root.path().join("broker/lead-h/requests/0-001.json");
+        std::fs::write(&path, TELL).unwrap();
+        (root, requests, path)
+    }
+
+    fn opened_to_remove(requests: &Dir, name: &str) -> std::fs::File {
+        use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+        windows_dir::open_at(&requests.0, name, windows_dir::REMOVING, FILE_OPEN, 0).unwrap()
+    }
+
+    #[test]
+    fn a_request_held_without_sharing_is_left_for_a_later_round() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_root, requests, path) = one_request();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+
+        let while_held = requests.read_request("0-001.json");
+        drop(held);
+
+        assert!(matches!(while_held, Ok(None)), "{while_held:?}");
+        let once_let_go = requests.read_request("0-001.json");
+        assert!(
+            matches!(once_let_go, Ok(Some(Op::Tell { .. }))),
+            "{once_let_go:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_gone_before_it_is_read_is_left_unrefused() {
+        let (_root, requests, path) = one_request();
+        std::fs::remove_file(&path).unwrap();
+
+        let gone = requests.read_request("0-001.json");
+
+        assert!(matches!(gone, Ok(None)), "{gone:?}");
+    }
+
+    #[test]
+    fn a_request_deleted_while_another_handle_is_open_is_left_unrefused() {
+        let (_root, requests, path) = one_request();
+        let entry = opened_to_remove(&requests, "0-001.json");
+        windows_dir::mark_deleted(&entry).unwrap();
+
+        let (listed, pending) = (requests.names(), requests.read_request("0-001.json"));
+        drop(entry);
+
+        assert_eq!(listed, ["0-001.json"]);
+        assert!(matches!(pending, Ok(None)), "{pending:?}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_pre_posix_delete_removes_a_read_only_request() {
+        let (_root, requests, path) = one_request();
+        let mut read_only = std::fs::metadata(&path).unwrap().permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+
+        let deleted = windows_dir::mark_deleted(&opened_to_remove(&requests, "0-001.json"));
+
+        assert!(deleted.is_ok(), "{deleted:?}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_pre_posix_delete_leaves_a_read_only_hard_links_other_name_read_only() {
+        let (root, requests, _) = one_request();
+        let secret = root.path().join("secret");
+        std::fs::write(&secret, TELL).unwrap();
+        let mut read_only = std::fs::metadata(&secret).unwrap().permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&secret, read_only).unwrap();
+        let link = root.path().join("broker/lead-h/requests/hard.json");
+        std::fs::hard_link(&secret, &link).unwrap();
+
+        let deleted = windows_dir::mark_deleted(&opened_to_remove(&requests, "hard.json"));
+
+        assert!(deleted.is_err());
+        assert!(std::fs::metadata(&secret).unwrap().permissions().readonly());
     }
 
     #[test]
