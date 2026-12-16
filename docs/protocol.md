@@ -82,7 +82,8 @@ An event is one JSON object:
 - A herd's log exists from its first event. A served herd's first events
   hold the state the server adopted from its files, with authority write
   IDs (below).
-- v1 keeps all history. Compaction comes later.
+- An authority keeps a herd's history whole until it compacts the log
+  (below).
 
 ### Cursors
 
@@ -93,6 +94,8 @@ after a disconnect, so it neither misses nor repeats an event. A cursor
 greater than the herd's last `seq` is refused with `cursor_ahead`. The
 client's cursor then belongs to some other history, for example after a
 server's state was reset, and the client must start again from a snapshot.
+A cursor below the log's compaction is refused with `cursor_compacted`
+(below), and the client likewise starts again from a snapshot.
 
 ### Snapshots
 
@@ -100,6 +103,35 @@ A **snapshot** is the herd's state folded from events 1 to its `cursor`.
 A new client takes a snapshot, then follows the log after the snapshot's
 cursor. The fold is the authority's; clients apply later events with the
 same fold.
+
+### Compaction
+
+An authority may **compact** a herd's log through a `seq` it chooses, from
+0 to the log's last `seq` (D295); compacting through 0 drops nothing.
+The events up to that `seq` are folded into a stored snapshot and dropped. When to compact is the authority's policy;
+this page fixes only what compaction must keep:
+
+- **Numbering continues unchanged.** The next event takes the next `seq`,
+  as if nothing had been dropped.
+- **Snapshots are unchanged.** A snapshot after compaction equals the one
+  before it, and later events fold onto it as before.
+- **Write IDs still apply once.** For every compacted event the authority
+  keeps its write ID, its `seq` and enough to tell a same body from another
+  (the body itself, or a digest of a canonical form of it that orders keys).
+  A retry of a compacted write is a duplicate or `write_id_reused`, exactly
+  as before compaction.
+- **A cursor below the compaction is refused.** Reading after a cursor
+  below the compacted `seq` is refused with `cursor_compacted`, carrying
+  the compacted `seq` as `compacted`. The client's cursor is still part of
+  this history, but the events it lacks are gone, so the client starts
+  again from a snapshot. A cursor equal to the compacted `seq` or above it
+  reads as before.
+
+Compaction is per herd: compacting one herd's log leaves every other
+herd's untouched. Compacting through a `seq` at or below an earlier
+compaction changes nothing. Compaction has no message on the socket; it is
+the authority's own act. `HerdLog::compact` past the last `seq` is refused
+with `LogError::CursorAhead`, which no client ever sees.
 
 ### Write IDs
 
@@ -178,6 +210,9 @@ Before the upgrade it is the HTTP response body. On the socket it is a frame
 answers a write. A `cursor_ahead` error also carries the refused `cursor`
 and the log's last `seq` as `head`:
 `{"type": "error", "code": "cursor_ahead", "message": "…", "cursor": 2, "head": 1}`.
+A `cursor_compacted` error carries the refused `cursor` and the `seq` the
+log was compacted through as `compacted`:
+`{"type": "error", "code": "cursor_compacted", "message": "…", "cursor": 2, "compacted": 40}`.
 Clients act on `code` and these fields, never on `message`.
 
 | `code` | HTTP | On the socket | When |
@@ -188,6 +223,7 @@ Clients act on `code` and these fields, never on `message`.
 | `bad_herd_name` | 400 | | The path's herd isn't a herd name |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
+| `cursor_compacted` | | frame, then close `4410` | `follow` cursor below the log's compaction; carries `cursor` and `compacted` |
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
@@ -205,8 +241,16 @@ after a cursor, refusing a cursor ahead, applying a repeated write ID once,
 refusing a reused ID with a different body, a retry with its object keys
 reordered as a duplicate, per-herd write IDs, snapshots
 as the fold up to their cursor, following a snapshot without missing or
-repeating an event, unknown herds, bad names and IDs, and one total order
-under concurrent writers.
+repeating an event, compaction (snapshots and numbering unchanged across it,
+a cursor below it refused, retries of compacted writes applied once, and
+compaction per herd, compacting past the end refused, and compacting at or
+below an earlier compaction ignored),
+unknown herds, bad names and IDs, and one total order under concurrent
+writers.
+
+The compaction checks call `HerdLog::compact`, which the socket doesn't
+carry. A placement reached through the client runs them through a
+test-only way to compact its authority (LH-1184).
 
 A placement runs the suite with
 `herd_log_conformance!(|fold| <a fresh, empty log of that placement, folding with fold>)`.

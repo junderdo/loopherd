@@ -41,7 +41,15 @@ pub enum LogError {
     BadHerdName(String),
     BadWriteId(String),
     UnknownHerd(String),
-    CursorAhead { cursor: u64, head: u64 },
+    CursorAhead {
+        cursor: u64,
+        head: u64,
+    },
+    /// The events after `cursor` up to `compacted` were folded into the snapshot and dropped.
+    CursorCompacted {
+        cursor: u64,
+        compacted: u64,
+    },
     WriteIdReused(String),
 }
 
@@ -53,6 +61,7 @@ impl LogError {
             LogError::BadWriteId(_) => "bad_write_id",
             LogError::UnknownHerd(_) => "unknown_herd",
             LogError::CursorAhead { .. } => "cursor_ahead",
+            LogError::CursorCompacted { .. } => "cursor_compacted",
             LogError::WriteIdReused(_) => "write_id_reused",
         }
     }
@@ -70,6 +79,10 @@ impl std::fmt::Display for LogError {
             LogError::CursorAhead { cursor, head } => {
                 write!(f, "cursor {cursor} is past the log's last event, {head}")
             }
+            LogError::CursorCompacted { cursor, compacted } => write!(
+                f,
+                "cursor {cursor} is before the log's compaction at {compacted}; start again from a snapshot"
+            ),
             LogError::WriteIdReused(id) => {
                 write!(
                     f,
@@ -90,8 +103,14 @@ pub trait HerdLog: Send + Sync {
     /// [`LogError::WriteIdReused`].
     fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError>;
     /// `herd`'s events after `cursor`, in order; cursor 0 reads from the start.
+    /// A cursor before the last compaction is [`LogError::CursorCompacted`].
     fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError>;
     fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError>;
+    /// Folds `herd`'s events up to `through` into its stored snapshot and
+    /// drops them. Numbering, snapshots and write-ID dedupe are unchanged;
+    /// only reads after a cursor below `through` are refused. A `through` at
+    /// or below an earlier compaction changes nothing.
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError>;
 }
 
 /// A log held in this process's memory.
@@ -101,9 +120,26 @@ pub struct InProcessLog {
 }
 
 struct Herd {
+    /// The events after `compacted`.
     events: Vec<Event>,
+    compacted: u64,
     applied: HashMap<String, u64>,
+    /// Compacted writes' bodies, so a retry of one is still compared.
+    compacted_bodies: HashMap<String, Value>,
     state: Value,
+}
+
+impl Herd {
+    fn head(&self) -> u64 {
+        self.compacted + self.events.len() as u64
+    }
+
+    fn body_of(&self, write_id: &str, seq: u64) -> &Value {
+        match seq <= self.compacted {
+            true => &self.compacted_bodies[write_id],
+            false => &self.events[(seq - self.compacted) as usize - 1].body,
+        }
+    }
 }
 
 impl InProcessLog {
@@ -122,16 +158,18 @@ impl HerdLog for InProcessLog {
         let mut herds = self.herds.lock().unwrap();
         let log = herds.entry(herd.to_string()).or_insert_with(|| Herd {
             events: vec![],
+            compacted: 0,
+            compacted_bodies: HashMap::new(),
             applied: HashMap::new(),
             state: Value::Null,
         });
         if let Some(&seq) = log.applied.get(write_id) {
-            return match log.events[seq as usize - 1].body == body {
+            return match *log.body_of(write_id, seq) == body {
                 true => Ok(Appended::Duplicate(seq)),
                 false => Err(LogError::WriteIdReused(write_id.into())),
             };
         }
-        let seq = log.events.len() as u64 + 1;
+        let seq = log.head() + 1;
         let event = Event {
             seq,
             write_id: write_id.into(),
@@ -149,11 +187,15 @@ impl HerdLog for InProcessLog {
         let log = herds
             .get(herd)
             .ok_or_else(|| LogError::UnknownHerd(herd.into()))?;
-        let head = log.events.len() as u64;
+        let head = log.head();
         if cursor > head {
             return Err(LogError::CursorAhead { cursor, head });
         }
-        Ok(log.events[cursor as usize..].to_vec())
+        if cursor < log.compacted {
+            let compacted = log.compacted;
+            return Err(LogError::CursorCompacted { cursor, compacted });
+        }
+        Ok(log.events[(cursor - log.compacted) as usize..].to_vec())
     }
 
     fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
@@ -163,9 +205,31 @@ impl HerdLog for InProcessLog {
             .get(herd)
             .ok_or_else(|| LogError::UnknownHerd(herd.into()))?;
         Ok(Snapshot {
-            cursor: log.events.len() as u64,
+            cursor: log.head(),
             state: log.state.clone(),
         })
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        check_herd(herd)?;
+        let mut herds = self.herds.lock().unwrap();
+        let log = herds
+            .get_mut(herd)
+            .ok_or_else(|| LogError::UnknownHerd(herd.into()))?;
+        let head = log.head();
+        if through > head {
+            return Err(LogError::CursorAhead {
+                cursor: through,
+                head,
+            });
+        }
+        if through > log.compacted {
+            let dropped = log.events.drain(..(through - log.compacted) as usize);
+            log.compacted_bodies
+                .extend(dropped.map(|event| (event.write_id, event.body)));
+            log.compacted = through;
+        }
+        Ok(())
     }
 }
 
@@ -250,6 +314,24 @@ pub mod conformance {
         assert_eq!(err.code(), "cursor_ahead");
     }
 
+    pub fn a_read_from_below_the_compaction_is_refused(make: Make) {
+        let log = new(make);
+        for n in 1..=4 {
+            append(&*log, "alpha", &format!("w{n}"), json!(n));
+        }
+        log.compact("alpha", 3).unwrap();
+        let err = log.read_after("alpha", 2).unwrap_err();
+        assert_eq!(
+            err,
+            LogError::CursorCompacted {
+                cursor: 2,
+                compacted: 3
+            }
+        );
+        assert_eq!(err.code(), "cursor_compacted");
+        assert_eq!(seqs(&log.read_after("alpha", 3).unwrap()), [4]);
+    }
+
     pub fn a_repeated_write_id_applies_once(make: Make) {
         let log = new(make);
         append(&*log, "alpha", "w1", json!({"say": "hi"}));
@@ -260,6 +342,29 @@ pub mod conformance {
         let snapshot = log.snapshot("alpha").unwrap();
         assert_eq!(snapshot.cursor, 2);
         assert_eq!(snapshot.state, json!([{"say": "hi"}, 2]));
+    }
+
+    pub fn a_retry_of_a_compacted_write_still_applies_once(make: Make) {
+        let log = new(make);
+        let body: Value = serde_json::from_str(r#"{"kind": "say", "to": "lh-1"}"#).unwrap();
+        append(&*log, "alpha", "w1", body);
+        append(&*log, "alpha", "w2", json!(2));
+        append(&*log, "alpha", "w3", json!(3));
+        log.compact("alpha", 1).unwrap();
+        log.compact("alpha", 2).unwrap();
+        let reordered: Value = serde_json::from_str(r#"{"to": "lh-1", "kind": "say"}"#).unwrap();
+        assert_eq!(
+            log.append("alpha", "w1", reordered),
+            Ok(Appended::Duplicate(1))
+        );
+        assert_eq!(
+            log.append("alpha", "w2", json!(2)),
+            Ok(Appended::Duplicate(2))
+        );
+        let err = log.append("alpha", "w2", json!("other")).unwrap_err();
+        assert_eq!(err, LogError::WriteIdReused("w2".into()));
+        assert_eq!(log.snapshot("alpha").unwrap().cursor, 3);
+        assert_eq!(log.append("beta", "w1", json!("b")), Ok(Appended::New(1)));
     }
 
     pub fn racing_retries_of_one_write_apply_once(make: Make) {
@@ -370,6 +475,68 @@ pub mod conformance {
         assert_eq!(state, log.snapshot("alpha").unwrap().state);
     }
 
+    pub fn compaction_keeps_the_snapshot_and_the_numbering(make: Make) {
+        let log = new(make);
+        for n in 1..=3 {
+            append(&*log, "alpha", &format!("w{n}"), json!(n));
+        }
+        let before = log.snapshot("alpha").unwrap();
+        log.compact("alpha", 2).unwrap();
+        assert_eq!(log.snapshot("alpha").unwrap(), before);
+        log.compact("alpha", 3).unwrap();
+        assert_eq!(log.snapshot("alpha").unwrap(), before);
+        assert_eq!(
+            log.read_after("alpha", 2),
+            Err(LogError::CursorCompacted {
+                cursor: 2,
+                compacted: 3
+            })
+        );
+        assert_eq!(append(&*log, "alpha", "w4", json!(4)), 4);
+        let follow = log.read_after("alpha", before.cursor).unwrap();
+        assert_eq!(seqs(&follow), [4]);
+        assert_eq!(follow[0].write_id, "w4");
+        let after = log.snapshot("alpha").unwrap();
+        assert_eq!(after.cursor, 4);
+        assert_eq!(after.state, json!([1, 2, 3, 4]));
+    }
+
+    pub fn compacting_past_the_last_event_or_an_unknown_herd_is_refused(make: Make) {
+        let log = new(make);
+        append(&*log, "alpha", "w1", json!(1));
+        append(&*log, "alpha", "w2", json!(2));
+        let err = log.compact("alpha", 3).unwrap_err();
+        assert_eq!(err, LogError::CursorAhead { cursor: 3, head: 2 });
+        assert_eq!(log.read_after("alpha", 0).map(|e| seqs(&e)), Ok(vec![1, 2]));
+        let unknown = LogError::UnknownHerd("beta".into());
+        assert_eq!(log.compact("beta", 0), Err(unknown));
+        assert_eq!(log.compact("a/b", 0).unwrap_err().code(), "bad_herd_name");
+    }
+
+    pub fn compacting_at_or_below_an_earlier_compaction_changes_nothing(make: Make) {
+        let log = new(make);
+        for n in 1..=3 {
+            append(&*log, "alpha", &format!("w{n}"), json!(n));
+        }
+        append(&*log, "beta", "w1", json!("beta"));
+        log.compact("alpha", 2).unwrap();
+        let snapshot = log.snapshot("alpha").unwrap();
+        log.compact("alpha", 2).unwrap();
+        log.compact("alpha", 1).unwrap();
+        log.compact("alpha", 0).unwrap();
+        assert_eq!(log.snapshot("alpha").unwrap(), snapshot);
+        assert_eq!(seqs(&log.read_after("beta", 0).unwrap()), [1]);
+        let err = log.read_after("alpha", 1).unwrap_err();
+        assert_eq!(
+            err,
+            LogError::CursorCompacted {
+                cursor: 1,
+                compacted: 2
+            }
+        );
+        assert_eq!(seqs(&log.read_after("alpha", 2).unwrap()), [3]);
+    }
+
     pub fn a_snapshot_taken_during_writes_matches_its_cursor(make: Make) {
         let log = new(make);
         append(&*log, "alpha", "w0", json!(0));
@@ -451,13 +618,18 @@ macro_rules! herd_log_conformance {
             each_herd_numbers_its_events_from_1_with_no_gaps,
             a_read_resumes_after_its_cursor,
             a_cursor_past_the_last_event_is_refused,
+            a_read_from_below_the_compaction_is_refused,
             a_repeated_write_id_applies_once,
             a_write_id_reused_with_another_body_is_refused,
+            a_retry_of_a_compacted_write_still_applies_once,
             racing_retries_of_one_write_apply_once,
             a_retry_with_its_object_keys_reordered_is_a_duplicate,
             write_ids_are_per_herd,
             a_snapshot_is_the_fold_of_every_event_up_to_its_cursor,
             following_a_snapshot_misses_and_repeats_nothing,
+            compaction_keeps_the_snapshot_and_the_numbering,
+            compacting_past_the_last_event_or_an_unknown_herd_is_refused,
+            compacting_at_or_below_an_earlier_compaction_changes_nothing,
             a_snapshot_taken_during_writes_matches_its_cursor,
             a_herd_never_written_is_unknown,
             a_bad_herd_name_or_write_id_is_refused_and_appends_nothing,
@@ -509,6 +681,10 @@ mod tests {
 
         fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
             self.inner.snapshot(herd)
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.inner.compact(herd, through)
         }
     }
 
