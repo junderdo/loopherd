@@ -1,6 +1,6 @@
 //! A log held in memory and journaled to `<dir>/<herd>.jsonl`, one line per event or compaction, so a restart folds the same log back.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ pub struct JournaledLog {
     memory: InProcessLog,
     journals: Mutex<Journals>,
     broken: AtomicBool,
-    _lock: File,
+    _lock: DirLock,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -169,14 +169,70 @@ impl JournaledLog {
     }
 }
 
-fn lock_dir(dir: &Path) -> Result<File> {
+/// Directories this process serves. An `fcntl` lock belongs to the process, so this set refuses a second authority in it.
+static SERVING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// An exclusive lock on a directory, released when dropped.
+struct DirLock {
+    dir: PathBuf,
+    file: Option<File>,
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        // Closing the file releases this process's `fcntl` lock, so it closes before the directory leaves SERVING.
+        drop(self.file.take());
+        SERVING.lock().unwrap().remove(&self.dir);
+    }
+}
+
+fn lock_dir(dir: &Path) -> Result<DirLock> {
+    let dir = fs::canonicalize(dir)?;
+    if !SERVING.lock().unwrap().insert(dir.clone()) {
+        bail!("another authority is serving {}", dir.display());
+    }
+    let mut lock = DirLock { dir, file: None };
+    lock.file = Some(acquire(&lock.dir)?);
+    Ok(lock)
+}
+
+fn acquire(dir: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.write(true);
-    let lock = platform::open_with_mode(&mut options, &dir.join(".lock"), 0o600, Create::IfMissing)
+    let file = platform::open_with_mode(&mut options, &dir.join(".lock"), 0o600, Create::IfMissing)
         .with_context(|| format!("open the lock in {}", dir.display()))?;
-    match lock.try_lock() {
-        Ok(()) => Ok(lock),
-        Err(_) => bail!("another authority is serving {}", dir.display()),
+    if try_lock_file(&file).with_context(|| format!("lock {}", dir.display()))? {
+        return Ok(file);
+    }
+    bail!("another authority is serving {}", dir.display())
+}
+
+/// `flock` would tie the lock to a file description that a child forked while the lock is held keeps after drop, so `fcntl` is used.
+#[cfg(unix)]
+fn try_lock_file(file: &File) -> std::io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    // SAFETY: an all-zero `flock` is valid, and the fields set here are the ones `F_SETLK` reads.
+    let mut whole: libc::flock = unsafe { std::mem::zeroed() };
+    whole.l_type = libc::F_WRLCK as _;
+    whole.l_whence = libc::SEEK_SET as _;
+    // SAFETY: `file` is open for the call, and `whole` outlives it.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &whole) } == 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EAGAIN | libc::EACCES) => Ok(false),
+        _ => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn try_lock_file(file: &File) -> std::io::Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
 

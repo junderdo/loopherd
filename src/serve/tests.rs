@@ -218,6 +218,31 @@ fn a_second_authority_on_the_same_dir_is_refused() {
 }
 
 #[test]
+fn a_dropped_authority_frees_its_dir_while_other_threads_spawn_processes() {
+    let dir = TempDir::new().unwrap();
+    let program = std::env::current_exe().unwrap();
+    let spawners: Vec<_> = (0..2)
+        .map(|_| {
+            let program = program.clone();
+            std::thread::spawn(move || {
+                for _ in 0..150 {
+                    std::process::Command::new(&program)
+                        .arg("--list")
+                        .status()
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for _ in 0..500 {
+        drop(JournaledLog::open(dir.path(), bodies).unwrap());
+    }
+    for s in spawners {
+        s.join().unwrap();
+    }
+}
+
+#[test]
 fn a_last_line_cut_short_by_a_crash_is_dropped_on_restart() {
     let dir = TempDir::new().unwrap();
     {
