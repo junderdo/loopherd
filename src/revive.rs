@@ -46,7 +46,7 @@ pub struct ReviveRequest {
     pub settle_timeout: Duration,
     pub poll_interval: Duration,
     pub start_timeout: Duration,
-    pub mailboxes: Mailboxes,
+    pub mailboxes: std::sync::Arc<dyn Mailboxes>,
     /// The watches' locks on this host, which a lead's re-arm probes.
     pub watch_locks: WatchLocks,
     /// How long to wait for another revive to finish before giving up.
@@ -216,7 +216,7 @@ pub fn revive(
                                 .into(),
                         );
                     }
-                    match ledger.started(&record.name, SystemTime::now(), true) {
+                    match ledger.started(&*req.mailboxes, &record.name, SystemTime::now(), true) {
                         Ok(uncleared) => warnings.extend(uncleared),
                         Err(e) => warnings.push(format!("no start entry in its mailbox: {e:#}")),
                     }
@@ -241,7 +241,7 @@ pub fn revive(
                         Some(Restarting::Done)
                     } else {
                         waiting =
-                            restart::handoff_waiting(&req.mailboxes, &*req.handoffs, &record.name)
+                            restart::handoff_waiting(&*req.mailboxes, &*req.handoffs, &record.name)
                                 .ok();
                         if waiting == Some(true) {
                             // Its waiter restarts it, so it mustn't find the lock busy.
@@ -385,7 +385,7 @@ fn restarted(
     began: SystemTime,
     warnings: &mut Vec<String>,
 ) -> bool {
-    restarted_since(&req.mailboxes, name, began).unwrap_or_else(|error| {
+    restarted_since(&*req.mailboxes, name, began).unwrap_or_else(|error| {
         warnings.push(format!(
             "can't tell whether it was restarted during this revive: {error:#}"
         ));
@@ -394,7 +394,7 @@ fn restarted(
 }
 
 /// Whether a restart started `name` afresh since `began`, prompting it to read its handoff.
-fn restarted_since(mailboxes: &Mailboxes, name: &str, began: SystemTime) -> Result<bool> {
+fn restarted_since(mailboxes: &dyn Mailboxes, name: &str, began: SystemTime) -> Result<bool> {
     let began = Entry::new(began, Body::Start { resumed: false }).at;
     let (entries, _) = mailboxes.history(name)?;
     Ok(entries
@@ -537,12 +537,14 @@ fn rearm_lead(
     let waiting = waiting.map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from);
     let handoff_waiting = |warnings: &mut Vec<String>| {
         *waiting.get_or_init(|| {
-            restart::handoff_waiting(&req.mailboxes, &*req.handoffs, name).unwrap_or_else(|error| {
-                warnings.push(format!(
-                    "can't tell whether its handoff is waiting: {error:#}"
-                ));
-                false
-            })
+            restart::handoff_waiting(&*req.mailboxes, &*req.handoffs, name).unwrap_or_else(
+                |error| {
+                    warnings.push(format!(
+                        "can't tell whether its handoff is waiting: {error:#}"
+                    ));
+                    false
+                },
+            )
         })
     };
     let handed_off_waiting = |fault: Option<Rearm>| Rearm::HandoffWaiting {
@@ -1138,7 +1140,7 @@ fn kept_lead(
 /// tab or workspace, rather than its pane exiting or herdr losing it; an
 /// unreadable mailbox isn't. A subagent's stop may land after it while Claude
 /// shuts down.
-fn last_is_closed(mailboxes: &Mailboxes, record: &AgentRecord) -> bool {
+fn last_is_closed(mailboxes: &dyn Mailboxes, record: &AgentRecord) -> bool {
     mailboxes.history(&record.name).is_ok_and(|(entries, _)| {
         let last = entries
             .iter()
@@ -1220,7 +1222,7 @@ fn revive_one(
         return alive;
     }
     // A pane the human closed before the merge is one they were done with.
-    if record.attended.is_some() && req.name.is_none() && last_is_closed(&req.mailboxes, record) {
+    if record.attended.is_some() && req.name.is_none() && last_is_closed(&*req.mailboxes, record) {
         return Outcome::Skipped("attended, and the human closed it".into());
     }
     if let Some(holder) = agents
@@ -1462,6 +1464,7 @@ fn shell_pane(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::fs::{self, File};
 
     use super::*;
@@ -1479,7 +1482,7 @@ mod tests {
             settle_timeout: Duration::from_secs(5),
             poll_interval: Duration::ZERO,
             start_timeout: Duration::from_secs(60),
-            mailboxes: Mailboxes::at(&own_reports_dir()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(&own_reports_dir())),
             watch_locks: WatchLocks::in_dir(&own_reports_dir()),
             lock_timeout: Duration::from_secs(10),
             locks: std::sync::Arc::new(crate::authority::MemLocks::default()),
@@ -2185,7 +2188,7 @@ mod tests {
             workspace: None,
         };
         let at = humantime::parse_rfc3339("2026-11-01T09:00:00Z").unwrap();
-        Mailboxes::at(&own_reports_dir())
+        FileMailboxes::at(&own_reports_dir())
             .append("grill-1", &Entry::new(at, gone))
             .unwrap();
         let late = Body::SubagentStop(crate::report::Subagent {
@@ -2195,7 +2198,7 @@ mod tests {
             session: None,
             meta: None,
         });
-        Mailboxes::at(&own_reports_dir())
+        FileMailboxes::at(&own_reports_dir())
             .append("grill-1", &Entry::new(at, late))
             .unwrap();
         let mut ledger = ledger([closed]);
@@ -2259,7 +2262,7 @@ mod tests {
                     let no_shell = |_: &str| Ok(None);
                     crate::pane_event::event_hook(
                         &mut ledger,
-                        &Mailboxes::at(&dir),
+                        &FileMailboxes::at(&dir),
                         event,
                         &json,
                         None,
@@ -2270,8 +2273,14 @@ mod tests {
                 }
                 By::Watch { closed } => {
                     let pane = closed.then_some("w1:p1");
-                    crate::pane_event::record_gone_after(&Mailboxes::at(&dir), &name, at, at, pane)
-                        .unwrap();
+                    crate::pane_event::record_gone_after(
+                        &FileMailboxes::at(&dir),
+                        &name,
+                        at,
+                        at,
+                        pane,
+                    )
+                    .unwrap();
                 }
             }
 
@@ -2546,11 +2555,16 @@ mod tests {
         let mut ledger = crate::ledger::FileLedger::new(state.path().join("ledger.json"));
         ledger.record(record("a", cwd.path())).unwrap();
         let reports = state.path().join("reports");
-        crate::awaiting::mark(&Mailboxes::at(&reports), "w1:p7", "a").unwrap();
+        crate::awaiting::mark(&FileMailboxes::at(&reports), "w1:p7", "a").unwrap();
         fs::remove_file(reports.join(".awaiting-w1:p7.lock")).unwrap();
         fs::create_dir(reports.join(".awaiting-w1:p7.lock")).unwrap();
 
-        let out = revive(&herdr(), &herdr_server(), &mut ledger, &request(), &|s| {
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(&reports)),
+            ..request()
+        };
+
+        let out = revive(&herdr(), &herdr_server(), &mut ledger, &req, &|s| {
             s.to_string()
         })
         .unwrap()
@@ -3069,7 +3083,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let handoff = crate::handoff::path(&req.paths.state, "lead-h");
-        let mailboxes = Mailboxes::at(&own_reports_dir());
+        let mailboxes = FileMailboxes::at(&own_reports_dir());
         herdr.on_agents = Some(Box::new(move || {
             if handoff.exists() {
                 fs::remove_file(&handoff).unwrap();
@@ -3134,7 +3148,7 @@ mod tests {
     fn a_lead_restarted_while_revive_runs_is_not_prompted() {
         let (_cwd, mut herdr, mut ledger) = alive_lead();
         let req = request();
-        let mailboxes = Mailboxes::at(&own_reports_dir());
+        let mailboxes = FileMailboxes::at(&own_reports_dir());
         herdr.on_agents = Some(Box::new(move || {
             let fresh = Entry::new(SystemTime::now(), Body::Start { resumed: false });
             mailboxes.append("lead-h", &fresh).unwrap();
@@ -3475,7 +3489,7 @@ mod tests {
         let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             ..request()
         };
@@ -3537,7 +3551,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state)),
             watch_locks: WatchLocks::in_dir(state),
             ..request()
         };
@@ -3601,7 +3615,7 @@ mod tests {
             let cwd = tempfile::tempdir().unwrap();
             let mut ledger = ledger([lead("lead-h", cwd.path())]);
             let req = ReviveRequest {
-                mailboxes: Mailboxes::at(state.path()),
+                mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
                 watch_locks: WatchLocks::in_dir(state.path()),
                 dry_run: true,
                 ..request()
@@ -3654,7 +3668,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             terminate: terminate_slowly,
             ..request()
@@ -3685,7 +3699,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             terminate: terminate_slowly,
             ..request()
@@ -3705,7 +3719,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             terminate: terminate_and_rewatch,
             ..request()
@@ -3735,7 +3749,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             terminate: terminate_and_rewatch,
             ..request()
@@ -3765,7 +3779,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             terminate: terminate_and_rewatch,
             ..request()
@@ -3798,7 +3812,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             terminate: terminate_and_rewatch,
             ..request()
@@ -3828,7 +3842,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             dry_run: true,
             signalable: || bail!("refusing to signal: /proc/self is pid 7"),
@@ -3858,7 +3872,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             dry_run: true,
             ..request()
@@ -3944,7 +3958,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             terminate: |_| bail!("Operation not permitted"),
             ..request()
@@ -3992,7 +4006,7 @@ mod tests {
         req: ReviveRequest,
     ) -> (String, i32) {
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state)),
             watch_locks: WatchLocks::in_dir(state),
             ..req
         };
@@ -4198,7 +4212,7 @@ mod tests {
         let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             ..request()
         };
@@ -5102,8 +5116,14 @@ mod tests {
         ) -> Result<crate::ledger::RemovedHerd> {
             self.0.remove_herd(herd, before)
         }
-        fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            self.0.started(name, at, resumed)
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            name: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.0.started(mailboxes, name, at, resumed)
         }
     }
 
@@ -5323,7 +5343,7 @@ mod tests {
         ]);
         let req = ReviveRequest {
             dry_run: true,
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             ..request()
         };
@@ -5350,7 +5370,7 @@ mod tests {
     /// Mailboxes in `reports_dir`, and the revive lock in its `reports/`.
     fn startup(reports_dir: &Path) -> ReviveRequest {
         ReviveRequest {
-            mailboxes: Mailboxes::at(reports_dir),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(reports_dir)),
             watch_locks: WatchLocks::in_dir(reports_dir),
             locks: std::sync::Arc::new(crate::brief_lock::FileLocks::new(reports_dir)),
             startup: Some("/run/dev.sock".into()),
@@ -5481,8 +5501,14 @@ mod tests {
         ) -> Result<crate::ledger::RemovedHerd> {
             self.current.remove_herd(herd, before)
         }
-        fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            self.current.started(name, at, resumed)
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            name: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.current.started(mailboxes, name, at, resumed)
         }
     }
 
@@ -5571,7 +5597,7 @@ mod tests {
     }
 
     fn notes(dir: &Path, name: &str) -> Vec<String> {
-        let (entries, skipped) = Mailboxes::at(dir).history(name).unwrap();
+        let (entries, skipped) = FileMailboxes::at(dir).history(name).unwrap();
         let warnings: Vec<_> = skipped.into_iter().collect();
         assert!(warnings.is_empty(), "{warnings:?}");
         entries
@@ -5814,7 +5840,7 @@ mod tests {
         let herdr = herdr();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            mailboxes: Mailboxes::at(state.path()),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
             watch_locks: WatchLocks::in_dir(state.path()),
             ..request()
         };

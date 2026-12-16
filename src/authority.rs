@@ -15,7 +15,7 @@ use crate::handoff::{FileHandoffs, SetAside};
 use crate::herd::FileHerds;
 use crate::ledger::{FileLedger, Ledger, Process};
 use crate::pause::{FilePaused, Reading};
-use crate::report::Mailboxes;
+use crate::report::{FileMailboxes, Mailboxes};
 use crate::shepherd_resume::{FileShepherd, NewResume, Place, Recorded};
 use crate::watch::WatchLocks;
 
@@ -23,7 +23,7 @@ pub trait Authority {
     fn ledger(&self) -> &dyn Ledger;
     fn ledger_mut(&mut self) -> &mut dyn Ledger;
     fn shepherd(&self) -> &dyn ShepherdRecord;
-    fn mailboxes(&self) -> &Mailboxes;
+    fn mailboxes(&self) -> &dyn Mailboxes;
     fn handoffs(&self) -> &dyn Handoffs;
     fn paused(&self) -> &dyn Paused;
     fn herds(&self) -> &dyn Herds;
@@ -378,7 +378,7 @@ impl dyn ShepherdRecord + '_ {
 pub struct EmbeddedAuthority {
     ledger: FileLedger,
     shepherd: FileShepherd,
-    mailboxes: Mailboxes,
+    mailboxes: FileMailboxes,
     handoffs: FileHandoffs,
     paused: FilePaused,
     herds: Arc<FileHerds>,
@@ -398,7 +398,7 @@ impl EmbeddedAuthority {
         EmbeddedAuthority {
             ledger: FileLedger::new(state.join("ledger.json")),
             shepherd: FileShepherd::new(state),
-            mailboxes: Mailboxes::in_state(state),
+            mailboxes: FileMailboxes::in_state(state),
             handoffs: FileHandoffs::new(state),
             paused: FilePaused::new(&crate::pause::dir_in(state)),
             herds: Arc::new(match config {
@@ -471,7 +471,7 @@ impl Authority for EmbeddedAuthority {
         &self.shepherd
     }
 
-    fn mailboxes(&self) -> &Mailboxes {
+    fn mailboxes(&self) -> &dyn Mailboxes {
         &self.mailboxes
     }
 
@@ -505,7 +505,7 @@ impl Authority for EmbeddedAuthority {
 pub struct MemAuthority<L = crate::ledger::MemLedger> {
     pub ledger: L,
     pub shepherd: std::sync::Arc<MemShepherd>,
-    pub mailboxes: Mailboxes,
+    pub mailboxes: FileMailboxes,
     _reports: std::sync::Arc<tempfile::TempDir>,
     pub paused: std::sync::Arc<dyn Paused + Send>,
     pub herds: Arc<dyn Herds>,
@@ -520,7 +520,7 @@ impl<L: Ledger> MemAuthority<L> {
         MemAuthority {
             ledger,
             shepherd: Default::default(),
-            mailboxes: Mailboxes::at(reports.path()),
+            mailboxes: FileMailboxes::at(reports.path()),
             _reports: std::sync::Arc::new(reports),
             paused: std::sync::Arc::new(MemPaused::default()),
             herds: Arc::new(NoHerds),
@@ -550,7 +550,7 @@ impl<L: Ledger> MemAuthority<L> {
 impl<L> MemAuthority<L> {
     /// Keeps the mailboxes in `dir`, which the test owns.
     pub fn with_mailboxes(mut self, dir: &Path) -> Self {
-        self.mailboxes = Mailboxes::at(dir);
+        self.mailboxes = FileMailboxes::at(dir);
         self
     }
 }
@@ -576,7 +576,7 @@ impl<L: Ledger> Authority for MemAuthority<L> {
         &*self.shepherd
     }
 
-    fn mailboxes(&self) -> &Mailboxes {
+    fn mailboxes(&self) -> &dyn Mailboxes {
         &self.mailboxes
     }
 

@@ -12,7 +12,7 @@ use crate::herdr::{
 };
 use crate::ledger::{AgentRecord, Attended, Ledger, Process, Role};
 use crate::prompt::{Unsubmitted, ensure_submitted};
-use crate::report::member_of_own_pane;
+use crate::report::{Mailboxes, member_of_own_pane};
 use crate::template::Template;
 use crate::trust::Trust;
 use crate::worktree::{
@@ -267,6 +267,7 @@ enum Readiness {
 pub fn spawn(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
+    mailboxes: &dyn Mailboxes,
     req: &SpawnRequest,
     inherited_workspace: Option<&str>,
     trust: Option<&Trust>,
@@ -357,7 +358,7 @@ pub fn spawn(
     };
     let (agent, no_session) = match readiness {
         Readiness::Blocked => {
-            let unmarked = record_started(ledger, record)?;
+            let unmarked = record_started(ledger, mailboxes, record)?;
             return Ok(Spawned {
                 tab_id: tab.tab_id,
                 pane_id: tab.pane_id,
@@ -377,7 +378,7 @@ pub fn spawn(
         None => Ok(()),
     };
     record.prompt_sent = sent.is_ok() && prompt.is_some();
-    let unmarked = record_started(ledger, record)?;
+    let unmarked = record_started(ledger, mailboxes, record)?;
     sent?;
     // The member is recorded and running, so a failed check is reported, not
     // returned, letting callers finish their bookkeeping for it.
@@ -402,11 +403,15 @@ pub fn spawn(
 
 /// Records the member, then marks its start; a failed mark is only a
 /// warning, since the member is already running.
-fn record_started(ledger: &mut dyn Ledger, record: AgentRecord) -> Result<Option<String>> {
+fn record_started(
+    ledger: &mut dyn Ledger,
+    mailboxes: &dyn Mailboxes,
+    record: AgentRecord,
+) -> Result<Option<String>> {
     let name = record.name.clone();
     ledger.record(record).context("ledger")?;
     Ok(ledger
-        .started(&name, SystemTime::now(), false)
+        .started(mailboxes, &name, SystemTime::now(), false)
         .unwrap_or_else(|e| Some(format!("no start entry in its mailbox: {e:#}"))))
 }
 
@@ -656,6 +661,7 @@ mod tests {
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr, Startup};
     use crate::ledger::MemLedger;
     use crate::process::PANE_SHELL;
+    use crate::report::FileMailboxes;
     #[cfg(unix)]
     use crate::worktree::testing::current_branch;
     use crate::worktree::testing::repo_with_origin;
@@ -689,6 +695,7 @@ mod tests {
         spawn(
             herdr,
             ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -744,6 +751,7 @@ mod tests {
         let spawned = spawn(
             &herdr,
             &mut MemLedger::default(),
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust),
@@ -891,7 +899,15 @@ mod tests {
     fn a_member_moved_to_another_workspace_spawns_into_its_current_one() {
         let herdr = herdr();
         let mut ledger = MemLedger::default();
-        let lead = spawn(&herdr, &mut ledger, &request("lead-a"), Some("w1"), None).unwrap();
+        let lead = spawn(
+            &herdr,
+            &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
+            &request("lead-a"),
+            Some("w1"),
+            None,
+        )
+        .unwrap();
         let inherited_under =
             |lineage: &[Process], ledger: &MemLedger, pane: &str, env: &str, socket: &str| {
                 inherited_workspace(
@@ -919,6 +935,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &request("b"),
             workspace.as_deref(),
             None,
@@ -962,7 +979,15 @@ mod tests {
     #[test]
     fn outside_herdr_a_missing_workspace_flag_is_an_error() {
         let herdr = herdr();
-        let err = spawn(&herdr, &mut MemLedger::default(), &request("a"), None, None).unwrap_err();
+        let err = spawn(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
+            &request("a"),
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").starts_with("workspace: "), "{err:#}");
         assert!(herdr.tabs().is_empty());
     }
@@ -1069,7 +1094,15 @@ mod tests {
                 claude_args: vec!["--model".into(), "opus".into()],
                 ..request("a")
             };
-            spawn(&herdr, &mut ledger, &req, inherited, None).unwrap();
+            spawn(
+                &herdr,
+                &mut ledger,
+                &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
+                &req,
+                inherited,
+                None,
+            )
+            .unwrap();
             let rec = &ledger.0["a"];
             assert_eq!(rec.workspace, "w2");
             assert_eq!(rec.workspace_label.as_deref(), Some("my-app"));
@@ -1297,7 +1330,15 @@ mod tests {
     fn a_start_the_mailbox_cannot_take_is_a_warning_not_a_failure() {
         let herdr = herdr();
         let mut ledger = crate::ledger::NoMailbox::default();
-        let spawned = spawn(&herdr, &mut ledger, &request("a"), Some("w1"), None).unwrap();
+        let spawned = spawn(
+            &herdr,
+            &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
+            &request("a"),
+            Some("w1"),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             spawned.report("a"),
             (
@@ -1555,7 +1596,7 @@ mod tests {
         };
         let (herds, _) = crate::stats::stats(
             &ledger,
-            &crate::report::Mailboxes::at(reports.path()),
+            &crate::report::FileMailboxes::at(reports.path()),
             &query,
         )
         .unwrap();

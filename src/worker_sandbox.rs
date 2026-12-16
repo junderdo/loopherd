@@ -586,7 +586,7 @@ pub fn configured_arg_findings(paths: &Paths, herd: &str) -> Result<ArgFindings>
 pub fn spawn(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     paths: &Paths,
     req: &SpawnRequest,
     inherited_workspace: Option<&str>,
@@ -622,6 +622,7 @@ pub fn spawn(
             let spawned = crate::spawn::spawn(
                 herdr,
                 ledger,
+                mailboxes,
                 req,
                 inherited_workspace,
                 Some(&Trust::of(paths)),
@@ -648,6 +649,7 @@ pub fn spawn(
     let spawned = match crate::spawn::spawn(
         herdr,
         ledger,
+        mailboxes,
         &req,
         inherited_workspace,
         Some(&Trust::of(paths)),

@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::lock::Lock;
-use crate::report::{self, Body, Entry};
+use crate::report::{Body, Entry};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecord {
@@ -248,10 +248,16 @@ pub trait Ledger {
         herd: &str,
         before: &mut dyn FnMut(&[String]) -> Result<()>,
     ) -> Result<RemovedHerd>;
-    /// Appends a `start` boundary to `name`'s mailbox; `resumed` when the
+    /// Appends a `start` boundary to `name`'s mailbox in `mailboxes`; `resumed` when the
     /// conversation carried over, as on a revive. A warning when the start is
     /// recorded but an awaiting mark naming `name` couldn't be cleared.
-    fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>>;
+    fn started(
+        &mut self,
+        mailboxes: &dyn crate::report::Mailboxes,
+        name: &str,
+        at: SystemTime,
+        resumed: bool,
+    ) -> Result<Option<String>>;
     /// Whether this process is refused writing the ledger, as one in a
     /// lead's sandbox is (D97). Takes no lock.
     fn read_only(&self) -> Result<bool> {
@@ -487,10 +493,15 @@ impl Ledger for FileLedger {
         Ok(removed)
     }
 
-    fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-        let mailboxes = report::Mailboxes::in_state(&self.dir()?);
+    fn started(
+        &mut self,
+        mailboxes: &dyn crate::report::Mailboxes,
+        name: &str,
+        at: SystemTime,
+        resumed: bool,
+    ) -> Result<Option<String>> {
         mailboxes.append(name, &Entry::new(at, Body::Start { resumed }))?;
-        Ok(crate::awaiting::started(&mailboxes, name)
+        Ok(crate::awaiting::started(mailboxes, name)
             .map(|e| format!("its awaiting marks weren't all cleared: {e}")))
     }
 }
@@ -532,7 +543,13 @@ impl Ledger for MemLedger {
         remove_herd_from(&mut self.0, herd, before)
     }
 
-    fn started(&mut self, name: &str, _at: SystemTime, _resumed: bool) -> Result<Option<String>> {
+    fn started(
+        &mut self,
+        _: &dyn crate::report::Mailboxes,
+        name: &str,
+        _at: SystemTime,
+        _resumed: bool,
+    ) -> Result<Option<String>> {
         self.1.push(name.into());
         Ok(None)
     }
@@ -569,7 +586,13 @@ impl Ledger for NoMailbox {
         self.0.remove_herd(herd, before)
     }
 
-    fn started(&mut self, _: &str, _: SystemTime, _resumed: bool) -> Result<Option<String>> {
+    fn started(
+        &mut self,
+        _: &dyn crate::report::Mailboxes,
+        _: &str,
+        _: SystemTime,
+        _resumed: bool,
+    ) -> Result<Option<String>> {
         anyhow::bail!("disk full")
     }
 }
@@ -604,15 +627,21 @@ impl Ledger for NoUpdate {
         self.0.remove_herd(herd, before)
     }
 
-    fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-        self.0.started(name, at, resumed)
+    fn started(
+        &mut self,
+        mailboxes: &dyn crate::report::Mailboxes,
+        name: &str,
+        at: SystemTime,
+        resumed: bool,
+    ) -> Result<Option<String>> {
+        self.0.started(mailboxes, name, at, resumed)
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::report::Mailboxes;
+    use crate::report::{self, FileMailboxes, Mailboxes};
 
     fn record(name: &str, prompt_sent: bool) -> AgentRecord {
         AgentRecord {
@@ -1096,9 +1125,10 @@ mod tests {
     fn started_appends_a_start_entry_marking_a_resume_to_the_mailbox_beside_the_ledger() {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = FileLedger::new(dir.path().join("loopherd/ledger.json"));
+        let mailboxes = FileMailboxes::at(&dir.path().join("loopherd/reports"));
         let at = humantime::parse_rfc3339("2026-11-02T09:00:00Z").unwrap();
-        ledger.started("lh-1", at, false).unwrap();
-        ledger.started("lh-1", at, true).unwrap();
+        ledger.started(&mailboxes, "lh-1", at, false).unwrap();
+        ledger.started(&mailboxes, "lh-1", at, true).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("loopherd/reports/lh-1/mailbox.jsonl")).unwrap(),
             "{\"at\":\"2026-11-02T09:00:00.000000000Z\",\"kind\":\"start\"}\n\
@@ -1111,11 +1141,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = FileLedger::new(dir.path().join("loopherd/ledger.json"));
         let reports = dir.path().join("loopherd/reports");
-        crate::awaiting::mark(&report::Mailboxes::at(&reports), "w1:p1", "lh-1").unwrap();
-        crate::awaiting::mark(&report::Mailboxes::at(&reports), "w1:p2", "lh-2").unwrap();
+        crate::awaiting::mark(&report::FileMailboxes::at(&reports), "w1:p1", "lh-1").unwrap();
+        crate::awaiting::mark(&report::FileMailboxes::at(&reports), "w1:p2", "lh-2").unwrap();
         let at = humantime::parse_rfc3339("2026-11-02T09:00:00Z").unwrap();
 
-        assert_eq!(ledger.started("lh-1", at, true).unwrap(), None);
+        assert_eq!(
+            ledger
+                .started(&FileMailboxes::at(&reports), "lh-1", at, true)
+                .unwrap(),
+            None
+        );
 
         assert!(!reports.join(".awaiting-w1:p1").exists());
         assert!(reports.join(".awaiting-w1:p2").exists());
@@ -1126,18 +1161,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = FileLedger::new(dir.path().join("loopherd/ledger.json"));
         let reports = dir.path().join("loopherd/reports");
-        crate::awaiting::mark(&report::Mailboxes::at(&reports), "w1:p1", "lh-1").unwrap();
+        crate::awaiting::mark(&report::FileMailboxes::at(&reports), "w1:p1", "lh-1").unwrap();
         fs::remove_file(reports.join(".awaiting-w1:p1.lock")).unwrap();
         fs::create_dir(reports.join(".awaiting-w1:p1.lock")).unwrap();
         let at = humantime::parse_rfc3339("2026-11-02T09:00:00Z").unwrap();
 
-        let warning = ledger.started("lh-1", at, false).unwrap().unwrap();
+        let warning = ledger
+            .started(&FileMailboxes::at(&reports), "lh-1", at, false)
+            .unwrap()
+            .unwrap();
 
         assert!(
             warning.starts_with("its awaiting marks weren't all cleared: "),
             "{warning}"
         );
-        let (entries, _) = Mailboxes::at(&reports).history("lh-1").unwrap();
+        let (entries, _) = FileMailboxes::at(&reports).history("lh-1").unwrap();
         assert!(matches!(
             entries[..],
             [Entry {

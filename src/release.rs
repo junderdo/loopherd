@@ -33,7 +33,7 @@ pub fn release(
     name: &str,
     fate: Fate,
     now: SystemTime,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     out: &mut Vec<String>,
 ) -> Result<()> {
     let mut others = ledger.entries()?;
@@ -170,7 +170,7 @@ fn mark_released(
     record: &AgentRecord,
     others: &BTreeMap<String, AgentRecord>,
     now: SystemTime,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     out: &mut Vec<String>,
 ) -> Result<()> {
     let name = &record.name;
@@ -252,6 +252,7 @@ fn plural(n: usize) -> &'static str {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::path::PathBuf;
 
     use super::*;
@@ -374,7 +375,7 @@ mod tests {
                 name,
                 fate,
                 now,
-                &Mailboxes::at(&mailboxes),
+                &FileMailboxes::at(&mailboxes),
                 &mut out,
             )?;
             Ok(out)
@@ -550,7 +551,7 @@ mod tests {
         );
         assert!(released.retired);
         assert_eq!(released.outcome, Some(Outcome::Released));
-        let (entries, _) = Mailboxes::at(&s.mailboxes()).history("zpr-1").unwrap();
+        let (entries, _) = FileMailboxes::at(&s.mailboxes()).history("zpr-1").unwrap();
         assert_eq!(
             entries.last().unwrap().body,
             Body::Note {

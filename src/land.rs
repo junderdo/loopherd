@@ -466,7 +466,7 @@ fn parse_runs_pending(json: &str) -> Result<bool> {
 pub struct BrokerHerd<'a> {
     pub paths: &'a Paths,
     pub ledger: &'a dyn Ledger,
-    pub mailboxes: &'a Mailboxes,
+    pub mailboxes: &'a dyn Mailboxes,
     pub lead: &'a str,
     /// The lead's ledger `created` when the land began: a lead relaunched
     /// under its name since is another lead, so this land's ended.

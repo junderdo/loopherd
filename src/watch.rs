@@ -198,7 +198,7 @@ impl Wake {
 pub fn watch(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     watch_locks: &WatchLocks,
     req: &Request,
     clock: &mut dyn Clock,
@@ -718,7 +718,7 @@ fn drained(
 
 /// What a watch has seen that says whether a member may still work.
 struct Flight<'a> {
-    mailboxes: &'a Mailboxes,
+    mailboxes: &'a dyn Mailboxes,
     seen_live: &'a HashSet<String>,
     /// Statuses as of the poll before, since herdr can show a member idle
     /// before its Stop hook has written the stop.
@@ -760,7 +760,7 @@ impl Flight<'_> {
 
 /// What a watch needs to tell which of its members stalled.
 struct Stalls<'a> {
-    mailboxes: &'a Mailboxes,
+    mailboxes: &'a dyn Mailboxes,
     busy_at: &'a HashMap<String, SystemTime>,
     now: SystemTime,
     /// Whether a lead's watch runs; costly, so asked only past its threshold.
@@ -905,7 +905,7 @@ impl Checks<'_> {
                 let said_as =
                     (worker.attended.is_some()).then(|| format!("{line} since {}", worker.created));
                 let mut shepherd_said = |key: &String| {
-                    let read = Fired::shepherd_holds(&self.fired.mailboxes, key);
+                    let read = Fired::shepherd_holds(&*self.fired.mailboxes, key);
                     let problem = read.as_ref().err().map(|e| format!("warning: {e:#}"));
                     warn_once(&mut self.unreadable_shepherd, problem, warn);
                     read.unwrap_or(false)
@@ -1047,7 +1047,7 @@ impl Checks<'_> {
     fn saturation(
         &mut self,
         ledger: &dyn Ledger,
-        mailboxes: &Mailboxes,
+        mailboxes: &dyn Mailboxes,
         members: &[Member],
         now: SystemTime,
     ) -> Result<Vec<Event>> {
@@ -1100,7 +1100,7 @@ struct Unled<'a> {
     paths: &'a Paths,
     paused: &'a dyn Paused,
     /// Where the leads' fired marks are.
-    mailboxes: &'a Mailboxes,
+    mailboxes: &'a dyn Mailboxes,
     /// Only these herds; empty is every herd.
     herds: &'a [String],
     check_timeout: fn() -> Result<Duration>,
@@ -1140,7 +1140,7 @@ impl Unled<'_> {
     fn saturation(
         &mut self,
         ledger: &dyn Ledger,
-        mailboxes: &Mailboxes,
+        mailboxes: &dyn Mailboxes,
         members: &[Member],
         now: SystemTime,
     ) -> Result<Vec<Event>> {
@@ -1383,7 +1383,7 @@ fn no_broker(
     fired: &mut Fired,
     down: &mut HashSet<String>,
     paths: &Paths,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     ledger: &dyn Ledger,
     herds: &[String],
     here: Option<&Path>,
@@ -1544,7 +1544,7 @@ fn run_member_check(
 /// forgets its `failing` one, so the next failure is announced again. A
 /// `<key> ended` line forgets the `running low` or `out of work` streak keyed `<key>`.
 struct Fired {
-    mailboxes: Mailboxes,
+    mailboxes: std::sync::Arc<dyn Mailboxes>,
     /// `watch-<lead>` or the shepherd's `watch`.
     member: String,
     header: String,
@@ -1561,18 +1561,18 @@ struct Fired {
 
 impl Fired {
     /// Called holding the lead's watch lock, so no other watch writes meanwhile.
-    fn load(mailboxes: &Mailboxes, lead: &str, created: &str) -> Fired {
+    fn load(mailboxes: &dyn Mailboxes, lead: &str, created: &str) -> Fired {
         Fired::open(mailboxes, lead_member(lead), format!("lead {created}"))
     }
 
     /// The shepherd's, called holding its watch lock.
-    fn shepherds(mailboxes: &Mailboxes) -> Fired {
+    fn shepherds(mailboxes: &dyn Mailboxes) -> Fired {
         Fired::open(mailboxes, SHEPHERD.0.into(), SHEPHERD.1.into())
     }
 
-    fn open(mailboxes: &Mailboxes, member: String, header: String) -> Fired {
+    fn open(mailboxes: &dyn Mailboxes, member: String, header: String) -> Fired {
         let mut fired = Fired {
-            mailboxes: mailboxes.clone(),
+            mailboxes: mailboxes.shared(),
             member,
             header,
             keys: HashSet::new(),
@@ -1587,7 +1587,8 @@ impl Fired {
 
     /// Re-reads the keys, so a resume since the last read counts.
     fn reload(&mut self) {
-        let marks = self.mailboxes.marks();
+        let mailboxes = self.mailboxes.clone();
+        let marks = mailboxes.marks();
         let text = match marks.read(&self.member, FIRED) {
             Ok(text) => text.unwrap_or_default(),
             Err(e) => {
@@ -1617,7 +1618,7 @@ impl Fired {
     }
 
     /// Whether the lead `lead`'s fired file holds `key`, open or retired.
-    fn lead_holds(mailboxes: &Mailboxes, lead: &AgentRecord, key: &str) -> Result<bool> {
+    fn lead_holds(mailboxes: &dyn Mailboxes, lead: &AgentRecord, key: &str) -> Result<bool> {
         let marks = mailboxes.marks();
         let Some(text) = marks.read(&lead_member(&lead.name), FIRED)? else {
             return Ok(false);
@@ -1627,7 +1628,7 @@ impl Fired {
     }
 
     /// Whether the shepherd's fired file holds `key`.
-    fn shepherd_holds(mailboxes: &Mailboxes, key: &str) -> Result<bool> {
+    fn shepherd_holds(mailboxes: &dyn Mailboxes, key: &str) -> Result<bool> {
         let text = mailboxes.marks().read(SHEPHERD.0, FIRED)?;
         let keys = text.and_then(|text| keys_under(&text, SHEPHERD.1));
         Ok(keys.is_some_and(|keys| keys.contains(key)))
@@ -1794,11 +1795,11 @@ fn since_newest_member(base: &str, herd: &str, entries: &BTreeMap<String, AgentR
 
 /// Makes `lead`'s watch announce its herd's claimable tasks again, as the
 /// herd was resumed. A lead whose watch never fired has nothing to forget.
-pub fn forget_claimable(mailboxes: &Mailboxes, lead: &str) -> Result<()> {
+pub fn forget_claimable(mailboxes: &dyn Mailboxes, lead: &str) -> Result<()> {
     append_if_fired(mailboxes, lead, &format!("{RESUMED}\n"))
 }
 
-fn append_if_fired(mailboxes: &Mailboxes, lead: &str, text: &str) -> Result<()> {
+fn append_if_fired(mailboxes: &dyn Mailboxes, lead: &str, text: &str) -> Result<()> {
     let marks = mailboxes.marks();
     let member = lead_member(lead);
     if !marks.exists(&member, FIRED) {
@@ -1814,7 +1815,7 @@ const RELEASED: &str = "released: ";
 /// Makes `lead`'s watch forget every event it printed about the released
 /// member `name`, whose name feed may now spawn again. A lead whose watch
 /// never fired has nothing to forget.
-pub fn forget_member(mailboxes: &Mailboxes, lead: &str, name: &str) -> Result<()> {
+pub fn forget_member(mailboxes: &dyn Mailboxes, lead: &str, name: &str) -> Result<()> {
     append_if_fired(mailboxes, lead, &format!("{RELEASED}{name}\n"))
 }
 
@@ -2114,7 +2115,7 @@ fn stop_wakes(mailbox: &Mailbox, quiet: bool) -> Vec<String> {
 /// may already be stopped by then, so this doesn't depend on its lock. Leads
 /// of a paused herd are left to their pause.
 fn restart_overdue(
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     ledger: &dyn Ledger,
     req: &Request,
     leads: &[&str],
@@ -2243,7 +2244,7 @@ fn in_scope(
 /// alone, as they are the shepherd's to read.
 fn own_questions(
     ledger: &dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     lead: &str,
     seen: &mut HashSet<String>,
 ) -> Result<Vec<Waiting>> {
@@ -2279,6 +2280,7 @@ mod tests {
     use crate::github::fake::FakeMerges;
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{FileLedger, MemLedger};
+    use crate::report::FileMailboxes;
     use crate::report::{Background, Entry, Kind, Reporter, Tally, Unknown, report};
 
     fn member(name: &str, pane: &str, herd: Option<&str>) -> AgentRecord {
@@ -2333,7 +2335,7 @@ mod tests {
             own_lineage: &[],
         };
         let at = humantime::parse_rfc3339("2026-11-01T09:00:00Z").unwrap();
-        report(ledger, &Mailboxes::at(dir), &who, kind, text, at).unwrap();
+        report(ledger, &FileMailboxes::at(dir), &who, kind, text, at).unwrap();
     }
 
     /// Runs `step` with the poll count before each sleep, so a test changes
@@ -2404,7 +2406,7 @@ mod tests {
         let woke = watch(
             herdr,
             ledger,
-            &Mailboxes::at(dir),
+            &FileMailboxes::at(dir),
             &WatchLocks::in_dir(dir),
             req,
             clock,
@@ -2502,7 +2504,7 @@ mod tests {
         let mut clock = steps(|poll| match poll {
             1 => {
                 herdr.set_status("lh-1", AgentStatus::Blocked);
-                record_blocked(&Mailboxes::at(dir.path()), "lh-1", SystemTime::now()).unwrap();
+                record_blocked(&FileMailboxes::at(dir.path()), "lh-1", SystemTime::now()).unwrap();
             }
             _ => panic!("slept past the wake"),
         });
@@ -2526,7 +2528,7 @@ mod tests {
                 "\u{2500}".repeat(40)
             ),
         );
-        let mailboxes = Mailboxes::at(dir.path());
+        let mailboxes = FileMailboxes::at(dir.path());
         let reason = "permission: Bash rg -n 'Yes, I trust this folder' src";
 
         let mut clock = steps(|poll| match poll {
@@ -2754,7 +2756,7 @@ mod tests {
     fn a_handoff_with_an_unreadable_time_neither_stops_the_watch_nor_asks_for_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr) = quiet_led_world();
-        Mailboxes::at(dir.path())
+        FileMailboxes::at(dir.path())
             .append(
                 "lead-cards",
                 &Entry {
@@ -2908,7 +2910,7 @@ mod tests {
         let first = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut steps(|_| {}),
@@ -2923,7 +2925,7 @@ mod tests {
         let wake = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut clock,
@@ -3011,7 +3013,7 @@ mod tests {
         let woke = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut clock,
@@ -3047,7 +3049,7 @@ mod tests {
         let woke = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut clock,
@@ -3133,7 +3135,7 @@ mod tests {
         let wake = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut clock,
@@ -3148,7 +3150,7 @@ mod tests {
 
     fn put(dir: &Path, name: &str, body: Body) {
         let at = humantime::parse_rfc3339("2026-11-01T09:00:00Z").unwrap();
-        Mailboxes::at(dir)
+        FileMailboxes::at(dir)
             .append(name, &Entry::new(at, body))
             .unwrap();
     }
@@ -3442,7 +3444,7 @@ mod tests {
         });
         assert_eq!(run(&herdr, &ledger, dir.path(), &req, &mut clock), None);
         for name in ["lh-1", "lh-2"] {
-            let (entries, _) = Mailboxes::at(dir.path()).history(name).unwrap();
+            let (entries, _) = FileMailboxes::at(dir.path()).history(name).unwrap();
             assert!(entries.is_empty(), "{name}: {entries:?}");
         }
     }
@@ -3475,7 +3477,7 @@ mod tests {
         let wake = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
@@ -3504,7 +3506,7 @@ mod tests {
         let Err(err) = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
@@ -3528,7 +3530,7 @@ mod tests {
             watch(
                 &herdr,
                 &ledger,
-                &Mailboxes::at(dir.path()),
+                &FileMailboxes::at(dir.path()),
                 &WatchLocks::in_dir(dir.path()),
                 &ONCE,
                 &mut steps(|_| {}),
@@ -3553,7 +3555,7 @@ mod tests {
         let lost = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
@@ -3704,10 +3706,15 @@ mod tests {
         }
 
         fn send(&self, events: &[Waiting]) {
-            notify::send(&self.config, &Mailboxes::at(&self.dir), events, &mut |l| {
-                self.sent.borrow_mut().push(l.args);
-                Ok(())
-            })
+            notify::send(
+                &self.config,
+                &FileMailboxes::at(&self.dir),
+                events,
+                &mut |l| {
+                    self.sent.borrow_mut().push(l.args);
+                    Ok(())
+                },
+            )
             .unwrap();
         }
 
@@ -3735,7 +3742,7 @@ mod tests {
             let wake = watch(
                 herdr,
                 ledger,
-                &Mailboxes::at(&self.dir),
+                &FileMailboxes::at(&self.dir),
                 &WatchLocks::in_dir(&self.dir),
                 &req,
                 clock,
@@ -3876,7 +3883,7 @@ mod tests {
         let blocks = |poll| {
             if poll == 1 {
                 crate::pane_event::note_block_reason(
-                    &Mailboxes::at(dir.path()),
+                    &FileMailboxes::at(dir.path()),
                     "lead-cards",
                     reason,
                     SystemTime::now(),
@@ -4031,7 +4038,7 @@ mod tests {
         let mut snapshot = MemLedger(ledger.entries().unwrap(), vec![]);
         crate::pane_event::event_hook(
             &mut snapshot,
-            &Mailboxes::at(dir),
+            &FileMailboxes::at(dir),
             event,
             &json,
             None,
@@ -4082,7 +4089,7 @@ mod tests {
         let wake = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
@@ -4110,7 +4117,7 @@ mod tests {
         let reason = "permission: Bash rm x";
 
         crate::pane_event::note_block_reason(
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "lh-1",
             reason,
             SystemTime::now(),
@@ -4121,7 +4128,7 @@ mod tests {
         let wake = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
@@ -4137,7 +4144,7 @@ mod tests {
     }
 
     fn note(dir: &Path, reason: &str) {
-        let mailboxes = Mailboxes::at(dir);
+        let mailboxes = FileMailboxes::at(dir);
         crate::pane_event::note_block_reason(&mailboxes, "lh-1", reason, SystemTime::now())
             .unwrap();
     }
@@ -4229,7 +4236,7 @@ mod tests {
         herdr.set_status("lh-1", AgentStatus::Blocked);
         let noted = SystemTime::now() - Duration::from_secs(20);
         crate::pane_event::note_block_reason(
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "lh-1",
             "permission: Bash rm x",
             noted,
@@ -4294,7 +4301,7 @@ mod tests {
         note(dir.path(), "permission: A");
         blocked_hook(&ledger, dir.path(), "w9:p1");
         run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
-        crate::notify::forget_block(&Mailboxes::at(dir.path()), "lh-1").unwrap();
+        crate::notify::forget_block(&FileMailboxes::at(dir.path()), "lh-1").unwrap();
         blocked_hook(&ledger, dir.path(), "w9:p1");
 
         let wake = run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {}));
@@ -4396,7 +4403,7 @@ mod tests {
         let woke = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &EVERY,
             &mut clock,
@@ -4453,7 +4460,7 @@ mod tests {
         let wake = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &ONCE,
             &mut steps(|_| {}),
@@ -4520,7 +4527,7 @@ mod tests {
         let Err(err) = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &req,
             &mut steps(|_| {}),
@@ -4735,7 +4742,7 @@ mod tests {
         let Err(err) = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &from_pane("w9:p0"),
             &mut steps(|_| {}),
@@ -4783,7 +4790,7 @@ mod tests {
         let Err(err) = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &req,
             &mut clock,
@@ -4883,7 +4890,7 @@ mod tests {
         let Err(err) = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &req,
             &mut clock,
@@ -4908,7 +4915,7 @@ mod tests {
         watch(
             herdr,
             ledger,
-            &Mailboxes::at(dir),
+            &FileMailboxes::at(dir),
             &WatchLocks::in_dir(dir),
             req,
             &mut steps(|_| {}),
@@ -4925,7 +4932,7 @@ mod tests {
         let at = humantime::parse_rfc3339("2026-11-01T09:00:00Z").unwrap();
         let land = |lead: &str, text: &str| {
             let entry = crate::report::Entry::new(at, Body::report(Kind::Land, text));
-            let mailboxes = Mailboxes::at(dir.path());
+            let mailboxes = crate::report::FileMailboxes::at(dir.path());
             mailboxes
                 .append(&crate::land::mailbox(lead), &entry)
                 .unwrap();
@@ -5000,7 +5007,7 @@ mod tests {
             watch(
                 &herdr,
                 &ledger,
-                &Mailboxes::at(dir.path()),
+                &FileMailboxes::at(dir.path()),
                 &WatchLocks::in_dir(dir.path()),
                 &req,
                 &mut steps(|_| {}),
@@ -5021,7 +5028,7 @@ mod tests {
         watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &from_pane("w9:p1"),
             &mut steps(|_| {}),
@@ -5044,7 +5051,7 @@ mod tests {
         let Err(err) = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             req,
             &mut steps(|_| {}),
@@ -5117,7 +5124,7 @@ mod tests {
         let err = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &req,
             &mut steps(|_| {}),
@@ -5174,7 +5181,7 @@ mod tests {
         let err = watch(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &WatchLocks::in_dir(dir.path()),
             &req,
             &mut steps(|_| {}),
@@ -5363,7 +5370,7 @@ mod tests {
             let woke = watch(
                 &self.herdr,
                 &self.ledger,
-                &Mailboxes::at(&self.reports()),
+                &FileMailboxes::at(&self.reports()),
                 &WatchLocks::in_dir(&self.reports()),
                 &req,
                 &mut steps_from(at, |_| {}),
@@ -5530,7 +5537,7 @@ mod tests {
             ),
             ("2026-10-03T00:00:00Z", Body::Start { resumed: true }),
         ] {
-            Mailboxes::at(&reports)
+            FileMailboxes::at(&reports)
                 .append(
                     "lead-cards",
                     &Entry {
@@ -5578,7 +5585,7 @@ mod tests {
             ),
             ("2026-11-01T09:40:00.5Z", Body::Start { resumed: true }),
         ] {
-            Mailboxes::at(&reports)
+            FileMailboxes::at(&reports)
                 .append(
                     "lead-cards",
                     &Entry {
@@ -5646,7 +5653,7 @@ mod tests {
         let woke = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&world.reports()),
+            &FileMailboxes::at(&world.reports()),
             &WatchLocks::in_dir(&world.reports()),
             &req,
             &mut steps(|_| {}),
@@ -5764,7 +5771,7 @@ mod tests {
             ),
             ("2026-11-01T11:30:00Z", Body::Start { resumed: true }),
         ] {
-            Mailboxes::at(&reports)
+            FileMailboxes::at(&reports)
                 .append(
                     "lead-cards",
                     &Entry {
@@ -5856,7 +5863,7 @@ mod tests {
         let woke = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&world.reports()),
+            &FileMailboxes::at(&world.reports()),
             &WatchLocks::in_dir(&world.reports()),
             &req,
             &mut steps_from(LATER, |_| {}),
@@ -5885,7 +5892,7 @@ mod tests {
         let woke = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&world.reports()),
+            &FileMailboxes::at(&world.reports()),
             &WatchLocks::in_dir(&world.reports()),
             &req,
             &mut steps_from("2026-11-01T09:20:00Z", |poll| {
@@ -6100,11 +6107,12 @@ mod tests {
         }
         fn started(
             &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
             name: &str,
             at: std::time::SystemTime,
             resumed: bool,
         ) -> Result<Option<String>> {
-            self.0.borrow_mut().started(name, at, resumed)
+            self.0.borrow_mut().started(mailboxes, name, at, resumed)
         }
     }
 
@@ -6305,7 +6313,7 @@ mod tests {
         let woke = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&dir),
+            &FileMailboxes::at(&dir),
             &WatchLocks::in_dir(&dir),
             &req,
             &mut steps(|_| {}),
@@ -6352,7 +6360,7 @@ mod tests {
         let shepherd = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&dir),
+            &FileMailboxes::at(&dir),
             &WatchLocks::in_dir(&dir),
             &broken("w9:p1"),
             &mut steps(|_| {}),
@@ -6362,7 +6370,7 @@ mod tests {
         let Err(err) = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&dir),
+            &FileMailboxes::at(&dir),
             &WatchLocks::in_dir(&dir),
             &broken("w9:p0"),
             &mut steps(|_| {}),
@@ -6379,15 +6387,15 @@ mod tests {
     #[test]
     fn fired_keys_saved_by_overlapping_watches_are_all_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let first = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0");
-        let second = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0");
+        let first = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
+        let second = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
         first
             .with(&[Event::new("lh-1 merged".into())])
             .save(&mut |w| panic!("{w}"));
         second
             .with(&[Event::new("lh-2 claimable".into())])
             .save(&mut |w| panic!("{w}"));
-        let keys = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0").keys;
+        let keys = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0").keys;
         assert_eq!(
             keys,
             HashSet::from(["lh-1 merged".to_string(), "lh-2 claimable".to_string()])
@@ -6406,7 +6414,7 @@ mod tests {
         let mark = dir.path().join("watch-lead-cards.fired");
         fs::write(&mark, "lead t0\nlh-1 stalled since t1\n").unwrap();
         fs::set_permissions(&mark, fs::Permissions::from_mode(0o444)).unwrap();
-        let mut fired = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t0");
+        let mut fired = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
         let mut warnings = vec![];
 
         // A round's reload and a later poll's stall end each finish a poll.
@@ -6442,7 +6450,7 @@ mod tests {
         let woke = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&dir),
+            &FileMailboxes::at(&dir),
             &WatchLocks::in_dir(&dir),
             &req,
             &mut steps(|_| {}),
@@ -6531,7 +6539,7 @@ mod tests {
                 &self.paths,
                 &crate::pause::FilePaused::new(&self.paths.paused),
                 &self.ledger,
-                &Mailboxes::at(&reports),
+                &FileMailboxes::at(&reports),
                 &WatchLocks::in_dir(&reports),
                 &crate::handoff::FileHandoffs::new(&self.paths.state),
                 herds,
@@ -6635,7 +6643,7 @@ mod tests {
         let woke = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&dir),
+            &FileMailboxes::at(&dir),
             &WatchLocks::in_dir(&dir),
             &req,
             &mut steps(|_| {}),
@@ -6687,7 +6695,7 @@ mod tests {
         assert_eq!(world.once("w9:p0").unwrap(), ["lh-2 claimable"]);
         let dir = world.config.path().join("reports");
 
-        forget_member(&Mailboxes::at(&dir), "lead-cards", "lh-2").unwrap();
+        forget_member(&FileMailboxes::at(&dir), "lead-cards", "lh-2").unwrap();
 
         assert_eq!(world.once("w9:p0").unwrap(), ["lh-2 claimable"]);
     }
@@ -6706,9 +6714,9 @@ mod tests {
         ];
         fs::write(&path, format!("lead t\n{}\n", keys.join("\n"))).unwrap();
 
-        forget_member(&Mailboxes::at(dir.path()), "lead-cards", "lh-2").unwrap();
+        forget_member(&FileMailboxes::at(dir.path()), "lead-cards", "lh-2").unwrap();
 
-        let fired = Fired::load(&Mailboxes::at(dir.path()), "lead-cards", "t");
+        let fired = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t");
         let mut kept: Vec<&str> = fired.keys.iter().map(String::as_str).collect();
         kept.sort();
         assert_eq!(
@@ -6724,7 +6732,7 @@ mod tests {
     #[test]
     fn resume_leaves_a_lead_with_no_fired_file_without_one() {
         let dir = tempfile::tempdir().unwrap();
-        forget_claimable(&Mailboxes::at(dir.path()), "lead-cards").unwrap();
+        forget_claimable(&FileMailboxes::at(dir.path()), "lead-cards").unwrap();
         assert!(!dir.path().join("watch-lead-cards.fired").exists());
     }
 
@@ -6765,7 +6773,7 @@ mod tests {
         /// Gives `name` a start and a `done` report, so it waits on its lead.
         fn report_done(&self, name: &str) {
             fs::create_dir_all(self.reports()).unwrap();
-            let mailboxes = Mailboxes::at(&self.reports());
+            let mailboxes = FileMailboxes::at(&self.reports());
             let at = humantime::parse_rfc3339("2026-11-01T08:00:00Z").unwrap();
             let start = crate::report::Entry::new(at, Body::Start { resumed: false });
             let done = Body::Done {
@@ -7041,7 +7049,7 @@ mod tests {
             let woke = watch(
                 &self.herdr,
                 &self.ledger,
-                &Mailboxes::at(&dir),
+                &FileMailboxes::at(&dir),
                 &WatchLocks::in_dir(&dir),
                 &req,
                 &mut steps(|_| {}),
@@ -7345,7 +7353,7 @@ mod tests {
             let wake = watch(
                 &self.herdr,
                 &self.ledger,
-                &Mailboxes::at(&self.reports()),
+                &FileMailboxes::at(&self.reports()),
                 &WatchLocks::in_dir(&self.reports()),
                 &req,
                 &mut clock,
@@ -7373,7 +7381,7 @@ mod tests {
             let woke = watch(
                 &self.herdr,
                 &self.ledger,
-                &Mailboxes::at(&self.reports()),
+                &FileMailboxes::at(&self.reports()),
                 &WatchLocks::in_dir(&self.reports()),
                 &req,
                 &mut clock,
@@ -7547,14 +7555,14 @@ mod tests {
         let (mut world, _, _) = guarded("", vec![]);
         world.broker = None;
         let reports = world.reports();
-        let mut fired = Fired::shepherds(&Mailboxes::at(&reports));
+        let mut fired = Fired::shepherds(&FileMailboxes::at(&reports));
         let mut down = HashSet::new();
         let mut poll = |world: &Checked| {
             let events = no_broker(
                 &mut fired,
                 &mut down,
                 &world.paths,
-                &Mailboxes::at(&reports),
+                &FileMailboxes::at(&reports),
                 &world.ledger,
                 &[],
                 None,
@@ -7573,14 +7581,14 @@ mod tests {
         let (mut world, _, _) = guarded("", vec![]);
         world.broker = None;
         let reports = world.reports();
-        let mut fired = Fired::shepherds(&Mailboxes::at(&reports));
+        let mut fired = Fired::shepherds(&FileMailboxes::at(&reports));
         let mut down = HashSet::new();
         let mut poll = |world: &Checked| {
             let events = no_broker(
                 &mut fired,
                 &mut down,
                 &world.paths,
-                &Mailboxes::at(&reports),
+                &FileMailboxes::at(&reports),
                 &world.ledger,
                 &[],
                 None,
@@ -7915,7 +7923,8 @@ mod tests {
         let mut world = Checked::unled();
         world.add(member("solo", "w9:p3", None), AgentStatus::Idle);
         let dir = world.config.path().join("reports");
-        crate::pane_event::record_blocked(&Mailboxes::at(&dir), "solo", SystemTime::now()).unwrap();
+        crate::pane_event::record_blocked(&FileMailboxes::at(&dir), "solo", SystemTime::now())
+            .unwrap();
         world.edit_herd(|h| h.replace("\"cat tasks\"", "\"touch ran; cat tasks\""));
 
         assert_eq!(world.shepherd().unwrap(), ["solo blocked"]);
@@ -7939,7 +7948,7 @@ mod tests {
         let woke = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&dir),
+            &FileMailboxes::at(&dir),
             &WatchLocks::in_dir(&dir),
             &req,
             &mut steps(|_| {}),
@@ -8113,7 +8122,7 @@ mod tests {
             watch(
                 &world.herdr,
                 &world.ledger,
-                &Mailboxes::at(&dir),
+                &FileMailboxes::at(&dir),
                 &WatchLocks::in_dir(&dir),
                 &world.shepherd_request(),
                 &mut steps(|_| {}),
@@ -8157,7 +8166,7 @@ mod tests {
         let woke = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&dir),
+            &FileMailboxes::at(&dir),
             &WatchLocks::in_dir(&dir),
             &world.request("w9:p0"),
             &mut steps(|_| {}),
@@ -8193,7 +8202,7 @@ mod tests {
             let woke = watch(
                 &world.herdr,
                 &world.ledger,
-                &Mailboxes::at(&dir),
+                &FileMailboxes::at(&dir),
                 &WatchLocks::in_dir(&dir),
                 &world.shepherd_request(),
                 &mut steps(|_| {}),
@@ -8235,7 +8244,7 @@ mod tests {
         let woke = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&dir),
+            &FileMailboxes::at(&dir),
             &WatchLocks::in_dir(&dir),
             &req,
             // Check rounds run at 0s, 60s and 120s; a poll is 2s.
@@ -8420,7 +8429,7 @@ mod tests {
             let label = format!("{pane} fails get: {}", world.herdr.fail_pane_get);
             assert_eq!(woke.unwrap(), ["grill-cards gone"], "{label}");
 
-            let (entries, _) = Mailboxes::at(&dir).history("grill-cards").unwrap();
+            let (entries, _) = FileMailboxes::at(&dir).history("grill-cards").unwrap();
             let closed = match &entries.last().unwrap().body {
                 Body::Gone { pane, .. } => pane.clone(),
                 other => panic!("{other:?}"),
@@ -8689,7 +8698,7 @@ mod tests {
                 crate::pane_label::lead_asked(
                     &herdr,
                     &ledger,
-                    &Mailboxes::at(dir.path()),
+                    &FileMailboxes::at(dir.path()),
                     "w9:p0",
                     "lead-cards",
                     asked,
@@ -8828,7 +8837,7 @@ mod tests {
 
     fn put_at(dir: &Path, name: &str, at: &str, body: Body) {
         let at = humantime::parse_rfc3339(at).unwrap();
-        Mailboxes::at(dir)
+        FileMailboxes::at(dir)
             .append(name, &Entry::new(at, body))
             .unwrap();
     }
@@ -8929,7 +8938,7 @@ mod tests {
             let woke = watch(
                 &world.herdr,
                 &world.ledger,
-                &Mailboxes::at(&world.reports()),
+                &FileMailboxes::at(&world.reports()),
                 &WatchLocks::in_dir(&world.reports()),
                 &req,
                 &mut clock,
@@ -8982,7 +8991,7 @@ mod tests {
         let reports = world.reports();
         put(&reports, "lead-cards", Body::Start { resumed: false });
         put(&reports, "lead-cards", stop(0, 1));
-        let mailboxes = Mailboxes::at(&reports);
+        let mailboxes = FileMailboxes::at(&reports);
         let view = status::read_statuses(&world.herdr, &world.ledger, Options::default())
             .unwrap()
             .view;
@@ -9075,7 +9084,7 @@ mod tests {
         let woke = watch(
             &world.herdr,
             &world.ledger,
-            &Mailboxes::at(&reports),
+            &FileMailboxes::at(&reports),
             &WatchLocks::in_dir(&reports),
             &Request {
                 timeout: Some(Duration::from_secs(10)),

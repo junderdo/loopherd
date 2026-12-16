@@ -188,7 +188,7 @@ pub struct Launch {
 /// other launch is tried, and the first failure is returned.
 pub fn send(
     config: &Config,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     events: &[Waiting],
     launch: &mut dyn FnMut(Launch) -> Result<()>,
 ) -> Result<()> {
@@ -265,7 +265,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// mailbox, once until that sender next succeeds.
 pub fn run(
     launch: &Launch,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     timeout: Duration,
     now: SystemTime,
 ) -> Result<()> {
@@ -309,7 +309,7 @@ fn failure_mark(sender: Sender) -> &'static str {
 /// its sender failed since it last succeeded.
 pub fn failed(
     launch: &Launch,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     problem: &str,
     now: SystemTime,
 ) -> Result<()> {
@@ -337,7 +337,7 @@ const NO_BROKER: &str = "no-broker";
 
 /// Removes `lead`'s `no_broker` mark, as a watch saw its broker running, so
 /// its next outage is sent.
-pub fn broker_running(mailboxes: &Mailboxes, lead: &str) -> Result<()> {
+pub fn broker_running(mailboxes: &dyn Mailboxes, lead: &str) -> Result<()> {
     mailboxes.marks().remove(lead, NO_BROKER)
 }
 
@@ -349,7 +349,7 @@ pub struct BlockMarks(HashMap<(String, &'static str), Stamp>);
 const BLOCK_MARKS: [&str; 2] = ["blocked", BLOCK_RECORDED];
 
 impl BlockMarks {
-    pub fn read(mailboxes: &Mailboxes) -> Result<BlockMarks> {
+    pub fn read(mailboxes: &dyn Mailboxes) -> Result<BlockMarks> {
         let mut marks = HashMap::new();
         for kind in BLOCK_MARKS {
             for (member, stamp) in mailboxes.marks().list(kind)? {
@@ -362,7 +362,7 @@ impl BlockMarks {
     /// Clears `member`'s block marks, as a watch saw it not blocked, so its
     /// next block is sent and recorded. A mark made since
     /// [`BlockMarks::read`] stays: it is for a block that status read predates.
-    pub fn unblocked(&self, mailboxes: &Mailboxes, member: &str) -> Result<()> {
+    pub fn unblocked(&self, mailboxes: &dyn Mailboxes, member: &str) -> Result<()> {
         let marks = mailboxes.marks();
         for kind in BLOCK_MARKS {
             let Some(seen) = self.0.get(&(member.to_string(), kind)) else {
@@ -378,7 +378,7 @@ impl BlockMarks {
 
 /// Removes `member`'s block marks, as herdr reported it not blocked, so its
 /// next block is recorded and sent.
-pub fn forget_block(mailboxes: &Mailboxes, member: &str) -> Result<()> {
+pub fn forget_block(mailboxes: &dyn Mailboxes, member: &str) -> Result<()> {
     for kind in BLOCK_MARKS {
         mailboxes.marks().remove(member, kind)?;
     }
@@ -387,7 +387,7 @@ pub fn forget_block(mailboxes: &Mailboxes, member: &str) -> Result<()> {
 
 /// Removes `member`'s notify marks and a lead's merge-alert state, for a member that will never wake a watch
 /// again. Returns a warning naming each mark that couldn't be removed.
-pub fn forget_marks(mailboxes: &Mailboxes, member: &str) -> Vec<String> {
+pub fn forget_marks(mailboxes: &dyn Mailboxes, member: &str) -> Vec<String> {
     [
         "notified",
         "blocked",
@@ -408,7 +408,12 @@ pub fn forget_marks(mailboxes: &Mailboxes, member: &str) -> Vec<String> {
 
 /// Marks `member`'s `kind` event at `at` notified unless a watch already did,
 /// returning whether this call marked it.
-pub fn first_to_notify(mailboxes: &Mailboxes, member: &str, kind: Kind, at: &str) -> Result<bool> {
+pub fn first_to_notify(
+    mailboxes: &dyn Mailboxes,
+    member: &str,
+    kind: Kind,
+    at: &str,
+) -> Result<bool> {
     Ok(first_to_notify_each(mailboxes, member, kind, &[at])? == 1)
 }
 
@@ -416,7 +421,7 @@ pub fn first_to_notify(mailboxes: &Mailboxes, member: &str, kind: Kind, at: &str
 /// already did, returning how many this call marked. One lock covers them
 /// all, so two calls never split a set of marks between them.
 pub fn first_to_notify_each(
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     member: &str,
     kind: Kind,
     ats: &[&str],
@@ -896,6 +901,7 @@ mod fuzz;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::report::FileMailboxes;
 
     fn enabled(extra: &str) -> Config {
         load_text(&format!("[notify]\nenabled = true\n{extra}"))
@@ -925,7 +931,7 @@ mod tests {
 
     fn sent(config: &Config, mailboxes: &Path, events: &[Waiting]) -> Vec<Launch> {
         let mut launched = vec![];
-        send(config, &Mailboxes::at(mailboxes), events, &mut |l| {
+        send(config, &FileMailboxes::at(mailboxes), events, &mut |l| {
             launched.push(l);
             Ok(())
         })
@@ -970,7 +976,7 @@ mod tests {
 
         run(
             &stub(&script),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             SOON,
             SystemTime::now(),
         )
@@ -985,16 +991,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fail = stub("echo nope >&2; exit 3");
 
-        run(&fail, &Mailboxes::at(dir.path()), SOON, SystemTime::now()).unwrap();
-        run(&fail, &Mailboxes::at(dir.path()), SOON, SystemTime::now()).unwrap();
         run(
-            &stub("true"),
-            &Mailboxes::at(dir.path()),
+            &fail,
+            &FileMailboxes::at(dir.path()),
             SOON,
             SystemTime::now(),
         )
         .unwrap();
-        run(&fail, &Mailboxes::at(dir.path()), SOON, SystemTime::now()).unwrap();
+        run(
+            &fail,
+            &FileMailboxes::at(dir.path()),
+            SOON,
+            SystemTime::now(),
+        )
+        .unwrap();
+        run(
+            &stub("true"),
+            &FileMailboxes::at(dir.path()),
+            SOON,
+            SystemTime::now(),
+        )
+        .unwrap();
+        run(
+            &fail,
+            &FileMailboxes::at(dir.path()),
+            SOON,
+            SystemTime::now(),
+        )
+        .unwrap();
 
         let failed = note(
             "notify command failed (exit 3: nope); \
@@ -1011,7 +1035,7 @@ mod tests {
         let hung = stub("sleep 30");
         run(
             &hung,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             Duration::from_millis(200),
             SystemTime::now(),
         )
@@ -1038,14 +1062,14 @@ mod tests {
 
         run(
             &missing(Sender::Herdr),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             SOON,
             SystemTime::now(),
         )
         .unwrap();
         run(
             &missing(Sender::Command),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             SOON,
             SystemTime::now(),
         )
@@ -1126,14 +1150,18 @@ mod tests {
     fn a_block_marked_after_a_watchs_status_read_outlives_that_watch_seeing_it_unblocked() {
         let dir = tempfile::tempdir().unwrap();
         let config = enabled("herdr = false\ncommand = ['n']\n");
-        let stale = BlockMarks::read(&Mailboxes::at(dir.path())).unwrap();
+        let stale = BlockMarks::read(&FileMailboxes::at(dir.path())).unwrap();
         assert_eq!(sent(&config, dir.path(), &[blocked("lh-4")]).len(), 1);
 
-        stale.unblocked(&Mailboxes::at(dir.path()), "lh-4").unwrap();
+        stale
+            .unblocked(&FileMailboxes::at(dir.path()), "lh-4")
+            .unwrap();
         assert!(sent(&config, dir.path(), &[blocked("lh-4")]).is_empty());
 
-        let fresh = BlockMarks::read(&Mailboxes::at(dir.path())).unwrap();
-        fresh.unblocked(&Mailboxes::at(dir.path()), "lh-4").unwrap();
+        let fresh = BlockMarks::read(&FileMailboxes::at(dir.path())).unwrap();
+        fresh
+            .unblocked(&FileMailboxes::at(dir.path()), "lh-4")
+            .unwrap();
         assert_eq!(sent(&config, dir.path(), &[blocked("lh-4")]).len(), 1);
     }
 
@@ -1143,19 +1171,19 @@ mod tests {
         let config = enabled("herdr = false\ncommand = ['n']\n");
         let mark = dir.path().join("lh-4.blocked");
         sent(&config, dir.path(), &[blocked("lh-4")]);
-        let before = BlockMarks::read(&Mailboxes::at(dir.path())).unwrap();
+        let before = BlockMarks::read(&FileMailboxes::at(dir.path())).unwrap();
 
         // Made again on top, so it has another inode.
         let again = dir.path().join("lh-4.blocked.new");
         fs::write(&again, "").unwrap();
         fs::rename(&again, &mark).unwrap();
         before
-            .unblocked(&Mailboxes::at(dir.path()), "lh-4")
+            .unblocked(&FileMailboxes::at(dir.path()), "lh-4")
             .unwrap();
         assert!(mark.exists());
 
         // An inode reused by a mark made again reads as new by its mtime.
-        let before = BlockMarks::read(&Mailboxes::at(dir.path())).unwrap();
+        let before = BlockMarks::read(&FileMailboxes::at(dir.path())).unwrap();
         let later = fs::metadata(&mark).unwrap().modified().unwrap() + Duration::from_secs(5);
         fs::File::options()
             .write(true)
@@ -1164,7 +1192,7 @@ mod tests {
             .set_modified(later)
             .unwrap();
         before
-            .unblocked(&Mailboxes::at(dir.path()), "lh-4")
+            .unblocked(&FileMailboxes::at(dir.path()), "lh-4")
             .unwrap();
         assert!(mark.exists());
     }
@@ -1264,7 +1292,7 @@ mod tests {
 
         let result = send(
             &config,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &[question("lh-3", "Which way?", "t1"), blocked("lh-4")],
             &mut |_| {
                 tried += 1;
@@ -1495,7 +1523,7 @@ mod tests {
 
         let result = send(
             &config,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &[question("lh-3", "Which way?", "t1"), blocked("lh-4")],
             &mut |l| {
                 launched.push(l.args);
@@ -1513,14 +1541,14 @@ mod tests {
 
         failed(
             &stub("true"),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "could not start loopherd",
             SystemTime::now(),
         )
         .unwrap();
         failed(
             &stub("true"),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "could not start loopherd",
             SystemTime::now(),
         )
@@ -2080,7 +2108,7 @@ mod tests {
 
         run(
             &stub("echo 'naïve=ok: café' >&2; exit 3"),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             SOON,
             SystemTime::now(),
         )
@@ -2106,9 +2134,23 @@ mod tests {
         fs::create_dir_all(dir.path().join("lh-3/mailbox.jsonl")).unwrap();
         let fail = stub("exit 3");
 
-        assert!(run(&fail, &Mailboxes::at(dir.path()), SOON, SystemTime::now()).is_err());
+        assert!(
+            run(
+                &fail,
+                &FileMailboxes::at(dir.path()),
+                SOON,
+                SystemTime::now()
+            )
+            .is_err()
+        );
         fs::remove_dir(dir.path().join("lh-3/mailbox.jsonl")).unwrap();
-        run(&fail, &Mailboxes::at(dir.path()), SOON, SystemTime::now()).unwrap();
+        run(
+            &fail,
+            &FileMailboxes::at(dir.path()),
+            SOON,
+            SystemTime::now(),
+        )
+        .unwrap();
 
         assert_eq!(
             mailbox(dir.path()),
