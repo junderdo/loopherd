@@ -300,8 +300,17 @@ fn release(base: &Path, tag: &str, packaged: bool) {
     ));
 }
 
+/// `shell` on a console of its own that no window shows.
+fn hidden_powershell(shell: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = Command::new(shell);
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 fn powershell(script: &str) -> String {
-    let out = Command::new("powershell.exe")
+    let out = hidden_powershell("powershell.exe")
         .args([
             "-NoProfile",
             "-Command",
@@ -345,7 +354,7 @@ impl PathKey {
 
 impl Drop for PathKey {
     fn drop(&mut self) {
-        let _ = Command::new("powershell.exe")
+        let _ = hidden_powershell("powershell.exe")
             .args([
                 "-NoProfile",
                 "-Command",
@@ -360,7 +369,7 @@ impl Drop for PathKey {
 }
 
 fn install_ps1(profile: &Path, releases: &Path, key: &PathKey, envs: &[(&str, &str)]) -> Output {
-    let mut command = Command::new("powershell.exe");
+    let mut command = hidden_powershell("powershell.exe");
     command
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(install_ps1_path());
@@ -760,7 +769,7 @@ fn install_ps1_refuses_an_argument_and_installs_nothing() {
     let releases = profile.path().join("releases");
     release(&releases, "v0.0.7", false);
     let key = PathKey::new();
-    let mut command = Command::new("powershell.exe");
+    let mut command = hidden_powershell("powershell.exe");
     command
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(install_ps1_path())
@@ -927,7 +936,7 @@ fn install_ps1_fails_naming_why_an_older_release_it_cant_move_stays() {
 
 /// Windows PowerShell, and PowerShell 7 where it is installed.
 fn powershells() -> Vec<&'static str> {
-    let pwsh = Command::new("pwsh.exe")
+    let pwsh = hidden_powershell("pwsh.exe")
         .args(["-NoProfile", "-Command", "exit 0"])
         .stdin(Stdio::null())
         .output()
@@ -944,7 +953,7 @@ fn powershells() -> Vec<&'static str> {
 /// whole, in a strict caller's session, then saying the session is still
 /// there and unchanged.
 fn install_ps1_piped_into_iex(shell: &str) -> Command {
-    let mut command = Command::new(shell);
+    let mut command = hidden_powershell(shell);
     command
         .args(["-NoProfile", "-Command"])
         .arg(format!(
