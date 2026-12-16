@@ -99,7 +99,10 @@ pub fn checks(
     let mut checks = hook_checks(install);
     checks.extend(skill_check(install));
     checks.push(running_binary(install));
-    checks.push(claude_login_check(logins));
+    let hidden = setup
+        .as_ref()
+        .is_ok_and(|setup| credentials_hidden(&setup.paths));
+    checks.push(claude_login_check(logins, hidden));
     checks.push(sandbox_check(install, setup));
     checks.extend(install.git_bash.as_ref().map(git_bash_check));
     checks.extend(release_check(install, setup));
@@ -534,9 +537,30 @@ impl Logins for CliLogins {
     }
 }
 
-fn claude_login_check(logins: &dyn Logins) -> Check {
+/// Whether a sandbox hides Claude's credentials file from this process,
+/// as a char device (`/dev/null`) or one it can't open.
+fn credentials_hidden(paths: &Paths) -> bool {
+    let dir = paths
+        .claude_config_dir
+        .clone()
+        .unwrap_or_else(|| paths.home.join(".claude"));
+    let file = dir.join(".credentials.json");
+    match std::fs::metadata(&file) {
+        Ok(meta) => crate::platform::is_char_device(&meta) || std::fs::File::open(&file).is_err(),
+        Err(_) => false,
+    }
+}
+
+/// With the credentials hidden, `claude auth status` reports a logout that
+/// isn't there, so that case only warns.
+fn claude_login_check(logins: &dyn Logins, hidden: bool) -> Check {
     match logins.claude_logged_in() {
         Ok(true) => ok("claude login", "logged in".into()),
+        Ok(false) if hidden => warning(
+            "claude login",
+            "Claude's sign-in is hidden from this sandbox, so this check didn't run".into(),
+            "run loopherd doctor from your own shell".into(),
+        ),
         Ok(false) => failure(
             "claude login",
             "Claude isn't logged in".into(),
@@ -5897,6 +5921,48 @@ mod tests {
             .collect();
         let config = json!({ "projects": projects });
         std::fs::write(&m.paths().claude_json, config.to_string()).unwrap();
+    }
+
+    fn hide_claude_credentials(m: &Machine, target: &str) {
+        let dir = m.paths().home.join(".claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(target, dir.join(".credentials.json")).unwrap();
+    }
+
+    #[test]
+    fn a_sandbox_hiding_the_credentials_warns_instead_of_failing_a_logged_in_claude() {
+        let mut m = machine(&ALL);
+        m.logins.claude = false;
+        hide_claude_credentials(&m, "/dev/null");
+        assert!(problems(&m, &herdr()).contains(
+            &"warning claude login: Claude's sign-in is hidden from this sandbox, so this check \
+               didn't run; fix: run loopherd doctor from your own shell"
+                .to_string()
+        ));
+    }
+
+    #[test]
+    fn a_readable_credentials_file_that_says_logged_out_still_fails() {
+        let mut m = machine(&ALL);
+        m.logins.claude = false;
+        let file = m.paths().home.join("creds.json");
+        std::fs::write(&file, "{}").unwrap();
+        hide_claude_credentials(&m, file.to_str().unwrap());
+        assert!(
+            problems(&m, &herdr()).contains(
+                &"failure claude login: Claude isn't logged in; fix: run `claude`, then `/login`"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_hidden_credentials_file_does_not_hide_a_logged_in_claude() {
+        let m = machine(&ALL);
+        hide_claude_credentials(&m, "/dev/null");
+        let checks = m.checks(None, &herdr()).unwrap();
+        let claude = checks.iter().find(|c| c.name == "claude login").unwrap();
+        assert_eq!(claude.status, Status::Ok);
     }
 
     #[test]
