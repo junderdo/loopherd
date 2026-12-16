@@ -12,7 +12,13 @@
 # LOOPHERD_PATH_KEY, for tests, names the HKCU key whose Path it edits in
 # place of Environment.
 # Unless it does, the installed tag is recorded in <config dir>\install.toml
-# for `loopherd update`.
+# for `loopherd update`. It takes no arguments.
+
+# Run as a file, its own arguments; piped into iex, it has none. Under iex this
+# runs in the caller's strict mode, so it reads no property that may be $null.
+if ((Test-Path variable:args) -and $args.Count -and $MyInvocation.MyCommand -is [System.Management.Automation.ExternalScriptInfo]) {
+    throw "install: takes no arguments (given: $args); set LOOPHERD_VERSION=vX.Y.Z to pin a release"
+}
 
 # A script block, so `irm | iex` leaves the caller's session as it was.
 & {
@@ -69,6 +75,7 @@ function New-Aside([string]$Dir, [string]$Kind) {
 }
 
 # A running exe can't be opened for writing, though its folder can still be moved.
+# Only a sharing violation means running: a read-only file refuses too.
 function Test-Running([string]$Dir) {
     $exe = Join-Path $Dir "loopherd.exe"
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $false }
@@ -76,15 +83,22 @@ function Test-Running([string]$Dir) {
         [IO.File]::Open($exe, 'Open', 'ReadWrite', 'None').Dispose()
         return $false
     } catch {
-        return $true
+        $e = $_.Exception
+        while ($e.InnerException) { $e = $e.InnerException }
+        $ERROR_SHARING_VIOLATION = 32
+        return ($e.HResult -band 0xffff) -eq $ERROR_SHARING_VIOLATION
     }
 }
 
-# $null, leaving $Dir as it is, while its loopherd.exe runs or the move fails.
+# $null, leaving $Dir as it is, while its loopherd.exe runs.
 function Move-Aside([string]$Dir) {
     if (Test-Running $Dir) { return $null }
     $aside = New-Aside $Dir "old"
-    try { Move-Item -LiteralPath $Dir -Destination $aside } catch { return $null }
+    try {
+        Move-Item -LiteralPath $Dir -Destination $aside
+    } catch {
+        Fail "could not move $Dir aside, so it stays: $_; close what holds it open, such as a shell whose working folder is in it, and run this installer again"
+    }
     return $aside
 }
 
@@ -111,16 +125,19 @@ function Set-Release([string]$Fresh, [string]$Release) {
     return $true
 }
 
-function Set-Junction([string]$Link, [string]$To) {
-    # Listed, not Test-Path, which follows a junction and misses one whose target is gone.
+# Listed, not Test-Path, which follows a junction and misses one whose target is gone.
+function Get-Junction([string]$Link) {
     $item = Get-ChildItem -LiteralPath (Split-Path -Parent $Link) -Force |
         Where-Object { $_.Name -eq (Split-Path -Leaf $Link) }
-    if ($item) {
-        if ($item.LinkType -ne "Junction") { Fail "$Link isn't the junction this installer makes; move it away and run it again" }
-        # Not Remove-Item -Recurse, which can follow a junction into its target.
-        [IO.Directory]::Delete($Link, $false)
-    }
-    New-Item -ItemType Junction -Path $Link -Target $To | Out-Null
+    if ($item -and $item.LinkType -ne "Junction") { Fail "$Link isn't the junction this installer makes; move it away and run it again" }
+    return $item
+}
+
+# Points $Link at $To, or, given no $To, takes $Link away.
+function Set-Junction([string]$Link, [string]$To) {
+    # Not Remove-Item -Recurse, which can follow a junction into its target.
+    if (Get-Junction $Link) { [IO.Directory]::Delete($Link, $false) }
+    if ($To) { New-Item -ItemType Junction -Path $Link -Target $To | Out-Null }
 }
 
 function Add-UserPath([string]$Dir) {
@@ -286,18 +303,24 @@ function Install-Loopherd {
         if (-not (Set-Release $fresh $release)) {
             Say "kept $release as it is: a loopherd.exe in it is running"
         }
+        $before = Get-Junction $bin
+        $before = if ($before) { @($before.Target)[0] } else { $null }
+        if ($before -and -not (Test-Path -LiteralPath $before)) { $before = $null }
         Set-Junction $bin $release
-        Get-ChildItem -LiteralPath $root -Directory -Force |
-            Where-Object { $_.Name -notin @($tag, "bin") -and -not $_.Name.StartsWith(".") } |
-            ForEach-Object { Remove-Unused $_.FullName }
         $loopherd = Join-Path $bin "loopherd.exe"
+        # Through bin, so the hooks call bin's loopherd.exe; until they are in, nothing else changes.
+        & $loopherd install-hook
+        if ($LASTEXITCODE -ne 0) {
+            Set-Junction $bin $before
+            Fail "loopherd install-hook failed (said above), so bin and the Path are as they were and no older release was removed"
+        }
         Say "installed $loopherd"
         $pathAdded = Add-UserPath $bin
         if ($pathAdded) { Say "added $bin to your Path; open a new terminal to run loopherd by name" }
         if (-not (($env:Path -split ';') -contains $bin)) { $env:Path = "$bin;$env:Path" }
-
-        & $loopherd install-hook
-        if ($LASTEXITCODE -ne 0) { Fail "loopherd install-hook failed" }
+        Get-ChildItem -LiteralPath $root -Directory -Force |
+            Where-Object { $_.Name -notin @($tag, "bin") -and -not $_.Name.StartsWith(".") } |
+            ForEach-Object { Remove-Unused $_.FullName }
         $pluginOffered = $false
         Invoke-Extras $release "offers" $tag $loopherd ([ref]$pluginOffered)
         if ($pathAdded -and $pluginOffered) {

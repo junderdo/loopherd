@@ -1848,19 +1848,25 @@ fn run_pr(authority: &EmbeddedAuthority, url: Option<String>, popup: bool) -> Re
 /// Starts the opener without waiting: a browser it launches would hold this
 /// action's output pipes, and herdr its log entry, open until it quits.
 fn open_in_browser(url: &str) -> Result<()> {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
+    let (opener, args) = browser_opener(std::env::consts::OS, url);
     std::process::Command::new(opener)
-        .arg(url)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .with_context(|| format!("run {opener}"))?;
     Ok(())
+}
+
+/// On Windows the URL goes to rundll32, not through `cmd /c start`, where an
+/// `&` in it would end the command.
+fn browser_opener<'a>(os: &str, url: &'a str) -> (&'static str, Vec<&'a str>) {
+    match os {
+        "macos" => ("open", vec![url]),
+        "windows" => ("rundll32", vec!["url.dll,FileProtocolHandler", url]),
+        _ => ("xdg-open", vec![url]),
+    }
 }
 
 fn run_prompt(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Result<i32> {
@@ -3670,6 +3676,20 @@ fn inherited_workspace(ledger: &dyn Ledger) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_os_opens_a_link_with_its_own_opener_keeping_the_url_whole() {
+        let url = "https://github.com/o/r/pull/7?a=1&b=2";
+        let cases: [(&str, &str, &[&str]); 3] = [
+            ("macos", "open", &[url]),
+            ("linux", "xdg-open", &[url]),
+            ("windows", "rundll32", &["url.dll,FileProtocolHandler", url]),
+        ];
+        for (os, program, args) in cases {
+            let (got_program, got_args) = browser_opener(os, url);
+            assert_eq!((got_program, got_args.as_slice()), (program, args), "{os}");
+        }
+    }
 
     #[test]
     #[cfg(unix)]
