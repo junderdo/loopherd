@@ -18,6 +18,8 @@ const WRITES: usize = 5;
 /// gave it for.
 pub struct Trust {
     config: PathBuf,
+    /// The `CLAUDE_CONFIG_DIR` that put `config` outside the home, if one did.
+    config_dir: Option<PathBuf>,
     record: PathBuf,
     /// How long an entry that held must go on holding: another Claude may
     /// still save what it read before the write.
@@ -43,9 +45,26 @@ impl Trust {
     pub fn of(paths: &Paths) -> Trust {
         Trust {
             config: paths.claude_json.clone(),
+            config_dir: paths.claude_config_dir.clone(),
             record: paths.state.join("trusted.json"),
             settle: SETTLE,
         }
+    }
+
+    /// The environment a Claude started in a trusted dir needs to read the
+    /// `.claude.json` its trust was written to: herdr starts a pane's shell
+    /// with the herdr server's environment, not loopherd's.
+    pub fn pane_env(&self) -> Result<Vec<(&'static str, &str)>> {
+        let Some(dir) = &self.config_dir else {
+            return Ok(vec![]);
+        };
+        let dir = dir.to_str().with_context(|| {
+            format!(
+                "CLAUDE_CONFIG_DIR {} can't be passed to herdr: it isn't UTF-8",
+                dir.display()
+            )
+        })?;
+        Ok(vec![("CLAUDE_CONFIG_DIR", dir)])
     }
 
     /// [`Trust::of`] [`Paths::under`] `root`.
@@ -53,6 +72,7 @@ impl Trust {
     pub fn under(root: &Path) -> Trust {
         Trust {
             config: root.join("claude.json"),
+            config_dir: None,
             record: root.join("trusted.json"),
             settle: Duration::ZERO,
         }
@@ -352,6 +372,7 @@ mod tests {
         let trusts: Vec<Trust> = (0..8)
             .map(|n| Trust {
                 config: config.clone(),
+                config_dir: None,
                 record: root.path().join(format!("state-{n}/trusted.json")),
                 settle: Duration::ZERO,
             })

@@ -257,7 +257,7 @@ mod tests {
     /// `herdr`, given a tab whose pane `w1:p1` runs [`FakeProcs::pane`]'s shell.
     fn bare_herdr_with_tab(herdr: FakeHerdr) -> (FakeHerdr, String) {
         let pane = herdr
-            .create_tab("w1", Path::new("/src"), "shepherd")
+            .create_tab("w1", Path::new("/src"), "shepherd", &[])
             .unwrap()
             .pane_id;
         assert_eq!(pane, "w1:p1");

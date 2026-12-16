@@ -1189,6 +1189,41 @@ mod tests {
     }
 
     #[test]
+    fn a_leads_claude_config_dir_is_denied_beside_the_homes() {
+        let setup = Setup::with_lead(PROMPT);
+        let herdr = herdr();
+        let paths = Paths {
+            claude_config_dir: Some(PathBuf::from("/elsewhere/claude")),
+            ..setup.paths()
+        };
+
+        lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &Mailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        let (_, settings) = started_settings(&herdr);
+        let deny_write = listed(&settings, "denyWrite");
+        let deny = &settings["permissions"]["deny"];
+        for dir in ["/home/me/.claude", "/elsewhere/claude"] {
+            assert!(
+                deny_write.contains(&PathBuf::from(dir)),
+                "{dir}: {deny_write:?}"
+            );
+            let rule = format!("Edit(/{dir}/**)");
+            assert!(
+                deny.as_array().unwrap().contains(&rule.into()),
+                "{dir}: {deny}"
+            );
+        }
+    }
+
+    #[test]
     fn unix_sockets_all_opens_the_lead_s_sockets_with_a_warning_even_under_require() {
         let setup = Setup::with_lead(&format!("{PROMPT}\nunix_sockets = \"all\""));
         let herdr = herdr();
@@ -1656,6 +1691,7 @@ mod tests {
         )
         .unwrap();
         let paths = Paths {
+            claude_json: home.join(".claude.json"),
             home,
             ..setup.paths()
         };
@@ -1696,10 +1732,13 @@ mod tests {
 
         assert_eq!(
             format!("{err:#}"),
-            "sandbox: lead-h can't start: herd h's [lead] mcp_servers names \"docs\", which \
-             /home/me/.claude.json doesn't configure in your user scope; add it with claude mcp \
-             add --scope user, or drop it from mcp_servers (local and project scopes, claude.ai \
-             connectors and plugins' servers can't be given to a lead)"
+            format!(
+                "sandbox: lead-h can't start: herd h's [lead] mcp_servers names \"docs\", which \
+                 {} doesn't configure in your user scope; add it with claude mcp add --scope \
+                 user, or drop it from mcp_servers (local and project scopes, claude.ai \
+                 connectors and plugins' servers can't be given to a lead)",
+                setup.paths().claude_json.display()
+            )
         );
         assert!(herdr.tabs().is_empty());
     }
