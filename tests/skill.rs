@@ -1290,3 +1290,28 @@ fn the_skill_names_every_key_loopherd_config_takes_and_no_other() {
     assert!(keys.contains("context_windows.<model>"), "{keys:?}");
     assert_eq!(named, keys, "{sentence}");
 }
+
+#[test]
+fn the_shepherd_offers_a_lead_on_four_triggers_and_never_drops_one_to_save_cost() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = loopherd(home.path(), &["--skill", "--section", "shepherd"]).stdout;
+    let printed = String::from_utf8(printed).unwrap();
+    let offer = flat_section(&printed, "### Offering a lead\n", "\n### ");
+    for rule in [
+        "A herd is **unled** when its shepherd does the lead's job",
+        "tell the human the herd runs unled",
+        "Never skip, decline or retire a lead on your own to save cost",
+        "offer `loopherd lead <herd>` (or, when its herd file has no `[lead]` table, `loopherd init` to add one)",
+        "1. two or more workers are open and a PR waits for review;",
+        "2. the human says they're stepping away;",
+        "3. the human wants what a lead's switch covers (`merge`, `install`, `new_cards` …);",
+        "4. a second herd runs.",
+        "Offer once per trigger per session",
+        "its cost, another Claude session's tokens",
+        "the routine loop runs without the human, though merges still need the human unless `merge` is on",
+    ] {
+        assert!(offer.contains(rule), "Offering a lead misses {rule:?}");
+    }
+    let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!flat.contains("when they want one"), "{flat}");
+}
