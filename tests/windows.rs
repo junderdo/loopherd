@@ -437,6 +437,8 @@ fn output_within(mut command: Command, limit: Duration) -> Output {
     }
 }
 
+const RESTART_HERDR: &str = "restart herdr's server: one already running keeps its old Path";
+
 fn programs(profile: &Path) -> std::path::PathBuf {
     profile.join("AppData/Local/Programs/loopherd")
 }
@@ -489,6 +491,7 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         stdout.contains("install: next: loopherd herds") && !stdout.contains("setup failed"),
         "{stdout}"
     );
+    assert!(!stdout.contains(RESTART_HERDR), "{stdout}");
 }
 
 #[test]
@@ -675,6 +678,27 @@ fn install_ps1_runs_the_bash_offers_under_git_bash() {
         ),
         "{stdout}"
     );
+    assert!(stdout.contains(RESTART_HERDR), "{stdout}");
+}
+
+#[test]
+fn install_ps1_says_nothing_of_herdr_s_server_when_bin_was_already_on_the_path() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", true);
+    let key = PathKey::new();
+    let envs = [("LOOPHERD_VERSION", "v0.0.7")];
+    install_ps1(profile.path(), &releases, &key, &envs);
+
+    let out = install_ps1(profile.path(), &releases, &key, &envs);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        succeeded(&out),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!stdout.contains(RESTART_HERDR), "{stdout}");
 }
 
 #[test]
@@ -702,6 +726,7 @@ fn install_ps1_under_update_refreshes_the_extras_without_asking() {
         "{stdout}"
     );
     assert!(!stdout.contains("no terminal"), "{stdout}");
+    assert!(!stdout.contains(RESTART_HERDR), "{stdout}");
 }
 
 #[test]

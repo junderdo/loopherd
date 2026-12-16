@@ -3380,7 +3380,7 @@ fn run_install_herdr_keys(remove: bool) -> Result<i32> {
         }
         outcome.written
     } else {
-        let out = std::process::Command::new("herdr")
+        let out = std::process::Command::new(herdr::program())
             .arg("--default-config")
             .output()
             .context("run herdr --default-config")?;
@@ -3428,7 +3428,7 @@ fn reload_herdr_config() {
     };
     match CliHerdr.server(WAIT) {
         Ok(herdr::Server::Running { .. }) => {
-            let mut reload = std::process::Command::new("herdr");
+            let mut reload = std::process::Command::new(herdr::program());
             reload.args(["server", "reload-config"]);
             match shell::run_within(&mut reload, WAIT) {
                 Ok(Some(out)) if out.status.success() => println!("reloaded herdr's config"),
