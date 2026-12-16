@@ -1,0 +1,4 @@
+# herdr sets HERDR_BIN_PATH in every pane; blanked so a test that keeps herdr
+# off PATH can't fall back to the human's herdr (docs/decisions/D286.md).
+[env]
+HERDR_BIN_PATH = { value = "", force = true }

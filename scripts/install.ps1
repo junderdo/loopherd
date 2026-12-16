@@ -219,7 +219,8 @@ function Find-GitBash {
         Select-Object -First 1
 }
 
-function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$Loopherd) {
+# $PluginOffered turns true once the offers run with the herdr plugin among them.
+function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$Loopherd, [ref]$PluginOffered) {
     $updating = $env:LOOPHERD_UPDATE -eq "1"
     if ($What -eq "splash" -and ($env:LOOPHERD_NO_SPLASH -eq "1" -or $updating)) { return }
     $extras = Join-Path $Release "scripts\install-extras"
@@ -242,6 +243,7 @@ function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$L
         } else {
             $env:LOOPHERD_EXTRAS_NO_TERMINAL = "run this installer again in a terminal to be asked"
             $env:LOOPHERD_EXTRAS_RELEASE = $Tag
+            $PluginOffered.Value = $true
             try {
                 & $bash (& $slashed $extras) offers ask ask ask ask (& $slashed $Loopherd)
                 if ($LASTEXITCODE -ne 0) { Say "an extra failed to install (said above); the rest of the install is unaffected" }
@@ -313,12 +315,17 @@ function Install-Loopherd {
             Fail "loopherd install-hook failed (said above), so bin and the Path are as they were and no older release was removed"
         }
         Say "installed $loopherd"
-        if (Add-UserPath $bin) { Say "added $bin to your Path; open a new terminal to run loopherd by name" }
+        $pathAdded = Add-UserPath $bin
+        if ($pathAdded) { Say "added $bin to your Path; open a new terminal to run loopherd by name" }
         if (-not (($env:Path -split ';') -contains $bin)) { $env:Path = "$bin;$env:Path" }
         Get-ChildItem -LiteralPath $root -Directory -Force |
             Where-Object { $_.Name -notin @($tag, "bin") -and -not $_.Name.StartsWith(".") } |
             ForEach-Object { Remove-Unused $_.FullName }
-        Invoke-Extras $release "offers" $tag $loopherd
+        $pluginOffered = $false
+        Invoke-Extras $release "offers" $tag $loopherd ([ref]$pluginOffered)
+        if ($pathAdded -and $pluginOffered) {
+            Say "restart herdr's server: one already running keeps its old Path, so loopherd's herdr plugin can't run loopherd until it restarts"
+        }
         # Only once the hooks are in, so a failed install leaves the old record and update retries it.
         Save-InstallRecord $tag
         & $loopherd setup

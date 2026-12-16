@@ -104,8 +104,9 @@ esac
             .collect()
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_loopherd"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loopherd"));
+        command
             .arg("install-herdr-keys")
             .args(args)
             .env("HOME", self.dir.path().join("home"))
@@ -114,12 +115,16 @@ esac
             .env("LOOPHERD_CONFIG_DIR", self.dir.path().join("loopherd"))
             .env_remove("HERDR_CONFIG_PATH")
             .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_BIN_PATH")
             .env(
                 "PATH",
                 format!("{}:{}", self.stub.display(), std::env::var("PATH").unwrap()),
-            )
-            .output()
-            .unwrap()
+            );
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
 
     fn install(&self, args: &[&str]) -> String {
@@ -336,6 +341,50 @@ fn a_failed_reload_is_reported_and_the_bindings_stay() {
     assert!(out.status.success(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("herdr: reload refused"), "{stderr}");
+    assert_eq!(sandbox.read_config(), ADDED.trim_start());
+}
+
+#[test]
+fn herdr_off_path_is_reached_through_herdr_bin_path() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.stub.join("running"), "").unwrap();
+
+    let out = sandbox
+        .command(&[])
+        .env("PATH", fakes::path_with(Vec::<PathBuf>::new()))
+        .env("HERDR_BIN_PATH", sandbox.stub.join("herdr"))
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(sandbox.read_config(), ADDED.trim_start());
+    assert_eq!(
+        sandbox.herdr_calls(),
+        [
+            "herdr --default-config",
+            "herdr status server --json",
+            "herdr server reload-config"
+        ]
+    );
+}
+
+#[test]
+fn herdr_on_path_wins_over_herdr_bin_path() {
+    let sandbox = Sandbox::new();
+    let other = sandbox.dir.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    executable(
+        &other.join("herdr"),
+        "#!/bin/sh\necho 'the HERDR_BIN_PATH herdr ran' >&2\nexit 1\n",
+    );
+
+    let out = sandbox
+        .command(&[])
+        .env("HERDR_BIN_PATH", other.join("herdr"))
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{out:?}");
     assert_eq!(sandbox.read_config(), ADDED.trim_start());
 }
 
