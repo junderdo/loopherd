@@ -129,20 +129,20 @@ pub struct Request<'a> {
     /// Run with the lead's name once this is known to be a lead's watch,
     /// before its checks and before any thread starts; an error stops the watch.
     pub as_lead: Option<&'a AsLead<'a>>,
-    /// Where a lead's watch finds its herd file for its merged and
-    /// claimable checks; `None` runs no checks.
+    /// Where a watch finds the herd files for its herd checks, a lead's
+    /// for its herd and the shepherd's for unled herds; `None` runs no checks.
     pub herd_files: Option<&'a Paths>,
     /// Where the checks and the shepherd's drain read pauses.
     pub paused: &'a dyn Paused,
-    /// Where a lead's claimable check sees a feed running.
+    /// Where the claimable check sees a feed running.
     pub locks: &'a dyn Locks,
     /// How long each check's command may run. The shepherd's watch reads it
-    /// only for its unled herds' checks, and warns rather than fails on it.
+    /// only when it has a herd to check, and warns rather than fails on it.
     pub check_timeout: fn() -> Result<Duration>,
     /// Measures the caller's Claude for the shepherd's own handoff line; run
     /// as the watch exits, only when it is the shepherd's.
     pub shepherd_handoff: Option<&'a dyn Fn() -> Option<ShepherdHandoff>>,
-    /// Tells a lead's watch whether the feed running a worker's after_merge
+    /// Tells the checks whether the feed running a worker's after_merge
     /// still runs.
     pub procs: &'a dyn Procs,
     /// Given a lead's own questions and blocks as its watch first sees them,
@@ -236,10 +236,8 @@ pub fn watch(
             fired: Fired::load(mailboxes, name, created),
             next: Duration::ZERO,
             merges_due: false,
-            problem: None,
-            unreadable_pause: None,
+            warned: RoundWarned::default(),
             bad_stalled_after: None,
-            unreadable_shepherd: None,
         }),
         _ => None,
     };
@@ -247,6 +245,8 @@ pub fn watch(
         (Reader::Shepherd, Some(paths)) => Some(Unled {
             paths,
             paused: req.paused,
+            locks: req.locks,
+            procs: req.procs,
             mailboxes,
             herds: req.herds,
             check_timeout: req.check_timeout,
@@ -254,6 +254,7 @@ pub fn watch(
             next: Duration::ZERO,
             bad_timeout: None,
             failing: HashSet::new(),
+            rounds: HashMap::new(),
             unlisted: None,
             bad_stalled_after: HashMap::new(),
             unreadable_fired: HashMap::new(),
@@ -817,7 +818,7 @@ impl Stalls<'_> {
     }
 }
 
-/// A lead's merged and claimable checks, run every [`CHECK_EVERY`].
+/// A lead's round of checks for its herd, run every [`CHECK_EVERY`].
 struct Checks<'a> {
     herd: String,
     alerts: MergeAlerts,
@@ -831,38 +832,96 @@ struct Checks<'a> {
     next: Duration,
     /// Whether a run asked for a merge lookup not yet made.
     merges_due: bool,
-    /// Why the herd file last failed to load, warned once.
-    problem: Option<String>,
-    /// Why the herd's pause file was last unreadable, warned once.
-    unreadable_pause: Option<String>,
+    warned: RoundWarned,
     /// Why the herd's `stalled_after` was last unreadable, warned once.
     bad_stalled_after: Option<String>,
-    /// Why the shepherd's fired marks were last unreadable, warned once.
-    unreadable_shepherd: Option<String>,
 }
 
 impl Checks<'_> {
-    /// Each event not fired before. A check, the source or the backlog failing starts a
-    /// streak, one `failing` event, and its next pass a `recovered` one; one
-    /// that runs out of the round's [`CHECK_EVERY`] is no event. A paused
-    /// herd has no claimable events (D23).
     fn run(&mut self, ledger: &dyn Ledger, warn: &mut dyn FnMut(&str)) -> Result<Vec<Event>> {
-        let loaded = lead_checks(self.paths, &self.herd);
-        let problem = loaded
-            .as_ref()
-            .err()
-            .map(|e| format!("{}'s checks: {e:#}", self.herd));
-        warn_once(&mut self.problem, problem, warn);
-        let Ok((checks, queue)) = loaded else {
-            return Ok(vec![]);
-        };
         let budget = Budget {
             deadline: Instant::now() + CHECK_EVERY,
             each: self.timeout,
         };
-        let workers = ledger.entries()?.into_values().filter(|e| {
-            !e.retired && !e.may_be_lead() && e.herd.as_deref() == Some(self.herd.as_str())
-        });
+        let round = HerdRound {
+            herd: &self.herd,
+            shared: false,
+            paths: self.paths,
+            paused: self.paused,
+            locks: self.locks,
+            procs: self.procs,
+            budget: &budget,
+        };
+        let mailboxes = self.fired.mailboxes.clone();
+        let shepherd_said = |key: &str| Fired::shepherd_holds(&*mailboxes, key);
+        let events = round.run(
+            ledger,
+            &mut self.fired,
+            &mut self.warned,
+            &shepherd_said,
+            warn,
+        )?;
+        Ok(events
+            .into_iter()
+            .filter(|e| !self.fired.keys.contains(&e.key))
+            .collect())
+    }
+}
+
+/// What a herd's round last warned of, each warned once a streak.
+#[derive(Default)]
+struct RoundWarned {
+    /// Why the herd file last failed to load.
+    problem: Option<String>,
+    /// Why the herd's pause file was last unreadable.
+    unreadable_pause: Option<String>,
+    /// Why the other watch's fired marks were last unreadable.
+    unreadable_other: Option<String>,
+}
+
+/// One herd's round of a lead's checks, which a lead's watch runs for its
+/// herd and the shepherd's for each unled herd it reads.
+struct HerdRound<'a> {
+    herd: &'a str,
+    /// Whether its fired file holds other herds' keys, so a claimable key names the herd.
+    shared: bool,
+    paths: &'a Paths,
+    paused: &'a dyn Paused,
+    locks: &'a dyn Locks,
+    procs: &'a dyn Procs,
+    budget: &'a Budget,
+}
+
+impl HerdRound<'_> {
+    /// The round's events, fired before or not. A check, the source or the
+    /// backlog failing starts a streak, one `failing` event, and its next pass
+    /// a `recovered` one; one that runs out of the round's [`CHECK_EVERY`] is
+    /// no event. A paused herd has no claimable events (D23). An attended
+    /// member's `merged` already fired, or in the other watch's fired file as
+    /// `other_said` reads it, is no event.
+    fn run(
+        &self,
+        ledger: &dyn Ledger,
+        fired: &mut Fired,
+        warned: &mut RoundWarned,
+        other_said: &dyn Fn(&str) -> Result<bool>,
+        warn: &mut dyn FnMut(&str),
+    ) -> Result<Vec<Event>> {
+        let herd = self.herd;
+        let loaded = lead_checks(self.paths, herd);
+        let problem = loaded
+            .as_ref()
+            .err()
+            .map(|e| format!("warning: {herd}'s checks: {e:#}"));
+        warn_once(&mut warned.problem, problem, warn);
+        let Ok((checks, queue)) = loaded else {
+            return Ok(vec![]);
+        };
+        let budget = self.budget;
+        let workers = ledger
+            .entries()?
+            .into_values()
+            .filter(|e| !e.retired && !e.may_be_lead() && e.herd.as_deref() == Some(herd));
         let after_merge = queue.as_ref().is_some_and(|q| !q.after_merge.is_empty());
         let mut events = vec![];
         let mut failing = vec![];
@@ -871,8 +930,8 @@ impl Checks<'_> {
         let mut low = None;
         let mut out = None;
         for worker in workers {
-            let done = run_member_check(&checks.done, &checks, &worker, &budget);
-            let merged = run_member_check(&checks.merged, &checks, &worker, &budget);
+            let done = run_member_check(&checks.done, &checks, &worker, budget);
+            let merged = run_member_check(&checks.merged, &checks, &worker, budget);
             for (kind, check) in [("done", &done), ("merged", &merged)] {
                 let what = format!("{} {kind}", worker.name);
                 match check {
@@ -901,17 +960,17 @@ impl Checks<'_> {
             let announced = due || worker.attended.is_some();
             if merged == Some(Ok(true)) && (announced || matches!(done, None | Some(Ok(false)))) {
                 let line = format!("{} {}", worker.name, line::MERGED);
-                // Keyed as the shepherd's watch keys it, so whichever prints first wins.
+                // Keyed alike by both watches, so whichever prints first wins.
                 let said_as =
                     (worker.attended.is_some()).then(|| format!("{line} since {}", worker.created));
-                let mut shepherd_said = |key: &String| {
-                    let read = Fired::shepherd_holds(&*self.fired.mailboxes, key);
+                let mut said_elsewhere = |key: &String| {
+                    let read = other_said(key);
                     let problem = read.as_ref().err().map(|e| format!("warning: {e:#}"));
-                    warn_once(&mut self.unreadable_shepherd, problem, warn);
+                    warn_once(&mut warned.unreadable_other, problem, warn);
                     read.unwrap_or(false)
                 };
                 match said_as {
-                    Some(key) if self.fired.keys.contains(&key) || shepherd_said(&key) => {}
+                    Some(key) if fired.keys.contains(&key) || said_elsewhere(&key) => {}
                     Some(key) => events.push(Event {
                         key,
                         line,
@@ -922,29 +981,24 @@ impl Checks<'_> {
             }
         }
         // Read last, so a pause during the member checks counts.
-        let reading = self.paused.read(&self.herd);
-        let warning = reading.warning(&self.herd);
-        warn_once(&mut self.unreadable_pause, warning, warn);
+        let reading = self.paused.read(herd);
+        let warning = reading.warning(herd);
+        warn_once(&mut warned.unreadable_pause, warning, warn);
         let paused = reading.pause().is_some();
         // After the pause, so a resume during the member checks counts now.
-        self.fired.reload();
+        fired.reload();
         if let (false, Some(queue), Some(timeout)) = (paused, queue, budget.left()) {
             match run_source(&queue, timeout) {
                 Ok((tasks, _)) => {
                     passing.push("source".into());
-                    let names = claimable(ledger, self.paths, &queue, &self.herd, freed, &tasks)?;
-                    let claimable =
-                        claimable_count(ledger, self.paths, &queue, &self.herd, &tasks)?;
+                    let names = claimable(ledger, self.paths, &queue, herd, freed, &tasks)?;
+                    let claimable = claimable_count(ledger, self.paths, &queue, herd, &tasks)?;
                     // Read again: a feed may have opened a worker while the source ran.
                     let entries = ledger.entries()?;
-                    let no_worker = !open(&entries, &self.herd, holds_slot);
+                    let no_worker = !open(&entries, herd, holds_slot);
                     if queue.backlog.is_none() {
-                        low = self.running_low(&entries, claimable, 0, queue.low_at);
-                        out = (self.fired).out_of_work(
-                            &self.herd,
-                            &entries,
-                            claimable == 0 && no_worker,
-                        );
+                        low = self.running_low(fired, &entries, claimable, 0, queue.low_at);
+                        out = fired.out_of_work(herd, &entries, claimable == 0 && no_worker);
                     }
                     if let Some(backlog) = &queue.backlog
                         && let Some(timeout) = budget.left()
@@ -954,9 +1008,15 @@ impl Checks<'_> {
                                 passing.push("backlog".into());
                                 let unready = unready.lines().filter(|l| !l.trim().is_empty());
                                 let unready = unready.count();
-                                low = self.running_low(&entries, claimable, unready, queue.low_at);
-                                out = self.fired.out_of_work(
-                                    &self.herd,
+                                low = self.running_low(
+                                    fired,
+                                    &entries,
+                                    claimable,
+                                    unready,
+                                    queue.low_at,
+                                );
+                                out = fired.out_of_work(
+                                    herd,
                                     &entries,
                                     claimable == 0 && unready == 0 && no_worker,
                                 );
@@ -969,18 +1029,23 @@ impl Checks<'_> {
                     }
                     // A running feed may be spawning these before it records them.
                     if !self.locks.feeding()? {
-                        events.extend(
-                            names
-                                .into_iter()
-                                .map(|name| Event::new(format!("{name} {}", line::CLAIMABLE))),
-                        );
+                        events.extend(names.into_iter().map(|name| {
+                            let line = format!("{name} {}", line::CLAIMABLE);
+                            match self.shared {
+                                true => Event {
+                                    key: claimable_in(&line, herd),
+                                    line,
+                                    covers: None,
+                                },
+                                false => Event::new(line),
+                            }
+                        }));
                     }
                 }
                 Err(_) if budget.cut(timeout) => {}
                 Err(e) => failing.push(("source".into(), why(&queue.source, &format!("{e:#}")))),
             }
         }
-        let herd = &self.herd;
         let failed = failing.into_iter().map(|(what, why)| Event {
             key: format!("{herd} {} {what}", line::FAILING),
             line: format!("{herd} {}  {what} {why}", line::FAILING),
@@ -990,7 +1055,7 @@ impl Checks<'_> {
             .into_iter()
             .filter(|what| {
                 let key = format!("{herd} {} {what}", line::FAILING);
-                self.fired.keys.contains(&key)
+                fired.keys.contains(&key)
             })
             .map(|what| Event {
                 key: format!("{herd} {} {what}", line::RECOVERED),
@@ -1002,36 +1067,34 @@ impl Checks<'_> {
             .chain(low)
             .chain(out)
             .chain(events)
-            .filter(|e| !self.fired.keys.contains(&e.key))
             .collect())
     }
-}
 
-impl Checks<'_> {
     /// The `running low` event while claimable is at or below `low_at` with
     /// unready tasks waiting. Its key leaves out the counts, so it prints once
     /// per streak; a round that isn't low ends the streak. A herd with no work
     /// and no open worker has a streak of its own, keyed like `out of work`,
     /// whose line stands in for the plain one.
     fn running_low(
-        &mut self,
+        &self,
+        fired: &mut Fired,
         entries: &BTreeMap<String, AgentRecord>,
         claimable: usize,
         unready: usize,
         low_at: usize,
     ) -> Option<Event> {
-        let herd = &self.herd;
+        let herd = self.herd;
         let key = format!("{herd} {}", line::RUNNING_LOW);
         let counts = format!("{key}  {claimable} claimable, {unready} unready");
         let no_worker = !open(entries, herd, holds_slot);
-        let starved = self.fired.since_newest_member(
+        let starved = fired.since_newest_member(
             format!("{key}, {NO_WORKERS}"),
             format!("{counts}, {NO_WORKERS}"),
             herd,
             entries,
             claimable == 0 && unready > 0 && no_worker,
         );
-        let low = (self.fired).streak(key, counts, claimable <= low_at && unready > 0);
+        let low = fired.streak(key, counts, claimable <= low_at && unready > 0);
         match (starved, low) {
             (Some(starved), Some(low)) => Some(Event {
                 covers: Some(low.key),
@@ -1093,12 +1156,13 @@ fn statuses_known(members: &[Member]) -> bool {
 const NO_WORKERS: &str = "no workers open";
 
 /// The shepherd's check, every [`CHECK_EVERY`], of each herd it reads that
-/// has a herd file: with no open lead, whether its attended members merged
-/// and whether it is out of work; with a lead that isn't watching, only
-/// whether its attended members merged.
+/// has a herd file: with no open lead, the lead's round of checks; with a
+/// lead that isn't watching, only whether its attended members merged.
 struct Unled<'a> {
     paths: &'a Paths,
     paused: &'a dyn Paused,
+    locks: &'a dyn Locks,
+    procs: &'a dyn Procs,
     /// Where the leads' fired marks are.
     mailboxes: &'a dyn Mailboxes,
     /// Only these herds; empty is every herd.
@@ -1108,8 +1172,10 @@ struct Unled<'a> {
     next: Duration,
     /// Why the check timeout was last unreadable, warned once.
     bad_timeout: Option<String>,
-    /// Herds whose check last failed, warned once a streak.
+    /// Led herds whose file last failed to load, warned once a streak.
     failing: HashSet<String>,
+    /// What each unled herd's round last warned of.
+    rounds: HashMap<String, RoundWarned>,
     /// Why the herd files last couldn't be listed, warned once.
     unlisted: Option<String>,
     /// Why each herd's `stalled_after` was last unreadable, warned once.
@@ -1177,14 +1243,11 @@ impl Unled<'_> {
         Ok(events)
     }
 
-    /// Each `out of work` event not fired before, nor by a retired lead of
-    /// its herd, after its attended members' merged events. Any herd with a
-    /// lead or worker open ends its streak, in scope or not. A paused herd
-    /// keeps its streak, and one whose herd file, source or backlog fails or
-    /// runs out of the round's time is no event; a failure warns once a streak.
-    /// A led herd has only its attended members' merged events, and only once
-    /// each open lead is on this herdr with its watch lock free on this round
-    /// and the last.
+    /// Each unled herd's round of a lead's checks, and each attended member's
+    /// merged event of a led herd whose open leads are each on this herdr with
+    /// their watch lock free on this round and the last; none fired before,
+    /// nor by a lead of its herd. Any herd with a lead or worker open ends
+    /// its `out of work` streak, in scope or not.
     fn run(&mut self, ledger: &dyn Ledger, warn: &mut dyn FnMut(&str)) -> Result<Vec<Event>> {
         let names = self.paths.definitions.names();
         let problem = (names.as_ref().err()).map(|e| format!("warning: list herd files: {e:#}"));
@@ -1195,6 +1258,7 @@ impl Unled<'_> {
         self.fired.reload();
         let entries = ledger.entries()?;
         let mut unled = vec![];
+        let mut unwatched_led = vec![];
         let mut unwatched = HashSet::new();
         for herd in names {
             let leads = (entries.values())
@@ -1204,6 +1268,8 @@ impl Unled<'_> {
             let mut unwatched_twice = true;
             for lead in leads {
                 led = true;
+                // A lead revived under its spawn hands over again once it retires.
+                (self.fired).end(&format!("{} {HANDED_OVER} {}", lead.name, lead.created));
                 let key = format!("{} since {}", lead.name, lead.created);
                 // An unreadable lock counts as held: its lead may be watching.
                 let free = in_scope
@@ -1214,19 +1280,18 @@ impl Unled<'_> {
                     unwatched.insert(key);
                 }
             }
-            let worker = open(&entries, &herd, holds_slot);
-            if led || worker {
+            if led || open(&entries, &herd, holds_slot) {
                 self.fired.out_of_work(&herd, &entries, false);
             }
             let attended = open(&entries, &herd, |e| e.attended.is_some());
             if in_scope && led && attended && unwatched_twice {
-                unled.push((herd, false, attended));
-            } else if in_scope && !led && (attended || !worker) {
-                unled.push((herd, !worker, attended));
+                unwatched_led.push(herd);
+            } else if in_scope && !led {
+                unled.push(herd);
             }
         }
         self.unwatched = unwatched;
-        if unled.is_empty() {
+        if unled.is_empty() && unwatched_led.is_empty() {
             return Ok(vec![]);
         }
         let timeout = (self.check_timeout)();
@@ -1240,13 +1305,9 @@ impl Unled<'_> {
             each,
         };
         let mut events = vec![];
-        for (herd, idle, attended) in unled {
-            let paused = self.paused.read(&herd).pause().is_some();
-            if paused && !attended {
-                continue;
-            }
-            let (checks, queue) = match lead_checks(self.paths, &herd) {
-                Ok(loaded) => loaded,
+        for herd in unwatched_led {
+            let checks = match lead_checks(self.paths, &herd) {
+                Ok((checks, _)) => checks,
                 Err(e) => {
                     if self.failing.insert(herd.clone()) {
                         warn(&format!("warning: {herd}: {e:#}"));
@@ -1254,54 +1315,63 @@ impl Unled<'_> {
                     continue;
                 }
             };
+            self.failing.remove(&herd);
             for event in self.attended_merges(&entries, &herd, &checks, &budget) {
                 if !self.lead_said(&entries, &herd, &event.key, warn) {
                     events.push(event);
                 }
             }
-            let Some(queue) = queue.filter(|_| idle && !paused) else {
-                self.failing.remove(&herd);
-                continue;
+        }
+        self.rounds.retain(|herd, _| unled.contains(herd));
+        for herd in unled {
+            self.hand_over(&entries, &herd, warn);
+            let round = HerdRound {
+                herd: &herd,
+                shared: true,
+                paths: self.paths,
+                paused: self.paused,
+                locks: self.locks,
+                procs: self.procs,
+                budget: &budget,
             };
-            let counted = (|| {
-                let timeout = budget.left().context("out of time")?;
-                let (tasks, _) =
-                    run_source(&queue, timeout).with_context(|| why(&queue.source, "failed"))?;
-                let claimable = claimable_count(ledger, self.paths, &queue, &herd, &tasks)?;
-                let Some(backlog) = &queue.backlog else {
-                    return Ok((claimable, 0));
-                };
-                let timeout = budget.left().context("out of time")?;
-                let (unready, _) = run_in_repo(backlog, &queue.repo, timeout)
-                    .with_context(|| why(backlog, "failed"))?;
-                let unready = unready.lines().filter(|l| !l.trim().is_empty()).count();
-                Ok::<_, anyhow::Error>((claimable, unready))
-            })();
-            let (claimable, unready) = match counted {
-                Ok(counts) => counts,
-                Err(e) => {
-                    if budget.left().is_some() && self.failing.insert(herd.clone()) {
-                        warn(&format!("warning: {herd}: {e:#}"));
-                    }
-                    continue;
-                }
-            };
-            self.failing.remove(&herd);
-            // Read again: a feed may have opened a worker while the commands ran.
-            let entries = ledger.entries()?;
-            let worker = open(&entries, &herd, holds_slot);
-            let out = claimable == 0 && unready == 0 && !worker;
-            let Some(event) = self.fired.out_of_work(&herd, &entries, out) else {
-                continue;
-            };
-            if !self.lead_said(&entries, &herd, &event.key, warn) {
-                events.push(event);
-            }
+            let warned = self.rounds.entry(herd.clone()).or_default();
+            // Its retired leads' keys are handed over already.
+            let none = |_: &str| Ok(false);
+            events.extend(round.run(ledger, &mut self.fired, warned, &none, warn)?);
         }
         Ok(events
             .into_iter()
             .filter(|e| !self.fired.keys.contains(&e.key))
             .collect())
+    }
+
+    /// Takes over the keys each retired lead of `herd` left, oldest spawn first
+    /// and once each, in place of its own for the herd's round, so it neither
+    /// repeats what the lead said nor misses a streak that ended while the
+    /// herd was led. An unreadable file warns once a streak and is retried.
+    fn hand_over(
+        &mut self,
+        entries: &BTreeMap<String, AgentRecord>,
+        herd: &str,
+        warn: &mut dyn FnMut(&str),
+    ) {
+        let mut leads: Vec<&AgentRecord> = (entries.values())
+            .filter(|e| e.retired && e.is_lead() && e.herd.as_deref() == Some(herd))
+            .collect();
+        leads.sort_by(|a, b| a.created.cmp(&b.created));
+        for lead in leads {
+            let marker = format!("{} {HANDED_OVER} {}", lead.name, lead.created);
+            if self.fired.keys.contains(&marker) {
+                continue;
+            }
+            let read = Fired::lead_keys(self.mailboxes, lead);
+            let problem = read.as_ref().err().map(|e| format!("warning: {e:#}"));
+            let last = self.unreadable_fired.entry(lead.name.clone()).or_default();
+            warn_once(last, problem, warn);
+            if let Ok(keys) = read {
+                self.fired.take_over(herd, keys, marker);
+            }
+        }
     }
 
     /// Whether a lead of `herd`, open or retired, holds `key` in its fired file.
@@ -1619,12 +1689,49 @@ impl Fired {
 
     /// Whether the lead `lead`'s fired file holds `key`, open or retired.
     fn lead_holds(mailboxes: &dyn Mailboxes, lead: &AgentRecord, key: &str) -> Result<bool> {
+        let keys = Fired::lead_keys(mailboxes, lead)?;
+        Ok(keys.is_some_and(|keys| keys.contains(key)))
+    }
+
+    /// The keys the lead `lead`'s fired file holds, open or retired, or
+    /// `None` when its watch never ran under this spawn.
+    fn lead_keys(mailboxes: &dyn Mailboxes, lead: &AgentRecord) -> Result<Option<HashSet<String>>> {
         let marks = mailboxes.marks();
         let Some(text) = marks.read(&lead_member(&lead.name), FIRED)? else {
-            return Ok(false);
+            return Ok(None);
         };
-        let header = format!("lead {}", lead.created);
-        Ok(keys_under(&text, &header).is_some_and(|keys| keys.contains(key)))
+        Ok(keys_under(&text, &format!("lead {}", lead.created)))
+    }
+
+    /// Adds a retired lead's `keys` and `marker`. With `keys`, its watch ran
+    /// since this file's keys for `herd`'s round began, so those it lacks end.
+    fn take_over(&mut self, herd: &str, keys: Option<HashSet<String>>, marker: String) {
+        let Some(keys) = keys else {
+            self.add(vec![marker]);
+            return;
+        };
+        let keys: HashSet<String> = (keys.into_iter())
+            .map(|k| match is_claimable(&k) {
+                true => claimable_in(&k, herd),
+                false => k,
+            })
+            .collect();
+        let claimable = format!(" {} in {herd}", line::CLAIMABLE);
+        let stale: Vec<String> = (self.keys.iter())
+            .filter(|k| k.starts_with(&format!("{herd} ")) || k.ends_with(&claimable))
+            .filter(|k| !keys.contains(*k))
+            .cloned()
+            .collect();
+        stale.iter().for_each(|k| self.end(k));
+        let new = (keys.into_iter()).filter(|k| !self.keys.contains(k));
+        self.add(new.chain([marker]).collect());
+    }
+
+    fn add(&mut self, keys: Vec<String>) {
+        let text: String = keys.iter().map(|k| format!("{k}\n")).collect();
+        let appended = self.append(&text);
+        self.wrote(appended);
+        self.keys.extend(keys);
     }
 
     /// Whether the shepherd's fired file holds `key`.
@@ -1740,6 +1847,9 @@ const RESUMED: &str = "resumed";
 /// Ends the `running low` or `out of work` key it follows in a fired file.
 const ENDED: &str = " ended";
 
+/// Marks, in the shepherd's fired file, a retired lead whose keys it took over.
+const HANDED_OVER: &str = "handed over since";
+
 fn stall_prefix(name: &str) -> String {
     format!("{name} {} since ", line::STALLED)
 }
@@ -1769,6 +1879,9 @@ fn keys_under(text: &str, header: &str) -> Option<HashSet<String>> {
     for line in lines {
         if line == RESUMED {
             keys.retain(|k| !is_claimable(k));
+        } else if let Some(herd) = line.strip_prefix(RESUMED).and_then(|l| l.strip_prefix(' ')) {
+            let claimable = format!(" {} in {herd}", line::CLAIMABLE);
+            keys.retain(|k| !k.ends_with(&claimable));
         } else if let Some(name) = line.strip_prefix(RELEASED) {
             keys.retain(|k| !is_about(k, name));
         } else if let Some(ended) = line.strip_suffix(ENDED) {
@@ -1793,30 +1906,68 @@ fn since_newest_member(base: &str, herd: &str, entries: &BTreeMap<String, AgentR
     }
 }
 
-/// Makes `lead`'s watch announce its herd's claimable tasks again, as the
-/// herd was resumed. A lead whose watch never fired has nothing to forget.
-pub fn forget_claimable(mailboxes: &dyn Mailboxes, lead: &str) -> Result<()> {
-    append_if_fired(mailboxes, lead, &format!("{RESUMED}\n"))
+/// Makes the watch announcing `herd`'s claimable tasks announce them again,
+/// as the herd was resumed. A watch that never fired has nothing to forget.
+pub fn forget_claimable(
+    mailboxes: &dyn Mailboxes,
+    entries: &BTreeMap<String, AgentRecord>,
+    herd: &str,
+) -> Result<()> {
+    let to_lead = format!("{RESUMED}\n");
+    forget(
+        mailboxes,
+        entries,
+        herd,
+        &to_lead,
+        &format!("{RESUMED} {herd}\n"),
+    )
 }
 
-fn append_if_fired(mailboxes: &dyn Mailboxes, lead: &str, text: &str) -> Result<()> {
+/// Appends `to_lead` to the fired file of `herd`'s open lead; with none, to
+/// each retired lead's, whose keys the shepherd's watch takes over, and
+/// `to_shepherd` to the shepherd's. A file that doesn't exist is skipped.
+fn forget(
+    mailboxes: &dyn Mailboxes,
+    entries: &BTreeMap<String, AgentRecord>,
+    herd: &str,
+    to_lead: &str,
+    to_shepherd: &str,
+) -> Result<()> {
+    let leads: Vec<&AgentRecord> = (entries.values())
+        .filter(|e| e.is_lead() && e.herd.as_deref() == Some(herd))
+        .collect();
+    if let Some(open) = leads.iter().find(|e| !e.retired) {
+        return append_if_fired(mailboxes, &lead_member(&open.name), to_lead);
+    }
+    for lead in leads {
+        append_if_fired(mailboxes, &lead_member(&lead.name), to_lead)?;
+    }
+    append_if_fired(mailboxes, SHEPHERD.0, to_shepherd)
+}
+
+fn append_if_fired(mailboxes: &dyn Mailboxes, member: &str, text: &str) -> Result<()> {
     let marks = mailboxes.marks();
-    let member = lead_member(lead);
-    if !marks.exists(&member, FIRED) {
+    if !marks.exists(member, FIRED) {
         return Ok(());
     }
-    marks.append(&member, FIRED, text)
+    marks.append(member, FIRED, text)
 }
 
 /// Starts the line `release` appends to `watch-<lead>.fired`, before the
 /// released member's name.
 const RELEASED: &str = "released: ";
 
-/// Makes `lead`'s watch forget every event it printed about the released
-/// member `name`, whose name feed may now spawn again. A lead whose watch
+/// Makes the watch over `herd` forget every event it printed about the
+/// released member `name`, whose name feed may now spawn again. A watch that
 /// never fired has nothing to forget.
-pub fn forget_member(mailboxes: &dyn Mailboxes, lead: &str, name: &str) -> Result<()> {
-    append_if_fired(mailboxes, lead, &format!("{RELEASED}{name}\n"))
+pub fn forget_member(
+    mailboxes: &dyn Mailboxes,
+    entries: &BTreeMap<String, AgentRecord>,
+    herd: &str,
+    name: &str,
+) -> Result<()> {
+    let line = format!("{RELEASED}{name}\n");
+    forget(mailboxes, entries, herd, &line, &line)
 }
 
 /// Whether `key` is an event about the member `name`: its own line, or its
@@ -1841,6 +1992,11 @@ fn failing_key(key: &str) -> Option<String> {
     let (herd, rest) = key.split_once(' ')?;
     let what = rest.strip_prefix(line::RECOVERED)?.strip_prefix(' ')?;
     Some(format!("{herd} {} {what}", line::FAILING))
+}
+
+/// The shepherd's key for a claimable `line` of `herd`, whose fired file other herds share.
+fn claimable_in(line: &str, herd: &str) -> String {
+    format!("{line} in {herd}")
 }
 
 fn is_claimable(key: &str) -> bool {
@@ -6695,7 +6851,7 @@ mod tests {
         assert_eq!(world.once("w9:p0").unwrap(), ["lh-2 claimable"]);
         let dir = world.config.path().join("reports");
 
-        forget_member(&FileMailboxes::at(&dir), "lead-cards", "lh-2").unwrap();
+        forget_member(&FileMailboxes::at(&dir), &world.ledger.0, "cards", "lh-2").unwrap();
 
         assert_eq!(world.once("w9:p0").unwrap(), ["lh-2 claimable"]);
     }
@@ -6714,7 +6870,8 @@ mod tests {
         ];
         fs::write(&path, format!("lead t\n{}\n", keys.join("\n"))).unwrap();
 
-        forget_member(&FileMailboxes::at(dir.path()), "lead-cards", "lh-2").unwrap();
+        let leads = ledger(vec![lead("lead-cards", "w9:p0", "cards")]).0;
+        forget_member(&FileMailboxes::at(dir.path()), &leads, "cards", "lh-2").unwrap();
 
         let fired = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t");
         let mut kept: Vec<&str> = fired.keys.iter().map(String::as_str).collect();
@@ -6732,7 +6889,8 @@ mod tests {
     #[test]
     fn resume_leaves_a_lead_with_no_fired_file_without_one() {
         let dir = tempfile::tempdir().unwrap();
-        forget_claimable(&FileMailboxes::at(dir.path()), "lead-cards").unwrap();
+        let leads = ledger(vec![lead("lead-cards", "w9:p0", "cards")]).0;
+        forget_claimable(&FileMailboxes::at(dir.path()), &leads, "cards").unwrap();
         assert!(!dir.path().join("watch-lead-cards.fired").exists());
     }
 
@@ -7090,17 +7248,18 @@ mod tests {
     }
 
     #[test]
-    fn the_shepherds_watch_never_says_a_starved_herd_is_running_low() {
+    fn the_shepherd_says_an_unled_herd_is_running_low_once_per_streak_in_both_forms() {
         let mut world = Checked::with_backlog("7 needs spec\n");
-        world.retire("lh-1");
         world.retire("lead-cards");
-        assert_eq!(world.shepherd(), None);
-        world.touch("unready", "");
         assert_eq!(
             world.shepherd().unwrap(),
-            ["cards out of work"],
-            "herd unchecked"
+            ["cards running low  0 claimable, 1 unready"]
         );
+        assert_eq!(world.shepherd(), None, "woke twice in one streak");
+
+        world.retire("lh-1");
+        assert_eq!(world.shepherd().unwrap(), [STARVED]);
+        assert_eq!(world.shepherd(), None, "woke twice in one streak");
     }
 
     #[test]
@@ -7547,7 +7706,11 @@ mod tests {
         world.retire("lead-cards");
         world.retire("lh-1");
         world.touch("tasks", "2\n");
-        assert_eq!(world.shepherd_polls(&notifier, &DOWN), None);
+        assert_eq!(
+            world.shepherd_polls(&notifier, &DOWN).unwrap(),
+            ["lh-2 claimable"],
+            "the herd's round, and no `no broker`"
+        );
     }
 
     #[test]
@@ -7614,7 +7777,7 @@ mod tests {
         assert_eq!(world.shepherd(), None, "woke twice in one streak");
 
         world.touch("tasks", "2\n");
-        assert_eq!(world.shepherd(), None);
+        assert_eq!(world.shepherd().unwrap(), ["lh-2 claimable"]);
         world.touch("tasks", "");
         assert_eq!(world.shepherd().unwrap(), ["cards out of work"]);
     }
@@ -7627,7 +7790,7 @@ mod tests {
         assert_eq!(world.shepherd().unwrap(), ["cards out of work"]);
 
         world.touch("unready", "7 needs spec\n");
-        assert_eq!(world.shepherd(), None);
+        assert_eq!(world.shepherd().unwrap(), [STARVED]);
         world.touch("unready", "");
         assert_eq!(world.shepherd().unwrap(), ["cards out of work"]);
 
@@ -7739,13 +7902,14 @@ mod tests {
             world.shepherd().unwrap(),
             ["lh-1 done 2026-11-01 09:00 UTC PR https://x/pull/7"]
         );
+        assert_eq!(world.shepherd().unwrap(), ["lh-2 claimable"]);
         assert_eq!(world.shepherd(), None, "printed it twice");
     }
 
     #[test]
     fn the_shepherd_says_an_unled_herds_attended_member_merged_once_done_or_not() {
         let world = Checked::new().attended(false);
-        assert_eq!(world.shepherd(), None);
+        assert_eq!(world.shepherd().unwrap(), ["lh-2 claimable"]);
 
         world.touch("merged-1", "");
         world.touch("done-1", "");
@@ -7767,23 +7931,280 @@ mod tests {
     fn the_shepherd_says_a_readded_attended_member_merged_again() {
         let mut world = Checked::new().attended(false);
         world.touch("merged-1", "");
-        assert_eq!(world.shepherd().unwrap(), ["lh-1 merged"]);
+        assert_eq!(world.shepherd().unwrap(), ["lh-1 merged", "lh-2 claimable"]);
 
         world.ledger.0.get_mut("lh-1").unwrap().created = "2026-11-02T09:00:00Z".into();
         assert_eq!(world.shepherd().unwrap(), ["lh-1 merged"]);
     }
 
     #[test]
-    fn the_shepherd_runs_no_member_check_for_a_led_herd_or_an_ordinary_worker() {
+    fn the_shepherd_runs_no_round_for_a_led_herd() {
         let led = Checked::new().attended(true);
         led.touch("merged-1", "");
         assert_eq!(led.shepherd(), None, "a led herd is its lead's");
 
-        let mut worker = Checked::new();
-        worker.retire("lead-cards");
-        worker.touch("tasks", "2\n");
-        worker.touch("merged-1", "");
-        assert_eq!(worker.shepherd(), None, "an ordinary worker");
+        let failing = Checked::with_backlog("7 needs spec\n");
+        failing.edit_herd(|h| h.replace("\"cat tasks\"", "\"exit 3\""));
+        let (woke, warnings) = failing.shepherd_warned();
+        assert_eq!(woke, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    impl Checked {
+        /// The herd with its lead retired and its worker lh-1 open.
+        fn lead_retired() -> Checked {
+            let mut world = Checked::new();
+            world.retire("lead-cards");
+            world
+        }
+    }
+
+    #[test]
+    fn the_shepherd_says_an_unled_herds_worker_merged_once_but_not_once_done() {
+        let world = Checked::lead_retired();
+        assert_eq!(world.shepherd(), None);
+
+        world.touch("merged-1", "");
+        assert_eq!(world.shepherd().unwrap(), ["lh-1 merged"]);
+        assert_eq!(world.shepherd(), None, "said it twice");
+
+        let done = Checked::lead_retired();
+        done.touch("merged-1", "");
+        done.touch("done-1", "");
+        assert_eq!(done.shepherd(), None, "a done worker's merge");
+    }
+
+    impl Checked {
+        /// One poll of a fresh shepherd's watch, with what it warned.
+        fn shepherd_warned(&self) -> (Option<Vec<String>>, Vec<String>) {
+            let dir = self.reports();
+            let mut warnings = vec![];
+            let woke = watch(
+                &self.herdr,
+                &self.ledger,
+                &FileMailboxes::at(&dir),
+                &WatchLocks::in_dir(&dir),
+                &self.shepherd_request(),
+                &mut steps(|_| {}),
+                &mut |w| warnings.push(w.to_string()),
+            )
+            .unwrap();
+            (woke.map(printed), warnings)
+        }
+    }
+
+    #[test]
+    fn the_shepherd_says_an_unled_herds_source_failing_once_then_recovered_and_warns_nothing() {
+        let world = Checked::unled();
+        world.edit_herd(|h| h.replace("\"cat tasks\"", "\"exit 3\""));
+        let (woke, warnings) = world.shepherd_warned();
+        assert_eq!(
+            woke.unwrap(),
+            ["cards failing  source \"exit 3\": failed (exit status: 3)"]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(world.shepherd(), None, "woke twice in one streak");
+
+        world.edit_herd(|h| h.replace("\"exit 3\"", "\"cat tasks\""));
+        assert_eq!(
+            world.shepherd().unwrap(),
+            ["cards recovered  source", "cards out of work"]
+        );
+    }
+
+    #[test]
+    fn the_shepherd_says_an_unled_herds_backlog_or_member_check_failing() {
+        let mut backlog = Checked::with_backlog("");
+        backlog.retire("lead-cards");
+        backlog.edit_herd(|h| h.replace("\"cat unready\"", "\"exit 3\""));
+        let (woke, warnings) = backlog.shepherd_warned();
+        assert_eq!(
+            woke.unwrap(),
+            ["cards failing  backlog \"exit 3\": failed (exit status: 3)"]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let mut check = Checked::with_template("done = \"exit 4\"\n");
+        check.retire("lead-cards");
+        assert_eq!(
+            check.shepherd().unwrap(),
+            ["cards failing  lh-1 done \"exit 4\": exit 4"]
+        );
+        assert_eq!(check.shepherd(), None, "woke twice in one streak");
+    }
+
+    #[test]
+    fn the_shepherd_says_an_unled_herds_after_merge_interrupted_once() {
+        let mut world = Checked::lead_retired();
+        world.touch("done-1", "");
+        let owner = crate::ledger::Process { pid: 7, start: 70 };
+        world.ledger.0.get_mut("lh-1").unwrap().after_merge = Some(AfterMerge::Pending { owner });
+        let gone = crate::process::FakeProcs::default();
+        let req = Request {
+            procs: &gone,
+            ..world.shepherd_request()
+        };
+        let dir = world.reports();
+        let poll = || run(&world.herdr, &world.ledger, &dir, &req, &mut steps(|_| {}));
+        assert_eq!(poll().unwrap(), ["lh-1 interrupted"]);
+        assert_eq!(poll(), None, "woke twice on one interrupted run");
+    }
+
+    #[test]
+    fn the_shepherd_says_a_paused_unled_herds_worker_merged_but_not_claimable() {
+        let world = Checked::lead_retired();
+        world.touch("tasks", "1\n2\n");
+        world.touch("merged-1", "");
+        world.pause();
+        assert_eq!(world.shepherd().unwrap(), ["lh-1 merged"]);
+        assert_eq!(world.shepherd(), None, "woke on a paused herd's card");
+    }
+
+    #[test]
+    fn the_shepherd_says_an_unled_herds_claimable_again_after_resume() {
+        let world = Checked::lead_retired();
+        world.touch("tasks", "1\n2\n");
+        assert_eq!(world.shepherd().unwrap(), ["lh-2 claimable"]);
+        world.pause();
+        assert_eq!(world.shepherd(), None);
+        world.resume();
+        assert_eq!(world.shepherd().unwrap(), ["lh-2 claimable"]);
+    }
+
+    #[test]
+    fn the_shepherd_says_an_unled_herds_released_member_claimable_again() {
+        let world = Checked::lead_retired();
+        world.touch("tasks", "1\n2\n");
+        assert_eq!(world.shepherd().unwrap(), ["lh-2 claimable"]);
+
+        forget_member(
+            &FileMailboxes::at(&world.reports()),
+            &world.ledger.0,
+            "cards",
+            "lh-2",
+        )
+        .unwrap();
+
+        assert_eq!(world.shepherd().unwrap(), ["lh-2 claimable"]);
+    }
+
+    #[test]
+    fn the_shepherd_says_recovered_and_failing_again_after_a_retired_leads_failing() {
+        let mut world = Checked::new();
+        world.edit_herd(|h| h.replace("\"cat tasks\"", "\"exit 3\""));
+        let failing = "cards failing  source \"exit 3\": failed (exit status: 3)";
+        assert_eq!(world.once("w9:p0").unwrap(), [failing]);
+        world.retire("lead-cards");
+        assert_eq!(world.shepherd(), None, "the lead already said it");
+
+        world.edit_herd(|h| h.replace("\"exit 3\"", "\"cat tasks\""));
+        assert_eq!(world.shepherd().unwrap(), ["cards recovered  source"]);
+        world.edit_herd(|h| h.replace("\"cat tasks\"", "\"exit 3\""));
+        assert_eq!(world.shepherd().unwrap(), [failing]);
+    }
+
+    #[test]
+    fn the_shepherd_says_claimable_again_after_a_resume_or_release_once_the_lead_retired() {
+        let mut resumed = Checked::new();
+        resumed.touch("tasks", "1\n2\n");
+        assert_eq!(resumed.once("w9:p0").unwrap(), ["lh-2 claimable"]);
+        resumed.pause();
+        resumed.retire("lead-cards");
+        resumed.resume();
+        assert_eq!(resumed.shepherd().unwrap(), ["lh-2 claimable"]);
+
+        let mut released = Checked::new();
+        released.touch("tasks", "1\n2\n");
+        assert_eq!(released.once("w9:p0").unwrap(), ["lh-2 claimable"]);
+        released.retire("lead-cards");
+        let entries = released.ledger.0.clone();
+        forget_member(
+            &FileMailboxes::at(&released.reports()),
+            &entries,
+            "cards",
+            "lh-2",
+        )
+        .unwrap();
+        assert_eq!(released.shepherd().unwrap(), ["lh-2 claimable"]);
+    }
+
+    impl Checked {
+        /// A second unled herd, prs, whose source lists `pr-5`.
+        fn with_prs(self) -> Checked {
+            let herd = format!(
+                "repo = {:?}\n[template.pr]\nparams = [\"n\"]\nname = \"pr-{{n}}\"\n\
+                 prompt = \"go\"\n[queue]\ntemplate = \"pr\"\nsource = \"cat prs\"\nmax = 2\n",
+                self.repo.path().display().to_string(),
+            );
+            fs::write(self.paths.herds_dir().join("prs.toml"), herd).unwrap();
+            self.touch("prs", "5\n");
+            self
+        }
+    }
+
+    #[test]
+    fn resuming_one_unled_herd_leaves_anothers_claimable_said() {
+        let world = Checked::lead_retired().with_prs();
+        world.touch("tasks", "1\n2\n");
+        assert_eq!(
+            world.shepherd().unwrap(),
+            ["lh-2 claimable", "pr-5 claimable"]
+        );
+        world.pause();
+        world.resume();
+        assert_eq!(world.shepherd().unwrap(), ["lh-2 claimable"]);
+    }
+
+    #[test]
+    fn a_streak_the_shepherd_began_before_a_lead_ended_is_said_again_after_the_lead_retires() {
+        let mut world = Checked::with_backlog("7 needs spec\n");
+        world.retire("lead-cards");
+        let low = "cards running low  0 claimable, 1 unready";
+        assert_eq!(world.shepherd().unwrap(), [low]);
+
+        let lead = world.ledger.0.get_mut("lead-cards").unwrap();
+        lead.retired = false;
+        lead.created = "2026-11-02T00:00:00Z".into();
+        world.touch("unready", "");
+        assert_eq!(world.once("w9:p0"), None);
+        world.touch("unready", "7 needs spec\n");
+        world.retire("lead-cards");
+        assert_eq!(world.shepherd().unwrap(), [low]);
+    }
+
+    #[test]
+    fn a_lead_revived_under_its_spawn_hands_its_keys_over_again_once_it_retires() {
+        let mut world = Checked::with_backlog("7 needs spec\n");
+        world.retire("lead-cards");
+        let low = "cards running low  0 claimable, 1 unready";
+        assert_eq!(world.shepherd().unwrap(), [low]);
+
+        world.ledger.0.get_mut("lead-cards").unwrap().retired = false;
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        assert_eq!(world.shepherd(), None);
+        world.touch("unready", "");
+        assert_eq!(world.once("w9:p0"), None);
+        world.touch("unready", "7 needs spec\n");
+        world.retire("lead-cards");
+        assert_eq!(world.shepherd().unwrap(), [low]);
+    }
+
+    #[test]
+    fn the_shepherd_doesnt_repeat_what_a_retired_lead_said_of_its_round() {
+        let mut world = Checked::new();
+        world.touch("tasks", "1\n2\n");
+        world.touch("merged-1", "");
+        assert_eq!(
+            world.once("w9:p0").unwrap(),
+            ["lh-1 merged", "lh-2 claimable"]
+        );
+        world.edit_herd(|h| h.replace("\"cat tasks\"", "\"exit 3\""));
+        assert_eq!(
+            world.once("w9:p0").unwrap(),
+            ["cards failing  source \"exit 3\": failed (exit status: 3)"]
+        );
+        world.retire("lead-cards");
+        assert_eq!(world.shepherd(), None, "the lead already said it");
     }
 
     impl Checked {
@@ -7904,7 +8325,8 @@ mod tests {
             Checked::with_template("merged = \"test ! -f broken || exit 3\"\n").attended(false);
         world.touch("broken", "");
         let failing = world.shepherd().unwrap();
-        assert_eq!(failing.len(), 1);
+        assert_eq!(failing.len(), 2);
+        assert_eq!(failing[1], "lh-2 claimable");
         assert!(
             failing[0].starts_with("cards failing  lh-1 merged ") && failing[0].ends_with("exit 3"),
             "{failing:?}"
@@ -8226,15 +8648,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_retired_leads_fired_mark_planted_again_after_a_repair_warns_again() {
+    fn a_retired_leads_unreadable_fired_mark_warns_once_until_its_keys_are_taken_over() {
         let world = Checked::unled();
-        assert_eq!(world.shepherd().unwrap(), ["cards out of work"]);
         let dir = world.reports();
+        fs::create_dir_all(&dir).unwrap();
         let target = world.config.path().join("settings.json");
         fs::write(&target, "lead cards\n").unwrap();
         let mark = dir.join("watch-lead-cards.fired");
         let plant = || std::os::unix::fs::symlink(&target, &mark).unwrap();
         plant();
+        assert_eq!(world.shepherd().unwrap(), ["cards out of work"]);
         let req = Request {
             timeout: Some(Duration::from_secs(130)),
             ..world.shepherd_request()
@@ -8257,7 +8680,11 @@ mod tests {
         );
 
         assert!(woke.unwrap().is_none());
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "read again once taken over: {warnings:?}"
+        );
         assert!(
             warnings
                 .iter()
