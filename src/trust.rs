@@ -127,6 +127,11 @@ impl Trust {
         Ok(false)
     }
 
+    /// Whether Claude has accepted `dir`'s folder trust, whoever wrote it.
+    pub fn trusts(&self, dir: &Path) -> Result<bool> {
+        self.holds(&key(dir)?)
+    }
+
     /// Removes `dir`'s whole `projects` entry and loopherd's record of it,
     /// when loopherd recorded it; any other entry is the human's, left alone.
     pub fn revoke(&self, dir: &Path) -> Result<()> {

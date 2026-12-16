@@ -4,11 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use serde::Serialize;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::authority::{Authority, EmbeddedAuthority, Paused};
 use crate::herd::Paths;
@@ -90,6 +91,7 @@ pub fn checks(
     herd: Option<&str>,
     herdr: &dyn Herdr,
     procs: &dyn Procs,
+    logins: &dyn Logins,
 ) -> Result<Vec<Check>> {
     if let (Some(herd), Ok(setup)) = (herd, setup) {
         crate::herd::require(&setup.paths, herd)?;
@@ -97,6 +99,7 @@ pub fn checks(
     let mut checks = hook_checks(install);
     checks.extend(skill_check(install));
     checks.push(running_binary(install));
+    checks.push(claude_login_check(logins));
     checks.push(sandbox_check(install, setup));
     checks.extend(install.git_bash.as_ref().map(git_bash_check));
     checks.extend(release_check(install, setup));
@@ -109,6 +112,8 @@ pub fn checks(
         Ok(setup) => {
             checks.extend(config_checks(&setup.paths, install));
             checks.extend(trust_checks(&setup.paths));
+            checks.extend(checkout_trust_checks(&setup.paths, herd));
+            checks.extend(github_login_checks(&setup.paths, herd, logins));
             // An unreadable ledger fails in state_checks.
             let ledger = setup.authority.ledger().entries().ok();
             let unretired: Vec<&AgentRecord> = (ledger.iter().flat_map(|l| l.values()))
@@ -500,6 +505,126 @@ fn lead_path_check(paths: &Paths, lead: &str) -> Option<Check> {
             ),
         )
     })
+}
+
+/// Whether Claude and gh are signed in. The real one runs their CLIs; tests fake it.
+pub trait Logins {
+    fn claude_logged_in(&self) -> Result<bool>;
+    /// The github.com logins gh holds.
+    fn gh_logins(&self) -> Result<Vec<String>>;
+}
+
+pub struct CliLogins;
+
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl Logins for CliLogins {
+    fn claude_logged_in(&self) -> Result<bool> {
+        let mut claude = Command::new("claude");
+        claude.args(["auth", "status"]);
+        let output = crate::shell::run_tree_within(&mut claude, LOGIN_TIMEOUT)?
+            .context("claude auth status timed out")?;
+        let status: Value =
+            serde_json::from_slice(&output.stdout).context("claude auth status printed no JSON")?;
+        Ok(status["loggedIn"] == Value::Bool(true))
+    }
+
+    fn gh_logins(&self) -> Result<Vec<String>> {
+        crate::init::gh_logins()
+    }
+}
+
+fn claude_login_check(logins: &dyn Logins) -> Check {
+    match logins.claude_logged_in() {
+        Ok(true) => ok("claude login", "logged in".into()),
+        Ok(false) => failure(
+            "claude login",
+            "Claude isn't logged in".into(),
+            "run `claude`, then `/login`".into(),
+        ),
+        Err(e) => failure(
+            "claude login",
+            format!("can't tell whether Claude is logged in: {e:#}"),
+            "install Claude Code, then run `claude`, then `/login`".into(),
+        ),
+    }
+}
+
+fn herds_in(paths: &Paths, only: Option<&str>) -> Vec<String> {
+    match only {
+        Some(herd) => vec![herd.to_string()],
+        None => paths.definitions.names().unwrap_or_default(),
+    }
+}
+
+/// A herd's main checkout (its `repo`) that Claude doesn't trust warns.
+fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
+    let trust = crate::trust::Trust::of(paths);
+    herds_in(paths, only)
+        .into_iter()
+        .filter_map(|herd| {
+            let repo = crate::herd::checked_repo(paths, &herd).ok()?;
+            let name = format!("herd {herd} trust");
+            let shown = repo.display();
+            Some(match trust.trusts(&repo) {
+                Ok(true) => ok(&name, shown.to_string()),
+                Ok(false) => warning(
+                    &name,
+                    format!("Claude doesn't trust {shown}"),
+                    format!("run `claude` in {shown} once and accept"),
+                ),
+                Err(e) => warning(
+                    &name,
+                    format!("can't tell whether Claude trusts {shown}: {e:#}"),
+                    "fix the file the error names; it must be valid JSON".into(),
+                ),
+            })
+        })
+        .collect()
+}
+
+/// Each herd with a github.com repo needs gh logged in as its account; a
+/// herd whose file names no account needs any login.
+fn github_login_checks(paths: &Paths, only: Option<&str>, logins: &dyn Logins) -> Vec<Check> {
+    let github: Vec<String> = herds_in(paths, only)
+        .into_iter()
+        .filter(|herd| {
+            crate::herd::checked_repo(paths, herd)
+                .is_ok_and(|repo| crate::github::github_com_origin(&repo).is_ok())
+        })
+        .collect();
+    if github.is_empty() {
+        return vec![];
+    }
+    let found = logins.gh_logins();
+    github
+        .into_iter()
+        .map(|herd| {
+            let name = format!("herd {herd} gh");
+            let account = crate::init::recorded_account(paths, &herd);
+            match (&found, account) {
+                (Err(e), _) => failure(
+                    &name,
+                    format!("can't read gh's logins: {e:#}"),
+                    "install the GitHub CLI, then run `gh auth login`".into(),
+                ),
+                (Ok(logins), Some(account)) if logins.contains(&account) => {
+                    ok(&name, format!("logged in as {account}"))
+                }
+                (Ok(_), Some(account)) => failure(
+                    &name,
+                    format!("gh has no login for {account}"),
+                    format!("run `gh auth login` and sign in as {account}"),
+                ),
+                (Ok(logins), None) if !logins.is_empty() => ok(&name, "logged in".into()),
+                (Ok(_), None) => failure(
+                    &name,
+                    "gh has no GitHub login".into(),
+                    "run `gh auth login`".into(),
+                ),
+            }
+        })
+        .collect()
 }
 
 /// One warning per clone loopherd trusted that is gone while Claude's
@@ -2264,6 +2389,22 @@ mod tests {
         install: Install,
         setup: Result<Setup>,
         procs: crate::process::FakeProcs,
+        logins: FakeLogins,
+    }
+
+    struct FakeLogins {
+        claude: bool,
+        gh: std::result::Result<Vec<String>, String>,
+    }
+
+    impl Logins for FakeLogins {
+        fn claude_logged_in(&self) -> Result<bool> {
+            Ok(self.claude)
+        }
+
+        fn gh_logins(&self) -> Result<Vec<String>> {
+            self.gh.clone().map_err(anyhow::Error::msg)
+        }
     }
 
     impl Machine {
@@ -2307,8 +2448,55 @@ mod tests {
             }
         }
 
+        /// Trusts each herd's repo in `.claude.json` unless the test wrote its own entry for it.
+        fn trust_herds(&self) {
+            let Ok(setup) = &self.setup else {
+                return;
+            };
+            let paths = &setup.paths;
+            let path = &paths.claude_json;
+            let Ok(herds) = paths.definitions.names() else {
+                return;
+            };
+            let mut config: Value = match std::fs::read_to_string(path) {
+                Ok(text) => match serde_json::from_str(&text) {
+                    Ok(config) => config,
+                    Err(_) => return,
+                },
+                Err(_) => json!({}),
+            };
+            let Some(projects) = config
+                .as_object_mut()
+                .map(|o| o.entry("projects").or_insert_with(|| json!({})))
+                .and_then(Value::as_object_mut)
+            else {
+                return;
+            };
+            for herd in herds {
+                let Ok(repo) = crate::herd::checked_repo(paths, &herd) else {
+                    continue;
+                };
+                let Ok(key) = std::fs::canonicalize(&repo) else {
+                    continue;
+                };
+                let key = key.display().to_string();
+                projects
+                    .entry(key)
+                    .or_insert_with(|| json!({"hasTrustDialogAccepted": true}));
+            }
+            std::fs::write(path, config.to_string()).unwrap();
+        }
+
         fn checks(&self, herd: Option<&str>, herdr: &FakeHerdr) -> Result<Vec<Check>> {
-            checks(&self.install, &self.setup, herd, herdr, &self.procs)
+            self.trust_herds();
+            checks(
+                &self.install,
+                &self.setup,
+                herd,
+                herdr,
+                &self.procs,
+                &self.logins,
+            )
         }
     }
 
@@ -2363,6 +2551,10 @@ mod tests {
             },
             setup: Ok(setup),
             procs: crate::process::FakeProcs::pane(),
+            logins: FakeLogins {
+                claude: true,
+                gh: Ok(vec![]),
+            },
             dir,
         }
     }
@@ -2415,7 +2607,7 @@ mod tests {
         let m = machine(&ALL);
         assert_eq!(
             run(&m, &herdr()),
-            ("doctor: 20 ok, 0 warnings, 0 failures\n".into(), 0)
+            ("doctor: 21 ok, 0 warnings, 0 failures\n".into(), 0)
         );
     }
 
@@ -2680,7 +2872,7 @@ mod tests {
                 out,
                 format!(
                     "failure {missing} hook: not in {}; fix: loopherd install-hook\n\
-                     doctor: 19 ok, 0 warnings, 1 failures\n",
+                     doctor: 20 ok, 0 warnings, 1 failures\n",
                     m.install.settings.display()
                 ),
             );
@@ -2701,7 +2893,7 @@ mod tests {
                 out,
                 format!(
                     "warning {missing} hook: not in {}; fix: loopherd install-hook\n\
-                     doctor: 19 ok, 1 warnings, 0 failures\n",
+                     doctor: 20 ok, 1 warnings, 0 failures\n",
                     m.install.settings.display()
                 ),
             );
@@ -2722,7 +2914,7 @@ mod tests {
         assert_eq!(
             run(&m, &herdr()),
             (
-                format!("warning {line}{self_restart}doctor: 19 ok, 2 warnings, 0 failures\n"),
+                format!("warning {line}{self_restart}doctor: 20 ok, 2 warnings, 0 failures\n"),
                 0
             )
         );
@@ -2730,7 +2922,7 @@ mod tests {
         assert_eq!(
             run(&m, &herdr()),
             (
-                format!("failure {line}{self_restart}doctor: 19 ok, 1 warnings, 1 failures\n"),
+                format!("failure {line}{self_restart}doctor: 20 ok, 1 warnings, 1 failures\n"),
                 1
             )
         );
@@ -2756,7 +2948,7 @@ mod tests {
         m.install.settings = m.dir.path().join("absent.json");
         let (out, code) = run(&m, &herdr());
         assert!(
-            out.ends_with("doctor: 12 ok, 5 warnings, 4 failures\n"),
+            out.ends_with("doctor: 13 ok, 5 warnings, 4 failures\n"),
             "{out}"
         );
         assert_eq!(code, 1);
@@ -2776,7 +2968,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.ends_with("doctor: 11 ok, 1 warnings, 1 failures\n"),
+            out.ends_with("doctor: 12 ok, 1 warnings, 1 failures\n"),
             "{out}"
         );
         assert_eq!(code, 1);
@@ -2801,7 +2993,7 @@ mod tests {
             format!(
                 "failure hook binary: hooks call {}, not the loopherd on PATH ({}); \
                  fix: loopherd install-hook\n\
-                 doctor: 19 ok, 0 warnings, 1 failures\n",
+                 doctor: 20 ok, 0 warnings, 1 failures\n",
                 old.display(),
                 path_exe.display()
             )
@@ -2823,7 +3015,7 @@ mod tests {
                  fix: put {running_dir} before {stale_dir} on PATH, then '{running}' install-hook\n\
                  warning running binary: this is {running}, not the loopherd on PATH ({stale}); \
                  fix: run the loopherd on PATH\n\
-                 doctor: 18 ok, 1 warnings, 1 failures\n",
+                 doctor: 19 ok, 1 warnings, 1 failures\n",
                 running = running.display(),
                 stale = stale.display(),
                 running_dir = running.parent().unwrap().display(),
@@ -2859,7 +3051,7 @@ mod tests {
             format!(
                 "warning running binary: this is {}, not the loopherd on PATH ({}); \
                  fix: run the loopherd on PATH\n\
-                 doctor: 19 ok, 1 warnings, 0 failures\n",
+                 doctor: 20 ok, 1 warnings, 0 failures\n",
                 dev.display(),
                 m.install.on_path.as_ref().unwrap().display()
             )
@@ -2877,7 +3069,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         m.install.on_path = Some(link);
         assert_eq!(run(&m, &herdr()).1, 0);
-        assert!(run(&m, &herdr()).0.starts_with("doctor: 20 ok"));
+        assert!(run(&m, &herdr()).0.starts_with("doctor: 21 ok"));
     }
 
     #[test]
@@ -2889,7 +3081,7 @@ mod tests {
         assert_eq!(
             out,
             "failure herdr: no herdr server answers on /run/fake/herdr.sock; fix: herdr\n\
-             doctor: 17 ok, 0 warnings, 1 failures\n"
+             doctor: 18 ok, 0 warnings, 1 failures\n"
         );
         assert_eq!(code, 1);
     }
@@ -2914,7 +3106,7 @@ mod tests {
                     format!(
                         "failure herdr version: {version} is older than {MIN_HERDR}; \
                          fix: upgrade herdr to {MIN_HERDR} or later and restart its server\n\
-                         doctor: 19 ok, 0 warnings, 1 failures\n"
+                         doctor: 20 ok, 0 warnings, 1 failures\n"
                     )
                 ),
             }
@@ -2943,6 +3135,7 @@ mod tests {
                  ok hook binary: hooks call {exe}\n\
                  ok skill: {dir}/skills/loopherd links to {dir}/.agents/skills/loopherd/SKILL.md\n\
                  ok running binary: {exe}\n\
+                 ok claude login: logged in\n\
                  ok sandbox: can start\n\
                  ok herdr: answers on /run/fake/herdr.sock\n\
                  ok herdr version: 0.9.5\n\
@@ -2952,7 +3145,7 @@ mod tests {
                  ok lead defaults: set in {config}\n\
                  ok context limits: set in {config}\n\
                  ok ledger: 0 entries\n\
-                 doctor: 20 ok, 0 warnings, 0 failures\n"
+                 doctor: 21 ok, 0 warnings, 0 failures\n"
             )
         );
     }
@@ -2964,9 +3157,9 @@ mod tests {
         let data: Value = serde_json::from_str(&json(&checks)).unwrap();
         assert_eq!(
             (&data["ok"], &data["warnings"], &data["failures"]),
-            (&json!(19), &json!(2), &json!(0))
+            (&json!(20), &json!(2), &json!(0))
         );
-        assert_eq!(data["checks"].as_array().unwrap().len(), 21);
+        assert_eq!(data["checks"].as_array().unwrap().len(), 22);
         assert_eq!(
             data["checks"][4],
             json!({
@@ -3021,7 +3214,7 @@ mod tests {
             out,
             format!(
                 "failure Stop hook: not in {}; fix: loopherd install-hook\n\
-                 doctor: 19 ok, 0 warnings, 1 failures\n",
+                 doctor: 20 ok, 0 warnings, 1 failures\n",
                 m.install.settings.display()
             )
         );
@@ -3069,7 +3262,7 @@ mod tests {
                 "warning herdr plugin: loopherd's herdr plugin isn't installed, so its \
                  actions, popups and event hooks are unavailable; \
                  fix: herdr plugin install junderdo/loopherd/herdr-plugin\n\
-                 doctor: 19 ok, 1 warnings, 0 failures\n"
+                 doctor: 20 ok, 1 warnings, 0 failures\n"
                     .into(),
                 0
             )
@@ -3084,7 +3277,7 @@ mod tests {
                 "warning herdr plugin: loopherd's herdr plugin is disabled, so its \
                  actions, popups and event hooks are unavailable; \
                  fix: herdr plugin enable loopherd\n\
-                 doctor: 19 ok, 1 warnings, 0 failures\n"
+                 doctor: 20 ok, 1 warnings, 0 failures\n"
                     .into(),
                 0
             )
@@ -3099,7 +3292,7 @@ mod tests {
             format!(
                 "warning herdr plugin: plugin 0.0.1 differs from loopherd {VERSION}; \
                  fix: herdr plugin update loopherd\n\
-                 doctor: 19 ok, 1 warnings, 0 failures\n"
+                 doctor: 20 ok, 1 warnings, 0 failures\n"
             )
         );
         assert_eq!(code, 0);
@@ -3122,7 +3315,7 @@ mod tests {
                 format!(
                     "warning herdr plugin: plugin 999.0.0 differs from loopherd {VERSION}; \
                      fix: update loopherd to 999.0.0\n\
-                     doctor: 19 ok, 1 warnings, 0 failures\n"
+                     doctor: 20 ok, 1 warnings, 0 failures\n"
                 )
             );
             assert_eq!(code, 0);
@@ -3163,7 +3356,7 @@ mod tests {
                  fix: loopherd update, then herdr plugin update loopherd"
             )
         );
-        assert!(text(&checks, false).ends_with("doctor: 20 ok, 1 warnings, 0 failures\n"));
+        assert!(text(&checks, false).ends_with("doctor: 21 ok, 1 warnings, 0 failures\n"));
         assert_eq!(exit_code(&checks), 0);
         let data: Value = serde_json::from_str(&json(&checks)).unwrap();
         let release = data["checks"]
@@ -3190,7 +3383,7 @@ mod tests {
             );
             assert_eq!(
                 text(&checks, false),
-                "doctor: 21 ok, 0 warnings, 0 failures\n"
+                "doctor: 22 ok, 0 warnings, 0 failures\n"
             );
         }
     }
@@ -3203,7 +3396,7 @@ mod tests {
         assert_eq!(release_line(&checks), None);
         assert_eq!(
             text(&checks, false),
-            "doctor: 20 ok, 0 warnings, 0 failures\n"
+            "doctor: 21 ok, 0 warnings, 0 failures\n"
         );
     }
 
@@ -3399,7 +3592,7 @@ mod tests {
                 format!(
                     "warning lead defaults: unset in {config}; fix: loopherd setup\n\
                      warning context limits: unset in {config}; fix: loopherd setup\n\
-                     doctor: 18 ok, 2 warnings, 0 failures\n"
+                     doctor: 19 ok, 2 warnings, 0 failures\n"
                 ),
                 0
             )
@@ -5658,6 +5851,139 @@ mod tests {
         );
     }
 
+    fn git(repo: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// `herd`'s repo as a checkout whose origin is `slug` on github.com, with
+    /// an issue template whose checks run as `account`.
+    fn github_herd(m: &Machine, herd: &str, slug: &str, account: &str) -> PathBuf {
+        let repo = m.dir.path().join(format!("repos/{herd}"));
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("https://github.com/{slug}.git"),
+            ],
+        );
+        m.herd_file(
+            herd,
+            &format!(
+                "repo = {:?}\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+                 done = \"GH_TOKEN=$(gh auth token --user {account}) gh issue view 1\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        repo
+    }
+
+    fn untrusted(m: &Machine, dirs: &[&Path]) {
+        let projects: serde_json::Map<String, Value> = dirs
+            .iter()
+            .map(|dir| {
+                let key = std::fs::canonicalize(dir).unwrap().display().to_string();
+                (key, json!({"hasTrustDialogAccepted": false}))
+            })
+            .collect();
+        let config = json!({ "projects": projects });
+        std::fs::write(&m.paths().claude_json, config.to_string()).unwrap();
+    }
+
+    #[test]
+    fn claude_not_logged_in_fails_naming_claude_then_login() {
+        let mut m = machine(&ALL);
+        m.logins.claude = false;
+        assert!(
+            problems(&m, &herdr()).contains(
+                &"failure claude login: Claude isn't logged in; fix: run `claude`, then `/login`"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_github_herd_whose_account_has_no_gh_login_fails_naming_gh_auth_login() {
+        let mut m = machine(&ALL);
+        github_herd(&m, "h", "acme/widgets", "junderdo");
+        m.logins.gh = Ok(vec!["someone-else".into()]);
+        let expected = "failure herd h gh: gh has no login for junderdo; fix: run `gh auth login` \
+                        and sign in as junderdo";
+        assert!(problems(&m, &herdr()).contains(&expected.to_string()));
+    }
+
+    #[test]
+    fn a_github_herd_signed_in_as_its_account_is_ok() {
+        let mut m = machine(&ALL);
+        github_herd(&m, "h", "acme/widgets", "junderdo");
+        m.logins.gh = Ok(vec!["junderdo".into()]);
+        let checks = m.checks(None, &herdr()).unwrap();
+        let gh = checks.iter().find(|c| c.name == "herd h gh").unwrap();
+        assert_eq!(
+            (gh.status, gh.detail.as_str()),
+            (Status::Ok, "logged in as junderdo")
+        );
+    }
+
+    #[test]
+    fn a_herd_without_a_github_repo_runs_no_gh_check() {
+        let mut m = machine(&ALL);
+        m.herd("h");
+        m.logins.gh = Ok(vec![]);
+        let checks = m.checks(None, &herdr()).unwrap();
+        assert!(checks.iter().all(|c| c.name != "herd h gh"));
+    }
+
+    #[test]
+    fn a_herd_checkout_claude_doesnt_trust_warns_naming_the_accept() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        untrusted(&m, &[&repo]);
+        assert!(problems(&m, &herdr()).contains(&format!(
+            "warning herd h trust: Claude doesn't trust {repo}; fix: run `claude` in {repo} once \
+             and accept",
+            repo = repo.display()
+        )));
+    }
+
+    #[test]
+    fn a_trusted_herd_checkout_is_ok_under_verbose() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        let out = text(&m.checks(None, &herdr()).unwrap(), true);
+        assert!(
+            out.contains(&format!("ok herd h trust: {}\n", repo.display())),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_herd_argument_narrows_the_trust_checks_to_that_herd() {
+        let m = machine(&ALL);
+        let one = m.herd("one");
+        m.herd("two");
+        untrusted(&m, &[&one]);
+        assert!(
+            problems_on(&m, Some("one"), &herdr())
+                .iter()
+                .any(|l| l.starts_with("warning herd one trust:"))
+        );
+        assert!(
+            problems_on(&m, Some("two"), &herdr())
+                .iter()
+                .all(|l| !l.contains("herd one trust"))
+        );
+    }
+
     #[test]
     fn a_user_scope_hidden_by_a_credentials_sandbox_warns_that_the_check_didnt_run() {
         let m = machine(&ALL);
@@ -5672,14 +5998,12 @@ mod tests {
         let file = m.paths().home.join(".claude.json");
         std::os::unix::fs::symlink("/dev/null", &file).unwrap();
 
-        assert_eq!(
-            problems(&m, &herdr()),
-            [format!(
-                "warning herd h mcp_servers: {} is hidden from this sandbox, so this check \
-                 didn't run; fix: run loopherd doctor from your own shell",
-                file.display()
-            )]
+        let expected = format!(
+            "warning herd h mcp_servers: {} is hidden from this sandbox, so this check \
+             didn't run; fix: run loopherd doctor from your own shell",
+            file.display()
         );
+        assert!(problems(&m, &herdr()).contains(&expected));
     }
 
     #[test]
@@ -6259,7 +6583,7 @@ mod tests {
             (
                 "warning member gone: no live agent matches it (pane w1:p2) on /run/fake/herdr.sock; \
                  fix: loopherd revive --name gone, or loopherd retire gone\n\
-                 doctor: 21 ok, 1 warnings, 0 failures\n"
+                 doctor: 22 ok, 1 warnings, 0 failures\n"
                     .into(),
                 0
             )
@@ -6307,7 +6631,7 @@ mod tests {
     fn strays_are_not_reported() {
         let m = machine(&ALL);
         let herdr = herdr().with_live_agent(Some("stray"), None, "w1:p9");
-        assert_eq!(run(&m, &herdr).0, "doctor: 20 ok, 0 warnings, 0 failures\n");
+        assert_eq!(run(&m, &herdr).0, "doctor: 21 ok, 0 warnings, 0 failures\n");
     }
 
     #[test]
@@ -6371,7 +6695,7 @@ mod tests {
             (
                 "warning config and state: not checked: HOME is not set; \
                  fix: set HOME\n\
-                 doctor: 15 ok, 1 warnings, 0 failures\n"
+                 doctor: 16 ok, 1 warnings, 0 failures\n"
                     .into(),
                 0
             )
