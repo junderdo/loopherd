@@ -1752,7 +1752,7 @@ fn help_and_the_skill_describe_until_and_the_template_summaries() {
     assert!(help.contains("per template"), "{help}");
 
     let skill = Command::new(env!("CARGO_BIN_EXE_loopherd"))
-        .arg("--skill")
+        .args(["--skill", "--section", "shepherd"])
         .output()
         .unwrap();
     let skill = String::from_utf8_lossy(&skill.stdout);

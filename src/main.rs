@@ -111,10 +111,10 @@ use crate::worktree::{REMOTE_TIMEOUT, remote_timeout, repo_root};
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Print the shepherd's and lead's guide as a Claude SKILL.md.
+    /// Print the skill's router, the SKILL.md install-hook writes; --section prints a role's core.
     #[arg(long)]
     skill: bool,
-    /// With --skill, print only the `## <SECTION>` section, e.g. `lead`.
+    /// With --skill, print only the `## <SECTION>` section: `shepherd`, `lead` or `groom`.
     #[arg(long, requires = "skill")]
     section: Option<String>,
     #[command(subcommand)]
@@ -599,7 +599,7 @@ enum Command {
         version: Option<String>,
     },
     /// Add loopherd's Stop, StopFailure, SessionStart, PreToolUse, UserPromptSubmit, SubagentStart,
-    /// SubagentStop and PermissionRequest hooks to Claude's user settings, calling this binary, and write the `--skill` guide as the loopherd
+    /// SubagentStop and PermissionRequest hooks to Claude's user settings, calling this binary, and write the `--skill` router as the loopherd
     /// skill; safe to re-run. Backs the settings file up before changing it.
     InstallHook {
         /// Take loopherd's hooks and skill out instead.
@@ -867,7 +867,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.skill {
         let Some(name) = cli.section else {
-            print!("{}", skill::SKILL);
+            print!("{}", skill::router());
             return ExitCode::SUCCESS;
         };
         return match skill::section(&name) {
