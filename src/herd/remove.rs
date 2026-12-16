@@ -1372,11 +1372,13 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_pane_still_open_in_a_relabeled_workspace() {
+    fn refuses_a_pane_still_open_outside_its_gone_workspace() {
         let mut s = Setup::new();
         let pane = s.herdr.add_tab("w1", "a", &s.path("work"), true);
         retired_in(&mut s, &pane);
-        s.ledger.0.get_mut("a").unwrap().workspace_label = Some("before".into());
+        let a = s.ledger.0.get_mut("a").unwrap();
+        a.workspace = "w9".into();
+        a.workspace_label = Some("before".into());
 
         let msg = refusal(&mut s);
 
@@ -1395,7 +1397,9 @@ mod tests {
         let mut s = Setup::new();
         let pane = s.herdr.add_tab("w1", "1", &s.path("work"), true);
         retired_in(&mut s, &pane);
-        s.ledger.0.get_mut("a").unwrap().workspace_label = Some("my-app".into());
+        let a = s.ledger.0.get_mut("a").unwrap();
+        a.workspace = "w9".into();
+        a.workspace_label = Some("my-app".into());
 
         s.remove("old", Removal::default()).unwrap();
 
@@ -1509,6 +1513,7 @@ mod tests {
         retired_in(&mut s, &pane);
         let a = s.ledger.0.get_mut("a").unwrap();
         a.session_id = Some("ours".into());
+        a.workspace = "w9".into();
         a.workspace_label = Some("my-app".into());
 
         s.remove("old", Removal::default()).unwrap();
@@ -1581,7 +1586,9 @@ mod tests {
     fn removes_a_member_whose_workspace_and_pane_are_gone() {
         let mut s = Setup::new();
         retired_in(&mut s, "w9:p1");
-        s.ledger.0.get_mut("a").unwrap().workspace_label = Some("before".into());
+        let a = s.ledger.0.get_mut("a").unwrap();
+        a.workspace = "w9".into();
+        a.workspace_label = Some("before".into());
 
         s.remove("old", Removal::default()).unwrap();
 
