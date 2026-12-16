@@ -7781,12 +7781,13 @@ impl Fixture {
 }
 
 #[test]
-fn the_fake_ghs_jq_prints_blank_and_newline_ended_results_as_jq_does_and_fails_with_it() {
+fn the_fake_gh_prints_blank_and_newline_ended_jq_results_as_jq_does_and_fails_with_it() {
     let fixture = Fixture::new(&["acme"]);
     fixture.gh_json("issues.json", r#"[{"body": "line\n\n"}, {"body": ""}]"#);
+    // As loopherd runs gh: Git Bash crashed running the Windows fake as a lone `bash -c` command.
     let gh = |filter: &str| {
-        fakes::snippet_sh()
-            .args(["-c", r#"gh issue list --jq "$1""#, "sh", filter])
+        Command::new("gh")
+            .args(["issue", "list", "--jq", filter])
             .env("PATH", fakes::path_before([fixture.gh_dir()]))
             .output()
             .unwrap()
