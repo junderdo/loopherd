@@ -297,8 +297,11 @@ pub struct Paths {
     /// The authority's herd definitions.
     pub definitions: std::sync::Arc<dyn crate::authority::Herds>,
     pub home: PathBuf,
-    /// The `.claude.json` Claude Code keeps its folder trust in.
+    /// The `.claude.json` Claude Code keeps its folder trust in: in
+    /// `claude_config_dir` when set, else in the home.
     pub claude_json: PathBuf,
+    /// The absolute `CLAUDE_CONFIG_DIR` loopherd runs with, if set.
+    pub claude_config_dir: Option<PathBuf>,
     /// The state dir from [`EmbeddedAuthority::local_paths`](crate::authority::EmbeddedAuthority::local_paths),
     /// for what is handed to another process or kept on this host: the
     /// sandbox rules, the broker's request dirs and restart claims.
@@ -351,13 +354,18 @@ impl Paths {
         let local = authority.local_paths();
         let state = local.state.to_path_buf();
         let definitions_dir = local.definitions.context(crate::dirs::Unset::Config)?;
+        let claude_config_dir = crate::credentials::claude_config_dir(&|n| std::env::var_os(n));
         Ok(Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
             config: config_dir_from_env().context(crate::dirs::Unset::Config)?,
             definitions_dir: definitions_dir.to_path_buf(),
             definitions: authority.shared_herds(),
-            claude_json: crate::credentials::claude_json(&home, &|name| std::env::var_os(name)),
+            claude_json: claude_config_dir
+                .as_ref()
+                .unwrap_or(&home)
+                .join(".claude.json"),
+            claude_config_dir,
             home,
             paused: crate::pause::dir_in(&state),
             state,
@@ -390,6 +398,7 @@ impl Paths {
             definitions,
             home: PathBuf::from("/home/me"),
             claude_json: state.join("claude.json"),
+            claude_config_dir: None,
             state: state.to_path_buf(),
             paused: crate::pause::dir_in(state),
             native_windows: cfg!(windows),

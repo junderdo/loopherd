@@ -1233,6 +1233,47 @@ fn remove_clone(path: &Path) -> Result<()> {
     std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
 }
 
+/// The heads of `branch` and of origin's `branch` in `clone`, read from its
+/// ref files and `packed-refs` without running git there: its member can plant
+/// a config, symlink or FIFO in its `.git`. A linked worktree, whose `.git` is
+/// a file, has none of its own.
+pub fn clone_heads(clone: &Path, branch: &str) -> Vec<String> {
+    let git = clone.join(".git");
+    let is_dir = git.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    if !is_dir
+        || branch
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.'))
+    {
+        return vec![];
+    }
+    let read = |path: &Path| {
+        let mut text = String::new();
+        let file = crate::report::plain_file_to_read(path).ok()?;
+        std::io::Read::read_to_string(&mut std::io::Read::take(file, 1 << 20), &mut text).ok()?;
+        Some(text)
+    };
+    let packed = read(&git.join("packed-refs")).unwrap_or_default();
+    let names = [
+        format!("refs/heads/{branch}"),
+        format!("refs/remotes/origin/{branch}"),
+    ];
+    names
+        .iter()
+        .filter_map(|name| {
+            let loose = read(&git.join(name)).map(|text| text.trim().to_string());
+            let in_packed = || {
+                packed.lines().find_map(|line| {
+                    let (head, packed_name) = line.split_once(' ')?;
+                    (packed_name == name).then(|| head.to_string())
+                })
+            };
+            loose.or_else(in_packed)
+        })
+        .filter(|head| head.len() >= 40 && head.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect()
+}
+
 const NOT_HELD: &str = "neither the main checkout nor origin holds";
 
 /// A clone's state, read by git through a git dir loopherd makes: copies of

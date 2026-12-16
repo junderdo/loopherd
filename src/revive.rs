@@ -1306,12 +1306,20 @@ fn revive_one(
     }
     // Claude's save may have dropped the trust given at spawn.
     let in_clone = crate::worktree::is_clone(&record.repo, cwd).unwrap_or(false);
-    if in_clone && let Err(error) = crate::trust::Trust::of(&req.paths).grant(cwd) {
-        return Outcome::Failed {
-            step: "trust",
-            error,
-        };
-    }
+    let trust = crate::trust::Trust::of(&req.paths);
+    let tab_env = match in_clone {
+        true => trust.grant(cwd).and_then(|()| trust.pane_env()),
+        false => Ok(vec![]),
+    };
+    let tab_env = match tab_env {
+        Ok(env) => env,
+        Err(error) => {
+            return Outcome::Failed {
+                step: "trust",
+                error,
+            };
+        }
+    };
     let worker = match worker {
         Ok(member) => member,
         Err(error) => {
@@ -1372,7 +1380,7 @@ fn revive_one(
     .concat();
     let (pane_id, tab_id, new_tab) = match reusable {
         Some(pane) => (pane.id, pane.tab_id, false),
-        None => match herdr.create_tab(&workspace.id, cwd, &record.name) {
+        None => match herdr.create_tab(&workspace.id, cwd, &record.name, &tab_env) {
             Ok(tab) => (tab.pane_id, tab.tab_id, true),
             Err(error) => return Outcome::Failed { step: "tab", error },
         },
@@ -1671,6 +1679,39 @@ mod tests {
         let key = clone.to_str().unwrap();
         assert_eq!(config["projects"][key]["hasTrustDialogAccepted"], true);
         assert_eq!(herdr.tabs()[0].cwd, clone);
+    }
+
+    #[test]
+    fn a_worker_resumed_in_a_clone_reads_loopherds_claude_config_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let herdr = herdr();
+        let config_dir = root.path().join("claude-config");
+        let mut req = request();
+        req.paths.claude_json = config_dir.join(".claude.json");
+        req.paths.claude_config_dir = Some(config_dir.clone());
+        let worker = AgentRecord {
+            repo,
+            worktree: Some(clone.clone()),
+            ..record("w1", &clone)
+        };
+        let mut ledger = ledger([worker]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        let pane = &ledger.0["w1"].pane_id;
+        let dir = config_dir.to_str().unwrap().to_string();
+        assert_eq!(
+            herdr.tab_env(pane),
+            [("CLAUDE_CONFIG_DIR".to_string(), dir)]
+        );
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&req.paths.claude_json).unwrap())
+                .unwrap();
+        let key = clone.to_str().unwrap();
+        assert_eq!(config["projects"][key]["hasTrustDialogAccepted"], true);
     }
 
     #[test]
