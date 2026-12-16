@@ -89,7 +89,7 @@ impl Drop for Polled {
         #[cfg(windows)]
         {
             let Stream::NamedPipe(pipe) = &self.0;
-            pipe.inner().assume_flushed();
+            let _ = pipe;
         }
     }
 }
