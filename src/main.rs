@@ -49,6 +49,7 @@ mod restart;
 mod retire;
 mod revive;
 mod sandbox;
+mod serve;
 mod session_hook;
 mod setup;
 mod shell;
@@ -82,9 +83,11 @@ mod worker_sandbox;
 mod worktree;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
+use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -593,6 +596,11 @@ enum Command {
         /// tour, setup, install, glossary, herd-file or runbook.
         topic: Option<String>,
     },
+    /// Serve herd logs over TLS to paired devices (docs/protocol.md).
+    Authority {
+        #[command(subcommand)]
+        action: AuthorityAction,
+    },
     /// Bring loopherd up to date the way install.toml in the config dir says
     /// it was installed. A release install runs the target release's own
     /// install.sh, or install.ps1 on Windows, never moving to an older
@@ -666,6 +674,17 @@ enum Command {
         /// Check for the hook in this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
         #[arg(long)]
         settings: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthorityAction {
+    /// Serve each herd's log on the addresses given, or else those `[authority]
+    /// listen` names in config.toml; refuses to start with neither. Runs until stopped.
+    Serve {
+        /// An address to listen on, such as 0.0.0.0:7443; repeat for more.
+        #[arg(long = "listen", value_name = "ADDR")]
+        listen: Vec<SocketAddr>,
     },
 }
 
@@ -1103,6 +1122,7 @@ fn main() -> ExitCode {
             run_install_hook(remove, settings, skills_dir),
         ),
         Command::Docs { topic } => ("docs", run_docs(topic)),
+        Command::Authority { action } => ("authority", run_authority(action)),
         Command::Update { check, version } => ("update", run_update(check, version, state())),
         Command::InstallHerdrKeys { remove } => {
             ("install-herdr-keys", run_install_herdr_keys(remove))
@@ -3379,6 +3399,42 @@ fn install_or_remove_skill(
         }
     }
     Ok(())
+}
+
+fn run_authority(action: AuthorityAction) -> Result<i32> {
+    match action {
+        AuthorityAction::Serve { listen } => run_authority_serve(listen),
+    }
+}
+
+fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
+    let paths = Paths::from_env()?;
+    let config = paths.config_dir().join("config.toml");
+    let listen = match listen.is_empty() {
+        true => config::authority_listen(&config)?,
+        false => listen,
+    };
+    if listen.is_empty() {
+        return Err(anyhow!(
+            "no address to listen on: pass --listen <addr>, or set [authority] listen in {}",
+            config.display()
+        ));
+    }
+    let identity_dir = paths.config_dir().join("authority");
+    let log =
+        serve::JournaledLog::open(&paths.state.join("authority").join("log"), herd_log::bodies)?;
+    let mut running = serve::start(serve::Config {
+        listen,
+        devices: identity_dir.join("devices.json"),
+        identity_dir,
+        log: Arc::new(log),
+    })?;
+    let certificate = serve::hex(&running.fingerprint());
+    for addr in running.addrs() {
+        eprintln!("serving herd logs on {addr}, certificate sha256 {certificate}");
+    }
+    running.wait();
+    Ok(0)
 }
 
 fn run_docs(topic: Option<String>) -> Result<i32> {

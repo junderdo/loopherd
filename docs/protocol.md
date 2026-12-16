@@ -31,7 +31,7 @@ write IDs. Clients act on the desktop through `request` events (below).
 | Path | Method | What |
 |---|---|---|
 | `/v1/pair` | `POST` | Trade a pairing code for a device token (no bearer token) |
-| `/v1/herds` | `GET` | Names of the herds that have a log |
+| `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted |
 | `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
 
 ## Devices and tokens
@@ -221,6 +221,9 @@ Clients act on `code` and these fields, never on `message`.
 | `bad_pairing_code` | 403 | | Pairing code wrong, used or expired |
 | `device_exists` | 409 | | Pairing with a device name already in use |
 | `bad_herd_name` | 400 | | The path's herd isn't a herd name |
+| `not_found` | 404 | | No such path |
+| `method_not_allowed` | 405 | | A method other than `GET` |
+| `bad_message` | 426 | | A log path requested without a WebSocket upgrade |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
 | `cursor_compacted` | | frame, then close `4410` | `follow` cursor below the log's compaction; carries `cursor` and `compacted` |
@@ -249,8 +252,8 @@ unknown herds, bad names and IDs, and one total order under concurrent
 writers.
 
 The compaction checks call `HerdLog::compact`, which the socket doesn't
-carry. A placement reached through the client runs them through a
-test-only way to compact its authority (LH-1184).
+carry. A placement reached through the client runs them by compacting the
+served log directly, in the test that serves it.
 
 A placement runs the suite with
 `herd_log_conformance!(|fold| <a fresh, empty log of that placement, folding with fold>)`.

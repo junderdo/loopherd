@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -29,9 +30,17 @@ pub struct ConfigFile {
     pub herdr_plugin: Option<HerdrPluginConfig>,
     pub view: Option<ViewConfig>,
     pub doctor: Option<DoctorConfig>,
+    pub authority: Option<AuthorityConfig>,
     /// Read and checked by `notify`, so a broken table can't cost the rest.
     #[serde(rename = "notify")]
     _notify: Option<toml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityConfig {
+    #[serde(default)]
+    pub listen: Vec<SocketAddr>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -69,6 +78,14 @@ pub struct ViewConfig {
 /// `config` parsed and checked; a missing file is an empty one.
 pub fn read(config: &Path) -> Result<ConfigFile> {
     check(&read_text(config)?).with_context(|| config.display().to_string())
+}
+
+/// The addresses `[authority] listen` names, none when `config` has no such table.
+pub fn authority_listen(config: &Path) -> Result<Vec<SocketAddr>> {
+    Ok(read(config)?
+        .authority
+        .map(|a| a.listen)
+        .unwrap_or_default())
 }
 
 /// The `[lead_defaults]` table, `None` when `config` has none.

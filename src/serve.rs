@@ -1,0 +1,222 @@
+//! `loopherd authority serve`: herd logs over TLS, on the wire `docs/protocol.md` describes.
+
+mod client;
+mod devices;
+mod http;
+mod identity;
+mod journal;
+mod socket;
+#[cfg(test)]
+mod tests;
+
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde_json::json;
+
+use crate::herd_log::HerdLog;
+#[cfg(test)]
+use client::RemoteLog;
+use identity::Identity;
+pub use identity::hex;
+pub use journal::JournaledLog;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+pub struct Config {
+    pub listen: Vec<SocketAddr>,
+    pub identity_dir: PathBuf,
+    pub devices: PathBuf,
+    pub log: Arc<dyn HerdLog>,
+}
+
+pub struct Running {
+    addrs: Vec<SocketAddr>,
+    fingerprint: [u8; 32],
+    stop: Arc<AtomicBool>,
+    accepting: Vec<JoinHandle<()>>,
+}
+
+pub fn start(config: Config) -> Result<Running> {
+    let identity = Identity::load_or_create(&config.identity_dir)?;
+    let shared = Arc::new(Shared {
+        tls: identity.server_config()?,
+        devices: devices::Devices::at(config.devices),
+        log: config.log,
+    });
+    let listeners = config
+        .listen
+        .iter()
+        .map(|addr| TcpListener::bind(addr).with_context(|| format!("listen on {addr}")))
+        .collect::<Result<Vec<_>>>()?;
+    let addrs = listeners
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let accepting = listeners
+        .into_iter()
+        .map(|listener| {
+            let (shared, stop) = (shared.clone(), stop.clone());
+            thread::spawn(move || accept(listener, &shared, &stop))
+        })
+        .collect();
+    Ok(Running {
+        addrs,
+        fingerprint: identity.fingerprint,
+        stop,
+        accepting,
+    })
+}
+
+impl Running {
+    /// The addresses bound, with any port 0 resolved.
+    pub fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+
+    pub fn wait(&mut self) {
+        for handle in self.accepting.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for addr in &self.addrs {
+            let _ = TcpStream::connect(wake_address(*addr));
+        }
+    }
+}
+
+/// An unspecified bind address can't be connected to on every platform; wake it through loopback.
+fn wake_address(bound: SocketAddr) -> SocketAddr {
+    match (bound.ip().is_unspecified(), bound) {
+        (false, _) => bound,
+        (true, SocketAddr::V4(_)) => (Ipv4Addr::LOCALHOST, bound.port()).into(),
+        (true, SocketAddr::V6(_)) => (Ipv6Addr::LOCALHOST, bound.port()).into(),
+    }
+}
+
+fn accept(listener: TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
+    for stream in listener.incoming() {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let tcp = match stream {
+            Ok(tcp) => tcp,
+            Err(_) => {
+                thread::sleep(ACCEPT_BACKOFF);
+                continue;
+            }
+        };
+        let shared = shared.clone();
+        thread::spawn(move || shared.connection(tcp));
+    }
+}
+
+struct Shared {
+    tls: Arc<ServerConfig>,
+    devices: devices::Devices,
+    log: Arc<dyn HerdLog>,
+}
+
+impl Shared {
+    fn connection(&self, tcp: TcpStream) {
+        let _ = tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        let _ = tcp.set_write_timeout(Some(WRITE_TIMEOUT));
+        let Ok(conn) = ServerConnection::new(self.tls.clone()) else {
+            return;
+        };
+        let mut stream = StreamOwned::new(conn, tcp);
+        let Ok(head) = http::read_head(&mut stream, Instant::now() + HANDSHAKE_TIMEOUT) else {
+            return;
+        };
+        match self.dispatch(&mut stream, &head) {
+            Ok(None) => {}
+            Ok(Some(upgrade)) => {
+                http::reply_switching(&mut stream, &upgrade.key);
+                let socket = tungstenite::WebSocket::from_raw_socket(
+                    stream,
+                    tungstenite::protocol::Role::Server,
+                    None,
+                );
+                socket::run(socket, &upgrade.herd, self.log.as_ref());
+            }
+            Err(failure) => failure.send(&mut stream),
+        }
+    }
+
+    fn dispatch(
+        &self,
+        stream: &mut Conn,
+        head: &http::Head,
+    ) -> Result<Option<Upgrade>, http::Failure> {
+        if head.method != "GET" {
+            return Err(http::Failure::new(
+                405,
+                "method_not_allowed",
+                "the authority only reads over GET",
+            ));
+        }
+        let path = head.path.split('?').next().unwrap_or_default();
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        match segments.as_slice() {
+            ["v1", "herds"] => {
+                self.authorize(head)?;
+                let herds = self.log.herds().map_err(internal)?;
+                http::reply_json(stream, 200, &json!({ "herds": herds }));
+                Ok(None)
+            }
+            ["v1", "herds", raw, "log"] => self.upgrade(head, raw).map(Some),
+            _ => Err(http::Failure::new(404, "not_found", "no such path")),
+        }
+    }
+
+    fn upgrade(&self, head: &http::Head, raw: &str) -> Result<Upgrade, http::Failure> {
+        self.authorize(head)?;
+        let herd = http::percent_decode(raw)
+            .filter(|herd| crate::herd::is_name(herd))
+            .ok_or_else(|| http::Failure::new(400, "bad_herd_name", "that is not a herd name"))?;
+        let key = http::websocket_key(head)
+            .ok_or_else(|| http::Failure::new(426, "bad_message", "the log is a WebSocket"))?;
+        Ok(Upgrade { herd, key })
+    }
+
+    fn authorize(&self, head: &http::Head) -> Result<String, http::Failure> {
+        let token = http::bearer_token(head).ok_or_else(|| {
+            http::Failure::new(401, "unauthorized", "send Authorization: Bearer <token>")
+        })?;
+        self.devices
+            .authorize(token)
+            .map_err(internal)?
+            .ok_or_else(|| {
+                http::Failure::new(401, "unauthorized", "that token is not a paired device's")
+            })
+    }
+}
+
+struct Upgrade {
+    herd: String,
+    key: String,
+}
+
+type Conn = StreamOwned<ServerConnection, TcpStream>;
+
+fn internal(error: impl std::fmt::Display) -> http::Failure {
+    http::Failure::new(500, "internal", format!("the authority failed: {error}"))
+}
