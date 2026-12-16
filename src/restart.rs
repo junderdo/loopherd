@@ -1356,7 +1356,7 @@ mod tests {
     fn a_member_not_finished_since_its_handoff_is_refused_without_force_and_sent_nothing() {
         let handoff = || Body::Handoff { text: "x".into() };
         type Setup<'a> = &'a dyn Fn(&World);
-        let cases: [(Setup, &str); 8] = [
+        let cases: [(Setup, &str); 9] = [
             (
                 &|w| {
                     w.put(handoff());
@@ -1391,6 +1391,13 @@ mod tests {
                     w.handed_off();
                     w.put(Body::Start { resumed: true });
                     w.stop(0, None);
+                },
+                "lh-1 hasn't handed off since it started (after a revive, check `loopherd reports --all lh-1` for its handoff)",
+            ),
+            (
+                &|w| {
+                    w.put(handoff());
+                    w.put(Body::Start { resumed: true });
                 },
                 "lh-1 hasn't handed off since it started (after a revive, check `loopherd reports --all lh-1` for its handoff)",
             ),
