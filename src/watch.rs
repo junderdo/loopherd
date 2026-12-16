@@ -254,7 +254,7 @@ pub fn watch(
             failing: HashSet::new(),
             unlisted: None,
             bad_stalled_after: HashMap::new(),
-            unreadable_fired: HashSet::new(),
+            unreadable_fired: HashMap::new(),
             watch_locks,
             here: herdr.socket(),
             unwatched: HashSet::new(),
@@ -1103,8 +1103,8 @@ struct Unled<'a> {
     unlisted: Option<String>,
     /// Why each herd's `stalled_after` was last unreadable, warned once.
     bad_stalled_after: HashMap<String, Option<String>>,
-    /// Why leads' fired marks couldn't be read, each warned once.
-    unreadable_fired: HashSet<String>,
+    /// Why each lead's fired mark was last unreadable, warned once a streak.
+    unreadable_fired: HashMap<String, Option<String>>,
     watch_locks: &'a WatchLocks,
     /// The shepherd's herdr, whose leads' watch locks are on this host.
     here: Option<PathBuf>,
@@ -1303,16 +1303,12 @@ impl Unled<'_> {
     ) -> bool {
         let mut said = false;
         for lead in (entries.values()).filter(|e| e.is_lead() && e.herd.as_deref() == Some(herd)) {
-            match Fired::lead_holds(self.mailboxes, lead, key) {
-                Ok(holds) => said |= holds,
-                // A retired lead could have left a link or FIFO there.
-                Err(e) => {
-                    let warning = format!("warning: {e:#}");
-                    if self.unreadable_fired.insert(warning.clone()) {
-                        warn(&warning);
-                    }
-                }
-            }
+            // A retired lead could have left a link or FIFO there.
+            let read = Fired::lead_holds(self.mailboxes, lead, key);
+            let problem = read.as_ref().err().map(|e| format!("warning: {e:#}"));
+            let last = self.unreadable_fired.entry(lead.name.clone()).or_default();
+            warn_once(last, problem, warn);
+            said |= read.unwrap_or(false);
         }
         said
     }
@@ -8038,6 +8034,48 @@ mod tests {
         );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("watch.fired"), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retired_leads_fired_mark_planted_again_after_a_repair_warns_again() {
+        let world = Checked::unled();
+        assert_eq!(world.shepherd().unwrap(), ["cards out of work"]);
+        let dir = world.reports();
+        let target = world.config.path().join("settings.json");
+        fs::write(&target, "lead cards\n").unwrap();
+        let mark = dir.join("watch-lead-cards.fired");
+        let plant = || std::os::unix::fs::symlink(&target, &mark).unwrap();
+        plant();
+        let req = Request {
+            timeout: Some(Duration::from_secs(130)),
+            ..world.shepherd_request()
+        };
+        let mut warnings = vec![];
+
+        let woke = watch(
+            &world.herdr,
+            &world.ledger,
+            &Mailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
+            &req,
+            // Check rounds run at 0s, 60s and 120s; a poll is 2s.
+            &mut steps(|poll| match poll {
+                10 => fs::remove_file(&mark).unwrap(),
+                40 => plant(),
+                _ => {}
+            }),
+            &mut |w| warnings.push(w.to_string()),
+        );
+
+        assert!(woke.unwrap().is_none());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .all(|w| w.contains("watch-lead-cards.fired")),
+            "{warnings:?}"
+        );
     }
 
     #[test]
