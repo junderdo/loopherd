@@ -1437,6 +1437,15 @@ mod tests {
     }
 
     #[test]
+    fn tests_never_inherit_a_panes_herdr_bin_path() {
+        assert_eq!(
+            std::env::var_os("HERDR_BIN_PATH").as_deref(),
+            Some(std::ffi::OsStr::new("")),
+            ".cargo/config.toml must blank HERDR_BIN_PATH for tests"
+        );
+    }
+
+    #[test]
     fn print_cli_herdrs_socket_in_child() {
         if std::env::var_os(UNASKED_HOME).is_some() {
             println!("socket={:?}", CliHerdr.socket());
