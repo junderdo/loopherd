@@ -2,7 +2,7 @@
 
 mod fakes;
 
-use fakes::{executable, sh_path};
+use fakes::{executable, own_start, sh_path};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -369,40 +369,6 @@ fn as_shepherds_claude(sandbox: &Sandbox, session: &str, tokens: u64) -> String 
     )
     .unwrap();
     me.to_string()
-}
-
-/// This process's start, as loopherd reads a process's.
-#[cfg(unix)]
-fn own_start() -> String {
-    let stat = fs::read_to_string("/proc/self/stat").unwrap();
-    stat[stat.rfind(')').unwrap() + 1..]
-        .split_whitespace()
-        .nth(19)
-        .unwrap()
-        .to_string()
-}
-
-#[cfg(windows)]
-fn own_start() -> String {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let zero = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: four FILETIMEs for the call to fill, and this process's pseudo-handle.
-    let ok = unsafe {
-        GetProcessTimes(
-            GetCurrentProcess(),
-            &mut created,
-            &mut exited,
-            &mut kernel,
-            &mut user,
-        )
-    };
-    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
-    (u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime)).to_string()
 }
 
 fn with_shepherd_limit(sandbox: &Sandbox, limit: u64) {
@@ -834,9 +800,6 @@ fn a_question_is_sent_to_herdrs_toast_on_the_watched_socket_and_to_the_command()
     );
 }
 
-// On Windows the detached notify-run inherits the watch's stdout handle, so
-// a caller reading the watch's output waits out the slow command.
-#[cfg(unix)]
 #[test]
 fn a_slow_command_does_not_hold_up_the_watch_and_a_failing_one_is_noted() {
     let sandbox = Sandbox::new();

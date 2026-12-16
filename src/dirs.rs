@@ -52,14 +52,44 @@ pub fn claude(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     }
 }
 
-/// What the state dir needs and lacks, for its error.
-pub fn state_unset() -> &'static str {
-    if cfg!(windows) {
-        "LOCALAPPDATA is not set"
-    } else {
-        "HOME is not set"
+/// A dir that can't be found because the variable it comes from is unset.
+/// Its message names that variable, and [`Unset::fix`] says what to set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unset {
+    Home,
+    State,
+    Config,
+}
+
+impl Unset {
+    fn var(self) -> &'static str {
+        match self {
+            Unset::Home => HOME,
+            Unset::State if cfg!(windows) => "LOCALAPPDATA",
+            Unset::Config if cfg!(windows) => "APPDATA",
+            Unset::State | Unset::Config => HOME,
+        }
+    }
+
+    /// The variables any one of which, set, finds the dir.
+    pub fn fix(self) -> String {
+        match self {
+            Unset::State if cfg!(windows) => format!("set {} or XDG_STATE_HOME", self.var()),
+            Unset::Config if cfg!(windows) => {
+                format!("set {}, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR", self.var())
+            }
+            _ => format!("set {}", self.var()),
+        }
     }
 }
+
+impl std::fmt::Display for Unset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is not set", self.var())
+    }
+}
+
+impl std::error::Error for Unset {}
 
 fn set(var: &impl Fn(&str) -> Option<OsString>, name: &str) -> Option<OsString> {
     var(name).filter(|value| !value.is_empty())
@@ -141,6 +171,29 @@ mod tests {
             Some(PathBuf::from(r"C:\Users\me\AppData\Local\loopherd"))
         );
         assert_eq!(claude(&var), Some(PathBuf::from(r"C:\Users\me\.claude")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_every_unset_dir_says_to_set_home() {
+        for unset in [Unset::Home, Unset::State, Unset::Config] {
+            assert_eq!(unset.to_string(), "HOME is not set");
+            assert_eq!(unset.fix(), "set HOME");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_an_unset_dir_names_its_own_variable() {
+        assert_eq!(Unset::Home.to_string(), "USERPROFILE is not set");
+        assert_eq!(Unset::Home.fix(), "set USERPROFILE");
+        assert_eq!(Unset::State.to_string(), "LOCALAPPDATA is not set");
+        assert_eq!(Unset::State.fix(), "set LOCALAPPDATA or XDG_STATE_HOME");
+        assert_eq!(Unset::Config.to_string(), "APPDATA is not set");
+        assert_eq!(
+            Unset::Config.fix(),
+            "set APPDATA, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR"
+        );
     }
 
     #[cfg(windows)]

@@ -1014,7 +1014,7 @@ impl ShepherdRecord for MemShepherd {
 }
 
 fn state_dir_from_env() -> Result<PathBuf> {
-    crate::dirs::state(crate::dirs::env).context(crate::dirs::state_unset())
+    crate::dirs::state(crate::dirs::env).context(crate::dirs::Unset::State)
 }
 
 #[cfg(all(test, unix))]

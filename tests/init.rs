@@ -3245,6 +3245,48 @@ fn off_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_stil
     );
 }
 
+#[test]
+fn off_a_terminal_a_rerun_places_checks_in_a_crlf_copy_of_inits_herd_file() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+    let file = fixture.herds().join("widgets.toml");
+    let before = fs::read_to_string(&file).unwrap().replace('\n', "\r\n");
+    fs::write(&file, &before).unwrap();
+
+    let out = fixture.loopherd(&["init", "--check", "cargo build"]);
+
+    assert_ok(&out);
+    let now = fs::read_to_string(&file).unwrap();
+    assert!(now.contains("   - `cargo build`\r\n"), "{now}");
+    assert_eq!(
+        now.replace("   - `cargo build`\r\n", ""),
+        before
+            .replace("   - `cargo test`\r\n", "")
+            .replace("   - `cargo fmt --check`\r\n", "")
+            .replace("   - `cargo clippy --all-targets -- -D warnings`\r\n", "")
+    );
+}
+
+#[test]
+fn off_a_terminal_a_rerun_still_refuses_checks_in_a_hand_edited_crlf_herd_file() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+    let file = fixture.herds().join("widgets.toml");
+    let herd = fs::read_to_string(&file).unwrap();
+    let edited = herd.replace("Before calling it done", "Before you call it done");
+    assert_ne!(edited, herd);
+    fs::write(&file, edited.replace('\n', "\r\n")).unwrap();
+
+    let out = fixture.loopherd(&["init", "--check", "cargo build"]);
+
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("checks: not changed, as the herd's text isn't init's own"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn on_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_asks_no_lead() {
@@ -10514,14 +10556,16 @@ fn a_rerun_adding_a_lead_with_merge_keeps_a_crlf_herd_files_line_endings_in_its_
     let file = fixture.herds().join("widgets.toml");
     let herd = fs::read_to_string(&file).unwrap().replace('\n', "\r\n");
     fs::write(&file, &herd).unwrap();
-    // A CRLF herd file reads as hand-edited, so init skips checks, account and branch.
     let typed = [
         "",  // repo
+        "",  // checks
         "",  // max
         "y", // lead
         "",  // merge_guard
         "y", // apply
         "",  // limit
+        "",  // account
+        "",  // branch
         "n", // groom
         "n", // wayfinding
         "n", // grill-batch
