@@ -13,7 +13,7 @@ use crate::matching::{by_name, follow_continued, live_agent, same_session, sessi
 use crate::notify::forget_marks;
 use crate::process::{Procs, is_ancestor, live};
 use crate::report::{Body, Mailboxes, member_in};
-use crate::revive::find_workspace;
+use crate::revive::recorded_workspace;
 use crate::sandbox::Guard;
 use crate::shepherd_pane::{Live, live_shepherd};
 use crate::tool_hook::Pane as OwnPane;
@@ -566,7 +566,7 @@ enum TabFate {
 }
 
 /// Finds the entry's tab through its live agent, else its recorded pane, and
-/// checks its workspace label and cwd as revive does (D8). A recorded pane
+/// checks its workspace and cwd as revive does (D8). A recorded pane
 /// that `others` or another agent now holds is kept.
 fn agent_tab(
     herdr: &dyn Herdr,
@@ -605,10 +605,7 @@ fn agent_tab(
         );
     }
     let pane_id = live.map_or(&record.pane_id, |a| &a.pane_id);
-    let workspace = match &record.workspace_label {
-        Some(label) => find_workspace(herdr, |w| &w.label == label)?,
-        None => find_workspace(herdr, |w| w.id == record.workspace)?,
-    };
+    let workspace = recorded_workspace(herdr, record)?;
     let shown = record.workspace_label.as_ref().unwrap_or(&record.workspace);
     let panes = match (&workspace, live) {
         (Some(ws), _) => herdr.panes_in(&ws.id)?,
@@ -2938,6 +2935,7 @@ mod tests {
         let herdr = FakeHerdr::new(&[("w1", "my-app"), ("w2", "loopherd")]);
         let pane = herdr.add_tab("w1", "a", cwd.path(), true);
         let mut ledger = plain(cwd.path(), &pane);
+        ledger.0.get_mut("a").unwrap().workspace = "w2".into();
 
         assert_eq!(
             close(&herdr, &mut ledger),
@@ -3066,9 +3064,10 @@ mod tests {
     #[test]
     fn close_with_the_workspace_gone_reports_no_matching_tab() {
         let cwd = tempfile::tempdir().unwrap();
-        let herdr = FakeHerdr::new(&[("w1", "renamed")]);
+        let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
         let pane = herdr.add_tab("w1", "a", cwd.path(), true);
         let mut ledger = plain(cwd.path(), &pane);
+        ledger.0.get_mut("a").unwrap().workspace = "w9".into();
 
         assert_eq!(
             close(&herdr, &mut ledger),
@@ -3078,12 +3077,24 @@ mod tests {
     }
 
     #[test]
+    fn close_finds_the_tab_in_a_workspace_herdr_relabelled_since_the_spawn() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        herdr.workspaces[0].label = "prototype-37-sky-labels".into();
+
+        let out = close(&herdr, &mut ledger);
+
+        assert_eq!(out[..2], ["retired a", "closed tab w1:t1"]);
+        assert!(herdr.tabs().is_empty());
+    }
+
+    #[test]
     fn close_with_the_workspace_gone_keeps_a_clean_merged_worktree() {
         let root = tempfile::tempdir().unwrap();
         let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         restored_after_exit(&herdr, &mut ledger, &wt);
-        ledger.0.get_mut("a").unwrap().workspace_label = Some("renamed".into());
+        ledger.0.get_mut("a").unwrap().workspace = "w9".into();
 
         let out = close(&herdr, &mut ledger);
 
@@ -3091,7 +3102,7 @@ mod tests {
             out,
             [
                 "retired a".to_string(),
-                "no matching tab: workspace renamed not found".into(),
+                "no matching tab: workspace loopherd not found".into(),
                 format!("kept {}: tab not confirmed closed", wt.display()),
             ]
         );
