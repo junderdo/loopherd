@@ -2185,7 +2185,7 @@ pub fn herdr_lookalikes(
     let suffix = if windows { ".exe" } else { "" };
     let dirs = path.into_iter().flat_map(std::env::split_paths);
     let on_path = dirs.filter(|dir| dir.is_absolute()).flat_map(|dir| {
-        ["hc", "herdr-core", "herdr-app"].map(|name| dir.join(format!("{name}{suffix}")))
+        ["herdr-core", "herdr-app", "hc"].map(|name| dir.join(format!("{name}{suffix}")))
     });
     let installed = (local_app_data.filter(|_| windows)).map(|local| {
         local
@@ -3716,9 +3716,19 @@ mod tests {
         let path = std::env::join_paths([&bin, &linked]).unwrap();
         assert_eq!(
             herdr_lookalikes(Some(&path), Some(&local), false),
-            vec![hc, app],
+            vec![app, hc],
             "a dir on PATH twice under another name is searched once"
         );
+    }
+
+    #[test]
+    fn herdr_lookalikes_name_herdr_core_over_its_hc_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let core = touch(&bin.join("herdr-core"));
+        std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
+        let path = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(herdr_lookalikes(Some(&path), None, false), vec![core]);
     }
 
     #[test]
