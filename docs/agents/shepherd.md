@@ -123,7 +123,8 @@ A `wayfinding:grilling` card runs as an attended member of `loopherd-cards`
 (D112), from the `[template.grill]` in
 [examples/loopherd-cards-grill.toml](../examples/loopherd-cards-grill.toml),
 whose prompt is [grill-prompt.md](grill-prompt.md). When the human asks to
-grill a card, run from your own pane:
+grill a card interactively, run from your own pane (a batch grill never
+starts this way; see Interactive or batch):
 
 ```bash
 loopherd add --no-focus loopherd-cards grill <n> docs <slug>
@@ -162,16 +163,35 @@ when the conversation ends.
 
 ### Interactive or batch
 
-A grill runs in one of two modes (D132), picked by the human with the
-`grill:batch` label (docs/agents/issue-tracker.md says when each fits):
+A grill runs in one of two modes (D132, D298), picked by the human with the
+`grill:batch` label or by asking you for batch
+(docs/agents/issue-tracker.md says when each fits):
 
 - **Interactive**, no label: the attended grill above, one question at a
-  time. The human can say "batch the rest" partway.
-- **Batch, attended**: the same `add`, on a card with `grill:batch` or when
-  the human asks for batch (the grill claims the card, which keeps feed's
-  `grill-batch` off it); the grill answers every question, then shows the
-  human the whole list in its pane to accept or override by number.
-- **Batch, unattended**: a `grill:batch` card in Backlog is claimable, and
+  time. The human can say "batch the rest" partway; that grill stays
+  attended in its pane.
+- **The human asks for batch**: that is the human adding the label. Never
+  start it with `add`:
+
+  ```bash
+  scripts/trello label LH-<n> +grill:batch
+  loopherd feed loopherd-cards   # optional: start grill-batch-<n> now
+  ```
+
+  Leave the card in Backlog with no `need-human` or `blocked`; feed's route
+  starts `grill-batch-<n>`. If an attended `grill-<n>` already claimed the
+  card and the human hasn't answered any of its questions, retire it and
+  hand the card back first:
+
+  ```bash
+  loopherd retire --force --close grill-<n>
+  scripts/trello move LH-<n> Backlog
+  scripts/trello comment LH-<n> "attended grill retired for a batch grill (D298)"
+  ```
+
+  If the human has answered some, ask them whether to say "batch the rest"
+  in its pane instead, which keeps those answers.
+- **Batch**, always unattended: a `grill:batch` card in Backlog is claimable, and
   the herd's routed queue
   ([examples/loopherd-cards-routed.toml](../examples/loopherd-cards-routed.toml))
   sends it to `grill-batch`, an ordinary member a lead's feed may start. It
@@ -187,7 +207,7 @@ A grill runs in one of two modes (D132), picked by the human with the
   The next feed starts a fresh `grill-batch-<n>` (feed skips a retired name
   until it's released), which reads the answer and writes the decision.
   Never restart it without the human's answer on the card. `loopherd stats`
-  doesn't compare the two modes (D132).
+  shows `grill (attended)` beside `grill-batch` (D273).
 
 ### Getting its PR merged
 
