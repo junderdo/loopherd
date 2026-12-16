@@ -16,8 +16,10 @@ supported with migrations.
 
 1. Open a PR that bumps `version` in `Cargo.toml` (and `Cargo.lock` with
    it: `cargo build` updates it) and in `herdr-plugin/herdr-plugin.toml`
-   and `herdr-plugin-windows/herdr-plugin.toml`.
-   Merge it.
+   and `herdr-plugin-windows/herdr-plugin.toml`. Write the release's notes
+   in `docs/release-notes/v<version>.md`, starting from
+   `docs/release-notes-template.md` and deleting its instruction comments and
+   any section that doesn't apply. Merge it.
 2. Tag the merge commit and push the tag:
 
    ```bash
@@ -49,8 +51,10 @@ supported with migrations.
    the run, or `gh run rerun <run id> --failed`. Re-running all jobs would
    fail at `publish`, since the Release exists.
 
-Release notes are GitHub's generated notes, built from the PR titles; there
-is no `CHANGELOG.md`. A tag that fails the workflow publishes nothing; fix
+Each release's notes are the written notes in `docs/release-notes/v<version>.md`
+above GitHub's generated list of PR titles, which `scripts/release-notes-args`
+passes to `gh release create`. A tag without that file publishes with the
+generated list alone. There is no `CHANGELOG.md`. A tag that fails the workflow publishes nothing; fix
 on main, delete the tag, and tag again.
 
 ## Versions in builds

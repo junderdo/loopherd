@@ -131,6 +131,25 @@ gate = ["npm run lint", "npm test"]
 # sandbox = "require"
 ```
 
+A member's model is whatever its Claude args name, else the human's own
+default (`model` in Claude Code's user settings, which `/model` changes).
+`init` names none, so a default switched for one chat reaches every member
+started after it. To pin one, add `--model` to the herd's `args` for every
+member, or to each template's `args` for that template's members. Name it
+in one of the two, not both, since a template's args pass after the herd's:
+
+```toml
+[template.issue]
+args = ["--model", "opus"]
+
+[template.groom]
+args = ["--model", "haiku"]
+```
+
+The lead takes `[lead].args`, else the herd's `args`, and may set
+`--model` and `--effort` there ([setup.md](setup.md)). A running member
+keeps the model it started with.
+
 A template with no `name` takes its first param as the member name. Any
 param used in `name`, `branch` or `worktree` must be a plain word
 (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`).
