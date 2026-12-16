@@ -1500,7 +1500,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
-            &Mailboxes::in_state(setup.paths().state_dir()),
+            &FileMailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
@@ -1530,7 +1530,7 @@ mod tests {
         lead(
             &herdr,
             &mut MemLedger::default(),
-            &Mailboxes::in_state(setup.paths().state_dir()),
+            &FileMailboxes::in_state(setup.paths().state_dir()),
             &setup.paths(),
             &request(&[]),
             Some("w1"),
