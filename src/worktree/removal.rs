@@ -60,9 +60,26 @@ pub(super) fn remove(path: &Path) -> Result<()> {
     }
 }
 
-/// Its daemon works inside the clone; git ignores this where none runs.
+/// Its daemon works inside the clone; git ignores this where none runs. The
+/// daemon's pipe is named for the clone's own git dir, but git reads its config
+/// from an empty common dir, never the clone's, which its member can write.
 fn stop_fsmonitor(path: &Path) {
-    let _ = super::clone_git(path, &["fsmonitor--daemon", "stop"]);
+    let Ok(common) = tempfile::tempdir() else {
+        return;
+    };
+    for dir in ["objects", "refs"] {
+        if std::fs::create_dir(common.path().join(dir)).is_err() {
+            return;
+        }
+    }
+    let args = ["fsmonitor--daemon", "stop"];
+    let mut command = super::plain_git(path);
+    command
+        .env("GIT_DIR", path.join(".git"))
+        .env("GIT_COMMON_DIR", common.path())
+        .env("GIT_WORK_TREE", path)
+        .args(args);
+    let _ = super::output(command, &args);
 }
 
 /// A free name beside `path` to move it to.
