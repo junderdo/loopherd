@@ -270,49 +270,47 @@ fn file_url(dir: &Path) -> String {
 }
 
 /// A release folder laid out like GitHub's `download/<tag>/`: the Windows
-/// zip, holding the binary under test, and its `SHA256SUMS`.
-fn release(base: &Path, tag: &str, with_extras: bool) {
-    let stage = base.join(format!("stage-{tag}"));
-    std::fs::create_dir_all(&stage).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_loopherd"), stage.join("loopherd.exe")).unwrap();
-    if with_extras {
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-        std::fs::create_dir_all(stage.join("scripts")).unwrap();
-        for entry in std::fs::read_dir(repo.join("scripts")).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_str().unwrap();
-            if name == "install-extras" || name.starts_with("install-") && name.ends_with(".bash") {
-                std::fs::copy(&path, stage.join("scripts").join(name)).unwrap();
-            }
-        }
-        std::fs::create_dir_all(stage.join("agents")).unwrap();
-        for entry in std::fs::read_dir(repo.join("agents")).unwrap() {
-            let path = entry.unwrap().path();
-            std::fs::copy(&path, stage.join("agents").join(path.file_name().unwrap())).unwrap();
-        }
-    }
+/// zip, holding the binary under test, and its `SHA256SUMS`. A packaged
+/// release's zip comes from release.yml's own packaging script.
+fn release(base: &Path, tag: &str, packaged: bool) {
     let dir = base.join("download").join(tag);
     std::fs::create_dir_all(&dir).unwrap();
+    let exe = env!("CARGO_BIN_EXE_loopherd");
+    if packaged {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/package-windows.ps1");
+        powershell(&format!(
+            "& '{}' -Exe '{exe}' -Out '{}'",
+            script.display(),
+            dir.display()
+        ));
+    } else {
+        let stage = base.join(format!("stage-{tag}"));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::copy(exe, stage.join("loopherd.exe")).unwrap();
+        powershell(&format!(
+            "Compress-Archive -Path '{}\\*' -DestinationPath '{}\\loopherd-x86_64-pc-windows-msvc.zip'",
+            stage.display(),
+            dir.display(),
+        ));
+    }
     powershell(&format!(
-        "Compress-Archive -Path '{stage}\\*' -DestinationPath '{dir}\\loopherd-x86_64-pc-windows-msvc.zip'; \
-         $hash = (Get-FileHash '{dir}\\loopherd-x86_64-pc-windows-msvc.zip' -Algorithm SHA256).Hash.ToLower(); \
+        "$hash = (Get-FileHash '{dir}\\loopherd-x86_64-pc-windows-msvc.zip' -Algorithm SHA256).Hash.ToLower(); \
          Set-Content -LiteralPath '{dir}\\SHA256SUMS' -Value \"$hash  loopherd-x86_64-pc-windows-msvc.zip\"",
-        stage = stage.display(),
         dir = dir.display(),
     ));
 }
 
-/// powershell.exe on a console of its own that no window shows.
-fn hidden_powershell() -> Command {
+/// `shell` on a console of its own that no window shows.
+fn hidden_powershell(shell: &str) -> Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut command = Command::new("powershell.exe");
+    let mut command = Command::new(shell);
     command.creation_flags(CREATE_NO_WINDOW);
     command
 }
 
 fn powershell(script: &str) -> String {
-    let out = hidden_powershell()
+    let out = hidden_powershell("powershell.exe")
         .args([
             "-NoProfile",
             "-Command",
@@ -344,9 +342,11 @@ impl PathKey {
         ))
     }
 
+    /// The key's `Path`, empty while install.ps1 hasn't made the key.
     fn path(&self) -> String {
         powershell(&format!(
-            "[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('{}').GetValue('Path', '', 'DoNotExpandEnvironmentNames')",
+            "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('{}'); \
+             if ($key) {{ $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') }}",
             self.0
         ))
     }
@@ -354,7 +354,7 @@ impl PathKey {
 
 impl Drop for PathKey {
     fn drop(&mut self) {
-        let _ = hidden_powershell()
+        let _ = hidden_powershell("powershell.exe")
             .args([
                 "-NoProfile",
                 "-Command",
@@ -369,7 +369,26 @@ impl Drop for PathKey {
 }
 
 fn install_ps1(profile: &Path, releases: &Path, key: &PathKey, envs: &[(&str, &str)]) -> Output {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.ps1");
+    let mut command = hidden_powershell("powershell.exe");
+    command
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(install_ps1_path());
+    run_installer(command, profile, releases, key, envs)
+}
+
+fn install_ps1_path() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.ps1")
+}
+
+/// Runs `command`, some way of running install.ps1, against `releases`,
+/// with only Windows's own dirs set, under `profile`.
+fn run_installer(
+    mut command: Command,
+    profile: &Path,
+    releases: &Path,
+    key: &PathKey,
+    envs: &[(&str, &str)],
+) -> Output {
     // PowerShell needs a console, on which setup would ask about anything unset.
     let seeded = on_windows(
         profile,
@@ -385,10 +404,7 @@ fn install_ps1(profile: &Path, releases: &Path, key: &PathKey, envs: &[(&str, &s
         "{}",
         String::from_utf8_lossy(&seeded.stderr)
     );
-    let mut command = hidden_powershell();
     command
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(script)
         .env("USERPROFILE", profile)
         .env("APPDATA", profile.join("AppData/Roaming"))
         .env("LOCALAPPDATA", profile.join("AppData/Local"))
@@ -684,6 +700,13 @@ fn install_ps1_runs_the_bash_offers_under_git_bash() {
         ),
         "{stdout}"
     );
+    let installed = programs(profile.path()).join("v0.0.7");
+    assert!(
+        installed
+            .join("herdr-plugin-windows/herdr-plugin.toml")
+            .is_file()
+    );
+    assert!(installed.join("agents/builder.md").is_file());
 }
 
 #[test]
@@ -738,4 +761,279 @@ fn install_ps1_reinstalls_a_release_nothing_runs_in_place() {
     assert!(succeeded(&out), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!root.join("v0.0.7/stray").exists());
     assert!(root.join("bin/loopherd.exe").is_file());
+}
+
+#[test]
+fn install_ps1_refuses_an_argument_and_installs_nothing() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    let key = PathKey::new();
+    let mut command = hidden_powershell("powershell.exe");
+    command
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(install_ps1_path())
+        .args(["-Version", "v0.0.7"]);
+
+    let out = run_installer(command, profile.path(), &releases, &key, &[]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!succeeded(&out), "{stderr}");
+    assert!(
+        stderr.contains("takes no arguments (given: -Version v0.0.7)")
+            && stderr.contains("LOOPHERD_VERSION"),
+        "{stderr}"
+    );
+    assert!(!programs(profile.path()).exists());
+}
+
+/// A settings.json that is a folder, which install-hook can't read.
+fn break_claude_settings(profile: &Path) {
+    let settings = profile.join(".claude/settings.json");
+    let _ = std::fs::remove_file(&settings);
+    std::fs::create_dir_all(settings).unwrap();
+}
+
+#[test]
+fn install_ps1_whose_hooks_fail_on_a_first_install_leaves_no_bin_and_no_path_entry() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    let key = PathKey::new();
+    break_claude_settings(profile.path());
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!succeeded(&out), "{stderr}");
+    assert!(stderr.contains("loopherd install-hook failed"), "{stderr}");
+    let root = programs(profile.path());
+    assert!(std::fs::symlink_metadata(root.join("bin")).is_err());
+    assert_eq!(key.path(), "");
+}
+
+#[test]
+fn install_ps1_whose_hooks_fail_on_an_update_keeps_bin_on_the_release_before() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    release(&releases, "v0.0.8", false);
+    let key = PathKey::new();
+    let first = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+    assert!(
+        succeeded(&first),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    break_claude_settings(profile.path());
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.8")],
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!succeeded(&out), "{stderr}");
+    assert!(stderr.contains("loopherd install-hook failed"), "{stderr}");
+    let root = programs(profile.path());
+    assert!(root.join("v0.0.7/loopherd.exe").is_file());
+    assert_eq!(
+        std::fs::canonicalize(root.join("bin")).unwrap(),
+        std::fs::canonicalize(root.join("v0.0.7")).unwrap()
+    );
+}
+
+#[test]
+fn install_ps1_reinstalls_a_release_whose_loopherd_exe_is_only_read_only() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    let key = PathKey::new();
+    install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+    let root = programs(profile.path());
+    std::fs::write(root.join("v0.0.7/stray"), "").unwrap();
+    let exe = root.join("v0.0.7/loopherd.exe");
+    let mut permissions = std::fs::metadata(&exe).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&exe, permissions).unwrap();
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        succeeded(&out),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!stdout.contains("is running"), "{stdout}");
+    assert!(!root.join("v0.0.7/stray").exists());
+}
+
+#[test]
+fn install_ps1_fails_naming_why_an_older_release_it_cant_move_stays() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", false);
+    release(&releases, "v0.0.8", false);
+    let key = PathKey::new();
+    install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+    let root = programs(profile.path());
+    // A shell whose working folder is the release, which holds the folder in place.
+    let mut shell = Command::new("cmd.exe")
+        .arg("/k")
+        .current_dir(root.join("v0.0.7"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.8")],
+    );
+
+    drop(shell.stdin.take());
+    shell.wait().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!succeeded(&out), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("could not move") && stderr.contains("v0.0.7"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("is running"), "{stdout}");
+}
+
+/// Windows PowerShell, and PowerShell 7 where it is installed.
+fn powershells() -> Vec<&'static str> {
+    let pwsh = hidden_powershell("pwsh.exe")
+        .args(["-NoProfile", "-Command", "exit 0"])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !pwsh {
+        eprintln!("pwsh.exe isn't installed; running under Windows PowerShell alone");
+    }
+    std::iter::once("powershell.exe")
+        .chain(pwsh.then_some("pwsh.exe"))
+        .collect()
+}
+
+/// `shell` running install.ps1 as `irm … | iex` does, from a script read
+/// whole, in a strict caller's session, then saying the session is still
+/// there and unchanged.
+fn install_ps1_piped_into_iex(shell: &str) -> Command {
+    let mut command = hidden_powershell(shell);
+    command
+        .args(["-NoProfile", "-Command"])
+        .arg(format!(
+            "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; \
+             try {{ Get-Content -Raw -LiteralPath '{}' | iex }} catch {{ Write-Output \"caught: $_\" }}; \
+             Write-Output \"session still here, ErrorActionPreference=$ErrorActionPreference\"",
+            install_ps1_path().display()
+        ))
+        // A 5.1 under a PowerShell 7 parent can't load its own modules from 7's path.
+        .env_remove("PSModulePath");
+    command
+}
+
+#[test]
+fn install_ps1_piped_into_iex_installs_under_each_powershell() {
+    for shell in powershells() {
+        let profile = tempfile::tempdir().unwrap();
+        let releases = profile.path().join("releases");
+        release(&releases, "v0.0.7", false);
+        let key = PathKey::new();
+
+        let out = run_installer(
+            install_ps1_piped_into_iex(shell),
+            profile.path(),
+            &releases,
+            &key,
+            &[("LOOPHERD_VERSION", "v0.0.7")],
+        );
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            succeeded(&out),
+            "{shell}: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!stdout.contains("caught:"), "{shell}: {stdout}");
+        assert!(
+            stdout.contains("session still here, ErrorActionPreference=Stop"),
+            "{shell}: {stdout}"
+        );
+        let root = programs(profile.path());
+        assert_eq!(
+            std::fs::canonicalize(root.join("bin")).unwrap(),
+            std::fs::canonicalize(root.join("v0.0.7")).unwrap(),
+            "{shell}"
+        );
+    }
+}
+
+#[test]
+fn install_ps1_piped_into_iex_throws_its_failure_to_the_caller_under_each_powershell() {
+    for shell in powershells() {
+        let profile = tempfile::tempdir().unwrap();
+        let releases = profile.path().join("releases");
+        release(&releases, "v0.0.7", false);
+        std::fs::write(
+            releases.join("download/v0.0.7/SHA256SUMS"),
+            format!("{}  loopherd-x86_64-pc-windows-msvc.zip\n", "0".repeat(64)),
+        )
+        .unwrap();
+        let key = PathKey::new();
+
+        let out = run_installer(
+            install_ps1_piped_into_iex(shell),
+            profile.path(),
+            &releases,
+            &key,
+            &[("LOOPHERD_VERSION", "v0.0.7")],
+        );
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("caught: install: checksum mismatch"),
+            "{shell}: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains("session still here, ErrorActionPreference=Stop"),
+            "{shell}: {stdout}"
+        );
+        assert!(!programs(profile.path()).exists(), "{shell}");
+    }
 }
