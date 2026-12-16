@@ -455,6 +455,13 @@ impl FakeHerdr {
         self.with_live_agent(Some(name), None, "w9:p9")
     }
 
+    /// Adds a live agent whose pane's directory is `cwd`.
+    pub fn with_agent_at(self, name: &str, pane_id: &str, cwd: &Path) -> Self {
+        self.push_agent(Some(name), None, pane_id, false);
+        self.state.lock().unwrap().agents.last_mut().unwrap().cwd = Some(cwd.to_path_buf());
+        self
+    }
+
     pub fn with_agent_in(self, name: &str, status: AgentStatus) -> Self {
         self.push_agent(Some(name), None, "w9:p9", false);
         self.state.lock().unwrap().agents.last_mut().unwrap().status = status;
