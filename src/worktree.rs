@@ -136,6 +136,9 @@ const CLONE_MARKER: &str = "loopherd.checkout";
 /// copies, then runs each git call of `checkout` in it. Removes the clone if
 /// one fails.
 fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
+    if let Some(why) = other_origin(repo, path)? {
+        bail!("{} is {why}", path.display());
+    }
     let url = origin_url(repo)?;
     let marker = format!("{CLONE_MARKER}={}", dunce::canonicalize(repo)?.display());
     let path_str = path.to_str().context("worktree path is not UTF-8")?;
@@ -361,17 +364,132 @@ fn clone_git(clone: &Path, args: &[&str]) -> Result<String> {
 /// its own `.git`, marked for `repo`, whose origin is `repo`'s. Its config is
 /// read as data, never by git working in the clone.
 pub(crate) fn is_clone(repo: &Path, path: &Path) -> Result<bool> {
+    match marked_clone_origin(repo, path)? {
+        Some(origin) => Ok(same_origin(&origin, &origin_url(repo)?)),
+        None => Ok(false),
+    }
+}
+
+/// Why `path` holds a clone made for `repo` whose origin isn't `repo`'s.
+fn other_origin(repo: &Path, path: &Path) -> Result<Option<String>> {
+    let Some(theirs) = marked_clone_origin(repo, path)? else {
+        return Ok(None);
+    };
+    let ours = origin_url(repo)?;
+    if same_origin(&theirs, &ours) {
+        return Ok(None);
+    }
+    let of = match theirs.as_str() {
+        "" => "a clone with no origin".to_string(),
+        theirs => format!("a clone of {theirs}"),
+    };
+    Ok(Some(format!(
+        "{of}, not of origin {ours}; once its work is pushed, delete it by hand"
+    )))
+}
+
+/// The origin URL of the clone at `path`, when [`make_clone`] made it for `repo`.
+fn marked_clone_origin(repo: &Path, path: &Path) -> Result<Option<String>> {
     let is_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
     let config = path.join(".git/config");
     if !is_dir(path) || !is_dir(&path.join(".git")) || !config.is_file() {
-        return Ok(false);
+        return Ok(None);
     }
     let marked = config_values(&config, &["--get", CLONE_MARKER])?;
     if marked.trim().is_empty() || !same_dir(Path::new(marked.trim()), repo) {
-        return Ok(false);
+        return Ok(None);
     }
     let origin = config_values(&config, &["--get", "remote.origin.url"])?;
-    Ok(origin.trim() == origin_url(repo)?)
+    Ok(Some(origin.trim().to_string()))
+}
+
+/// Whether two origin URLs name one repo. A remote's scheme, user, default
+/// port, the host's case and a `.git` suffix don't count; local paths, with or
+/// without `file://`, compare as the directories they resolve to.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (remote_key(a), remote_key(b)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => same_dir(&local_origin(a), &local_origin(b)),
+        _ => false,
+    }
+}
+
+/// `host[:port]/path` for a remote URL, `None` for a local path.
+fn remote_key(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    let url = url
+        .strip_suffix(".git")
+        .unwrap_or(url)
+        .trim_end_matches('/');
+    let (authority, path, default_port) = match url.split_once("://") {
+        Some(("file", _)) => return None,
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+            (authority, path, default_port(scheme))
+        }
+        None => {
+            // scp-like `[user@]host:path`; the `:` after a bracketed IPv6 host.
+            let colon = url
+                .find("]:")
+                .map_or_else(|| url.find(':'), |i| Some(i + 1))?;
+            let host = &url[..colon];
+            // A one-letter "host" is a Windows drive.
+            if host.len() < 2 || host.contains(['/', '\\']) {
+                return None;
+            }
+            (host, &url[colon + 1..], None)
+        }
+    };
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = match host_port.strip_prefix('[') {
+        Some(rest) => {
+            let (host, after) = rest.split_once(']')?;
+            (host, after.strip_prefix(':'))
+        }
+        None => match host_port.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (host_port, None),
+        },
+    };
+    let port = port
+        .filter(|p| !p.is_empty() && Some(*p) != default_port)
+        .map(|p| format!(":{p}"))
+        .unwrap_or_default();
+    let path = path.trim_start_matches('/');
+    Some(format!("{}{port}/{path}", host.to_lowercase()))
+}
+
+fn default_port(scheme: &str) -> Option<&'static str> {
+    match scheme {
+        "ssh" | "git+ssh" | "ssh+git" => Some("22"),
+        "https" => Some("443"),
+        "http" => Some("80"),
+        "git" => Some("9418"),
+        _ => None,
+    }
+}
+
+/// A local origin's directory: `file://[localhost]` and a trailing `/` or
+/// `/.git` dropped.
+fn local_origin(url: &str) -> PathBuf {
+    let url = url.trim();
+    let path = match url.strip_prefix("file://") {
+        Some(rest) => {
+            let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+            // `file:///C:/r` names `C:/r`.
+            match rest.as_bytes() {
+                [b'/', _, b':', ..] => &rest[1..],
+                _ => rest,
+            }
+        }
+        None => url,
+    };
+    let path = path.trim_end_matches(['/', '\\']);
+    let path = path
+        .strip_suffix(".git")
+        .filter(|p| p.ends_with(['/', '\\']))
+        .map_or(path, |p| p.trim_end_matches(['/', '\\']));
+    PathBuf::from(path)
 }
 
 /// The branch a clone's HEAD names, read from the file, or `None` when detached.
@@ -402,7 +520,10 @@ pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
             return Ok(Removal::Kept(format!("{op} in progress")));
         }
         if let Some(reason) = clone.unclean()? {
-            return Ok(Removal::Kept(reason));
+            return Ok(Removal::Kept(with_submodule_hint(
+                reason,
+                "delete it by hand",
+            )));
         }
         if let Some(reason) = clone.unmerged(repo)? {
             return Ok(Removal::Kept(reason));
@@ -414,6 +535,9 @@ pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
         };
     }
     let path_str = path.to_str().context("worktree path is not UTF-8")?;
+    if let Some(why) = other_origin(repo, path)? {
+        return Ok(Removal::Kept(why));
+    }
     if !is_linked_worktree(repo, path)? {
         let reason = format!("not a clone or linked worktree of {}", repo.display());
         return Ok(Removal::Kept(reason));
@@ -422,7 +546,8 @@ pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
         return Ok(Removal::Kept(format!("{op} in progress")));
     }
     if let Some(reason) = unclean(repo, path)? {
-        return Ok(Removal::Kept(reason));
+        let hint = "run git worktree remove --force on it";
+        return Ok(Removal::Kept(with_submodule_hint(reason, hint)));
     }
     let head = git_at(repo, path, &["rev-parse", "HEAD"])?
         .trim()
@@ -438,6 +563,14 @@ pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
         delete_branch(repo, branch, &head)?;
     }
     Ok(Removal::Removed)
+}
+
+/// `reason`, and when it's a held submodule, how the human removes the tree.
+fn with_submodule_hint(reason: String, how: &str) -> String {
+    match reason == HOLDS_SUBMODULE {
+        true => format!("{reason}; once its work is pushed, {how}"),
+        false => reason,
+    }
 }
 
 /// What [`remove_if_gone`] did with a worktree whose directory is missing.
@@ -3178,8 +3311,91 @@ mod tests {
 
         assert_eq!(find_worktree(&repo, "feat/new").unwrap(), None);
         let removal = remove_if_merged(&repo, &wt).unwrap();
-        assert!(matches!(removal, Removal::Kept(_)), "{removal:?}");
+        assert!(
+            matches!(&removal, Removal::Kept(why) if why.contains("/somewhere/else.git")),
+            "{removal:?}"
+        );
+        let err = ensure_worktree(&repo, "feat/new", None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("a clone of /somewhere/else.git"),
+            "{err:#}"
+        );
         assert!(wt.join(".git").is_dir());
+    }
+
+    #[test]
+    fn a_clone_stays_its_members_after_origins_url_changes_form() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/new", None).unwrap();
+        let origin = root.path().join("origin.git");
+        let origin = origin.to_str().unwrap();
+
+        let dotted = format!("{}/../../origin.git", repo.display());
+        for url in [format!("file://{origin}"), format!("{origin}/"), dotted] {
+            git_in(&repo, &["remote", "set-url", "origin", &url]);
+
+            assert_eq!(
+                ensure_worktree(&repo, "feat/new", None).unwrap(),
+                wt,
+                "{url}"
+            );
+        }
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+    }
+
+    #[test]
+    fn origin_urls_of_one_repo_in_different_forms_are_the_same_origin() {
+        let forms = [
+            "https://github.com/owner/repo.git",
+            "https://github.com/owner/repo",
+            "https://user@GitHub.com/owner/repo/",
+            "git@github.com:owner/repo.git",
+            "github.com:owner/repo",
+            "ssh://git@github.com/owner/repo.git",
+            "ssh://git@github.com:22/owner/repo",
+        ];
+        for a in forms {
+            for b in forms {
+                assert!(same_origin(a, b), "{a} vs {b}");
+            }
+        }
+        for other in [
+            "https://github.com/owner/other.git",
+            "https://gitlab.com/owner/repo.git",
+            "git@github.com:someone/repo.git",
+        ] {
+            assert!(!same_origin(forms[0], other), "{other}");
+        }
+        assert!(same_origin("ssh://[fe80::1]:22/a", "git@[fe80::1]:a.git"));
+        assert!(!same_origin("ssh://[fe80::1]/a", "ssh://[fe80::2]/a"));
+        assert!(!same_origin("ssh://host:2222/a", "ssh://host/a"));
+        assert!(same_origin("/srv/origin.git", "file:///srv/origin.git/"));
+        assert!(same_origin("/srv/repo/.git", "file://localhost/srv/repo"));
+        assert!(!same_origin("/srv/origin.git", "/srv/origin"));
+        assert!(!same_origin("/srv/origin.git", "/srv/other.git"));
+        assert!(!same_origin("/srv/origin", "git@srv:origin"));
+    }
+
+    #[test]
+    fn a_clone_holding_a_gitlink_is_kept_saying_how_to_remove_it() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        let sub = wt.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        git_in(&sub, &["init", "--quiet"]);
+        commit(&sub, "nested");
+        git_in(&wt, &["add", "sub"]);
+
+        let removal = remove_if_merged(&repo, &wt).unwrap();
+
+        assert!(
+            matches!(&removal, Removal::Kept(why)
+                if why.contains("submodule") && why.contains("delete it by hand")),
+            "{removal:?}"
+        );
+        assert!(wt.exists());
     }
 
     #[test]
@@ -3676,7 +3892,8 @@ mod tests {
 
         assert!(!ran.exists());
         assert!(
-            matches!(&removal, Removal::Kept(why) if why.contains("submodule")),
+            matches!(&removal, Removal::Kept(why)
+                if why.contains("submodule") && why.contains("git worktree remove --force")),
             "{removal:?}"
         );
         assert!(wt.exists());
