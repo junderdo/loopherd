@@ -3285,6 +3285,13 @@ fn doctor_install(
         git_bash: Some(shell::git_bash()),
         #[cfg(unix)]
         git_bash: None,
+        herdr_lookalikes: doctor::herdr_lookalikes(
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .as_deref(),
+            cfg!(windows),
+        ),
         in_broker_of: std::env::var(broker::BROKER_ENV).ok(),
         broker_move_grace: Duration::from_secs(3),
         latest_release: std::env::var_os(update::DOCTOR_OFFLINE).is_none().then(
