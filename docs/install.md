@@ -108,8 +108,9 @@ across `/clear` and resume, and deny a lead the commands its switches leave
 to you. `install-hook` backs up `settings.json` before changing it.
 
 The guide a shepherd or lead follows is the loopherd skill: `loopherd
---skill` prints it (`--section lead` prints one section), and `install-hook`
-installs it for Claude: the file in `~/.agents/skills/loopherd/`, and
+--skill` prints its router, and `--section shepherd`, `--section lead` or
+`--section groom` prints a role's core. `install-hook` installs the router
+for Claude as SKILL.md, the cores staying in the binary: the file in `~/.agents/skills/loopherd/`, and
 `~/.claude/skills/loopherd` a relative symlink to it, as the `skills` CLI
 lays out a skill. Beside SKILL.md it writes `references/`: these user docs
 (the tour, setup, install, glossary, an annotated herd file and a runbook

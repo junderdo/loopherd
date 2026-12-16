@@ -1,5 +1,5 @@
-//! The loopherd skill: the shepherd's and lead's guide, printed by
-//! `loopherd --skill` and installed by `install-hook` as a Claude skill.
+//! The loopherd skill: a router, printed by `loopherd --skill` and installed by
+//! `install-hook` as a Claude skill, and each role's core, read by `--section`.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -17,6 +17,18 @@ pub fn section(name: &str) -> Option<&'static str> {
         .position(|&(_, title)| title.eq_ignore_ascii_case(name))?;
     let end = starts.get(i + 1).map_or(SKILL.len(), |&(at, _)| at);
     Some(&SKILL[starts[i].0..end])
+}
+
+const CORES: [&str; 3] = ["shepherd", "lead", "groom"];
+
+/// The skill up to its first role core: what plain `--skill` prints and
+/// `install-hook` installs as SKILL.md. The cores are read with `section`.
+pub fn router() -> &'static str {
+    let end = section_starts()
+        .into_iter()
+        .find(|(_, title)| CORES.iter().any(|core| title.eq_ignore_ascii_case(core)))
+        .map_or(SKILL.len(), |(at, _)| at);
+    &SKILL[..end]
 }
 
 /// Each section's name, lowercased, as `section` takes it.
@@ -444,7 +456,7 @@ pub fn path(skills_dir: &Path) -> PathBuf {
 /// Writes the skill and its references, overwriting what's there and
 /// deleting retired references. Returns whether anything changed.
 fn write(skills_dir: &Path) -> Result<bool> {
-    let skill = write_file(&path(skills_dir), SKILL)?;
+    let skill = write_file(&path(skills_dir), router())?;
     let references = write_references(&references_dir(skills_dir))?;
     Ok(skill || references)
 }
@@ -588,10 +600,77 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn has_shepherd_and_lead_sections() {
+    fn has_a_core_section_for_each_role() {
         let headings: Vec<&str> = SKILL.lines().filter(|l| l.starts_with("## ")).collect();
-        assert!(headings.contains(&"## Shepherd"), "{headings:?}");
-        assert!(headings.contains(&"## Lead"), "{headings:?}");
+        for core in ["## Shepherd", "## Lead", "## Groom"] {
+            assert!(headings.contains(&core), "{headings:?}");
+        }
+    }
+
+    #[test]
+    fn the_router_opens_the_skill_and_names_each_core_and_how_to_read_it() {
+        let router = router();
+        assert!(SKILL.starts_with(router));
+        assert!(router.starts_with("---\nname: loopherd\n"), "{router}");
+        for role in CORES {
+            let command = format!("`loopherd --skill --section {role}`");
+            assert!(router.contains(&command), "the router misses {command}");
+            let heading = format!("\n## {}", capitalized(role));
+            assert!(!router.contains(&heading), "the router holds {heading}");
+        }
+    }
+
+    fn capitalized(word: &str) -> String {
+        word[..1].to_uppercase() + &word[1..]
+    }
+
+    #[test]
+    fn the_router_and_groom_core_fit_their_budgets() {
+        let budgets = [
+            ("router", router(), 3 * 1024),
+            ("groom", super::section("groom").unwrap(), 4 * 1024),
+        ];
+        for (name, text, budget) in budgets {
+            assert!(
+                text.len() <= budget,
+                "{name} is {} bytes, over its {budget}",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn the_lead_core_leans_on_no_shepherd_section_but_the_handoff_outline() {
+        let lead = super::section("lead").unwrap();
+        for leaning in [
+            "Shepherd section",
+            "see Handoffs",
+            "as Handoffs allows",
+            "see Triage",
+            "see After merge",
+        ] {
+            assert!(!lead.contains(leaning), "the lead core says {leaning:?}");
+        }
+        let lead = lead.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            lead.contains("the outline under Handoffs (`## State`, `## Next steps`, `## Gotchas`)"),
+            "{lead}"
+        );
+        for line in [
+            "the `reviewer` agent type, else `loopherd-reviewer`",
+            "no loopherd or mutating herdr commands",
+            "`review-<round>-<axis>.md`",
+            "hunt for safety gaps",
+            "wait for its `finished` line, then `loopherd restart <name>`",
+            "never `loopherd spawn … --prompt-file`",
+            "severity (blocking, minor or nit), failure scenario and file:line",
+            "`<member> failed rate_limit`",
+            "`<herd> failing source",
+            "`<herd> recovered <what>`",
+            "`<herd> lead saturated waiting on lead: <n>, oldest <m>m`",
+        ] {
+            assert!(lead.contains(line), "the lead core misses {line:?}");
+        }
     }
 
     #[test]
@@ -665,7 +744,7 @@ pub(crate) mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         for step in [
-            "**Task life, in brief**",
+            "**Task life:**",
             "`loopherd feed <herd> --dry-run`",
             "read-only reviewer subagent",
             "`gh pr view <n> --json state`",
@@ -948,12 +1027,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn install_writes_the_skill_byte_equal_and_reruns_change_nothing() {
+    fn install_writes_the_router_byte_equal_and_reruns_change_nothing() {
         let dir = tempfile::tempdir().unwrap();
         assert!(write(dir.path()).unwrap());
-        assert_eq!(fs::read(path(dir.path())).unwrap(), SKILL.as_bytes());
+        assert_eq!(fs::read(path(dir.path())).unwrap(), router().as_bytes());
         assert!(!write(dir.path()).unwrap());
-        assert_eq!(fs::read(path(dir.path())).unwrap(), SKILL.as_bytes());
+        assert_eq!(fs::read(path(dir.path())).unwrap(), router().as_bytes());
     }
 
     #[test]
@@ -962,7 +1041,7 @@ pub(crate) mod tests {
         fs::create_dir_all(dir.path().join("loopherd")).unwrap();
         fs::write(path(dir.path()), "old").unwrap();
         assert!(write(dir.path()).unwrap());
-        assert_eq!(fs::read(path(dir.path())).unwrap(), SKILL.as_bytes());
+        assert_eq!(fs::read(path(dir.path())).unwrap(), router().as_bytes());
     }
 
     #[test]
@@ -976,7 +1055,7 @@ pub(crate) mod tests {
         assert!(write(dir.path()).unwrap());
 
         assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
-        assert_eq!(fs::read(path(dir.path())).unwrap(), SKILL.as_bytes());
+        assert_eq!(fs::read(path(dir.path())).unwrap(), router().as_bytes());
         assert!(!fs::symlink_metadata(path(dir.path())).unwrap().is_symlink());
     }
 
@@ -1674,7 +1753,7 @@ mod windows_tests {
 
         assert!(outcome.link);
         assert!(is_junction(&at));
-        assert_eq!(fs::read_to_string(at.join("SKILL.md")).unwrap(), SKILL);
+        assert_eq!(fs::read_to_string(at.join("SKILL.md")).unwrap(), router());
         assert_eq!(
             link_state(
                 &dir.path().join(".agents/skills"),
@@ -1694,7 +1773,7 @@ mod windows_tests {
         install(&linked(dir.path())).unwrap();
 
         let at = dir.path().join(".claude/skills/loopherd");
-        assert_eq!(fs::read_to_string(at.join("SKILL.md")).unwrap(), SKILL);
+        assert_eq!(fs::read_to_string(at.join("SKILL.md")).unwrap(), router());
         assert_eq!(
             link_state(
                 &dir.path().join(".agents/skills"),
@@ -1725,7 +1804,7 @@ mod windows_tests {
         install(&linked(dir.path())).unwrap();
 
         assert!(is_junction(&at));
-        assert_eq!(fs::read_to_string(at.join("SKILL.md")).unwrap(), SKILL);
+        assert_eq!(fs::read_to_string(at.join("SKILL.md")).unwrap(), router());
         let leftovers: Vec<_> = fs::read_dir(dir.path().join(".claude/skills"))
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -1790,7 +1869,7 @@ mod lock_tests {
         });
         assert_eq!(
             fs::read_to_string(dir.path().join(".claude/skills/loopherd/SKILL.md")).unwrap(),
-            SKILL
+            router()
         );
     }
 
