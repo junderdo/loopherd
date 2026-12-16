@@ -364,6 +364,7 @@ pub mod conformance {
         let err = log.append("alpha", "w2", json!("other")).unwrap_err();
         assert_eq!(err, LogError::WriteIdReused("w2".into()));
         assert_eq!(log.snapshot("alpha").unwrap().cursor, 3);
+        assert_eq!(log.append("beta", "w1", json!("b")), Ok(Appended::New(1)));
     }
 
     pub fn racing_retries_of_one_write_apply_once(make: Make) {
@@ -484,6 +485,13 @@ pub mod conformance {
         assert_eq!(log.snapshot("alpha").unwrap(), before);
         log.compact("alpha", 3).unwrap();
         assert_eq!(log.snapshot("alpha").unwrap(), before);
+        assert_eq!(
+            log.read_after("alpha", 2),
+            Err(LogError::CursorCompacted {
+                cursor: 2,
+                compacted: 3
+            })
+        );
         assert_eq!(append(&*log, "alpha", "w4", json!(4)), 4);
         let follow = log.read_after("alpha", before.cursor).unwrap();
         assert_eq!(seqs(&follow), [4]);
