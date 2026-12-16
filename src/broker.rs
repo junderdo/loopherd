@@ -3490,8 +3490,33 @@ fn marks_starts(lock: &Path) -> bool {
 /// read racing a rewrite can mix the old and new bytes of a line or stop
 /// partway through the new record, alike for as long as the writer stalls.
 fn read_record(lock: &Path) -> Option<String> {
-    read_until_settled(|| std::fs::read_to_string(lock).ok())
+    read_until_settled(|| read_at_once(lock))
 }
+
+/// Reads the record in one `read` where it fits: `read_to_string` reads a file
+/// it saw empty in small pieces, and a clear landing between them cut the record.
+fn read_at_once(lock: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(lock).ok()?;
+    let mut bytes = vec![0; RECORD_READ_SIZE];
+    let mut len = 0;
+    loop {
+        match file.read(&mut bytes[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+        if len == bytes.len() {
+            bytes.resize(len * 2, 0);
+        }
+    }
+    bytes.truncate(len);
+    String::from_utf8(bytes).ok()
+}
+
+/// Far past any record, so a whole one comes from a single `read`.
+const RECORD_READ_SIZE: usize = 64 * 1024;
 
 /// Reads until two reads agree on whole lines. Past [`RECORD_SETTLES_WITHIN`]
 /// two agreeing back-to-back reads suffice, whole or not, with a millisecond
@@ -8372,6 +8397,33 @@ mod tests {
             *tried.lock().unwrap(),
             vec![(installed.clone(), "lead-h".to_string(), true)]
         );
+    }
+
+    #[test]
+    fn a_read_racing_a_broker_writing_its_first_record_and_clearing_it_sees_all_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("lead-h.lock");
+        let record = "300\nmarks\nversion 0.2.10 (981c45fc)\nbinary /usr/local/bin/loopherd\nfile 2080 123456\n";
+        std::fs::write(&lock, "").unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let broker = std::thread::spawn({
+            let (stop, lock) = (stop.clone(), lock.clone());
+            move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::fs::write(&lock, record).unwrap();
+                    std::fs::write(&lock, "").unwrap();
+                }
+            }
+        });
+
+        let fragments: Vec<String> = (0..100_000)
+            .filter_map(|_| read_at_once(&lock))
+            .filter(|text| !text.is_empty() && text != record)
+            .collect();
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        broker.join().unwrap();
+        assert_eq!(fragments, Vec::<String>::new());
     }
 
     #[test]
