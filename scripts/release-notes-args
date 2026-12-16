@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Prints the gh release create flags for a tag's notes, one per line, read from the current directory.
+set -euo pipefail
+
+tag=${1:?usage: release-notes-args <tag>}
+notes="docs/release-notes/$tag.md"
+
+if [ -f "$notes" ]; then
+  printf '%s\n' --notes-file "$notes" --generate-notes
+else
+  printf '%s\n' --generate-notes
+fi
