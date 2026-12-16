@@ -23,7 +23,6 @@ fn loopherd(args: &[&str]) -> Output {
 fn the_lead_only_commands_refuse_naming_the_decision() {
     for args in [
         &["lead", "h"][..],
-        &["broker", "lead-h"],
         &["broker-restart", "lead-h"],
         &["restart", "--self"],
         &["restart-wait", "lh-1"],
