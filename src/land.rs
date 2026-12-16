@@ -211,6 +211,11 @@ pub fn land(
             Retried::GaveUp(e) => return wake(herd, format!("no broker took its gate: {e:#}")),
         },
     };
+    match still_ready(pr, sha, github) {
+        Ok(()) => {}
+        Err(Waited::Stopped) => return Ending::Stopped,
+        Err(Waited::Woken(why)) => return wake(herd, why),
+    }
     if herd.retired() {
         return Ending::Stopped;
     }
@@ -237,6 +242,18 @@ pub fn land(
 enum Waited {
     Stopped,
     Woken(String),
+}
+
+/// One re-read after the gate: a check that failed or went pending while it ran blocks the merge.
+fn still_ready(pr: u64, sha: &str, github: &dyn Github) -> Result<(), Waited> {
+    match read(pr, sha, github) {
+        Err(e) => Err(Waited::Woken(format!("GitHub can't be read: {e:#}"))),
+        Ok(Read::Ready(_)) => Ok(()),
+        Ok(Read::Pending) => Err(Waited::Woken(
+            "its checks went pending again while its gate ran".into(),
+        )),
+        Ok(Read::Over(waited)) => Err(waited),
+    }
 }
 
 /// The PR's view once every check on `sha` passed and no workflow run on it is unfinished.
@@ -789,6 +806,21 @@ mod tests {
         assert_eq!(ending, Ending::Woke(text.into()));
         assert_eq!(herd.woken, [text]);
         assert_eq!(herd.gated, Vec::<(String, String)>::new());
+        assert_eq!(github.merges(), Vec::<(u64, String)>::new());
+    }
+
+    #[test]
+    fn a_check_that_fails_while_the_gate_runs_wakes_the_lead_and_merges_nothing() {
+        let github =
+            FakeGithub::answering(vec![green(), windows(CheckState::Failed("failure".into()))]);
+        let mut herd = FakeHerd::merging();
+
+        let ending = run(&github, &mut herd);
+
+        let text =
+            "PR 12 at 0123456789ab: checks failed: check (windows-2025) (failure); not merged";
+        assert_eq!(ending, Ending::Woke(text.into()));
+        assert_eq!(herd.gated.len(), 1, "the gate ran before the re-read");
         assert_eq!(github.merges(), Vec::<(u64, String)>::new());
     }
 
