@@ -2381,6 +2381,14 @@ pub fn this_machine(paths: &Paths) -> crate::credentials::Machine<'_> {
     }
 }
 
+/// The loopherd commands a lead runs routinely, allowed in its settings so auto mode
+/// doesn't deny them (D274). `watch` is allowed beside them as an excluded command.
+/// tool-hook's denies (D17) still outrank these for the human's forms.
+pub(crate) const LEAD_ROUTINE_COMMANDS: [&str; 16] = [
+    "herds", "feed", "add", "tell", "report", "reports", "status", "read", "retire", "revive",
+    "restart", "release", "gate", "handoff", "herd get", "--skill",
+];
+
 fn settings_on(
     paths: &Paths,
     name: &str,
@@ -2484,6 +2492,12 @@ fn settings_on(
     sandbox["excludedCommands"] = json!(excluded);
     let mut allow = vec!["WebFetch(domain:*)".to_string()];
     allow.extend(excluded.iter().map(|command| format!("Bash({command})")));
+    allow.extend(LEAD_ROUTINE_COMMANDS.iter().flat_map(|command| {
+        [
+            format!("Bash(loopherd {command})"),
+            format!("Bash(loopherd {command} *)"),
+        ]
+    }));
     if herd::merge_guard(paths, herd)? == Some(MergeGuard::Credentials) {
         if switches.install {
             return Err(credentials_refusal(
