@@ -297,6 +297,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D288](decisions/D288.md) | A worker clone is its member's when its origin names the same repo in any URL form; a marked clone of another origin is reported, not passed over; a clone or worktree stuck on a submodule says to remove it by hand once pushed (LH-1048). |
 | [D289](decisions/D289.md) | A kept lead record that can't be read never wedges a launch (LH-1051): `lead` and a relaunch overwrite it and owe a broker restart; `revive` treats it as no record, adopting the ledger only under `--name`; doctor says an owed restart failed or never began. |
 | [D290](decisions/D290.md) | Refines D237 and D267. A clone's ref is held elsewhere when a main-checkout ref or an origin branch or tag contains its commit (origin asked only when needed); a clone is removed once each ref is held elsewhere or merged, so a pushed unmerged branch no longer keeps it; a kept clone says "neither the main checkout nor origin holds"; `release --drop-branch` refuses a clone with another ref neither held elsewhere nor in the base, and counts only the member's heads as dropped (LH-1047). |
+| [D291](decisions/D291.md) | Refines D264 and D287. A reused lead clone is moved to the base's head through the borrowed git dir, keeping its untracked files; moving any clone refuses an ignored file where the base tracks one, as it does an untracked one (LH-1054). |
 
 ## Emerging model
 
