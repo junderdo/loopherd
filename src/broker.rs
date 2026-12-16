@@ -1954,12 +1954,26 @@ impl Dir {
     /// or `None` while it can't be opened yet.
     fn read_request(&self, name: &str) -> Result<Option<Op>> {
         use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+        use windows_sys::Win32::Foundation::{
+            ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION,
+        };
         use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_READ_DATA};
         let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
-        // Opened as any entry, so a failed open says nothing of what it is: a scanner
-        // holding it, or a delete still pending, leaves it for a later round.
-        let Ok(file) = windows_dir::open_at(&self.0, name, access, FILE_OPEN, 0) else {
-            return Ok(None);
+        // Opened as any entry, so only what it is refuses it as not a plain file.
+        let file = match windows_dir::open_at(&self.0, name, access, FILE_OPEN, 0) {
+            Ok(file) => file,
+            Err(e)
+                if [
+                    ERROR_SHARING_VIOLATION,
+                    ERROR_DELETE_PENDING,
+                    ERROR_FILE_NOT_FOUND,
+                ]
+                .map(|code| Some(code as i32))
+                .contains(&e.raw_os_error()) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => bail!("not a request: it can't be opened: {e}"),
         };
         let meta = file.metadata().context("not a request")?;
         // A hard link would hand the broker a file the lead can't read itself.
@@ -2014,10 +2028,11 @@ mod windows_dir {
         DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
         FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FULL_DIR_INFO, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
         FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
-        FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
+        FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, ReOpenFile, SYNCHRONIZE,
         SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -2071,6 +2086,10 @@ mod windows_dir {
                 0,
             )
         };
+        // Mapped apart, as RtlNtStatusToDosError makes it ERROR_ACCESS_DENIED.
+        if status == STATUS_DELETE_PENDING {
+            return Err(io::Error::from_raw_os_error(ERROR_DELETE_PENDING as i32));
+        }
         if status < 0 {
             // SAFETY: takes no pointers.
             let code = unsafe { RtlNtStatusToDosError(status) };
@@ -10206,6 +10225,16 @@ mod windows_tests {
             matches!(once_let_go, Ok(Some(Op::Tell { .. }))),
             "{once_let_go:?}"
         );
+    }
+
+    #[test]
+    fn a_request_gone_before_it_is_read_is_left_unrefused() {
+        let (_root, requests, path) = one_request();
+        std::fs::remove_file(&path).unwrap();
+
+        let gone = requests.read_request("0-001.json");
+
+        assert!(matches!(gone, Ok(None)), "{gone:?}");
     }
 
     #[test]
