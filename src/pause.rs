@@ -344,7 +344,7 @@ pub fn resume(
         Ok(match lead {
             Some(lead) => {
                 let name = &lead.name;
-                let forgot = crate::watch::forget_claimable(mailboxes, name);
+                let forgot = crate::watch::forget_claimable(mailboxes, &entries, herd);
                 let step = match watch_locks.running(name) {
                     Ok(true) => {
                         format!("resumed {herd}; {name}'s watch sees claimable tasks within 60s")
@@ -377,7 +377,15 @@ pub fn resume(
             None if herd::require(paths, herd).is_err() => {
                 format!("resumed {herd}; it has no herd file, so nothing feeds it")
             }
-            None => format!("resumed {herd}; run `loopherd feed {herd}` to spawn workers"),
+            None => {
+                let step = format!("resumed {herd}; run `loopherd feed {herd}` to spawn workers");
+                match crate::watch::forget_claimable(mailboxes, &entries, herd) {
+                    Ok(()) => step,
+                    Err(e) => format!(
+                        "{step}; warning: the shepherd's watch won't announce tasks it announced before the pause: {e:#}"
+                    ),
+                }
+            }
         })
     }))
 }
