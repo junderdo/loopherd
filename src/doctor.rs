@@ -1624,7 +1624,7 @@ fn pause_checks(paths: &Paths, paused: &dyn Paused, only: Option<&str>) -> Vec<C
 /// A failure each for `name`'s mailbox being unreadable, its flat file
 /// being unreadable, and its lines that don't parse. A fix names a file
 /// under `local_dir`, the mailboxes' directory on this machine.
-fn mailbox_checks(mailboxes: &Mailboxes, local_dir: &Path, name: &str) -> Vec<Check> {
+fn mailbox_checks(mailboxes: &dyn Mailboxes, local_dir: &Path, name: &str) -> Vec<Check> {
     let check = format!("mailbox {name}");
     let skipped = match mailboxes.history(name) {
         Ok((_, skipped)) => skipped,
@@ -1652,7 +1652,7 @@ fn mailbox_checks(mailboxes: &Mailboxes, local_dir: &Path, name: &str) -> Vec<Ch
 }
 
 /// The context window `name`'s last stop was measured against, and its source.
-fn window_check(mailboxes: &Mailboxes, name: &str) -> Option<Check> {
+fn window_check(mailboxes: &dyn Mailboxes, name: &str) -> Option<Check> {
     let (entries, _) = mailboxes.history(name).ok()?;
     let window = entries.iter().rev().find_map(|e| match &e.body {
         crate::report::Body::Stop(stop) => Some(stop.window.as_ref()),
@@ -2244,6 +2244,7 @@ mod tests {
     use crate::herdr::Plugin;
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
     use crate::ledger::{AgentRecord, FileLedger, Ledger};
+    use crate::report::FileMailboxes;
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
 
@@ -6215,16 +6216,16 @@ mod tests {
             tokens: 500_000,
             from: WindowFrom::ModelConfig("claude-mystery-9".into()),
         };
-        Mailboxes::at(&reports)
+        FileMailboxes::at(&reports)
             .append("a", &stop(Some(unknown)))
             .unwrap();
-        Mailboxes::at(&reports)
+        FileMailboxes::at(&reports)
             .append("a", &stop(Some(opus.clone())))
             .unwrap();
-        Mailboxes::at(&reports)
+        FileMailboxes::at(&reports)
             .append("b", &stop(Some(own)))
             .unwrap();
-        Mailboxes::at(&reports)
+        FileMailboxes::at(&reports)
             .append("old", &stop(Some(opus)))
             .unwrap();
         let checks = m.checks(None, &herdr).unwrap();

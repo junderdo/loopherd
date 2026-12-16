@@ -44,7 +44,7 @@ pub fn stalled(
 /// `name`'s parked state at `now`, from its mailbox. `busy_at`, when
 /// a watch last saw it working or blocked, restarts the clock.
 pub fn parked(
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     name: &str,
     status: AgentStatus,
     busy_at: Option<SystemTime>,

@@ -50,7 +50,7 @@ pub trait PrHeads {
 pub fn click(
     url: &str,
     entries: &BTreeMap<String, AgentRecord>,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     herdr: &dyn Herdr,
     heads: &dyn PrHeads,
     browser: &mut dyn FnMut(&str) -> Result<()>,
@@ -76,7 +76,7 @@ pub fn click(
 fn owner(
     pr: &str,
     entries: &BTreeMap<String, AgentRecord>,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     heads: &dyn PrHeads,
 ) -> Option<String> {
     let head = heads.head_of(pr).unwrap_or_else(|e| {
@@ -140,7 +140,7 @@ fn pr_url(url: &str) -> Option<&str> {
 fn named_in_reports(
     pr: &str,
     entries: &BTreeMap<String, AgentRecord>,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
 ) -> Option<String> {
     let mut first: Option<(SystemTime, &str)> = None;
     for record in entries.values().filter(|r| !r.retired && !r.is_lead()) {
@@ -184,7 +184,7 @@ pub fn card(
     member: &str,
     pr: &str,
     entries: &BTreeMap<String, AgentRecord>,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     herdr: &dyn Herdr,
     width: usize,
 ) -> Result<String> {
@@ -287,6 +287,7 @@ mod tests {
     use super::*;
     use crate::herdr::fake::FakeHerdr;
     use crate::report::Body;
+    use crate::report::FileMailboxes;
     use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
     use std::path::PathBuf;
     use std::time::Duration;
@@ -341,7 +342,7 @@ mod tests {
 
     fn done(dir: &Path, name: &str, minutes: u64, text: &str) {
         let body = Body::Done { text: text.into() };
-        Mailboxes::at(dir)
+        FileMailboxes::at(dir)
             .append(name, &Entry::new(at(minutes), body))
             .unwrap();
     }
@@ -430,7 +431,7 @@ mod tests {
         let shown = click(
             url,
             &entries(records),
-            &Mailboxes::at(dir),
+            &FileMailboxes::at(dir),
             &herdr,
             &heads,
             &mut |url| {
@@ -923,7 +924,7 @@ mod tests {
 
     fn note(dir: &Path, name: &str, minutes: u64, text: &str) {
         let body = Body::Note { text: text.into() };
-        Mailboxes::at(dir)
+        FileMailboxes::at(dir)
             .append(name, &Entry::new(at(minutes), body))
             .unwrap();
     }
@@ -937,7 +938,9 @@ mod tests {
         done(dir.path(), "lh-1", 5, &format!("{PR} first round"));
         done(dir.path(), "lh-1", 9, "fixed the review\nsecond line");
         let start = Entry::new(at(10), Body::Start { resumed: true });
-        Mailboxes::at(dir.path()).append("lh-1", &start).unwrap();
+        FileMailboxes::at(dir.path())
+            .append("lh-1", &start)
+            .unwrap();
         let herdr = FakeHerdr::new(&[]).with_raw_agent(crate::herdr::Agent {
             name: Some("lh-1".into()),
             pane_id: "w1:p1".into(),
@@ -954,7 +957,7 @@ mod tests {
             "lh-1",
             PR,
             &entries([record("lh-1")]),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &herdr,
             80,
         )
@@ -994,7 +997,7 @@ mod tests {
             "lh-1",
             PR,
             &entries([record("lh-1")]),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &herdr,
             80,
         )
@@ -1018,7 +1021,7 @@ mod tests {
             "lh-1",
             PR,
             &entries([bare]),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &herdr,
             80,
         )
@@ -1051,7 +1054,7 @@ mod tests {
             "lh-1",
             PR,
             &entries([record("lh-1")]),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &FakeHerdr::new(&[]),
             80,
         )
@@ -1091,7 +1094,7 @@ mod tests {
             "lh-1",
             PR,
             &entries([record("lh-1")]),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &FakeHerdr::new(&[]),
             40,
         )
@@ -1112,7 +1115,7 @@ mod tests {
             "lh-1",
             PR,
             &entries([record("lh-1")]),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &FakeHerdr::new(&[]),
             30,
         )

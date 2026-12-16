@@ -50,7 +50,7 @@ pub enum Stopped {
 pub fn stop_hook(
     ledger: &mut dyn Ledger,
     procs: &dyn Procs,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     pane: &Pane,
     input: &[u8],
     now: SystemTime,
@@ -159,7 +159,7 @@ fn follow_session(
 /// `handoff` files the stop with a warning and whatever it measured. Only a member recorded in this
 /// pane's herdr is asked, never a socketless one.
 fn settle(
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     pane: &Pane,
     member: &AgentRecord,
     mut stop: Stop,
@@ -244,6 +244,7 @@ fn parse(input: &[u8]) -> Stop {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::path::PathBuf;
 
     use super::*;
@@ -391,7 +392,7 @@ mod tests {
         let filed = stop_hook(
             ledger,
             procs,
-            &Mailboxes::at(dir),
+            &FileMailboxes::at(dir),
             &pane,
             input.as_bytes(),
             at(),
@@ -839,7 +840,7 @@ mod tests {
         let stopped = stop_hook(
             ledger,
             &FakeProcs::default(),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &pane,
             input.as_bytes(),
             at(),
@@ -919,11 +920,12 @@ mod tests {
             }
             fn started(
                 &mut self,
+                mailboxes: &dyn crate::report::Mailboxes,
                 n: &str,
                 at: SystemTime,
                 resumed: bool,
             ) -> anyhow::Result<Option<String>> {
-                self.1.started(n, at, resumed)
+                self.1.started(mailboxes, n, at, resumed)
             }
         }
         let mut l = Raced(in_session(Some("stub")), in_session(Some("fresh")));
@@ -981,7 +983,7 @@ mod tests {
         let who = stop_hook(
             &mut l,
             &two_claudes(),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &pane,
             stop_from("branched").as_bytes(),
             at(),
@@ -1059,7 +1061,7 @@ mod tests {
         stop_hook(
             ledger,
             &two_claudes(),
-            &Mailboxes::at(dir),
+            &FileMailboxes::at(dir),
             &pane,
             input.as_bytes(),
             at(),
@@ -1090,7 +1092,7 @@ mod tests {
                 input.as_bytes(),
                 &crate::context::fixed_limit(100),
                 &state,
-                &Mailboxes::in_state(&state),
+                &FileMailboxes::in_state(&state),
                 &crate::handoff::FileHandoffs::new(&state),
                 &state,
                 &|_| Ok(()),
@@ -1156,7 +1158,7 @@ mod tests {
                 input.as_bytes(),
                 &crate::context::fixed_limit(100),
                 &state,
-                &Mailboxes::in_state(&state),
+                &FileMailboxes::in_state(&state),
                 &crate::handoff::FileHandoffs::new(&state),
                 &state,
                 &|_| Ok(()),
@@ -1248,7 +1250,7 @@ mod tests {
         let stopped = stop_hook(
             &mut l,
             &FakeProcs::default(),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             &pane,
             b"{}",
             at(),

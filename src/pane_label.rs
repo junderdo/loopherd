@@ -17,7 +17,12 @@ use crate::report::{Held, Mailboxes};
 
 /// Labels `pane` with `waiting`: the asker and the question's first line,
 /// redacted as a notification is, or the member that went blocked.
-pub fn set(herdr: &dyn Herdr, mailboxes: &Mailboxes, pane: &str, waiting: &Waiting) -> Result<()> {
+pub fn set(
+    herdr: &dyn Herdr,
+    mailboxes: &dyn Mailboxes,
+    pane: &str,
+    waiting: &Waiting,
+) -> Result<()> {
     let label = match waiting.kind {
         Kind::Question => format!(
             "{} asks: {}",
@@ -35,7 +40,7 @@ pub fn set(herdr: &dyn Herdr, mailboxes: &Mailboxes, pane: &str, waiting: &Waiti
 /// Labels `pane` with `label` until the human next prompts there.
 pub fn label_until_prompted(
     herdr: &dyn Herdr,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     pane: &str,
     label: &str,
 ) -> Result<()> {
@@ -49,7 +54,7 @@ pub fn label_until_prompted(
 pub fn lead_asked(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     pane: &str,
     reporter: &str,
     question: &str,
@@ -75,7 +80,12 @@ pub fn lead_asked(
 /// Claude hands each finished background task or subagent report to the
 /// model as a prompt of its own, the shepherd's watch among them; that keeps
 /// the label, and a prompt with any other text clears it.
-pub fn prompted(herdr: &dyn Herdr, mailboxes: &Mailboxes, pane: &str, input: &[u8]) -> Result<()> {
+pub fn prompted(
+    herdr: &dyn Herdr,
+    mailboxes: &dyn Mailboxes,
+    pane: &str,
+    input: &[u8],
+) -> Result<()> {
     let input: Option<serde_json::Value> = serde_json::from_slice(input).ok();
     let prompt = input.as_ref().and_then(|i| i["prompt"].as_str());
     if prompt.is_some_and(is_background_event) {
@@ -263,7 +273,7 @@ fn after_closing_line<'a>(text: &'a str, close: &str) -> Option<&'a str> {
 /// session afresh or resumes one; a compaction or fork carries the wait on.
 pub fn session_started(
     herdr: &dyn Herdr,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     pane: &str,
     input: &[u8],
 ) -> Result<()> {
@@ -275,7 +285,7 @@ pub fn session_started(
 }
 
 /// Clears the label loopherd left on `pane`, if any.
-pub fn clear(herdr: &dyn Herdr, mailboxes: &Mailboxes, pane: &str) -> Result<()> {
+pub fn clear(herdr: &dyn Herdr, mailboxes: &dyn Mailboxes, pane: &str) -> Result<()> {
     let marks = mailboxes.marks();
     if !marks.exists("", &kind(pane)) {
         return Ok(());
@@ -301,12 +311,13 @@ fn kind(pane: &str) -> String {
 /// lock the lead holds forever.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn hold(mailboxes: &Mailboxes, pane: &str) -> Result<Held> {
+fn hold(mailboxes: &dyn Mailboxes, pane: &str) -> Result<Held> {
     mailboxes.marks().hold("", &kind(pane), LOCK_TIMEOUT)
 }
 
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
+    use crate::report::FileMailboxes;
     use std::fs;
     use std::os::unix::fs::OpenOptionsExt;
     use std::time::Instant;
@@ -372,7 +383,7 @@ pub(crate) mod tests {
         lead_asked(
             &herdr,
             &ledger(),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             "lead-cards",
             question,
@@ -385,7 +396,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn ask(herdr: &FakeHerdr, mailboxes: &Mailboxes) -> Result<()> {
+    fn ask(herdr: &FakeHerdr, mailboxes: &dyn Mailboxes) -> Result<()> {
         lead_asked(
             herdr,
             &ledger(),
@@ -405,7 +416,7 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink(&target, dir.path().join(planted)).unwrap();
             let herdr = FakeHerdr::new(&[]);
 
-            let err = ask(&herdr, &Mailboxes::at(dir.path())).unwrap_err();
+            let err = ask(&herdr, &FileMailboxes::at(dir.path())).unwrap_err();
 
             assert!(format!("{err:#}").contains(planted), "{err:#}");
             assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
@@ -421,7 +432,7 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink(&target, dir.path().join(planted)).unwrap();
             let herdr = FakeHerdr::new(&[]);
 
-            let err = ask(&herdr, &Mailboxes::at(dir.path())).unwrap_err();
+            let err = ask(&herdr, &FileMailboxes::at(dir.path())).unwrap_err();
 
             assert!(format!("{err:#}").contains(planted), "{err:#}");
             assert!(!target.exists());
@@ -438,7 +449,7 @@ pub(crate) mod tests {
             fs::hard_link(&target, dir.path().join(planted)).unwrap();
             let herdr = FakeHerdr::new(&[]);
 
-            let err = ask(&herdr, &Mailboxes::at(dir.path())).unwrap_err();
+            let err = ask(&herdr, &FileMailboxes::at(dir.path())).unwrap_err();
 
             assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
             assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
@@ -461,7 +472,7 @@ pub(crate) mod tests {
                 .unwrap();
             let herdr = FakeHerdr::new(&[]);
 
-            let err = ask(&herdr, &Mailboxes::at(dir.path())).unwrap_err();
+            let err = ask(&herdr, &FileMailboxes::at(dir.path())).unwrap_err();
 
             assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
             assert_eq!(herdr.label("w9:p0"), None);
@@ -471,11 +482,11 @@ pub(crate) mod tests {
     #[test]
     fn a_pane_lock_held_by_another_gives_up_rather_than_wait_forever() {
         let dir = tempfile::tempdir().unwrap();
-        let _held = hold(&Mailboxes::at(dir.path()), "w9:p0").unwrap();
+        let _held = hold(&FileMailboxes::at(dir.path()), "w9:p0").unwrap();
         let herdr = FakeHerdr::new(&[]);
         let started = Instant::now();
 
-        let err = ask(&herdr, &Mailboxes::at(dir.path())).unwrap_err();
+        let err = ask(&herdr, &FileMailboxes::at(dir.path())).unwrap_err();
 
         assert!(started.elapsed() < LOCK_TIMEOUT * 2);
         assert!(
@@ -494,7 +505,7 @@ pub(crate) mod tests {
         lead_asked(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p1",
             "lh-1",
             "which DB?",
@@ -503,7 +514,7 @@ pub(crate) mod tests {
         lead_asked(
             &herdr,
             &ledger,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p5",
             "lead-cards",
             "which DB?",
@@ -520,15 +531,15 @@ pub(crate) mod tests {
         lead_asked(
             &herdr,
             &ledger(),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             "lead-cards",
             "which DB?",
         )
         .unwrap();
 
-        clear(&herdr, &Mailboxes::at(dir.path()), "w9:p0").unwrap();
-        clear(&herdr, &Mailboxes::at(dir.path()), "w9:p0").unwrap();
+        clear(&herdr, &FileMailboxes::at(dir.path()), "w9:p0").unwrap();
+        clear(&herdr, &FileMailboxes::at(dir.path()), "w9:p0").unwrap();
 
         assert_eq!(herdr.label("w9:p0"), None);
         assert_eq!(herdr.label_calls(), 2);
@@ -541,7 +552,7 @@ pub(crate) mod tests {
         lead_asked(
             &herdr,
             &ledger(),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             "lead-cards",
             "which DB?",
@@ -554,7 +565,7 @@ pub(crate) mod tests {
         });
         prompted(
             &herdr,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             notification.to_string().as_bytes(),
         )
@@ -564,7 +575,7 @@ pub(crate) mod tests {
         let typed = r#"{"hook_event_name":"UserPromptSubmit","prompt":"use postgres"}"#;
         prompted(
             &herdr,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             typed.as_bytes(),
         )
@@ -580,7 +591,7 @@ pub(crate) mod tests {
             let input = format!(r#"{{"hook_event_name":"SessionStart","source":"{source}"}}"#);
             session_started(
                 &herdr,
-                &Mailboxes::at(dir.path()),
+                &FileMailboxes::at(dir.path()),
                 "w9:p0",
                 input.as_bytes(),
             )
@@ -591,7 +602,7 @@ pub(crate) mod tests {
             lead_asked(
                 &herdr,
                 &ledger(),
-                &Mailboxes::at(dir.path()),
+                &FileMailboxes::at(dir.path()),
                 "w9:p0",
                 "lead-cards",
                 "which DB?",
@@ -615,14 +626,14 @@ pub(crate) mod tests {
         lead_asked(
             &herdr,
             &ledger(),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             "lead-cards",
             "which DB?",
         )
         .unwrap();
 
-        prompted(&herdr, &Mailboxes::at(dir.path()), "w9:p0", b"not json").unwrap();
+        prompted(&herdr, &FileMailboxes::at(dir.path()), "w9:p0", b"not json").unwrap();
 
         assert_eq!(herdr.label("w9:p0"), None);
     }
@@ -634,19 +645,19 @@ pub(crate) mod tests {
         lead_asked(
             &herdr,
             &ledger(),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             "lead-cards",
             "which DB?",
         )
         .unwrap();
-        let held = hold(&Mailboxes::at(dir.path()), "w9:p0").unwrap();
+        let held = hold(&FileMailboxes::at(dir.path()), "w9:p0").unwrap();
 
         let clearing = {
             let dir = dir.path().to_path_buf();
             std::thread::spawn(move || {
                 let herdr = FakeHerdr::new(&[]);
-                clear(&herdr, &Mailboxes::at(&dir), "w9:p0").unwrap();
+                clear(&herdr, &FileMailboxes::at(&dir), "w9:p0").unwrap();
                 herdr.label_calls()
             })
         };
@@ -666,7 +677,7 @@ pub(crate) mod tests {
             lead_asked(
                 &herdr,
                 &ledger(),
-                &Mailboxes::at(dir.path()),
+                &FileMailboxes::at(dir.path()),
                 "w9:p0",
                 "lead-cards",
                 "which DB?",
@@ -676,7 +687,7 @@ pub(crate) mod tests {
                 serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt});
             prompted(
                 &herdr,
-                &Mailboxes::at(dir.path()),
+                &FileMailboxes::at(dir.path()),
                 "w9:p0",
                 input.to_string().as_bytes(),
             )
@@ -703,7 +714,7 @@ pub(crate) mod tests {
         lead_asked(
             &herdr,
             &ledger(),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             "lead-cards",
             "which DB?",
@@ -714,7 +725,7 @@ pub(crate) mod tests {
 
         prompted(
             &herdr,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             input.to_string().as_bytes(),
         )
@@ -830,7 +841,7 @@ pub(crate) mod tests {
         lead_asked(
             &herdr,
             &ledger(),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             "lead-cards",
             "which DB?",
@@ -845,7 +856,7 @@ pub(crate) mod tests {
 
         prompted(
             &herdr,
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             input.to_string().as_bytes(),
         )
@@ -893,7 +904,7 @@ pub(crate) mod tests {
             lead_asked(
                 &herdr,
                 &ledger(),
-                &Mailboxes::at(dir.path()),
+                &FileMailboxes::at(dir.path()),
                 "w9:p0",
                 "lead-cards",
                 "which DB?",
@@ -903,7 +914,7 @@ pub(crate) mod tests {
                 serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt});
             prompted(
                 &herdr,
-                &Mailboxes::at(dir.path()),
+                &FileMailboxes::at(dir.path()),
                 "w9:p0",
                 input.to_string().as_bytes(),
             )
@@ -1022,7 +1033,7 @@ pub(crate) mod tests {
         let herdr = FakeHerdr::new(&[]);
         herdr.set_unreachable(true);
 
-        clear(&herdr, &Mailboxes::at(dir.path()), "w9:p0").unwrap();
+        clear(&herdr, &FileMailboxes::at(dir.path()), "w9:p0").unwrap();
 
         assert_eq!(herdr.label_calls(), 0);
     }
@@ -1034,7 +1045,7 @@ pub(crate) mod tests {
         lead_asked(
             &herdr,
             &ledger(),
-            &Mailboxes::at(dir.path()),
+            &FileMailboxes::at(dir.path()),
             "w9:p0",
             "lead-cards",
             "which DB?",
@@ -1042,9 +1053,9 @@ pub(crate) mod tests {
         .unwrap();
         herdr.set_unreachable(true);
 
-        assert!(clear(&herdr, &Mailboxes::at(dir.path()), "w9:p0").is_err());
+        assert!(clear(&herdr, &FileMailboxes::at(dir.path()), "w9:p0").is_err());
         herdr.set_unreachable(false);
-        clear(&herdr, &Mailboxes::at(dir.path()), "w9:p0").unwrap();
+        clear(&herdr, &FileMailboxes::at(dir.path()), "w9:p0").unwrap();
 
         assert_eq!(herdr.label("w9:p0"), None);
     }

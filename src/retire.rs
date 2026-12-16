@@ -63,7 +63,7 @@ pub fn refuse_unfinished(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
     name: &str,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     for_lead: bool,
 ) -> Result<()> {
     let Some(record) = ledger.entries()?.remove(name).filter(|r| !r.retired) else {
@@ -202,7 +202,7 @@ pub fn retire_and_close(
     name: &str,
     now: SystemTime,
     outcome: Outcome,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     claude_dir: Option<&Path>,
     own_pane: Option<&OwnPane>,
     confirmed_tab: Option<&str>,
@@ -895,6 +895,7 @@ fn pane_use(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -1194,6 +1195,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -1235,6 +1237,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -1271,7 +1274,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
             None,
@@ -1306,6 +1309,7 @@ mod tests {
         spawn(
             herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -1378,7 +1382,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
             None,
@@ -1430,7 +1434,7 @@ mod tests {
                 "a",
                 halloween_noon(),
                 Outcome::Retired,
-                &Mailboxes::at(Path::new("/nonexistent/reports")),
+                &FileMailboxes::at(Path::new("/nonexistent/reports")),
                 None,
                 None,
                 None,
@@ -1754,7 +1758,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
             None,
@@ -2023,6 +2027,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -2074,6 +2079,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -2117,6 +2123,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -2191,7 +2198,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
             None,
@@ -2259,6 +2266,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -2349,7 +2357,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
             None,
@@ -2410,6 +2418,7 @@ mod tests {
         spawn(
             &herdr,
             &mut ledger,
+            &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
             Some(&trust_beside(&req.repo)),
@@ -2431,7 +2440,7 @@ mod tests {
                 name,
                 halloween_noon(),
                 Outcome::Retired,
-                &Mailboxes::at(Path::new("/nonexistent/reports")),
+                &FileMailboxes::at(Path::new("/nonexistent/reports")),
                 None,
                 None,
                 None,
@@ -2531,7 +2540,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
             None,
@@ -2608,7 +2617,7 @@ mod tests {
             "lead-h",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(&root.path().join("reports")),
+            &FileMailboxes::at(&root.path().join("reports")),
             None,
             None,
             None,
@@ -2711,7 +2720,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(mailboxes),
+            &FileMailboxes::at(mailboxes),
             None,
             None,
             None,
@@ -2801,7 +2810,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(&mailboxes),
+            &FileMailboxes::at(&mailboxes),
             None,
             None,
             None,
@@ -2834,7 +2843,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(&mailboxes),
+            &FileMailboxes::at(&mailboxes),
             None,
             None,
             None,
@@ -3106,7 +3115,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
             None,
@@ -3136,7 +3145,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Closed,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
             None,
@@ -3156,7 +3165,7 @@ mod tests {
             "a",
             later,
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
             None,
@@ -3372,7 +3381,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
             None,
@@ -3401,7 +3410,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             Some(&OwnPane {
                 id: &pane,
@@ -3456,7 +3465,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             Some(&OwnPane {
                 id: own_pane,
@@ -3765,7 +3774,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             own_pane,
             Some(tab),
@@ -4083,7 +4092,7 @@ mod tests {
 
     fn mailbox(dir: &Path, name: &str, bodies: Vec<crate::report::Body>) {
         for body in bodies {
-            Mailboxes::at(dir)
+            FileMailboxes::at(dir)
                 .append(name, &crate::report::Entry::new(halloween_noon(), body))
                 .unwrap();
         }
@@ -4107,8 +4116,14 @@ mod tests {
         herdr.set_status("a", crate::herdr::AgentStatus::Working);
         mailbox(reports.path(), "a", vec![started(), done()]);
 
-        let err = refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false)
-            .unwrap_err();
+        let err = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -4124,8 +4139,14 @@ mod tests {
         herdr.set_status("a", crate::herdr::AgentStatus::Blocked);
         mailbox(reports.path(), "a", vec![started(), done()]);
 
-        let err = refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false)
-            .unwrap_err();
+        let err = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -4141,8 +4162,14 @@ mod tests {
         herdr.set_status("a", crate::herdr::AgentStatus::Idle);
         mailbox(reports.path(), "a", vec![done(), started()]);
 
-        let err = refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false)
-            .unwrap_err();
+        let err = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -4164,7 +4191,14 @@ mod tests {
             let _ = std::fs::remove_file(reports.path().join("a.jsonl"));
             mailbox(reports.path(), "a", vec![started(), report]);
 
-            refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false).unwrap();
+            refuse_unfinished(
+                &herdr,
+                &ledger,
+                "a",
+                &FileMailboxes::at(reports.path()),
+                false,
+            )
+            .unwrap();
         }
     }
 
@@ -4177,8 +4211,14 @@ mod tests {
         let note = crate::report::Body::Note { text: "n".into() };
         mailbox(reports.path(), "a", vec![started(), note]);
 
-        let err = refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false)
-            .unwrap_err();
+        let err = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap_err();
 
         assert!(
             err.to_string()
@@ -4194,7 +4234,14 @@ mod tests {
         let (herdr, ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         herdr.remove_agent("a");
 
-        refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false).unwrap();
+        refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -4206,7 +4253,14 @@ mod tests {
         let revived = crate::report::Body::Start { resumed: true };
         mailbox(reports.path(), "a", vec![started(), done(), revived]);
 
-        refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false).unwrap();
+        refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -4216,8 +4270,14 @@ mod tests {
         let (mut herdr, ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         herdr.server = Some(crate::herdr::Server::NoAnswer { socket: None });
 
-        let err = refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false)
-            .unwrap_err();
+        let err = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -4236,8 +4296,14 @@ mod tests {
         });
         herdr.set_unreachable(true);
 
-        let err = refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false)
-            .unwrap_err();
+        let err = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap_err();
 
         assert!(
             err.to_string()
@@ -4268,7 +4334,14 @@ mod tests {
         on_a_symlinked_spelling_of_the_socket(run.path(), &mut herdr, &mut ledger);
         mailbox(reports.path(), "a", vec![started(), done()]);
 
-        refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false).unwrap();
+        refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -4281,7 +4354,14 @@ mod tests {
         std::fs::remove_file(run.path().join("herdr.sock")).unwrap();
         herdr.set_unreachable(true);
 
-        refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false).unwrap();
+        refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -4306,7 +4386,7 @@ mod tests {
             "a",
             halloween_noon(),
             Outcome::Retired,
-            &Mailboxes::at(Path::new("/nonexistent/reports")),
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
             None,
             None,
             None,
@@ -4324,8 +4404,14 @@ mod tests {
         let (mut herdr, ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         herdr.socket = Some("/run/other.sock".into());
 
-        let err = refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false)
-            .unwrap_err();
+        let err = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -4342,12 +4428,23 @@ mod tests {
         let (mut herdr, ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         herdr.set_status("a", crate::herdr::AgentStatus::Working);
 
-        let working = refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), true)
-            .unwrap_err();
+        let working = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            true,
+        )
+        .unwrap_err();
         herdr.socket = Some("/run/other.sock".into());
-        let elsewhere =
-            refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), true)
-                .unwrap_err();
+        let elsewhere = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            true,
+        )
+        .unwrap_err();
 
         assert_eq!(
             working.to_string(),
@@ -4367,8 +4464,14 @@ mod tests {
         herdr.socket = Some("/run/other.sock".into());
         herdr.set_unreachable(true);
 
-        let err = refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false)
-            .unwrap_err();
+        let err = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -4386,8 +4489,14 @@ mod tests {
         herdr.server = Some(crate::herdr::Server::Missing);
         herdr.socket = None;
 
-        let err = refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false)
-            .unwrap_err();
+        let err = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -4404,7 +4513,14 @@ mod tests {
         let (herdr, ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         herdr.set_unreachable(true);
 
-        refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false).unwrap();
+        refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -4414,8 +4530,14 @@ mod tests {
         let (herdr, ledger, _) = spawned_in_worktree(root.path(), "feat/new");
         herdr.set_malformed(true);
 
-        let err = refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false)
-            .unwrap_err();
+        let err = refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap_err();
 
         assert!(
             err.to_string()
@@ -4432,7 +4554,14 @@ mod tests {
         herdr.set_status("a", crate::herdr::AgentStatus::Working);
         retire(&mut ledger, "a", halloween_noon(), Outcome::Retired).unwrap();
 
-        refuse_unfinished(&herdr, &ledger, "a", &Mailboxes::at(reports.path()), false).unwrap();
+        refuse_unfinished(
+            &herdr,
+            &ledger,
+            "a",
+            &FileMailboxes::at(reports.path()),
+            false,
+        )
+        .unwrap();
         close(&herdr, &mut ledger);
 
         assert!(herdr.tabs().is_empty());
@@ -4468,6 +4597,7 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
+    use crate::report::FileMailboxes;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -4528,7 +4658,7 @@ mod windows_tests {
             "a",
             Fate::Clear,
             noon(),
-            &Mailboxes::at(&root.path().join("reports")),
+            &FileMailboxes::at(&root.path().join("reports")),
             &mut vec![],
         )
         .unwrap_err();
@@ -4573,7 +4703,7 @@ mod windows_tests {
             "a",
             noon(),
             Outcome::Retired,
-            &Mailboxes::at(&state.path().join("reports")),
+            &FileMailboxes::at(&state.path().join("reports")),
             None,
             None,
             Some("w1:t1"),

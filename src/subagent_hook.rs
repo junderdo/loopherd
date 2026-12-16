@@ -25,7 +25,7 @@ pub struct Pane<'a> {
 /// member in `pane`; returns the member's name if it did.
 pub fn subagent_hook(
     ledger: &mut dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     pane: &Pane,
     input: &[u8],
     now: SystemTime,
@@ -120,6 +120,7 @@ fn meta_path(transcript: &Path, id: &str) -> PathBuf {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::fs;
     use std::time::Duration;
 
@@ -185,7 +186,7 @@ mod tests {
         };
         subagent_hook(
             ledger,
-            &Mailboxes::at(dir),
+            &FileMailboxes::at(dir),
             &pane,
             input.as_bytes(),
             at(0),
@@ -244,7 +245,7 @@ mod tests {
     }
 
     fn bodies(dir: &Path, name: &str) -> Vec<Body> {
-        let (entries, skipped) = Mailboxes::at(dir).history(name).unwrap();
+        let (entries, skipped) = FileMailboxes::at(dir).history(name).unwrap();
         let bad: Vec<_> = skipped.into_iter().collect();
         assert!(bad.is_empty(), "{bad:?}");
         entries.into_iter().map(|e| e.body).collect()
@@ -276,7 +277,7 @@ mod tests {
                 meta: Some(meta),
             })]
         );
-        let (entries, _) = Mailboxes::at(mail.path()).history("lh-1").unwrap();
+        let (entries, _) = FileMailboxes::at(mail.path()).history("lh-1").unwrap();
         assert_eq!(
             entries[0].at,
             humantime::format_rfc3339_nanos(at(0)).to_string()

@@ -133,7 +133,7 @@ pub struct Ctx<'a> {
     pub herdr: &'a dyn Herdr,
     pub ledger: &'a mut dyn Ledger,
     pub shepherd: &'a dyn ShepherdRecord,
-    pub mailboxes: &'a Mailboxes,
+    pub mailboxes: &'a dyn Mailboxes,
     pub handoffs: &'a dyn Handoffs,
     pub paused: &'a dyn Paused,
     pub locks: &'a dyn Locks,
@@ -406,7 +406,7 @@ fn report(ctx: &mut Ctx, kind: Kind, text: &str, sink: &mut dyn Sink) -> Result<
         .context("only a lead's broker writes its report")?;
     let entry = crate::report::Entry::new(SystemTime::now(), Body::report(kind, text));
     ctx.mailboxes.append(&lead.name, &entry)?;
-    let mailboxes = &ctx.mailboxes;
+    let mailboxes = ctx.mailboxes;
     if matches!(kind, Kind::Question | Kind::Gate)
         && let Err(e) = mark_awaiting(&*ctx.ledger, mailboxes, &lead.name)
     {
@@ -436,7 +436,7 @@ fn report(ctx: &mut Ctx, kind: Kind, text: &str, sink: &mut dyn Sink) -> Result<
     Ok(0)
 }
 
-fn mark_awaiting(ledger: &dyn Ledger, mailboxes: &Mailboxes, lead: &str) -> Result<()> {
+fn mark_awaiting(ledger: &dyn Ledger, mailboxes: &dyn Mailboxes, lead: &str) -> Result<()> {
     let record = ledger
         .entries()?
         .remove(lead)
@@ -598,7 +598,7 @@ fn feed_request<'a>(
         own_pane: caller.pane.clone(),
         own_lineage: caller.lineage.clone(),
         own_socket: caller.socket.clone(),
-        mailboxes: ctx.mailboxes.clone(),
+        mailboxes: ctx.mailboxes,
         claude_dir: ctx.claude_dir.clone(),
         after_merge_timeout: AFTER_MERGE_TIMEOUT,
         // Another feed holds the lock across all its members' commands.
@@ -1128,14 +1128,14 @@ pub fn serve<A: Authority + Clone + Send>(
         for _ in [Lane::Quick, Lane::Herd, Lane::Status, Lane::Gate] {
             let (tx, jobs) = mpsc::channel::<Job>();
             let (mut authority, done_tx) = (authority.clone(), done_tx.clone());
-            let mailboxes = authority.mailboxes().clone();
+            let mailboxes = authority.mailboxes().shared();
             let (broker, replies, notes) = (&broker, &replies, &notes);
             let stopping = &broker_stopping;
             scope.spawn(move || {
                 for job in jobs {
                     let decided = broker.take_up(
                         authority.ledger_mut(),
-                        &mailboxes,
+                        &*mailboxes,
                         &job,
                         replies,
                         notes,
@@ -1303,7 +1303,7 @@ impl Installs<'_> {
     /// again should it come back.
     fn move_onto_newer(
         &mut self,
-        mailboxes: &Mailboxes,
+        mailboxes: &dyn Mailboxes,
         lead: &str,
         lock: &Lock,
     ) -> Option<FileId> {
@@ -1561,7 +1561,7 @@ impl Broker<'_> {
     fn take_up(
         &self,
         ledger: &mut dyn Ledger,
-        mailboxes: &Mailboxes,
+        mailboxes: &dyn Mailboxes,
         job: &Job,
         replies: &Path,
         notes: &HeldNotes,
@@ -1619,7 +1619,13 @@ impl Broker<'_> {
         true
     }
 
-    fn reply(&self, ledger: &mut dyn Ledger, mailboxes: &Mailboxes, op: &Op, id: &str) -> Reply {
+    fn reply(
+        &self,
+        ledger: &mut dyn Ledger,
+        mailboxes: &dyn Mailboxes,
+        op: &Op,
+        id: &str,
+    ) -> Reply {
         match self.refusal(ledger, op) {
             Ok(Some(why)) => return Reply::Refused(why),
             Ok(None) => {}
@@ -3771,6 +3777,7 @@ pub mod testing {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, Sender};
     use std::thread::JoinHandle;
@@ -4025,7 +4032,7 @@ mod tests {
             herdr,
             ledger: &mut ledger,
             paths: &world.paths,
-            mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            mailboxes: &FileMailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
@@ -4463,7 +4470,7 @@ mod tests {
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
-            mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            mailboxes: &FileMailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
@@ -4505,7 +4512,7 @@ mod tests {
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
-            mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            mailboxes: &FileMailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
@@ -4557,7 +4564,7 @@ mod tests {
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
-            mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            mailboxes: &FileMailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
@@ -4616,7 +4623,7 @@ mod tests {
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
-            mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            mailboxes: &FileMailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
@@ -4674,7 +4681,7 @@ mod tests {
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
-            mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            mailboxes: &FileMailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),
@@ -5153,7 +5160,7 @@ mod tests {
             window: None,
         });
         let entry = crate::report::Entry::new(stopped, waiting_on_a_subagent);
-        Mailboxes::in_state(world.paths.state_dir())
+        FileMailboxes::in_state(world.paths.state_dir())
             .append("lead-h", &entry)
             .unwrap();
         let serving = world
@@ -5922,8 +5929,14 @@ mod tests {
         ) -> Result<crate::ledger::RemovedHerd> {
             self.file.remove_herd(herd, before)
         }
-        fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            self.file.started(name, at, resumed)
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            name: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.file.started(mailboxes, name, at, resumed)
         }
     }
 
@@ -6463,7 +6476,7 @@ mod tests {
             world.retire("lead-h");
             assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
         });
-        let (entries, _) = Mailboxes::at(&world.paths.state_dir().join("reports"))
+        let (entries, _) = FileMailboxes::at(&world.paths.state_dir().join("reports"))
             .history("lead-h")
             .unwrap();
         let vanished = entries
@@ -6502,7 +6515,7 @@ mod tests {
         let ledger = world.ledger();
         let mailboxes = world.paths.state_dir().join("reports");
         let vanished = || -> Vec<String> {
-            let (entries, _) = Mailboxes::at(&mailboxes).history("lead-h").unwrap();
+            let (entries, _) = FileMailboxes::at(&mailboxes).history("lead-h").unwrap();
             entries
                 .into_iter()
                 .filter_map(|e| match e.body {
@@ -7382,7 +7395,7 @@ mod tests {
             SystemTime::now(),
             crate::report::Body::Handoff { text: "h".into() },
         );
-        Mailboxes::at(&state.join("reports"))
+        FileMailboxes::at(&state.join("reports"))
             .append(name, &handoff)
             .unwrap();
     }
@@ -7609,8 +7622,14 @@ mod tests {
         ) -> Result<crate::ledger::RemovedHerd> {
             self.0.remove_herd(herd, before)
         }
-        fn started(&mut self, name: &str, at: SystemTime, resumed: bool) -> Result<Option<String>> {
-            self.0.started(name, at, resumed)
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            name: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.0.started(mailboxes, name, at, resumed)
         }
     }
 
@@ -7632,7 +7651,7 @@ mod tests {
             herdr: &herdr,
             ledger: &mut ledger,
             paths: &world.paths,
-            mailboxes: &Mailboxes::in_state(world.paths.state_dir()),
+            mailboxes: &FileMailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
             paused: &crate::pause::FilePaused::new(&world.paths.paused),
             locks: &world.paths.locks(),

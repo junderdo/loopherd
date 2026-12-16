@@ -321,7 +321,7 @@ pub fn resume(
     paths: &Paths,
     paused: &dyn Paused,
     ledger: &dyn Ledger,
-    mailboxes: &Mailboxes,
+    mailboxes: &dyn Mailboxes,
     watch_locks: &WatchLocks,
     handoffs: &dyn Handoffs,
     herds: Herds,
@@ -475,6 +475,7 @@ fn unprintable(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::report::FileMailboxes;
     use std::fs;
     use std::time::Duration;
 
@@ -492,7 +493,7 @@ mod tests {
             paths,
             &FilePaused::new(&paths.paused),
             ledger,
-            &Mailboxes::at(reports),
+            &FileMailboxes::at(reports),
             &WatchLocks::in_dir(reports),
             &crate::handoff::FileHandoffs::new(&paths.state),
             herds,
@@ -727,7 +728,9 @@ mod tests {
         }
         for body in bodies {
             let entry = crate::report::Entry::new(SystemTime::now(), body);
-            Mailboxes::at(&s.reports()).append(name, &entry).unwrap();
+            FileMailboxes::at(&s.reports())
+                .append(name, &entry)
+                .unwrap();
         }
     }
 
