@@ -75,6 +75,14 @@ after that minute, or the retry fails any other way, warn as for any other
 error. On any other error, carry on and tell the human that
 `s` can't find you (D88, D146).
 
+When the human asks you directly for a docs change or another change too
+small for a task and a member, don't edit the files yourself: create a
+worktree, then brief a subagent to make the change there (the `builder`
+agent type, else a general-purpose subagent). Spot-check what it returns
+and commit, push or open a PR as the human asks. Your context has to last
+the session; the subagent holds the file dumps and you keep the conclusion.
+Larger work still goes through the herd as a task (D300).
+
 ### Setting up a project
 
 `loopherd init` writes a herd's structure; you tailor its prose to the repo.
