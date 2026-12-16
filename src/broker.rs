@@ -905,8 +905,14 @@ impl Ctx<'_> {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Reply {
-    Done { out: String, err: String, code: i32 },
+    Done {
+        out: String,
+        err: String,
+        code: i32,
+    },
     Refused(String),
+    /// Refused for now, unrun: its lane was full, or the broker stopped before starting it.
+    Busy(String),
     Failed(String),
 }
 
@@ -1277,7 +1283,7 @@ pub fn serve<A: Authority + Clone + Send>(
                     };
                     let lane = job.op.lane();
                     if in_flight.values().filter(|&&l| l == lane).count() > LANE_WAITING {
-                        write_reply(&replies, &job.id, &Reply::Refused(lane.busy()));
+                        write_reply(&replies, &job.id, &Reply::Busy(lane.busy()));
                         requests.remove(&name);
                         continue;
                     }
@@ -1305,7 +1311,7 @@ fn abandon<'n>(requests: &Dir, replies: &Path, names: impl Iterator<Item = &'n S
         "the broker's leash died and this request ran past its {grace}s grace, so the broker \
          gave it up; it may have partly run"
     ));
-    let refused = Reply::Refused(format!(
+    let refused = Reply::Busy(format!(
         "the broker's leash died and it stopped after its {grace}s grace before starting \
          this request, so it never ran"
     ));
@@ -2297,6 +2303,28 @@ impl std::fmt::Display for TooOld {
 
 impl std::error::Error for TooOld {}
 
+/// How a broker that answered declined to carry a request out.
+#[derive(Debug)]
+pub enum Declined {
+    /// Not for now: its lane was full, or the broker stopped before starting it. Asking again may run it.
+    Busy(String),
+    Refused(String),
+    /// It ran and erred.
+    Failed(String),
+}
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Declined::Busy(why) | Declined::Refused(why) | Declined::Failed(why) => {
+                f.write_str(why)
+            }
+        }
+    }
+}
+
+impl std::error::Error for Declined {}
+
 /// The lead's side of the transport: writes requests, reads replies.
 pub struct Client {
     lead: String,
@@ -2386,10 +2414,17 @@ impl Client {
                         op.command()
                     ))
                     .into()),
-                    Reply::Refused(why) => {
-                        Err(anyhow!("{lead}'s broker refused {}: {why}", op.command()))
-                    }
-                    Reply::Failed(why) => Err(anyhow!("{why}")),
+                    Reply::Refused(why) => Err(Declined::Refused(format!(
+                        "{lead}'s broker refused {}: {why}",
+                        op.command()
+                    ))
+                    .into()),
+                    Reply::Busy(why) => Err(Declined::Busy(format!(
+                        "{lead}'s broker refused {}: {why}",
+                        op.command()
+                    ))
+                    .into()),
+                    Reply::Failed(why) => Err(Declined::Failed(why).into()),
                 };
             }
             if stopped {
@@ -3733,7 +3768,7 @@ fn gate_answer(path: &Path, marked: Option<&str>) -> Option<(String, bool)> {
             is_sha(sha).then(|| (sha.to_string(), code == 0))
         }
         Reply::Failed(_) => Some((marked?.to_string(), false)),
-        Reply::Refused(_) => None,
+        Reply::Refused(_) | Reply::Busy(_) => None,
     }
 }
 
@@ -5878,6 +5913,7 @@ mod tests {
 
         let refused = client.call(&release_op("lh-9", false)).unwrap_err();
 
+        assert!(matches!(refused.downcast_ref(), Some(Declined::Busy(_))));
         assert_eq!(
             format!("{refused:#}"),
             format!(
@@ -9024,10 +9060,17 @@ mod tests {
 
     #[test]
     fn a_land_answers_at_once_and_while_its_waiter_waits_other_requests_go_on() {
-        let (world, _) = gating_world(&["true"]);
+        let (world, repo) = gating_world(&["true"]);
+        let text = format!(
+            "repo = {repo:?}\n\
+             [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"true\"\nmax = 2\n\
+             [lead]\nprompt = \"go\"\nsandbox = \"prefer\"\ngate = [\"true\"]\n"
+        );
+        std::fs::write(world.paths.herds_dir().join("h.toml"), text).unwrap();
+        world.add(member("lh-1", Some("h")));
         let pr = push_file(&world, "feat/x", "from-pr");
-        let serving =
-            world.serve_spawning(FakeHerdr::new(&[]), POLL, world.ledger(), waiting_forever);
+        let serving = world.serve_spawning(telling_herdr(), POLL, world.ledger(), waiting_forever);
 
         let (out, _, code) = world.client().call(&land(12, &pr)).unwrap();
 
@@ -9042,6 +9085,11 @@ mod tests {
             color: false,
         };
         world.client().call(&status).unwrap();
+        let (out, _, _) = world.client().call(&tell("lh-1", "hi")).unwrap();
+        assert_eq!(out, "told lh-1; it's working");
+        let (out, _, code) = world.client().call(&feed("h")).unwrap();
+        assert_eq!(code, 0, "{out}");
+        assert!(crate::land::claim(&world.paths.state, "lead-h", 12).is_err());
         let second = world.client().call(&land(12, &pr)).unwrap_err();
         assert!(
             second.to_string().contains("a land of PR 12 already runs"),
@@ -9137,6 +9185,145 @@ mod tests {
             self.merged.lock().unwrap().push(pr);
             Ok(())
         }
+    }
+
+    /// Stands in for lead-h's broker, answering each request in turn with
+    /// the next of `replies`; the last answers every request after it.
+    fn answering(world: &World, replies: Vec<Reply>) -> (Lock, JoinHandle<()>) {
+        let held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        let requests = requests_dir(&world.paths, "lead-h");
+        let replies_at = replies_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies_at).unwrap();
+        let answering = std::thread::spawn(move || {
+            for (n, reply) in replies.iter().enumerate() {
+                let given_up = Instant::now() + Duration::from_secs(10);
+                let name = loop {
+                    let name = std::fs::read_dir(&requests)
+                        .unwrap()
+                        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                        .find(|n| n.ends_with(".json"));
+                    match name {
+                        Some(name) => break name,
+                        None if Instant::now() > given_up && n > 0 => return,
+                        None => std::thread::sleep(POLL),
+                    }
+                };
+                std::fs::remove_file(requests.join(&name)).unwrap();
+                let id = name.trim_end_matches(".json");
+                write_atomically(&replies_at, id, &serde_json::to_vec(reply).unwrap()).unwrap();
+            }
+        });
+        (held, answering)
+    }
+
+    /// Takes no time to sleep, so a waiter's polls run at once.
+    struct Instantly(Duration);
+
+    impl crate::watch::Clock for Instantly {
+        fn elapsed(&self) -> Duration {
+            self.0
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            self.0 += duration;
+        }
+
+        fn now(&self) -> SystemTime {
+            SystemTime::now()
+        }
+    }
+
+    #[test]
+    fn a_land_whose_gate_finds_the_gate_lane_busy_asks_again_and_lands() {
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let (_held, broker) = answering(
+            &world,
+            vec![
+                Reply::Busy(Lane::Gate.busy()),
+                Reply::Done {
+                    out: format!("gate {head} merged with origin/main {head}: pass"),
+                    err: String::new(),
+                    code: 0,
+                },
+                Reply::Done {
+                    out: String::new(),
+                    err: String::new(),
+                    code: 0,
+                },
+            ],
+        );
+        let github = GreenPr {
+            head: head.clone(),
+            merged: Mutex::new(vec![]),
+        };
+        let ledger = world.ledger();
+        let mailboxes = crate::report::FileMailboxes::in_state(world.paths.state_dir());
+        let created = ledger.entries().unwrap()["lead-h"].created.clone();
+        let mut lead_side = crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            created: &created,
+            herd: "h",
+        };
+
+        let ending = crate::land::land(
+            12,
+            &head,
+            &github,
+            &mut lead_side,
+            &mut Instantly(Duration::ZERO),
+        );
+
+        assert_eq!(
+            ending,
+            crate::land::Ending::Asked,
+            "a busy gate lane is asked again"
+        );
+        let (woken, _) = mailboxes.history(&crate::land::mailbox("lead-h")).unwrap();
+        assert_eq!(woken, vec![]);
+        broker.join().unwrap();
+    }
+
+    #[test]
+    fn a_land_s_gate_a_broker_refuses_or_fails_reads_as_unrun_not_failed() {
+        use crate::land::{Gated, Herd};
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let (_held, broker) = answering(
+            &world,
+            vec![
+                Reply::Refused("lead-h is retired, so its broker takes no new requests".into()),
+                Reply::Failed("fetch origin: Connection refused".into()),
+            ],
+        );
+        let ledger = world.ledger();
+        let mailboxes = crate::report::FileMailboxes::in_state(world.paths.state_dir());
+        let mut lead_side = crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            created: "",
+            herd: "h",
+        };
+
+        let refused = lead_side.gate(&head, "main").unwrap();
+        let failed = lead_side.gate(&head, "main").unwrap();
+
+        let unrun = |gated| match gated {
+            Gated::Unrun(why) => why,
+            Gated::Passed | Gated::Failed(_) => panic!("read as a gate that ran"),
+        };
+        assert_eq!(
+            unrun(refused),
+            "lead-h's broker refused gate: lead-h is retired, so its broker takes no new requests"
+        );
+        assert_eq!(unrun(failed), "fetch origin: Connection refused");
+        broker.join().unwrap();
     }
 
     #[test]

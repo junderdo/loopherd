@@ -139,6 +139,8 @@ pub struct Owner {
 pub enum Gated {
     Passed,
     Failed(String),
+    /// The broker refused the gate, or it erred before deciding.
+    Unrun(String),
 }
 
 /// The lead's side of a land. `gate` and `ask` err only when no broker
@@ -201,6 +203,9 @@ pub fn land(
             Retried::Done(Gated::Passed) => "its checks and gate",
             Retried::Done(Gated::Failed(out)) => {
                 return wake(herd, format!("its gate failed: {out}"));
+            }
+            Retried::Done(Gated::Unrun(why)) => {
+                return wake(herd, format!("its gate didn't run: {why}"));
             }
             Retried::Stopped => return Ending::Stopped,
             Retried::GaveUp(e) => return wake(herd, format!("no broker took its gate: {e:#}")),
@@ -475,13 +480,16 @@ pub struct BrokerHerd<'a> {
 }
 
 impl BrokerHerd<'_> {
-    /// `op`'s answer from the lead's broker, or its refusal; any other
-    /// failure, as a stopped, busy or unreachable broker, errs to be retried.
+    /// `op`'s answer from the lead's broker, or why it refused or failed
+    /// it; a busy, stopped or unreachable broker errs, to be asked again.
     fn call(&self, op: &Op) -> Result<Result<(String, String, i32), String>> {
+        use crate::broker::Declined;
         match Client::for_lead(self.paths, self.lead).call(op) {
             Ok(answer) => Ok(Ok(answer)),
-            Err(e) if format!("{e:#}").contains("refused") => Ok(Err(format!("{e:#}"))),
-            Err(e) => Err(e),
+            Err(e) => match e.downcast_ref::<Declined>() {
+                Some(Declined::Refused(why) | Declined::Failed(why)) => Ok(Err(why.clone())),
+                Some(Declined::Busy(_)) | None => Err(e),
+            },
         }
     }
 }
@@ -530,7 +538,7 @@ impl Herd for BrokerHerd<'_> {
         Ok(match self.call(&op)? {
             Ok((_, _, 0)) => Gated::Passed,
             Ok((out, err, _)) => Gated::Failed([out, err].join("\n").trim().to_string()),
-            Err(refused) => Gated::Failed(refused),
+            Err(why) => Gated::Unrun(why),
         })
     }
 
