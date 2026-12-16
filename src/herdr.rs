@@ -177,8 +177,15 @@ pub trait Herdr {
     fn visible_text(&self, pane_id: &str) -> Result<String>;
     /// The agent in `pane_id`'s last `lines` lines of output, unwrapped, as plain text. Read-only.
     fn recent_text(&self, pane_id: &str, lines: usize) -> Result<String>;
-    /// Creates a tab without focusing it.
-    fn create_tab(&self, workspace_id: &str, cwd: &Path, label: &str) -> Result<NewTab>;
+    /// Creates a tab without focusing it, its shell given `env` over the
+    /// herdr server's environment.
+    fn create_tab(
+        &self,
+        workspace_id: &str,
+        cwd: &Path,
+        label: &str,
+        env: &[(&str, &str)],
+    ) -> Result<NewTab>;
     fn close_tab(&self, tab_id: &str) -> Result<()>;
     /// Splits `pane_id` with a new shell pane on `side` taking `share` of the
     /// split, leaving focus where it was, with `env` set for its shell.
@@ -892,9 +899,16 @@ impl Herdr for CliHerdr {
         }
     }
 
-    fn create_tab(&self, workspace_id: &str, cwd: &Path, label: &str) -> Result<NewTab> {
+    fn create_tab(
+        &self,
+        workspace_id: &str,
+        cwd: &Path,
+        label: &str,
+        env: &[(&str, &str)],
+    ) -> Result<NewTab> {
         let cwd = cwd.to_str().context("cwd is not UTF-8")?;
-        let result = self.call_ok(&[
+        let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let mut argv = vec![
             "tab",
             "create",
             "--workspace",
@@ -904,7 +918,11 @@ impl Herdr for CliHerdr {
             "--label",
             label,
             "--no-focus",
-        ])?;
+        ];
+        for pair in &env {
+            argv.extend(["--env", pair]);
+        }
+        let result = self.call_ok(&argv)?;
         Ok(NewTab {
             tab_id: parse(&result["tab"]["tab_id"], "tab create")?,
             pane_id: parse(&result["root_pane"]["pane_id"], "tab create")?,
