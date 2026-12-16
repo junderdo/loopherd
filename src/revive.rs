@@ -1113,18 +1113,23 @@ fn kept_lead(
     adopt: Option<&str>,
 ) -> Result<Option<(sandbox::Lead, PathBuf)>> {
     let name = &record.name;
-    let lead = match sandbox::Lead::kept(paths, name)? {
+    let adopted = adopt == Some(name.as_str());
+    let lead = match sandbox::Lead::kept(paths, name) {
         // A record kept before leads' MCP flags were loopherd's may still hold them.
-        Some(lead) => sandbox::Lead {
+        Ok(Some(lead)) => sandbox::Lead {
             args: sandbox::without_launch_flags(&lead.args),
             ..lead
         },
-        None if !record.is_lead() => return Ok(None),
-        None if adopt != Some(name.as_str()) => bail!(
+        Ok(None) if !record.is_lead() => return Ok(None),
+        Ok(None) if !adopted => bail!(
             "{name} is a lead loopherd kept no record of, so its ledger entry alone \
              says how to start it; if that entry is yours, run loopherd revive --name {name}"
         ),
-        None => sandbox::Lead {
+        Err(e) if !adopted => bail!(
+            "{name}'s kept record can't be read, so its ledger entry alone says how to start \
+             it; if that entry is yours, run loopherd revive --name {name}: {e:#}"
+        ),
+        Ok(None) | Err(_) => sandbox::Lead {
             herd: record
                 .herd
                 .clone()
@@ -4385,6 +4390,44 @@ mod tests {
                 &settings.with_extension("mcp.json").display().to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn a_lead_whose_kept_record_is_corrupt_resumes_from_its_ledger_entry_when_named() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([unkept_lead("lead-h", cwd.path())]);
+        let file = own_paths().config_dir().join("sandbox/lead-h.lead.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{\"herd\": \"h\", \"ar").unwrap();
+
+        let (out, code) = run(&herdr, &mut ledger, &request());
+
+        assert_eq!(code, 1);
+        assert!(
+            out.starts_with(&format!(
+                "failed lead-h: sandbox: lead-h's kept record can't be read, so its ledger entry \
+                 alone says how to start it; if that entry is yours, run loopherd revive --name \
+                 lead-h: parse {}",
+                file.display()
+            )),
+            "{out}"
+        );
+        assert!(herdr.started().is_empty());
+
+        let named = ReviveRequest {
+            name: Some("lead-h".into()),
+            ..request()
+        };
+        let (out, code) = run(&herdr, &mut ledger, &named);
+
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(herdr.started().len(), 1);
+        let kept = sandbox::Lead::kept(&own_paths(), "lead-h")
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.herd, "h");
+        assert!(broker::restart_owed(&own_paths(), "lead-h"));
     }
 
     #[test]
