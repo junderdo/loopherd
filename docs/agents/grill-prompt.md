@@ -21,9 +21,10 @@ decisions the card cites, then invoke the `grilling` skill and grill the
 human on the card. If the human writes first, ask whether the shepherd is
 still sending background before the first question.
 
-Mode (D132): grill interactively, one question at a time, unless the card
-carries `grill:batch` or the human asks for batch. Either way, switch when
-the human asks:
+Mode (D132, D297): grill interactively, one question at a time. A batch
+grill runs unattended as `grill-batch`, never here, so if the card carries
+`grill:batch`, tell the human and the shepherd before asking anything. Switch
+when the human asks:
 - **Batch** ("batch the rest"): answer every remaining question yourself,
   verifying facts in the code as you would live, then show them all in one
   message, numbered, each with your pick and why, plus the decision and
