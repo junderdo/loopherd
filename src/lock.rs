@@ -842,7 +842,8 @@ mod tests {
                 && !line.contains("LOCKFILE_FAIL_IMMEDIATELY")
                 && !line.trim_start().starts_with("use ")
                 && !line.trim_start().starts_with("LOCKFILE_");
-            if line.contains("libc::flock") || line.contains("lock_exclusive") || windows_blocking {
+            let unix_blocking = line.contains("libc::flock(") || line.contains("F_SETLKW");
+            if unix_blocking || line.contains("lock_exclusive") || windows_blocking {
                 found.push((n + 1, line));
             }
         }
@@ -856,6 +857,10 @@ mod tests {
         let found: Vec<usize> = unbounded_locks(text).iter().map(|(n, _)| *n).collect();
 
         assert_eq!(found, [5, 15]);
+        assert!(
+            unbounded_locks("let mut w: libc::flock = z;\nfcntl(fd, F_SETLK, &w);\n").is_empty()
+        );
+        assert_eq!(unbounded_locks("fcntl(fd, F_SETLKW, &w);\n").len(), 1);
     }
 
     /// Every lock in loopherd is tried without blocking, so each wait is

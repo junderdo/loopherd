@@ -1566,7 +1566,7 @@ mod tests {
 
     /// Modules that build `<name>.jsonl` files that aren't mailboxes: Claude
     /// transcripts, and gate run logs.
-    const JSONL_MODULES: &[&str] = &["continuation.rs", "gate_runs.rs"];
+    const JSONL_MODULES: &[&str] = &["continuation.rs", "gate_runs.rs", "serve/journal.rs"];
 
     #[test]
     fn only_the_embedded_modules_name_mailbox_files() {
@@ -2358,6 +2358,8 @@ fn c() {}
     const STATE_PATH_CALLERS: &[(&str, &str)] = &[
         // A test's `Paths`, whose state dir is a temp dir.
         ("herd.rs", "state_dir"),
+        // The authority's herd logs, journaled under this host's state dir.
+        ("main.rs", "run_authority_serve"),
         // Restart claims, liveness locks kept on this host.
         ("restart.rs", "adopt_claim"),
         ("restart.rs", "take"),
@@ -2610,8 +2612,9 @@ fn run_more(p: &Paths) {
         "-grill-batch.md\"",
     ];
 
-    /// Modules that may name herd paths: the embedded herd definitions.
-    const HERD_PATH_MODULES: &[&str] = &["herd/files.rs"];
+    /// Modules that may name herd paths: the embedded herd definitions, and the
+    /// authority's wire, whose `/v1/herds` routes are URLs rather than files.
+    const HERD_PATH_MODULES: &[&str] = &["herd/files.rs", "serve.rs"];
 
     #[test]
     fn only_the_herd_definitions_name_herd_paths() {

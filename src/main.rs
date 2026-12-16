@@ -49,6 +49,7 @@ mod restart;
 mod retire;
 mod revive;
 mod sandbox;
+mod serve;
 mod session_hook;
 mod setup;
 mod shell;
@@ -82,9 +83,11 @@ mod worker_sandbox;
 mod worktree;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
+use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -593,6 +596,11 @@ enum Command {
         /// tour, setup, install, glossary, herd-file or runbook.
         topic: Option<String>,
     },
+    /// Serve herd logs over TLS to paired devices (docs/protocol.md).
+    Authority {
+        #[command(subcommand)]
+        action: AuthorityAction,
+    },
     /// Bring loopherd up to date the way install.toml in the config dir says
     /// it was installed. A release install runs the target release's own
     /// install.sh, or install.ps1 on Windows, never moving to an older
@@ -666,6 +674,17 @@ enum Command {
         /// Check for the hook in this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
         #[arg(long)]
         settings: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthorityAction {
+    /// Serve each herd's log on the addresses given, or else those `[authority]
+    /// listen` names in config.toml; refuses to start with neither. Runs until stopped.
+    Serve {
+        /// An address to listen on, such as 0.0.0.0:7443; repeat for more.
+        #[arg(long = "listen", value_name = "ADDR")]
+        listen: Vec<SocketAddr>,
     },
 }
 
@@ -1103,6 +1122,7 @@ fn main() -> ExitCode {
             run_install_hook(remove, settings, skills_dir),
         ),
         Command::Docs { topic } => ("docs", run_docs(topic)),
+        Command::Authority { action } => ("authority", run_authority(action)),
         Command::Update { check, version } => ("update", run_update(check, version, state())),
         Command::InstallHerdrKeys { remove } => {
             ("install-herdr-keys", run_install_herdr_keys(remove))
@@ -1855,7 +1875,7 @@ fn run_pr(authority: &dyn Authority, url: Option<String>, popup: bool) -> Result
 /// Starts the opener without waiting: a browser it launches would hold this
 /// action's output pipes, and herdr its log entry, open until it quits.
 fn open_in_browser(url: &str) -> Result<()> {
-    let (opener, args) = browser_opener(std::env::consts::OS, url);
+    let (opener, args) = browser_opener(std::env::consts::OS, url)?;
     std::process::Command::new(opener)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -1866,14 +1886,22 @@ fn open_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// On Windows the URL goes to rundll32, not through `cmd /c start`, where an
-/// `&` in it would end the command.
-fn browser_opener<'a>(os: &str, url: &'a str) -> (&'static str, Vec<&'a str>) {
-    match os {
+/// Refuses anything but http(s): every opener also launches local files and
+/// programs. On Windows the URL goes to rundll32, not through `cmd /c start`,
+/// where an `&` in it would end the command.
+fn browser_opener<'a>(os: &str, url: &'a str) -> Result<(&'static str, Vec<&'a str>)> {
+    let web = ["http://", "https://"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
+    if !web {
+        bail!("won't open {url}: only http(s) links open in the browser");
+    }
+    Ok(match os {
         "macos" => ("open", vec![url]),
         "windows" => ("rundll32", vec!["url.dll,FileProtocolHandler", url]),
         _ => ("xdg-open", vec![url]),
-    }
+    })
 }
 
 fn run_prompt(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Result<i32> {
@@ -3381,6 +3409,42 @@ fn install_or_remove_skill(
     Ok(())
 }
 
+fn run_authority(action: AuthorityAction) -> Result<i32> {
+    match action {
+        AuthorityAction::Serve { listen } => run_authority_serve(listen),
+    }
+}
+
+fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
+    let paths = Paths::from_env()?;
+    let config = paths.config_dir().join("config.toml");
+    let listen = match listen.is_empty() {
+        true => config::authority_listen(&config)?,
+        false => listen,
+    };
+    if listen.is_empty() {
+        return Err(anyhow!(
+            "no address to listen on: pass --listen <addr>, or set [authority] listen in {}",
+            config.display()
+        ));
+    }
+    let identity_dir = paths.config_dir().join("authority");
+    let log =
+        serve::JournaledLog::open(&paths.state.join("authority").join("log"), herd_log::bodies)?;
+    let mut running = serve::start(serve::Config {
+        listen,
+        devices: identity_dir.join("devices.json"),
+        identity_dir,
+        log: Arc::new(log),
+    })?;
+    let certificate = serve::hex(&running.fingerprint());
+    for addr in running.addrs() {
+        eprintln!("serving herd logs on {addr}, certificate sha256 {certificate}");
+    }
+    running.wait();
+    Ok(0)
+}
+
 fn run_docs(topic: Option<String>) -> Result<i32> {
     let Some(topic) = topic else {
         let width = references::ALL
@@ -3813,8 +3877,32 @@ mod tests {
             ("windows", "rundll32", &["url.dll,FileProtocolHandler", url]),
         ];
         for (os, program, args) in cases {
-            let (got_program, got_args) = browser_opener(os, url);
+            let (got_program, got_args) = browser_opener(os, url).unwrap();
             assert_eq!((got_program, got_args.as_slice()), (program, args), "{os}");
+        }
+    }
+
+    #[test]
+    fn no_os_opens_a_link_that_is_not_http_or_https() {
+        let refused = [
+            "file:///C:/Users/me/setup.exe",
+            r"C:\Users\me\setup.exe",
+            "/usr/bin/xterm",
+            "javascript:alert(1)",
+        ];
+        for os in ["macos", "linux", "windows"] {
+            for url in refused {
+                let err = browser_opener(os, url).unwrap_err();
+                assert!(format!("{err:#}").contains(url), "{os}: {err:#}");
+            }
+            assert!(
+                browser_opener(os, "http://example.com/pull/1").is_ok(),
+                "{os}"
+            );
+            assert!(
+                browser_opener(os, "HTTPS://github.com/o/r/pull/7").is_ok(),
+                "{os}"
+            );
         }
     }
 

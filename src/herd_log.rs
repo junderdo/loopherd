@@ -29,6 +29,14 @@ pub struct Snapshot {
 /// Folds one event into a herd's state, which starts as `null`.
 pub type Fold = fn(&mut Value, &Event);
 
+/// A herd's state as the array of its event bodies, in `seq` order.
+pub fn bodies(state: &mut Value, event: &Event) {
+    match state {
+        Value::Array(list) => list.push(event.body.clone()),
+        _ => *state = serde_json::json!([event.body]),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Appended {
     New(u64),
@@ -51,6 +59,10 @@ pub enum LogError {
         compacted: u64,
     },
     WriteIdReused(String),
+    /// The authority failed to store the write; the client retries with the same write ID.
+    Internal(String),
+    /// The authority couldn't be reached, or refused the client. Never sent on the wire.
+    Transport(String),
 }
 
 impl LogError {
@@ -63,6 +75,8 @@ impl LogError {
             LogError::CursorAhead { .. } => "cursor_ahead",
             LogError::CursorCompacted { .. } => "cursor_compacted",
             LogError::WriteIdReused(_) => "write_id_reused",
+            LogError::Internal(_) => "internal",
+            LogError::Transport(_) => "transport",
         }
     }
 }
@@ -89,6 +103,8 @@ impl std::fmt::Display for LogError {
                     "write ID {id:?} was already applied with a different body"
                 )
             }
+            LogError::Internal(message) => write!(f, "the authority failed: {message}"),
+            LogError::Transport(message) => write!(f, "the authority is unreachable: {message}"),
         }
     }
 }
@@ -106,6 +122,8 @@ pub trait HerdLog: Send + Sync {
     /// A cursor before the last compaction is [`LogError::CursorCompacted`].
     fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError>;
     fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError>;
+    /// The names of the herds that have a log, sorted.
+    fn herds(&self) -> Result<Vec<String>, LogError>;
     /// Folds `herd`'s events up to `through` into its stored snapshot and
     /// drops them. Numbering, snapshots and write-ID dedupe are unchanged;
     /// only reads after a cursor below `through` are refused. A `through` at
@@ -210,6 +228,10 @@ impl HerdLog for InProcessLog {
         })
     }
 
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        Ok(self.herds.lock().unwrap().keys().cloned().collect())
+    }
+
     fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
         check_herd(herd)?;
         let mut herds = self.herds.lock().unwrap();
@@ -257,20 +279,12 @@ pub mod conformance {
 
     use serde_json::{Value, json};
 
-    use super::{Appended, Event, Fold, HerdLog, LogError, MAX_WRITE_ID};
+    use super::{Appended, Event, Fold, HerdLog, LogError, MAX_WRITE_ID, bodies};
 
     pub type Make<'a> = &'a dyn Fn(Fold) -> Box<dyn HerdLog>;
 
-    /// The suite's state: every body so far, in order.
-    pub fn collect(state: &mut Value, event: &Event) {
-        match state {
-            Value::Array(bodies) => bodies.push(event.body.clone()),
-            _ => *state = json!([event.body]),
-        }
-    }
-
     fn new(make: Make) -> Box<dyn HerdLog> {
-        make(collect)
+        make(bodies)
     }
 
     fn append(log: &dyn HerdLog, herd: &str, write_id: &str, body: Value) -> u64 {
@@ -471,7 +485,7 @@ pub mod conformance {
         let follow = log.read_after("alpha", snapshot.cursor).unwrap();
         assert_eq!(seqs(&follow), [3, 4]);
         let mut state = snapshot.state;
-        follow.iter().for_each(|e| collect(&mut state, e));
+        follow.iter().for_each(|e| bodies(&mut state, e));
         assert_eq!(state, log.snapshot("alpha").unwrap().state);
     }
 
@@ -681,6 +695,10 @@ mod tests {
 
         fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
             self.inner.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.inner.herds()
         }
 
         fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
