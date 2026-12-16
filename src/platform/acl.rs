@@ -131,17 +131,6 @@ pub fn owned_by_me(path: &Path) -> io::Result<bool> {
     Ok(mine.iter().any(|&sid| unsafe { EqualSid(owner, sid) } != 0))
 }
 
-/// Whether `path` is owned by Administrators, as what an elevated run makes is.
-pub fn owned_by_administrators(path: &Path) -> io::Result<bool> {
-    let mut owner: PSID = null_mut();
-    let _descriptor = Descriptor::of(path, OWNER_SECURITY_INFORMATION, &mut owner)?;
-    if owner.is_null() {
-        return Ok(false);
-    }
-    // SAFETY: owner points into _descriptor, alive here.
-    Ok(unsafe { sid_string(owner) }? == "S-1-5-32-544")
-}
-
 /// This process's user SID as SDDL text, such as `S-1-5-21-…-1001`.
 fn user_sid_string() -> io::Result<String> {
     let user = token_info(TokenUser)?;
