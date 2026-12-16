@@ -163,6 +163,11 @@ mod os {
         listed
     }
 
+    /// Whether `pid` runs.
+    pub fn alive(pid: u32) -> bool {
+        running(pid, 0).is_some()
+    }
+
     /// When `pid` started, in 100ns ticks since 1601.
     pub fn start(pid: u32) -> Option<u64> {
         let handle = running(pid, 0)?;
@@ -721,7 +726,7 @@ pub struct WorkingIn {
 }
 
 #[cfg(windows)]
-pub use os::working_in;
+pub use os::{alive, working_in};
 
 /// `pid` and every process started under it, each with its start, so
 /// [`stop_tree`] later ends none whose pid was reused.
@@ -1312,6 +1317,7 @@ mod tests {
 
         assert_eq!(ProcFs.start(child.id()), None);
         assert_eq!(ProcFs.exe(child.id()), None);
+        assert!(!alive(child.id()));
         assert!(terminate(child.id()).is_err());
     }
 
@@ -1400,43 +1406,50 @@ mod tests {
         assert_eq!(ProcFs.cmdline(child.id()), None);
     }
 
-    #[test]
     #[cfg(windows)]
-    fn a_process_that_refuses_access_reads_no_command_line() {
+    struct Killed(std::process::Child);
+
+    #[cfg(windows)]
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(windows)]
+    struct Impersonating(windows_sys::Win32::Foundation::HANDLE);
+
+    #[cfg(windows)]
+    impl Drop for Impersonating {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::Security::RevertToSelf;
+            // SAFETY: undoes this thread's impersonation and closes the token once.
+            unsafe {
+                RevertToSelf();
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// A suspended child whose empty DACL refuses this thread opening it, while
+    /// this thread impersonates a token without SeDebugPrivilege until the second drops.
+    #[cfg(windows)]
+    fn refusing_child() -> (Killed, Impersonating) {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::{
-            CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, LUID,
-        };
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LUID};
         use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
         use windows_sys::Win32::Security::{
             ACL, ACL_REVISION, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, DuplicateTokenEx,
             InitializeAcl, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
-            PROTECTED_DACL_SECURITY_INFORMATION, RevertToSelf, SE_DEBUG_NAME, SE_PRIVILEGE_REMOVED,
+            PROTECTED_DACL_SECURITY_INFORMATION, SE_DEBUG_NAME, SE_PRIVILEGE_REMOVED,
             SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
             TOKEN_PRIVILEGES, TOKEN_QUERY, TokenImpersonation,
         };
         use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE, SetThreadToken,
+            GetCurrentProcess, OpenProcessToken, SetThreadToken,
         };
-
-        struct Killed(std::process::Child);
-        impl Drop for Killed {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        struct Impersonating(HANDLE);
-        impl Drop for Impersonating {
-            fn drop(&mut self) {
-                // SAFETY: undoes this thread's impersonation and closes the token once.
-                unsafe {
-                    RevertToSelf();
-                    CloseHandle(self.0);
-                }
-            }
-        }
 
         let child = Killed(suspended_child(&["x"]));
         // An empty DACL grants no one anything; std's own handle keeps full access to kill it.
@@ -1515,6 +1528,17 @@ mod tests {
         let ok = unsafe { SetThreadToken(std::ptr::null(), copy) };
         assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
         let impersonating = Impersonating(copy);
+        (child, impersonating)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_refuses_access_reads_no_command_line() {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        let (child, impersonating) = refusing_child();
 
         // SAFETY: OpenProcess takes no pointers; a non-null handle is closed at once.
         let refused = unsafe {
@@ -1534,6 +1558,17 @@ mod tests {
         let refused = refused.expect("the child's empty DACL refuses opening it");
         assert_eq!(refused.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
         assert_eq!(read, None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_refuses_access_counts_as_alive() {
+        let (child, impersonating) = refusing_child();
+
+        let refused_alive = alive(child.0.id());
+        drop(impersonating);
+
+        assert!(refused_alive);
     }
 
     #[test]
