@@ -384,7 +384,7 @@ mod os {
 ///
 /// A lock there belongs to the process that took it and ends with it, even
 /// while a child it handed the file to runs. So a handed-over lock is held on
-/// a second byte, and a file is locked while either byte is (D292).
+/// a second byte, and a file is locked while either byte is (D294).
 #[cfg(windows)]
 mod os {
     use std::fs::File;
