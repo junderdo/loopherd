@@ -1233,17 +1233,7 @@ fn revive_one(
             pane_id: holder.pane_id.clone(),
         };
     }
-    let workspace = match &record.workspace_label {
-        Some(label) => find_workspace(herdr, |w| &w.label == label),
-        None => {
-            warnings.push(format!(
-                "no workspace label recorded, using workspace ID {}",
-                record.workspace
-            ));
-            find_workspace(herdr, |w| w.id == record.workspace)
-        }
-    };
-    let workspace = match workspace {
+    let workspace = match recorded_workspace(herdr, record) {
         Ok(Some(w)) => w,
         Ok(None) => {
             let shown = record.workspace_label.as_ref().unwrap_or(&record.workspace);
@@ -1256,6 +1246,15 @@ fn revive_one(
             };
         }
     };
+    // A relabel and an ID reused after a restart look alike; say which workspace it chose.
+    if let Some(label) = &record.workspace_label
+        && *label != workspace.label
+    {
+        warnings.push(format!(
+            "workspace {} is labeled {} now, not {label}; resuming there",
+            workspace.id, workspace.label
+        ));
+    }
     let Some(session) = &record.session_id else {
         return Outcome::Skipped("no session ID recorded".into());
     };
@@ -1417,11 +1416,18 @@ fn revive_one(
     }
 }
 
-pub(crate) fn find_workspace(
+/// The workspace `record` was spawned or last revived in, by its ID: herdr
+/// relabels a workspace after its focused pane's folder, but keeps its ID
+/// across a restart. A record with no ID falls back to its label.
+pub(crate) fn recorded_workspace(
     herdr: &dyn Herdr,
-    matches: impl FnMut(&Workspace) -> bool,
+    record: &AgentRecord,
 ) -> Result<Option<Workspace>> {
-    let found: Vec<_> = herdr.workspaces()?.into_iter().filter(matches).collect();
+    let workspaces = herdr.workspaces()?.into_iter();
+    let found: Vec<_> = match (&record.workspace_label, record.workspace.as_str()) {
+        (Some(label), "") => workspaces.filter(|w| &w.label == label).collect(),
+        (_, id) => workspaces.filter(|w| w.id == id).collect(),
+    };
     match found.as_slice() {
         [] => Ok(None),
         [w] => Ok(Some(w.clone())),
@@ -2477,8 +2483,7 @@ mod tests {
     #[test]
     fn a_gone_workspace_is_skipped_and_never_recreated() {
         let cwd = tempfile::tempdir().unwrap();
-        // w1 survives under a new label: the ID was reused after a restart.
-        let herdr = FakeHerdr::new(&[("w1", "something-else")]);
+        let herdr = FakeHerdr::new(&[("w3", "loopherd")]);
         let mut ledger = ledger([record("a", cwd.path())]);
         let (out, code) = run(&herdr, &mut ledger, &request());
         assert_eq!(out, "skipped a: workspace loopherd gone");
@@ -2488,20 +2493,29 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_without_a_label_falls_back_to_the_workspace_id_with_a_warning() {
+    fn an_entry_without_a_workspace_id_falls_back_to_its_label() {
         let cwd = tempfile::tempdir().unwrap();
-        let unlabeled = AgentRecord {
-            workspace: "w2".into(),
-            workspace_label: None,
+        let herdr = FakeHerdr::new(&[("w3", "loopherd")]);
+        let mut ledger = ledger([AgentRecord {
+            workspace: String::new(),
             ..record("a", cwd.path())
-        };
-        let herdr = herdr();
-        let mut ledger = ledger([unlabeled]);
+        }]);
+        let (out, _) = run(&herdr, &mut ledger, &request());
+        assert_eq!(out, "resumed a w3:p1");
+        assert_eq!(ledger.0["a"].workspace, "w3");
+    }
+
+    #[test]
+    fn resumes_in_its_workspace_after_herdr_relabels_it_naming_the_new_label() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "prototype-37-sky-labels")]);
+        let mut ledger = ledger([record("a", cwd.path())]);
         let (out, _) = run(&herdr, &mut ledger, &request());
         assert_eq!(
             out,
-            "warning a: no workspace label recorded, using workspace ID w2\n\
-             skipped a: workspace w2 gone"
+            "warning a: workspace w1 is labeled prototype-37-sky-labels now, not loopherd; \
+             resuming there\n\
+             resumed a w1:p1"
         );
     }
 
@@ -2718,17 +2732,6 @@ mod tests {
         let (out, _) = run(&herdr, &mut ledger, &request());
 
         assert_eq!(out, format!("resumed a {pane}"));
-    }
-
-    #[test]
-    fn records_the_workspace_id_its_label_has_now() {
-        let cwd = tempfile::tempdir().unwrap();
-        let herdr = FakeHerdr::new(&[("w3", "loopherd")]);
-        let mut ledger = ledger([record("a", cwd.path())]);
-        let (out, _) = run(&herdr, &mut ledger, &request());
-        assert_eq!(out, "resumed a w3:p1");
-        assert_eq!(ledger.0["a"].workspace, "w3");
-        assert_eq!(ledger.0["a"].tab_id.as_deref(), Some("w3:t1"));
     }
 
     #[test]

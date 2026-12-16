@@ -116,7 +116,7 @@ fn follow_move(
             }
             m.pane_id = pane.into();
             m.workspace = workspace.into();
-            // The payload has no label, and the old one would send a revive back.
+            // The payload has no label, and the old one names another workspace.
             m.workspace_label = None;
         }
         m.tab_id = Some(tab.into());
