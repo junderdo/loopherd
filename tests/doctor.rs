@@ -59,7 +59,8 @@ fn sandbox_with(status: &str) -> Sandbox {
     );
     executable(
         &bin.join("claude"),
-        "#!/bin/sh\necho '2.1.319 (Claude Code)'\n",
+        "#!/bin/sh\ncase \"$*\" in\n'auth status') echo '{\"loggedIn\": true}' ;;\n\
+         *) echo '2.1.319 (Claude Code)' ;;\nesac\n",
     );
     // Where an npm-installed Claude Code looks for its seccomp filter, refusing as it would.
     let arch = if cfg!(target_arch = "aarch64") {
@@ -225,7 +226,7 @@ fn a_sound_install_prints_one_line_and_exits_0() {
     let s = sandbox(Some("0.9.5"));
     s.install_hooks();
     let out = s.doctor(&[]);
-    assert_eq!(stdout(&out), "doctor: 20 ok, 0 warnings, 0 failures\n");
+    assert_eq!(stdout(&out), "doctor: 21 ok, 0 warnings, 0 failures\n");
     assert_eq!(out.status.code(), Some(0));
 }
 
@@ -296,7 +297,7 @@ fn missing_hooks_in_the_given_settings_fail_naming_install_hook_and_exit_1() {
         "{text}"
     );
     assert!(
-        text.ends_with("doctor: 11 ok, 6 warnings, 4 failures\n"),
+        text.ends_with("doctor: 12 ok, 6 warnings, 4 failures\n"),
         "{text}"
     );
     assert_eq!(out.status.code(), Some(1));
@@ -476,13 +477,13 @@ fn verbose_lists_every_check_and_json_gives_them_as_data() {
     let s = sandbox(Some("0.9.5"));
     s.install_hooks();
     let verbose = stdout(&s.doctor(&["--verbose"]));
-    assert_eq!(verbose.lines().count(), 21, "{verbose}");
+    assert_eq!(verbose.lines().count(), 22, "{verbose}");
     assert!(verbose.contains("ok herdr version: 0.9.5\n"), "{verbose}");
     let out = s.doctor(&["--json"]);
     let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(data["ok"], 20);
+    assert_eq!(data["ok"], 21);
     // Windows checks for Git Bash ahead of herdr.
-    let at = if cfg!(windows) { 14 } else { 13 };
+    let at = if cfg!(windows) { 15 } else { 14 };
     assert_eq!(data["checks"][at]["name"], "herdr version");
     assert_eq!(out.status.code(), Some(0));
 }
@@ -523,7 +524,7 @@ fn the_herdr_plugin_only_ever_warns() {
         let out = s.doctor(&[]);
         assert_eq!(
             stdout(&out),
-            format!("{line}doctor: 19 ok, 1 warnings, 0 failures\n")
+            format!("{line}doctor: 20 ok, 1 warnings, 0 failures\n")
         );
         assert_eq!(out.status.code(), Some(0));
     }
@@ -606,9 +607,18 @@ fn a_herd_narrows_the_herd_checks_and_an_unknown_one_exits_2() {
     )
     .unwrap();
     fs::write(herds.join("broken.toml"), "colour = 1\n").unwrap();
+    let trusted = fs::canonicalize(&repo).unwrap().display().to_string();
+    let projects =
+        serde_json::json!({ "projects": { trusted: { "hasTrustDialogAccepted": true } } });
+    fs::create_dir_all(s.dir.path().join("claude")).unwrap();
+    fs::write(
+        s.dir.path().join("claude/.claude.json"),
+        projects.to_string(),
+    )
+    .unwrap();
     assert_eq!(s.doctor(&[]).status.code(), Some(1));
     let out = s.doctor(&["h"]);
-    assert_eq!(stdout(&out), "doctor: 22 ok, 0 warnings, 0 failures\n");
+    assert_eq!(stdout(&out), "doctor: 24 ok, 0 warnings, 0 failures\n");
     assert_eq!(out.status.code(), Some(0));
     let out = s.doctor(&["nope"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
@@ -646,7 +656,7 @@ fn a_herdr_that_wedges_listing_agents_fails_after_the_deadline_instead_of_hangin
          herdr didn't answer plugin list within 5s; \
          fix: run `herdr plugin list --plugin loopherd` to see why\n\
          failure members: herdr didn't list its agents within 5s; fix: restart herdr's server\n\
-         doctor: 19 ok, 1 warnings, 1 failures\n"
+         doctor: 20 ok, 1 warnings, 1 failures\n"
     );
     assert_eq!(out.status.code(), Some(1));
 }
@@ -841,7 +851,7 @@ fn a_newer_release_warns_and_names_the_update() {
         format!(
             "warning release: loopherd v999.0.0 is out, this is {VERSION}; \
              fix: loopherd update, then herdr plugin update loopherd\n\
-             doctor: 20 ok, 1 warnings, 0 failures\n"
+             doctor: 21 ok, 1 warnings, 0 failures\n"
         )
     );
     assert_eq!(out.status.code(), Some(0));
@@ -854,7 +864,7 @@ fn an_unreachable_release_lookup_leaves_doctor_clean() {
     let s = sandbox(Some("0.9.5"));
     s.install_hooks();
     let out = s.doctor(&[]);
-    assert_eq!(stdout(&out), "doctor: 20 ok, 0 warnings, 0 failures\n");
+    assert_eq!(stdout(&out), "doctor: 21 ok, 0 warnings, 0 failures\n");
     assert!(s.curl_log().contains("/latest"), "{}", s.curl_log());
 }
 
@@ -869,10 +879,10 @@ fn doctor_offline_and_release_check_false_make_no_lookup() {
         .env("LOOPHERD_DOCTOR_OFFLINE", "1")
         .output()
         .unwrap();
-    assert_eq!(stdout(&out), "doctor: 20 ok, 0 warnings, 0 failures\n");
+    assert_eq!(stdout(&out), "doctor: 21 ok, 0 warnings, 0 failures\n");
     let set = s.loopherd(&["config", "set", "doctor.release_check", "false"]);
     assert!(set.status.success(), "{set:?}");
     let out = s.doctor(&[]);
-    assert_eq!(stdout(&out), "doctor: 20 ok, 0 warnings, 0 failures\n");
+    assert_eq!(stdout(&out), "doctor: 21 ok, 0 warnings, 0 failures\n");
     assert_eq!(s.curl_log(), "");
 }
