@@ -609,8 +609,14 @@ fn plain_file(path: &Path, options: &mut OpenOptions, create: Create) -> std::io
         windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
     );
     let file = match open_with_mode(options, path, MARK_MODE, create) {
+        // ELOOP is a link at `path` itself only when its own entry is one.
         #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(not_plain()),
+        Err(e)
+            if e.raw_os_error() == Some(libc::ELOOP)
+                && path.symlink_metadata().is_ok_and(|m| m.is_symlink()) =>
+        {
+            return Err(not_plain());
+        }
         file => file?,
     };
     if !file.metadata()?.is_file() || links(&file)? != 1 {
@@ -644,8 +650,8 @@ impl std::fmt::Display for NotPlain {
 
 impl std::error::Error for NotPlain {}
 
-/// How to fix a mailbox file at `path` that `e` couldn't read. A planted
-/// link, FIFO, hard link or directory is readable already, so it has to go.
+/// How to fix a mailbox file at `path` that `e` couldn't read. A link, FIFO,
+/// hard link or directory there is refused whatever its mode, so it has to go.
 pub fn unreadable_fix(path: impl std::fmt::Display, e: &anyhow::Error) -> String {
     let not_plain = (e.chain())
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>()?.get_ref())
