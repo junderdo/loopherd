@@ -293,6 +293,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D284](decisions/D284.md) | From LH-1114. Repo paths loopherd hands git or writes to a herd file carry no Windows `\\?\` prefix (`dunce`); git fails on a verbatim `GIT_COMMON_DIR`. |
 | [D285](decisions/D285.md) | Amends D235. Revive checks a waiting handoff before waiting on a lead's pane, so an alive waiting lead isn't held for herdr to start it; a watch-lock fault on a waiting lead still fails revive, its line naming the fault then the restart step (LH-925). |
 | [D286](decisions/D286.md) | Amends D281. loopherd runs PATH's `herdr`, else `HERDR_BIN_PATH`'s, so the Windows plugin reaches herdr with no wrapper; `install.ps1` says to restart herdr's server when it added `bin` to the Path and offered the plugin (LH-1132). |
+| [D287](decisions/D287.md) | Refines D264 for member clones (LH-1022). No git loopherd runs in a member clone reads its `.git` config: catch-up and a worker clone's move run through the borrowed git dir, fetching into the clone's store and writing index, HEAD and refs back under git's `.lock` files, refusing a clone that changed or is symlinked, with auto gc off; Windows removal stops fsmonitor with an empty common dir; a planted `commondir` or `config.worktree` no longer refuses. |
 
 ## Emerging model
 
