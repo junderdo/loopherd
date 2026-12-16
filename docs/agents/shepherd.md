@@ -15,7 +15,7 @@ loopherd is out: recommend the human run `loopherd update`, then `herdr plugin
 update loopherd`, and restart any open `loopherd view`; don't run them yourself.
 
 A small change the human asks for directly, with no card, goes to a subagent
-(D299): cut a worktree at `../worktrees/<branch-slug>` from the main checkout
+(D300): cut a worktree at `../worktrees/<branch-slug>` from the main checkout
 on a `<type>/<slug>` branch (no LH key), have it pass the checks in
 `AGENTS.md`, push as junderdo (see Gotchas), and open the PR with
 `--assignee @me`.

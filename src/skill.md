@@ -81,7 +81,7 @@ worktree, then brief a subagent to make the change there (the `builder`
 agent type, else a general-purpose subagent). Spot-check what it returns
 and commit, push or open a PR as the human asks. Your context has to last
 the session; the subagent holds the file dumps and you keep the conclusion.
-Larger work still goes through the herd as a task (D299).
+Larger work still goes through the herd as a task (D300).
 
 ### Setting up a project
 
