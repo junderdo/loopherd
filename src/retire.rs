@@ -1615,7 +1615,7 @@ mod tests {
     #[test]
     fn close_judges_merged_against_origins_current_default_not_a_stale_origin_head() {
         let root = tempfile::tempdir().unwrap();
-        let (herdr, mut ledger, _repo) = spawned_in_worktree(root.path(), "feat/new");
+        let (herdr, mut ledger, _repo) = spawned_in_linked_worktree(root.path(), "feat/new");
         let wt = root.path().join("proj/worktrees/feat-new");
         move_origin_default(root.path(), "staging");
         commit_file(&wt, "f", "work");

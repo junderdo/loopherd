@@ -1487,7 +1487,8 @@ mod tests {
              sandbox = \"prefer\" in herd h to start it unsandboxed"
         );
 
-        let h = herd("sandbox = \"prefer\"");
+        // Without a sandbox there are no sockets to open: unix_sockets is ignored.
+        let h = herd("sandbox = \"prefer\"\nunix_sockets = \"all\"");
         let launch = prepare(
             &h.paths,
             "w1",
@@ -1500,6 +1501,13 @@ mod tests {
         assert_eq!(
             launch.unsandboxed(),
             Some("Claude Code has no sandbox on native Windows")
+        );
+        assert_eq!(
+            launch.warnings("w1"),
+            [
+                "w1 runs unsandboxed (Claude Code has no sandbox on native Windows); run the herd \
+              in WSL2 to sandbox its members"
+            ]
         );
     }
 

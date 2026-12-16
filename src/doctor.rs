@@ -11,8 +11,8 @@ use serde::Serialize;
 use anyhow::{Result, bail};
 
 use crate::authority::{Authority, EmbeddedAuthority, Paused};
-use crate::herd::MergeGuard;
 use crate::herd::Paths;
+use crate::herd::{MergeGuard, Switches};
 use crate::herdr::{Agent, Herdr, Server};
 use crate::ledger::AgentRecord;
 use crate::merge_guard::{DEFAULT_BRANCH_RULESET, FORCE_PUSH_RULESET};
@@ -233,12 +233,25 @@ fn worktree_root_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
 /// Fails only while some herd has a lead to run in the sandbox, or, for a
 /// filter that can't block Unix sockets, a lead it would refuse.
 fn sandbox_check(install: &Install, setup: &Result<Setup>) -> Check {
+    let has_lead = |paths: &Paths| {
+        paths.definitions.names().is_ok_and(|herds| {
+            herds
+                .iter()
+                .any(|herd| crate::herd::lead_sandbox(paths, herd).is_ok())
+        })
+    };
     if install.native_windows {
+        let detail = match setup {
+            Ok(setup) if has_lead(&setup.paths) => {
+                "no Claude Code sandbox on native Windows; leads and members run with your \
+                 credentials and reach herdr's pipe"
+            }
+            _ => "no Claude Code sandbox on native Windows; members run with your credentials",
+        };
         return Check {
             name: "sandbox".into(),
             status: Status::Info,
-            detail: "no Claude Code sandbox on native Windows; members run with your credentials"
-                .into(),
+            detail: detail.into(),
             fix: None,
         };
     }
@@ -248,13 +261,6 @@ fn sandbox_check(install: &Install, setup: &Result<Setup>) -> Check {
             return sockets_check(why, fix, setup);
         }
         Err(Unavailable { why, fix }) => (why, fix),
-    };
-    let has_lead = |paths: &Paths| {
-        paths.definitions.names().is_ok_and(|herds| {
-            herds
-                .iter()
-                .any(|herd| crate::herd::lead_sandbox(paths, herd).is_ok())
-        })
     };
     match setup {
         Ok(setup) if !has_lead(&setup.paths) => warning(
@@ -287,6 +293,10 @@ fn sockets_check(why: &str, fix: &str, setup: &Result<Setup>) -> Check {
 
 /// A running lead without its sandbox, by `prefer` or from before it had one.
 pub(crate) fn lead_sandbox_check(paths: &Paths, lead: &AgentRecord) -> Option<Check> {
+    // The sandbox fact says it: Windows has no sandbox to resume a lead in.
+    if paths.native_windows {
+        return None;
+    }
     let started_with_it =
         crate::sandbox::launched_with_settings(paths, &lead.name, &lead.claude_args);
     let why = match &lead.unsandboxed {
@@ -628,6 +638,26 @@ fn self_restart_checks(set: Option<bool>, config: &Path, install: &Install) -> V
     checks
 }
 
+/// Why herd `herd`'s lead, with these switches and mode, can't start on native Windows.
+fn windows_lead_checks(herd: &str, lead: Option<(Switches, SandboxMode)>) -> Vec<Check> {
+    let Some((switches, mode)) = lead else {
+        return vec![];
+    };
+    let mut checks = vec![];
+    if mode == SandboxMode::Require {
+        checks.push(failure(
+            &format!("herd {herd} sandbox"),
+            "require: Claude Code has no sandbox on native Windows, so its lead can't start".into(),
+            format!("loopherd herd set {herd} lead.sandbox '\"prefer\"', or run the herd in WSL2"),
+        ));
+    }
+    if switches.install {
+        let (why, fix) = crate::sandbox::windows_install_refusal(&format!("lead-{herd}"), herd);
+        checks.push(failure(&format!("herd {herd} install"), why, fix));
+    }
+    checks
+}
+
 fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
     let herds = match only {
         Some(herd) => vec![herd.to_string()],
@@ -694,7 +724,10 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
             }
             _ => {}
         }
-        if let Ok((_, SandboxMode::Prefer)) = crate::herd::lead_sandbox(paths, &herd) {
+        let lead = crate::herd::lead_sandbox(paths, &herd);
+        if paths.native_windows {
+            checks.extend(windows_lead_checks(&herd, lead.ok()));
+        } else if let Ok((_, SandboxMode::Prefer)) = lead {
             checks.push(warning(
                 &format!("herd {herd} sandbox"),
                 "prefer: its lead starts without the sandbox, guarded by its tool hook alone, \
@@ -717,8 +750,11 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
                 format!("loopherd herd set {herd} worker.sandbox '\"require\"'"),
             ));
         }
-        checks.extend(loosened_checks(paths, &herd));
-        checks.extend(exposure_checks(paths, &herd, runs));
+        // Both judge a sandbox native Windows doesn't have.
+        if !paths.native_windows {
+            checks.extend(loosened_checks(paths, &herd));
+            checks.extend(exposure_checks(paths, &herd, runs));
+        }
         checks.extend(lead_arg_checks(paths, &herd));
         if let Ok(wanted) = crate::herd::lead_mcp_servers(paths, &herd) {
             let check = format!("herd {herd} mcp_servers");
@@ -3475,19 +3511,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn on_native_windows_the_sandbox_probes_give_way_to_one_fact() {
-        let mut m = machine(&ALL);
+    /// `m` as native Windows, where Claude Code has no sandbox.
+    fn on_windows(m: &mut Machine) {
         m.install.native_windows = true;
         m.install.sandbox = Err(crate::sandbox::no_windows_sandbox());
+        if let Ok(setup) = &mut m.setup {
+            setup.paths.native_windows = true;
+        }
+    }
+
+    /// Herd `h`, whose `[lead]` adds `lead`, with a lead `lead-h` running hook-only.
+    fn windows_lead(m: &Machine, lead: &str) {
         let repo = m.herd("h");
         m.herd_file(
             "h",
             &format!(
-                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\nunix_sockets = \"all\"\n",
+                "repo = {:?}\n[lead]\nprompt = \"go\"\n{lead}\n",
                 repo.to_str().unwrap()
             ),
         );
+        let settings = crate::sandbox::settings_file(m.paths(), "lead-h");
+        let mut running = member("lead-h", "h", "w1:p1", None);
+        running.role = Some(crate::ledger::Role::Lead);
+        running.claude_args = vec!["--settings".into(), settings.display().to_string()];
+        running.unsandboxed = Some(crate::sandbox::no_windows_sandbox().why);
+        m.ledger(&[running]);
+    }
+
+    #[test]
+    fn on_native_windows_the_sandbox_probes_give_way_to_one_fact() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        m.herd("h");
 
         let (out, _) = run(&m, &herdr());
 
@@ -3503,10 +3558,89 @@ mod tests {
     }
 
     #[test]
+    fn on_native_windows_prefer_leads_fold_into_the_no_sandbox_fact_without_warnings() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"\nunix_sockets = \"all\"");
+
+        let (out, _) = run(&m, &herdr());
+
+        let problems = problems(&m, &herdr());
+        assert!(
+            !problems.iter().any(|p| p.contains("sandbox")),
+            "{problems:?}"
+        );
+        let sandbox: Vec<&str> = out.lines().filter(|l| l.contains(" sandbox:")).collect();
+        assert_eq!(
+            sandbox,
+            [
+                "info sandbox: no Claude Code sandbox on native Windows; leads and members run \
+                 with your credentials and reach herdr's pipe"
+            ]
+        );
+    }
+
+    #[test]
+    fn on_native_windows_settings_that_would_loosen_a_lead_s_sandbox_say_nothing() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"");
+        user_settings(&m, r#"{"sandbox": {"excludedCommands": ["docker *"]}}"#);
+
+        let problems = problems(&m, &herdr());
+
+        assert!(
+            !problems.iter().any(|p| p.contains("herd h sandbox")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn on_native_windows_a_herd_whose_lead_requires_the_sandbox_fails() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "");
+
+        let found: Vec<String> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.contains("herd h sandbox"))
+            .collect();
+
+        assert_eq!(
+            found,
+            [
+                "failure herd h sandbox: require: Claude Code has no sandbox on native Windows, \
+                 so its lead can't start; fix: loopherd herd set h lead.sandbox '\"prefer\"', \
+                 or run the herd in WSL2"
+            ]
+        );
+    }
+
+    #[test]
+    fn on_native_windows_a_herd_whose_lead_installs_fails() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"\ninstall = true");
+
+        let found: Vec<String> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.contains("herd h install"))
+            .collect();
+
+        assert_eq!(
+            found,
+            [
+                "failure herd h install: lead-h can't start on native Windows with install = \
+                 true, which runs a source install of loopherd that Windows doesn't have yet; \
+                 fix: loopherd herd set h lead.install false"
+            ]
+        );
+    }
+
+    #[test]
     fn on_native_windows_doctor_warns_while_long_paths_are_off() {
         let mut m = machine(&ALL);
-        m.install.native_windows = true;
-        m.install.sandbox = Err(crate::sandbox::no_windows_sandbox());
+        on_windows(&mut m);
         m.install.long_paths = Some(false);
 
         assert_eq!(
@@ -3526,8 +3660,7 @@ mod tests {
     #[test]
     fn on_native_windows_doctor_warns_about_a_herd_whose_worktrees_root_is_long() {
         let mut m = machine(&ALL);
-        m.install.native_windows = true;
-        m.install.sandbox = Err(crate::sandbox::no_windows_sandbox());
+        on_windows(&mut m);
         m.herd("short");
         let deep = m.dir.path().join(format!("repos/{}", "d".repeat(80)));
         std::fs::create_dir_all(deep.join(".git")).unwrap();

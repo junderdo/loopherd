@@ -126,8 +126,8 @@ gate = ["npm run lint", "npm test"]
 # or "credentials".
 # merge_guard = "hook"
 # "require" (default) refuses to start the lead without the Claude Code
-# sandbox; "prefer" starts it guarded by its hook alone. Only the human
-# loosens it.
+# sandbox; "prefer" starts it guarded by its hook alone, which native
+# Windows, with no sandbox, needs. Only the human loosens it.
 # sandbox = "require"
 ```
 
