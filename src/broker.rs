@@ -3756,7 +3756,7 @@ fn stop_file(paths: &Paths, lead: &str) -> PathBuf {
 
 #[cfg(test)]
 pub mod testing {
-    /// Leaves `lead` a restart owed, as one that failed does.
+    /// Leaves `lead` a restart owed, as one that failed or never began does.
     pub fn owe_restart(paths: &crate::herd::Paths, lead: &str) {
         super::owe_restart(paths, lead).unwrap();
     }
