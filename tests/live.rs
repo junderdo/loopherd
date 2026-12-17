@@ -2949,6 +2949,18 @@ impl Drop for CloseTabId {
     }
 }
 
+/// Closes a workspace by id when dropped.
+struct CloseWorkspace(String);
+
+impl Drop for CloseWorkspace {
+    fn drop(&mut self) {
+        dev("herdr")
+            .args(["workspace", "close", &self.0])
+            .output()
+            .unwrap();
+    }
+}
+
 #[test]
 fn a_status_change_and_a_split_on_a_dev_pane_reach_the_event_subscriber() {
     if !live_enabled() {
@@ -4307,26 +4319,33 @@ fn s_in_a_view_pane_starts_the_shepherd_beside_it_then_focuses_it() {
     s_starts_the_shepherd_then_focuses_it(Some("stacked"));
 }
 
-/// Presses `s` in a view in a new tab, with `view.layout` set to `layout`,
-/// checks the shepherd starts on its side, that `s` then focuses it, and
-/// that `v` moves it to the other side with its Claude still running.
+/// Presses `s` in a view in a new tab of a workspace of its own, with
+/// `view.layout` set to `layout`, checks the shepherd starts on its side,
+/// that `s` then focuses it, and that `v` moves it to the other side with
+/// its Claude still running.
 fn s_starts_the_shepherd_then_focuses_it(layout: Option<&str>) {
-    let label = assert_dev_session();
+    assert_dev_session();
     let shepherd_before = dev("herdr").args(["agent", "get", "shepherd"]).output();
     assert!(
         !shepherd_before.unwrap().status.success(),
         "loopherd-dev already has an agent named shepherd; close it first"
     );
-    let workspaces = herdr_ok(&["workspace", "list"]);
-    let workspace = workspaces["result"]["workspaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["label"] == label.as_str())
-        .unwrap()["workspace_id"]
+    // Not the shared workspace: parallel tests open and close tabs there,
+    // which would break the tab count and active tab checked around `v`.
+    let created = herdr_ok(&[
+        "workspace",
+        "create",
+        "--cwd",
+        env!("CARGO_MANIFEST_DIR"),
+        "--label",
+        &format!("lh-live-shepherd-{}", std::process::id()),
+        "--no-focus",
+    ]);
+    let workspace = created["result"]["workspace"]["workspace_id"]
         .as_str()
         .unwrap()
         .to_string();
+    let _close_workspace = CloseWorkspace(workspace.clone());
     let (state, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     if let Some(layout) = layout {
         let text = format!("[view]\nlayout = \"{layout}\"\n");

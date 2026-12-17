@@ -578,8 +578,9 @@ fn without_a_terminal_each_offer_is_skipped_saying_how_to_be_asked() {
 }
 
 impl Release {
-    /// The installer as `curl | sh` on a pty fed `typed`, or None where
-    /// util-linux `script` isn't available.
+    /// The installer as `curl | sh` on a pty fed `typed` then a no to the
+    /// allow rules, the last offer, or None where util-linux `script` isn't
+    /// available.
     fn install_on_terminal(&self, envs: &[(&str, &str)], typed: &str) -> Option<String> {
         self.install_on_terminal_with_path(&self.path(), envs, typed)
     }
@@ -616,7 +617,7 @@ impl Release {
         }
         let mut child = cmd.spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        std::io::Write::write_all(&mut stdin, typed.as_bytes()).unwrap();
+        std::io::Write::write_all(&mut stdin, format!("{typed}\n").as_bytes()).unwrap();
         drop(stdin);
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{}", text(&out));
@@ -1191,7 +1192,7 @@ fn on_a_terminal_an_update_offers_nothing_and_plays_no_splash() {
     assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
     assert_eq!(
         release.log(),
-        "v0.2.0 install-hook\nv0.2.0 setup\nv0.2.0 doctor\n"
+        "v0.2.0 install-hook\nv0.2.0 install-allows --update\nv0.2.0 setup\nv0.2.0 doctor\n"
     );
 }
 

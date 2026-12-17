@@ -5455,6 +5455,9 @@ args = ["--model", "opus"]
         );
         let prompt = &herdr.prompts()[0].1;
         assert!(prompt.contains("scripts/trello show LH-345"), "{prompt}");
+        let label_check = prompt.find("grill:batch").unwrap();
+        let claim = prompt.find("move LH-345 \"In Progress\"").unwrap();
+        assert!(label_check < claim, "{prompt}");
         assert_eq!(
             prompt.matches("herdr agent focus w1:p9").count(),
             2,

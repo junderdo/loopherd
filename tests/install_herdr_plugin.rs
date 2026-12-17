@@ -305,8 +305,9 @@ exec "$@"
         self.shell_on_terminal(path, &shell, answers)
     }
 
-    /// Runs `shell` on a pty under `path`, typing `answers`, and returns what
-    /// it printed; None where util-linux `script` isn't available.
+    /// Runs `shell` on a pty under `path`, typing `answers` then a no to the
+    /// allow rules, the last offer, and returns what it printed; None where
+    /// util-linux `script` isn't available.
     fn shell_on_terminal(&self, path: &str, shell: &str, answers: &str) -> Option<String> {
         let util_linux = Command::new("script")
             .arg("--version")
@@ -334,7 +335,7 @@ exec "$@"
             .stdin
             .take()
             .unwrap()
-            .write_all(answers.as_bytes())
+            .write_all(format!("{answers}\n").as_bytes())
             .unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{out:?}");

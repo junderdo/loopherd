@@ -2364,6 +2364,9 @@ fn c() {}
     const STATE_PATH_CALLERS: &[(&str, &str)] = &[
         // A test's `Paths`, whose state dir is a temp dir.
         ("herd.rs", "state_dir"),
+        // The allow rules this host's install added to Claude's user settings (D274).
+        ("main.rs", "run_install_allows"),
+        ("install_allows.rs", "record_path"),
         // The authority's herd logs, journaled under this host's state dir.
         ("main.rs", "run_authority_serve"),
         // The LFS lock ledger, shared by every herd on this host (D299).

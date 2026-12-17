@@ -185,11 +185,15 @@ holds no `max` slot, is never asked to hand off, and is left out of
 `stats`. A watch wakes on its `gone` and its `done` (a grill's PR, D250)
 alone, and a lead's watch also on its `merged`.
 
-A grill runs interactively or in batch: the `grill:batch` label picks
-batch, where it answers every question with its pick and the human accepts
-or overrides by number once ([D132](decisions/D132.md)). The human adds the
-label, or the shepherd at the human's request, and a batch grill always runs
-unattended as `grill-batch`, never through `add`
+A grill runs interactively or in batch, where it answers every question
+with its pick and the human accepts or overrides by number once
+([D132](decisions/D132.md)). The attended grill `init` writes offers batch
+in its pane: the human asks for it there, at the start or partway ("batch
+the rest") ([D148](decisions/D148.md)). A herd whose queue routes
+`grill:batch` cards to a `grill-batch` template
+([D179](decisions/D179.md)) picks batch by that label instead: the human
+adds it, or the shepherd at the human's request, and that herd's batch grill
+always runs unattended as `grill-batch`, never through `add`
 ([D298](decisions/D298.md)).
 
 ### Slotless templates

@@ -6,7 +6,7 @@ usage() {
 Usage: scripts/install --update [--settings <file>] [install-hook args...]
        scripts/install [--no-splash]
                        [[--with-agents] [--with-skills] [--with-herdr-plugin]
-                        [--with-herdr-keys] [--lead-defaults [<switches>]]
+                        [--with-herdr-keys] [--with-allows] [--lead-defaults [<switches>]]
                         [--context [<values>]]
                         [--revive-on-startup [true|false]] | --no-extras]
                        [--settings <file>] [install-hook args...]
@@ -16,7 +16,8 @@ Stop, StopFailure, SessionStart, PreToolUse, UserPromptSubmit, SubagentStart,
 SubagentStop and PermissionRequest hooks and the loopherd skill.
 On a terminal it then offers loopherd's agent types (builder, reviewer,
 researcher, scout), the mattpocock-skills plugin, loopherd's herdr
-plugin and herdr key bindings for that plugin's actions, each default no,
+plugin, herdr key bindings for that plugin's actions, and allow rules
+for the shepherd's routine loopherd commands, each default no,
 then runs `loopherd setup`, which asks, while
 config.toml leaves them unset, which lead switches are on wherever a herd
 file's [lead] doesn't set them, the context window and handoff limits, and
@@ -25,8 +26,8 @@ start either way). Last, unless --remove, it runs
 `loopherd doctor` (against --settings when given), whose failures don't
 fail the install.
 Other arguments go to `loopherd install-hook`. --remove takes out the
-hooks and skill but still installs the binary, so it still records the
-source install for `loopherd update`.
+hooks and skill, and the allow rules loopherd added, but still installs
+the binary, so it still records the source install for `loopherd update`.
 
   scripts/install                      hooks in ~/.claude/settings.json, skill in ~/.agents/skills linked from ~/.claude/skills
   scripts/install --settings <file>    hooks in <file>, skill in .agents/skills beside it linked from skills/
@@ -36,6 +37,8 @@ source install for `loopherd update`.
   scripts/install --with-herdr-plugin  also install or update loopherd's herdr plugin, asking nothing else
   scripts/install --with-herdr-keys    also bind prefix+m and prefix+shift+m to the plugin's views in herdr's
                                        config.toml, asking nothing else
+  scripts/install --with-allows        also allow the shepherd's routine loopherd commands in the settings file,
+                                       asking nothing else (loopherd install-allows)
   scripts/install --lead-defaults      ask about the lead switches again, current values as defaults
   scripts/install --lead-defaults merge,install
                                        turn those lead switches on and the rest off (or: none), asking nothing else
@@ -47,8 +50,8 @@ source install for `loopherd update`.
                                        set it (or: false), asking nothing else
   scripts/install --no-extras          install no extras and run no setup, without the questions
   scripts/install --update             reinstall after a git pull: no splash, and offers none of a fresh
-                                       install's extras; refreshes loopherd's agent types only if it installed
-                                       them, prints the update command for an installed mattpocock-skills
+                                       install's extras; refreshes loopherd's agent types and allow rules only
+                                       where it installed them, prints the update command for an installed mattpocock-skills
                                        plugin, then runs plain loopherd setup, which asks only about settings
                                        still unset
   scripts/install -h, --help           print this and exit
@@ -71,6 +74,7 @@ agents=ask
 skills=ask
 herdr_plugin=ask
 herdr_keys=ask
+allows=ask
 setup_args=()
 no_extras=
 updating=
@@ -99,6 +103,7 @@ for arg in "$@"; do
     --with-skills) skills=yes ;;
     --with-herdr-plugin) herdr_plugin=yes ;;
     --with-herdr-keys) herdr_keys=yes ;;
+    --with-allows) allows=yes ;;
     --no-extras) no_extras=1 ;;
     --update) updating=1 ;;
     --lead-defaults | --context | --revive-on-startup) setup_args+=("$arg") want_value=$arg ;;
@@ -114,20 +119,21 @@ done
 setup=ask
 [[ ${#setup_args[@]} -eq 0 ]] || setup=given
 if [[ -n "$updating" ]]; then
-  [[ -z "$no_extras$removing" && "$agents$skills$herdr_plugin$herdr_keys$setup" == askaskaskaskask ]] || { echo "install: --update can't go with --no-extras, --remove, --with-agents, --with-skills, --with-herdr-plugin, --with-herdr-keys, --lead-defaults, --context or --revive-on-startup" >&2; exit 2; }
-  splash= agents=update skills=update herdr_plugin=no herdr_keys=no
+  [[ -z "$no_extras$removing" && "$agents$skills$herdr_plugin$herdr_keys$allows$setup" == askaskaskaskaskask ]] || { echo "install: --update can't go with --no-extras, --remove, --with-agents, --with-skills, --with-herdr-plugin, --with-herdr-keys, --with-allows, --lead-defaults, --context or --revive-on-startup" >&2; exit 2; }
+  splash= agents=update skills=update herdr_plugin=no herdr_keys=no allows=update
 elif [[ -n "$no_extras" ]]; then
-  [[ "$agents$skills$herdr_plugin$herdr_keys$setup" == askaskaskaskask ]] || { echo "install: --no-extras can't go with --with-agents, --with-skills, --with-herdr-plugin, --with-herdr-keys, --lead-defaults, --context or --revive-on-startup" >&2; exit 2; }
-  agents=no skills=no herdr_plugin=no herdr_keys=no setup=no
-elif [[ "$agents$skills$herdr_plugin$herdr_keys$setup" != askaskaskaskask ]]; then
+  [[ "$agents$skills$herdr_plugin$herdr_keys$allows$setup" == askaskaskaskaskask ]] || { echo "install: --no-extras can't go with --with-agents, --with-skills, --with-herdr-plugin, --with-herdr-keys, --with-allows, --lead-defaults, --context or --revive-on-startup" >&2; exit 2; }
+  agents=no skills=no herdr_plugin=no herdr_keys=no allows=no setup=no
+elif [[ "$agents$skills$herdr_plugin$herdr_keys$allows$setup" != askaskaskaskaskask ]]; then
   # Naming one extra means just those, with no questions.
   [[ "$agents" == yes ]] || agents=no
   [[ "$skills" == yes ]] || skills=no
   [[ "$herdr_plugin" == yes ]] || herdr_plugin=no
   [[ "$herdr_keys" == yes ]] || herdr_keys=no
+  [[ "$allows" == yes ]] || allows=no
   [[ "$setup" == given ]] || setup=no
 fi
-[[ -z "$removing" ]] || agents=no skills=no herdr_plugin=no herdr_keys=no setup=no
+[[ -z "$removing" ]] || agents=no skills=no herdr_plugin=no herdr_keys=no allows=no setup=no
 
 lead_switches=(merge install rebase new_cards design_escalation blocked_dialogs follow_ups_ready)
 trim() { local s=${1#"${1%%[![:space:]]*}"}; echo "${s%"${s##*[![:space:]]}"}"; }
@@ -259,8 +265,9 @@ fi
 
 # The ${..+..} form: bash before 4.4 calls an empty array unbound under set -u.
 "$bin_dir/loopherd" install-hook ${args[@]+"${args[@]}"}
+[[ -z "$removing" ]] || "$bin_dir/loopherd" install-allows --remove ${settings:+--settings "$settings"}
 
-"$root/scripts/install-extras" offers "$agents" "$skills" "$herdr_plugin" "$herdr_keys" "$bin_dir/loopherd" "$settings"
+"$root/scripts/install-extras" offers "$agents" "$skills" "$herdr_plugin" "$herdr_keys" "$allows" "$bin_dir/loopherd" "$settings"
 
 # Only once hook and extras succeed, so a failed install leaves the commit before it and update retries it.
 if [[ -n "$record" ]]; then
