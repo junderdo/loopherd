@@ -104,9 +104,13 @@ that address: press Ctrl-C and don't type the code. Then type the code
 joined https://192.168.1.20:7443 as laptop
 ```
 
-`join` then remembers that certificate and refuses any other from then on.
-It keeps this machine's token in the config dir's `authority/client.json`
-and sets `authority = "https://192.168.1.20:7443"` in its `config.toml`.
+`join` then keeps the certificate's fingerprint and this machine's token in
+the config dir's `authority/client.json`, and sets
+`authority = "https://192.168.1.20:7443"` in its `config.toml`. The kept
+fingerprint is for the joined machine's later connections to the host,
+which come in a later release; nothing checks it yet. A later `join`
+doesn't use it either: it trusts no earlier fingerprint, so compare the
+fingerprints again on every `join`, re-pairing included.
 
 - **The device name** is how the host lists this machine. It defaults to
   the hostname; pass `--device <name>` to pick another (letters, digits,
@@ -116,8 +120,10 @@ and sets `authority = "https://192.168.1.20:7443"` in its `config.toml`.
   A name already paired fails with `device_exists`; pick another with
   `--device`, or `revoke` the old one first.
 - **Joining refuses** on a machine that has members still running in its
-  own herds (retire them first), and on a machine that hosts an authority.
-  Joining another URL replaces the earlier join and says so.
+  own herds (retire them first), and on a machine whose `config.toml` has
+  an `[authority]` table. A host started with only `serve --listen` and no
+  such table isn't caught, so don't run `join` there. Joining another URL
+  replaces the earlier join and says so.
 
 ## 6. List and revoke devices
 
