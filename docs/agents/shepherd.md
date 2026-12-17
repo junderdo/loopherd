@@ -495,3 +495,8 @@ is set), so they never send to the human; give such a run its own
 - Push as the herd's gh account (`loopherd herds` shows it), written
   `<account>` throughout this runbook:
   `GH_TOKEN=$(gh auth token --user <account>) git -c credential.helper= -c credential.helper='!gh auth git-credential' push …`.
+- A lead in a linked worktree (started before D237) makes its sandbox's
+  read-only `.git/config.lock` block every config write in the main
+  checkout (`git push -u`, `git branch -d`, `git config`). Don't delete the
+  lock, which comes back on its next command; move the lead to a clone as
+  `loopherd doctor` says.
