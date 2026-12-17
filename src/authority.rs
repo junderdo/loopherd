@@ -2373,6 +2373,9 @@ fn c() {}
         ("feed.rs", "free_locks"),
         ("broker.rs", "free_unmerged"),
         ("broker.rs", "release"),
+        ("broker.rs", "unlocked_edits"),
+        ("doctor.rs", "lfs_lock_checks"),
+        ("watch.rs", "unrecorded_locks"),
         // The cards and members waiting on an LFS lock, polled on this host.
         ("lock_wait.rs", "of"),
         // Restart claims, liveness locks kept on this host.

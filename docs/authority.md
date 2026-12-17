@@ -214,7 +214,7 @@ existed move to the owner person, so a host with one human sees no change.
 ## 8. Read the host's herds from the joined machine
 
 Once joined, these commands on the joined machine show the host's herds,
-live ([D319](decisions/D319.md)):
+live ([D320](decisions/D320.md)):
 
 - **`loopherd herds`** lists the host's herd files.
 - **`loopherd status`** shows each member as the host's herdr last showed

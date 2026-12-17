@@ -514,11 +514,18 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
             "it doesn't merge cleanly; conflicts in:\n{}",
             merged.conflicts.join("\n")
         )),
-        // A gate checks another checkout; a loopherd it runs isn't a request this broker serves.
-        true => {
-            crate::feed::run_commands(&commands, &merged.path, &[BROKER_ENV], GATE_COMMAND_TIMEOUT)
+        true => unlocked_edits(ctx, &repo, &merged, &sha, &lead.herd, member.as_deref()).or_else(
+            // A gate checks another checkout; a loopherd it runs isn't a request this broker serves.
+            || {
+                crate::feed::run_commands(
+                    &commands,
+                    &merged.path,
+                    &[BROKER_ENV],
+                    GATE_COMMAND_TIMEOUT,
+                )
                 .map(|(why, tail)| format!("{why}{tail}"))
-        }
+            },
+        ),
     };
     let rfc3339 = |at: SystemTime| humantime::format_rfc3339_nanos(at).to_string();
     let run = crate::gate_runs::GateRun {
@@ -546,6 +553,38 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
             Ok(1)
         }
     }
+}
+
+/// Why `sha`'s changes to `lockable` paths fail the gate: any its member
+/// holds no LFS lock on in the ledger (D299). A check that can't be made fails.
+fn unlocked_edits(
+    ctx: &Ctx,
+    repo: &Path,
+    merged: &crate::worktree::Merged,
+    sha: &str,
+    herd: &str,
+    member: Option<&str>,
+) -> Option<String> {
+    use crate::lfs_lock::LockServers;
+    let server = crate::lfs_lock::GitLfs.at(repo);
+    let taker = member.map(|member| crate::lfs_lock::Taker { herd, member });
+    let state = ctx.paths.state.as_path();
+    let range = (merged.base_sha.as_str(), sha);
+    let unheld = match crate::lfs_lock::unheld(&*server, state, repo, &merged.path, range, taker) {
+        Ok(unheld) if unheld.is_empty() => return None,
+        Ok(unheld) => unheld.join("\n"),
+        Err(e) => return Some(format!("can't check the lockable paths it changes: {e:#}")),
+    };
+    Some(match member {
+        Some(member) => format!(
+            "{member} changes lockable paths it holds no LFS lock on:\n{unheld}\n\
+             declare them in the card's locks: line, or take them with loopherd lock <path>"
+        ),
+        None => format!(
+            "no member's branch is at it, so nobody holds a lock on the lockable paths it \
+             changes:\n{unheld}\ngate it from the member's branch"
+        ),
+    })
 }
 
 /// Claims the land of `pr` and starts its waiter, which holds the claim
@@ -10106,6 +10145,113 @@ mod tests {
         );
         let worktree = crate::worktree::worktree_path(&repo, "loopherd-gate-lead-h");
         assert!(!worktree.join("ran").exists());
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    /// A gating world whose main marks `*.psd` lockable and holds `hero.psd`, with member lh-1 on
+    /// `feat/x`, keying the lock ledger as git user `t`.
+    fn lockable_gating_world() -> (World, PathBuf) {
+        let (world, repo) = gating_world(&["touch ran"]);
+        let seed = world.repos.path().join("seed");
+        std::fs::write(seed.join(".gitattributes"), "*.psd lockable\n").unwrap();
+        std::fs::write(seed.join("hero.psd"), "old\n").unwrap();
+        crate::worktree::testing::git_in(&seed, &["add", ".gitattributes", "hero.psd"]);
+        crate::worktree::testing::commit(&seed, "lockable");
+        let origin = world.repos.path().join("origin.git");
+        crate::worktree::testing::git_in(
+            &seed,
+            &["push", "--quiet", origin.to_str().unwrap(), "main"],
+        );
+        crate::worktree::testing::git_in(&repo, &["config", "user.name", "t"]);
+        let mut worker = member("lh-1", Some("h"));
+        worker.branch = Some("feat/x".into());
+        world.add(worker);
+        (world, repo)
+    }
+
+    fn hold_lock(world: &World, repo: &Path, path: &str, member: &str) {
+        use crate::lfs_lock::{LockServers, Taker, fake::FakeLfs};
+        let origin = crate::lfs_lock::GitLfs.at(repo).origin().unwrap();
+        let server = FakeLfs::new(&origin);
+        let taker = Taker { herd: "h", member };
+        let paths = [path.to_string()];
+        crate::lfs_lock::take_all(
+            &server.as_user("t"),
+            world.paths.state_dir(),
+            &paths,
+            taker,
+            SystemTime::now(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_gate_fails_a_lockable_edit_its_member_holds_no_lock_on_naming_the_path() {
+        let (world, repo) = lockable_gating_world();
+        hold_lock(&world, &repo, "hero.psd", "lh-2");
+        let pr = push_file(&world, "feat/x", "hero.psd");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!(code, 1);
+        assert!(
+            out.ends_with(
+                ": failed: lh-1 changes lockable paths it holds no LFS lock on:\nhero.psd\n\
+                 declare them in the card's locks: line, or take them with loopherd lock <path>"
+            ),
+            "{out}"
+        );
+        let worktree = crate::worktree::worktree_path(&repo, "loopherd-gate-lead-h");
+        assert!(!worktree.join("ran").exists());
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_passes_a_lockable_edit_its_member_holds_in_the_ledger() {
+        let (world, repo) = lockable_gating_world();
+        hold_lock(&world, &repo, "hero.psd", "lh-1");
+        let pr = push_file(&world, "feat/x", "hero.psd");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!((code, out.ends_with(": pass")), (0, true), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_passes_a_lockable_file_its_member_adds_which_nobody_can_lock_yet() {
+        let (world, _) = lockable_gating_world();
+        let pr = push_file(&world, "feat/x", "new.psd");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!((code, out.ends_with(": pass")), (0, true), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_of_a_lockable_edit_no_member_pushed_fails_naming_the_path() {
+        let (world, _) = lockable_gating_world();
+        let pr = push_file(&world, "feat/stray", "hero.psd");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!(code, 1);
+        assert!(
+            out.contains(
+                ": failed: no member's branch is at it, so nobody holds a lock on \
+                 the lockable paths it changes:\nhero.psd\n"
+            ),
+            "{out}"
+        );
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
     }
