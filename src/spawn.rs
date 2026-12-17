@@ -353,6 +353,7 @@ pub fn spawn(
         after_merge: None,
         unsandboxed: None,
         sockets_unblocked: None,
+        claude_config_dir: clone.and(trust).and_then(Trust::session_dir),
         earlier: vec![],
         unknown: Default::default(),
     };
@@ -747,10 +748,11 @@ mod tests {
             worktree: Some("feat/new".into()),
             ..request("a")
         };
+        let mut ledger = MemLedger::default();
 
         let spawned = spawn(
             &herdr,
-            &mut MemLedger::default(),
+            &mut ledger,
             &FileMailboxes::at(std::path::Path::new("/nonexistent/reports")),
             &req,
             Some("w1"),
@@ -772,6 +774,46 @@ mod tests {
             config["projects"][wt.to_str().unwrap()]["hasTrustDialogAccepted"],
             true
         );
+        assert_eq!(ledger.0["a"].claude_config_dir, Some(config_dir));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_clone_member_started_without_a_config_dir_records_the_homes() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let trust = Trust::of(&crate::herd::Paths::under(root.path()));
+        let mut ledger = MemLedger::default();
+        let mailboxes = FileMailboxes::at(std::path::Path::new("/nonexistent/reports"));
+        let clone = SpawnRequest {
+            repo: repo.clone(),
+            worktree: Some("feat/new".into()),
+            ..request("a")
+        };
+        crate::worktree::testing::linked_worktree(&repo, "feat/old");
+        let linked = SpawnRequest {
+            repo,
+            worktree: Some("feat/old".into()),
+            ..request("b")
+        };
+
+        for req in [&clone, &linked] {
+            spawn(
+                &herdr(),
+                &mut ledger,
+                &mailboxes,
+                req,
+                Some("w1"),
+                Some(&trust),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            ledger.0["a"].claude_config_dir,
+            Some(PathBuf::from("/home/me/.claude"))
+        );
+        assert_eq!(ledger.0["b"].claude_config_dir, None);
     }
 
     #[test]
