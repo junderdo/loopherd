@@ -2379,7 +2379,7 @@ fn herd_rule_parts(
             ),
             format!(r#"$herds == ["{label}"] or $herds == []"#),
             format!(r#"$herds == [] or ($herds | length) > 1 or any($herds[]; . == "{label}")"#),
-            format!("its only herd: label, if it has one, is {label}"),
+            format!("its only herd: label, if any, is {label}"),
         ),
         false => (
             format!(
@@ -2420,13 +2420,12 @@ fn herd_rule_parts(
         ("BACKLOG_TWICE_END", ")".to_string()),
     ]);
     let check = format!(
-        "first check it's still this herd's to claim:
-`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | ([.comments[].body | rtrimstr(\"\\n\") | select(startswith(\"claimed by \"))] | last) as $claim | .state == \"OPEN\" and ((.assignees | length) == 0 or ($claim == \"claimed by {{name}}\" and all(.assignees[].login | ascii_downcase; . == \"{account}\"))) and ({mine})'`
-prints `true` while it's open, unassigned (or assigned to {account} by your own earlier claim, the latest
-`claimed by` comment naming you), and {words}.
-If it prints anything else, claim nothing: run
-`loopherd report --kind question \"#{{number}} can't be claimed for herd {name}: <what the check found>. Should I work it?\"`
-and stop. Otherwise claim it: ",
+        "first check it's yours:
+`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | [.comments[].body | select(startswith(\"claimed by \"))][-1] as $claim | .state == \"OPEN\" and (.assignees == [] or ($claim == \"claimed by {{name}}\" and all(.assignees[].login | ascii_downcase; . == \"{account}\"))) and ({mine})'`
+must print `true`: open, {words}, and unassigned or held by your latest
+`claimed by`; else claim nothing:
+`loopherd report --kind question \"#{{number}} isn't herd {name}'s: <why>\"`
+and stop. Then claim it: ",
         account = account.to_ascii_lowercase(),
     );
     rule.push(("CLAIM_CHECK", check.replace('\n', "\n   ")));

@@ -11004,7 +11004,7 @@ fn the_claim_rechecks_the_issue_is_open_unassigned_and_still_the_herds() {
     );
     let prompt = fixture.get_of("widgets", "template.issue.prompt");
     assert!(
-        prompt.contains("If it prints anything else, claim nothing: run")
+        prompt.contains("else claim nothing:")
             && prompt.contains("loopherd report --kind question"),
         "{prompt}"
     );

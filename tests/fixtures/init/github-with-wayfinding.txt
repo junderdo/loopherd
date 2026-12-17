@@ -65,13 +65,12 @@ Run every gh command as acme, prefixed with
 
 1. Read the issue and every comment:
    `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --comments`.
-2. Claim it: first check it's still this herd's to claim:
-   `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | ([.comments[].body | rtrimstr("\n") | select(startswith("claimed by "))] | last) as $claim | .state == "OPEN" and ((.assignees | length) == 0 or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == "acme"))) and ($herds == ["herd:widgets"] or $herds == [])'`
-   prints `true` while it's open, unassigned (or assigned to acme by your own earlier claim, the latest
-   `claimed by` comment naming you), and its only herd: label, if it has one, is herd:widgets.
-   If it prints anything else, claim nothing: run
-   `loopherd report --kind question "#{number} can't be claimed for herd widgets: <what the check found>. Should I work it?"`
-   and stop. Otherwise claim it: `GH_TOKEN=$(gh auth token --user acme) gh issue comment {number} --repo acme/widgets --body "claimed by {name}"`,
+2. Claim it: first check it's yours:
+   `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | [.comments[].body | select(startswith("claimed by "))][-1] as $claim | .state == "OPEN" and (.assignees == [] or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == "acme"))) and ($herds == ["herd:widgets"] or $herds == [])'`
+   must print `true`: open, its only herd: label, if any, is herd:widgets, and unassigned or held by your latest
+   `claimed by`; else claim nothing:
+   `loopherd report --kind question "#{number} isn't herd widgets's: <why>"`
+   and stop. Then claim it: `GH_TOKEN=$(gh auth token --user acme) gh issue comment {number} --repo acme/widgets --body "claimed by {name}"`,
    then `GH_TOKEN=$(gh auth token --user acme) gh issue edit {number} --repo acme/widgets --add-assignee acme`.
 3. Build it with the {skill} skill.
 4. Before calling it done, run each check and fix what fails:
@@ -108,13 +107,12 @@ Run every gh command as acme, prefixed with
 
 1. Read the issue and every comment:
    `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --comments`.
-2. Claim it: first check it's still this herd's to claim:
-   `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | ([.comments[].body | rtrimstr("\n") | select(startswith("claimed by "))] | last) as $claim | .state == "OPEN" and ((.assignees | length) == 0 or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == "acme"))) and ($herds == ["herd:widgets"] or $herds == [])'`
-   prints `true` while it's open, unassigned (or assigned to acme by your own earlier claim, the latest
-   `claimed by` comment naming you), and its only herd: label, if it has one, is herd:widgets.
-   If it prints anything else, claim nothing: run
-   `loopherd report --kind question "#{number} can't be claimed for herd widgets: <what the check found>. Should I work it?"`
-   and stop. Otherwise claim it: `GH_TOKEN=$(gh auth token --user acme) gh issue comment {number} --repo acme/widgets --body "claimed by {name}"`,
+2. Claim it: first check it's yours:
+   `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | [.comments[].body | select(startswith("claimed by "))][-1] as $claim | .state == "OPEN" and (.assignees == [] or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == "acme"))) and ($herds == ["herd:widgets"] or $herds == [])'`
+   must print `true`: open, its only herd: label, if any, is herd:widgets, and unassigned or held by your latest
+   `claimed by`; else claim nothing:
+   `loopherd report --kind question "#{number} isn't herd widgets's: <why>"`
+   and stop. Then claim it: `GH_TOKEN=$(gh auth token --user acme) gh issue comment {number} --repo acme/widgets --body "claimed by {name}"`,
    then `GH_TOKEN=$(gh auth token --user acme) gh issue edit {number} --repo acme/widgets --add-assignee acme`.
 3. Resolve it with the {skill} skill.
 4. Commit its output (a research note, a decision record or a prototype) on {branch}.
