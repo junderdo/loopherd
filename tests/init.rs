@@ -10901,11 +10901,12 @@ impl Fixture {
             .lines()
             .find_map(|line| {
                 let line = line.trim().strip_prefix('`')?.strip_suffix('`')?;
-                line.contains("--json state,assignees,labels")
+                line.contains("--json state,assignees,labels,comments")
                     .then_some(line)
             })
             .unwrap_or_else(|| panic!("no claim check in\n{prompt}"))
-            .replace("{number}", "4");
+            .replace("{number}", "4")
+            .replace("{name}", &format!("{herd}-4"));
         self.gh_json("issue.json", issue);
         let out = self.run(
             fakes::snippet_sh()
@@ -10918,6 +10919,10 @@ impl Fixture {
 }
 
 fn issue_json(state: &str, assignees: &[&str], labels: &[&str]) -> String {
+    claimed_issue_json(state, assignees, labels, &[])
+}
+
+fn claimed_issue_json(state: &str, assignees: &[&str], labels: &[&str], claims: &[&str]) -> String {
     let names = |key: &str, items: &[&str]| {
         items
             .iter()
@@ -10926,9 +10931,10 @@ fn issue_json(state: &str, assignees: &[&str], labels: &[&str]) -> String {
             .join(", ")
     };
     format!(
-        r#"{{"state": "{state}", "assignees": [{}], "labels": [{}]}}"#,
+        r#"{{"state": "{state}", "assignees": [{}], "labels": [{}], "comments": [{}]}}"#,
         names("login", assignees),
-        names("name", labels)
+        names("name", labels),
+        names("body", claims)
     )
 }
 
@@ -10940,7 +10946,7 @@ fn the_claim_rechecks_the_issue_is_open_unassigned_and_still_the_herds() {
     let cases = [
         ("widgets", "OPEN", &[][..], &[][..], "true"),
         ("widgets", "OPEN", &[], &["HERD:Widgets"], "true"),
-        ("widgets", "OPEN", &["Acme"], &["herd:widgets"], "true"),
+        ("widgets", "OPEN", &["Acme"], &["herd:widgets"], "false"),
         ("widgets", "CLOSED", &[], &[], "false"),
         ("widgets", "OPEN", &["someone"], &[], "false"),
         ("widgets", "OPEN", &["acme", "someone"], &[], "false"),
@@ -10965,6 +10971,26 @@ fn the_claim_rechecks_the_issue_is_open_unassigned_and_still_the_herds() {
 
     for (herd, state, assignees, labels, expected) in cases {
         let issue = issue_json(state, assignees, labels);
+        assert_eq!(
+            fixture.claim_check(herd, "issue", &issue),
+            format!("{expected}\n"),
+            "{herd} on {issue}"
+        );
+    }
+    let own_claims = [
+        ("widgets", &["claimed by widgets-4"][..], "true"),
+        ("widgets", &["claimed by widgets-4", "Looks good"], "true"),
+        ("widgets", &[], "false"),
+        (
+            "widgets",
+            &["claimed by widgets-4", "claimed by gizmos-4"],
+            "false",
+        ),
+        ("gizmos", &["claimed by widgets-4"], "false"),
+        ("gizmos", &["claimed by gizmos-4"], "true"),
+    ];
+    for (herd, claims, expected) in own_claims {
+        let issue = claimed_issue_json("OPEN", &["acme"], &[&format!("herd:{herd}")], claims);
         assert_eq!(
             fixture.claim_check(herd, "issue", &issue),
             format!("{expected}\n"),
@@ -10997,13 +11023,19 @@ fn the_herds_prompts_label_what_they_file_with_its_herd_label() {
         grill.contains("file only the ones they approve, each labelled `herd:widgets`."),
         "{grill}"
     );
-    assert!(grill.contains("--json state,assignees,labels"), "{grill}");
+    assert!(
+        grill.contains("--json state,assignees,labels,comments"),
+        "{grill}"
+    );
     let batch = read("widgets-grill-batch.md");
     assert!(
         batch.contains("marking ready only the ones it says, each labelled `herd:widgets`."),
         "{batch}"
     );
-    assert!(batch.contains("--json state,assignees,labels"), "{batch}");
+    assert!(
+        batch.contains("--json state,assignees,labels,comments"),
+        "{batch}"
+    );
     let lead = read("widgets-lead.md");
     assert!(
         lead.contains("Label each issue you file `herd:widgets`, so it stays with this herd."),
@@ -11053,25 +11085,34 @@ fn a_tracker_init_leaves_to_fill_in_gets_the_herd_label_rule_as_a_comment() {
     );
 }
 
+impl Fixture {
+    /// Replaces the herd init just wrote with the GitHub herd init wrote
+    /// before herd labels, which has no `default` key.
+    fn write_pre_label_herd(&self) {
+        let fixture = self;
+        let golden = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/init/github-before-herd-labels.txt"),
+        )
+        .unwrap();
+        let repo = toml::Value::from(fixture.shown_repo().display().to_string());
+        let golden = golden
+            .replace("repo = \"<root>/widgets\"", &format!("repo = {repo}"))
+            .replace("<root>", &fixture.root.path().display().to_string());
+        for section in format!("\n{golden}").split("\n== ").skip(1) {
+            let (name, body) = section.split_once('\n').unwrap();
+            if name.starts_with("widgets") {
+                fs::write(fixture.herds().join(name), format!("{}\n", body.trim_end())).unwrap();
+            }
+        }
+    }
+}
+
 #[test]
 fn a_herd_written_before_herd_labels_still_diffs_clean() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
-    let golden = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/init/github-before-herd-labels.txt"),
-    )
-    .unwrap();
-    let repo = toml::Value::from(fixture.shown_repo().display().to_string());
-    let golden = golden
-        .replace("repo = \"<root>/widgets\"", &format!("repo = {repo}"))
-        .replace("<root>", &fixture.root.path().display().to_string());
-    for section in format!("\n{golden}").split("\n== ").skip(1) {
-        let (name, body) = section.split_once('\n').unwrap();
-        if name.starts_with("widgets") {
-            fs::write(fixture.herds().join(name), format!("{}\n", body.trim_end())).unwrap();
-        }
-    }
+    fixture.write_pre_label_herd();
     fs::remove_file(fixture.herds().join("widgets-grill.md")).unwrap();
 
     let out = fixture.init(&["--diff"]);
@@ -11080,4 +11121,38 @@ fn a_herd_written_before_herd_labels_still_diffs_clean() {
     assert!(!stdout.contains("herd:"), "{stdout}");
     assert!(!stdout.contains("widgets.toml"), "{stdout}");
     assert!(!stdout.contains("widgets-lead.md"), "{stdout}");
+}
+
+#[test]
+fn a_second_herd_waits_for_a_herd_written_before_herd_labels_to_take_the_rule() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+    fixture.write_pre_label_herd();
+    let before = fixture.config_listing();
+
+    let out = fixture.init(&["--herd", "gizmos"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    let file = fixture.herds().join("widgets.toml");
+    assert_eq!(
+        text(&out.stderr),
+        format!(
+            "loopherd init: herd widgets, written before herd: labels, feeds every issue on {}, \
+             so a second herd would race it; set `default = true` in {}, take the herd-label \
+             filter and claim check `loopherd init --herd widgets --diff` then shows into it, \
+             and run this again\n",
+            fixture.shown_repo().display(),
+            file.display()
+        )
+    );
+    assert_eq!(fixture.config_listing(), before);
+
+    assert_ok(&fixture.loopherd(&["herd", "set", "widgets", "default", "true"]));
+    let diff = fixture.init(&["--herd", "widgets", "--diff"]);
+    assert!(
+        text(&diff.stdout).contains(r#"+  | select($herds == ["herd:widgets"] or $herds == [])"#),
+        "{}",
+        text(&diff.stdout)
+    );
+    assert_ok(&fixture.init(&["--herd", "gizmos"]));
 }

@@ -941,11 +941,26 @@ fn settle(
         };
     let default = match &recorded {
         Some(recorded) => recorded.default,
-        None => Some(
-            herds_running(paths, &repo)?
+        None => {
+            let others: Vec<String> = herds_running(paths, &repo)?
+                .into_iter()
+                .filter(|other| *other != name)
+                .collect();
+            if let Some(old) = others
                 .iter()
-                .all(|other| *other == name),
-        ),
+                .find(|other| Recorded::read(paths, other).is_none_or(|r| r.default.is_none()))
+            {
+                bail!(
+                    "herd {old}, written before herd: labels, feeds every issue on {}, so a \
+                     second herd would race it; set `default = true` in {}, take the \
+                     herd-label filter and claim check `loopherd init --herd {old} --diff` \
+                     then shows into it, and run this again",
+                    repo.display(),
+                    paths.definitions.location(old)?.display()
+                );
+            }
+            Some(others.is_empty())
+        }
     };
     if default == Some(false) && tracker.kind == tracker::Kind::Local {
         bail!(
@@ -2406,8 +2421,9 @@ fn herd_rule_parts(
     ]);
     let check = format!(
         "first check it's still this herd's to claim:
-`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | .state == \"OPEN\" and all(.assignees[].login | ascii_downcase; . == \"{account}\") and ({mine})'`
-prints `true` while it's open, assigned to no one but {account}, and {words}.
+`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | ([.comments[].body | rtrimstr(\"\\n\") | select(startswith(\"claimed by \"))] | last) as $claim | .state == \"OPEN\" and ((.assignees | length) == 0 or ($claim == \"claimed by {{name}}\" and all(.assignees[].login | ascii_downcase; . == \"{account}\"))) and ({mine})'`
+prints `true` while it's open, unassigned (or assigned to {account} by your own earlier claim, the latest
+`claimed by` comment naming you), and {words}.
 If it prints anything else, claim nothing: run
 `loopherd report --kind question \"#{{number}} can't be claimed for herd {name}: <what the check found>. Should I work it?\"`
 and stop. Otherwise claim it: ",
