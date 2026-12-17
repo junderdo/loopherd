@@ -140,6 +140,32 @@ Offer once per trigger per session. Each offer states its cost, another
 Claude session's tokens, and what it buys: the routine loop runs without
 the human, though merges still need the human unless `merge` is on.
 
+### Several herds on one tracker
+
+Herds sharing one tracker (one board, or one repo's GitHub issues) split
+it by label (D280):
+
+- **Assignment.** A task belongs to a herd by a `herd:<herd file name>`
+  label. One without a `herd:` label belongs to the repo's default herd,
+  the herd file that sets `default = true`; at most one per repo does.
+- **Moving.** A task changes herd by relabeling, only while unclaimed
+  (still in the backlog, or unassigned on GitHub). A claimed task stays with
+  the herd that claimed it until released.
+- **Filters.** The default herd's `source` matches its own label or none;
+  any other herd's matches only its own. A task with two `herd:` labels
+  matches no `source` and shows in `backlog` until one is removed.
+- **Claim.** The worker prompt's claim step re-checks that the task is
+  still unclaimed and still matches its herd, and reports a `question`
+  instead of claiming when it doesn't.
+- **Filing.** A task a lead, groomer or worker files carries its herd's
+  label, the default herd's included. One the human files without a label
+  goes to the default herd.
+- **Grooming and unblocking.** Each herd grooms only its own `backlog`;
+  the default herd's includes unlabeled tasks, and its groomer may propose
+  a `herd:` relabel. Unblocking stays tracker-wide and never touches
+  `herd:` labels, so a task unblocks into its own herd, and `blocked-by:`
+  may name another herd's task.
+
 ### A task's life
 
 1. **Feed.** Keep the `loopherd` on PATH current, since members call it for
@@ -1461,6 +1487,11 @@ What differs from the shepherd:
   once the human approves. The one exception is a qualifying review
   follow-up with `new_cards` and `follow_ups_ready` on (see Review
   rounds).
+- **Herd labels.** When herds share your tracker, split by `herd:<name>`
+  labels (D280), every task you file, follow-ups included, carries your
+  herd's `herd:` label, even when yours is the default herd. Your
+  workers' claim re-checks that label. Unblock dependents tracker-wide,
+  whatever their herd.
 - **Out of work.** On `<herd> out of work`, send one `loopherd report
   --kind question` asking the human what's next: pause the herd, or file
   and approve work. Then end your turn.
@@ -1657,6 +1688,12 @@ backlog`) so the human can approve them in one go.
 - **Limits.** Never add `ready-for-agent`, archive a card, move a card
   between lists, or add or remove `need-human` or `blocked`. Those are the
   shepherd's, on the human's word. Commit nothing.
+- **Your herd's tasks only.** Triage only the tasks your herd's `backlog`
+  lists. For the default herd, that includes tasks with no `herd:` label;
+  you may propose relabeling one to another herd's `herd:<name>` as a
+  batch line, with the reason. A task with two `herd:` labels needs one
+  removed: name it under needs a decision. Any task you file carries your
+  herd's label.
 - **`need-human` cards.** For a `need-human` card, change nothing: restate
   its open question in your report.
 - **Grilling cards.** On each `wayfinding:grilling` card without
@@ -1671,7 +1708,8 @@ backlog`) so the human can approve them in one go.
   3. A numbered batch of proposed actions, one per line, each with the
      exact command that applies it, in your tracker's command form, as
      your prompt or the project's tracker doc gives it: mark ready,
-     archive, or comment what's missing on a needs-spec card. Each line is
+     archive, relabel to another herd, or comment what's missing on a
+     needs-spec card. Each line is
      `<n>. <command>`, and the command is complete on its own: it needs no
      setup line, variable or earlier command. Give the reason after the
      command as a shell comment, `# <reason>`. Double-quote each text
