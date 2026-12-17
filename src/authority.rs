@@ -2265,6 +2265,8 @@ fn c() {}
         // the broker's restart claims; `Paths.definitions_dir`: the lead
         // sandbox's rule letting a lead read the herd definitions.
         ("herd.rs", "of"),
+        // The LFS lock ledger, shared by every herd on this host (D299).
+        ("main.rs", "run_lock"),
         // Its definition, and the watch locks built from it.
         ("authority.rs", "local_paths"),
         ("authority.rs", "watch_locks"),
@@ -2360,6 +2362,9 @@ fn c() {}
         ("herd.rs", "state_dir"),
         // The authority's herd logs, journaled under this host's state dir.
         ("main.rs", "run_authority_serve"),
+        // The LFS lock ledger, shared by every herd on this host (D299).
+        ("feed.rs", "take_locks"),
+        ("feed.rs", "release_unstarted"),
         // Restart claims, liveness locks kept on this host.
         ("restart.rs", "adopt_claim"),
         ("restart.rs", "take"),
