@@ -26,6 +26,7 @@ mod herdr_keys;
 mod init;
 mod install_hook;
 mod joined;
+mod keeper;
 mod land;
 mod lead;
 mod ledger;
@@ -3033,6 +3034,7 @@ fn run_watch(
         notify_own: None,
         merges: None,
         pane_label: false,
+        kept_by: None,
     };
     // Which sessions were asked to hand off is noted on this host.
     let state = authority.local_paths().state.to_path_buf();
@@ -3041,7 +3043,18 @@ fn run_watch(
     let mailboxes = authority.mailboxes();
     let notify_own = |events: &[notify::Waiting]| notify_waiting(events, &config, mailboxes);
     let gh = github::GhCli::default();
+    let roster = keeper::Roster::read(herd_paths.config_dir())
+        .inspect_err(|e| {
+            eprintln!("loopherd watch: warning: keepers can't be read, so this watch keeps every herd: {e:#}")
+        })
+        .ok();
+    let kept_by = |herd: &str| -> Option<String> {
+        let setting = herd::keeper(&herd_paths, herd).ok()?;
+        let keeper = roster.as_ref()?.keeper(setting.as_deref());
+        keeper.elsewhere().map(str::to_string)
+    };
     let req = watch::Request {
+        kept_by: Some(&kept_by),
         shepherd_handoff: Some(&handoff),
         notify_own: Some(&notify_own),
         merges: merge_lookups(&config, &gh),

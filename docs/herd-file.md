@@ -26,6 +26,10 @@ stalled_after = 30
 # Hours a card or member may wait on a Git LFS lock held elsewhere before a
 # watch asks the human about it. Optional; default 24, at least 1.
 lock_wait_timeout = 24
+# The person, by name or ID from `loopherd authority people`, whose
+# shepherd acts on this herd and whose watch sends its notifications.
+# Optional; default the authority's owner person (D278).
+# keeper = "alice"
 
 # What `loopherd feed` starts.
 [queue]

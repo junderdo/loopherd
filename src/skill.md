@@ -196,6 +196,13 @@ it by label (D280):
   `herd:` labels, so a task unblocks into its own herd, and `blocked-by:`
   may name another herd's task.
 
+### Keepers
+
+Only a herd's keeper's shepherd acts on it (D278): its file's `keeper`,
+else the owner. For a herd someone else keeps, your watch ends its `out of
+work`, `merged` and lead handoff lines `(keeper: <name>)` and sends no
+`[notify]`. Act on no tagged line; the keeper does.
+
 ### A task's life
 
 Feed, watch, wake, verify, after merge, triage and out of work, step by
