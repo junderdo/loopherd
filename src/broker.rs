@@ -10149,13 +10149,14 @@ mod tests {
         serving.join().unwrap().0.unwrap();
     }
 
-    /// A gating world whose main marks `*.psd` lockable, with member lh-1 on
+    /// A gating world whose main marks `*.psd` lockable and holds `hero.psd`, with member lh-1 on
     /// `feat/x`, keying the lock ledger as git user `t`.
     fn lockable_gating_world() -> (World, PathBuf) {
         let (world, repo) = gating_world(&["touch ran"]);
         let seed = world.repos.path().join("seed");
         std::fs::write(seed.join(".gitattributes"), "*.psd lockable\n").unwrap();
-        crate::worktree::testing::git_in(&seed, &["add", ".gitattributes"]);
+        std::fs::write(seed.join("hero.psd"), "old\n").unwrap();
+        crate::worktree::testing::git_in(&seed, &["add", ".gitattributes", "hero.psd"]);
         crate::worktree::testing::commit(&seed, "lockable");
         let origin = world.repos.path().join("origin.git");
         crate::worktree::testing::git_in(
@@ -10213,6 +10214,19 @@ mod tests {
         let (world, repo) = lockable_gating_world();
         hold_lock(&world, &repo, "hero.psd", "lh-1");
         let pr = push_file(&world, "feat/x", "hero.psd");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!((code, out.ends_with(": pass")), (0, true), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_passes_a_lockable_file_its_member_adds_which_nobody_can_lock_yet() {
+        let (world, _) = lockable_gating_world();
+        let pr = push_file(&world, "feat/x", "new.psd");
         let serving = world.serve(FakeHerdr::new(&[]));
 
         let (out, _, code) = world.client().call(&gate(&pr)).unwrap();

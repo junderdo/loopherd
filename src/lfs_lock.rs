@@ -1063,10 +1063,10 @@ pub fn lock_more(
     })
 }
 
-/// The paths `sha` changes since it left `base` in `repo`, that `tree`'s
-/// `.gitattributes` mark `lockable` and the ledger doesn't record as held by
-/// `taker`: every one of them when no member is known. Asks the ledger
-/// nothing when no changed path is lockable.
+/// The paths `sha` changes since it left `base` in `repo`, adds aside,
+/// that `tree`'s `.gitattributes` mark `lockable` and the ledger doesn't
+/// record as held by `taker`: every one of them when no member is known.
+/// Asks the ledger nothing when no changed path is lockable.
 pub fn unheld(
     server: &dyn LockServer,
     state: &Path,
@@ -1078,7 +1078,14 @@ pub fn unheld(
     let range = format!("{base}...{sha}");
     let changed = git_output(
         repo,
-        &["diff", "--name-only", "-z", "--no-renames", &range],
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=a",
+            &range,
+        ],
         None,
     )?;
     let lockable = marked_lockable(tree, changed).context("lockable paths")?;
