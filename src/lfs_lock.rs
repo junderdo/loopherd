@@ -1,5 +1,6 @@
-//! Git LFS locks a card names, taken together before its member starts and
-//! recorded in one ledger per repo and git user (D299).
+//! Git LFS locks a card names, taken together before its member starts,
+//! recorded in one ledger per repo and git user, and released by recorded
+//! id once the member leaves (D299, D313).
 
 use std::collections::BTreeSet;
 use std::io::Write;
