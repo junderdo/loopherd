@@ -303,7 +303,13 @@ fn judge(
             let own = settings(paths, name, herd, worktree)?;
             // A worktree not yet checked out has no project settings to read.
             let repo = herd::repo(paths, herd)?;
-            let loosened = loosenings(&paths.claude_dir(), &paths.home, worktree, &repo, &own);
+            let loosened = loosenings(
+                &paths.user_claude_dirs(),
+                &paths.home,
+                worktree,
+                &repo,
+                &own,
+            );
             let why = settings_loosen(&loosened);
             if !loosened.is_empty()
                 && let Some(refused) =
@@ -851,7 +857,7 @@ pub fn check_running(paths: &Paths, record: &AgentRecord) -> Result<(Option<Stri
         Err(_) => settings(paths, name, herd, worktree)?,
     };
     let loosened = loosenings(
-        &paths.claude_dir(),
+        &paths.user_claude_dirs(),
         &paths.home,
         worktree,
         &herd::repo(paths, herd)?,

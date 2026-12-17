@@ -1177,7 +1177,7 @@ fn start(
     create_state(paths, name)?;
     let own = settings(paths, name, &lead.herd)?;
     let loosened = loosenings(
-        &paths.claude_dir(),
+        &paths.user_claude_dirs(),
         &paths.home,
         &worktree,
         linked_from(&worktree, &repo),
@@ -1313,7 +1313,7 @@ pub fn loosened(paths: &Paths, name: &str, herd: &str) -> Result<Vec<String>> {
     let repo = herd::repo(paths, herd)?;
     let worktree = worktree_path(&repo, name);
     Ok(loosenings(
-        &paths.claude_dir(),
+        &paths.user_claude_dirs(),
         &paths.home,
         &worktree,
         linked_from(&worktree, &repo),
@@ -1801,11 +1801,11 @@ const WRITING_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 /// settings are `own`: one line per loosening entry, naming its file. Of the
 /// worktree's project and local settings only the permissions count, since
 /// `--settings` locks their sandbox keys out. D100 says which keys reach a
-/// lead, and why. `claude_dir` holds the user settings, as
-/// [`Paths::claude_dir`] names it. `repo` is the one `worktree` is or will be
-/// cut from.
+/// lead, and why. `claude_dirs` hold the user settings, as
+/// [`Paths::user_claude_dirs`] names them. `repo` is the one `worktree` is or
+/// will be cut from.
 pub fn loosenings(
-    claude_dir: &Path,
+    claude_dirs: &[PathBuf],
     home: &Path,
     worktree: &Path,
     repo: &Path,
@@ -1815,25 +1815,27 @@ pub fn loosenings(
         .into_iter()
         .map(PathBuf::from)
         .collect();
-    let user_file = claude_dir.join("settings.json");
     let mut found = vec![];
-    if let Some(user) = read_settings(&user_file, &mut found) {
-        found.extend(sandbox_loosenings(
-            &user,
-            &user_file,
-            claude_dir,
-            home,
-            own,
-            &own_writes,
-        ));
-        found.extend(permission_loosenings(
-            &user,
-            &user_file,
-            claude_dir,
-            worktree,
-            home,
-            &own_writes,
-        ));
+    for claude_dir in claude_dirs {
+        let user_file = claude_dir.join("settings.json");
+        if let Some(user) = read_settings(&user_file, &mut found) {
+            found.extend(sandbox_loosenings(
+                &user,
+                &user_file,
+                claude_dir,
+                home,
+                own,
+                &own_writes,
+            ));
+            found.extend(permission_loosenings(
+                &user,
+                &user_file,
+                claude_dir,
+                worktree,
+                home,
+                &own_writes,
+            ));
+        }
     }
     let mut project_files = vec![
         worktree.join(".claude/settings.json"),
@@ -2234,7 +2236,7 @@ pub fn check_running(
     let repo = herd::repo(paths, herd)?;
     let worktree = worktree_path(&repo, name);
     let loosened = loosenings(
-        &paths.claude_dir(),
+        &paths.user_claude_dirs(),
         &paths.home,
         &worktree,
         linked_from(&worktree, &repo),
@@ -3151,7 +3153,7 @@ mod tests {
     }
 
     #[test]
-    fn loosenings_come_from_the_claude_config_dir_when_one_is_set() {
+    fn loosenings_come_from_both_the_homes_claude_dir_and_the_claude_config_dir() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let config_dir = root.path().join("cfg");
@@ -3162,15 +3164,16 @@ mod tests {
             ..Paths::under(root.path())
         };
         std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let home_file = home.join(".claude/settings.json");
         std::fs::write(
-            home.join(".claude/settings.json"),
+            &home_file,
             r#"{"sandbox": {"excludedCommands": ["home-only"]}}"#,
         )
         .unwrap();
         std::fs::create_dir_all(&config_dir).unwrap();
-        let file = config_dir.join("settings.json");
+        let config_file = config_dir.join("settings.json");
         std::fs::write(
-            &file,
+            &config_file,
             r#"{"sandbox": {"excludedCommands": ["rm"]},
                 "permissions": {"allow": ["Edit(/notes/**)"]}}"#,
         )
@@ -3180,11 +3183,17 @@ mod tests {
         ]}}});
 
         assert_eq!(
-            loosenings(&paths.claude_dir(), &home, &worktree, &worktree, &own),
-            vec![format!(
-                "{}: sandbox.excludedCommands runs \"rm\" outside it",
-                file.display()
-            )]
+            loosenings(&paths.user_claude_dirs(), &home, &worktree, &worktree, &own),
+            vec![
+                format!(
+                    "{}: sandbox.excludedCommands runs \"home-only\" outside it",
+                    home_file.display()
+                ),
+                format!(
+                    "{}: sandbox.excludedCommands runs \"rm\" outside it",
+                    config_file.display()
+                ),
+            ]
         );
     }
 
@@ -3193,21 +3202,31 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let worktree = root.path().join("wt");
-        let paths = Paths {
-            home: home.clone(),
-            ..Paths::under(root.path())
-        };
-        std::fs::create_dir_all(home.join(".claude")).unwrap();
         let file = home.join(".claude/settings.json");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
         std::fs::write(&file, r#"{"sandbox": {"excludedCommands": ["rm"]}}"#).unwrap();
+        let expected = vec![format!(
+            "{}: sandbox.excludedCommands runs \"rm\" outside it",
+            file.display()
+        )];
 
-        assert_eq!(
-            loosenings(&paths.claude_dir(), &home, &worktree, &worktree, &json!({})),
-            vec![format!(
-                "{}: sandbox.excludedCommands runs \"rm\" outside it",
-                file.display()
-            )]
-        );
+        for claude_config_dir in [None, Some(home.join(".claude"))] {
+            let paths = Paths {
+                home: home.clone(),
+                claude_config_dir,
+                ..Paths::under(root.path())
+            };
+            assert_eq!(
+                loosenings(
+                    &paths.user_claude_dirs(),
+                    &home,
+                    &worktree,
+                    &worktree,
+                    &json!({})
+                ),
+                expected
+            );
+        }
     }
 
     #[test]
