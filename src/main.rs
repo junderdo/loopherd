@@ -699,8 +699,13 @@ enum AuthorityAction {
     /// Print a one-time pairing code, good for 10 minutes, and the certificate
     /// fingerprint a joining machine should see. A new code replaces the last;
     /// only its hash is kept, in authority/pairing.json, which a running
-    /// `serve` reads.
-    Pair,
+    /// `serve` reads. The device it pairs belongs to the person named.
+    Pair {
+        /// Whose device it is: a person, made an operator when no one has
+        /// that name yet; defaults to the owner person.
+        #[arg(long)]
+        person: Option<String>,
+    },
     /// Pair this machine with the authority at <url> (https://<host>:<port>):
     /// show its certificate's fingerprint, ask for the code `pair` printed
     /// there, pin the certificate, keep the token in the config dir's
@@ -712,10 +717,49 @@ enum AuthorityAction {
         #[arg(long)]
         device: Option<String>,
     },
-    /// List the paired devices and when each paired.
+    /// List the paired devices, whose each is, and when each paired.
     Devices,
     /// Unpair a device: its token stops working and its open sockets close at once.
     Revoke { device: String },
+    /// List the people paired devices belong to: role, linked GitHub login,
+    /// devices, and when removed.
+    People {
+        #[command(subcommand)]
+        action: Option<PeopleAction>,
+    },
+    /// Revoke every device of a person's and mark them removed, so history
+    /// still names them. Refuses to remove the last owner or a herd's keeper.
+    RemovePerson { name: String },
+}
+
+#[derive(Subcommand)]
+enum PeopleAction {
+    /// Change a person's role, or link their GitHub login (`--github ""`
+    /// unlinks it). Refuses to leave the authority with no owner.
+    Set {
+        name: String,
+        #[arg(long)]
+        role: Option<RoleArg>,
+        #[arg(long)]
+        github: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RoleArg {
+    /// May do everything, people and herd files included.
+    Owner,
+    /// May run herds: feed, tell, pause and resume.
+    Operator,
+}
+
+impl From<RoleArg> for serve::Role {
+    fn from(role: RoleArg) -> Self {
+        match role {
+            RoleArg::Owner => serve::Role::Owner,
+            RoleArg::Operator => serve::Role::Operator,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -3496,12 +3540,22 @@ fn run_authority(
     live_herds: impl FnOnce() -> Result<Vec<String>>,
 ) -> Result<i32> {
     let dir = || -> Result<PathBuf> { Ok(Paths::from_env()?.config_dir().join("authority")) };
+    let trust = || -> Result<serve::Trust> {
+        let trust = serve::Trust::at(dir()?);
+        trust.adopt()?;
+        Ok(trust)
+    };
     match action {
         AuthorityAction::Serve { listen } => run_authority_serve(listen),
-        AuthorityAction::Pair => {
+        AuthorityAction::Pair { person } => {
             let dir = dir()?;
-            let code = serve::Trust::at(dir.clone()).issue(std::time::SystemTime::now())?;
-            println!("pairing code {code}, good once for 10 minutes");
+            let issued = trust()?.issue(std::time::SystemTime::now(), person.as_deref())?;
+            println!(
+                "pairing code {} for {} ({}), good once for 10 minutes",
+                issued.code,
+                issued.person.name,
+                role_name(issued.person.role)
+            );
             println!(
                 "certificate sha256 {}",
                 serve::hex(&serve::fingerprint(&dir)?)
@@ -3525,23 +3579,79 @@ fn run_authority(
             Ok(0)
         }
         AuthorityAction::Devices => {
-            let devices = serve::Trust::at(dir()?).devices()?;
+            let trust = trust()?;
+            let devices = trust.devices()?;
+            let people = trust.people()?;
             if devices.is_empty() {
                 println!("no paired devices");
             }
             for device in devices {
-                println!("{}  paired {}", device.name, device.paired_at);
+                let owner = people
+                    .iter()
+                    .find(|p| Some(&p.person.id) == device.person.as_ref())
+                    .map_or("-", |p| p.person.name.as_str());
+                println!("{}  {owner}  paired {}", device.name, device.paired_at);
             }
             Ok(0)
         }
-        AuthorityAction::Revoke { device } => match serve::Trust::at(dir()?).revoke(&device)? {
+        AuthorityAction::Revoke { device } => match trust()?.revoke(&device)? {
             true => {
                 println!("revoked {device}");
                 Ok(0)
             }
             false => Err(anyhow!("no paired device named {device}")),
         },
+        AuthorityAction::People { action: None } => {
+            for view in trust()?.people()? {
+                println!("{}", person_line(&view.person, &view.devices));
+            }
+            Ok(0)
+        }
+        AuthorityAction::People {
+            action: Some(PeopleAction::Set { name, role, github }),
+        } => {
+            if role.is_none() && github.is_none() {
+                return Err(anyhow!("nothing to set: pass --role or --github"));
+            }
+            let person = trust()?
+                .set_person(&name, role.map(Into::into), github.as_deref())?
+                .map_err(|refused| anyhow!("{refused}"))?;
+            println!("{}", person_line(&person, &[]));
+            Ok(0)
+        }
+        AuthorityAction::RemovePerson { name } => {
+            let keepers = herd::keepers(Paths::from_env()?.definitions.as_ref())?;
+            let revoked = trust()?
+                .remove_person(&name, &keepers)?
+                .map_err(|refused| anyhow!("{refused}"))?;
+            match revoked.is_empty() {
+                true => println!("removed {name}"),
+                false => println!("removed {name}, revoked {}", revoked.join(", ")),
+            }
+            Ok(0)
+        }
     }
+}
+
+fn role_name(role: serve::Role) -> &'static str {
+    match role {
+        serve::Role::Owner => "owner",
+        serve::Role::Operator => "operator",
+    }
+}
+
+fn person_line(person: &serve::Person, devices: &[String]) -> String {
+    let mut line = format!("{}  {}", person.name, role_name(person.role));
+    if let Some(login) = &person.github {
+        line += &format!("  github {login}");
+    }
+    if !devices.is_empty() {
+        line += &format!("  devices {}", devices.join(", "));
+    }
+    if let Some(removed) = &person.removed_at {
+        line += &format!("  removed {removed}");
+    }
+    line
 }
 
 fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {

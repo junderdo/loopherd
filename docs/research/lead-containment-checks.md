@@ -25,7 +25,7 @@ Token: fine-grained PAT, Pull requests RW, Contents R, Actions R, Commit statuse
 | Same ruleset with a `DeployKey` bypass actor (`actor_id` null, `bypass_mode` always) | Force-push succeeds (`Bypassed rule violations`) |
 | Owner merges a PR under the `main` ruleset | Works only with the bypass: plain `gh pr merge` says `the base branch policy prohibits the merge`; `gh pr merge --admin` merged. Run through gh (API), not clicked in the web UI |
 
-Private-repo caveat: `gh pr view`/`gh pr checks` read `statusCheckRollup`, which needs `checks:read`, unobtainable for a fine-grained user PAT; per the gh maintainers it fails only on private repos. This repo is public, so it was not reproduced. A private herd repo needs the `--json` / Actions REST fallback (LH-281). Built by LH-1187 (D317): land falls back to Actions jobs and commit statuses.
+Private-repo caveat: `gh pr view`/`gh pr checks` read `statusCheckRollup`, which needs `checks:read`, unobtainable for a fine-grained user PAT; per the gh maintainers it fails only on private repos. This repo is public, so it was not reproduced. A private herd repo needs the `--json` / Actions REST fallback (LH-281). Built by LH-1187 (D318): land falls back to Actions jobs and commit statuses.
 
 ## Sandbox
 
