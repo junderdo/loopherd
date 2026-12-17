@@ -1982,6 +1982,7 @@ fn run_op(
         live: live_session,
         spawn_waiter,
         prs: &github::GhCli::default(),
+        lfs: &crate::lfs_lock::GitLfs,
     };
     broker::run(&mut ctx, client, op, &mut Printed)
 }
@@ -2291,6 +2292,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         live: live_session,
         spawn_waiter,
         prs: &github::GhCli::default(),
+        lfs: &crate::lfs_lock::GitLfs,
         shepherd: authority.shepherd(),
         handoffs: authority.handoffs(),
         paused: authority.paused(),

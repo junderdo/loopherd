@@ -152,6 +152,8 @@ pub struct Ctx<'a> {
     pub live: LiveSession,
     pub spawn_waiter: SpawnWaiter,
     pub prs: &'a dyn PullRequests,
+    /// Where a leaving member's Git LFS locks are freed (D299).
+    pub lfs: &'a dyn crate::lfs_lock::LockServers,
 }
 
 /// The session a Claude session lives on in, after any continuations.
@@ -661,7 +663,7 @@ fn feed_request<'a>(
         shepherd: ctx.shepherd,
         lead: caller.lead.clone(),
         sandbox: crate::sandbox::probe,
-        lfs: &crate::lfs_lock::GitLfs,
+        lfs: ctx.lfs,
     })
 }
 
@@ -815,6 +817,9 @@ fn retire(
     if !close {
         let record = crate::retire::retire(ctx.ledger, name, now, Outcome::Retired)?;
         sink.out(&format!("retired {name}"));
+        for line in free_unmerged(ctx, &record) {
+            sink.out(&line);
+        }
         // The lead's Claude may still be running on its settings.
         for line in ctx.guard().forget_launch(&record, false) {
             sink.out(&line);
@@ -849,8 +854,21 @@ fn retire(
         tab,
         &mut lines,
     );
+    let retired = ctx.ledger.entries().ok().and_then(|mut e| e.remove(name));
+    let retired = retired.filter(|r| r.retired);
+    if let Some(record) = retired {
+        lines.extend(free_unmerged(ctx, &record));
+    }
     lines.iter().for_each(|line| sink.out(line));
     result.map(|()| 0)
+}
+
+/// Frees the LFS locks of `record`, retired without its change on the
+/// default branch, keeping those its unmerged commits touch.
+fn free_unmerged(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
+    let unmerged = || crate::lfs_lock::unmerged_of(record);
+    let leaving = crate::lfs_lock::Leaving::Unmerged(&unmerged);
+    crate::lfs_lock::free_leaving(ctx.lfs, &ctx.paths.state, ctx.mailboxes, record, leaving)
 }
 
 fn release(
@@ -870,6 +888,13 @@ fn release(
     };
     let guard = ctx.guard();
     let mut lines = vec![];
+    // Read before release clears the branch and checkout that hold the work.
+    let leaving = ctx.ledger.entries()?.remove(name).map(|record| {
+        let holds = crate::lfs_lock::holds_any(ctx.lfs, &ctx.paths.state, &record);
+        let unmerged =
+            holds.then(|| crate::lfs_lock::unmerged_of(&record).map_err(|e| format!("{e:#}")));
+        (record, unmerged)
+    });
     let result = crate::release::release(
         ctx.herdr,
         ctx.prs,
@@ -881,6 +906,17 @@ fn release(
         ctx.mailboxes,
         &mut lines,
     );
+    if let (Ok(()), Some((record, Some(unmerged)))) = (&result, leaving) {
+        let read = || unmerged.clone().map_err(anyhow::Error::msg);
+        let leaving = crate::lfs_lock::Leaving::Unmerged(&read);
+        lines.extend(crate::lfs_lock::free_leaving(
+            ctx.lfs,
+            &ctx.paths.state,
+            ctx.mailboxes,
+            &record,
+            leaving,
+        ));
+    }
     lines.iter().for_each(|line| sink.out(line));
     result.map(|()| 0)
 }
@@ -1070,6 +1106,7 @@ pub struct Host<'a> {
     pub live: LiveSession,
     pub spawn_waiter: SpawnWaiter,
     pub prs: &'a (dyn PullRequests + Sync),
+    pub lfs: &'a (dyn crate::lfs_lock::LockServers + Sync),
     pub shepherd: &'a dyn ShepherdRecord,
     pub handoffs: &'a dyn Handoffs,
     pub paused: &'a dyn Paused,
@@ -1721,6 +1758,7 @@ impl Broker<'_> {
             live: self.host.live,
             spawn_waiter: self.host.spawn_waiter,
             prs: self.host.prs,
+            lfs: self.host.lfs,
         };
         let mut kept = Kept::default();
         let carried = op.carry_out(&mut ctx, &mut kept);
@@ -4213,6 +4251,7 @@ mod tests {
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
+            lfs: &crate::lfs_lock::GitLfs,
             follow: None,
             leash: None,
         }
@@ -4242,6 +4281,17 @@ mod tests {
         client: Option<&Client>,
         op: &Op,
     ) -> Result<(i32, Kept)> {
+        run_with_locks(herdr, world, client, op, &crate::lfs_lock::GitLfs)
+    }
+
+    /// Like [`run_here`], with LFS locks on `lfs`.
+    fn run_with_locks(
+        herdr: &FakeHerdr,
+        world: &World,
+        client: Option<&Client>,
+        op: &Op,
+        lfs: &dyn crate::lfs_lock::LockServers,
+    ) -> Result<(i32, Kept)> {
         let mut ledger = world.ledger();
         let mut ctx = Ctx {
             shepherd: &crate::authority::MemShepherd::default(),
@@ -4267,6 +4317,7 @@ mod tests {
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
+            lfs,
         };
         let mut kept = Kept::default();
         let code = run(&mut ctx, client, op, &mut kept)?;
@@ -4528,6 +4579,160 @@ mod tests {
         }
     }
 
+    /// A worker `pr-1` of herd `h` on a repo with an origin, its branch
+    /// `feat/1` changing `changes` in a commit the default branch lacks,
+    /// holding locks on `art/a.psd` and `art/b.psd`.
+    struct Locked {
+        world: World,
+        _root: tempfile::TempDir,
+        server: crate::lfs_lock::fake::FakeLfs,
+    }
+
+    impl Locked {
+        fn new(changes: &str, retired: bool) -> Locked {
+            use crate::worktree::testing::{git, repo_with_origin};
+            let world = World::new();
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            git(&repo, &["checkout", "--quiet", "-b", "feat/1"]).unwrap();
+            let file = repo.join(changes);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "edited").unwrap();
+            git(&repo, &["add", changes]).unwrap();
+            let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            git(
+                &repo,
+                &[&who[..], &["commit", "--quiet", "-m", "edit"]].concat(),
+            )
+            .unwrap();
+            git(&repo, &["checkout", "--quiet", "main"]).unwrap();
+            let herd_file = world.paths.herds_dir().join("h.toml");
+            let old = world.repos.path().join("h");
+            let text = std::fs::read_to_string(&herd_file).unwrap().replace(
+                &format!("{:?}", old.to_str().unwrap()),
+                &format!("{:?}", repo.to_str().unwrap()),
+            );
+            std::fs::write(&herd_file, text).unwrap();
+            let mut pr_1 = member("pr-1", Some("h"));
+            pr_1.repo = repo;
+            pr_1.branch = Some("feat/1".into());
+            pr_1.retired = retired;
+            world.add(pr_1);
+            let server = crate::lfs_lock::fake::FakeLfs::new("o");
+            let taker = crate::lfs_lock::Taker {
+                herd: "h",
+                member: "pr-1",
+            };
+            let paths = ["art/a.psd".to_string(), "art/b.psd".to_string()];
+            let me = server.as_user("me");
+            crate::lfs_lock::take_all(&me, &world.paths.state, &paths, taker, SystemTime::now())
+                .unwrap();
+            Locked {
+                world,
+                _root: root,
+                server,
+            }
+        }
+
+        fn run(&self, op: &Op) -> Kept {
+            let herdr = FakeHerdr::new(&[]);
+            let me = self.server.as_user("me");
+            run_with_locks(&herdr, &self.world, None, op, &me)
+                .unwrap()
+                .1
+        }
+
+        fn locked(&self) -> Vec<String> {
+            self.server.locks().into_iter().map(|l| l.path).collect()
+        }
+
+        fn questions(&self) -> Vec<String> {
+            let mailboxes = FileMailboxes::in_state(self.world.paths.state_dir());
+            mailboxes
+                .history("pr-1")
+                .unwrap()
+                .0
+                .into_iter()
+                .filter_map(|e| match e.body {
+                    Body::Question { text } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn retiring_a_member_whose_unmerged_commits_touch_a_locked_path_asks_and_keeps_that_lock() {
+        let locked = Locked::new("art/a.psd", false);
+
+        let kept = locked.run(&retire_op("pr-1", false, true));
+
+        assert_eq!(locked.locked(), ["art/a.psd"], "{:?}", kept.out);
+        assert!(
+            kept.out
+                .contains(&"unlocked for pr-1: art/b.psd".to_string())
+        );
+        assert!(
+            kept.out
+                .iter()
+                .any(|l| l.starts_with("question: pr-1's unmerged commits touch art/a.psd")),
+            "{:?}",
+            kept.out
+        );
+        assert_eq!(locked.questions().len(), 1);
+    }
+
+    #[test]
+    fn retiring_a_member_with_no_unmerged_commits_on_its_locked_paths_unlocks_them() {
+        let locked = Locked::new("notes.txt", false);
+
+        let kept = locked.run(&retire_op("pr-1", false, true));
+
+        assert_eq!(locked.locked(), Vec::<String>::new(), "{:?}", kept.out);
+        assert_eq!(locked.questions(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn releasing_a_member_whose_unmerged_commits_touch_a_locked_path_asks_and_keeps_that_lock() {
+        let locked = Locked::new("art/b.psd", true);
+        let keep = Op::Release {
+            name: "pr-1".into(),
+            keep_branch: true,
+            drop_branch: false,
+        };
+
+        let kept = locked.run(&keep);
+
+        assert_eq!(
+            locked.locked(),
+            ["art/b.psd"],
+            "{:?} {:?}",
+            kept.out,
+            kept.err
+        );
+        assert_eq!(locked.questions().len(), 1);
+    }
+
+    #[test]
+    fn releasing_a_member_with_no_unmerged_commits_on_its_locked_paths_unlocks_them() {
+        let locked = Locked::new("notes.txt", true);
+        let keep = Op::Release {
+            name: "pr-1".into(),
+            keep_branch: true,
+            drop_branch: false,
+        };
+
+        let kept = locked.run(&keep);
+
+        assert_eq!(
+            locked.locked(),
+            Vec::<String>::new(),
+            "{:?} {:?}",
+            kept.out,
+            kept.err
+        );
+    }
+
     #[test]
     fn retire_and_release_reach_the_herd_s_workers_retired_or_not_and_nothing_else() {
         let world = World::new();
@@ -4705,6 +4910,7 @@ mod tests {
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
+            lfs: &crate::lfs_lock::GitLfs,
         };
 
         let req = feed_request(&ctx, "h", false, 60).unwrap();
@@ -4750,6 +4956,7 @@ mod tests {
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
+            lfs: &crate::lfs_lock::GitLfs,
         };
         let mut kept = Kept::default();
 
@@ -4799,6 +5006,7 @@ mod tests {
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
+            lfs: &crate::lfs_lock::GitLfs,
         };
         let mut kept = Kept::default();
 
@@ -4861,6 +5069,7 @@ mod tests {
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
+            lfs: &crate::lfs_lock::GitLfs,
         };
         let mut kept = Kept::default();
 
@@ -4919,6 +5128,7 @@ mod tests {
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
+            lfs: &crate::lfs_lock::GitLfs,
         };
         let mut kept = Kept::default();
 
@@ -8018,6 +8228,7 @@ mod tests {
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
+            lfs: &crate::lfs_lock::GitLfs,
         };
         let mut kept = Kept::default();
 
