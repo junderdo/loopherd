@@ -661,6 +661,7 @@ fn feed_request<'a>(
         shepherd: ctx.shepherd,
         lead: caller.lead.clone(),
         sandbox: crate::sandbox::probe,
+        lfs: &crate::lfs_lock::GitLfs,
     })
 }
 

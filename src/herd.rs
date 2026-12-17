@@ -261,6 +261,9 @@ struct TemplateFile {
     /// Like `done`, exiting 0 once a member's work is merged; a lead's
     /// watch wakes on it.
     merged: Option<String>,
+    /// A shell command printing a task's card, whose `locks:` line names the
+    /// Git LFS locks feed takes before the member starts (D299).
+    locks: Option<String>,
     context_limit: Option<crate::context::Limit>,
     /// The human sits in its member's pane; only `add` starts one (D112).
     #[serde(default)]
@@ -620,6 +623,8 @@ pub struct Queue {
     pub done: BTreeMap<String, MemberCheck>,
     /// Each template's merged check, for those that have one.
     pub merged: BTreeMap<String, MemberCheck>,
+    /// Each template's card command, for those that have one.
+    pub locks: BTreeMap<String, CardCommand>,
     pub after_merge: Vec<String>,
 }
 
@@ -669,6 +674,7 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
     Ok(Some(Queue {
         done: checks_of(file, "done", |t| t.done.as_deref())?,
         merged: checks_of(file, "merged", |t| t.merged.as_deref())?,
+        locks: card_commands(file)?,
         after_merge: file.after_merge.clone(),
         templates,
         routed: queue.templates.is_some(),
@@ -698,6 +704,50 @@ fn checks_of(
         }
     }
     Ok(checks)
+}
+
+fn card_commands(file: &HerdFile) -> Result<BTreeMap<String, CardCommand>> {
+    let mut commands = BTreeMap::new();
+    for (name, template) in &file.template {
+        let command = pattern(template.locks.as_deref(), &template.params, &CARD_KEYS)
+            .context("locks")
+            .with_context(|| format!("template {name}"))?;
+        if let Some(command) = command {
+            commands.insert(name.clone(), CardCommand { command });
+        }
+    }
+    Ok(commands)
+}
+
+/// The placeholders a template's `locks` command may use beside its params.
+const CARD_KEYS: [&str; 2] = ["herd", "name"];
+
+/// A template's `locks` command, printing the card of a task not yet spawned.
+pub struct CardCommand {
+    command: Template,
+}
+
+impl CardCommand {
+    /// The command for the task with `params`, in order, each value shell-quoted.
+    pub fn render(
+        &self,
+        names: &[String],
+        params: &[String],
+        herd: &str,
+        name: &str,
+    ) -> Result<String> {
+        let quoted: Vec<(&str, String)> = names
+            .iter()
+            .map(String::as_str)
+            .zip(params.iter().map(|v| crate::shell::quote(v)))
+            .chain([
+                ("herd", crate::shell::quote(herd)),
+                ("name", crate::shell::quote(name)),
+            ])
+            .collect();
+        self.command
+            .render(&quoted.iter().map(|(k, v)| (*k, v.as_str())).collect())
+    }
 }
 
 /// A template's `done` or `merged` command, rendered per member like its prompt.
@@ -930,6 +980,7 @@ fn check_fields(template: &TemplateFile, paths: &Paths) -> Result<CheckedTemplat
     pattern(Some(&prompt.text), &template.params, &prompt_keys).context(prompt.source.clone())?;
     pattern(template.done.as_deref(), &template.params, &BUILT_INS).context("done")?;
     pattern(template.merged.as_deref(), &template.params, &BUILT_INS).context("merged")?;
+    pattern(template.locks.as_deref(), &template.params, &CARD_KEYS).context("locks")?;
     Ok(CheckedTemplate {
         name,
         branch,
@@ -3910,6 +3961,11 @@ args = ["--model", "opus"]
                 "done: unknown placeholder {nmber}",
             ),
             (
+                "prompt = \"go\"\nlocks = \"scripts/trello show LH-{branch}\"",
+                &[],
+                "locks: unknown placeholder {branch}",
+            ),
+            (
                 "prompt = \"go\"\nmerged = \"gh pr list --head {brnch}\"",
                 &[],
                 "merged: unknown placeholder {brnch}",
@@ -3931,7 +3987,8 @@ args = ["--model", "opus"]
         let template = "name = \"z-{herd}-{n}\"\nbranch = \"{herd}/{name}/{n}\"\n\
                         prompt_file = \"t.md\"\n\
                         done = \"{name} {herd} {branch} {worktree} {pane} {n} {{x}}\"\n\
-                        merged = \"{name} {branch} {worktree} {n}\"";
+                        merged = \"{name} {branch} {worktree} {n}\"\n\
+                        locks = \"{herd} {name} {n} {{x}}\"";
         let prompt = "{name} {herd} {branch} {worktree} {pane} {n} {{x}}";
         let (report, code) = herds_line(template, &[("t.md", prompt)]);
         assert_eq!(

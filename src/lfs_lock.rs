@@ -1,0 +1,1368 @@
+//! Git LFS locks a card names, taken together before its member starts and
+//! recorded in one ledger per repo and git user (D299).
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// How long one taker waits for another's turn at a ledger.
+const LEDGER_WAIT: Duration = Duration::from_secs(60);
+
+const LINE: &str = "locks:";
+
+/// A line that starts like a `locks:` line but isn't `locks: <entry>[, <entry>…]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Malformed {
+    pub line: String,
+}
+
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "malformed locks line: {}", self.line)
+    }
+}
+
+impl std::error::Error for Malformed {}
+
+/// The paths and globs `card`'s `locks:` lines name, in their order; empty
+/// when it has none. Spelled like `blocked-by:`: lowercase at the very start
+/// of a line, then comma-separated entries, each relative to the repo root.
+pub fn wanted(card: &str) -> Result<Vec<String>, Malformed> {
+    let mut entries = vec![];
+    for line in card.lines().map(|l| l.trim_end_matches('\r')) {
+        if !names_locks(line) {
+            continue;
+        }
+        let malformed = || Malformed {
+            line: line.to_string(),
+        };
+        let listed = line.strip_prefix(LINE).ok_or_else(malformed)?;
+        for entry in listed.split(',').map(str::trim) {
+            if !is_repo_path(entry) {
+                return Err(malformed());
+            }
+            entries.push(entry.to_string());
+        }
+    }
+    Ok(entries)
+}
+
+/// Whether `line` reads as a `locks:` line, well spelled or not.
+fn names_locks(line: &str) -> bool {
+    line.trim_start().to_ascii_lowercase().starts_with(LINE)
+}
+
+fn is_repo_path(entry: &str) -> bool {
+    !entry.is_empty()
+        && !entry.contains('\\')
+        && entry
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// A card's `locks:` entry naming no path `.gitattributes` marks `lockable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unlockable {
+    pub entry: String,
+}
+
+impl std::fmt::Display for Unlockable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{} names no path .gitattributes marks lockable",
+            self.entry
+        )
+    }
+}
+
+impl std::error::Error for Unlockable {}
+
+/// Each of `entries` as the `lockable` paths it names, sorted and once each:
+/// a glob (`*` and `?` within a name, `**` across folders) expands against
+/// `lockable`, and a plain path must be one of them. Fails naming the first
+/// entry that names none.
+pub fn expand(entries: &[String], lockable: &BTreeSet<String>) -> Result<Vec<String>, Unlockable> {
+    let mut paths = BTreeSet::new();
+    for entry in entries {
+        let pattern: Vec<&str> = entry.split('/').collect();
+        let named: Vec<&String> = lockable
+            .iter()
+            .filter(|path| glob_matches(&pattern, &path.split('/').collect::<Vec<_>>()))
+            .collect();
+        if named.is_empty() {
+            return Err(Unlockable {
+                entry: entry.clone(),
+            });
+        }
+        paths.extend(named.into_iter().cloned());
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn glob_matches(pattern: &[&str], path: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((&"**", rest)) => (0..=path.len()).any(|skip| glob_matches(rest, &path[skip..])),
+        Some((first, rest)) => path
+            .split_first()
+            .is_some_and(|(name, left)| name_matches(first, name) && glob_matches(rest, left)),
+    }
+}
+
+fn name_matches(pattern: &str, name: &str) -> bool {
+    fn from(pattern: &[char], name: &[char]) -> bool {
+        match pattern.split_first() {
+            None => name.is_empty(),
+            Some(('*', rest)) => (0..=name.len()).any(|skip| from(rest, &name[skip..])),
+            Some((&c, rest)) => name
+                .split_first()
+                .is_some_and(|(&n, left)| (c == '?' || c == n) && from(rest, left)),
+        }
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    from(&pattern, &name)
+}
+
+/// The files `repo`'s main checkout tracks that its `.gitattributes` mark
+/// `lockable`.
+pub fn lockable_paths(repo: &Path) -> Result<BTreeSet<String>> {
+    let listed = git_output(repo, &["ls-files", "-z"], None)?;
+    if listed.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let attrs = git_output(
+        repo,
+        &["check-attr", "-z", "--stdin", "lockable"],
+        Some(listed),
+    )?;
+    let fields: Vec<&[u8]> = attrs.split(|&b| b == 0).collect();
+    Ok(fields
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|[_, _, value]| *value == b"set")
+        .map(|[path, _, _]| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
+fn git_output(repo: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    let mut command = crate::worktree::git_command(repo, repo)?;
+    command
+        .args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("run git")?;
+    let writer = stdin
+        .zip(child.stdin.take())
+        .map(|(bytes, mut pipe)| std::thread::spawn(move || pipe.write_all(&bytes)));
+    let output = child.wait_with_output().context("run git")?;
+    if let Some(writer) = writer {
+        writer
+            .join()
+            .map_err(|_| anyhow!("git's stdin writer panicked"))?
+            .context("write to git")?;
+    }
+    if !output.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+/// A lock as the LFS server lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerLock {
+    pub id: String,
+    pub path: String,
+    pub owner: String,
+    pub locked_at: String,
+}
+
+/// What asking the server for a lock got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Locked {
+    Taken(ServerLock),
+    /// The server's `409`: the path already has this lock, whoever took it.
+    Held(ServerLock),
+}
+
+/// One repo's LFS lock API, as one git user.
+pub trait LockServer {
+    /// The remote the locks are on: half the ledger's key.
+    fn origin(&self) -> Result<String>;
+    /// The git user the locks are taken as: the ledger's other half.
+    fn user(&self) -> Result<String>;
+    fn lock(&self, path: &str) -> Result<Locked>;
+    fn unlock(&self, id: &str) -> Result<()>;
+    fn list(&self, path: &str) -> Result<Vec<ServerLock>>;
+}
+
+/// The [`LockServer`] of each repo.
+pub trait LockServers {
+    fn at(&self, repo: &Path) -> Box<dyn LockServer>;
+}
+
+/// The real servers, through `git lfs` in each repo's main checkout.
+pub struct GitLfs;
+
+impl LockServers for GitLfs {
+    fn at(&self, repo: &Path) -> Box<dyn LockServer> {
+        Box::new(GitLfsAt {
+            repo: repo.to_path_buf(),
+        })
+    }
+}
+
+struct GitLfsAt {
+    repo: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct LfsLock {
+    id: String,
+    path: String,
+    #[serde(default)]
+    locked_at: String,
+}
+
+/// The lock `git lfs lock --json` printed: a one-item list, with no owner.
+fn taken_lock(stdout: &[u8], owner: &str) -> Result<ServerLock> {
+    let locks: Vec<LfsLock> =
+        serde_json::from_slice(stdout).context("read git lfs lock's answer")?;
+    let lock = locks
+        .into_iter()
+        .next()
+        .context("git lfs lock answered with no lock")?;
+    Ok(ServerLock {
+        id: lock.id,
+        path: lock.path,
+        owner: owner.to_string(),
+        locked_at: lock.locked_at,
+    })
+}
+
+/// The locks `git lfs locks` printed as text, a `<path>\t<owner>\tID:<id>`
+/// line each. Its `--json` form prints `[]` when it can't reach the server.
+fn listed_locks(stdout: &str) -> Result<Vec<ServerLock>> {
+    let mut locks = vec![];
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let fields: Vec<&str> = line.split('\t').map(str::trim).collect();
+        let [path, owner, id] = fields[..] else {
+            bail!("can't read git lfs locks' line {line:?}");
+        };
+        let id = id
+            .strip_prefix("ID:")
+            .with_context(|| format!("can't read git lfs locks' line {line:?}"))?;
+        locks.push(ServerLock {
+            id: id.to_string(),
+            path: path.to_string(),
+            owner: owner.to_string(),
+            locked_at: String::new(),
+        });
+    }
+    Ok(locks)
+}
+
+impl GitLfsAt {
+    fn lfs(&self, args: &[&str]) -> Result<Output> {
+        let mut command = crate::worktree::git_command(&self.repo, &self.repo)?;
+        command.arg("lfs").args(args);
+        let timeout = crate::worktree::remote_timeout()?;
+        crate::shell::run_within(&mut command, timeout)
+            .with_context(|| format!("run git lfs {}", args.join(" ")))?
+            .with_context(|| {
+                format!(
+                    "git lfs {} timed out after {}",
+                    args.join(" "),
+                    humantime::format_duration(timeout)
+                )
+            })
+    }
+
+    fn lfs_ok(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let output = self.lfs(args)?;
+        if !output.status.success() {
+            bail!(
+                "git lfs {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(output.stdout)
+    }
+}
+
+impl LockServer for GitLfsAt {
+    fn origin(&self) -> Result<String> {
+        crate::worktree::origin_url(&self.repo)
+    }
+
+    fn user(&self) -> Result<String> {
+        let name = crate::worktree::git(&self.repo, &["config", "--get", "user.name"])
+            .context("git user.name, which keys the LFS lock ledger")?;
+        Ok(name.trim().to_string())
+    }
+
+    fn lock(&self, path: &str) -> Result<Locked> {
+        let output = self.lfs(&["lock", "--json", path])?;
+        if output.status.success() {
+            return Ok(Locked::Taken(taken_lock(&output.stdout, &self.user()?)?));
+        }
+        match self.list(path)?.into_iter().next() {
+            Some(existing) => Ok(Locked::Held(existing)),
+            None => bail!(
+                "git lfs lock {path}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
+    }
+
+    fn unlock(&self, id: &str) -> Result<()> {
+        self.lfs_ok(&["unlock", "--id", id]).map(drop)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<ServerLock>> {
+        let out = self.lfs_ok(&["locks", "--path", path])?;
+        let listed = listed_locks(&String::from_utf8_lossy(&out))?;
+        Ok(listed.into_iter().filter(|l| l.path == path).collect())
+    }
+}
+
+/// A lock the ledger records as loopherd's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub id: String,
+    pub path: String,
+    pub herd: String,
+    pub member: String,
+    pub taken: String,
+}
+
+impl Held {
+    pub fn holder(&self) -> String {
+        format!("{}/{}", self.herd, self.member)
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LedgerFile {
+    origin: String,
+    user: String,
+    #[serde(default)]
+    locks: Vec<Held>,
+}
+
+/// The machine-wide record of the locks loopherd holds on one origin as one
+/// git user, shared by every herd. It alone decides whose a lock is.
+pub struct LockLedger {
+    file: PathBuf,
+    origin: String,
+    user: String,
+}
+
+impl LockLedger {
+    pub fn of(state: &Path, server: &dyn LockServer) -> Result<LockLedger> {
+        let origin = server.origin().context("origin")?;
+        let user = server.user().context("git user")?;
+        let key = Sha256::digest(format!("{origin}\n{user}").as_bytes());
+        let name: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+        Ok(LockLedger {
+            file: state.join("lfs-locks").join(format!("{name}.json")),
+            origin,
+            user,
+        })
+    }
+
+    /// Every lock recorded, read under the ledger's lock.
+    #[cfg(test)]
+    pub fn held(&self) -> Result<Vec<Held>> {
+        let _turn = self.turn()?;
+        self.read()
+    }
+
+    fn turn(&self) -> Result<crate::lock::Lock> {
+        let mut name = self.file.file_name().unwrap_or_default().to_os_string();
+        name.push(".lock");
+        let path = self.file.with_file_name(name);
+        let dir = path.parent().context("ledger has no folder")?;
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+        crate::lock::Lock::wait(file, LEDGER_WAIT)
+            .with_context(|| format!("lock {}", path.display()))
+    }
+
+    fn read(&self) -> Result<Vec<Held>> {
+        match std::fs::read_to_string(&self.file) {
+            Ok(text) => {
+                let ledger: LedgerFile = serde_json::from_str(&text)
+                    .with_context(|| format!("read {}", self.file.display()))?;
+                Ok(ledger.locks)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e).with_context(|| format!("read {}", self.file.display())),
+        }
+    }
+
+    fn write(&self, locks: &[Held]) -> Result<()> {
+        let ledger = LedgerFile {
+            origin: self.origin.clone(),
+            user: self.user.clone(),
+            locks: locks.to_vec(),
+        };
+        let text = serde_json::to_string_pretty(&ledger)?;
+        crate::install_hook::write_atomically(&self.file, text.as_bytes())
+    }
+}
+
+/// Who a lock is wanted for.
+#[derive(Debug, Clone, Copy)]
+pub struct Taker<'a> {
+    pub herd: &'a str,
+    pub member: &'a str,
+}
+
+impl Taker<'_> {
+    fn holds(&self, held: &Held) -> bool {
+        held.herd == self.herd && held.member == self.member
+    }
+}
+
+/// A path someone else holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub path: String,
+    /// `<herd>/<member>` from the ledger, else the server's owner name.
+    pub holder: String,
+    pub since: String,
+    /// Locks taken before the refusal that wouldn't unlock, kept in the
+    /// ledger, each with why.
+    pub kept: Vec<String>,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} is held by {}", self.path, self.holder)?;
+        if !self.since.is_empty() {
+            write!(f, " since {}", self.since)?;
+        }
+        Ok(())
+    }
+}
+
+/// What [`take_all`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Taking {
+    /// Every path is held for the taker; these locks are new.
+    Taken(Vec<Held>),
+    /// Nothing new is held: what was taken is released.
+    Refused(Refusal),
+}
+
+/// Takes a lock on each of `paths` for `taker`, in sorted path order, and
+/// records each in the ledger. A path the taker holds already is kept as is.
+/// All or nothing: on a path held elsewhere, or a failure, the locks this
+/// call took are released by id.
+///
+/// Held elsewhere is a path the ledger records for another member, or one
+/// the server lists or refuses that the ledger doesn't record, whatever its
+/// owner's name.
+pub fn take_all(
+    server: &dyn LockServer,
+    state: &Path,
+    paths: &[String],
+    taker: Taker,
+    now: SystemTime,
+) -> Result<Taking> {
+    let ledger = LockLedger::of(state, server)?;
+    let _turn = ledger.turn()?;
+    let mut held = ledger.read()?;
+    let mut taken = vec![];
+    let sorted: BTreeSet<&String> = paths.iter().collect();
+    for path in sorted {
+        let step = take_one(server, &ledger, &mut held, path, taker, now);
+        let refusal = match step {
+            Ok(Step::Took(lock)) => {
+                taken.push(lock);
+                continue;
+            }
+            Ok(Step::Kept) => continue,
+            Ok(Step::Refused(refusal)) => refusal,
+            Err(e) => {
+                let kept = release_in(server, &ledger, &mut held, &taken);
+                return Err(match kept.is_empty() {
+                    true => e,
+                    false => e.context(format!("and kept {}", kept.join("; "))),
+                });
+            }
+        };
+        let kept = release_in(server, &ledger, &mut held, &taken);
+        return Ok(Taking::Refused(Refusal { kept, ..refusal }));
+    }
+    Ok(Taking::Taken(taken))
+}
+
+enum Step {
+    Took(Held),
+    Kept,
+    Refused(Refusal),
+}
+
+fn take_one(
+    server: &dyn LockServer,
+    ledger: &LockLedger,
+    held: &mut Vec<Held>,
+    path: &str,
+    taker: Taker,
+    now: SystemTime,
+) -> Result<Step> {
+    let refused = |holder: String, since: &str| {
+        Step::Refused(Refusal {
+            path: path.to_string(),
+            holder,
+            since: since.to_string(),
+            kept: vec![],
+        })
+    };
+    let recorded = held.iter().position(|h| h.path == path);
+    if let Some(other) = recorded.map(|at| &held[at]).filter(|h| !taker.holds(h)) {
+        return Ok(refused(other.holder(), &other.taken));
+    }
+    let listed = server.list(path)?;
+    if let Some(at) = recorded {
+        if listed.iter().any(|l| l.id == held[at].id) {
+            return Ok(Step::Kept);
+        }
+        let stale = held.remove(at);
+        ledger
+            .write(held)
+            .with_context(|| format!("drop {path}'s lock {}, gone from the server", stale.id))?;
+    }
+    let unrecorded = |lock: &ServerLock| refused(lock.owner.clone(), &lock.locked_at);
+    if let Some(listed) = listed.first() {
+        return Ok(unrecorded(listed));
+    }
+    let lock = match server.lock(path)? {
+        Locked::Taken(lock) => lock,
+        Locked::Held(existing) => return Ok(unrecorded(&existing)),
+    };
+    let entry = Held {
+        id: lock.id.clone(),
+        path: path.to_string(),
+        herd: taker.herd.to_string(),
+        member: taker.member.to_string(),
+        taken: humantime::format_rfc3339_seconds(now).to_string(),
+    };
+    held.push(entry.clone());
+    if let Err(e) = ledger.write(held) {
+        held.pop();
+        let undone = server.unlock(&lock.id).err();
+        let e = e.context(format!("record the lock on {path}"));
+        return Err(match undone {
+            None => e,
+            Some(u) => e.context(format!("and {path}'s lock {} stays: {u:#}", lock.id)),
+        });
+    }
+    Ok(Step::Took(entry))
+}
+
+/// Unlocks each of `locks` by id and drops it from the ledger; one that
+/// won't unlock keeps its entry and is named with why.
+fn release_in(
+    server: &dyn LockServer,
+    ledger: &LockLedger,
+    held: &mut Vec<Held>,
+    locks: &[Held],
+) -> Vec<String> {
+    let mut kept = vec![];
+    for lock in locks {
+        match server.unlock(&lock.id) {
+            Ok(()) => held.retain(|h| h.id != lock.id),
+            Err(e) => kept.push(format!("{} ({}): {e:#}", lock.path, lock.id)),
+        }
+    }
+    if let Err(e) = ledger.write(held) {
+        kept.push(format!("the ledger: {e:#}"));
+    }
+    kept
+}
+
+/// Releases `locks`, taken by [`take_all`] for a member that then never
+/// started. Names each it kept.
+pub fn release(server: &dyn LockServer, state: &Path, locks: &[Held]) -> Result<Vec<String>> {
+    let ledger = LockLedger::of(state, server)?;
+    let _turn = ledger.turn()?;
+    let mut held = ledger.read()?;
+    Ok(release_in(server, &ledger, &mut held, locks))
+}
+
+/// What a herd's card wants locked, ready to take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wanted {
+    Nothing,
+    Paths(Vec<String>),
+}
+
+/// The lockable paths `card` names in `repo`. A card with no `locks:` line,
+/// or a repo with no `lockable` paths, wants nothing.
+pub fn wanted_in(card: &str, repo: &Path) -> Result<Wanted> {
+    if !card.lines().any(names_locks) {
+        return Ok(Wanted::Nothing);
+    }
+    let lockable = lockable_paths(repo).context("lockable paths")?;
+    if lockable.is_empty() {
+        return Ok(Wanted::Nothing);
+    }
+    Ok(Wanted::Paths(expand(&wanted(card)?, &lockable)?))
+}
+
+/// Takes the lockable paths `entry` names in `repo` for `taker`, a member
+/// already running, as [`take_all`] does, and returns them. Fails at once,
+/// naming the holder, when one is held elsewhere.
+pub fn lock_more(
+    server: &dyn LockServer,
+    state: &Path,
+    repo: &Path,
+    entry: &str,
+    taker: Taker,
+    now: SystemTime,
+) -> Result<Vec<String>> {
+    let entries = wanted(&format!("{LINE} {entry}")).map_err(|_| {
+        anyhow!("{entry} isn't a path in the repo: give it relative to the repo root")
+    })?;
+    let lockable = lockable_paths(repo).context("lockable paths")?;
+    let paths = expand(&entries, &lockable)?;
+    match take_all(server, state, &paths, taker, now)? {
+        Taking::Taken(_) => Ok(paths),
+        Taking::Refused(refusal) => {
+            let kept = match refusal.kept.is_empty() {
+                true => String::new(),
+                false => format!("; kept {}", refusal.kept.join("; ")),
+            };
+            bail!("{refusal}{kept}")
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod fake {
+    //! An LFS lock server in memory: any second lock of a path is a `409`,
+    //! and only a lock's owner may unlock it.
+
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct State {
+        locks: Vec<ServerLock>,
+        next: u32,
+        calls: Vec<String>,
+        on_lock: Option<Arc<dyn Fn() + Send + Sync>>,
+        failing_unlocks: BTreeSet<String>,
+    }
+
+    #[derive(Clone)]
+    pub struct FakeLfs {
+        state: Arc<Mutex<State>>,
+        origin: String,
+    }
+
+    impl FakeLfs {
+        pub fn new(origin: &str) -> FakeLfs {
+            FakeLfs {
+                state: Arc::default(),
+                origin: origin.to_string(),
+            }
+        }
+
+        pub fn as_user(&self, user: &str) -> FakeUser {
+            FakeUser {
+                server: self.clone(),
+                user: user.to_string(),
+            }
+        }
+
+        pub fn locks(&self) -> Vec<ServerLock> {
+            self.state.lock().unwrap().locks.clone()
+        }
+
+        pub fn calls(&self) -> Vec<String> {
+            self.state.lock().unwrap().calls.clone()
+        }
+
+        /// Runs `hook` as each lock is granted.
+        pub fn on_lock(&self, hook: impl Fn() + Send + Sync + 'static) {
+            self.state.lock().unwrap().on_lock = Some(Arc::new(hook));
+        }
+
+        pub fn fail_unlock(&self, id: &str) {
+            let mut state = self.state.lock().unwrap();
+            state.failing_unlocks.insert(id.to_string());
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct FakeUser {
+        server: FakeLfs,
+        user: String,
+    }
+
+    impl LockServer for FakeUser {
+        fn origin(&self) -> Result<String> {
+            Ok(self.server.origin.clone())
+        }
+
+        fn user(&self) -> Result<String> {
+            Ok(self.user.clone())
+        }
+
+        fn lock(&self, path: &str) -> Result<Locked> {
+            let hook = {
+                let mut state = self.server.state.lock().unwrap();
+                state.calls.push(format!("lock {path}"));
+                if let Some(existing) = state.locks.iter().find(|l| l.path == path) {
+                    return Ok(Locked::Held(existing.clone()));
+                }
+                state.next += 1;
+                let lock = ServerLock {
+                    id: format!("L{}", state.next),
+                    path: path.to_string(),
+                    owner: self.user.clone(),
+                    locked_at: format!("2026-12-17T10:00:{:02}Z", state.next),
+                };
+                state.locks.push(lock);
+                state.on_lock.clone()
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+            let state = self.server.state.lock().unwrap();
+            Ok(Locked::Taken(state.locks.last().unwrap().clone()))
+        }
+
+        fn unlock(&self, id: &str) -> Result<()> {
+            let mut state = self.server.state.lock().unwrap();
+            state.calls.push(format!("unlock {id}"));
+            if state.failing_unlocks.contains(id) {
+                bail!("500: unlock {id} failed");
+            }
+            let Some(at) = state.locks.iter().position(|l| l.id == id) else {
+                bail!("404: no lock {id}");
+            };
+            if state.locks[at].owner != self.user {
+                bail!("403: {id} is {}'s", state.locks[at].owner);
+            }
+            state.locks.remove(at);
+            Ok(())
+        }
+
+        fn list(&self, path: &str) -> Result<Vec<ServerLock>> {
+            let mut state = self.server.state.lock().unwrap();
+            state.calls.push(format!("list {path}"));
+            Ok(state
+                .locks
+                .iter()
+                .filter(|l| l.path == path)
+                .cloned()
+                .collect())
+        }
+    }
+
+    impl LockServers for FakeUser {
+        fn at(&self, _: &Path) -> Box<dyn LockServer> {
+            Box::new(self.clone())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::FakeLfs;
+    use super::*;
+
+    const NOW: Duration = Duration::from_secs(1_797_000_000);
+
+    fn now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + NOW
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn taker<'a>(herd: &'a str, member: &'a str) -> Taker<'a> {
+        Taker { herd, member }
+    }
+
+    fn take(
+        server: &dyn LockServer,
+        state: &Path,
+        paths: &[&str],
+        herd: &str,
+        member: &str,
+    ) -> Taking {
+        take_all(server, state, &strings(paths), taker(herd, member), now()).unwrap()
+    }
+
+    fn ledger(state: &Path, server: &dyn LockServer) -> Vec<Held> {
+        LockLedger::of(state, server).unwrap().held().unwrap()
+    }
+
+    fn holders(server: &FakeLfs) -> Vec<(String, String)> {
+        server
+            .locks()
+            .into_iter()
+            .map(|l| (l.path, l.owner))
+            .collect()
+    }
+
+    #[test]
+    fn a_locks_line_lists_its_paths_and_globs_in_order() {
+        let card = "## Goal\nx\n\nlocks: art/hero.psd, levels/*.umap\r\nmore text\n";
+
+        assert_eq!(
+            wanted(card).unwrap(),
+            strings(&["art/hero.psd", "levels/*.umap"])
+        );
+    }
+
+    #[test]
+    fn a_card_without_a_locks_line_wants_nothing() {
+        assert_eq!(
+            wanted("## Goal\nno locks here\nblocked-by: LH-1\n").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn each_misspelt_or_unsafe_locks_line_is_malformed() {
+        for line in [
+            "Locks: a.psd",
+            " locks: a.psd",
+            "LOCKS: a.psd",
+            "locks:",
+            "locks: a.psd,,b.psd",
+            "locks: a.psd,",
+            "locks: /etc/a.psd",
+            "locks: ../a.psd",
+            "locks: art/./a.psd",
+            "locks: art//a.psd",
+            "locks: art\\a.psd",
+        ] {
+            assert_eq!(
+                wanted(&format!("x\n{line}\n")),
+                Err(Malformed { line: line.into() }),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_glob_matches_within_a_name_and_double_star_across_folders() {
+        let lockable = set(&["art/a.psd", "art/deep/b.psd", "art/c.png", "d.psd"]);
+        let globbed = |entry: &str| expand(&strings(&[entry]), &lockable).ok();
+
+        assert_eq!(globbed("art/*.psd"), Some(strings(&["art/a.psd"])));
+        assert_eq!(
+            globbed("art/**/*.psd"),
+            Some(strings(&["art/a.psd", "art/deep/b.psd"]))
+        );
+        assert_eq!(
+            globbed("**/*.psd"),
+            Some(strings(&["art/a.psd", "art/deep/b.psd", "d.psd"]))
+        );
+        assert_eq!(
+            globbed("art/?.p*"),
+            Some(strings(&["art/a.psd", "art/c.png"]))
+        );
+    }
+
+    #[test]
+    fn expanding_sorts_and_dedups_and_refuses_an_entry_naming_nothing_lockable() {
+        let lockable = set(&["b.psd", "a.psd"]);
+
+        assert_eq!(
+            expand(&strings(&["b.psd", "*.psd", "a.psd"]), &lockable).unwrap(),
+            strings(&["a.psd", "b.psd"])
+        );
+        let err = expand(&strings(&["a.psd", "notes.txt"]), &lockable).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "notes.txt names no path .gitattributes marks lockable"
+        );
+        assert!(expand(&strings(&["*.umap"]), &lockable).is_err());
+    }
+
+    fn committed_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        for (path, text) in files {
+            let file = repo.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "files"]);
+        repo
+    }
+
+    #[test]
+    fn lockable_paths_are_the_tracked_files_gitattributes_marks_lockable() {
+        let repo = committed_repo(&[
+            (".gitattributes", "*.psd lockable\nart/keep.psd -lockable\n"),
+            ("art/hero.psd", "x"),
+            ("art/keep.psd", "x"),
+            ("art/notes.txt", "x"),
+            ("top.psd", "x"),
+        ]);
+        std::fs::write(repo.path().join("untracked.psd"), "x").unwrap();
+
+        assert_eq!(
+            lockable_paths(repo.path()).unwrap(),
+            set(&["art/hero.psd", "top.psd"])
+        );
+    }
+
+    #[test]
+    fn a_card_in_a_repo_with_nothing_lockable_wants_nothing() {
+        let repo = committed_repo(&[("a.psd", "x")]);
+
+        assert_eq!(
+            wanted_in("locks: a.psd\n", repo.path()).unwrap(),
+            Wanted::Nothing
+        );
+    }
+
+    #[test]
+    fn a_malformed_locks_line_in_a_repo_with_nothing_lockable_wants_nothing() {
+        let repo = committed_repo(&[("a.psd", "x")]);
+
+        for card in ["Locks: a.psd\n", " locks: a.psd\n", "locks: ../a.psd\n"] {
+            assert_eq!(
+                wanted_in(card, repo.path()).unwrap(),
+                Wanted::Nothing,
+                "{card}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_members_own_lock_gone_from_the_server_is_dropped_and_not_kept() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "zpr-1");
+        me.unlock("L1").unwrap();
+        server.as_user("them").lock("a.psd").unwrap();
+
+        let again = take(&me, state.path(), &["a.psd"], "h", "zpr-1");
+
+        let Taking::Refused(refusal) = again else {
+            panic!("{again:?}");
+        };
+        assert_eq!(refusal.holder, "them");
+        assert_eq!(ledger(state.path(), &me), []);
+    }
+
+    #[test]
+    fn a_members_own_lock_gone_from_a_free_path_is_taken_again() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "zpr-1");
+        me.unlock("L1").unwrap();
+
+        let again = take(&me, state.path(), &["a.psd"], "h", "zpr-1");
+
+        let Taking::Taken(new) = again else {
+            panic!("{again:?}");
+        };
+        assert_eq!(new[0].id, "L2");
+        let recorded = ledger(state.path(), &me);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].id, "L2");
+    }
+
+    #[test]
+    fn a_cards_locks_are_taken_in_sorted_path_order_and_each_recorded() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("git@host:o/r.git");
+        let me = server.as_user("me");
+
+        let taking = take(&me, state.path(), &["z.psd", "a.psd", "m.psd"], "h", "lh-1");
+
+        let locks: Vec<String> = server
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("lock "))
+            .collect();
+        assert_eq!(locks, ["lock a.psd", "lock m.psd", "lock z.psd"]);
+        let recorded = ledger(state.path(), &me);
+        assert_eq!(taking, Taking::Taken(recorded.clone()));
+        assert_eq!(
+            recorded[0],
+            Held {
+                id: "L1".into(),
+                path: "a.psd".into(),
+                herd: "h".into(),
+                member: "lh-1".into(),
+                taken: humantime::format_rfc3339_seconds(now()).to_string(),
+            }
+        );
+        assert_eq!(recorded.len(), 3);
+    }
+
+    #[test]
+    fn a_refusal_releases_by_id_what_the_card_took_and_holds_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let them = server.as_user("them");
+        them.lock("m.psd").unwrap();
+        let me = server.as_user("me");
+
+        let taking = take(&me, state.path(), &["a.psd", "m.psd", "z.psd"], "h", "lh-1");
+
+        assert_eq!(
+            taking,
+            Taking::Refused(Refusal {
+                path: "m.psd".into(),
+                holder: "them".into(),
+                since: "2026-12-17T10:00:01Z".into(),
+                kept: vec![],
+            })
+        );
+        assert_eq!(holders(&server), [("m.psd".into(), "them".into())]);
+        assert!(server.calls().contains(&"unlock L2".to_string()));
+        assert!(!server.calls().contains(&"lock z.psd".to_string()));
+        assert_eq!(ledger(state.path(), &me), []);
+    }
+
+    #[test]
+    fn a_lock_that_wont_release_after_a_refusal_keeps_its_entry_and_is_named() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        server.as_user("them").lock("z.psd").unwrap();
+        server.fail_unlock("L2");
+        let me = server.as_user("me");
+
+        let Taking::Refused(refusal) = take(&me, state.path(), &["a.psd", "z.psd"], "h", "m")
+        else {
+            panic!("taken");
+        };
+
+        assert_eq!(refusal.kept.len(), 1, "{refusal:?}");
+        assert!(refusal.kept[0].starts_with("a.psd (L2): "), "{refusal:?}");
+        let recorded = ledger(state.path(), &me);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].id, "L2");
+    }
+
+    #[test]
+    fn two_members_of_one_herd_on_one_file_the_second_is_refused_naming_the_first() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "lh-1");
+
+        let second = take(&me, state.path(), &["a.psd"], "h", "lh-2");
+
+        let Taking::Refused(refusal) = second else {
+            panic!("{second:?}");
+        };
+        assert_eq!(refusal.holder, "h/lh-1");
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "a.psd is held by h/lh-1 since {}",
+                humantime::format_rfc3339_seconds(now())
+            )
+        );
+        assert_eq!(holders(&server), [("a.psd".into(), "me".into())]);
+        let recorded = ledger(state.path(), &me);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].member, "lh-1");
+    }
+
+    #[test]
+    fn two_herds_of_one_git_user_on_one_file_the_second_is_refused_and_neither_unlocks_the_other() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["z.psd"], "art", "lh-1");
+
+        let second = take(&me, state.path(), &["a.psd", "z.psd"], "levels", "lh-9");
+
+        let Taking::Refused(refusal) = second else {
+            panic!("{second:?}");
+        };
+        assert_eq!(refusal.holder, "art/lh-1");
+        assert_eq!(holders(&server), [("z.psd".into(), "me".into())]);
+        assert_eq!(server.locks()[0].id, "L1");
+        let unlocks: Vec<String> = server
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("unlock"))
+            .collect();
+        assert_eq!(unlocks, ["unlock L2"]);
+        let recorded = ledger(state.path(), &me);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].holder(), "art/lh-1");
+    }
+
+    #[test]
+    fn a_lock_the_server_lists_that_the_ledger_lacks_is_held_elsewhere_even_as_this_user() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        me.lock("a.psd").unwrap();
+
+        let taking = take(&me, state.path(), &["a.psd"], "h", "lh-1");
+
+        let Taking::Refused(refusal) = taking else {
+            panic!("{taking:?}");
+        };
+        assert_eq!(refusal.holder, "me");
+        assert_eq!(server.locks().len(), 1);
+        assert!(!server.calls().iter().any(|c| c.starts_with("unlock")));
+    }
+
+    #[test]
+    fn a_409_on_a_path_the_server_didnt_list_is_held_elsewhere() {
+        struct Racing(fake::FakeUser);
+        impl LockServer for Racing {
+            fn origin(&self) -> Result<String> {
+                self.0.origin()
+            }
+            fn user(&self) -> Result<String> {
+                self.0.user()
+            }
+            fn lock(&self, path: &str) -> Result<Locked> {
+                self.0.lock(path)
+            }
+            fn unlock(&self, id: &str) -> Result<()> {
+                self.0.unlock(id)
+            }
+            fn list(&self, _: &str) -> Result<Vec<ServerLock>> {
+                Ok(vec![])
+            }
+        }
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        server.as_user("them").lock("a.psd").unwrap();
+        let me = Racing(server.as_user("me"));
+
+        let taking = take(&me, state.path(), &["a.psd"], "h", "lh-1");
+
+        let Taking::Refused(refusal) = taking else {
+            panic!("{taking:?}");
+        };
+        assert_eq!(refusal.holder, "them");
+    }
+
+    #[test]
+    fn a_member_retaking_a_path_it_holds_keeps_its_lock() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "lh-1");
+
+        let again = take(&me, state.path(), &["a.psd", "b.psd"], "h", "lh-1");
+
+        let Taking::Taken(new) = again else {
+            panic!("{again:?}");
+        };
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].path, "b.psd");
+        assert_eq!(server.locks().len(), 2);
+        assert_eq!(ledger(state.path(), &me).len(), 2);
+    }
+
+    #[test]
+    fn each_origin_and_git_user_has_its_own_ledger() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "lh-1");
+
+        assert_eq!(ledger(state.path(), &server.as_user("you")), []);
+        assert_eq!(ledger(state.path(), &FakeLfs::new("p").as_user("me")), []);
+        assert_eq!(ledger(state.path(), &me).len(), 1);
+    }
+
+    #[test]
+    fn lock_more_takes_one_more_lock_for_a_running_member_through_the_same_ledger() {
+        let repo = committed_repo(&[
+            (".gitattributes", "*.psd lockable\n"),
+            ("a.psd", "x"),
+            ("b.psd", "x"),
+        ]);
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "lh-1");
+
+        let more = lock_more(
+            &me,
+            state.path(),
+            repo.path(),
+            "b.psd",
+            taker("h", "lh-1"),
+            now(),
+        );
+
+        assert_eq!(more.unwrap(), strings(&["b.psd"]));
+        let recorded: Vec<(String, String)> = ledger(state.path(), &me)
+            .into_iter()
+            .map(|h| (h.path.clone(), h.holder()))
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                ("a.psd".into(), "h/lh-1".into()),
+                ("b.psd".into(), "h/lh-1".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn lock_more_fails_fast_naming_the_holder_of_a_path_held_elsewhere() {
+        let repo = committed_repo(&[(".gitattributes", "*.psd lockable\n"), ("a.psd", "x")]);
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "art", "lh-1");
+
+        let err = lock_more(
+            &me,
+            state.path(),
+            repo.path(),
+            "a.psd",
+            taker("h", "lh-2"),
+            now(),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with("a.psd is held by art/lh-1 since "),
+            "{err:#}"
+        );
+        assert_eq!(server.locks().len(), 1);
+    }
+
+    #[test]
+    fn lock_more_refuses_a_path_that_isnt_lockable_or_in_the_repo() {
+        let repo = committed_repo(&[(".gitattributes", "*.psd lockable\n"), ("a.psd", "x")]);
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let more = |entry: &str| {
+            lock_more(
+                &me,
+                state.path(),
+                repo.path(),
+                entry,
+                taker("h", "m"),
+                now(),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+
+        assert_eq!(
+            more("notes.txt"),
+            "notes.txt names no path .gitattributes marks lockable"
+        );
+        assert!(more("../a.psd").starts_with("../a.psd isn't a path in the repo"));
+        assert_eq!(server.calls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn git_lfs_locks_text_lines_read_as_path_owner_and_id() {
+        let out = "a.bin\tsnuedev\tID:67673948\n\
+                   art/my hero.psd  \tKey SHA256:x (o/r)\tID:12\n\n";
+
+        let listed = listed_locks(out).unwrap();
+
+        assert_eq!(
+            listed,
+            [
+                ServerLock {
+                    id: "67673948".into(),
+                    path: "a.bin".into(),
+                    owner: "snuedev".into(),
+                    locked_at: String::new(),
+                },
+                ServerLock {
+                    id: "12".into(),
+                    path: "art/my hero.psd".into(),
+                    owner: "Key SHA256:x (o/r)".into(),
+                    locked_at: String::new(),
+                },
+            ]
+        );
+        assert!(listed_locks("a.bin snuedev 12\n").is_err());
+    }
+
+    #[test]
+    fn git_lfs_lock_json_is_a_one_item_list_without_an_owner() {
+        let out = br#"[{"id":"67673948","path":"a.bin","locked_at":"2026-12-17T18:15:38.67Z"}]"#;
+
+        assert_eq!(
+            taken_lock(out, "me").unwrap(),
+            ServerLock {
+                id: "67673948".into(),
+                path: "a.bin".into(),
+                owner: "me".into(),
+                locked_at: "2026-12-17T18:15:38.67Z".into(),
+            }
+        );
+        assert!(taken_lock(b"[]", "me").is_err());
+    }
+
+    #[test]
+    fn release_unlocks_by_id_and_drops_the_entries() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let Taking::Taken(taken) = take(&me, state.path(), &["a.psd", "b.psd"], "h", "m") else {
+            panic!("refused");
+        };
+
+        let kept = release(&me, state.path(), &taken).unwrap();
+
+        assert_eq!(kept, Vec::<String>::new());
+        assert_eq!(server.locks(), []);
+        assert_eq!(ledger(state.path(), &me), []);
+    }
+}
