@@ -479,7 +479,7 @@ fn init_prints_the_files_it_wrote_and_the_next_steps() {
         ),
         "trust dialog".into(),
         "init never accepts it for you".into(),
-        "\"Setting up a project\" in `loopherd --skill`".into(),
+        "\"Setting up a project\" in `loopherd --skill --section shepherd`".into(),
         "loopherd herds".into(),
         "loopherd feed widgets --dry-run".into(),
         "loopherd lead widgets".into(),
@@ -3927,7 +3927,10 @@ fn init_writes_a_shepherd_runbook_stub_pointing_at_loopherd_docs_runbook() {
     assert_ok(&out);
     let stub = repo_file(&fixture, "docs/agents/shepherd.md");
     assert!(stub.contains("`loopherd docs runbook`"), "{stub}");
-    assert!(stub.contains("`loopherd --skill`"), "{stub}");
+    assert!(
+        stub.contains("`loopherd --skill --section shepherd`"),
+        "{stub}"
+    );
     let stdout = text(&out.stdout);
     assert!(
         stdout.contains("wrote docs/agents/shepherd.md (uncommitted)"),

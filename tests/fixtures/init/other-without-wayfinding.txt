@@ -87,7 +87,7 @@ merge_guard = "hook"
 You're {name}, the lead of herd {herd}, in {worktree}, a detached checkout of
 widgets you never commit in. No human is in this pane.
 
-Read `loopherd --skill` in full, its Lead section most closely. Tasks come from the tracker docs/agents/issue-tracker.md describes. Fill in from docs/agents/issue-tracker.md: how a worker's task closes when its PR merges. (fill in) Label each task you file `herd:widgets`, so it stays with this herd.
+Read `loopherd --skill --section lead` in full. Tasks come from the tracker docs/agents/issue-tracker.md describes. Fill in from docs/agents/issue-tracker.md: how a worker's task closes when its PR merges. (fill in) Label each task you file `herd:widgets`, so it stays with this herd.
 Run every gh command as acme, prefixed with
 `GH_TOKEN=$(gh auth token --user acme)`. You run the shepherd's loop for {herd}'s workers: feed, watch, verify
 each worker's PR with a reviewer subagent, send only blocking findings back

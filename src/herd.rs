@@ -5228,7 +5228,7 @@ args = ["--model", "opus"]
         assert!(
             lead.prompt
                 .text
-                .contains("`loopherd --skill` in full, its Lead section")
+                .contains("Read `loopherd --skill --section lead`")
         );
         assert!(!lead.prompt.text.contains("docs/agents/"));
 
