@@ -3000,18 +3000,32 @@ impl PinnedGit {
     }
 }
 
+/// The largest `config.worktree` read whole to check; git would read a bigger
+/// one past any part checked, so it is refused.
+const CONFIG_WORKTREE_MAX: u64 = 1 << 20;
+
 /// Fails, with `refusal`, when `git_dir`'s `config.worktree` sets anything
-/// but sparse checkout, or isn't a plain file. git reads a copy, so a FIFO
-/// swapped in after the check can't block it.
+/// but sparse checkout, isn't a plain file, or is past [`CONFIG_WORKTREE_MAX`].
+/// git reads a copy, so a FIFO swapped in after the check can't block it.
 fn refuse_config_worktree(git_dir: &Path, refusal: &str) -> Result<()> {
     let file = git_dir.join("config.worktree");
     let mut text = Vec::new();
     match crate::report::plain_file_to_read(&file) {
-        Ok(read) => std::io::Read::read_to_end(&mut std::io::Read::take(read, 1 << 20), &mut text)
-            .with_context(|| format!("read {}", file.display()))?,
+        Ok(read) => {
+            let mut past_max = std::io::Read::take(read, CONFIG_WORKTREE_MAX + 1);
+            std::io::Read::read_to_end(&mut past_max, &mut text)
+                .with_context(|| format!("read {}", file.display()))?
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => bail!("{}: {e}; {refusal}", file.display()),
     };
+    if text.len() as u64 > CONFIG_WORKTREE_MAX {
+        bail!(
+            "{} is over {CONFIG_WORKTREE_MAX} bytes, too big to check for what a sandboxed \
+             lead could have written; {refusal}",
+            file.display()
+        );
+    }
     let copy = tempfile::NamedTempFile::new().context("copy a config.worktree to read")?;
     std::fs::write(copy.path(), &text).context("copy a config.worktree to read")?;
     let keys = config_values(copy.path(), &["--name-only", "--list"])
@@ -6995,6 +7009,32 @@ mod tests {
             format!("{err:#}").contains("sets core.fsmonitor"),
             "{err:#}"
         );
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_config_worktree_hiding_a_setting_past_a_mebibyte_gets_no_git_run_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = linked_worktree(&repo, "feat/x");
+        git(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let ran = root.path().join("ran");
+        let padding = "# padding\n".repeat(110_000);
+        let admin = repo.join(".git/worktrees/feat-x/config.worktree");
+        std::fs::write(
+            admin,
+            format!(
+                "[core]\n\tsparseCheckout = true\n{padding}\tfsmonitor = touch {}; false\n",
+                ran.display()
+            ),
+        )
+        .unwrap();
+
+        let result = remove_if_merged(&repo, &wt);
+
+        assert!(!ran.exists(), "{result:?}");
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("too big to check"), "{err}");
         assert!(wt.exists());
     }
 
