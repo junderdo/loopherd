@@ -465,3 +465,28 @@ fn a_joined_laptop_refuses_the_hosts_commands_keeps_hooks_silent_and_checks_the_
     let unreachable = "loopherd status: list the authority's herds: the authority is unreachable: ";
     assert!(err.starts_with(unreachable), "{err}");
 }
+
+#[test]
+fn a_joined_laptops_pause_and_resume_run_on_the_desktop_through_serve() {
+    let desktop = desktop_with_a_herd();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+    let paused = desktop.state().join("paused/alpha");
+
+    let (out, err, code) = laptop.run_loopherd(&["pause", "alpha", "--reason", "lunch"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.starts_with("alpha now paused"), "{out:?}");
+    assert!(paused.exists(), "{out}");
+
+    let (out, err, code) = laptop.run_loopherd(&["resume", "alpha"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(!paused.exists(), "{out}");
+
+    let (out, err, code) = laptop.run_loopherd(&["tell", "nobody", "hi"], "");
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.contains("has no herd member named nobody"), "{err}");
+    let (out, err, code) = laptop.run_loopherd(&["feed", "gamma"], "");
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.contains(&format!("{url} has no herd gamma")), "{err}");
+}

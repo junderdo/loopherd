@@ -252,6 +252,25 @@ live ([D322](decisions/D322.md)):
 
 `loopherd doctor` adds an `authority` check that the host answers.
 
+These run on the host from the joined machine
+([D324](decisions/D324.md)): `serve` runs each once, there, with the
+host's herdr and credentials, and the joined machine prints what it
+printed and exits with its code:
+
+- **`loopherd tell <member> <text>`**, to a member of any of the host's herds.
+- **`loopherd feed <herd>`**, with `--dry-run` and `--ready-timeout`.
+- **`loopherd pause <herd>`** or `--all`, with `--reason`, and
+  **`loopherd resume <herd>`** or `--all`: one request per herd.
+
+```text
+$ loopherd pause alpha --reason lunch
+alpha now paused since 2026-12-17T12:00:00Z — lunch
+```
+
+A command that loses its connection sends its request again, and the host
+still runs it only once. One that gets no answer in 10 minutes stops
+waiting; the host still runs it, and `watch` shows when it's done.
+
 Commands that start, stop or change members or herd files run only on the
 host, and refuse here, naming the host:
 

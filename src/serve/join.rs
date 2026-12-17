@@ -77,6 +77,7 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
 /// This machine's pairing with the authority it joined, as [`join`] kept it.
 pub struct Joined {
     pub url: String,
+    pub device: String,
     pub pin: [u8; 32],
     pub log: RemoteLog,
 }
@@ -86,6 +87,7 @@ pub fn joined(config_dir: &Path) -> Result<Joined> {
     #[derive(serde::Deserialize)]
     struct Client {
         url: String,
+        device: String,
         token: String,
         pin: String,
     }
@@ -102,6 +104,7 @@ pub fn joined(config_dir: &Path) -> Result<Joined> {
     let log = RemoteLog::new(address(&client.url)?, pin, client.token)?;
     Ok(Joined {
         url: client.url,
+        device: client.device,
         pin,
         log,
     })
