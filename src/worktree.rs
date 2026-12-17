@@ -3249,7 +3249,14 @@ pub mod testing {
 
     /// git as a test runs it, unpinned, so it works in a dir that isn't a checkout yet.
     pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-        let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            // git 2.54+ repacks in a detached process after each command, so a
+            // test reading .git right after could see files vanish under it.
+            .args(["-c", "maintenance.auto=false"])
+            .args(args)
+            .output()?;
         if !out.status.success() {
             bail!(
                 "git {}: {}",
@@ -4665,6 +4672,29 @@ mod tests {
         let _ = ensure_worktree(&repo, "feat/x", None);
 
         assert!(!ran.exists());
+    }
+
+    #[test]
+    fn a_tests_git_starts_no_maintenance_that_could_change_the_repo_under_a_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        for (key, value) in [
+            ("maintenance.autoDetach", "false"),
+            ("maintenance.loose-objects.enabled", "true"),
+            ("maintenance.loose-objects.auto", "-1"),
+        ] {
+            git_in(&repo, &["config", key, value]);
+        }
+        commit_file(&repo, "first", "one");
+        let first = head(&repo);
+        let loose = repo
+            .join(".git/objects")
+            .join(&first[..2])
+            .join(&first[2..]);
+
+        commit_file(&repo, "second", "two");
+
+        assert!(loose.exists(), "{} was packed away", loose.display());
     }
 
     fn copy_dir(from: &Path, to: &Path) {
