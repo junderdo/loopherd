@@ -4336,6 +4336,7 @@ mod tests {
             live: |session| session.into(),
             spawn_waiter: |_, _| Ok(()),
             prs: &crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None)),
+            lfs: &crate::lfs_lock::GitLfs,
         };
         let op = Op::Retire {
             name: "lead-h".into(),
