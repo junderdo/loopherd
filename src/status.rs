@@ -702,6 +702,10 @@ pub fn row(member: &Member) -> Vec<String> {
         _ if member.attended => format!("{} (attended)", member.name),
         (false, false) => member.name.clone(),
     };
+    let name = match &member.started_by {
+        Some(started_by) => format!("{name} by {}", started_by.name),
+        None => name,
+    };
     vec![
         name,
         label(member),
@@ -779,6 +783,7 @@ mod tests {
 
     fn entry(name: &str, herd: Option<&str>, worktree: &str) -> AgentRecord {
         AgentRecord {
+            started_by: None,
             name: name.into(),
             pane_id: format!("w1:p{name}"),
             env_pane_id: None,
@@ -1419,6 +1424,51 @@ prs
             "{}",
             out.stdout
         );
+    }
+
+    #[test]
+    fn a_member_names_who_started_it_in_text_and_json() {
+        let herdr =
+            herdr().with_raw_agent(agent(Some("grill-1"), "w1:pgrill-1", AgentStatus::Idle));
+        let mut ledger = ledger();
+        let mut grill = entry("grill-1", Some("prs"), "grill-1");
+        grill.attended = Some(Default::default());
+        grill.started_by = Some(crate::ledger::StartedBy {
+            person: "p-alice".into(),
+            name: "alice".into(),
+        });
+        ledger.0.insert(grill.name.clone(), grill);
+        let run = |format| {
+            let out = status(
+                &herdr,
+                &ledger,
+                &not_paused(),
+                None,
+                Options::default(),
+                format,
+                None,
+                &no_watches(),
+            );
+            out.unwrap().stdout
+        };
+
+        let text = run(PLAIN);
+        let json: serde_json::Value = serde_json::from_str(&run(Format::Json)).unwrap();
+
+        assert!(
+            text.contains("  grill-1 (attended) by alice  idle"),
+            "{text}"
+        );
+        let members = json["herds"][0]["members"].as_array().unwrap();
+        let started_by = |name: &str| {
+            let member = members.iter().find(|m| m["name"] == name).unwrap();
+            member["started_by"].clone()
+        };
+        assert_eq!(
+            started_by("grill-1"),
+            serde_json::json!({"person": "p-alice", "name": "alice"})
+        );
+        assert_eq!(started_by("zpr-2"), serde_json::Value::Null);
     }
 
     #[test]
@@ -2399,7 +2449,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
         let member = |name: &str, status: &str, gone: bool, wt: &str, pane: &str, tab| {
             serde_json::json!({"name": name, "status": status, "gone": gone, "branch": null,
-                "worktree": wt, "pane": pane, "tab": tab, "lead": false, "attended": false, "template": null, "released": false, "retired": null,
+                "worktree": wt, "pane": pane, "tab": tab, "lead": false, "attended": false, "started_by": null, "template": null, "released": false, "retired": null,
                 "subagents": []})
         };
         let mut zpr_1 = member(

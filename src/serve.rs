@@ -175,8 +175,8 @@ impl Shared {
                     tungstenite::protocol::Role::Server,
                     None,
                 );
-                let role = || self.trust.authorize(&upgrade.token);
-                socket::run(socket, &upgrade.herd, self.log.as_ref(), &role);
+                let holder = || self.trust.authorize(&upgrade.token);
+                socket::run(socket, &upgrade.herd, self.log.as_ref(), &holder);
             }
             Err(failure) => failure.send(&mut stream),
         }

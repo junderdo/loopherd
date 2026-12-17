@@ -40,10 +40,11 @@ The junderdo.dev script fetches and runs the release's own installer, served
 as `https://github.com/junderdo/loopherd/releases/latest/download/install.sh`.
 
 The installer takes no options. It plays the splash and asks on the
-terminal about each extra as it installs: loopherd's agent types, the
-`mattpocock-skills` plugin, the herdr plugin and its key bindings, and
-[allow rules](#allow-rules) for the shepherd's loopherd commands (each
-default no). With no terminal it installs loopherd and its hooks and skips
+terminal about each extra as it installs: loopherd's
+[agent types](#agent-types), the `mattpocock-skills` plugin, the herdr
+plugin and its key bindings, and [allow rules](#allow-rules) for the
+shepherd's loopherd commands (each default no). With no terminal it
+installs loopherd and its hooks and skips
 the extras. Two environment variables reach it: `LOOPHERD_VERSION` pins a
 release, as above, and `LOOPHERD_NO_SPLASH=1` skips the splash:
 
@@ -76,9 +77,9 @@ cd loopherd
 scripts/install
 ```
 
-On a terminal it also offers loopherd's agent types (`builder`,
-`reviewer`, `researcher`, `scout`), the `mattpocock-skills` plugin,
-loopherd's herdr plugin (below) and the allow rules, each default no.
+On a terminal it also offers loopherd's [agent types](#agent-types)
+(`builder`, `reviewer`, `researcher`, `scout`), the `mattpocock-skills`
+plugin, loopherd's herdr plugin (below) and the allow rules, each default no.
 Unlike the release installer, `scripts/install` takes flags for working
 on loopherd: `--with-agents`, `--with-skills`, `--with-herdr-plugin` and
 `--with-allows` install one
@@ -109,6 +110,41 @@ taken out of it, asking nothing, and only where you took the offer; a
 recorded rule you deleted stays deleted. `loopherd install-allows
 --remove`, which `scripts/install --remove` runs, removes only the
 recorded rules still there.
+
+## Agent types
+
+loopherd ships four Claude Code subagent definitions in the repo's
+`agents/` and, only when you say yes (or pass `--with-agents`), copies
+them into `~/.claude/agents/`, where they apply to every project on the
+machine, not one herd or repo ([D26](decisions/D26.md)). Claude Code never
+reads the repo's `agents/` itself: decline the offer and, for Claude, they
+don't exist.
+
+| Type | For | Model |
+|---|---|---|
+| `builder` | Builds one bounded change test first in a named worktree; the only one that edits files. | `sonnet` |
+| `reviewer` | Read-only review of a diff against the task's acceptance criteria, findings ranked by severity. | `opus` |
+| `researcher` | Read-only answers from primary sources: docs, changelogs, source. | `sonnet` |
+| `scout` | Fast read-only search for files, symbols, call sites and config. | `haiku` |
+
+**Who uses them.** A lead or shepherd verifies each PR with the
+`reviewer` type, else `loopherd-reviewer`, else a general-purpose
+subagent told to stay read-only, so a herd works without them. Members
+may launch any of them as subagents. Members don't run as them; a
+template can still pick `--agent` through its `args`.
+
+**Name clashes.** A file in `~/.claude/agents/` with the same name that
+you wrote, or edited since loopherd installed it, gets a question: keep
+yours, overwrite it after a backup, or install loopherd's as
+`loopherd-<name>`. Nothing is overwritten unasked. Each file loopherd
+installed is recorded with its hash in
+`$XDG_STATE_HOME/loopherd/agents.sha256`; an update refreshes only those
+still unchanged, and a byte-identical copy you made yourself stays yours
+until you say yes.
+
+**Why not the repo's `.claude/agents/`.** Project agents load only for
+sessions inside loopherd's own repo, not the projects your herds work on,
+and there they'd override your own definitions of the same name.
 
 ## `loopherd setup`
 

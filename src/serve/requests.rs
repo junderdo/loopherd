@@ -13,9 +13,11 @@ use crate::broker::{self, LiveSession, SpawnWaiter};
 use crate::herd::Paths;
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
 use crate::herdr::Herdr;
-use crate::ledger::Process;
+use crate::ledger::{AgentRecord, Process};
 use crate::pause;
 use crate::process::Procs;
+use crate::requester::Requester;
+use crate::serve::{Person, Role, Trust};
 
 /// The exit code of a request refused without running anything.
 pub const REFUSED: i32 = 2;
@@ -327,8 +329,17 @@ impl Desk<'_> {
             }
         };
         let mut kept = Kept::default();
+        let actor = match self.actor(body) {
+            Ok(actor) => actor,
+            Err(e) => {
+                return Done {
+                    code: 1,
+                    message: format!("{e:#}"),
+                };
+            }
+        };
         let ran = match request {
-            Request::Tell { member, text } => self.tell(herd, &member, text, &mut kept),
+            Request::Tell { member, text } => self.tell(herd, &member, text, &actor, &mut kept),
             Request::Feed {
                 dry_run,
                 ready_timeout,
@@ -338,7 +349,7 @@ impl Desk<'_> {
                     dry_run,
                     ready_timeout_secs: ready_timeout,
                 };
-                self.op(&op, &mut kept)
+                self.op(&op, Some(actor.requester), &mut kept)
             }
             Request::Pause { reason } => self.pause(herd, reason.as_deref(), &mut kept),
             Request::Resume => self.resume(herd, &mut kept),
@@ -360,21 +371,65 @@ impl Desk<'_> {
         }
     }
 
-    fn tell(&self, herd: &str, member: &str, text: String, kept: &mut Kept) -> Result<i32> {
+    fn tell(
+        &self,
+        herd: &str,
+        member: &str,
+        text: String,
+        actor: &Actor,
+        kept: &mut Kept,
+    ) -> Result<i32> {
         let entries = self.authority.ledger().entries()?;
-        let in_herd = entries
+        let Some(record) = entries
             .get(member)
-            .is_some_and(|record| record.herd.as_deref() == Some(herd));
-        if !in_herd {
+            .filter(|record| record.herd.as_deref() == Some(herd))
+        else {
             kept.0
                 .push(format!("refused: {member} isn't a member of herd {herd}"));
+            return Ok(REFUSED);
+        };
+        let people = self.people()?;
+        if record.attended.is_some() && !actor.may_steer(record, &people) {
+            let starter = starter_name(record, self.paths.config_dir());
+            kept.0.push(format!(
+                "refused: {member} is attended by {starter}; only {starter} or an owner may tell it"
+            ));
             return Ok(REFUSED);
         }
         let op = broker::Op::Tell {
             name: member.into(),
             text,
         };
-        self.op(&op, kept)
+        self.op(&op, Some(actor.requester.clone()), kept)
+    }
+
+    fn people(&self) -> Result<Vec<Person>> {
+        let trust = Trust::at(self.paths.config_dir().join("authority"));
+        Ok(trust
+            .people()?
+            .into_iter()
+            .map(|view| view.person)
+            .collect())
+    }
+
+    /// Who sent `body`: the `actor` `serve` stamped on it from the token. A
+    /// request with none was written on the host, so it is the host's own person.
+    fn actor(&self, body: &Value) -> Result<Actor> {
+        let Some(id) = body["actor"]["person"].as_str() else {
+            return Ok(Actor {
+                requester: Requester::host(self.paths.config_dir()),
+                role: Role::Owner,
+            });
+        };
+        let people = self.people()?;
+        let person = people
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| anyhow!("no person has ID {id}, which sent the request"))?;
+        Ok(Actor {
+            requester: Requester::of(person),
+            role: person.role,
+        })
     }
 
     fn pause(&self, herd: &str, reason: Option<&str>, kept: &mut Kept) -> Result<i32> {
@@ -400,7 +455,7 @@ impl Desk<'_> {
         Ok(done.code)
     }
 
-    fn op(&self, op: &broker::Op, kept: &mut Kept) -> Result<i32> {
+    fn op(&self, op: &broker::Op, requester: Option<Requester>, kept: &mut Kept) -> Result<i32> {
         let mut authority = self.authority.clone();
         let a = self.authority.clone();
         let mut ctx = broker::Ctx {
@@ -423,6 +478,7 @@ impl Desk<'_> {
                 process: self.process,
                 lead: None,
                 requested: None,
+                requester,
             },
             live: self.live,
             spawn_waiter: self.spawn_waiter,
@@ -430,6 +486,40 @@ impl Desk<'_> {
             lfs: self.lfs,
         };
         broker::run(&mut ctx, None, op, kept)
+    }
+}
+
+/// The person who sent a request, as the host's trust knows them now.
+struct Actor {
+    requester: Requester,
+    role: Role,
+}
+
+impl Actor {
+    /// Whether this person may tell or retire `record`, an attended member:
+    /// they started it, or they are an owner (D278 item 4).
+    fn may_steer(&self, record: &AgentRecord, people: &[Person]) -> bool {
+        let started_by = match &record.started_by {
+            Some(started_by) => Some(started_by.person.as_str()),
+            None => owner(people).map(|p| p.id.as_str()),
+        };
+        self.role == Role::Owner
+            || (self.requester.person.is_some() && self.requester.person.as_deref() == started_by)
+    }
+}
+
+/// A member with no `started_by` is the host's owner person's.
+fn owner(people: &[Person]) -> Option<&Person> {
+    people
+        .iter()
+        .find(|p| p.role == Role::Owner && p.removed_at.is_none())
+}
+
+/// The name of the person who started `record`.
+fn starter_name(record: &AgentRecord, config_dir: &std::path::Path) -> String {
+    match &record.started_by {
+        Some(started_by) => started_by.name.clone(),
+        None => Requester::host(config_dir).name,
     }
 }
 
@@ -460,6 +550,7 @@ mod tests {
     use crate::subagent_view::screens::MAIN_VIEW;
 
     const PANE: &str = "w9:p9";
+    const GRILL_PANE: &str = "w9:p8";
 
     struct Host {
         dir: tempfile::TempDir,
@@ -488,8 +579,11 @@ mod tests {
                 .ledger_mut()
                 .record(member("lh-1", "alpha"))
                 .unwrap();
-            let herdr = FakeHerdr::new(&[]).with_agent("lh-1");
+            let herdr = FakeHerdr::new(&[("w9", "desk")])
+                .with_agent("lh-1")
+                .with_live_agent(Some("grill-1"), None, GRILL_PANE);
             herdr.set_screen(PANE, MAIN_VIEW);
+            herdr.set_screen(GRILL_PANE, MAIN_VIEW);
             Host {
                 paths: Paths::under(dir.path()),
                 dir,
@@ -698,6 +792,115 @@ mod tests {
             (code, message.as_str()),
             (0, "alpha: 0 retired, 0 added, 0 skipped, 0 errors")
         );
+    }
+
+    /// Owner `olive`, and operators `alice` (with a linked login) and `bob`.
+    fn with_people(host: &Host) {
+        let authority = host.state().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        let people = json!({"people": [
+            {"id": "p-olive", "name": "olive", "role": "owner"},
+            {"id": "p-alice", "name": "alice", "role": "operator", "github": "alice-gh"},
+            {"id": "p-bob", "name": "bob", "role": "operator"},
+        ]});
+        std::fs::write(authority.join("devices.json"), people.to_string()).unwrap();
+    }
+
+    fn from(person: &str, mut request: Value) -> Value {
+        request["actor"] = json!({"person": person, "device": "phone"});
+        request
+    }
+
+    #[test]
+    fn a_fed_member_is_started_by_the_person_whose_request_fed_it() {
+        let host = Host::new();
+        with_people(&host);
+        let definition = format!(
+            "repo = {:?}\nworkspace = \"desk\"\n\
+             [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\n\
+             prompt = \"review {{number}} for {{requested_by}}\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"echo 7\"\nmax = 2\n",
+            host.state().join("repo").to_str().unwrap()
+        );
+        let authority = EmbeddedAuthority::at(host.state());
+        authority.herds().create("gamma", &definition, &[]).unwrap();
+        let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
+        host.send("gamma", "phone-1", from("p-alice", feed));
+        host.pass(&mut Requests::default());
+
+        let (code, message) = done_of(&host, "gamma");
+        assert_eq!(code, 0, "{message}");
+        let entries = host.desk().authority.ledger().entries().unwrap();
+        let started_by = entries["pr-7"].started_by.clone().unwrap();
+        assert_eq!(
+            (started_by.person.as_str(), started_by.name.as_str()),
+            ("p-alice", "alice")
+        );
+        assert_eq!(
+            host.herdr.prompts().last().unwrap().1,
+            "review 7 for alice (@alice-gh)"
+        );
+    }
+
+    fn attended_by(host: &Host, person: &str, name: &str) {
+        let mut record = member("grill-1", "alpha");
+        record.pane_id = GRILL_PANE.into();
+        record.attended = Some(crate::ledger::Attended { return_pane: None });
+        record.started_by = Some(crate::ledger::StartedBy {
+            person: person.into(),
+            name: name.into(),
+        });
+        let mut authority = EmbeddedAuthority::at(host.state());
+        authority.ledger_mut().record(record).unwrap();
+    }
+
+    fn tell_grill() -> Value {
+        json!({"kind": "request", "verb": "tell", "member": "grill-1", "text": "go on"})
+    }
+
+    #[test]
+    fn an_attended_member_is_told_only_by_its_starter_or_an_owner() {
+        let host = Host::new();
+        with_people(&host);
+        attended_by(&host, "p-alice", "alice");
+        let mut requests = Requests::default();
+        for (n, person) in ["p-bob", "p-alice", "p-olive"].into_iter().enumerate() {
+            host.send("alpha", &format!("phone-{n}"), from(person, tell_grill()));
+        }
+        host.pass(&mut requests);
+
+        let answers: Vec<(i64, String)> = host
+            .dones("alpha")
+            .into_iter()
+            .map(|(_, done)| {
+                (
+                    done["code"].as_i64().unwrap(),
+                    done["message"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            answers[0],
+            (
+                2,
+                "refused: grill-1 is attended by alice; only alice or an owner may tell it".into()
+            )
+        );
+        assert_eq!(answers[1].0, 0, "{answers:?}");
+        assert_eq!(answers[2].0, 0, "{answers:?}");
+        assert_eq!(host.herdr.prompts().len(), 2);
+    }
+
+    #[test]
+    fn an_attended_member_started_on_the_host_is_the_owners_to_tell() {
+        let host = Host::new();
+        with_people(&host);
+        attended_by(&host, "p-olive", "olive");
+        host.send("alpha", "phone-1", from("p-bob", tell_grill()));
+        host.pass(&mut Requests::default());
+
+        assert_eq!(done_of(&host, "alpha").0, 2);
+        assert_eq!(host.herdr.prompts(), []);
     }
 
     #[test]

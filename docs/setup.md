@@ -159,7 +159,9 @@ placeholders and `{herd}`; `prompt`, `done` and `merged` also take
 `{gh_account}`, the gh account a template's `done` or `merged` names with
 `gh auth token --user <login>`, `[template.issue]`'s first (`loopherd herds` shows it); a herd without
 one can't add a template whose prompt uses it
-([D308](decisions/D308.md)). A param used in `name`,
+([D308](decisions/D308.md)). And `{requested_by}`: the person whose request
+fed or added the member, with their linked GitHub login as `name (@login)`,
+or the host's owner person for one started on the host ([D325](decisions/D325.md)). A param used in `name`,
 `branch` or `worktree`, or any param of a template with no `name`, must be a
 plain word (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`). A `[queue]`, a `[lead]`
 table and the rest are what `init` writes; start from its output or from

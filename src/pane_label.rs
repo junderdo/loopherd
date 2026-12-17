@@ -329,6 +329,7 @@ pub(crate) mod tests {
 
     fn member(name: &str, pane: &str, role: Option<Role>) -> AgentRecord {
         AgentRecord {
+            started_by: None,
             name: name.into(),
             pane_id: pane.into(),
             env_pane_id: None,

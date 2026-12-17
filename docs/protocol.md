@@ -115,6 +115,11 @@ beside the devices:
   `{"kind": "request", "verb": …}` is checked against the sending device's
   person's role before it is appended; one the role doesn't allow is
   refused with `forbidden` and never reaches the log, so nothing runs it.
+- **Actor.** `serve` sets each `request` body's `actor` to
+  `{"person": <person id>, "device": <device name>}` from the sending
+  token, replacing any `actor` the body carried (D278, D325). The events
+  `serve` writes from the desktop's files carry `"actor": "host"`, since a
+  file change can't say who made it.
 
 ## Events
 
@@ -231,8 +236,9 @@ stores and credentials, and appends a `request.done` answering it.
 | `resume` | | `loopherd resume <herd>` |
 | `mark_read` | | nothing: each device keeps its own read place, so the desktop's is untouched |
 
-Every request body is `{"kind": "request", "verb": …}` plus its fields, and
-names its herd by the log it is written to. No body or answer carries a
+Every request body is `{"kind": "request", "verb": …}` plus its fields and
+the `actor` `serve` stamps on it (above), and names its herd by the log it
+is written to. No body or answer carries a
 token, a credential or a file of the desktop's.
 
 `request.done` has `request`, the request's `seq`; `verb`, as the request
@@ -243,9 +249,14 @@ line per line. Its write ID is `authority:done-<seq>`.
   request and runs nothing again. `serve` answers each request it finds
   without a `request.done`, in `seq` order, one at a time; on a restart it
   reads the log again and runs only the requests still unanswered.
-- **Refused.** A `verb` outside the five, a request missing a field, or a
-  `tell` naming no member of the herd is answered with `code` 2 and a
+- **Refused.** A `verb` outside the five, a request missing a field, a
+  `tell` naming no member of the herd, or a `tell` to an attended member
+  from an operator who didn't start it is answered with `code` 2 and a
   `message` starting `refused:`, and nothing runs.
+- **Started by.** A member a `feed` request starts records the request's
+  person as `started_by`, `{"person": <id>, "name": <name>}`, and its
+  prompt's `{requested_by}` names them. A request with no `actor` was
+  written on the desktop and runs as its owner person.
 - **Only the authority answers.** A `request.done` counts only with an
   `authority:` write ID, so a client can't answer a request itself.
 - **A client** writes the request, retrying a write that may not have

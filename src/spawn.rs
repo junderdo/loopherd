@@ -144,6 +144,7 @@ pub struct MemberOf {
     pub attended: Option<Attended>,
     /// Holds no `max` slot.
     pub no_slot: bool,
+    pub started_by: Option<crate::ledger::StartedBy>,
 }
 
 /// Prompt text and the flag it came from, which errors name.
@@ -350,6 +351,7 @@ pub fn spawn(
         process: None,
         role: req.member_of.as_ref().and_then(|m| m.role.clone()),
         attended: req.member_of.as_ref().and_then(|m| m.attended.clone()),
+        started_by: req.member_of.as_ref().and_then(|m| m.started_by.clone()),
         no_slot: req.member_of.as_ref().is_some_and(|m| m.no_slot),
         after_merge: None,
         unsandboxed: None,
@@ -1631,6 +1633,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            started_by: None,
         }
     }
 

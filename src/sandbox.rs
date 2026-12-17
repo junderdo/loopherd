@@ -2896,6 +2896,7 @@ mod tests {
 
     fn entry(name: &str, role: Option<Role>) -> AgentRecord {
         AgentRecord {
+            started_by: None,
             name: name.into(),
             pane_id: "p1".into(),
             env_pane_id: None,
