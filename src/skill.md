@@ -302,9 +302,12 @@ own herd's workers. Its prompt file carries the project's facts.
    carry on.
 4. **Verify** a `done` member's output with a read-only reviewer subagent
    (a groomer's `done` is relayed instead, see Running low) against the
-   task's acceptance criteria, then run your gate before you merge or ask
-   to. How to brief the reviewer, read and forward its findings, and run
-   the gate: `loopherd docs lead-review`, read before each review.
+   task's acceptance criteria. Before you merge a passing PR or ask to,
+   hand it to `loopherd land <n> <full head sha>` and end your turn:
+   your broker waits on its checks, gates it and merges or asks the
+   human, and wakes you only if it fails. How to brief the reviewer, read
+   and forward its findings, and land or gate: `loopherd docs
+   lead-review`, read before each review.
 5. **After merge** (`gh pr view <n> --json state`): close out the task in
    the tracker, unblock dependents, run `loopherd feed <herd>` (it runs
    `after_merge`; do by hand what its note says didn't run), gather the
@@ -419,7 +422,10 @@ What differs from the shepherd:
 - **Out of work.** On `<herd> out of work`, send one `loopherd report
   --kind question` asking the human what's next: pause the herd, or file
   and approve work. Then end your turn.
-- **Asking to merge.** With `merge` off, the question carries the PR link
+- **Asking to merge.** With `merge` off, `loopherd land` asks for you once
+  the checks and gate pass: its question carries the merge line pinned to
+  the sha you handed it. Ask yourself only where `land` can't (it refused,
+  or woke you saying it ran no gate): the question carries the PR link
   and a ready-to-paste line pinned to the full head SHA your reviewer
   verified, `! gh pr merge <n> --squash --match-head-commit <full sha>`, in
   the account form your prompt gives. Leave out `--delete-branch`. If

@@ -718,9 +718,15 @@ pub(crate) mod tests {
             "`<herd> failing source",
             "`<herd> recovered <what>`",
             "`<herd> lead saturated waiting on lead: <n>, oldest <m>m`",
+            "`done` or `in review` (slot-holding, not attended)",
+            "verify the `done` ones, and merge or chase the `in review` ones",
         ] {
             assert!(watch.contains(line), "lead-watch misses {line:?}");
         }
+        assert!(
+            !watch.contains("close those out before anything else"),
+            "lead-watch still asks the lead to close out `in review` members it may not merge"
+        );
     }
 
     /// A detail topic's text with its whitespace collapsed.
@@ -776,6 +782,36 @@ pub(crate) mod tests {
             assert!(
                 advice.contains("`loopherd --skill --section lead`"),
                 "{advice}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lead_hands_the_wait_gate_and_merge_to_land() {
+        let lead = super::section("lead")
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let verify =
+            &lead[lead.find("4. **Verify**").unwrap()..lead.find("5. **After merge**").unwrap()];
+        assert!(
+            verify.contains("`loopherd land <n> <full head sha>`"),
+            "{verify}"
+        );
+        let ask = &lead[lead.find("- **Asking to merge.**").unwrap()..];
+        let ask = &ask[..ask[2..].find("- **").unwrap() + 2];
+        assert!(ask.contains("`loopherd land`"), "{ask}");
+
+        let review = topic("lead-review");
+        assert!(
+            review.contains("`loopherd land <n> <full head sha>`"),
+            "{review}"
+        );
+        for waiting in ["background task", "act on its completion"] {
+            assert!(
+                !review.contains(waiting),
+                "lead-review still has {waiting:?}"
             );
         }
     }
