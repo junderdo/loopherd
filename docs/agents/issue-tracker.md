@@ -51,7 +51,28 @@ review them once; interactive when the questions need the human's thinking.
 Either mode switches partway: "batch the rest" in an interactive grill,
 `discuss <n>` in a batch.
 
-A card is **claimable** when it sits in Backlog, has `ready-for-agent`, and has neither `need-human` nor `blocked`. A `wayfinding:grilling` card with `grill:batch` is claimable without `ready-for-agent`, which a grilling card never carries.
+Herd: at most one of these, saying which herd feeds the card (D280).
+
+| Label | Meaning |
+|---|---|
+| `herd:<name>` | The card belongs to the herd whose herd file is `<name>.toml`, such as `herd:loopherd-cards`. The name comes from the file, never from a setting. |
+
+- **The default herd.** A card with no `herd:` label belongs to the
+  repo's one default herd, the herd file that sets `default = true`.
+  `loopherd-cards` is this board's default herd.
+- **Moving a card** between herds is a relabel, and only while it sits in
+  Backlog. A claimed card stays with the herd that claimed it; to move
+  it, release it to Backlog first.
+- **Two `herd:` labels** match no herd: no herd feeds the card, and it
+  shows among the unready cards until one label is removed.
+- **Filing.** A card filed from inside a herd (a lead's new cards, a review
+  follow-up, a grill's implementation cards, a groomer's or a worker's
+  discovered work) carries that herd's label, the default herd's included.
+  A card the human files without one goes to the default herd.
+- **A new herd's label** goes into `LABELS` in `scripts/trello`, and
+  `scripts/trello setup-labels` creates it.
+
+A card is **claimable** when it sits in Backlog, has `ready-for-agent`, has neither `need-human` nor `blocked`, and belongs to your herd: it carries your herd's label, or no `herd:` label when yours is the default herd. A `wayfinding:grilling` card with `grill:batch` is claimable without `ready-for-agent`, which a grilling card never carries.
 
 A `blocked` card's description holds one line naming its blockers:
 
@@ -72,15 +93,21 @@ card whose named cards are all in Done, comments `Unblocked: LH-<n> … Done`,
 and drops `blocked` last, so a failed run leaves the card blocked for a rerun.
 It never adds `ready-for-agent`: a card unblocks into whatever readiness it
 was written with. A card without the line is left for a human; one naming a
-missing card is left and warned about.
+missing card is left and warned about. It is board-wide and never touches
+`herd:` labels, so a card unblocks into its own herd, and `blocked-by:` may
+name another herd's card.
 
 ## Working a card
 
 1. **Pick.** Run `scripts/trello cards --list Backlog --label ready-for-agent`
-   and take the first claimable card (a `grill:batch` grilling card comes to
+   and take the first claimable card, your herd's label included (a `grill:batch` grilling card comes to
    a herd through its routed queue, not this pick). Then run `scripts/trello show LH-<n>`
    and read the description and every comment.
-2. **Claim.** Run `scripts/trello move LH-<n> "In Progress"`, then comment
+2. **Claim.** First re-run `scripts/trello show LH-<n>`: if the card has
+   left Backlog or no longer belongs to your herd (relabeled, or a second
+   `herd:` label added since it was fed), don't claim it; run `loopherd
+   report --kind question` saying so instead. Otherwise run
+   `scripts/trello move LH-<n> "In Progress"`, then comment
    `claimed by <agent name or HERDR_PANE_ID>`. A card already in In Progress belongs
    to someone else, so pick another.
 3. **Work.** Use the skill its kind label names. Implementation goes on a
@@ -154,8 +181,12 @@ The grill files the implementation cards once the decision settles.
 
 ```bash
 scripts/trello create Backlog "Spawn a herd member from a template" \
-  --label impl:feat --label ready-for-agent --desc-file card.md
+  --label impl:feat --label ready-for-agent --label herd:loopherd-cards \
+  --desc-file card.md
 ```
+
+Filing from inside a herd, add its `herd:` label as in the example (see
+Herd above).
 
 ## GitHub issues
 
