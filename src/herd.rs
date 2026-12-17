@@ -1299,7 +1299,7 @@ pub fn parses_as_toml(config: &Path) -> bool {
     std::fs::read_to_string(config).is_ok_and(|text| text.parse::<toml::Table>().is_ok())
 }
 
-fn expand_home(path: &str, home: &Path) -> PathBuf {
+pub fn expand_home(path: &str, home: &Path) -> PathBuf {
     match path.strip_prefix('~') {
         Some("") => home.to_path_buf(),
         Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),

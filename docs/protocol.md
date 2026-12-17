@@ -86,20 +86,85 @@ An event is one JSON object:
 - `write_id` comes from the client that wrote the event, or from the
   authority for events it wrote itself (below).
 - `body` is the change itself, any JSON value. The log orders and stores
-  bodies without reading them. The stores that write them (ledger, mailboxes,
-  handoffs, paused, locks, shepherd record, herd definitions) will use
-  objects with a `kind` (D277): `ledger.member_set`, `ledger.member_removed`,
-  `mailbox.appended`, `marks.set`, `marks.removed`, `paused.set`,
-  `paused.cleared`, `herd.defined`, `herd.removed`, `gates.recorded`,
-  `handoff.written`, `handoff.set_aside` and `pane.state`, whose fields and
-  fold the serve-state card of D277's stack specifies here; and `request`
-  and `request.done`, specified by its last card. Locks and the shepherd
-  record are not served.
+  bodies without reading them. A served herd's bodies are objects with a
+  `kind`, listed under [Herd state](#herd-state) below; `request` and
+  `request.done` are specified by the last card of D277's stack.
 - A herd's log exists from its first event. A served herd's first events
   hold the state the server adopted from its files, with authority write
   IDs (below).
 - An authority keeps a herd's history whole until it compacts the log
   (below).
+
+### Herd state
+
+`loopherd authority serve` keeps each herd's log in step with the
+desktop's files (D277, D314). Every second, and at once when herdr pushes
+an event, it reads each herd's stores, diffs them against the log's
+snapshot, and appends one event per difference. It serves every defined
+herd, and every herd that has a log. `src/herd_state.rs` is this section
+in code: the fold, the reading and the diff.
+
+**The fold.** A herd's state is one JSON object keyed by sub-store. A
+herd's first event turns its state from `null` into this object with every
+key present, then applies; a `kind` the fold doesn't know changes nothing.
+
+```json
+{
+  "herd": {"definition": "<herd TOML>", "prompts": {"<prompt_file>": "<text>"}},
+  "ledger": {"<member>": {"name": "<member>", "pane_id": "w1:p2", "…": "…"}},
+  "mailboxes": {"<member>": [{"at": "…", "kind": "done", "text": "…"}]},
+  "marks": {"<member>": {"<mark>": "<text>"}},
+  "paused": {"since": "2026-12-17T10:00:00Z", "reason": "…"},
+  "gates": [{"member": "…", "head": "…", "outcome": "pass", "…": "…"}],
+  "handoffs": {"<member>": {"written_at": "2026-12-17T10:00:00.000000000Z"}},
+  "panes": {"<member>": "working"}
+}
+```
+
+`herd` and `paused` are `null` when there is none. `ledger` holds the
+herd's members, each a ledger record as `ledger.json` stores it, retired
+ones included. The other per-member keys hold only members in `ledger`,
+and only those with something to hold.
+
+**Events.** Every body names its `kind`; `member` is a ledger name.
+
+| `kind` | Other fields | Folds as |
+|---|---|---|
+| `herd.defined` | `definition`, the herd file's text; `prompts`, each prompt file its lead and templates name, keyed by its `prompt_file` as written, holding its text | `herd` becomes `{definition, prompts}` |
+| `herd.removed` | | `herd` becomes `null` |
+| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record` |
+| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `marks`, `handoffs` and `panes` |
+| `mailbox.appended` | `member`, `index`, `entry`, one mailbox line | `mailboxes[member]` is cut to `index` entries, then `entry` is added |
+| `marks.set` | `member`, `mark`, `text` | `marks[member][mark]` becomes `text` |
+| `marks.removed` | `member`, `mark` | `mark` leaves `marks[member]`, and `member` leaves `marks` with its last |
+| `paused.set` | `since`, `reason`, each a string or `null` | `paused` becomes `{since, reason}` |
+| `paused.cleared` | | `paused` becomes `null` |
+| `gates.recorded` | `index`, `run`, one gate run | `gates` is cut to `index` runs, then `run` is added |
+| `handoff.written` | `member`, `written_at` | `handoffs[member]` becomes `{written_at}` |
+| `handoff.set_aside` | `member` | `member` leaves `handoffs` |
+| `pane.state` | `member`, `state`: `working`, `idle`, `blocked` or `gone` | `panes[member]` becomes `state` |
+
+- **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
+  events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each
+  pass numbers its events on from the last `seq` its snapshot held, so an ID
+  is never used twice. A restart diffs against the log's snapshot, so it
+  adopts nothing twice, appends nothing when nothing changed, and brings any
+  change made while `serve` was down.
+- **Mailboxes and gate runs** only grow. A rewritten one is sent from its
+  first changed entry, at that `index`; one that only shrank has no event
+  and stays as folded.
+- **Marks** are a member's `<member>.<kind>` files beside the mailboxes,
+  without their `.lock` and `.new` files. Store-wide marks, the read and
+  watch cursors among them, are this host's and not served.
+- **Handoffs** carry only that one exists and when it was written. No path
+  or content leaves the desktop.
+- **Pane states** come from the desktop herdr. `serve` subscribes to its
+  pane lifecycle events and to agent status for every unretired member's
+  pane, and asks herdr for the panes only when one arrives. `gone` means
+  herdr has no agent in the member's pane; `idle` covers herdr's idle, done
+  and unknown. A retired member's last state stays.
+- **Never served**: locks (the host's) and the shepherd record (each
+  device's shepherd keeps its own).
 
 ### Cursors
 
