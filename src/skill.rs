@@ -787,6 +787,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_lead_hands_the_wait_gate_and_merge_to_land() {
+        let lead = super::section("lead")
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let verify =
+            &lead[lead.find("4. **Verify**").unwrap()..lead.find("5. **After merge**").unwrap()];
+        assert!(
+            verify.contains("`loopherd land <n> <full head sha>`"),
+            "{verify}"
+        );
+        let ask = &lead[lead.find("- **Asking to merge.**").unwrap()..];
+        let ask = &ask[..ask[2..].find("- **").unwrap() + 2];
+        assert!(ask.contains("`loopherd land`"), "{ask}");
+
+        let review = topic("lead-review");
+        assert!(
+            review.contains("`loopherd land <n> <full head sha>`"),
+            "{review}"
+        );
+        for waiting in ["background task", "act on its completion"] {
+            assert!(
+                !review.contains(waiting),
+                "lead-review still has {waiting:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_shepherds_wake_step_reads_recent_reports_not_the_whole_day() {
         let step = section("3. **On wake,**", "| Line | Means |");
         for text in [
