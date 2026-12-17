@@ -22,8 +22,15 @@ const SILENCE: Duration = Duration::from_secs(90);
 /// How often a socket checks that its device is still paired.
 const REVOKE_CHECK: Duration = Duration::from_millis(100);
 const REVOKED: u16 = 4401;
+const INTERNAL: u16 = 1011;
 
-pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog, still_paired: &dyn Fn() -> bool) {
+/// `still_paired` answers whether the socket's device is still paired; an error closes the socket, never keeps it open.
+pub fn run(
+    socket: Socket,
+    herd: &str,
+    log: &dyn HerdLog,
+    still_paired: &dyn Fn() -> anyhow::Result<bool>,
+) {
     let _ = socket.get_ref().get_ref().set_read_timeout(Some(POLL));
     let mut session = Session {
         socket,
@@ -56,7 +63,7 @@ struct Session<'a> {
     socket: Socket,
     herd: &'a str,
     log: &'a dyn HerdLog,
-    still_paired: &'a dyn Fn() -> bool,
+    still_paired: &'a dyn Fn() -> anyhow::Result<bool>,
     /// The cursor the client has been sent through, once it has taken a snapshot or follow.
     follow: Option<u64>,
     opened: bool,
@@ -73,8 +80,10 @@ impl Session<'_> {
             }
             if self.checked.elapsed() > REVOKE_CHECK {
                 self.checked = Instant::now();
-                if !(self.still_paired)() {
-                    return Some(REVOKED);
+                match (self.still_paired)() {
+                    Ok(true) => {}
+                    Ok(false) => return Some(REVOKED),
+                    Err(_) => return Some(INTERNAL),
                 }
             }
             if self.pinged.elapsed() > PING_EVERY {
@@ -256,7 +265,7 @@ fn close_code(code: &str) -> Option<u16> {
         "unknown_herd" => Some(4404),
         "cursor_ahead" => Some(4409),
         "cursor_compacted" => Some(4410),
-        "internal" => Some(1011),
+        "internal" => Some(INTERNAL),
         _ => None,
     }
 }

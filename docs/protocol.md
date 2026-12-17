@@ -58,14 +58,17 @@ write IDs. Clients act on the desktop through `request` events (below).
   starting with a letter or digit.
 - `loopherd authority join https://<host>:<port>` connects, prints the
   certificate's fingerprint for the human to compare with `pair`'s, then
-  asks for the code and sends it on that connection. It keeps the token,
-  the pin and the device name in the config dir's `authority/client.json`,
-  owner-only, and sets `authority = "<url>"` in `config.toml` (D311).
+  asks for the code and sends it on a new connection pinned to that
+  certificate. It keeps the token, the pin and the device name in the config
+  dir's `authority/client.json`, owner-only, and sets `authority = "<url>"`
+  in `config.toml` (D311).
 - Every other request carries `Authorization: Bearer <token>`. That includes
   the WebSocket upgrade, so tokens never appear in URLs.
 - Revoking a device (`loopherd authority revoke <device>`) invalidates its
   token at once. Each open socket rechecks its token every 100 ms, so the
-  device's sockets close with close code `4401` within that.
+  device's sockets close with close code `4401` within that. A socket that
+  can't check its token, because the devices file can't be read, closes
+  with `1011`.
 - Device names are unique per authority. Pairing with a name already in use
   is refused with `device_exists`; revoke the old device first.
 

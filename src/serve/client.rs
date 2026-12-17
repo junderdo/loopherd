@@ -132,10 +132,9 @@ impl HerdLog for RemoteLog {
     }
 }
 
-/// A first connection to an authority, before any pin: it trusts the certificate it is shown, so the human can check its fingerprint before the code is sent.
+/// An authority seen once, before any pin: the certificate it showed, for the human to check before the code is sent on a connection pinned to it.
 pub struct Pairing {
     addr: SocketAddr,
-    stream: Stream,
     fingerprint: [u8; 32],
 }
 
@@ -147,11 +146,9 @@ impl Pairing {
             Some([leaf, ..]) => fingerprint_of(leaf),
             _ => anyhow::bail!("the authority showed no certificate"),
         };
-        Ok(Pairing {
-            addr,
-            stream,
-            fingerprint,
-        })
+        stream.conn.send_close_notify();
+        let _ = stream.conn.complete_io(&mut stream.sock);
+        Ok(Pairing { addr, fingerprint })
     }
 
     /// The SHA-256 of the certificate this connection was shown: the pin to keep.
@@ -160,14 +157,16 @@ impl Pairing {
     }
 
     /// Trades `code` for a token paired as `device`, per `docs/protocol.md`'s `POST /v1/pair`.
-    pub fn pair(mut self, code: &str, device: &str) -> Result<String, Refusal> {
+    pub fn pair(self, code: &str, device: &str) -> Result<String, Refusal> {
         let body = json!({ "code": code, "device": device }).to_string();
         let request = format!(
             "POST /v1/pair HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.addr,
             body.len()
         );
-        let (status, reply) = exchange(&mut self.stream, &request).map_err(Refusal::transport)?;
+        let pinned = client_config(Some(self.fingerprint)).map_err(Refusal::transport)?;
+        let mut stream = tls_stream(self.addr, &pinned).map_err(Refusal::transport)?;
+        let (status, reply) = exchange(&mut stream, &request).map_err(Refusal::transport)?;
         match (status, reply["token"].as_str()) {
             (200, Some(token)) => Ok(token.to_string()),
             _ => Err(Refusal {

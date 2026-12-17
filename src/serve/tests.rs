@@ -63,11 +63,21 @@ fn served(fold: Fold) -> Box<dyn HerdLog> {
 }
 
 fn serve_with_token(dir: &Path, log: Arc<dyn HerdLog>, token: &str) -> Running {
+    serve_with_head_timeout(dir, log, token, super::HEAD_TIMEOUT)
+}
+
+fn serve_with_head_timeout(
+    dir: &Path,
+    log: Arc<dyn HerdLog>,
+    token: &str,
+    head_timeout: Duration,
+) -> Running {
     write_devices(dir, &[("laptop", token)]);
     start(Config {
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: dir.join("authority"),
         log,
+        head_timeout,
     })
     .unwrap()
 }
@@ -369,6 +379,8 @@ fn revoking_a_device_closes_its_open_socket_with_4401_at_once() {
     let follow = json!({"type": "follow", "cursor": 0}).to_string();
     socket.send(tungstenite::Message::text(follow)).unwrap();
     while !socket.read().unwrap().to_string().contains("caught_up") {}
+    let tcp = &socket.get_ref().sock;
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     assert!(trust(dir.path()).revoke("laptop").unwrap());
     let revoked = Instant::now();
     let close = loop {
@@ -508,4 +520,39 @@ fn joining_another_authority_says_which_it_replaces() {
     let (joined, said) = joining(&running, laptop.path(), &[], &format!("{code}\n"));
     joined.unwrap();
     assert!(said.contains(&format!("joined to {old}")), "{said}");
+}
+
+#[test]
+fn a_code_typed_after_the_servers_request_timeout_still_pairs() {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(bodies));
+    let running = serve_with_head_timeout(dir.path(), log, TOKEN, Duration::from_millis(200));
+    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let pairing = Pairing::connect(running.addrs()[0]).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let token = pairing.pair(&code, "phone").unwrap();
+    assert!(client(&running, &token).herds().is_ok());
+}
+
+#[test]
+fn an_open_socket_closes_when_the_devices_file_cannot_be_read() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    log.append("alpha", "a1", json!(1)).unwrap();
+    let mut socket = client(&running, TOKEN).socket("alpha").unwrap();
+    let follow = json!({"type": "follow", "cursor": 0}).to_string();
+    socket.send(tungstenite::Message::text(follow)).unwrap();
+    while !socket.read().unwrap().to_string().contains("caught_up") {}
+    let tcp = &socket.get_ref().sock;
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    std::fs::write(dir.path().join("authority/devices.json"), "{ not json").unwrap();
+    let broke = Instant::now();
+    let close = loop {
+        match socket.read().unwrap() {
+            tungstenite::Message::Close(frame) => break frame,
+            _ => continue,
+        }
+    };
+    assert_eq!(close.map(|frame| u16::from(frame.code)), Some(1011));
+    assert!(broke.elapsed() < Duration::from_secs(2));
 }

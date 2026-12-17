@@ -31,7 +31,8 @@ pub use journal::JournaledLog;
 use trust::Refused;
 pub use trust::Trust;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection may take to send its request head.
+pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
@@ -40,6 +41,7 @@ pub struct Config {
     /// The config dir's `authority/`: the certificate, its key, and the trust files.
     pub dir: PathBuf,
     pub log: Arc<dyn HerdLog>,
+    pub head_timeout: Duration,
 }
 
 pub struct Running {
@@ -55,6 +57,7 @@ pub fn start(config: Config) -> Result<Running> {
         tls: identity.server_config()?,
         trust: Trust::at(config.dir),
         log: config.log,
+        head_timeout: config.head_timeout,
     });
     let listeners = config
         .listen
@@ -142,17 +145,18 @@ struct Shared {
     tls: Arc<ServerConfig>,
     trust: Trust,
     log: Arc<dyn HerdLog>,
+    head_timeout: Duration,
 }
 
 impl Shared {
     fn connection(&self, tcp: TcpStream) {
-        let _ = tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        let _ = tcp.set_read_timeout(Some(self.head_timeout));
         let _ = tcp.set_write_timeout(Some(WRITE_TIMEOUT));
         let Ok(conn) = ServerConnection::new(self.tls.clone()) else {
             return;
         };
         let mut stream = StreamOwned::new(conn, tcp);
-        let Ok(head) = http::read_head(&mut stream, Instant::now() + HANDSHAKE_TIMEOUT) else {
+        let Ok(head) = http::read_head(&mut stream, Instant::now() + self.head_timeout) else {
             return;
         };
         match self.dispatch(&mut stream, &head) {
@@ -167,7 +171,7 @@ impl Shared {
                 let still_paired = || {
                     self.trust
                         .authorize(&upgrade.token)
-                        .map_or(true, |device| device.is_some())
+                        .map(|device| device.is_some())
                 };
                 socket::run(socket, &upgrade.herd, self.log.as_ref(), &still_paired);
             }

@@ -3503,6 +3503,7 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
     let mut running = serve::start(serve::Config {
         listen,
         dir: paths.config_dir().join("authority"),
+        head_timeout: serve::HEAD_TIMEOUT,
         log: Arc::new(log),
     })?;
     let certificate = serve::hex(&running.fingerprint());
