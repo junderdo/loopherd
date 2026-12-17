@@ -173,11 +173,12 @@ credentials herd's extra read denies and environment weren't applied.
   sandbox and by a worker inside it would have different owners. D299's
   choice that loopherd takes and releases them (points 1 and 7) avoids that.
 
-## Still open
+## Not run on GitLab
 
-The GitLab column hasn't been run: this machine has no GitLab account or
-credential. To close it, on a throwaway GitLab project: lock a path twice,
-record `lock --json` and `locks --json`, and have a Developer try
+GitLab's answers come from its source code, not a live run: this machine has
+no GitLab account or credential. The human accepted that for LH-1201
+(2026-12-17). Before relying on them, on a throwaway GitLab project: lock a
+path twice, record `lock --json` and `locks --json`, and have a Developer try
 `unlock --force`.
 
 [structure.sql]: https://gitlab.com/gitlab-org/gitlab/-/blob/775dfd6a722389af6d92a50a12670b55a09833be/db/structure.sql
