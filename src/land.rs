@@ -418,20 +418,38 @@ pub struct GhCli {
     repo: PathBuf,
     /// Origin's `owner/repo` on github.com, so gh never picks another remote.
     slug: Option<String>,
+    program: PathBuf,
 }
+
+const VIEW_FIELDS: &str = "state,headRefOid,headRefName,baseRefName,mergeable,isCrossRepository";
 
 impl GhCli {
     pub fn in_repo(repo: PathBuf) -> GhCli {
         let slug = crate::github::github_com_origin(&repo).ok().map(|o| o.slug);
-        GhCli { repo, slug }
+        GhCli {
+            repo,
+            slug,
+            program: "gh".into(),
+        }
     }
 
     fn gh(&self, args: &[&str]) -> Result<String> {
-        let mut gh = Command::new("gh");
-        gh.args(args);
+        let mut args = args.to_vec();
         if let Some(slug) = &self.slug {
-            gh.args(["-R", slug]);
+            args.extend(["-R", slug]);
         }
+        self.run(&args)
+    }
+
+    /// `gh api repos/<owner>/<repo>/<path>`; gh api takes no `-R`.
+    fn api(&self, path: &str) -> Result<String> {
+        let slug = self.slug.as_deref().unwrap_or("{owner}/{repo}");
+        self.run(&["api", &format!("repos/{slug}/{path}")])
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String> {
+        let mut gh = Command::new(&self.program);
+        gh.args(args);
         gh.current_dir(&self.repo).env("GH_PROMPT_DISABLED", "1");
         let shown = format!("gh {}", args.join(" "));
         let output = crate::shell::run_within(&mut gh, GH_TIMEOUT)
@@ -446,10 +464,24 @@ impl GhCli {
 }
 
 impl Github for GhCli {
+    /// A fine-grained token can't read `statusCheckRollup` on a private
+    /// repo, so then the checks come from the Actions API and commit statuses.
     fn view(&self, pr: u64) -> Result<View> {
-        let fields = "state,headRefOid,headRefName,baseRefName,mergeable,isCrossRepository,\
-                      statusCheckRollup";
-        parse_view(&self.gh(&["pr", "view", &pr.to_string(), "--json", fields])?)
+        let pr = pr.to_string();
+        let with_rollup = format!("{VIEW_FIELDS},statusCheckRollup");
+        let unrolled = match self.gh(&["pr", "view", &pr, "--json", &with_rollup]) {
+            Ok(json) => return parse_view(&json),
+            Err(e) => e,
+        };
+        let mut view = parse_view(&self.gh(&["pr", "view", &pr, "--json", VIEW_FIELDS])?)?;
+        view.checks = self.actions_checks(&view.head).with_context(|| {
+            format!(
+                "the token can read neither statusCheckRollup ({unrolled:#}) nor the Actions \
+                 API; give it Actions: Read-only and Commit statuses: Read-only, as loopherd \
+                 merge-guard says"
+            )
+        })?;
+        Ok(view)
     }
 
     fn runs(&self, sha: &str) -> Result<Runs> {
@@ -465,6 +497,87 @@ impl Github for GhCli {
         let args = ["pr", "merge", &pr, "--squash", "--match-head-commit", sha];
         self.gh(&args).map(drop)
     }
+}
+
+impl GhCli {
+    /// Each job of every workflow run on `sha`, then each commit status on it.
+    fn actions_checks(&self, sha: &str) -> Result<Vec<Check>> {
+        let runs = self.api(&format!("actions/runs?head_sha={sha}&per_page=100"))?;
+        let mut checks = vec![];
+        for id in parse_run_ids(&runs)? {
+            checks.extend(parse_jobs(
+                &self.api(&format!("actions/runs/{id}/jobs?per_page=100"))?,
+            )?);
+        }
+        checks.extend(parse_statuses(
+            &self.api(&format!("commits/{sha}/status?per_page=100"))?,
+        )?);
+        Ok(checks)
+    }
+}
+
+fn parse_run_ids(json: &str) -> Result<Vec<u64>> {
+    #[derive(Deserialize)]
+    struct Runs {
+        workflow_runs: Vec<Run>,
+    }
+    #[derive(Deserialize)]
+    struct Run {
+        id: u64,
+    }
+    let runs: Runs = serde_json::from_str(json).context("read the Actions API's runs")?;
+    Ok(runs.workflow_runs.into_iter().map(|r| r.id).collect())
+}
+
+/// A run's jobs as the Actions API spells them, read as rollup check runs.
+fn parse_jobs(json: &str) -> Result<Vec<Check>> {
+    #[derive(Deserialize)]
+    struct Jobs {
+        jobs: Vec<Job>,
+    }
+    #[derive(Deserialize)]
+    struct Job {
+        name: String,
+        status: String,
+        conclusion: Option<String>,
+    }
+    let jobs: Jobs = serde_json::from_str(json).context("read the Actions API's jobs")?;
+    Ok((jobs.jobs.into_iter())
+        .map(|job| {
+            check(RollupJson {
+                name: job.name,
+                context: String::new(),
+                status: job.status.to_uppercase(),
+                conclusion: job.conclusion.unwrap_or_default().to_uppercase(),
+                state: String::new(),
+            })
+        })
+        .collect())
+}
+
+/// A commit's statuses as the REST API spells them, read as rollup status contexts.
+fn parse_statuses(json: &str) -> Result<Vec<Check>> {
+    #[derive(Deserialize)]
+    struct Combined {
+        statuses: Vec<Status>,
+    }
+    #[derive(Deserialize)]
+    struct Status {
+        context: String,
+        state: String,
+    }
+    let combined: Combined = serde_json::from_str(json).context("read the commit's statuses")?;
+    Ok((combined.statuses.into_iter())
+        .map(|status| {
+            check(RollupJson {
+                name: String::new(),
+                context: status.context,
+                status: String::new(),
+                conclusion: String::new(),
+                state: status.state.to_uppercase(),
+            })
+        })
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -1256,6 +1369,110 @@ mod tests {
         assert_eq!(
             (view.base.as_str(), view.conflicting, view.cross_repository),
             ("stack/base", false, true)
+        );
+    }
+
+    #[cfg(unix)]
+    fn fake_gh(dir: &Path, script: &str) -> GhCli {
+        let program = dir.join("gh");
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\n{script}",
+            dir.join("args").display()
+        );
+        crate::test_fakes::executable(&program, script);
+        GhCli {
+            repo: dir.into(),
+            slug: Some("o/r".into()),
+            program,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rollup_the_token_can_t_read_is_read_from_actions_jobs_and_commit_statuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            r#"case "$*" in
+*statusCheckRollup*) echo 'GraphQL: Resource not accessible by personal access token (repository.pullRequest.statusCheckRollup)' >&2; exit 1 ;;
+"pr view"*) echo '{"state":"OPEN","headRefOid":"abc","headRefName":"feat/x","baseRefName":"main","mergeable":"MERGEABLE"}' ;;
+*"runs?head_sha=abc"*) echo '{"workflow_runs":[{"id":5},{"id":6}]}' ;;
+*runs/5/jobs*) echo '{"jobs":[{"name":"check (ubuntu-latest)","status":"completed","conclusion":"success"},{"name":"check (windows-2025)","status":"in_progress","conclusion":null}]}' ;;
+*runs/6/jobs*) echo '{"jobs":[{"name":"docs","status":"completed","conclusion":"skipped"},{"name":"lint","status":"completed","conclusion":"failure"}]}' ;;
+*commits/abc/status*) echo '{"statuses":[{"context":"ci/external","state":"pending"},{"context":"ci/other","state":"error"}]}' ;;
+esac
+"#,
+        );
+
+        let view = gh.view(12).unwrap();
+
+        assert_eq!(
+            view.checks,
+            [
+                checked("check (ubuntu-latest)", CheckState::Passed),
+                checked("check (windows-2025)", CheckState::Pending),
+                checked("docs", CheckState::Passed),
+                checked("lint", CheckState::Failed("failure".into())),
+                checked("ci/external", CheckState::Pending),
+                checked("ci/other", CheckState::Failed("error".into())),
+            ]
+        );
+        assert_eq!((view.head.as_str(), view.base.as_str()), ("abc", "main"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("args")).unwrap(),
+            "pr view 12 --json state,headRefOid,headRefName,baseRefName,mergeable,\
+             isCrossRepository,statusCheckRollup -R o/r\n\
+             pr view 12 --json state,headRefOid,headRefName,baseRefName,mergeable,\
+             isCrossRepository -R o/r\n\
+             api repos/o/r/actions/runs?head_sha=abc&per_page=100\n\
+             api repos/o/r/actions/runs/5/jobs?per_page=100\n\
+             api repos/o/r/actions/runs/6/jobs?per_page=100\n\
+             api repos/o/r/commits/abc/status?per_page=100\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_readable_rollup_asks_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            r#"echo '{"state":"OPEN","headRefOid":"abc","headRefName":"feat/x","baseRefName":"main","mergeable":"MERGEABLE","statusCheckRollup":[{"name":"c","status":"COMPLETED","conclusion":"SUCCESS"}]}'
+"#,
+        );
+
+        let view = gh.view(12).unwrap();
+
+        assert_eq!(view.checks, [checked("c", CheckState::Passed)]);
+        let asked = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert_eq!(asked.lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checks_unreadable_both_ways_name_both_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            r#"case "$*" in
+*statusCheckRollup*) echo 'GraphQL: Resource not accessible by personal access token' >&2; exit 1 ;;
+"pr view"*) echo '{"state":"OPEN","headRefOid":"abc","headRefName":"feat/x","baseRefName":"main","mergeable":"MERGEABLE"}' ;;
+*) echo 'HTTP 403: Resource not accessible by personal access token' >&2; exit 1 ;;
+esac
+"#,
+        );
+
+        let err = gh.view(12).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "the token can read neither statusCheckRollup (gh pr view 12 --json \
+             state,headRefOid,headRefName,baseRefName,mergeable,isCrossRepository,\
+             statusCheckRollup -R o/r: GraphQL: Resource not accessible by personal access \
+             token) \
+             nor the Actions API; give it Actions: Read-only and Commit statuses: Read-only, \
+             as loopherd merge-guard says: gh api repos/o/r/actions/runs?head_sha=abc&per_page=100: \
+             HTTP 403: Resource not accessible by personal access token"
         );
     }
 

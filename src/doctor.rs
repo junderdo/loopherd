@@ -1399,6 +1399,63 @@ pub fn ruleset_checks(paths: &Paths, only: Option<&str>, rules: &dyn Rulesets) -
     checks
 }
 
+/// What a credentials lead's token may read on its herd's GitHub repo.
+pub trait TokenReads {
+    /// The permissions `loopherd land` reads checks through on a private
+    /// repo that GitHub refuses the token stored at `token`.
+    fn refused(&self, repo: &Path, token: &Path) -> Result<Vec<String>>;
+}
+
+/// A warning for each credentials lead whose stored token GitHub refuses
+/// the reads `loopherd land` needs. A missing token is
+/// [`crate::credentials::missing`]'s to report.
+pub fn token_checks(paths: &Paths, only: Option<&str>, reads: &dyn TokenReads) -> Vec<Check> {
+    let Ok(herds) = paths.definitions.names() else {
+        return vec![];
+    };
+    let mut checks = vec![];
+    for herd in herds.into_iter().filter(|h| only.is_none_or(|o| o == h)) {
+        let token = crate::credentials::files(paths, &herd).token;
+        let stored = std::fs::read_to_string(&token).is_ok_and(|t| !t.trim().is_empty());
+        let credentials = matches!(
+            crate::herd::merge_guard(paths, &herd),
+            Ok(Some(MergeGuard::Credentials))
+        );
+        let Ok(repo) = crate::herd::repo(paths, &herd) else {
+            continue;
+        };
+        if !credentials || !stored {
+            continue;
+        }
+        let name = format!("herd {herd} token");
+        match reads.refused(&repo, &token) {
+            Ok(refused) if refused.is_empty() => {}
+            Ok(refused) => {
+                let granted: Vec<String> =
+                    refused.iter().map(|p| format!("{p}: Read-only")).collect();
+                checks.push(warning(
+                    &name,
+                    format!(
+                        "GitHub refuses its token {}, so loopherd land can't read a PR's checks",
+                        refused.join(" and ")
+                    ),
+                    format!(
+                        "edit the token at https://github.com/settings/personal-access-tokens \
+                         to give it {}, as loopherd merge-guard {herd} says",
+                        granted.join(" and ")
+                    ),
+                ));
+            }
+            Err(e) => checks.push(warning(
+                &name,
+                format!("can't ask GitHub what its token reads: {e:#}"),
+                "check gh can reach the repo, then loopherd doctor".into(),
+            )),
+        }
+    }
+    checks
+}
+
 /// The shape of a ruleset loopherd compares, leaving out ids and the like.
 fn ruleset_shape(ruleset: &Value) -> (Value, Value, Vec<String>, Vec<String>) {
     let mut rules: Vec<String> = ruleset["rules"]
@@ -6889,6 +6946,77 @@ mod tests {
     }
 
     const CREDENTIALS: &str = "merge_guard = \"credentials\"";
+
+    /// What each token is refused, or why that couldn't be asked.
+    struct FakeTokenReads(std::result::Result<Vec<String>, String>);
+
+    impl TokenReads for FakeTokenReads {
+        fn refused(&self, _: &Path, token: &Path) -> Result<Vec<String>> {
+            assert_eq!(std::fs::read_to_string(token).unwrap(), "github_pat_1");
+            self.0.clone().map_err(|e| anyhow::anyhow!("{e}"))
+        }
+    }
+
+    fn token_lines(m: &Machine, reads: &FakeTokenReads) -> Vec<String> {
+        token_checks(m.paths(), None, reads)
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {}: {}; fix: {}",
+                    serde_json::to_value(c.status).unwrap().as_str().unwrap(),
+                    c.name,
+                    c.detail,
+                    c.fix.as_deref().unwrap_or("-")
+                )
+            })
+            .collect()
+    }
+
+    fn with_token(m: &Machine, herd: &str) {
+        let token = crate::credentials::files(m.paths(), herd).token;
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+        std::fs::write(token, "github_pat_1").unwrap();
+    }
+
+    #[test]
+    fn a_credentials_token_refused_the_reads_land_needs_is_warned() {
+        let (m, _) = on_one_repo(&[("h", CREDENTIALS)]);
+        with_token(&m, "h");
+        let refused = FakeTokenReads(Ok(vec!["Actions".into(), "Commit statuses".into()]));
+
+        assert_eq!(
+            token_lines(&m, &refused),
+            [
+                "warning herd h token: GitHub refuses its token Actions and Commit statuses, so \
+              loopherd land can't read a PR's checks; fix: edit the token at \
+              https://github.com/settings/personal-access-tokens to give it Actions: Read-only \
+              and Commit statuses: Read-only, as loopherd merge-guard h says"
+            ]
+        );
+        assert_eq!(
+            token_lines(&m, &FakeTokenReads(Ok(vec![]))),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_token_whose_reads_can_t_be_asked_is_warned_and_only_credentials_herds_with_one_are_asked()
+    {
+        let (m, _) = on_one_repo(&[
+            ("h", CREDENTIALS),
+            ("k", CREDENTIALS),
+            ("m", "merge = true"),
+        ]);
+        with_token(&m, "h");
+
+        assert_eq!(
+            token_lines(&m, &FakeTokenReads(Err("gh api: HTTP 502".into()))),
+            [
+                "warning herd h token: can't ask GitHub what its token reads: gh api: HTTP 502; \
+              fix: check gh can reach the repo, then loopherd doctor"
+            ]
+        );
+    }
 
     #[test]
     fn rulesets_are_read_only_for_repos_a_credentials_lead_runs_on() {
