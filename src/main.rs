@@ -19,6 +19,7 @@ mod github;
 mod handoff;
 mod herd;
 mod herd_log;
+mod herd_state;
 mod herd_view;
 mod herdr;
 mod herdr_keys;
@@ -3667,14 +3668,28 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
             config.display()
         ));
     }
-    let log =
-        serve::JournaledLog::open(&paths.state.join("authority").join("log"), herd_log::bodies)?;
+    let log: Arc<dyn herd_log::HerdLog> = Arc::new(serve::JournaledLog::open(
+        &paths.state.join("authority").join("log"),
+        herd_state::fold,
+    )?);
     let mut running = serve::start(serve::Config {
         listen,
         dir: paths.config_dir().join("authority"),
         head_timeout: serve::HEAD_TIMEOUT,
-        log: Arc::new(log),
+        log: log.clone(),
     })?;
+    let authority = EmbeddedAuthority::from_env()?;
+    let home = paths.home.clone();
+    std::thread::spawn(move || {
+        let mirror = serve::Mirror {
+            authority: &authority,
+            log: &*log,
+            home: &home,
+        };
+        let watch = tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket()));
+        let forever = std::sync::atomic::AtomicBool::new(false);
+        serve::mirror(&mirror, &CliHerdr, &watch, serve::MIRROR_POLL, &forever);
+    });
     let certificate = serve::hex(&running.fingerprint());
     for addr in running.addrs() {
         eprintln!("serving herd logs on {addr}, certificate sha256 {certificate}");
