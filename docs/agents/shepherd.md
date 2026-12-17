@@ -94,7 +94,7 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
   A lead handles its own workers' stalls; you get a lead's own (only when
   its watch isn't running) and those of unled herds' members.
 
-- **Waiting on a lock** (D299, D315): a watch's `<member> waiting-lock
+- **Waiting on a lock** (D299, D316): a watch's `<member> waiting-lock
   <path> held by <holder> since <time>` means a card was refused a Git LFS
   lock before it started, or a member's `loopherd lock` was refused and it
   ended its turn. It prints once per wait and sends a `lock_wait`

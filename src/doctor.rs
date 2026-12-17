@@ -5029,6 +5029,7 @@ mod tests {
                 live: |session| session.to_string(),
                 spawn_waiter: |_, _| Ok(()),
                 prs: &crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None)),
+                lfs: &crate::lfs_lock::GitLfs,
                 follow: None,
                 leash: None,
             };

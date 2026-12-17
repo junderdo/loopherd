@@ -1,5 +1,6 @@
-//! Git LFS locks a card names, taken together before its member starts and
-//! recorded in one ledger per repo and git user (D299).
+//! Git LFS locks a card names, taken together before its member starts,
+//! recorded in one ledger per repo and git user, and released by recorded
+//! id once the member leaves (D299, D315).
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -10,6 +11,9 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::ledger::AgentRecord;
+use crate::report::{Body, Entry, Mailboxes};
 
 /// How long one taker waits for another's turn at a ledger.
 const LEDGER_WAIT: Duration = Duration::from_secs(60);
@@ -352,6 +356,9 @@ pub struct Held {
     pub herd: String,
     pub member: String,
     pub taken: String,
+    /// Due to unlock, with how many tries have failed so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releasing: Option<u32>,
 }
 
 impl Held {
@@ -567,6 +574,7 @@ fn take_one(
         herd: taker.herd.to_string(),
         member: taker.member.to_string(),
         taken: humantime::format_rfc3339_seconds(now).to_string(),
+        releasing: None,
     };
     held.push(entry.clone());
     if let Err(e) = ledger.write(held) {
@@ -628,6 +636,296 @@ pub fn holder(
     }
     let listed = server.list(path)?.into_iter().next();
     Ok(listed.map(|lock| (lock.owner, lock.locked_at)))
+}
+
+/// How many failed unlocks of one lock before the human is asked.
+const UNLOCK_TRIES: u32 = 3;
+
+/// Why a member's locks are being freed.
+pub enum Leaving<'a> {
+    /// Its change is on the default branch: every lock goes.
+    Merged,
+    /// It ends without that: a lock its unmerged commits touch stays, and
+    /// so does every lock when those commits can't be read.
+    Unmerged(&'a dyn Fn() -> Result<BTreeSet<String>>),
+}
+
+/// What freeing a member's locks did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Freed {
+    pub unlocked: Vec<String>,
+    /// Gone from the server already, so only their entries went.
+    pub gone: Vec<Held>,
+    /// Kept over unmerged work, for the human to decide.
+    pub kept: Vec<Held>,
+    /// Why the unmerged work couldn't be read, keeping every lock.
+    pub unread: Option<String>,
+    /// Kept for the next round because the unlock failed, each with why.
+    pub failed: Vec<(Held, String)>,
+}
+
+impl Freed {
+    /// What to print, member `name`'s locks being freed.
+    pub fn lines(&self, name: &str) -> Vec<String> {
+        let mut lines = vec![];
+        if !self.unlocked.is_empty() {
+            lines.push(format!("unlocked for {name}: {}", self.unlocked.join(", ")));
+        }
+        for lock in &self.gone {
+            lines.push(format!(
+                "warning: {name}: {}'s lock {} is gone from the server; dropped its entry",
+                lock.path, lock.id
+            ));
+        }
+        for (lock, why) in &self.failed {
+            let tries = lock.releasing.unwrap_or_default();
+            lines.push(match tries < UNLOCK_TRIES {
+                true => format!(
+                    "warning: {name}: unlock {} ({}) failed, retried next round: {why}",
+                    lock.path, lock.id
+                ),
+                false => format!(
+                    "warning: {name}: unlock {} ({}) failed {tries} times, retried each round: {why}",
+                    lock.path, lock.id
+                ),
+            });
+        }
+        lines.extend(self.question(name).map(|q| format!("question: {q}")));
+        lines
+    }
+
+    /// What the human is asked: whether to unlock what unmerged work kept,
+    /// and about each unlock that has just failed its third try.
+    pub fn question(&self, name: &str) -> Option<String> {
+        let mut asks = vec![];
+        if !self.kept.is_empty() {
+            let paths: Vec<&str> = self.kept.iter().map(|h| h.path.as_str()).collect();
+            let ids: Vec<&str> = self.kept.iter().map(|h| h.id.as_str()).collect();
+            let why = match &self.unread {
+                Some(unread) => format!("its unmerged work couldn't be read ({unread})"),
+                None => format!("{name}'s unmerged commits touch {}", paths.join(", ")),
+            };
+            asks.push(format!(
+                "{why}, so loopherd kept its lock{} on {} (id {}). Unlock with `git lfs unlock --id <id>` once that work is merged or dropped, or keep {}?",
+                plural(paths.len()),
+                paths.join(", "),
+                ids.join(", "),
+                if paths.len() == 1 { "it" } else { "them" }
+            ));
+        }
+        for (lock, why) in &self.failed {
+            if lock.releasing == Some(UNLOCK_TRIES) {
+                asks.push(format!(
+                    "{name}'s unlock of {} ({}) failed {UNLOCK_TRIES} times: {why}. loopherd retries it each round; free it by hand with `git lfs unlock --id {}`?",
+                    lock.path, lock.id, lock.id
+                ));
+            }
+        }
+        (!asks.is_empty()).then(|| asks.join(" "))
+    }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// Frees the locks the ledger records for `holder`, by recorded id: all of
+/// them when it merged, else those its unmerged commits don't touch. A lock
+/// the server no longer has drops its entry; one whose unlock fails stays,
+/// due, for [`retry`]. Locks the ledger doesn't record are never touched.
+pub fn free(
+    server: &dyn LockServer,
+    state: &Path,
+    holder: Taker,
+    leaving: Leaving,
+) -> Result<Freed> {
+    let ledger = LockLedger::of(state, server)?;
+    let _turn = ledger.turn()?;
+    let mut held = ledger.read()?;
+    let theirs: Vec<Held> = held.iter().filter(|h| holder.holds(h)).cloned().collect();
+    let mut freed = Freed::default();
+    if theirs.is_empty() {
+        return Ok(freed);
+    }
+    let mut due = vec![];
+    match leaving {
+        Leaving::Merged => due = theirs,
+        Leaving::Unmerged(touched) => match touched() {
+            Ok(touched) => {
+                for lock in theirs {
+                    match lock.releasing.is_none() && touched.contains(&lock.path) {
+                        true => freed.kept.push(lock),
+                        false => due.push(lock),
+                    }
+                }
+            }
+            Err(e) => {
+                freed.unread = Some(format!("{e:#}"));
+                freed.kept = theirs;
+            }
+        },
+    }
+    unlock_due(server, &mut held, &due, &mut freed);
+    ledger.write(&held)?;
+    Ok(freed)
+}
+
+/// Tries again each lock of `herd`'s members whose unlock failed before.
+/// Returns what it did per member.
+pub fn retry(server: &dyn LockServer, state: &Path, herd: &str) -> Result<Vec<(String, Freed)>> {
+    let ledger = LockLedger::of(state, server)?;
+    let _turn = ledger.turn()?;
+    let mut held = ledger.read()?;
+    let due: Vec<Held> = held
+        .iter()
+        .filter(|h| h.herd == herd && h.releasing.is_some())
+        .cloned()
+        .collect();
+    let mut members: Vec<(String, Freed)> = vec![];
+    for lock in due {
+        let at = match members.iter().position(|(m, _)| *m == lock.member) {
+            Some(at) => at,
+            None => {
+                members.push((lock.member.clone(), Freed::default()));
+                members.len() - 1
+            }
+        };
+        unlock_due(server, &mut held, &[lock], &mut members[at].1);
+    }
+    if !members.is_empty() {
+        ledger.write(&held)?;
+    }
+    Ok(members)
+}
+
+/// Unlocks each of `due` by id, dropping its entry from `held` when it
+/// unlocks or the server no longer lists it, else counting the failure.
+fn unlock_due(server: &dyn LockServer, held: &mut Vec<Held>, due: &[Held], freed: &mut Freed) {
+    for lock in due {
+        let why = match server.unlock(&lock.id) {
+            Ok(()) => {
+                held.retain(|h| h.id != lock.id);
+                freed.unlocked.push(lock.path.clone());
+                continue;
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        let listed = server.list(&lock.path);
+        if listed.is_ok_and(|listed| !listed.iter().any(|l| l.id == lock.id)) {
+            held.retain(|h| h.id != lock.id);
+            freed.gone.push(lock.clone());
+            continue;
+        }
+        let tries = lock.releasing.unwrap_or_default() + 1;
+        let mut kept = lock.clone();
+        kept.releasing = Some(tries);
+        if let Some(entry) = held.iter_mut().find(|h| h.id == lock.id) {
+            entry.releasing = Some(tries);
+        }
+        freed.failed.push((kept, why));
+    }
+}
+
+/// Whether any herd on this machine has recorded a lock, so a member
+/// leaving may hold one. With none, no server or git is asked.
+fn any_recorded(state: &Path) -> bool {
+    let Ok(files) = std::fs::read_dir(state.join("lfs-locks")) else {
+        return false;
+    };
+    files
+        .flatten()
+        .any(|f| f.path().extension().is_some_and(|e| e == "json"))
+}
+
+/// Whether the ledger records a lock for `record`; when it can't be read,
+/// yes, so a caller reads what it needs to keep the locks safe.
+pub fn holds_any(servers: &dyn LockServers, state: &Path, record: &AgentRecord) -> bool {
+    if !any_recorded(state) {
+        return false;
+    }
+    let holder = Taker {
+        herd: record.herd.as_deref().unwrap_or_default(),
+        member: &record.name,
+    };
+    let server = servers.at(&record.repo);
+    LockLedger::of(state, &*server)
+        .and_then(|ledger| {
+            let _turn = ledger.turn()?;
+            ledger.read()
+        })
+        .map_or(true, |held| held.iter().any(|h| holder.holds(h)))
+}
+
+/// The paths `record`'s unmerged commits change, as
+/// [`crate::worktree::unmerged_paths`] reads them.
+pub fn unmerged_of(record: &AgentRecord) -> Result<BTreeSet<String>> {
+    crate::worktree::unmerged_paths(
+        &record.repo,
+        record.worktree.as_deref(),
+        record.branch.as_deref(),
+    )
+}
+
+/// Frees the locks of `record`, a member leaving, as [`free`] does, and
+/// puts any question for the human in its mailbox. Returns what to print.
+pub fn free_leaving(
+    servers: &dyn LockServers,
+    state: &Path,
+    mailboxes: &dyn Mailboxes,
+    record: &AgentRecord,
+    leaving: Leaving,
+) -> Vec<String> {
+    if !any_recorded(state) {
+        return vec![];
+    }
+    let name = &record.name;
+    let herd = record.herd.as_deref().unwrap_or_default();
+    let holder = Taker { herd, member: name };
+    let server = servers.at(&record.repo);
+    match free(&*server, state, holder, leaving) {
+        Ok(freed) => said(mailboxes, herd, name, &freed),
+        Err(e) => vec![format!("warning: {name}: free its LFS locks: {e:#}")],
+    }
+}
+
+/// Unlocks again what failed before for `herd`'s members, as [`retry`] does,
+/// putting any question in the member's mailbox. Returns what to print.
+pub fn retry_herd(
+    servers: &dyn LockServers,
+    state: &Path,
+    mailboxes: &dyn Mailboxes,
+    repo: &Path,
+    herd: &str,
+) -> Vec<String> {
+    if !any_recorded(state) {
+        return vec![];
+    }
+    match retry(&*servers.at(repo), state, herd) {
+        Ok(members) => members
+            .iter()
+            .flat_map(|(name, freed)| said(mailboxes, herd, name, freed))
+            .collect(),
+        Err(e) => vec![format!("warning: {herd}: retry its LFS unlocks: {e:#}")],
+    }
+}
+
+/// The mailbox where `herd`'s lock questions wait for its lead's watch, or
+/// the shepherd's when no lead runs: the member who left is retired, so no
+/// watch reads its own. No member is named so, as a name holds no `+`.
+pub fn mailbox(herd: &str) -> String {
+    format!("locks+{herd}")
+}
+
+fn said(mailboxes: &dyn Mailboxes, herd: &str, name: &str, freed: &Freed) -> Vec<String> {
+    let mut lines = freed.lines(name);
+    if let Some(text) = freed.question(name) {
+        let entry = Entry::new(SystemTime::now(), Body::Question { text });
+        let mailbox = mailbox(herd);
+        if let Err(e) = mailboxes.append(&mailbox, &entry) {
+            lines.push(format!("warning: ask in {mailbox}: {e:#}"));
+        }
+    }
+    lines
 }
 
 /// What a herd's card wants locked, ready to take.
@@ -727,6 +1025,15 @@ pub mod fake {
         pub fn fail_unlock(&self, id: &str) {
             let mut state = self.state.lock().unwrap();
             state.failing_unlocks.insert(id.to_string());
+        }
+
+        pub fn unfail_unlock(&self, id: &str) {
+            self.state.lock().unwrap().failing_unlocks.remove(id);
+        }
+
+        /// Removes lock `id` as another client's `--force` would.
+        pub fn lose(&self, id: &str) {
+            self.state.lock().unwrap().locks.retain(|l| l.id != id);
         }
     }
 
@@ -832,6 +1139,7 @@ pub mod fake {
 mod tests {
     use super::fake::{FakeLfs, committed_repo};
     use super::*;
+    use crate::worktree::unmerged_paths;
 
     const NOW: Duration = Duration::from_secs(1_797_000_000);
 
@@ -1051,6 +1359,7 @@ mod tests {
                 herd: "h".into(),
                 member: "lh-1".into(),
                 taken: humantime::format_rfc3339_seconds(now()).to_string(),
+                releasing: None,
             }
         );
         assert_eq!(recorded.len(), 3);
@@ -1380,5 +1689,267 @@ mod tests {
         assert_eq!(kept, Vec::<String>::new());
         assert_eq!(server.locks(), []);
         assert_eq!(ledger(state.path(), &me), []);
+    }
+
+    fn untouched() -> Result<BTreeSet<String>> {
+        Ok(BTreeSet::new())
+    }
+
+    fn free_merged(server: &dyn LockServer, state: &Path, member: &str) -> Freed {
+        free(server, state, taker("h", member), Leaving::Merged).unwrap()
+    }
+
+    fn paths_of(locks: &[Held]) -> Vec<String> {
+        locks.iter().map(|h| h.path.clone()).collect()
+    }
+
+    #[test]
+    fn a_merged_member_has_its_locks_unlocked_by_recorded_id_and_its_entries_dropped() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd", "b.psd"], "h", "m");
+        take(&me, state.path(), &["c.psd"], "h", "other");
+
+        let freed = free_merged(&me, state.path(), "m");
+
+        assert_eq!(freed.unlocked, strings(&["a.psd", "b.psd"]));
+        assert_eq!(holders(&server), [("c.psd".into(), "me".into())]);
+        assert_eq!(paths_of(&ledger(state.path(), &me)), strings(&["c.psd"]));
+        let unlocks: Vec<String> = server
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("unlock"))
+            .collect();
+        assert_eq!(unlocks, strings(&["unlock L1", "unlock L2"]));
+    }
+
+    #[test]
+    fn a_lock_the_ledger_doesnt_record_is_never_unlocked() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        me.lock("a.psd").unwrap();
+
+        let freed = free_merged(&me, state.path(), "m");
+
+        assert_eq!(freed, Freed::default());
+        assert_eq!(holders(&server), [("a.psd".into(), "me".into())]);
+        assert!(!server.calls().iter().any(|c| c.starts_with("unlock")));
+    }
+
+    #[test]
+    fn an_unmerged_member_keeps_the_locks_its_commits_touch_and_frees_the_rest() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd", "b.psd"], "h", "m");
+        let touched = || Ok(set(&["b.psd", "notes.txt"]));
+
+        let freed = free(
+            &me,
+            state.path(),
+            taker("h", "m"),
+            Leaving::Unmerged(&touched),
+        )
+        .unwrap();
+
+        assert_eq!(freed.unlocked, strings(&["a.psd"]));
+        assert_eq!(paths_of(&freed.kept), strings(&["b.psd"]));
+        assert_eq!(holders(&server), [("b.psd".into(), "me".into())]);
+        assert_eq!(paths_of(&ledger(state.path(), &me)), strings(&["b.psd"]));
+        assert!(
+            freed
+                .question("m")
+                .unwrap()
+                .contains("unmerged commits touch b.psd")
+        );
+    }
+
+    #[test]
+    fn an_unmerged_member_with_no_commits_on_its_locked_paths_frees_them_all() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "m");
+
+        let freed = free(
+            &me,
+            state.path(),
+            taker("h", "m"),
+            Leaving::Unmerged(&untouched),
+        )
+        .unwrap();
+
+        assert_eq!(freed.unlocked, strings(&["a.psd"]));
+        assert_eq!(freed.question("m"), None);
+        assert_eq!(server.locks(), []);
+    }
+
+    #[test]
+    fn unmerged_work_that_cant_be_read_keeps_every_lock_and_asks() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "m");
+        let unreadable = || bail!("no such branch");
+
+        let freed = free(
+            &me,
+            state.path(),
+            taker("h", "m"),
+            Leaving::Unmerged(&unreadable),
+        )
+        .unwrap();
+
+        assert_eq!(paths_of(&freed.kept), strings(&["a.psd"]));
+        assert_eq!(holders(&server), [("a.psd".into(), "me".into())]);
+        assert!(freed.question("m").unwrap().contains("no such branch"));
+    }
+
+    #[test]
+    fn a_member_with_no_locks_reads_no_unmerged_work() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let never = || -> Result<BTreeSet<String>> { panic!("read unmerged work") };
+
+        let freed = free(
+            &me,
+            state.path(),
+            taker("h", "m"),
+            Leaving::Unmerged(&never),
+        )
+        .unwrap();
+
+        assert_eq!(freed, Freed::default());
+    }
+
+    #[test]
+    fn a_failed_unlock_keeps_its_entry_and_is_retried_each_round_until_it_succeeds() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "m");
+        server.fail_unlock("L1");
+
+        let first = free_merged(&me, state.path(), "m");
+        let second = retry(&me, state.path(), "h").unwrap();
+        let third = retry(&me, state.path(), "h").unwrap();
+
+        assert_eq!(first.failed.len(), 1);
+        assert_eq!(first.failed[0].0.releasing, Some(1));
+        assert_eq!(second[0].0, "m");
+        assert_eq!(second[0].1.failed[0].0.releasing, Some(2));
+        assert_eq!(third[0].1.failed[0].0.releasing, Some(3));
+        assert_eq!(paths_of(&ledger(state.path(), &me)), strings(&["a.psd"]));
+        assert_eq!(
+            first.lines("m"),
+            ["warning: m: unlock a.psd (L1) failed, retried next round: 500: unlock L1 failed"]
+        );
+        assert_eq!(first.question("m"), None);
+        assert_eq!(second[0].1.question("m"), None);
+        assert!(
+            third[0]
+                .1
+                .question("m")
+                .unwrap()
+                .contains("m's unlock of a.psd (L1) failed 3 times")
+        );
+
+        server.unfail_unlock("L1");
+        let fourth = retry(&me, state.path(), "h").unwrap();
+
+        assert_eq!(fourth[0].1.unlocked, strings(&["a.psd"]));
+        assert_eq!(ledger(state.path(), &me), []);
+        assert_eq!(retry(&me, state.path(), "h").unwrap(), []);
+    }
+
+    #[test]
+    fn a_retry_leaves_other_herds_and_locks_not_due_alone() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "m");
+        take(&me, state.path(), &["b.psd"], "g", "n");
+        server.fail_unlock("L2");
+        free(&me, state.path(), taker("g", "n"), Leaving::Merged).unwrap();
+        server.unfail_unlock("L2");
+
+        assert_eq!(retry(&me, state.path(), "h").unwrap(), []);
+        assert_eq!(holders(&server).len(), 2);
+    }
+
+    #[test]
+    fn a_lock_the_server_no_longer_has_drops_its_entry_with_a_warning() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "m");
+        server.lose("L1");
+
+        let freed = free_merged(&me, state.path(), "m");
+
+        assert_eq!(paths_of(&freed.gone), strings(&["a.psd"]));
+        assert_eq!(ledger(state.path(), &me), []);
+        assert_eq!(
+            freed.lines("m"),
+            ["warning: m: a.psd's lock L1 is gone from the server; dropped its entry"]
+        );
+    }
+
+    fn commit_file(dir: &Path, file: &str, text: &str) {
+        use crate::worktree::testing::git;
+        std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(file), text).unwrap();
+        git(dir, &["add", file]).unwrap();
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git(
+            dir,
+            &[&who[..], &["commit", "--quiet", "-m", file]].concat(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unmerged_paths_are_those_a_branch_changes_that_the_default_branch_lacks() {
+        use crate::worktree::testing::{git, repo_with_origin};
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        git(&repo, &["checkout", "--quiet", "-b", "feat/1"]).unwrap();
+        commit_file(&repo, "art/a.psd", "mine");
+        commit_file(&repo, "notes.txt", "n");
+        git(&repo, &["push", "--quiet", "origin", "feat/1"]).unwrap();
+        git(&repo, &["checkout", "--quiet", "main"]).unwrap();
+
+        let touched = unmerged_paths(&repo, None, Some("feat/1")).unwrap();
+
+        assert_eq!(touched, set(&["art/a.psd", "notes.txt"]));
+
+        commit_file(&repo, "notes.txt", "n");
+        git(&repo, &["push", "--quiet", "origin", "main"]).unwrap();
+
+        let squashed = unmerged_paths(&repo, None, Some("feat/1")).unwrap();
+
+        assert_eq!(squashed, set(&["art/a.psd"]));
+        assert_eq!(
+            unmerged_paths(&repo, None, Some("gone/9")).unwrap(),
+            set(&[])
+        );
+    }
+
+    #[test]
+    fn unmerged_paths_count_commits_only_the_members_checkout_has() {
+        use crate::worktree::testing::{git, repo_with_origin};
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let checkout = root.path().join("m");
+        let at = checkout.to_str().unwrap();
+        git(&repo, &["worktree", "add", "--quiet", "--detach", at]).unwrap();
+        commit_file(&checkout, "art/b.psd", "unpushed");
+
+        let touched = unmerged_paths(&repo, Some(&checkout), None).unwrap();
+
+        assert_eq!(touched, set(&["art/b.psd"]));
     }
 }

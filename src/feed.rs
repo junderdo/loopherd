@@ -584,6 +584,15 @@ fn reap(
         None => sandbox::calling_lead(paths, req.procs, req.owner.pid)?,
     };
     let guard = Guard::new(paths.clone(), caller);
+    if !req.dry_run {
+        lines.extend(crate::lfs_lock::retry_herd(
+            req.lfs,
+            &paths.state,
+            req.mailboxes,
+            &queue.repo,
+            &req.herd,
+        ));
+    }
     let mut held_back = None;
     if !queue.after_merge.is_empty() {
         for template in queue.templates.keys() {
@@ -654,6 +663,9 @@ fn reap(
                     continue;
                 }
                 Ok(true) => {
+                    if !req.dry_run {
+                        lines.extend(free_locks(req, paths, &member, &Outcome::Merged));
+                    }
                     if after_merge(ledger, queue, req, name, &held_back, lines)? {
                         reaped.after_merge.push(name.clone());
                     }
@@ -710,7 +722,7 @@ fn reap(
                     lineage: &req.own_lineage,
                 });
                 let now = SystemTime::now();
-                match retire_and_close(
+                let retired = retire_and_close(
                     herdr,
                     req.procs,
                     ledger,
@@ -718,13 +730,14 @@ fn reap(
                     &guard,
                     name,
                     now,
-                    outcome,
+                    outcome.clone(),
                     req.mailboxes,
                     req.claude_dir.as_deref(),
                     own_pane.as_ref(),
                     None,
                     &mut out,
-                ) {
+                );
+                match retired {
                     Ok(()) => {
                         lines.push(out.join("; "));
                         reaped.retired += 1;
@@ -738,12 +751,31 @@ fn reap(
                         }
                     }
                 }
+                if is_retired(ledger, name) {
+                    lines.extend(free_locks(req, paths, &member, &outcome));
+                }
             }
         }
     }
     // Runs after live members may be Pending, so it must not fail the feed.
     late_merges(ledger, queue, req, late, lines);
     Ok(reaped)
+}
+
+/// Frees the LFS locks of `member`, leaving as `outcome`: all of them once
+/// it merged, else those its unmerged commits don't touch.
+fn free_locks(
+    req: &FeedRequest,
+    paths: &Paths,
+    member: &AgentRecord,
+    outcome: &Outcome,
+) -> Vec<String> {
+    let unmerged = || crate::lfs_lock::unmerged_of(member);
+    let leaving = match outcome {
+        Outcome::Merged => crate::lfs_lock::Leaving::Merged,
+        _ => crate::lfs_lock::Leaving::Unmerged(&unmerged),
+    };
+    crate::lfs_lock::free_leaving(req.lfs, &paths.state, req.mailboxes, member, leaving)
 }
 
 /// How long after `done` retired a member unmerged feed still checks
@@ -2285,6 +2317,223 @@ mod tests {
             fs::read_to_string(worktree.join("art/a.psd")).unwrap(),
             "edited before the lock"
         );
+    }
+
+    impl Locking {
+        /// Gives template `pr` done and merged checks testing for
+        /// `done-<n>` and `merged-<n>` in the repo, and `after_merge`, a
+        /// TOML array, when it is set.
+        fn checks(&self, after_merge: Option<&str>) {
+            let file = self.setup.config.path().join("herds/prs.toml");
+            let mut herd = fs::read_to_string(&file).unwrap().replace(
+                "[queue]",
+                "done = \"test -f done-{number}\"\nmerged = \"test -f merged-{number}\"\n[queue]",
+            );
+            if let Some(commands) = after_merge {
+                herd = format!("after_merge = {commands}\n{herd}");
+            }
+            fs::write(file, herd).unwrap();
+        }
+
+        fn touch(&self, file: &str) {
+            fs::write(self.repo.join(file), "").unwrap();
+        }
+
+        /// The text of each question in herd `prs`'s lock mailbox.
+        fn questions(&self) -> Vec<String> {
+            let name = crate::lfs_lock::mailbox("prs");
+            let mailbox = self
+                .setup
+                .config
+                .path()
+                .join(format!("reports/{name}/mailbox.jsonl"));
+            let Ok(text) = fs::read_to_string(mailbox) else {
+                return vec![];
+            };
+            text.lines()
+                .filter_map(|line| match serde_json::from_str(line).unwrap() {
+                    Entry {
+                        body: Body::Question { text },
+                        ..
+                    } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// `name`'s checkout, given a commit changing `file`.
+    fn commit_in_checkout(ledger: &MemLedger, name: &str, file: &str) {
+        let checkout = ledger.0[name].worktree.clone().unwrap();
+        fs::write(checkout.join(file), "edited").unwrap();
+        crate::worktree::testing::git_in(
+            &checkout,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--quiet",
+                "-am",
+                "edit",
+            ],
+        );
+    }
+
+    #[test]
+    fn after_merge_unlocks_the_merged_members_locks() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd\n");
+        locking.checks(Some(r#"["true"]"#));
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        locking.feed(&herdr, &mut ledger, &me);
+        locking.touch("merged-1");
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert!(
+            fed.lines
+                .contains(&"unlocked for zpr-1: art/a.psd".to_string()),
+            "{:?}",
+            fed.lines
+        );
+        assert!(!ledger.0["zpr-1"].retired);
+        assert_eq!(server.locks(), []);
+        assert_eq!(locking.recorded(&me), []);
+    }
+
+    #[test]
+    fn reaping_a_merged_member_unlocks_its_locks() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd, art/b.psd\n");
+        locking.checks(None);
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        locking.feed(&herdr, &mut ledger, &me);
+        commit_in_checkout(&ledger, "zpr-1", "art/a.psd");
+        locking.touch("merged-1");
+        locking.touch("done-1");
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert!(ledger.0["zpr-1"].retired, "{:?}", fed.lines);
+        assert!(
+            fed.lines
+                .contains(&"unlocked for zpr-1: art/a.psd, art/b.psd".to_string()),
+            "{:?}",
+            fed.lines
+        );
+        assert_eq!(server.locks(), []);
+        assert_eq!(locking.recorded(&me), []);
+    }
+
+    #[test]
+    fn reaping_a_dead_member_with_unmerged_commits_on_a_locked_path_asks_and_keeps_that_lock() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd, art/b.psd\n");
+        locking.checks(None);
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        locking.feed(&herdr, &mut ledger, &me);
+        commit_in_checkout(&ledger, "zpr-1", "art/a.psd");
+        locking.touch("done-1");
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert!(ledger.0["zpr-1"].retired, "{:?}", fed.lines);
+        assert!(
+            fed.lines
+                .contains(&"unlocked for zpr-1: art/b.psd".to_string()),
+            "{:?}",
+            fed.lines
+        );
+        assert!(
+            fed.lines
+                .iter()
+                .any(|l| l.starts_with("question: zpr-1's unmerged commits touch art/a.psd")),
+            "{:?}",
+            fed.lines
+        );
+        assert_eq!(server_holders(&server), [("art/a.psd".into(), "me".into())]);
+        assert_eq!(
+            locking.recorded(&me),
+            [("art/a.psd".into(), "prs/zpr-1".into())]
+        );
+        let questions = locking.questions();
+        assert_eq!(questions.len(), 1);
+        assert!(questions[0].contains("art/a.psd"));
+    }
+
+    #[test]
+    fn reaping_a_dead_member_with_no_unmerged_commits_on_its_locked_paths_unlocks_them() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd\n");
+        locking.checks(None);
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        locking.feed(&herdr, &mut ledger, &me);
+        locking.touch("done-1");
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert!(ledger.0["zpr-1"].retired, "{:?}", fed.lines);
+        assert_eq!(server.locks(), [], "{:?}", fed.lines);
+        assert_eq!(locking.questions(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_failed_unlock_is_retried_each_feed_and_asked_about_after_the_third_failure() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd\n");
+        locking.checks(Some(r#"["true"]"#));
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        locking.feed(&herdr, &mut ledger, &me);
+        server.fail_unlock("L1");
+        locking.touch("merged-1");
+
+        let first = locking.feed(&herdr, &mut ledger, &me);
+        let second = locking.feed(&herdr, &mut ledger, &me);
+
+        let failed = |fed: &Fed| {
+            fed.lines
+                .iter()
+                .any(|l| l.contains("unlock art/a.psd (L1) failed"))
+        };
+        assert!(failed(&first), "{:?}", first.lines);
+        assert!(failed(&second), "{:?}", second.lines);
+        assert_eq!(locking.questions(), Vec::<String>::new());
+
+        let third = locking.feed(&herdr, &mut ledger, &me);
+
+        assert!(failed(&third), "{:?}", third.lines);
+        let questions = locking.questions();
+        assert_eq!(questions.len(), 1, "{:?}", third.lines);
+        assert!(questions[0].contains("failed 3 times"));
+
+        server.unfail_unlock("L1");
+        let fourth = locking.feed(&herdr, &mut ledger, &me);
+
+        assert!(
+            fourth
+                .lines
+                .contains(&"unlocked for zpr-1: art/a.psd".to_string()),
+            "{:?}",
+            fourth.lines
+        );
+        assert_eq!(locking.recorded(&me), []);
     }
 
     #[test]

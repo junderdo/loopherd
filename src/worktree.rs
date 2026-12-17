@@ -2598,6 +2598,57 @@ fn find_worktree(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// The paths a member's commits change that origin's default branch lacks:
+/// on `branch` here or on origin, and at the head of its `checkout`, a
+/// clone or linked worktree. A path whose copy matches the default
+/// branch's, as after a squash merge, isn't counted.
+pub fn unmerged_paths(
+    repo: &Path,
+    checkout: Option<&Path>,
+    branch: Option<&str>,
+) -> Result<BTreeSet<String>> {
+    fetch(repo)?;
+    let base = default_branch(repo)?;
+    let mut tips: Vec<(String, Vec<PathBuf>)> = vec![];
+    let branches = branch.filter(|b| !b.is_empty()).into_iter();
+    for tip in branches.flat_map(|b| {
+        [
+            format!("refs/heads/{b}"),
+            format!("refs/remotes/origin/{b}"),
+        ]
+    }) {
+        if git(repo, &["rev-parse", "--verify", "--quiet", &tip]).is_ok() {
+            tips.push((tip, vec![]));
+        }
+    }
+    if let Some(dir) = checkout.filter(|dir| dir.is_dir()) {
+        let head = git_at(repo, dir, &["rev-parse", "HEAD"])?
+            .trim()
+            .to_string();
+        let objects = match is_clone(repo, dir)? {
+            true => vec![std::path::absolute(dir.join(".git/objects"))?],
+            false => vec![],
+        };
+        tips.push((head, objects));
+    }
+    let mut paths = BTreeSet::new();
+    for (tip, objects) in tips {
+        let names = |range: &[&str]| -> Result<BTreeSet<String>> {
+            let args = [&["diff", "--no-renames", "--name-only", "-z"][..], range].concat();
+            let out = git_seeing(repo, &objects, &args)?;
+            Ok(out
+                .split('\0')
+                .filter(|p| !p.is_empty())
+                .map(String::from)
+                .collect())
+        };
+        let changed = names(&[&format!("{base}...{tip}")])?;
+        let differs = names(&[&base, &tip])?;
+        paths.extend(changed.intersection(&differs).cloned());
+    }
+    Ok(paths)
+}
+
 /// Origin's default branch as `origin/<branch>`, warning once per run when it
 /// falls back or the local origin/HEAD is stale.
 pub fn default_branch(repo: &Path) -> Result<String> {

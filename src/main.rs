@@ -603,7 +603,7 @@ enum Command {
     /// Print one of loopherd's user docs, the references `install-hook` writes
     /// beside the skill. Without a topic, list the topics.
     Docs {
-        /// tour, setup, install, glossary, herd-file or runbook.
+        /// tour, setup, install, glossary, herd-file, runbook or authority.
         topic: Option<String>,
     },
     /// Serve herd logs over TLS to paired devices (docs/protocol.md).
@@ -2006,6 +2006,7 @@ fn run_op(
         live: live_session,
         spawn_waiter,
         prs: &github::GhCli::default(),
+        lfs: &crate::lfs_lock::GitLfs,
     };
     broker::run(&mut ctx, client, op, &mut Printed)
 }
@@ -2315,6 +2316,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         live: live_session,
         spawn_waiter,
         prs: &github::GhCli::default(),
+        lfs: &crate::lfs_lock::GitLfs,
         shepherd: authority.shepherd(),
         handoffs: authority.handoffs(),
         paused: authority.paused(),

@@ -12,7 +12,7 @@ pub struct Reference {
     raw: &'static str,
 }
 
-pub const ALL: [Reference; 15] = [
+pub const ALL: [Reference; 16] = [
     Reference {
         topic: "tour",
         summary: "every command and its flags",
@@ -48,6 +48,12 @@ pub const ALL: [Reference; 15] = [
         summary: "what a project's shepherd runbook holds",
         source: "docs/runbook.md",
         raw: include_str!("../docs/runbook.md"),
+    },
+    Reference {
+        topic: "authority",
+        summary: "hosting a herd's authority and joining it on the LAN, WSL2 included",
+        source: "docs/authority.md",
+        raw: include_str!("../docs/authority.md"),
     },
     Reference {
         topic: "task-life",
