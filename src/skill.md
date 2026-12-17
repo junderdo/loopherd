@@ -1199,8 +1199,9 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
 A lead is member `lead-<herd>`, started by the shepherd with `loopherd lead
 <herd>` from the herd file's `[lead]` table, in its own clone of the same
 name, detached at origin's default branch. A kept clone is moved there on
-the next `lead`, keeping its untracked files, unless it holds work not on
-that branch or a file, ignored or not, where that branch now tracks one;
+the next `lead`, keeping its untracked files, unless it holds tracked
+changes, a HEAD neither the main checkout nor origin holds, or a file,
+ignored or not, where that branch now tracks one;
 the error names what is in the way. It runs the task life below for its
 own herd's workers. Its prompt file carries the project's facts.
 
