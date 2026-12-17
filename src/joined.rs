@@ -1,0 +1,1437 @@
+//! A machine joined to an authority (D277): it reads the desktop's herds
+//! from their logs, keeping its own cursors, and leaves the herds' host work
+//! to the desktop.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::authority::{
+    Authority, Backed, Backups, Change, Created, Emptied, Gates, Handoffs, Held, HerdPrompt, Herds,
+    Locks, Paused, ShepherdRecord, Stored,
+};
+use crate::gate_runs::GateRun;
+use crate::handoff::SetAside;
+use crate::herd_log::{Event, Follow, Followed, HerdLog, LogError, Snapshot};
+use crate::herd_state;
+use crate::herd_view::Options;
+use crate::herdr::{self, Agent, AgentStatus, Herdr};
+use crate::ledger::{AgentRecord, Ledger, RemovedHerd};
+use crate::pause::{Pause, Reading};
+use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Marks, Pending, Read};
+use crate::report::{SinceHandoff, Skipped};
+use crate::shepherd_resume::FileShepherd;
+use crate::status::{Format, Output};
+use crate::watch::WatchLocks;
+
+/// The herd's host keeps this; a joined machine only reads it.
+fn on_the_host(what: &str) -> anyhow::Error {
+    anyhow::anyhow!("the herd's host keeps {what}; this machine is joined to its authority (D277)")
+}
+
+/// A herd's state folded through `cursor`, as this machine last read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Synced {
+    pub cursor: u64,
+    pub state: Value,
+}
+
+impl From<Snapshot> for Synced {
+    fn from(snapshot: Snapshot) -> Self {
+        Synced {
+            cursor: snapshot.cursor,
+            state: snapshot.state,
+        }
+    }
+}
+
+impl Synced {
+    /// Folds `event`, which must follow the cursor.
+    pub fn apply(&mut self, event: &Event) {
+        herd_state::fold(&mut self.state, event);
+        self.cursor = event.seq;
+    }
+}
+
+/// Where a joined machine keeps what it read from one authority: the
+/// cursors by `D277`'s `$STATE/authority/cursors/<pin prefix>/<herd>`, and
+/// its copy of the mailboxes, whose read and watch cursors are its own.
+#[derive(Debug, Clone)]
+pub struct Place {
+    pub cursors: PathBuf,
+    pub mailboxes: PathBuf,
+    /// This machine's watch cursor per herd: the last `seq` it woke on or passed.
+    pub watched: PathBuf,
+}
+
+impl Place {
+    pub fn new(state: &Path, pin: &[u8; 32]) -> Self {
+        let prefix = &crate::serve::hex(pin)[..16];
+        let authority = state.join("authority");
+        Place {
+            cursors: authority.join("cursors").join(prefix),
+            mailboxes: authority.join("mailboxes").join(prefix),
+            watched: authority.join("watched").join(prefix),
+        }
+    }
+
+    fn cursor(&self, herd: &str) -> PathBuf {
+        self.cursors.join(herd)
+    }
+
+    /// The last event of `herd`'s this machine's watch woke on or passed.
+    pub fn load_watched(&self, herd: &str) -> Option<u64> {
+        let text = fs::read_to_string(self.watched.join(herd)).ok()?;
+        text.trim().parse().ok()
+    }
+
+    pub fn save_watched(&self, herd: &str, seq: u64) -> Result<()> {
+        write_replacing(&self.watched.join(herd), &format!("{seq}\n"))
+    }
+
+    /// The cursor and state stored for `herd`, `None` when there is none or it can't be read.
+    pub fn load(&self, herd: &str) -> Option<Synced> {
+        let text = fs::read_to_string(self.cursor(herd)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn save(&self, herd: &str, synced: &Synced) -> Result<()> {
+        write_replacing(&self.cursor(herd), &serde_json::to_string(synced)?)
+    }
+}
+
+/// A herd's state caught up from `synced`, or from a snapshot when there is
+/// none or the log refuses its cursor as another history's or compacted past.
+pub fn catch_up(log: &dyn HerdLog, herd: &str, synced: Option<Synced>) -> Result<Synced, LogError> {
+    let Some(mut synced) = synced else {
+        return log.snapshot(herd).map(Synced::from);
+    };
+    match log.read_after(herd, synced.cursor) {
+        Ok(events) => {
+            events.iter().for_each(|event| synced.apply(event));
+            Ok(synced)
+        }
+        Err(LogError::CursorAhead { .. } | LogError::CursorCompacted { .. }) => {
+            log.snapshot(herd).map(Synced::from)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The remote [`Authority`]: each herd's state followed from the
+/// authority's log, its reads served from the fold.
+pub struct JoinedAuthority {
+    log: Arc<dyn HerdLog>,
+    place: Place,
+    herds: BTreeMap<String, Synced>,
+    ledger: FoldLedger,
+    shepherd: FileShepherd,
+    mailboxes: CopiedMailboxes,
+    handoffs: HostHandoffs,
+    paused: FoldPaused,
+    definitions: FoldHerds,
+    locks: HostLocks,
+    gates: FoldGates,
+}
+
+impl JoinedAuthority {
+    pub fn new(log: Arc<dyn HerdLog>, state: &Path, pin: &[u8; 32]) -> Self {
+        let place = Place::new(state, pin);
+        JoinedAuthority {
+            log,
+            mailboxes: CopiedMailboxes(FileMailboxes::at(&place.mailboxes)),
+            definitions: FoldHerds::default(),
+            place,
+            herds: BTreeMap::new(),
+            ledger: FoldLedger::default(),
+            shepherd: FileShepherd::new(state),
+            handoffs: HostHandoffs,
+            paused: FoldPaused::default(),
+            locks: HostLocks,
+            gates: FoldGates::default(),
+        }
+    }
+
+    /// Reads `log` into this machine's state dir.
+    pub fn from_env(log: Arc<dyn HerdLog>, pin: &[u8; 32]) -> Result<Self> {
+        let state = crate::authority::state_dir_from_env()?;
+        Ok(Self::new(log, &state, pin))
+    }
+
+    pub fn place(&self) -> &Place {
+        &self.place
+    }
+
+    /// Catches every herd on the authority up from its stored cursor, saves
+    /// the cursors, and brings the mailboxes' copy in step.
+    pub fn sync(&mut self) -> Result<()> {
+        let names = self.log.herds().context("list the authority's herds")?;
+        let mut herds = BTreeMap::new();
+        for herd in names {
+            let stored = self.herds.remove(&herd).or_else(|| self.place.load(&herd));
+            let synced = catch_up(&*self.log, &herd, stored)
+                .with_context(|| format!("read {herd} from the authority"))?;
+            self.place.save(&herd, &synced)?;
+            herds.insert(herd, synced);
+        }
+        self.herds = herds;
+        self.rebuild()
+    }
+
+    /// Each herd's state as last synced.
+    pub fn states(&self) -> &BTreeMap<String, Synced> {
+        &self.herds
+    }
+
+    fn rebuild(&mut self) -> Result<()> {
+        let mut ledger = BTreeMap::new();
+        let mut paused = BTreeMap::new();
+        let mut definitions = BTreeMap::new();
+        let mut prompts = BTreeMap::new();
+        let mut gates = BTreeMap::new();
+        let mut panes = BTreeMap::new();
+        for (herd, synced) in &self.herds {
+            let state = &synced.state;
+            for (name, record) in state["ledger"].as_object().into_iter().flatten() {
+                let record: AgentRecord = serde_json::from_value(record.clone())
+                    .with_context(|| format!("{herd}'s ledger record for {name}"))?;
+                ledger.insert(name.clone(), record);
+            }
+            if let Some(pause) = state["paused"].as_object() {
+                let text = |key: &str| pause.get(key).and_then(Value::as_str).map(String::from);
+                paused.insert(
+                    herd.clone(),
+                    Pause {
+                        since: text("since"),
+                        reason: text("reason"),
+                    },
+                );
+            }
+            if let Some(definition) = state["herd"]["definition"].as_str() {
+                definitions.insert(herd.clone(), definition.to_string());
+                for (file, text) in state["herd"]["prompts"].as_object().into_iter().flatten() {
+                    let text = text.as_str().unwrap_or_default().to_string();
+                    prompts.insert(PathBuf::from(file), text);
+                }
+            }
+            let runs = serde_json::from_value(state["gates"].clone()).unwrap_or_default();
+            gates.insert(herd.clone(), runs);
+            for (name, pane) in state["panes"].as_object().into_iter().flatten() {
+                panes.insert(name.clone(), pane.as_str().unwrap_or_default().to_string());
+            }
+            copy_mailboxes(&self.place.mailboxes, &state["mailboxes"])?;
+        }
+        self.ledger = FoldLedger {
+            entries: ledger,
+            panes,
+        };
+        self.paused = FoldPaused(paused);
+        self.definitions.definitions = definitions;
+        self.definitions.prompts = prompts;
+        self.gates = FoldGates(gates);
+        Ok(())
+    }
+}
+
+/// Brings each member's mailbox file in `dir` in step with the fold's,
+/// appending when the file is the start of it so the cursors into it stay
+/// good, and rewriting it otherwise.
+fn copy_mailboxes(dir: &Path, mailboxes: &Value) -> Result<()> {
+    for (name, entries) in mailboxes.as_object().into_iter().flatten() {
+        let text: String = entries
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| format!("{entry}\n"))
+            .collect();
+        let path = crate::report::local::mailbox(dir, name);
+        let held = fs::read_to_string(&path).unwrap_or_default();
+        if held == text {
+            continue;
+        }
+        match text.strip_prefix(held.as_str()) {
+            Some(more) => {
+                fs::create_dir_all(path.parent().expect("a mailbox is in a folder"))?;
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(more.as_bytes()))
+                    .with_context(|| format!("write {}", path.display()))?;
+            }
+            None => write_replacing(&path, &text)?,
+        }
+    }
+    Ok(())
+}
+
+fn write_replacing(path: &Path, text: &str) -> Result<()> {
+    let dir = path.parent().expect("a file is in a folder");
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".new");
+    let temp = PathBuf::from(temp);
+    fs::write(&temp, text).with_context(|| format!("write {}", temp.display()))?;
+    fs::rename(&temp, path).with_context(|| format!("replace {}", path.display()))
+}
+
+impl Authority for JoinedAuthority {
+    fn ledger(&self) -> &dyn Ledger {
+        &self.ledger
+    }
+
+    fn ledger_mut(&mut self) -> &mut dyn Ledger {
+        &mut self.ledger
+    }
+
+    fn shepherd(&self) -> &dyn ShepherdRecord {
+        &self.shepherd
+    }
+
+    fn mailboxes(&self) -> &dyn Mailboxes {
+        &self.mailboxes
+    }
+
+    fn handoffs(&self) -> &dyn Handoffs {
+        &self.handoffs
+    }
+
+    fn paused(&self) -> &dyn Paused {
+        &self.paused
+    }
+
+    fn herds(&self) -> &dyn Herds {
+        &self.definitions
+    }
+
+    fn locks(&self) -> &dyn Locks {
+        &self.locks
+    }
+
+    fn gates(&self) -> &dyn Gates {
+        &self.gates
+    }
+}
+
+#[derive(Default)]
+struct FoldLedger {
+    entries: BTreeMap<String, AgentRecord>,
+    panes: BTreeMap<String, String>,
+}
+
+impl Ledger for FoldLedger {
+    fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
+        Ok(self.entries.clone())
+    }
+
+    fn record(&mut self, _: AgentRecord) -> Result<()> {
+        Err(on_the_host("the ledger"))
+    }
+
+    fn update(
+        &mut self,
+        _: &str,
+        _: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
+    ) -> Result<AgentRecord> {
+        Err(on_the_host("the ledger"))
+    }
+
+    fn remove_herd(
+        &mut self,
+        _: &str,
+        _: &mut dyn FnMut(&[String]) -> Result<()>,
+    ) -> Result<RemovedHerd> {
+        Err(on_the_host("the ledger"))
+    }
+
+    fn started(
+        &mut self,
+        _: &dyn Mailboxes,
+        _: &str,
+        _: SystemTime,
+        _: bool,
+    ) -> Result<Option<String>> {
+        Err(on_the_host("the ledger"))
+    }
+
+    fn read_only(&self) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+/// The fold's mailboxes as files on this machine, read with its own cursors.
+#[derive(Debug, Clone)]
+struct CopiedMailboxes(FileMailboxes);
+
+impl Mailboxes for CopiedMailboxes {
+    fn has(&self, name: &str) -> bool {
+        self.0.has(name)
+    }
+
+    fn append(&self, _: &str, _: &Entry) -> Result<()> {
+        Err(on_the_host("the mailboxes"))
+    }
+
+    fn append_unless(&self, _: &str, _: &Entry, _: &dyn Fn(&[Entry]) -> bool) -> Result<bool> {
+        Err(on_the_host("the mailboxes"))
+    }
+
+    fn history(&self, name: &str) -> Result<(Vec<Entry>, Skipped)> {
+        self.0.history(name)
+    }
+
+    fn since_handoff(&self, name: &str) -> Result<SinceHandoff> {
+        self.0.since_handoff(name)
+    }
+
+    fn reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<Read> {
+        self.0.reports(ledger, filter)
+    }
+
+    fn peek_reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<(Read, Pending)> {
+        self.0.peek_reports(ledger, filter)
+    }
+
+    fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
+        self.0.unread_wakes(names)
+    }
+
+    fn marks(&self) -> Box<dyn Marks + '_> {
+        self.0.marks()
+    }
+
+    fn shared(&self) -> Arc<dyn Mailboxes> {
+        Arc::new(self.clone())
+    }
+}
+
+#[derive(Default)]
+struct FoldPaused(BTreeMap<String, Pause>);
+
+impl Paused for FoldPaused {
+    fn read(&self, herd: &str) -> Reading {
+        match self.0.get(herd) {
+            Some(pause) => Reading::Paused(pause.clone()),
+            None => Reading::Unpaused,
+        }
+    }
+
+    fn all(&self) -> Result<Vec<(String, Reading)>> {
+        let paused = self.0.iter();
+        Ok(paused
+            .map(|(herd, pause)| (herd.clone(), Reading::Paused(pause.clone())))
+            .collect())
+    }
+
+    fn write(&self, _: &str, _: &str, _: Option<&str>) -> Result<()> {
+        Err(on_the_host("its herds' pauses"))
+    }
+
+    fn remove(&self, _: &str) -> Result<bool> {
+        Err(on_the_host("its herds' pauses"))
+    }
+
+    fn stored(&self, _: &str) -> Result<Option<Stored>> {
+        Ok(None)
+    }
+
+    fn delete(&self, _: &Stored) -> Result<()> {
+        Err(on_the_host("its herds' pauses"))
+    }
+}
+
+/// The herd files as the fold holds them, prompt files by the `prompt_file`
+/// they're named by. None of them is a file on this machine.
+#[derive(Default)]
+struct FoldHerds {
+    definitions: BTreeMap<String, String>,
+    prompts: BTreeMap<PathBuf, String>,
+}
+
+impl Herds for FoldHerds {
+    fn names(&self) -> Result<Vec<String>> {
+        Ok(self.definitions.keys().cloned().collect())
+    }
+
+    fn read(&self, herd: &str) -> Result<String> {
+        match self.definitions.get(herd) {
+            Some(text) => Ok(text.clone()),
+            None => bail!("the authority has no herd file for {herd}"),
+        }
+    }
+
+    fn defines(&self, herd: &str) -> Result<bool> {
+        Ok(self.definitions.contains_key(herd))
+    }
+
+    fn present(&self, herd: &str) -> Result<bool> {
+        self.defines(herd)
+    }
+
+    fn location(&self, herd: &str) -> Result<PathBuf> {
+        if !crate::herd::is_name(herd) {
+            bail!("{herd:?} is not a herd name");
+        }
+        Ok(PathBuf::from(herd))
+    }
+
+    fn folder(&self) -> &Path {
+        Path::new("")
+    }
+
+    fn prompt_location(&self, file: &Path) -> PathBuf {
+        file.to_path_buf()
+    }
+
+    fn read_prompt(&self, file: &Path) -> std::io::Result<String> {
+        self.prompts.get(file).cloned().ok_or_else(|| {
+            let missing = format!("the authority has no prompt file {}", file.display());
+            std::io::Error::new(std::io::ErrorKind::NotFound, missing)
+        })
+    }
+
+    fn update(&self, _: &str, _: Change<'_>) -> Result<bool> {
+        Err(on_the_host("its herd files"))
+    }
+
+    fn update_prompt(&self, _: &Path, _: Change<'_>) -> Result<bool> {
+        Err(on_the_host("its herd files"))
+    }
+
+    fn create(&self, _: &str, _: &str, _: &[(&Path, &str)]) -> Result<Created> {
+        Err(on_the_host("its herd files"))
+    }
+
+    fn create_prompt(&self, _: &Path, _: &str) -> Result<()> {
+        Err(on_the_host("its herd files"))
+    }
+
+    fn remove_prompt(&self, _: &Path, _: &str) -> Result<()> {
+        Err(on_the_host("its herd files"))
+    }
+
+    fn has_prompt(&self, file: &Path) -> bool {
+        self.prompts.contains_key(file)
+    }
+
+    fn same_prompt(&self, a: &Path, b: &Path) -> bool {
+        a == b
+    }
+
+    fn back_up(&self, _: Backed<'_>, _: &mut Backups) -> Result<()> {
+        Err(on_the_host("its herd files"))
+    }
+
+    fn prompt_name(&self, herd: &str, prompt: HerdPrompt) -> String {
+        crate::herd::FileHerds::unplaced().prompt_name(herd, prompt)
+    }
+
+    fn stored(&self, _: &str) -> Result<Option<Stored>> {
+        Ok(None)
+    }
+
+    fn own_prompts(&self, _: &str, _: &Path) -> Vec<Result<Stored, String>> {
+        vec![]
+    }
+
+    fn delete(&self, _: &Stored) -> Result<()> {
+        Err(on_the_host("its herd files"))
+    }
+}
+
+#[derive(Default)]
+struct FoldGates(BTreeMap<String, Vec<GateRun>>);
+
+impl Gates for FoldGates {
+    fn record(&self, _: &str, _: &GateRun) -> Result<()> {
+        Err(on_the_host("its gate runs"))
+    }
+
+    fn read(&self, herd: &str) -> (Vec<GateRun>, Vec<String>) {
+        (self.0.get(herd).cloned().unwrap_or_default(), vec![])
+    }
+
+    fn stored(&self, _: &str) -> Result<Vec<Stored>> {
+        Ok(vec![])
+    }
+
+    fn delete(&self, _: &Stored) -> Result<()> {
+        Err(on_the_host("its gate runs"))
+    }
+}
+
+/// Handoffs stay on the desktop: no path or content leaves it (D277).
+struct HostHandoffs;
+
+impl Handoffs for HostHandoffs {
+    fn find(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn written_at(&self, _: &Path) -> Result<Option<SystemTime>> {
+        Ok(None)
+    }
+
+    fn missing(&self, name: &str) -> String {
+        format!("{name}'s handoff is on the herd's host")
+    }
+
+    fn skipped(&self, _: &str) -> Option<String> {
+        None
+    }
+
+    fn set_aside(&self, _: &str, _: &Path) -> Result<SetAside> {
+        Err(on_the_host("its handoffs"))
+    }
+
+    fn restore(&self, _: &Path, _: &Path) -> Result<()> {
+        Err(on_the_host("its handoffs"))
+    }
+
+    fn stored(&self, _: &str) -> Result<Vec<Stored>> {
+        Ok(vec![])
+    }
+
+    fn delete(&self, _: &Stored) -> Result<()> {
+        Err(on_the_host("its handoffs"))
+    }
+
+    fn refuse_links(&self, _: &[String]) -> Result<()> {
+        Ok(())
+    }
+
+    fn remove_dir(&self, _: &str, _: bool) -> Result<Emptied> {
+        Ok(Emptied::Absent)
+    }
+}
+
+/// The brief locks are the host's.
+struct HostLocks;
+
+impl Locks for HostLocks {
+    fn feed(&self) -> Result<Held> {
+        Err(on_the_host("its locks"))
+    }
+
+    fn feeding(&self) -> Result<bool> {
+        Err(on_the_host("its locks"))
+    }
+
+    fn after_merge(&self, _: Duration) -> Result<Held> {
+        Err(on_the_host("its locks"))
+    }
+
+    fn revive(&self, _: Duration) -> Result<Held> {
+        Err(on_the_host("its locks"))
+    }
+}
+
+/// The desktop's members as its herdr last showed them, from the fold's
+/// pane states. It reads nothing else of herdr and changes nothing: the
+/// panes are on the herd's host.
+pub struct PaneStates<'a> {
+    entries: BTreeMap<String, AgentRecord>,
+    panes: &'a BTreeMap<String, String>,
+}
+
+impl<'a> PaneStates<'a> {
+    pub fn of(authority: &'a JoinedAuthority) -> Self {
+        PaneStates {
+            entries: authority.ledger.entries.clone(),
+            panes: &authority.ledger.panes,
+        }
+    }
+}
+
+fn no_herdr_here() -> anyhow::Error {
+    on_the_host("its herdr")
+}
+
+impl Herdr for PaneStates<'_> {
+    fn workspaces(&self) -> Result<Vec<herdr::Workspace>> {
+        Err(no_herdr_here())
+    }
+
+    /// Each member herdr had an agent for, or whose pane state never came.
+    fn agents(&self) -> Result<Vec<Agent>> {
+        let live = self.entries.values().filter_map(|record| {
+            let status = match self.panes.get(&record.name).map(String::as_str) {
+                Some("gone") => return None,
+                Some("working") => AgentStatus::Working,
+                Some("blocked") => AgentStatus::Blocked,
+                Some("idle") => AgentStatus::Idle,
+                _ => AgentStatus::Unknown,
+            };
+            Some(Agent {
+                name: Some(record.name.clone()),
+                pane_id: record.pane_id.clone(),
+                tab_id: String::new(),
+                status,
+                session_id: record.session_id.clone(),
+                launch_pending: false,
+                cwd: None,
+                title: None,
+                display_agent: None,
+            })
+        });
+        Ok(live.collect())
+    }
+
+    fn agents_within(&self, _: Duration) -> Result<Option<Vec<Agent>>> {
+        self.agents().map(Some)
+    }
+
+    fn agent(&self, name: &str) -> Result<Agent> {
+        let agents = self.agents()?.into_iter();
+        let mut named = agents.filter(|a| a.name.as_deref() == Some(name));
+        named
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no agent {name}"))
+    }
+
+    fn tabs_in(&self, _: &str) -> Result<Vec<herdr::Tab>> {
+        Err(no_herdr_here())
+    }
+
+    fn panes_in(&self, _: &str) -> Result<Vec<herdr::Pane>> {
+        Err(no_herdr_here())
+    }
+
+    fn pane(&self, _: &str) -> Result<herdr::Pane> {
+        Err(no_herdr_here())
+    }
+
+    fn visible_tab(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn at_shell_prompt(&self, _: &str) -> Result<bool> {
+        Err(no_herdr_here())
+    }
+
+    fn shell_pid(&self, _: &str) -> Result<Option<u32>> {
+        Err(no_herdr_here())
+    }
+
+    fn foreground_processes(&self, _: &str) -> Result<Vec<herdr::ForegroundProcess>> {
+        Err(no_herdr_here())
+    }
+
+    fn visible_text(&self, _: &str) -> Result<String> {
+        Err(no_herdr_here())
+    }
+
+    fn recent_text(&self, _: &str, _: usize) -> Result<String> {
+        Err(no_herdr_here())
+    }
+
+    fn create_tab(&self, _: &str, _: &Path, _: &str, _: &[(&str, &str)]) -> Result<herdr::NewTab> {
+        Err(no_herdr_here())
+    }
+
+    fn close_tab(&self, _: &str) -> Result<()> {
+        Err(no_herdr_here())
+    }
+
+    fn split(
+        &self,
+        _: &str,
+        _: herdr::Side,
+        _: f64,
+        _: &Path,
+        _: &[(&str, &str)],
+    ) -> Result<String> {
+        Err(no_herdr_here())
+    }
+
+    fn close_pane(&self, _: &str) -> Result<()> {
+        Err(no_herdr_here())
+    }
+
+    fn move_pane(&self, _: &str, _: herdr::MoveTo) -> Result<herdr::Moved> {
+        Err(no_herdr_here())
+    }
+
+    fn swap_into(&self, _: &str, _: &str) -> Result<()> {
+        Err(no_herdr_here())
+    }
+
+    fn start_claude(
+        &self,
+        _: &str,
+        _: &str,
+        _: Duration,
+        _: &[String],
+    ) -> Result<herdr::StartOutcome> {
+        Err(no_herdr_here())
+    }
+
+    fn wait(&self, _: &str, _: &[AgentStatus], _: Duration) -> Result<herdr::WaitOutcome> {
+        Err(no_herdr_here())
+    }
+
+    fn prompt(&self, _: &str, _: &str) -> Result<()> {
+        Err(no_herdr_here())
+    }
+
+    fn submit(&self, _: &str) -> Result<()> {
+        Err(no_herdr_here())
+    }
+
+    fn focus(&self, _: &str) -> Result<()> {
+        Err(no_herdr_here())
+    }
+
+    fn focused_pane(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn focus_plugin_pane(&self, _: &str) -> Result<()> {
+        Err(no_herdr_here())
+    }
+
+    fn label_pane(&self, _: &str, _: Option<&str>) -> Result<()> {
+        Err(no_herdr_here())
+    }
+
+    fn open_plugin_pane(
+        &self,
+        _: &str,
+        _: &herdr::Placement,
+        _: &[(&str, &str)],
+    ) -> Result<herdr::Landed> {
+        Err(no_herdr_here())
+    }
+
+    fn plugin(&self, _: &str, _: Duration) -> Result<Option<herdr::Plugin>> {
+        Err(no_herdr_here())
+    }
+
+    fn socket(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn server(&self, _: Duration) -> Result<herdr::Server> {
+        Err(no_herdr_here())
+    }
+
+    fn live_session(&self, session: &str) -> String {
+        session.to_string()
+    }
+}
+
+/// `loopherd status` from the fold: members as the desktop's herdr last
+/// showed them, the herds' pauses, and no task counts, whose sources run on
+/// the herd's host.
+pub fn status(authority: &JoinedAuthority, options: Options, format: Format) -> Result<Output> {
+    let pauses = crate::pause::Pauses {
+        store: authority.paused(),
+        herds: authority.herds(),
+    };
+    let subagents = crate::subagents::Subagents {
+        mailboxes: authority.mailboxes(),
+        now: SystemTime::now(),
+    };
+    crate::status::status(
+        &PaneStates::of(authority),
+        authority.ledger(),
+        &pauses,
+        None,
+        options,
+        format,
+        Some(&subagents),
+        &WatchLocks::in_dir(&authority.place.mailboxes),
+    )
+}
+
+/// Opens a follow of a herd's log after a cursor.
+pub type Follows = dyn Fn(&str, u64) -> Box<dyn Follow> + Send + Sync;
+
+/// What woke a joined watch, one line each. Nothing is marked read until
+/// [`Wake::mark_read`], so a wake lost before it's printed comes back.
+#[must_use = "what woke it stays unread until mark_read"]
+pub struct Wake {
+    pub lines: Vec<String>,
+    read: BTreeMap<String, u64>,
+}
+
+impl Wake {
+    /// Moves this machine's watch cursor past what woke it; the desktop's is untouched.
+    pub fn mark_read(&self, place: &Place) -> Result<()> {
+        self.read
+            .iter()
+            .try_for_each(|(herd, seq)| place.save_watched(herd, *seq))
+    }
+}
+
+/// Follows `herds`, every herd on the authority when empty, from this
+/// machine's watch cursor, until a member's report, stop, block or gone,
+/// a pane herdr shows blocked or gone, or a finished request wakes it, or
+/// `timeout` passes (`None`). A herd watched here for the first time starts
+/// from now.
+pub fn watch(
+    authority: &mut JoinedAuthority,
+    follows: Arc<Follows>,
+    herds: &[String],
+    timeout: Option<Duration>,
+) -> Result<Option<Wake>> {
+    authority.sync()?;
+    let place = authority.place().clone();
+    let heads: BTreeMap<String, u64> = authority
+        .states()
+        .iter()
+        .filter(|(herd, _)| herds.is_empty() || herds.contains(herd))
+        .map(|(herd, synced)| (herd.clone(), synced.cursor))
+        .collect();
+    let (send, received) = mpsc::channel();
+    let start = |herd: &str, cursor: u64| {
+        let (send, follows, herd) = (send.clone(), follows.clone(), herd.to_string());
+        thread::spawn(move || {
+            let mut follow = follows(&herd, cursor);
+            loop {
+                let next = follow.next();
+                let failed = next.is_err();
+                if send.send((herd.clone(), next)).is_err() || failed {
+                    return;
+                }
+            }
+        });
+    };
+    let mut read = BTreeMap::new();
+    for (herd, head) in &heads {
+        let cursor = match place.load_watched(herd) {
+            Some(cursor) => cursor,
+            None => {
+                place.save_watched(herd, *head)?;
+                *head
+            }
+        };
+        read.insert(herd.clone(), cursor);
+        start(herd, cursor);
+    }
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let mut caught_up = BTreeSet::new();
+    let mut lines = vec![];
+    loop {
+        if !lines.is_empty() && caught_up.len() == heads.len() {
+            return Ok(Some(Wake { lines, read }));
+        }
+        let next = match deadline {
+            Some(deadline) => {
+                received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            }
+            None => received.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let (herd, next) = match next {
+            Ok(next) => next,
+            Err(_) if lines.is_empty() => return Ok(None),
+            Err(_) => return Ok(Some(Wake { lines, read })),
+        };
+        match next {
+            Ok(Followed::Event(event)) => {
+                lines.extend(wake_lines(&herd, &event.body));
+                read.insert(herd, event.seq);
+            }
+            Ok(Followed::CaughtUp(_)) => {
+                caught_up.insert(herd);
+            }
+            Err(LogError::CursorAhead { .. } | LogError::CursorCompacted { .. }) => {
+                let head = heads[&herd];
+                read.insert(herd.clone(), head);
+                start(&herd, head);
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("follow {herd}"))),
+        }
+    }
+}
+
+/// The lines an event of `herd`'s wakes a watch with; none for most.
+fn wake_lines(herd: &str, body: &Value) -> Vec<String> {
+    let member = body["member"].as_str().unwrap_or_default();
+    let text = |key: &str| body[key].as_str().unwrap_or_default().to_string();
+    match body["kind"].as_str().unwrap_or_default() {
+        "mailbox.appended" => match serde_json::from_value::<Entry>(body["entry"].clone()) {
+            Ok(entry) if wakes(&entry) => crate::report::render(member, &entry),
+            _ => vec![],
+        },
+        "pane.state" if matches!(body["state"].as_str(), Some("blocked" | "gone")) => {
+            vec![format!("{member} {} (herd {herd})", text("state"))]
+        }
+        "request.done" => vec![format!(
+            "request {} done (herd {herd}): exit {}, {}",
+            text("verb"),
+            body["code"],
+            text("message")
+        )],
+        _ => vec![],
+    }
+}
+
+fn wakes(entry: &Entry) -> bool {
+    entry.report().is_some()
+        || matches!(
+            entry.body,
+            Body::Stop(_) | Body::Blocked { .. } | Body::Gone { .. }
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+    use std::time::{Duration, SystemTime};
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::herd_log::{Appended, InProcessLog};
+    use crate::herd_state;
+    use crate::report::{Body, Entry, Filter, Kind};
+
+    const PIN: [u8; 32] = [0xab; 32];
+
+    fn record(name: &str, herd: &str) -> Value {
+        json!({
+            "name": name, "pane_id": "w1:p2", "session_id": "s-1", "repo": "/r",
+            "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-17T00:00:00Z", "retired": false, "herd": herd,
+        })
+    }
+
+    fn reported(kind: Kind, text: &str, minute: u64) -> Value {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + minute * 60);
+        serde_json::to_value(Entry::new(at, Body::report(kind, text))).unwrap()
+    }
+
+    struct Desktop {
+        log: Arc<InProcessLog>,
+        writes: std::cell::Cell<u64>,
+    }
+
+    impl Desktop {
+        fn new() -> Self {
+            Desktop {
+                log: Arc::new(InProcessLog::new(herd_state::fold)),
+                writes: 0.into(),
+            }
+        }
+
+        fn append(&self, herd: &str, body: Value) {
+            self.writes.set(self.writes.get() + 1);
+            let id = format!("authority:sync-{}", self.writes.get());
+            self.log.append(herd, &id, body).unwrap();
+        }
+
+        fn member(&self, herd: &str, name: &str) {
+            let body =
+                json!({"kind": "ledger.member_set", "member": name, "record": record(name, herd)});
+            self.append(herd, body);
+        }
+
+        fn report(&self, herd: &str, name: &str, index: u64, entry: Value) {
+            let body =
+                json!({"kind": "mailbox.appended", "member": name, "index": index, "entry": entry});
+            self.append(herd, body);
+        }
+    }
+
+    fn unread(authority: &JoinedAuthority) -> Vec<String> {
+        let filter = Filter {
+            names: &[],
+            herd: None,
+            all: false,
+            since: None,
+            tail: NonZeroUsize::new(1),
+        };
+        let ledger = authority.ledger();
+        authority
+            .mailboxes()
+            .reports(ledger, &filter)
+            .unwrap()
+            .lines
+    }
+
+    #[test]
+    fn serves_the_herds_members_and_reports_and_marks_them_read_only_here() {
+        let desktop = Desktop::new();
+        desktop.member("alpha", "lh-1");
+        desktop.report("alpha", "lh-1", 0, reported(Kind::Done, "PR #7 is up", 1));
+        let state = TempDir::new().unwrap();
+
+        let mut joined = JoinedAuthority::new(desktop.log.clone(), state.path(), &PIN);
+        joined.sync().unwrap();
+
+        let entries = joined.ledger().entries().unwrap();
+        assert_eq!(entries["lh-1"].herd.as_deref(), Some("alpha"));
+        let lines = unread(&joined);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("PR #7 is up"), "{lines:?}");
+        assert_eq!(unread(&joined), Vec::<String>::new());
+
+        desktop.report(
+            "alpha",
+            "lh-1",
+            1,
+            reported(Kind::Question, "which base?", 2),
+        );
+        joined.sync().unwrap();
+        let lines = unread(&joined);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("which base?"), "{lines:?}");
+    }
+
+    /// A log that counts the snapshots it serves.
+    struct Counting {
+        log: Arc<dyn HerdLog>,
+        snapshots: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HerdLog for Counting {
+        fn append(&self, herd: &str, id: &str, body: Value) -> Result<Appended, LogError> {
+            self.log.append(herd, id, body)
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+            self.snapshots
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.log.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    fn counting(log: Arc<dyn HerdLog>) -> Arc<Counting> {
+        Arc::new(Counting {
+            log,
+            snapshots: 0.into(),
+        })
+    }
+
+    #[test]
+    fn a_later_run_resumes_each_herd_from_its_stored_cursor_without_a_snapshot() {
+        let desktop = Desktop::new();
+        desktop.member("alpha", "lh-1");
+        desktop.report("alpha", "lh-1", 0, reported(Kind::Done, "first", 1));
+        let state = TempDir::new().unwrap();
+        let mut first = JoinedAuthority::new(desktop.log.clone(), state.path(), &PIN);
+        first.sync().unwrap();
+        unread(&first);
+        let stored = state
+            .path()
+            .join("authority/cursors/abababababababab/alpha");
+        let stored: Synced = serde_json::from_str(&fs::read_to_string(stored).unwrap()).unwrap();
+        assert_eq!(stored.cursor, 2);
+
+        desktop.report("alpha", "lh-1", 1, reported(Kind::Done, "second", 2));
+        let log = counting(desktop.log.clone());
+        let mut later = JoinedAuthority::new(log.clone(), state.path(), &PIN);
+        later.sync().unwrap();
+
+        assert_eq!(log.snapshots.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(later.states()["alpha"].cursor, 3);
+        let lines = unread(&later);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("second"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_cursor_the_authority_refuses_as_ahead_starts_again_from_a_snapshot() {
+        let desktop = Desktop::new();
+        desktop.member("alpha", "lh-1");
+        desktop.member("alpha", "lh-2");
+        let state = TempDir::new().unwrap();
+        JoinedAuthority::new(desktop.log.clone(), state.path(), &PIN)
+            .sync()
+            .unwrap();
+
+        let reset = Desktop::new();
+        reset.member("alpha", "lh-9");
+        let log = counting(reset.log.clone());
+        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &PIN);
+        joined.sync().unwrap();
+
+        assert_eq!(log.snapshots.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(joined.states()["alpha"].cursor, 1);
+        let names: Vec<String> = joined.ledger().entries().unwrap().into_keys().collect();
+        assert_eq!(names, ["lh-9"]);
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::herd_log::{Follow, Followed, InProcessLog};
+    use crate::report::Kind;
+
+    const PIN: [u8; 32] = [0xcd; 32];
+    const QUIET: Duration = Duration::from_millis(100);
+
+    /// Follows an in-process log by asking it again every few milliseconds.
+    struct Polling {
+        log: Arc<InProcessLog>,
+        herd: String,
+        cursor: u64,
+        unsent: std::collections::VecDeque<Event>,
+    }
+
+    impl Follow for Polling {
+        fn next(&mut self) -> Result<Followed, LogError> {
+            if let Some(event) = self.unsent.pop_front() {
+                self.cursor = event.seq;
+                return Ok(Followed::Event(event));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            self.unsent = self.log.read_after(&self.herd, self.cursor)?.into();
+            match self.unsent.pop_front() {
+                Some(event) => {
+                    self.cursor = event.seq;
+                    Ok(Followed::Event(event))
+                }
+                None => Ok(Followed::CaughtUp(self.cursor)),
+            }
+        }
+    }
+
+    struct Desktop {
+        log: Arc<InProcessLog>,
+        writes: std::sync::atomic::AtomicU64,
+    }
+
+    impl Desktop {
+        fn new() -> Self {
+            Desktop {
+                log: Arc::new(InProcessLog::new(herd_state::fold)),
+                writes: 0.into(),
+            }
+        }
+
+        fn append(&self, herd: &str, body: Value) {
+            let n = self
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = format!("authority:sync-{n}");
+            self.log.append(herd, &id, body).unwrap();
+        }
+
+        fn pane(&self, herd: &str, member: &str, state: &str) {
+            let body = json!({"kind": "pane.state", "member": member, "state": state});
+            self.append(herd, body);
+        }
+
+        fn mailbox(&self, herd: &str, member: &str, index: u64, entry: Value) {
+            let body = json!({"kind": "mailbox.appended", "member": member, "index": index, "entry": entry});
+            self.append(herd, body);
+        }
+
+        fn follows(&self) -> Arc<Follows> {
+            let log = self.log.clone();
+            Arc::new(move |herd: &str, cursor: u64| -> Box<dyn Follow> {
+                Box::new(Polling {
+                    log: log.clone(),
+                    herd: herd.to_string(),
+                    cursor,
+                    unsent: Default::default(),
+                })
+            })
+        }
+
+        fn joined(&self, state: &Path) -> JoinedAuthority {
+            JoinedAuthority::new(self.log.clone(), state, &PIN)
+        }
+    }
+
+    fn stop() -> Value {
+        use crate::report::{Background, Stop, Tally};
+        let stop = Stop {
+            background: Tally::Known(Background::default()),
+            crons: Tally::Known(0),
+            error: None,
+            session: None,
+            context: None,
+            limit: None,
+            window: None,
+        };
+        entry(Body::Stop(stop))
+    }
+
+    fn entry(body: crate::report::Body) -> Value {
+        let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        serde_json::to_value(crate::report::Entry::new(at, body)).unwrap()
+    }
+
+    fn watched(desktop: &Desktop, state: &Path, herds: &[String]) -> Option<Vec<String>> {
+        let mut joined = desktop.joined(state);
+        let wake = watch(&mut joined, desktop.follows(), herds, Some(QUIET)).unwrap()?;
+        wake.mark_read(joined.place()).unwrap();
+        Some(wake.lines)
+    }
+
+    #[test]
+    fn wakes_on_reports_stops_blocked_or_gone_panes_and_finished_requests_only() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        desktop.pane("alpha", "lh-1", "idle");
+        let question = Body::report(Kind::Question, "which base?");
+        desktop.mailbox("alpha", "lh-1", 0, entry(Body::Start { resumed: false }));
+        desktop.mailbox("alpha", "lh-1", 1, entry(question));
+        desktop.mailbox("alpha", "lh-1", 2, stop());
+        desktop.pane("alpha", "lh-2", "blocked");
+        desktop.pane("alpha", "lh-3", "gone");
+        desktop.append(
+            "alpha",
+            json!({"kind": "request.done", "verb": "tell", "code": 0, "message": "told lh-1"}),
+        );
+
+        let lines = watched(&desktop, state.path(), &[]).unwrap();
+        assert_eq!(lines.len(), 5, "{lines:#?}");
+        assert!(lines[0].starts_with("lh-1 question"), "{lines:#?}");
+        assert!(lines[0].contains("which base?"), "{lines:#?}");
+        assert!(lines[1].starts_with("lh-1 stop"), "{lines:#?}");
+        assert_eq!(lines[2], "lh-2 blocked (herd alpha)");
+        assert_eq!(lines[3], "lh-3 gone (herd alpha)");
+        assert_eq!(
+            lines[4],
+            "request tell done (herd alpha): exit 0, told lh-1"
+        );
+
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn wakes_on_an_event_that_comes_while_it_waits() {
+        let desktop = Arc::new(Desktop::new());
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        let later = desktop.clone();
+        let appending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            later.pane("alpha", "lh-1", "blocked");
+        });
+        let mut joined = desktop.joined(state.path());
+        let wake = watch(
+            &mut joined,
+            desktop.follows(),
+            &[],
+            Some(Duration::from_secs(10)),
+        );
+        appending.join().unwrap();
+
+        assert_eq!(wake.unwrap().unwrap().lines, ["lh-1 blocked (herd alpha)"]);
+    }
+
+    #[test]
+    fn a_watch_of_one_herd_neither_wakes_on_nor_marks_read_anothers_events() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        desktop.pane("beta", "lh-2", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        desktop.pane("beta", "lh-2", "blocked");
+        assert_eq!(watched(&desktop, state.path(), &["alpha".into()]), None);
+
+        let lines = watched(&desktop, state.path(), &[]).unwrap();
+        assert_eq!(lines, ["lh-2 blocked (herd beta)"]);
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::herd_log::InProcessLog;
+    use crate::herd_view::Options;
+    use crate::status::Format;
+
+    fn record(name: &str) -> Value {
+        json!({
+            "name": name, "pane_id": format!("w1:{name}"), "session_id": format!("s-{name}"),
+            "repo": "/desktop/r", "worktree": null, "workspace": "w1", "prompt": null,
+            "prompt_sent": true, "created": "2026-12-17T00:00:00Z", "retired": false,
+            "herd": "alpha",
+        })
+    }
+
+    #[test]
+    fn status_shows_each_member_as_the_desktops_herdr_last_did_and_the_herds_pause() {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let mut n = 0;
+        let mut append = |body: Value| {
+            n += 1;
+            log.append("alpha", &format!("authority:sync-{n}"), body)
+                .unwrap();
+        };
+        for name in ["lh-1", "lh-2", "lh-3", "lh-4"] {
+            append(json!({"kind": "ledger.member_set", "member": name, "record": record(name)}));
+        }
+        append(json!({"kind": "pane.state", "member": "lh-1", "state": "working"}));
+        append(json!({"kind": "pane.state", "member": "lh-2", "state": "blocked"}));
+        append(json!({"kind": "pane.state", "member": "lh-3", "state": "gone"}));
+        append(json!({"kind": "paused.set", "since": "2026-12-17T10:00:00Z", "reason": "lunch"}));
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
+        joined.sync().unwrap();
+
+        let out = status(&joined, Options::default(), Format::Json).unwrap();
+
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let json: Value = serde_json::from_str(&out.stdout).unwrap();
+        let alpha = &json["herds"][0];
+        assert_eq!(alpha["name"], "alpha");
+        assert_eq!(alpha["paused"]["reason"], "lunch");
+        let shown: Vec<(String, String, bool)> = alpha["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let text = |key: &str| m[key].as_str().unwrap().to_string();
+                (text("name"), text("status"), m["gone"].as_bool().unwrap())
+            })
+            .collect();
+        let want = [
+            ("lh-1", "working", false),
+            ("lh-2", "blocked", false),
+            ("lh-3", "unknown", true),
+            ("lh-4", "unknown", false),
+        ];
+        let mut shown = shown;
+        shown.sort();
+        let want: Vec<(String, String, bool)> = want
+            .iter()
+            .map(|(n, s, g)| (n.to_string(), s.to_string(), *g))
+            .collect();
+        assert_eq!(shown, want);
+    }
+}

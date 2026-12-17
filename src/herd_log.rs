@@ -2,7 +2,6 @@
 //! `docs/protocol.md`: the log orders each herd's writes, numbers them from 1,
 //! applies a write ID at most once, and serves events after a cursor or as a
 //! snapshot to follow from.
-#![cfg_attr(not(test), allow(dead_code))] // Its first callers are the authority server and client.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -30,6 +29,7 @@ pub struct Snapshot {
 pub type Fold = fn(&mut Value, &Event);
 
 /// A herd's state as the array of its event bodies, in `seq` order.
+#[cfg(test)]
 pub fn bodies(state: &mut Value, event: &Event) {
     match state {
         Value::Array(list) => list.push(event.body.clone()),
@@ -129,6 +129,20 @@ pub trait HerdLog: Send + Sync {
     /// only reads after a cursor below `through` are refused. A `through` at
     /// or below an earlier compaction changes nothing.
     fn compact(&self, herd: &str, through: u64) -> Result<(), LogError>;
+}
+
+/// What a [`Follow`] read next.
+#[derive(Debug, PartialEq)]
+pub enum Followed {
+    Event(Event),
+    /// Every event appended so far has been read, through this cursor.
+    CaughtUp(u64),
+}
+
+/// One herd's log followed after a cursor, as the socket's `follow` serves it.
+pub trait Follow: Send {
+    /// The next event or catch-up, blocking until one comes.
+    fn next(&mut self) -> Result<Followed, LogError>;
 }
 
 /// A log held in this process's memory.

@@ -8,11 +8,11 @@ runs the herd, such as a desktop
 ([D211](decisions/D211.md), [D277](decisions/D277.md)).
 
 This page covers what ships today: starting the server on the host, pairing
-another machine with it, listing and removing paired machines, and the
-people they belong to. Reading
-and steering the host's herds from the joined machine (`herds`, `status`,
-`watch`, `tell`, `feed`) comes in a later release. Until then a joined
-machine's other commands still act on its own herds.
+another machine with it, listing and removing paired machines, the people
+they belong to, and reading the host's herds from the joined machine
+(`herds`, `status`, `reports`, `watch`). Steering them from there (`tell`,
+`feed`, `pause`, `resume`) comes in a later release; until then those act
+on the joined machine's own herds.
 
 Commands run on the host unless a step says otherwise. Every command here
 also answers `--help`.
@@ -120,10 +120,9 @@ joined https://192.168.1.20:7443 as laptop
 
 `join` then keeps the certificate's fingerprint and this machine's token in
 the config dir's `authority/client.json`, and sets
-`authority = "https://192.168.1.20:7443"` in its `config.toml`. The kept
-fingerprint is for the joined machine's later connections to the host,
-which come in a later release; nothing checks it yet. A later `join`
-doesn't use it either: it trusts no earlier fingerprint, so compare the
+`authority = "https://192.168.1.20:7443"` in its `config.toml`. Every
+later connection to the host refuses any other certificate. A later `join`
+doesn't use the kept one: it trusts no earlier fingerprint, so compare the
 fingerprints again on every `join`, re-pairing included.
 
 - **The device name** is how the host lists this machine. It defaults to
@@ -212,17 +211,57 @@ refusal names those herds.
 On the first `serve` after upgrading, machines paired before people
 existed move to the owner person, so a host with one human sees no change.
 
+## 8. Read the host's herds from the joined machine
+
+Once joined, these commands on the joined machine show the host's herds,
+live ([D322](decisions/D322.md)):
+
+- **`loopherd herds`** lists the host's herd files.
+- **`loopherd status`** shows each member as the host's herdr last showed
+  it: working, idle, blocked or gone. It shows no queue task counts, which
+  the host works out.
+- **`loopherd reports`** shows the members' unread reports, and marks them
+  read on this machine only: the host's own `reports` and `watch` still
+  see them unread.
+- **`loopherd watch`** waits until a member reports, stops, is blocked or
+  gone, or a request finishes on the host, prints what woke it, and exits.
+  Like `reports`, it keeps its place on this machine only, so the host's
+  watch and this one each see everything. The first `watch` here starts
+  from now.
+
+`loopherd doctor` adds an `authority` check that the host answers.
+
+Commands that start, stop or change members or herd files run only on the
+host, and refuse here, naming the host:
+
+```text
+loopherd spawn: `spawn` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
+```
+
+They are `spawn`, `add`, `retire`, `release`, `revive`, `lead`, `restart`,
+`view`, `init` and `herd set`, `unset`, `upgrade` and `remove`. `read`
+refuses too: it shows a member's screen, which never leaves the host. No
+members run on a joined machine, so its Claude hooks do nothing.
+
 ## Keep the host up
 
 Joined machines reach the herd only through the host's `serve`. When the
 host sleeps, shuts down, loses its network, or `serve` stops, every
-connection to it drops, and anything on a joined machine that connects to
-it, `join` included, fails with `the authority is unreachable:` and the
+connection to it drops. Then `herds`, `status`, `reports` and `watch` on a
+joined machine, and `join`, fail with the authority unreachable and the
 reason, such as `Connection refused` (nothing listens at that port) or
-`Connection timed out`. Once joined machines read the host's herds, that
-is what they show until the host is back. The herd's
-members on the host keep their state; they pause only if the host itself
-sleeps.
+`Connection timed out`:
+
+```text
+loopherd status: list the authority's herds: the authority is unreachable: Connection refused (os error 111)
+```
+
+A `watch` that is already waiting tries to reconnect a few times over about
+three seconds, then fails the same way. `doctor`'s `authority` check fails
+with the same reason. Nothing is lost: once the host is back, each command
+picks up from where this machine last read, so a `watch` started again
+wakes on what happened meanwhile. The herd's members on the host keep their
+state; they pause only if the host itself sleeps.
 
 - Turn off sleep on the host while you use it from elsewhere, or at least
   sleep on idle.

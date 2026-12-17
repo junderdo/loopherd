@@ -1013,7 +1013,7 @@ impl ShepherdRecord for MemShepherd {
     }
 }
 
-fn state_dir_from_env() -> Result<PathBuf> {
+pub fn state_dir_from_env() -> Result<PathBuf> {
     crate::dirs::state(crate::dirs::env).context(crate::dirs::Unset::State)
 }
 
@@ -1561,8 +1561,9 @@ mod tests {
     }
 
     /// The embedded modules: the store itself, and the file ledger, which
-    /// marks a member's start in its mailbox.
-    const MAILBOX_MODULES: &[&str] = &["authority.rs", "report.rs", "ledger.rs"];
+    /// marks a member's start in its mailbox; and a joined machine's copy of
+    /// the mailboxes its authority serves.
+    const MAILBOX_MODULES: &[&str] = &["authority.rs", "report.rs", "ledger.rs", "joined.rs"];
 
     /// Modules that build `<name>.jsonl` files that aren't mailboxes: Claude
     /// transcripts, and gate run logs.
@@ -1794,6 +1795,8 @@ fn c() {}
         ("tui/mail.rs", "read"),
         // The watch locks beside them.
         ("watch.rs", "in_state"),
+        // A joined machine's copy of the mailboxes its authority serves.
+        ("joined.rs", "copy_mailboxes"),
     ];
 
     #[test]
@@ -2344,6 +2347,7 @@ fn c() {}
     /// that a sandboxed process may or may not touch.
     const STATE_PATH_MODULES: &[&str] = &[
         "authority.rs",
+        "joined.rs",
         "brief_lock.rs",
         "gate_runs.rs",
         "handoff.rs",
