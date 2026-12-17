@@ -231,6 +231,46 @@ impl crate::doctor::Rulesets for GhCli {
     }
 }
 
+impl crate::doctor::TokenReads for GhCli {
+    fn refused(&self, repo: &Path, token: &Path) -> Result<Vec<String>> {
+        let slug = github_com_origin(repo)?.slug;
+        let token =
+            std::fs::read_to_string(token).with_context(|| format!("read {}", token.display()))?;
+        let as_token = |args: &[&str]| -> Result<std::result::Result<String, String>> {
+            let Some(output) = self.run_as(repo, args, MERGES_TIMEOUT, Some(token.trim()))? else {
+                bail!("no GitHub CLI (gh) on PATH");
+            };
+            let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            match output.status.success() {
+                true => Ok(Ok(String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .to_string())),
+                false if said.contains("HTTP 403") => Ok(Err(said)),
+                false => bail!("{}: {said}", shown(args)),
+            }
+        };
+        let repo_path = format!("repos/{slug}");
+        let branch = match as_token(&["api", &repo_path, "--jq", ".default_branch"])? {
+            Ok(branch) => branch,
+            Err(said) => bail!("gh api {repo_path}: {said}"),
+        };
+        let reads = [
+            ("Actions", format!("{repo_path}/actions/runs?per_page=1")),
+            (
+                "Commit statuses",
+                format!("{repo_path}/commits/{branch}/status?per_page=1"),
+            ),
+        ];
+        let mut refused = vec![];
+        for (permission, endpoint) in reads {
+            if as_token(&["api", &endpoint])?.is_err() {
+                refused.push(permission.to_string());
+            }
+        }
+        Ok(refused)
+    }
+}
+
 impl PrHeads for GhCli {
     fn head_of(&self, pr: &str) -> Result<Option<PrHead>> {
         let args = [
@@ -288,10 +328,24 @@ fn head_from(answer: &str) -> Option<PrHead> {
 impl GhCli {
     /// Runs gh with `args` for up to `deadline`; `None` when there's no gh to run.
     fn run(&self, repo: &Path, args: &[&str], deadline: Duration) -> Result<Option<Output>> {
+        self.run_as(repo, args, deadline, None)
+    }
+
+    /// As [`GhCli::run`], as `token` in place of the human's login when given.
+    fn run_as(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        deadline: Duration,
+        token: Option<&str>,
+    ) -> Result<Option<Output>> {
         let mut gh = Command::new(&self.program);
         gh.args(args)
             .current_dir(repo)
             .env("GH_PROMPT_DISABLED", "1");
+        if let Some(token) = token {
+            gh.env("GH_TOKEN", token);
+        }
         let shown = shown(args);
         match run_within(&mut gh, deadline) {
             Err(e) if is_not_found(&e) => Ok(None),
@@ -702,6 +756,50 @@ mod tests {
             std::fs::read_to_string(dir.path().join("args")).unwrap(),
             "api --paginate repos/o/r/rulesets?includes_parents=false\n\
              api repos/o/r/rulesets/7\n"
+        );
+    }
+
+    #[test]
+    fn a_token_is_asked_for_the_reads_land_needs_and_named_where_github_refuses_it() {
+        let (dir, gh) = fake_gh("git@github.com:o/r.git", "");
+        let script = format!(
+            "#!/bin/sh\necho \"$GH_TOKEN $@\" >> '{}'\n\
+             case \"$*\" in\n\
+             *default_branch) echo trunk ;;\n\
+             *actions/runs*) echo 'gh: Resource not accessible by personal access token (HTTP 403)' >&2; exit 1 ;;\n\
+             esac\n",
+            dir.path().join("args").display()
+        );
+        crate::test_fakes::executable(&gh.program, script);
+        let token = dir.path().join("h.token");
+        std::fs::write(&token, "github_pat_1\n").unwrap();
+
+        let refused = crate::doctor::TokenReads::refused(&gh, dir.path(), &token).unwrap();
+
+        assert_eq!(refused, ["Actions"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("args")).unwrap(),
+            "github_pat_1 api repos/o/r --jq .default_branch\n\
+             github_pat_1 api repos/o/r/actions/runs?per_page=1\n\
+             github_pat_1 api repos/o/r/commits/trunk/status?per_page=1\n"
+        );
+    }
+
+    #[test]
+    fn a_token_read_failing_for_another_reason_is_an_error() {
+        let (dir, gh) = fake_gh("git@github.com:o/r.git", "");
+        crate::test_fakes::executable(
+            &gh.program,
+            "#!/bin/sh\necho 'error connecting to api.github.com' >&2\nexit 1\n",
+        );
+        let token = dir.path().join("h.token");
+        std::fs::write(&token, "github_pat_1").unwrap();
+
+        let err = crate::doctor::TokenReads::refused(&gh, dir.path(), &token).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "gh api repos/o/r: error connecting to api.github.com"
         );
     }
 

@@ -235,17 +235,17 @@ fn token_steps(slug: &str, herd: &str, token: &Path) -> String {
          1. Open https://github.com/settings/personal-access-tokens/new\n\
          2. Name it loopherd lead-{herd}, resource owner {owner}, expiration No expiration.\n\
          3. Repository access: Only select repositories, {slug}.\n\
-         4. Permissions: Pull requests: Read and write, Contents: Read-only, and for a herd \
-         whose tasks are GitHub issues, Issues: Read and write (Metadata: Read-only comes \
-         with them). Nothing else.\n\
+         4. Permissions: Pull requests: Read and write, Contents: Read-only, \
+         Actions: Read-only, Commit statuses: Read-only, and for a herd whose tasks are \
+         GitHub issues, Issues: Read and write (Metadata: Read-only comes with them). \
+         Nothing else. loopherd land reads a private repo's checks through the two \
+         read-only ones.\n\
          5. Generate it, then store it where only you can read it: run\n   \
          (umask 077 && cat > {token})\n   \
          paste the token, press Enter and Ctrl-D.\n\
          Then start the lead: loopherd lead {herd}.\n\n\
          The default-branch ruleset stops plain merges, yours too: merge with \
-         gh pr merge --admin, or \"Merge without waiting for requirements\" in the web UI. \
-         On a private repo the token can't read check results, so the lead reads them \
-         through gh pr view --json or the Actions API.",
+         gh pr merge --admin, or \"Merge without waiting for requirements\" in the web UI.",
         token = token.display()
     )
 }
@@ -253,6 +253,20 @@ fn token_steps(slug: &str, herd: &str, token: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_token_steps_grant_the_reads_land_needs_on_a_private_repo() {
+        let steps = token_steps("o/r", "h", Path::new("/c/h.token"));
+
+        assert!(
+            steps.contains(
+                "4. Permissions: Pull requests: Read and write, Contents: Read-only, \
+                 Actions: Read-only, Commit statuses: Read-only, and for a herd"
+            ),
+            "{steps}"
+        );
+        assert!(!steps.contains("can't read check results"), "{steps}");
+    }
 
     #[test]
     fn on_native_windows_setup_refuses_before_making_a_key() {

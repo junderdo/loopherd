@@ -3379,6 +3379,7 @@ fn run_doctor(
                 herd.as_deref(),
                 &rules,
             ));
+            checks.extend(doctor::token_checks(&setup.paths, herd.as_deref(), &rules));
             checks.extend(doctor::lfs_lock_checks(
                 &setup.paths,
                 herd.as_deref(),

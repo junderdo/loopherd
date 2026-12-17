@@ -5245,6 +5245,25 @@ args = ["--model", "opus"]
                 .contains("Read `loopherd --skill --section lead`")
         );
         assert!(!lead.prompt.text.contains("docs/agents/"));
+        assert!(
+            lead.prompt
+                .text
+                .contains("`loopherd land <n> <full head sha>`")
+        );
+        assert!(!lead.prompt.text.contains("background task, as it"));
+        let grill = &lead.prompt.text[lead.prompt.text.find("An attended `grill-<n>`").unwrap()..];
+        let grill = &grill[..grill.find("\n\n").unwrap()];
+        assert!(
+            grill.contains("`loopherd land <n> <full head sha>`"),
+            "{grill}"
+        );
+        for by_hand in [
+            "statusCheckRollup",
+            "Merge it\nwith `--squash`",
+            "relay it as a merge",
+        ] {
+            assert!(!grill.contains(by_hand), "{grill}");
+        }
 
         assert_eq!(lead.switches, Switches::default());
         assert_eq!(lead.args, ["--model", "opus"]);
