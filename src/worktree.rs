@@ -145,20 +145,8 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
     // git refuses a linked worktree as a reference; its common dir works.
     let reference = common_dir(repo)?;
     let reference = reference.to_str().context("repo path is not UTF-8")?;
-    // The clone reaches origin, and commits, as the main checkout does.
-    let carried = git(
-        repo,
-        &[
-            "config",
-            "--local",
-            "--get-regexp",
-            r"^(url\..*insteadof|protocol\..*allow|core\.sshcommand|user\..*|credential\..*)$",
-        ],
-    )
-    .unwrap_or_default();
-    let carried: Vec<String> = carried
-        .lines()
-        .filter_map(|line| line.split_once(' '))
+    let carried: Vec<String> = carried_to_clones(repo)
+        .into_iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
     let mut args = vec![
@@ -187,6 +175,24 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// The main checkout's settings a clone gets, so it reaches origin, and
+/// commits, as the main checkout does.
+const CARRIED_TO_CLONES: &str =
+    r"^(url\..*insteadof|protocol\..*allow|core\.sshcommand|user\..*|credential\..*)$";
+
+/// Each of [`CARRIED_TO_CLONES`] in `repo`'s own config, with its value, in order.
+fn carried_to_clones(repo: &Path) -> Vec<(String, String)> {
+    git(
+        repo,
+        &["config", "--local", "--get-regexp", CARRIED_TO_CLONES],
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|line| line.split_once(' '))
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect()
 }
 
 /// A clone on Windows reads paths past `MAX_PATH`, and keeps any LFS objects
@@ -1327,6 +1333,9 @@ impl Borrowed {
             let (key, value) = setting.split_once('=').context("a setting has a value")?;
             config_values(&file, &[key, value])?;
         }
+        for (key, value) in carried_to_clones(repo) {
+            config_values(&file, &["--add", &key, &value])?;
+        }
         let mut borrowed = Borrowed {
             dir,
             clone: clone.to_path_buf(),
@@ -1363,7 +1372,8 @@ impl Borrowed {
 
     /// Fetches the main checkout's `tracking` ref into the clone's, then runs
     /// `step` on its work tree, and writes the index, HEAD and refs that moved
-    /// back into the clone, holding git's locks on them throughout.
+    /// back into the clone, holding git's locks on them from before the step.
+    /// A lock already there is named, since one a killed loopherd left stays.
     fn update(&self, repo: &Path, tracking: &str, step: &[&str]) -> Result<()> {
         let own = self.clone.join(".git");
         for dir in [own.clone(), own.join("objects")] {
@@ -1377,6 +1387,32 @@ impl Borrowed {
             tracking.to_string(),
         ];
         files.extend(self.branch.as_ref().map(|b| format!("refs/heads/{b}")));
+        let locked = Lock::held(&own, &files);
+        if !locked.is_empty() {
+            let locked: Vec<String> = locked.iter().map(|l| l.display().to_string()).collect();
+            bail!(
+                "{} exist: a git working in it holds them, or one interrupted \
+                 left them; once no git runs there, delete them",
+                locked.join(", ")
+            );
+        }
+        // The fetch writes to the clone's own store; with the main checkout's
+        // as an alternate it would find every object there and copy none.
+        let objects = std::path::absolute(own.join("objects"))?;
+        let in_clone = |args: &[&str]| {
+            let mut command = self.command()?;
+            command.env("GIT_OBJECT_DIRECTORY", &objects).args(args);
+            output(command, args)
+        };
+        let main = repo.to_str().context("repo path is not UTF-8")?;
+        let refspec = format!("+{tracking}:{tracking}");
+        in_clone(&[
+            "fetch",
+            "--quiet",
+            "--no-recurse-submodules",
+            main,
+            &refspec,
+        ])?;
         let locks = files
             .iter()
             .map(|file| Lock::take(&own, file))
@@ -1388,23 +1424,7 @@ impl Borrowed {
         {
             bail!("{} changed while it was checked", self.clone.display());
         }
-        // The fetch writes to the clone's own store; with the main checkout's
-        // as an alternate it would find every object there and copy none.
-        let objects = std::path::absolute(own.join("objects"))?;
-        let main = repo.to_str().context("repo path is not UTF-8")?;
-        let refspec = format!("+{tracking}:{tracking}");
-        let fetch = [
-            "fetch",
-            "--quiet",
-            "--no-recurse-submodules",
-            main,
-            &refspec,
-        ];
-        for args in [&fetch[..], step] {
-            let mut command = self.command()?;
-            command.env("GIT_OBJECT_DIRECTORY", &objects).args(args);
-            output(command, args)?;
-        }
+        in_clone(step)?;
         for (lock, file) in locks.into_iter().zip(&files) {
             let content = match file.starts_with("refs/") {
                 true => {
@@ -1656,7 +1676,7 @@ impl Lock {
             }
         }
         std::fs::create_dir_all(&dir)?;
-        let path = PathBuf::from(format!("{}.lock", target.display()));
+        let path = Lock::path(&target);
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1668,6 +1688,19 @@ impl Lock {
             target,
             committed: false,
         })
+    }
+
+    fn path(target: &Path) -> PathBuf {
+        PathBuf::from(format!("{}.lock", target.display()))
+    }
+
+    /// The locks on `names` in `git_dir` that are already taken.
+    fn held(git_dir: &Path, names: &[String]) -> Vec<PathBuf> {
+        names
+            .iter()
+            .map(|name| Lock::path(&git_dir.join(name)))
+            .filter(|lock| lock.symlink_metadata().is_ok())
+            .collect()
     }
 
     fn commit(mut self, content: &[u8]) -> Result<()> {
@@ -3988,6 +4021,95 @@ mod tests {
     }
 
     #[test]
+    fn releasing_a_worker_clone_reads_none_of_its_own_config() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        land_tracked_file(root.path(), &repo, "README");
+        git_in(&repo, &["fetch", "--quiet"]);
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        let Plan::Clear(clearing) =
+            plan_clear(&repo, Some(&wt), Some("feat/x"), Fate::Clear, &nobody).unwrap()
+        else {
+            panic!("expected a clear plan");
+        };
+        let ran = plant_config(root.path(), &wt);
+        let readme = wt.join("README");
+        std::fs::write(&readme, std::fs::read(&readme).unwrap()).unwrap();
+
+        clearing.remove_local().unwrap();
+
+        assert!(!wt.exists());
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn a_borrowed_clone_reaches_origin_as_the_main_checkout_does() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        for (key, value) in [
+            ("url.ssh://alias/.insteadOf", "https://example.com/"),
+            ("url.ssh://alias/.insteadOf", "https://example.org/"),
+            ("protocol.ext.allow", "always"),
+            ("core.sshCommand", "ssh -i /keys/work"),
+            ("user.email", "work@example.com"),
+            ("credential.helper", "store"),
+            ("credential.helper", "cache"),
+        ] {
+            git_in(&repo, &["config", "--add", key, value]);
+        }
+
+        let borrowed = Borrowed::new(&repo, &wt).unwrap();
+
+        let carried =
+            |config: &Path| config_values(config, &["--get-regexp", CARRIED_TO_CLONES]).unwrap();
+        let main = carried(&repo.join(".git/config"));
+        assert!(main.contains("credential.helper cache"), "{main}");
+        assert_eq!(carried(&borrowed.dir.path().join("config")), main);
+    }
+
+    #[test]
+    fn catching_up_a_kept_clone_names_every_lock_an_interrupted_catch_up_left() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let ours = head(&kept);
+        let left = [
+            "index.lock",
+            "HEAD.lock",
+            "refs/remotes/origin/feat/x.lock",
+            "refs/heads/feat/x.lock",
+        ]
+        .map(|lock| kept.join(".git").join(lock));
+        for lock in &left {
+            std::fs::write(lock, "").unwrap();
+        }
+
+        let err = catch_up(&repo, &kept, "feat/x", CATCH_UP_TIMEOUT).unwrap_err();
+
+        let err = format!("{err:#}");
+        for lock in &left {
+            assert!(err.contains(&lock.display().to_string()), "{err}");
+            assert!(lock.exists());
+        }
+        assert!(err.contains("interrupted"), "{err}");
+        assert_eq!(head(&kept), ours);
+    }
+
+    #[test]
+    fn a_kept_clone_a_live_agent_works_in_is_left_as_is() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let ours = head(&kept);
+
+        let wt = ensure_worktree(&repo, "feat/x", Some("b-x")).unwrap();
+
+        assert!(is_clone(&repo, &wt).unwrap());
+        assert_eq!(head(&wt), ours);
+    }
+
+    #[test]
     fn catching_up_leaves_a_kept_clone_whose_index_git_has_locked_and_its_lock() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -5909,6 +6031,18 @@ mod tests {
         failing: std::ops::RangeInclusive<usize>,
         stderr: &str,
     ) -> PathBuf {
+        let (command, calls) = flaky_origin(root, failing, stderr);
+        origin_runs(repo, &command);
+        calls
+    }
+
+    /// A command that serves origin, failing the calls numbered in `failing`
+    /// with `stderr`, and the log of its calls.
+    fn flaky_origin(
+        root: &Path,
+        failing: std::ops::RangeInclusive<usize>,
+        stderr: &str,
+    ) -> (String, PathBuf) {
         let calls = root.join("calls");
         let message = root.join("flaky-stderr");
         std::fs::write(&message, format!("{stderr}\n")).unwrap();
@@ -5930,8 +6064,16 @@ mod tests {
             ),
         )
         .unwrap();
-        origin_runs(repo, &format!("sh {}", script.display()));
-        calls
+        (format!("sh {}", script.display()), calls)
+    }
+
+    /// [`origin_runs`] through a `url.*.insteadOf` alias, keeping origin's
+    /// URL, by which a clone of origin is told.
+    fn origin_aliased_to(repo: &Path, command: &str) {
+        let url = git(repo, &["config", "--get", "remote.origin.url"]).unwrap();
+        git_in(repo, &["config", "protocol.ext.allow", "always"]);
+        let alias = format!("url.ext::{command}.insteadOf");
+        git_in(repo, &["config", &alias, url.trim()]);
     }
 
     fn call_count(calls: &Path) -> usize {
@@ -5962,6 +6104,41 @@ mod tests {
 
         assert_eq!(head(&kept), answer);
         assert_eq!(call_count(&calls), 3);
+    }
+
+    #[test]
+    fn catching_up_a_kept_clone_retries_a_fetch_that_lost_a_ref_lock_race() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, answer) = kept_behind_origin(root.path(), &repo);
+        let (command, calls) = flaky_origin(root.path(), 2..=2, LOST_RACE);
+        origin_aliased_to(&repo, &command);
+
+        ensure_worktree(&repo, "feat/x", None).unwrap();
+
+        assert!(is_clone(&repo, &kept).unwrap());
+        assert_eq!(head(&kept), answer);
+        assert_eq!(call_count(&calls), 3);
+    }
+
+    #[test]
+    fn catching_up_leaves_a_kept_clone_well_before_a_hung_origin_times_out() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let before = head(&kept);
+        origin_aliased_to(&repo, "sleep 600");
+        let start = std::time::Instant::now();
+
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+
+        assert!(
+            start.elapsed() <= CATCH_UP_TIMEOUT * 2,
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(is_clone(&repo, &wt).unwrap());
+        assert_eq!(head(&wt), before);
     }
 
     #[test]
