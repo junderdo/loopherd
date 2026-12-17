@@ -1244,11 +1244,10 @@ mod tests {
                 format!(
                     "repo = {:?}\n[template.card]\nparams = [\"card\", \"type\", \"slug\"]\n\
                      name = \"lh-{{card}}\"\nbranch = \"{{type}}/LH-{{card}}-{{slug}}\"\n\
-                     prompt = \"build {{card}}\"\n\
-                     [template.issue]\nparams = []\nprompt = \"go\"\n\
-                     merged = \"GH_TOKEN=$(gh auth token --user snuedev) true\"\n{}",
+                     prompt = \"build {{card}}\"\n{}",
                     setup.repo.path().display().to_string(),
                     include_str!("../docs/examples/loopherd-cards-routed.toml")
+                        .replace("<gh-user>", "snuedev")
                 ),
             )
             .unwrap();

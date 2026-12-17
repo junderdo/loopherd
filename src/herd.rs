@@ -1679,7 +1679,7 @@ fn gh_account(paths: &Paths, herd: &str, prompt: &Prompt) -> Result<Option<(Stri
     let Some(account) = crate::init::recorded_account(paths, herd) else {
         bail!(
             "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; name it with \
-             `gh auth token --user <login>` in [template.issue]'s merged check"
+             `gh auth token --user <login>` in a template's merged check"
         );
     };
     Ok(Some((GH_ACCOUNT.to_string(), account)))
@@ -2996,6 +2996,19 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn the_issue_templates_account_wins_over_another_templates() {
+        let herd = format!(
+            "repo = \"/r\"\n[template.a]\nparams = []\nprompt = \"go\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user other) true\"\n{ISSUE_AS_SNUEDEV}"
+        );
+        let config = Config::with(&[("h", &herd)]);
+
+        let account = crate::init::recorded_account(&config.paths(), "h");
+
+        assert_eq!(account.as_deref(), Some("snuedev"));
+    }
+
+    #[test]
     fn a_prompt_naming_the_gh_account_fails_on_a_herd_with_none_recorded() {
         let herd =
             "repo = \"/r\"\n[template.grill]\nparams = []\nprompt = \"push as {gh_account}\"\n";
@@ -3006,7 +3019,7 @@ args = ["--model", "opus"]
         assert!(
             err.contains(
                 "{gh_account}: herd h records no gh account; name it with \
-                 `gh auth token --user <login>` in [template.issue]'s merged check"
+                 `gh auth token --user <login>` in a template's merged check"
             ),
             "{err}"
         );
@@ -5091,11 +5104,9 @@ args = ["--model", "opus"]
     fn the_documented_loopherd_cards_grill_adds_an_attended_member_on_the_cards_branch() {
         let root = tempfile::tempdir().unwrap();
         let repo = crate::worktree::testing::repo_with_origin(root.path());
-        let table = include_str!("../docs/examples/loopherd-cards-grill.toml");
-        let herd = format!(
-            "repo = {:?}\n{ISSUE_AS_SNUEDEV}{table}",
-            repo.display().to_string()
-        );
+        let table = include_str!("../docs/examples/loopherd-cards-grill.toml")
+            .replace("<gh-user>", "snuedev");
+        let herd = format!("repo = {:?}\n{table}", repo.display().to_string());
         let config = Config::with(&[("loopherd-cards", &herd)]);
         let prompt_dir = config.path().join("herds/docs/agents");
         fs::create_dir_all(&prompt_dir).unwrap();
@@ -5135,6 +5146,8 @@ args = ["--model", "opus"]
         let (checks, _) = lead_checks(&config.paths(), "loopherd-cards").unwrap();
         assert!(checks.done.contains_key("grill"));
         assert!(checks.merged.contains_key("grill"));
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+        assert!(report.contains("\n  gh account: snuedev"), "{report}");
     }
 
     #[test]
