@@ -631,7 +631,7 @@ pub(crate) mod tests {
         word[..1].to_uppercase() + &word[1..]
     }
 
-    /// Topics holding detail moved out of the cores (D269, D313).
+    /// Topics holding detail moved out of the cores (D269, D314).
     const DETAIL_TOPICS: [&str; 9] = [
         "task-life",
         "handoffs",
