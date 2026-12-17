@@ -806,6 +806,7 @@ mod tests {
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
+            claude_config_dir: None,
             earlier: vec![],
             unknown: Default::default(),
         }
@@ -2581,6 +2582,59 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             .map(|m| (m.name.as_str(), m.branch.as_deref()))
             .collect();
         assert_eq!(branches, [("lh-1", Some("main")), ("lh-2", None)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_clone_whose_dot_git_is_a_fifo_shows_no_branch_without_blocking() {
+        use crate::worktree::testing::{git_in, repo_with_origin};
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        git_in(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let dot_git = clone.join(".git");
+        std::fs::remove_dir_all(&dot_git).unwrap();
+        make_fifo(&dot_git);
+
+        assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &clone));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_clone_whose_config_worktree_is_a_fifo_shows_no_branch_without_blocking() {
+        use crate::worktree::testing::{git_in, repo_with_origin};
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        git_in(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        make_fifo(&clone.join(".git/config.worktree"));
+
+        assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &clone));
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo on a path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    }
+
+    /// `record`'s branch is unknown and its refusal names it, failing the
+    /// test rather than hanging when the lookup blocks.
+    fn assert_shows_no_branch_without_blocking(record: AgentRecord) {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let branches = Branches::default();
+            let branch = branches.of(&record);
+            send.send((branch, branches.into_refusals()))
+        });
+        let (branch, refusals) = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("blocked on the FIFO .git");
+
+        assert_eq!(branch, None);
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(refusals[0].contains("lh-1"), "{refusals:?}");
     }
 
     #[test]

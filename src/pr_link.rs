@@ -326,6 +326,7 @@ mod tests {
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
+            claude_config_dir: None,
             earlier: vec![],
             unknown: Default::default(),
         }
@@ -505,6 +506,7 @@ mod tests {
         done(dir.path(), "lh-1", 5, &format!("{PR} from the first run"));
         let refed = AgentRecord {
             created: "2026-11-01T01:00:00Z".into(),
+            claude_config_dir: None,
             earlier: vec![retired("lh-1")],
             ..record("lh-1")
         };

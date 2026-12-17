@@ -70,6 +70,13 @@ impl Trust {
         Ok(vec![("CLAUDE_CONFIG_DIR", dir)])
     }
 
+    /// Where a Claude given [`Trust::pane_env`] keeps its sessions: the
+    /// `CLAUDE_CONFIG_DIR` passed, else `~/.claude`.
+    pub fn session_dir(&self) -> Option<PathBuf> {
+        let home = || Some(self.home.as_ref()?.join(".claude"));
+        self.config_dir.clone().or_else(home)
+    }
+
     /// [`Trust::of`] [`Paths::under`] `root`.
     #[cfg(test)]
     pub fn under(root: &Path) -> Trust {

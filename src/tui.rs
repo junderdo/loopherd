@@ -1517,6 +1517,31 @@ mod tests {
         assert!(heads.contains(&head(&clone)), "{heads:?}");
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn a_clone_workers_heads_past_a_mebibyte_of_packed_refs_are_read() {
+        use crate::worktree::testing::{commit, git_in, head, repo_with_origin};
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        commit(&clone, "unpushed");
+        let clone_head = head(&clone);
+        git_in(&clone, &["pack-refs", "--all"]);
+        let packed = clone.join(".git/packed-refs");
+        let original = std::fs::read_to_string(&packed).unwrap();
+        let (header, refs) = original.split_once('\n').unwrap();
+        let filler: String = (0..20_000)
+            .map(|n| format!("{clone_head} refs/tags/filler-é-{n:05}\n"))
+            .collect();
+        assert!(filler.len() > 1 << 20);
+        std::fs::write(&packed, format!("{header}\n{filler}{refs}")).unwrap();
+        let (ledger, member) = clone_worker(&repo, &clone);
+
+        let heads = branch_heads(&ledger)(&member);
+
+        assert!(heads.contains(&clone_head), "{heads:?}");
+    }
+
     /// A worker can swap its clone's `.git`, or a ref in it, for a FIFO; the
     /// view's read must not block on one.
     #[test]
@@ -1593,6 +1618,7 @@ mod tests {
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
+            claude_config_dir: None,
             earlier: vec![],
             unknown: Default::default(),
         }

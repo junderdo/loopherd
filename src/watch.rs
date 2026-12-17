@@ -2471,6 +2471,7 @@ mod tests {
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
+            claude_config_dir: None,
             earlier: vec![],
             unknown: Default::default(),
         }
@@ -3786,6 +3787,7 @@ mod tests {
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
+            claude_config_dir: None,
             earlier: vec![],
             ..member(name, pane, Some(herd))
         }

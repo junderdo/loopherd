@@ -95,6 +95,11 @@ pub struct AgentRecord {
     /// How far `feed` has got with its herd's `after_merge` for this member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_merge: Option<AfterMerge>,
+    /// Where a member started in a clone keeps its sessions: the
+    /// `CLAUDE_CONFIG_DIR` its tab was made with, else `~/.claude` (D309).
+    /// Missing outside a clone, and in ledgers written before spawn recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_config_dir: Option<PathBuf>,
     /// Earlier runs of this name, oldest first: each retired record that a
     /// new one replaced, kept for `stats`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -675,6 +680,7 @@ mod tests {
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
+            claude_config_dir: None,
             earlier: vec![],
             unknown: Default::default(),
         }
@@ -821,6 +827,7 @@ mod tests {
 
         ledger
             .record(AgentRecord {
+                claude_config_dir: None,
                 earlier: vec![oldest.clone()],
                 ..record("a", false)
             })
@@ -1026,6 +1033,7 @@ mod tests {
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
+            claude_config_dir: None,
             earlier: vec![],
             ..record("lead-h", true)
         };
