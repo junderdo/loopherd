@@ -27,6 +27,7 @@ mod install_hook;
 mod land;
 mod lead;
 mod ledger;
+mod lfs_lock;
 mod line_ending;
 mod lock;
 mod matching;
@@ -478,6 +479,14 @@ enum Command {
     /// Write the handoff of the member running in this pane from stdin, to
     /// its own `handoffs/<name>/handoff.md` in the state dir.
     Handoff,
+    /// Take one more Git LFS lock for the member running in this pane, as
+    /// its card's `locks:` line does: recorded in the repo's lock ledger,
+    /// and failing at once, naming the holder, when it is held elsewhere.
+    Lock {
+        /// A path or glob relative to the repo root, naming files
+        /// `.gitattributes` marks `lockable`.
+        path: String,
+    },
     /// Print members' unread reports, questions first, and mark them read.
     Reports {
         /// Only these members, retired ones included.
@@ -1068,6 +1077,7 @@ fn main() -> ExitCode {
             state().and_then(|mut a| run_report(&mut a, kind, as_name, &text)),
         ),
         Command::Handoff => ("handoff", run_handoff(state())),
+        Command::Lock { path } => ("lock", state().and_then(|a| run_lock(&a, &path))),
         Command::Reports {
             names,
             herd,
@@ -2594,6 +2604,48 @@ fn run_handoff(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     };
     let written = handoff::write(authority.local_paths().state, &name, &text)?;
     println!("wrote {}", written.display());
+    Ok(0)
+}
+
+fn run_lock(authority: &EmbeddedAuthority, path: &str) -> Result<i32> {
+    let ledger = authority.ledger();
+    let name = match own_broker(authority) {
+        Some(broker) => broker.lead().to_string(),
+        None => {
+            let own_pane = own_pane();
+            let own_socket = socket_from_env();
+            let who = Reporter {
+                own_pane: own_pane.as_deref(),
+                own_lineage: &own_lineage(),
+                own_socket: own_socket.as_deref(),
+                as_name: None,
+            };
+            report::reporter(ledger, &who)?
+        }
+    };
+    let entries = ledger.entries()?;
+    let member = entries
+        .get(&name)
+        .with_context(|| format!("{name} is not in the ledger"))?;
+    let herd = member
+        .herd
+        .as_deref()
+        .with_context(|| format!("{name} is in no herd, and only a herd's members take locks"))?;
+    let taker = lfs_lock::Taker {
+        herd,
+        member: &name,
+    };
+    let server = lfs_lock::LockServers::at(&lfs_lock::GitLfs, &member.repo);
+    let state = authority.local_paths().state;
+    let locked = lfs_lock::lock_more(
+        &*server,
+        state,
+        &member.repo,
+        path,
+        taker,
+        SystemTime::now(),
+    )?;
+    println!("locked for {herd}/{name}: {}", locked.join(", "));
     Ok(0)
 }
 

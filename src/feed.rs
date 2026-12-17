@@ -11,6 +11,7 @@ use crate::authority::ShepherdRecord;
 use crate::herd::{AddRequest, Paths, Queue, holds_slot, lead_switches, members, queue, resolve};
 use crate::herdr::Herdr;
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Outcome, Process};
+use crate::lfs_lock::{Taking, Wanted};
 
 use crate::process::{Procs, live};
 use crate::report::{Body, Entry, Mailboxes};
@@ -56,6 +57,8 @@ pub struct FeedRequest<'a> {
     pub lead: Option<ForLead>,
     /// Asked only when the herd's `[worker] sandbox` is on.
     pub sandbox: crate::sandbox::Probe,
+    /// Where a card's Git LFS locks are taken (D299).
+    pub lfs: &'a dyn crate::lfs_lock::LockServers,
 }
 
 /// A lead, with the herd its launch record names.
@@ -146,6 +149,7 @@ pub fn feed(
                 continue;
             }
         };
+        let card_params = params.clone();
         let spawn_req = match task_request(
             paths,
             &req.herd,
@@ -186,11 +190,28 @@ pub fn feed(
                 continue;
             }
         }
+        let wanted = match wanted_locks(&queue, req, template, &card_params, &name) {
+            Ok(Ok(wanted)) => wanted,
+            Ok(Err(why)) => {
+                lines.push(format!("warning: {task}: {why}; skipped"));
+                skipped += 1;
+                continue;
+            }
+            Err(e) => {
+                lines.push(format!("error: {task}: locks: {e:#}"));
+                errors += 1;
+                continue;
+            }
+        };
         free -= 1;
         if req.dry_run {
             match crate::worker_sandbox::refusal(paths, &spawn_req, &probe) {
                 Ok(None) => {
-                    lines.push(format!("would add {name} (template {template})"));
+                    let locking = match wanted.is_empty() {
+                        true => String::new(),
+                        false => format!(", locking {}", wanted.join(", ")),
+                    };
+                    lines.push(format!("would add {name} (template {template}){locking}"));
                     added += 1;
                 }
                 Ok(Some(why)) => {
@@ -207,6 +228,30 @@ pub fn feed(
             }
             continue;
         }
+        let locked = match take_locks(req, paths, &queue, &wanted, &name) {
+            Ok(Taking::Taken(locked)) => locked,
+            Ok(Taking::Refused(refusal)) => {
+                lines.push(format!("skipped: {name} waits on a lock: {refusal}"));
+                lines.extend(
+                    refusal
+                        .kept
+                        .iter()
+                        .map(|k| format!("warning: {name}: kept {k}")),
+                );
+                skipped += 1;
+                free += 1;
+                continue;
+            }
+            Err(e) => {
+                lines.push(format!("error: {task}: locks: {e:#}"));
+                errors += 1;
+                free += 1;
+                continue;
+            }
+        };
+        if !wanted.is_empty() {
+            lines.push(format!("locked for {name}: {}", wanted.join(", ")));
+        }
         let started = crate::worker_sandbox::spawn(
             herdr,
             ledger,
@@ -216,6 +261,9 @@ pub fn feed(
             inherited_workspace,
             &probe,
         );
+        if started.is_err() {
+            release_unstarted(req, paths, &queue, &name, &locked, &mut lines);
+        }
         match started {
             Ok((spawned, sandbox_warnings)) => {
                 lines.push(format!("added {name}"));
@@ -280,6 +328,77 @@ pub fn feed(
         code,
         pending,
     })
+}
+
+/// The lockable paths the card of the task `params` for `template` names,
+/// sorted; none when the template has no `locks` command. A card whose
+/// `locks:` line is malformed or names nothing lockable is `Err` with why.
+fn wanted_locks(
+    queue: &Queue,
+    req: &FeedRequest,
+    template: &str,
+    params: &[String],
+    name: &str,
+) -> Result<std::result::Result<Vec<String>, String>> {
+    let Some(card) = queue.locks.get(template) else {
+        return Ok(Ok(vec![]));
+    };
+    let names = queue
+        .templates
+        .get(template)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let command = card.render(names, params, &req.herd, name)?;
+    let (text, _) = run_in_repo(&command, &queue.repo, req.command_timeout)?;
+    match crate::lfs_lock::wanted_in(&text, &queue.repo) {
+        Ok(Wanted::Nothing) => Ok(Ok(vec![])),
+        Ok(Wanted::Paths(paths)) => Ok(Ok(paths)),
+        Err(e) if e.downcast_ref::<crate::lfs_lock::Malformed>().is_some() => {
+            Ok(Err(e.to_string()))
+        }
+        Err(e) if e.downcast_ref::<crate::lfs_lock::Unlockable>().is_some() => {
+            Ok(Err(e.to_string()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Takes `wanted` for member `name` before it starts; nothing wanted asks no server.
+fn take_locks(
+    req: &FeedRequest,
+    paths: &Paths,
+    queue: &Queue,
+    wanted: &[String],
+    name: &str,
+) -> Result<Taking> {
+    if wanted.is_empty() {
+        return Ok(Taking::Taken(vec![]));
+    }
+    let taker = crate::lfs_lock::Taker {
+        herd: &req.herd,
+        member: name,
+    };
+    let server = req.lfs.at(&queue.repo);
+    crate::lfs_lock::take_all(&*server, &paths.state, wanted, taker, SystemTime::now())
+}
+
+/// Releases the locks taken for `name`, whose member didn't start.
+fn release_unstarted(
+    req: &FeedRequest,
+    paths: &Paths,
+    queue: &Queue,
+    name: &str,
+    locked: &[crate::lfs_lock::Held],
+    lines: &mut Vec<String>,
+) {
+    if locked.is_empty() {
+        return;
+    }
+    let server = req.lfs.at(&queue.repo);
+    match crate::lfs_lock::release(&*server, &paths.state, locked) {
+        Ok(kept) => lines.extend(kept.iter().map(|k| format!("warning: {name}: kept {k}"))),
+        Err(e) => lines.push(format!("warning: {name}: release its locks: {e:#}")),
+    }
 }
 
 /// Whether `[queue] max_waiting` members wait on the lead, holding spawns.
@@ -1159,6 +1278,8 @@ mod tests {
     use crate::herd::Paths;
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{AgentRecord, MemLedger};
+    use crate::lfs_lock::LockServer;
+    use crate::lfs_lock::fake::{FakeLfs, FakeUser};
     use crate::process::FakeProcs;
     use crate::spawn::Checkout;
 
@@ -1281,6 +1402,7 @@ mod tests {
                         locks: &crate::authority::MemLocks::default(),
                         lead: None,
                         sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+                        lfs: &crate::lfs_lock::GitLfs,
                     };
                     task_request(
                         &self.paths(),
@@ -1723,6 +1845,335 @@ mod tests {
             why: "bubblewrap isn't installed".into(),
             fix: "install bubblewrap".into(),
         })
+    }
+
+    /// A herd `prs` on a repo with an origin, whose `.gitattributes` marks
+    /// `*.psd` lockable, holding `art/a.psd` and `art/b.psd`. Template `pr`
+    /// branches to `feat/{number}` and reads each task's card from
+    /// `card-<number>` in the main checkout.
+    struct Locking {
+        setup: Setup,
+        _root: tempfile::TempDir,
+        repo: PathBuf,
+        home: tempfile::TempDir,
+    }
+
+    impl Locking {
+        fn new(tasks: &str) -> Locking {
+            let setup = Setup::new("cat tasks", 5);
+            let root = tempfile::tempdir().unwrap();
+            let repo = crate::worktree::testing::repo_with_origin(root.path());
+            fs::create_dir_all(repo.join("art")).unwrap();
+            fs::write(repo.join(".gitattributes"), "*.psd lockable\n").unwrap();
+            fs::write(repo.join("art/a.psd"), "a").unwrap();
+            fs::write(repo.join("art/b.psd"), "b").unwrap();
+            fs::write(repo.join("readme.txt"), "r").unwrap();
+            let git = crate::worktree::testing::git_in;
+            git(&repo, &["add", "."]);
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "art",
+                ],
+            );
+            git(&repo, &["push", "--quiet", "origin", "main"]);
+            fs::write(repo.join("tasks"), tasks).unwrap();
+            let file = setup.config.path().join("herds/prs.toml");
+            let herd = fs::read_to_string(&file).unwrap().replace(
+                &format!("repo = {:?}\n", setup.repo.path().display().to_string()),
+                &format!("repo = {repo:?}\n"),
+            );
+            let herd = herd.replace(
+                "[queue]",
+                "branch = \"feat/{number}\"\nlocks = \"cat card-{number}\"\n[queue]",
+            );
+            fs::write(file, herd).unwrap();
+            Locking {
+                setup,
+                _root: root,
+                repo,
+                home: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn card(&self, number: &str, text: &str) {
+            fs::write(self.repo.join(format!("card-{number}")), text).unwrap();
+        }
+
+        fn paths(&self) -> Paths {
+            Paths {
+                home: self.home.path().to_path_buf(),
+                ..self.setup.paths()
+            }
+        }
+
+        fn feed(&self, herdr: &FakeHerdr, ledger: &mut MemLedger, lfs: &FakeUser) -> Fed {
+            let req = FeedRequest {
+                lfs,
+                ..self.setup.request(false, None)
+            };
+            feed(herdr, ledger, &self.paths(), &req, Some("w1")).unwrap()
+        }
+
+        fn recorded(&self, lfs: &FakeUser) -> Vec<(String, String)> {
+            crate::lfs_lock::LockLedger::of(&self.paths().state, lfs)
+                .unwrap()
+                .held()
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.path.clone(), h.holder()))
+                .collect()
+        }
+    }
+
+    fn server_holders(server: &FakeLfs) -> Vec<(String, String)> {
+        server
+            .locks()
+            .into_iter()
+            .map(|l| (l.path, l.owner))
+            .collect()
+    }
+
+    #[test]
+    fn a_cards_locks_are_taken_and_recorded_before_its_member_starts() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "## Goal\nedit art\n\nlocks: art/*.psd\n");
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "locked for zpr-1: art/a.psd, art/b.psd",
+                "added zpr-1",
+                "prs: 0 retired, 1 added, 0 skipped, 0 errors"
+            ],
+            "{:?}",
+            fed.lines
+        );
+        assert_eq!(
+            server_holders(&server),
+            [
+                ("art/a.psd".into(), "me".into()),
+                ("art/b.psd".into(), "me".into())
+            ]
+        );
+        assert_eq!(
+            locking.recorded(&me),
+            [
+                ("art/a.psd".into(), "prs/zpr-1".into()),
+                ("art/b.psd".into(), "prs/zpr-1".into())
+            ]
+        );
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn a_card_refused_a_lock_spawns_nothing_and_releases_what_it_took() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd, art/b.psd\n");
+        let server = FakeLfs::new("o");
+        server.as_user("them").lock("art/b.psd").unwrap();
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "skipped: zpr-1 waits on a lock: art/b.psd is held by them since \
+                 2026-12-17T10:00:01Z",
+                "prs: 0 retired, 0 added, 1 skipped, 0 errors"
+            ]
+        );
+        assert_eq!(
+            server_holders(&server),
+            [("art/b.psd".into(), "them".into())]
+        );
+        assert_eq!(locking.recorded(&me), []);
+        assert!(herdr.tabs().is_empty());
+        assert!(ledger.0.is_empty());
+    }
+
+    #[test]
+    fn a_second_card_on_a_file_the_first_member_holds_waits() {
+        let locking = Locking::new("1\n2\n");
+        locking.card("1", "locks: art/a.psd\n");
+        locking.card("2", "locks: art/a.psd\n");
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert!(
+            fed.lines[2].starts_with(
+                "skipped: zpr-2 waits on a lock: art/a.psd is held by prs/zpr-1 since "
+            ),
+            "{:?}",
+            fed.lines
+        );
+        assert_eq!(fed.lines[1], "added zpr-1");
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn a_malformed_locks_line_is_warned_about_and_its_card_skipped() {
+        let locking = Locking::new("1\n2\n");
+        locking.card("1", "Locks: art/a.psd\n");
+        locking.card("2", "locks: art/*.umap\n");
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "warning: 1: malformed locks line: Locks: art/a.psd; skipped",
+                "warning: 2: art/*.umap names no path .gitattributes marks lockable; skipped",
+                "prs: 0 retired, 0 added, 2 skipped, 0 errors"
+            ]
+        );
+        assert_eq!(server.calls(), Vec::<String>::new());
+        assert!(herdr.tabs().is_empty());
+    }
+
+    #[test]
+    fn a_card_without_a_locks_line_spawns_as_before_and_asks_no_lock_server() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "## Goal\nno binary files\n");
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "added zpr-1",
+                "prs: 0 retired, 1 added, 0 skipped, 0 errors"
+            ]
+        );
+        assert_eq!(server.calls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_dry_run_names_the_locks_a_card_would_take_and_takes_none() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/b.psd, art/a.psd\n");
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let req = FeedRequest {
+            lfs: &me,
+            ..locking.setup.request(true, None)
+        };
+
+        let fed = feed(
+            &herdr(),
+            &mut MemLedger::default(),
+            &locking.paths(),
+            &req,
+            Some("w1"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fed.lines[0],
+            "would add zpr-1 (template pr), locking art/a.psd, art/b.psd"
+        );
+        assert_eq!(server.calls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_member_that_doesnt_start_has_its_cards_locks_released() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd\n");
+        let file = locking.setup.config.path().join("herds/prs.toml");
+        let herd = fs::read_to_string(&file)
+            .unwrap()
+            .replace("[queue]", "[worker]\nsandbox = \"require\"\n[queue]");
+        fs::write(file, herd).unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let req = FeedRequest {
+            lfs: &me,
+            sandbox: sandbox_unavailable,
+            ..locking.setup.request(false, None)
+        };
+
+        let fed = feed(
+            &herdr(),
+            &mut MemLedger::default(),
+            &locking.paths(),
+            &req,
+            Some("w1"),
+        )
+        .unwrap();
+
+        assert!(
+            fed.lines[1].starts_with("not started: 1: "),
+            "{:?}",
+            fed.lines
+        );
+        assert_eq!(server.locks(), []);
+        assert_eq!(locking.recorded(&me), []);
+    }
+
+    #[test]
+    fn the_clone_catches_up_with_what_reached_the_default_branch_while_locking() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd\n");
+        let server = FakeLfs::new("o");
+        let pusher = locking.repo.clone();
+        server.on_lock(move || {
+            let git = crate::worktree::testing::git_in;
+            fs::write(pusher.join("art/a.psd"), "edited before the lock").unwrap();
+            git(
+                &pusher,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "--quiet",
+                    "-am",
+                    "late",
+                ],
+            );
+            git(&pusher, &["push", "--quiet", "origin", "main"]);
+        });
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert_eq!(fed.lines[1], "added zpr-1", "{:?}", fed.lines);
+        let worktree = ledger.0["zpr-1"].worktree.clone().unwrap();
+        assert_eq!(
+            fs::read_to_string(worktree.join("art/a.psd")).unwrap(),
+            "edited before the lock"
+        );
     }
 
     #[test]
@@ -2706,6 +3157,7 @@ mod tests {
             locks: &crate::authority::MemLocks::default(),
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            lfs: &crate::lfs_lock::GitLfs,
         };
         let herdr = herdr();
         let mut ledger = MemLedger::default();
@@ -2839,6 +3291,7 @@ mod tests {
             lead: None,
             own_lineage: vec![],
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            lfs: &crate::lfs_lock::GitLfs,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -2912,6 +3365,7 @@ mod tests {
             locks: &crate::authority::MemLocks::default(),
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            lfs: &crate::lfs_lock::GitLfs,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -3060,6 +3514,7 @@ mod tests {
             locks: &crate::authority::MemLocks::default(),
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            lfs: &crate::lfs_lock::GitLfs,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -3901,6 +4356,7 @@ mod tests {
             lead: None,
             own_lineage: vec![],
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            lfs: &crate::lfs_lock::GitLfs,
         }
     }
 
@@ -4987,6 +5443,7 @@ mod clone_tests {
             locks: &crate::authority::MemLocks::default(),
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            lfs: &crate::lfs_lock::GitLfs,
         };
         let paths = Paths::under(config.path());
         let herdr = FakeHerdr::new(&[("w1", "loopherd")]);

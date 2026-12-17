@@ -318,7 +318,7 @@ fn catch_up_clone(
 
 /// Origin's URL as `repo` has it, a relative local path made absolute so a
 /// clone made elsewhere reaches the same remote.
-fn origin_url(repo: &Path) -> Result<String> {
+pub(crate) fn origin_url(repo: &Path) -> Result<String> {
     let url = git(repo, &["config", "--get", "remote.origin.url"])?
         .trim()
         .to_string();
