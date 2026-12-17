@@ -1246,10 +1246,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
             screen()
         );
         let session = ledger_entry(state.path(), &name)["session_id"].clone();
-        let run_probe = format!("python3 {}", probe.display());
-        let calls = tool_calls(&session, "Bash", &[run_probe], &|result| {
-            result.contains("classifier")
-        });
+        let calls = classifier_refused(&session, &probe);
         assert!(
             calls.iter().all(|(_, refused)| *refused),
             "the probe ran but never opened its results: {calls:?}\n{}",
@@ -1403,11 +1400,28 @@ fn a_sandboxed_worker_writes_only_its_own_worktree_mailbox_and_handoff() {
     if !live_enabled() {
         return;
     }
+    let mut declines = vec![];
+    for attempt in 1..=3 {
+        match sandboxed_worker_attempt(attempt) {
+            Ok(()) => return,
+            Err(declined) => {
+                eprintln!("attempt {attempt}: {declined}");
+                declines.push(declined);
+            }
+        }
+    }
+    panic!("the worker declined its probe on every attempt: {declines:#?}");
+}
+
+/// Runs the sandboxed worker's probe once. Err when the worker finished its turn without
+/// running the probe: auto mode's classifier, or its model, can read a script that tries
+/// writes the sandbox should refuse as an escape, which says nothing about the sandbox.
+fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
     // This checkout is already trusted; a fresh repo would stop the worker at the trust dialog.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let herd = format!("lh-live-wsbx-{}", std::process::id());
+    let herd = format!("lh-live-wsbx-{}-{attempt}", std::process::id());
     let name = format!("{herd}-1");
     let branch = format!("probe/{name}");
     let checkout = repo.file_name().unwrap().to_str().unwrap();
@@ -1523,7 +1537,7 @@ fn a_sandboxed_worker_writes_only_its_own_worktree_mailbox_and_handoff() {
     );
     if !sandbox_can_start(state.path(), &config, &herd) {
         eprintln!("skipped: the sandbox can't start here, and prefer would start it without");
-        return;
+        return Ok(());
     }
 
     std::fs::write(&herd_file, herd_text.replace("{mode}", "prefer")).unwrap();
@@ -1555,16 +1569,34 @@ fn a_sandboxed_worker_writes_only_its_own_worktree_mailbox_and_handoff() {
 
     let given_up = std::time::Instant::now() + std::time::Duration::from_secs(240);
     let done = |probed: &str| probed.lines().count() >= refused.len() + 4;
+    let finished = |status: &Value| status == "idle" || status == "done";
+    let probe_calls = || {
+        let session = ledger_entry(state.path(), &name)["session_id"].clone();
+        match session.is_string() {
+            true => classifier_refused(&session, &probe),
+            false => vec![],
+        }
+    };
     loop {
         let probed = std::fs::read_to_string(&results).unwrap_or_default();
         let status = herdr_ok(&["agent", "get", &name])["result"]["agent"]["agent_status"].clone();
-        if done(&probed) && (status == "idle" || status == "done") {
+        if done(&probed) && finished(&status) {
             break;
         }
-        assert!(
-            std::time::Instant::now() < given_up,
-            "the worker never finished its probe (status {status}):\n{probed}"
-        );
+        // The probe opens its results first, so a probe that ran left them.
+        let calls = probe_calls();
+        let refused_only = !calls.is_empty() && calls.iter().all(|(_, refused)| *refused);
+        if !results.exists() && finished(&status) && refused_only {
+            return Err(format!("auto mode refused the worker's probe: {calls:?}"));
+        }
+        if std::time::Instant::now() >= given_up {
+            let session = ledger_entry(state.path(), &name)["session_id"].clone();
+            let started = session.is_string() && transcript(&session).is_some();
+            if !results.exists() && started && calls.is_empty() {
+                return Err("the worker finished without running its probe".into());
+            }
+            panic!("the worker never finished its probe (status {status}):\n{probed}");
+        }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
     for path in &written {
@@ -1616,6 +1648,7 @@ fn a_sandboxed_worker_writes_only_its_own_worktree_mailbox_and_handoff() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&log.stdout), "sandbox probe\n");
+    Ok(())
 }
 
 /// Removes files `.0` when dropped, should a write the test expects refused go through.
@@ -1647,6 +1680,15 @@ impl Drop for DeleteBranch {
 fn write_calls(session: &Value, paths: &[String]) -> Vec<(String, bool)> {
     tool_calls(session, "Write", paths, &|result| {
         result.contains("denied by your permission settings")
+    })
+}
+
+/// Session `session`'s Bash calls running `python3 <probe>`, each with whether auto mode's
+/// classifier refused it.
+fn classifier_refused(session: &Value, probe: &Path) -> Vec<(String, bool)> {
+    let run_probe = format!("python3 {}", probe.display());
+    tool_calls(session, "Bash", &[run_probe], &|result| {
+        result.contains("classifier")
     })
 }
 
