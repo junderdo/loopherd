@@ -94,6 +94,17 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
   A lead handles its own workers' stalls; you get a lead's own (only when
   its watch isn't running) and those of unled herds' members.
 
+- **Waiting on a lock** (D299, D314): a watch's `<member> waiting-lock
+  <path> held by <holder> since <time>` means a card was refused a Git LFS
+  lock before it started, or a member's `loopherd lock` was refused and it
+  ended its turn. It prints once per wait and sends a `lock_wait`
+  notification. Tell the human, naming the holder: they ask the holder to
+  unlock it, let it wait, or unlock it with `--force` themselves. Never run
+  `--force` on your own. The round polls the path and resumes the wait
+  when it frees, so a waiting member never prints `stalled`. Past the
+  herd's `lock_wait_timeout` (default 24h) the wait comes back as a
+  `question` for the human.
+
 - **Triage** (the skill's Triage, D60, D116): the herd file's `[queue] backlog`
   (see [examples/loopherd-cards-routed.toml](../examples/loopherd-cards-routed.toml))
   lists the unready cards. A herd with that file's `[template.groom]` gets

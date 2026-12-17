@@ -611,6 +611,25 @@ pub fn release(server: &dyn LockServer, state: &Path, locks: &[Held]) -> Result<
     Ok(release_in(server, &ledger, &mut held, locks))
 }
 
+/// Who holds `path` and since when: `<herd>/<member>` from the ledger, else
+/// the server's owner. `None` once it is free.
+pub fn holder(
+    server: &dyn LockServer,
+    state: &Path,
+    path: &str,
+) -> Result<Option<(String, String)>> {
+    let ledger = LockLedger::of(state, server)?;
+    let recorded = {
+        let _turn = ledger.turn()?;
+        ledger.read()?
+    };
+    if let Some(held) = recorded.into_iter().find(|h| h.path == path) {
+        return Ok(Some((held.holder(), held.taken)));
+    }
+    let listed = server.list(path)?.into_iter().next();
+    Ok(listed.map(|lock| (lock.owner, lock.locked_at)))
+}
+
 /// What a herd's card wants locked, ready to take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Wanted {
@@ -632,8 +651,8 @@ pub fn wanted_in(card: &str, repo: &Path) -> Result<Wanted> {
 }
 
 /// Takes the lockable paths `entry` names in `repo` for `taker`, a member
-/// already running, as [`take_all`] does, and returns them. Fails at once,
-/// naming the holder, when one is held elsewhere.
+/// already running, as [`take_all`] does, and returns them; or, at once,
+/// the refusal of one held elsewhere.
 pub fn lock_more(
     server: &dyn LockServer,
     state: &Path,
@@ -641,22 +660,16 @@ pub fn lock_more(
     entry: &str,
     taker: Taker,
     now: SystemTime,
-) -> Result<Vec<String>> {
+) -> Result<Result<Vec<String>, Refusal>> {
     let entries = wanted(&format!("{LINE} {entry}")).map_err(|_| {
         anyhow!("{entry} isn't a path in the repo: give it relative to the repo root")
     })?;
     let lockable = lockable_paths(repo).context("lockable paths")?;
     let paths = expand(&entries, &lockable)?;
-    match take_all(server, state, &paths, taker, now)? {
+    Ok(match take_all(server, state, &paths, taker, now)? {
         Taking::Taken(_) => Ok(paths),
-        Taking::Refused(refusal) => {
-            let kept = match refusal.kept.is_empty() {
-                true => String::new(),
-                false => format!("; kept {}", refusal.kept.join("; ")),
-            };
-            bail!("{refusal}{kept}")
-        }
-    }
+        Taking::Refused(refusal) => Err(refusal),
+    })
 }
 
 #[cfg(test)]
@@ -784,6 +797,30 @@ pub mod fake {
         }
     }
 
+    /// A git repo holding `files`, committed on `main`.
+    pub fn committed_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        for (path, text) in files {
+            let file = repo.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "files"]);
+        repo
+    }
+
     impl LockServers for FakeUser {
         fn at(&self, _: &Path) -> Box<dyn LockServer> {
             Box::new(self.clone())
@@ -793,7 +830,7 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
-    use super::fake::FakeLfs;
+    use super::fake::{FakeLfs, committed_repo};
     use super::*;
 
     const NOW: Duration = Duration::from_secs(1_797_000_000);
@@ -911,29 +948,6 @@ mod tests {
             "notes.txt names no path .gitattributes marks lockable"
         );
         assert!(expand(&strings(&["*.umap"]), &lockable).is_err());
-    }
-
-    fn committed_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
-        let repo = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo.path())
-                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-        };
-        git(&["init", "--quiet", "-b", "main"]);
-        for (path, text) in files {
-            let file = repo.path().join(path);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, text).unwrap();
-        }
-        git(&["add", "."]);
-        git(&["commit", "--quiet", "-m", "files"]);
-        repo
     }
 
     #[test]
@@ -1240,7 +1254,7 @@ mod tests {
             now(),
         );
 
-        assert_eq!(more.unwrap(), strings(&["b.psd"]));
+        assert_eq!(more.unwrap().unwrap(), strings(&["b.psd"]));
         let recorded: Vec<(String, String)> = ledger(state.path(), &me)
             .into_iter()
             .map(|h| (h.path.clone(), h.holder()))
@@ -1262,7 +1276,7 @@ mod tests {
         let me = server.as_user("me");
         take(&me, state.path(), &["a.psd"], "art", "lh-1");
 
-        let err = lock_more(
+        let refusal = lock_more(
             &me,
             state.path(),
             repo.path(),
@@ -1270,12 +1284,14 @@ mod tests {
             taker("h", "lh-2"),
             now(),
         )
+        .unwrap()
         .unwrap_err();
 
         assert!(
-            err.to_string()
+            refusal
+                .to_string()
                 .starts_with("a.psd is held by art/lh-1 since "),
-            "{err:#}"
+            "{refusal}"
         );
         assert_eq!(server.locks().len(), 1);
     }

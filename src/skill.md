@@ -209,6 +209,9 @@ it by label (D280):
    An optional top-level `stalled_after = <minutes>`, default 30 and at
    least 1, is how long a member may sit idle on a paused stop before a
    watch says it `stalled` (D152).
+   An optional top-level `lock_wait_timeout = <hours>`, default 24 and at
+   least 1, is how long a card or member may wait on a Git LFS lock before
+   the watch puts the wait to the human as a question (D299, D314).
    `loopherd herds` lists herd files, their templates and `after_merge`. Hand-spawn only for
    work outside the queue, with `loopherd add <herd> <template> <params…>`.
    A lead always uses `add`: `loopherd spawn … --prompt-file` records no
@@ -280,6 +283,7 @@ it by label (D280):
    | `<herd> out of work` | The herd isn't paused, claimable is 0, its `backlog` lists nothing unready (or it has none), and no worker is open. A lead's watch prints it for its herd; the shepherd's, every 60s, for each unled herd with a herd file it reads. Once per streak: it prints again only after claimable or unready rises above 0 or a worker opens, even one that opened and retired while no watch ran. The shepherd's doesn't repeat what a retired lead's watch already said. A paused herd prints none and keeps its streak. A lead reports it (see Lead); the shepherd tells the human, who pauses the herd or files and approves work. |
    | `<member> interrupted` | A lead's watch, and the shepherd's for an unled herd (D275): the feed running the worker's `after_merge` died before noting it. Feed, which notes it, then read the note. |
    | `<member> stalled  paused 47m: 1 shell` | In its 60s round, a lead's watch for its workers, and the shepherd's for leads and members of unled herds: the member's last stop was paused (a lead's own running watch doesn't count) (with what it left in flight), nothing came from it since, and herdr has shown it idle for its herd's `stalled_after` (default 30m). Once per streak: a new stop, report, or herdr showing it busy ends the streak, and a later stall prints again. `status` shows it as `stalled <n>m`. Read its pane (`loopherd read <member>`); if the shell or task it waits on is hung, `loopherd tell` it to drop that and carry on (D152). |
+   | `<member> waiting-lock <path> held by <holder> since <time>  ask the holder to unlock it, wait, or confirm a --force unlock` | In its 60s round, a lead's watch for its herd, and the shepherd's for an unled herd: a card was refused a lock before it started (`<member>` is the member it would start; it holds no slot and isn't claimable), or a member's `loopherd lock` was refused mid-work and it ended its turn waiting. `<holder>` is `<herd>/<member>` from this host's lock ledger, else the LFS server's owner name. Once per wait, sent as a `lock_wait` notification. The round polls the path, 30s after the wait starts then backing off to every 10 minutes; once it frees, a card is claimable again and a member is told to run `loopherd lock` again. A waiting member never prints `stalled`. Tell the human (a lead reports it): they ask the holder, let it wait, or unlock it with `--force` themselves; never run `--force` yourself. Past the herd's `lock_wait_timeout` (default 24h) it prints once more as `<member> question  waited <n>h on a lock: …`, a question for the human (D299, D314). |
    | `<member> blocked  permission: Bash rm …` | A dialog only the human answers: tell them, with the reason when the line has one (the tool and what it would run, redacted). loopherd never answers it. `view`'s detail shows the reason, or the pane's last lines when there is none. |
    | `<member> gone` | Its pane exited or closed, its tab or workspace closed with it inside, or it had no agent for two polls in a row after this watch saw it live. A `gone` recorded when a tab or workspace closed, and then retracted because the member's pane had moved out of it, prints nothing; `reports --all` shows it followed by `moved`. |
    | `<lead> no start after handoff` | Your watch only: the lead's last `handoff` has no `start` three minutes on. Restart it (see Handoffs), unless its herd is paused. Once per handoff. |
@@ -704,7 +708,7 @@ the lead's, and a mark per event keeps it to one send:
 ```toml
 [notify]
 enabled = true                    # default false: nothing is sent
-kinds = ["question", "blocked", "merge_alert", "self_restart", "no_broker"]   # the default
+kinds = ["question", "blocked", "merge_alert", "self_restart", "no_broker", "lock_wait"]   # the default
 herdr = true                      # herdr's toast on the watched socket; default true
 command = "notify-send {herd}/{member} {text}"
 pane_label = true                 # label the relaying pane in herdr; default false
@@ -715,7 +719,7 @@ of arguments for spaces), each placeholder (`{herd}`, `{member}`, `{kind}`,
 `{text}`) filled within its own argument, never through a shell. `{text}`
 is the question's first non-blank line, cut to 200 characters with token-like words
 and URL passwords `[redacted]` (best-effort: a secret in an unknown shape
-gets through), `blocked` (`blocked: <reason>` when the permission hook noted one), `no broker`, or a merge alert's PR. Each send runs detached
+gets through), `blocked` (`blocked: <reason>` when the permission hook noted one), `no broker`, a merge alert's PR, or a `lock_wait`'s `waiting-lock <path> held by <holder> since <time>`. Each send runs detached
 within 30s; a failing one leaves a `note` in the member's mailbox, once until it next succeeds.
 `loopherd herds` reports a broken table, which sends nothing, and warns of
 an enabled one with `herdr = false`, no `command` and no `pane_label`.
@@ -723,6 +727,10 @@ Notifying doesn't replace relaying: still tell the human in your pane. Not
 sent: a question you read with `loopherd reports` before a watch saw it, and
 a member already blocked when every watch started. A lead relaying a worker's
 question as its own sends a second notification.
+
+A `lock_wait` is sent once per wait on a Git LFS lock, beside the watch's
+`waiting-lock` line; past the herd's `lock_wait_timeout` the wait is sent
+again as a `question`.
 
 A `no_broker` is sent once per outage of a lead's broker, by whichever
 watch sees it first: the lead's own, or yours, which prints `<lead> no
