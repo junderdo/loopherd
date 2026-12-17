@@ -2579,7 +2579,7 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
         ));
     }
     steps.push(
-        "Tailor the herd to the repo per \"Setting up a project\" in `loopherd --skill`.".into(),
+        "Tailor the herd to the repo per \"Setting up a project\" in `loopherd --skill --section shepherd`.".into(),
     );
     if !herd.docs.is_empty() {
         let paths: Vec<String> = herd.docs.iter().map(|doc| doc.path.to_string()).collect();

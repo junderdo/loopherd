@@ -393,7 +393,7 @@ fn resume_from_moved_handoff(
         .warning
         .map_or(String::new(), |w| format!(" loopherd warning: {w}"));
     let prompt = format!(
-        "You are the loopherd shepherd, resuming after your handoff. Run `loopherd --skill`, \
+        "You are the loopherd shepherd, resuming after your handoff. Run `loopherd --skill --section shepherd`, \
          read your handoff at {} (written {}), run `loopherd status` and \
          `loopherd reports --all --tail 40` (for a fuller history, `--since <time>` or plain \
          `--all`), re-arm your watch, read the shepherd runbook of the repo you run in and of \
@@ -557,7 +557,7 @@ mod tests {
         assert!(told.contains(&format!("read your handoff at {}", prev.display())));
         assert!(told.contains("(written 2026-11-18T10:05:00Z)"));
         for step in [
-            "`loopherd --skill`",
+            "`loopherd --skill --section shepherd`",
             "`loopherd status`",
             "`loopherd reports --all --tail 40`",
             "re-arm your watch",
