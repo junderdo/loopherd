@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::client::{Pairing, Refusal, exchange};
-use super::trust::{Trust, token_sha256};
+use super::trust::{PeopleRefused, PersonView, Role, Trust, token_sha256};
 use super::{Config, Identity, JournaledLog, RemoteLog, Running, join, start};
 use crate::herd_log::{
     Appended, Event, Fold, HerdLog, InProcessLog, LogError, Snapshot, bodies, herd_log_conformance,
@@ -286,7 +286,10 @@ fn pair(running: &Running, code: &str, device: &str) -> Result<String, Refusal> 
 fn a_pairing_code_trades_for_a_token_that_reads_the_log_and_only_its_hash_is_kept() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
     let token = pair(&running, &code.to_lowercase(), "phone").unwrap();
     assert!(client(&running, &token).herds().is_ok());
     let devices = std::fs::read_to_string(dir.path().join("authority/devices.json")).unwrap();
@@ -305,7 +308,10 @@ fn refused_with(outcome: Result<String, Refusal>) -> String {
 fn a_wrong_code_is_refused_and_leaves_the_right_one_good() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
     let wrong = match code.starts_with('0') {
         true => format!("1{}", &code[1..]),
         false => format!("0{}", &code[1..]),
@@ -325,7 +331,10 @@ fn a_wrong_code_is_refused_and_leaves_the_right_one_good() {
 fn a_used_code_is_refused() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
     pair(&running, &code, "phone").unwrap();
     assert_eq!(
         refused_with(pair(&running, &code, "tablet")),
@@ -338,7 +347,7 @@ fn an_expired_code_is_refused() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
     let ten_minutes_ago = SystemTime::now() - Duration::from_secs(10 * 60);
-    let code = trust(dir.path()).issue(ten_minutes_ago).unwrap();
+    let code = trust(dir.path()).issue(ten_minutes_ago, None).unwrap().code;
     assert_eq!(
         refused_with(pair(&running, &code, "phone")),
         "bad_pairing_code"
@@ -349,7 +358,10 @@ fn an_expired_code_is_refused() {
 fn a_device_name_in_use_is_refused_and_the_code_stays_good_for_another() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
     assert_eq!(
         refused_with(pair(&running, &code, "laptop")),
         "device_exists"
@@ -361,7 +373,10 @@ fn a_device_name_in_use_is_refused_and_the_code_stays_good_for_another() {
 fn a_device_name_outside_the_rules_is_refused() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
     assert_eq!(refused_with(pair(&running, &code, "")), "bad_device_name");
     assert_eq!(
         refused_with(pair(&running, &code, "my laptop")),
@@ -459,7 +474,10 @@ fn join_shows_and_pins_the_certificate_and_keeps_the_token_owner_only() {
     let dir = TempDir::new().unwrap();
     let laptop = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
     let (joined, said) = joining(&running, laptop.path(), &[], &format!("{code}\n"));
     joined.unwrap();
     let pin = super::hex(&running.fingerprint());
@@ -497,7 +515,7 @@ fn join_with_a_wrong_code_writes_nothing() {
     let dir = TempDir::new().unwrap();
     let laptop = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    trust(dir.path()).issue(SystemTime::now()).unwrap();
+    trust(dir.path()).issue(SystemTime::now(), None).unwrap();
     let (joined, _) = joining(&running, laptop.path(), &[], "0000-0000-0000-0000\n");
     let refusal = format!("{:#}", joined.unwrap_err());
     assert!(refusal.contains("bad_pairing_code"), "{refusal}");
@@ -516,7 +534,10 @@ fn joining_another_authority_says_which_it_replaces() {
         format!("authority = \"{old}\"\n"),
     )
     .unwrap();
-    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
     let (joined, said) = joining(&running, laptop.path(), &[], &format!("{code}\n"));
     joined.unwrap();
     assert!(said.contains(&format!("joined to {old}")), "{said}");
@@ -527,7 +548,10 @@ fn a_code_typed_after_the_servers_request_timeout_still_pairs() {
     let dir = TempDir::new().unwrap();
     let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(bodies));
     let running = serve_with_head_timeout(dir.path(), log, TOKEN, Duration::from_millis(200));
-    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
     let pairing = Pairing::connect(running.addrs()[0]).unwrap();
     std::thread::sleep(Duration::from_millis(600));
     let token = pairing.pair(&code, "phone").unwrap();
@@ -555,4 +579,332 @@ fn an_open_socket_closes_when_the_devices_file_cannot_be_read() {
     };
     assert_eq!(close.map(|frame| u16::from(frame.code)), Some(1011));
     assert!(broke.elapsed() < Duration::from_secs(2));
+}
+
+fn devices_json(dir: &Path) -> Value {
+    let text = std::fs::read_to_string(dir.join("authority/devices.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn pairing_for_a_named_person_creates_them_and_their_device_carries_their_id() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let issued = trust(dir.path())
+        .issue(SystemTime::now(), Some("alice"))
+        .unwrap();
+    assert_eq!(issued.person.name, "alice");
+    assert_eq!(issued.person.role, Role::Operator);
+    pair(&running, &issued.code, "phone").unwrap();
+    let again = trust(dir.path())
+        .issue(SystemTime::now(), Some("alice"))
+        .unwrap();
+    assert_eq!(again.person.id, issued.person.id);
+    pair(&running, &again.code, "tablet").unwrap();
+
+    let stored = devices_json(dir.path());
+    let carried: Vec<&Value> = stored["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["name"] == "phone" || d["name"] == "tablet")
+        .map(|d| &d["person"])
+        .collect();
+    assert_eq!(
+        carried,
+        [&json!(issued.person.id), &json!(issued.person.id)]
+    );
+}
+
+#[test]
+fn pairing_with_no_person_picks_the_owner_person() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let trust = trust(dir.path());
+    let owner = trust.issue(SystemTime::now(), None).unwrap();
+    assert_eq!(owner.person.role, Role::Owner);
+    pair(&running, &owner.code, "phone").unwrap();
+    trust.issue(SystemTime::now(), Some("bob")).unwrap();
+    let again = trust.issue(SystemTime::now(), None).unwrap();
+    assert_eq!(again.person.id, owner.person.id);
+}
+
+#[test]
+fn a_person_name_outside_the_rules_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let refused = trust(dir.path()).issue(SystemTime::now(), Some("al ice"));
+    assert!(refused.is_err());
+}
+
+#[test]
+fn serving_moves_devices_without_a_person_to_one_owner_person_once() {
+    let dir = TempDir::new().unwrap();
+    write_devices(
+        dir.path(),
+        &[("laptop", TOKEN), ("phone", "tok-phone-0123456789")],
+    );
+    drop(start_on(dir.path()));
+    let first = devices_json(dir.path());
+    let people = first["people"].as_array().unwrap();
+    assert_eq!(people.len(), 1, "{first}");
+    assert_eq!(people[0]["name"], super::trust::default_person_name());
+    assert_eq!(people[0]["role"], "owner");
+    let owner = &people[0]["id"];
+    let carried: Vec<&Value> = first["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| &d["person"])
+        .collect();
+    assert_eq!(carried, [owner, owner]);
+
+    drop(start_on(dir.path()));
+    assert_eq!(devices_json(dir.path()), first);
+}
+
+fn start_on(dir: &Path) -> Running {
+    start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: dir.join("authority"),
+        log: Arc::new(InProcessLog::new(bodies)),
+        head_timeout: super::HEAD_TIMEOUT,
+    })
+    .unwrap()
+}
+
+fn paired(running: &Running, dir: &Path, person: Option<&str>, device: &str) -> String {
+    let issued = trust(dir).issue(SystemTime::now(), person).unwrap();
+    pair(running, &issued.code, device).unwrap()
+}
+
+fn person<'a>(people: &'a [PersonView], name: &str) -> &'a PersonView {
+    people
+        .iter()
+        .find(|p| p.person.name == name)
+        .unwrap_or_else(|| panic!("no {name}"))
+}
+
+#[test]
+fn a_revoked_device_stays_on_record_and_its_name_can_pair_again() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let old = paired(&running, dir.path(), Some("alice"), "phone");
+    assert!(trust(dir.path()).revoke("phone").unwrap());
+    assert!(!trust(dir.path()).revoke("phone").unwrap());
+    let stored = devices_json(dir.path());
+    let phone = stored["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "phone")
+        .unwrap();
+    assert!(
+        phone["revoked_at"].as_str().unwrap().starts_with("20"),
+        "{phone}"
+    );
+    assert!(trust(dir.path()).authorize(&old).unwrap().is_none());
+    assert!(
+        trust(dir.path())
+            .devices()
+            .unwrap()
+            .iter()
+            .all(|d| d.name != "phone")
+    );
+    let new = paired(&running, dir.path(), Some("alice"), "phone");
+    assert!(trust(dir.path()).authorize(&new).unwrap().is_some());
+}
+
+#[test]
+fn people_lists_each_person_with_their_paired_devices() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    paired(&running, dir.path(), Some("alice"), "phone");
+    paired(&running, dir.path(), Some("alice"), "tablet");
+    trust(dir.path()).revoke("tablet").unwrap();
+    let people = trust(dir.path()).people().unwrap();
+    let alice = person(&people, "alice");
+    assert_eq!(alice.person.role, Role::Operator);
+    assert_eq!(alice.devices, ["phone"]);
+    let owner = person(&people, &super::trust::default_person_name());
+    assert_eq!(owner.person.role, Role::Owner);
+    assert_eq!(owner.devices, ["laptop"]);
+}
+
+#[test]
+fn people_set_changes_a_role_and_links_or_unlinks_a_github_login() {
+    let dir = TempDir::new().unwrap();
+    let trust = trust(dir.path());
+    trust.issue(SystemTime::now(), Some("alice")).unwrap();
+    let alice = trust
+        .set_person("alice", Some(Role::Owner), Some("alice-gh"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (alice.role, alice.github.as_deref()),
+        (Role::Owner, Some("alice-gh"))
+    );
+    let alice = trust.set_person("alice", None, Some("")).unwrap().unwrap();
+    assert_eq!((alice.role, alice.github), (Role::Owner, None));
+    assert_eq!(
+        trust.set_person("carol", Some(Role::Owner), None).unwrap(),
+        Err(PeopleRefused::NoSuchPerson("carol".into()))
+    );
+    assert_eq!(
+        trust
+            .set_person("alice", None, Some("not a login"))
+            .unwrap(),
+        Err(PeopleRefused::BadGithubLogin("not a login".into()))
+    );
+}
+
+#[test]
+fn the_last_owner_cannot_become_an_operator() {
+    let dir = TempDir::new().unwrap();
+    let trust = trust(dir.path());
+    let owner = trust.issue(SystemTime::now(), None).unwrap().person;
+    assert_eq!(
+        trust
+            .set_person(&owner.name, Some(Role::Operator), None)
+            .unwrap(),
+        Err(PeopleRefused::LastOwner(owner.name.clone()))
+    );
+    trust.issue(SystemTime::now(), Some("alice")).unwrap();
+    trust
+        .set_person("alice", Some(Role::Owner), None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        trust
+            .set_person(&owner.name, Some(Role::Operator), None)
+            .unwrap()
+            .is_ok()
+    );
+}
+
+#[test]
+fn removing_a_person_revokes_every_device_of_theirs_and_keeps_their_name() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let phone = paired(&running, dir.path(), Some("alice"), "phone");
+    let tablet = paired(&running, dir.path(), Some("alice"), "tablet");
+    let id = person(&trust(dir.path()).people().unwrap(), "alice")
+        .person
+        .id
+        .clone();
+    let revoked = trust(dir.path())
+        .remove_person("alice", &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(revoked, ["phone", "tablet"]);
+    for token in [&phone, &tablet] {
+        assert!(trust(dir.path()).authorize(token).unwrap().is_none());
+    }
+    let people = trust(dir.path()).people().unwrap();
+    let alice = person(&people, "alice");
+    assert_eq!(alice.person.id, id);
+    assert!(alice.person.removed_at.is_some());
+    assert!(alice.devices.is_empty());
+    assert_eq!(
+        trust(dir.path()).remove_person("alice", &[]).unwrap(),
+        Err(PeopleRefused::Removed("alice".into()))
+    );
+}
+
+#[test]
+fn pairing_a_new_device_brings_a_removed_person_back() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    paired(&running, dir.path(), Some("alice"), "phone");
+    trust(dir.path())
+        .remove_person("alice", &[])
+        .unwrap()
+        .unwrap();
+    paired(&running, dir.path(), Some("alice"), "phone");
+    let people = trust(dir.path()).people().unwrap();
+    let alice = person(&people, "alice");
+    assert_eq!(alice.person.removed_at, None);
+    assert_eq!(alice.devices, ["phone"]);
+}
+
+#[test]
+fn removing_the_last_owner_or_a_keeper_is_refused_naming_the_herds() {
+    let dir = TempDir::new().unwrap();
+    let trust = trust(dir.path());
+    let owner = trust.issue(SystemTime::now(), None).unwrap().person;
+    trust.issue(SystemTime::now(), Some("alice")).unwrap();
+    assert_eq!(
+        trust.remove_person(&owner.name, &[]).unwrap(),
+        Err(PeopleRefused::LastOwner(owner.name.clone()))
+    );
+    let keepers = [
+        ("alpha".to_string(), "alice".to_string()),
+        ("beta".to_string(), owner.name.clone()),
+        ("gamma".to_string(), "alice".to_string()),
+    ];
+    assert_eq!(
+        trust.remove_person("alice", &keepers).unwrap(),
+        Err(PeopleRefused::Keeper(
+            "alice".into(),
+            vec!["alpha".into(), "gamma".into()]
+        ))
+    );
+    let people = trust.people().unwrap();
+    assert_eq!(person(&people, "alice").person.removed_at, None);
+}
+
+fn request(verb: &str) -> Value {
+    json!({"kind": "request", "verb": verb})
+}
+
+#[test]
+fn a_request_whose_verb_the_persons_role_does_not_allow_is_refused_and_appends_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let operator = client(
+        &running,
+        &paired(&running, dir.path(), Some("alice"), "phone"),
+    );
+    let owner = client(&running, TOKEN);
+    for verb in ["tell", "feed", "pause", "resume", "mark_read"] {
+        let write_id = format!("op-{verb}");
+        assert!(
+            operator.append("alpha", &write_id, request(verb)).is_ok(),
+            "{verb}"
+        );
+    }
+    let refused = operator.append("alpha", "op-stub", request("stub_shape"));
+    assert!(
+        matches!(&refused, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
+        "{refused:?}"
+    );
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 5);
+    assert!(
+        owner
+            .append("alpha", "own-stub", request("stub_shape"))
+            .is_ok()
+    );
+    assert!(
+        operator
+            .append("alpha", "op-note", json!({"kind": "note"}))
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_request_sent_right_after_its_device_is_revoked_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let mut socket = client(&running, TOKEN).socket("alpha").unwrap();
+    assert!(trust(dir.path()).revoke("laptop").unwrap());
+    let write = json!({"type": "write", "write_id": "w1", "body": request("tell")});
+    let _ = socket.send(tungstenite::Message::text(write.to_string()));
+    let close = loop {
+        match socket.read() {
+            Ok(tungstenite::Message::Close(frame)) => break frame,
+            Ok(_) => continue,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    assert_eq!(close.map(|frame| u16::from(frame.code)), Some(4401));
+    assert!(log.read_after("alpha", 0).is_err());
 }

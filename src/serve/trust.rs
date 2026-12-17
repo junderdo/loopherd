@@ -1,10 +1,10 @@
-//! The authority's trust: the pending pairing code in `pairing.json` and the paired devices in `devices.json`, both under the config dir's `authority/`. Each file holds SHA-256 hashes, never a code or token, and is read on every request so a revoked device stops at once.
+//! The authority's trust: the pending pairing code in `pairing.json`, and the people and their paired devices in `devices.json`, both under the config dir's `authority/`. Each file holds SHA-256 hashes, never a code or token, and is read on every request so a revoked device stops at once.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
@@ -20,12 +20,41 @@ const MAX_DEVICE_NAME: usize = 64;
 
 pub struct Trust {
     dir: PathBuf,
+    owner_name: String,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 struct Store {
     #[serde(default)]
+    people: Vec<Person>,
+    #[serde(default)]
     devices: Vec<Device>,
+}
+
+/// Who a device belongs to (D278 item 1). The ID is the identity; the name is what humans type.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+    /// RFC 3339, UTC; a removed person still names history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_at: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Owner,
+    Operator,
+}
+
+/// A new pairing code and the person whose device it pairs.
+pub struct Issued {
+    pub code: String,
+    pub person: Person,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -35,6 +64,52 @@ pub struct Device {
     /// RFC 3339, UTC.
     #[serde(default)]
     pub paired_at: String,
+    /// The [`Person::id`] the device belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    /// RFC 3339, UTC; a revoked device's token is refused, and the entry stays as history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+}
+
+/// A person and the names of their devices still paired.
+#[derive(Debug)]
+pub struct PersonView {
+    pub person: Person,
+    pub devices: Vec<String>,
+}
+
+/// Why a change to people was refused; each names who it concerns.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PeopleRefused {
+    NoSuchPerson(String),
+    Removed(String),
+    LastOwner(String),
+    /// The person and the herds they keep.
+    Keeper(String, Vec<String>),
+    BadGithubLogin(String),
+}
+
+impl std::fmt::Display for PeopleRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            PeopleRefused::NoSuchPerson(name) => write!(f, "no person named {name}"),
+            PeopleRefused::Removed(name) => write!(f, "{name} is already removed"),
+            PeopleRefused::LastOwner(name) => write!(
+                f,
+                "{name} is the authority's last owner; make another person an owner first"
+            ),
+            PeopleRefused::Keeper(name, herds) => write!(
+                f,
+                "{name} keeps {}; give those herds another keeper first",
+                herds.join(", ")
+            ),
+            PeopleRefused::BadGithubLogin(login) => write!(
+                f,
+                "{login:?} is not a GitHub login: 1 to 39 letters, digits or -, not starting with -"
+            ),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -42,6 +117,9 @@ struct Pending {
     code_sha256: String,
     /// Seconds since the Unix epoch.
     expires_at: u64,
+    /// The [`Person::id`] the paired device will belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    person: Option<String>,
 }
 
 /// Why a pairing was refused, as `docs/protocol.md`'s error codes name it.
@@ -53,31 +131,59 @@ pub enum Refused {
 }
 
 impl Trust {
+    /// The trust kept in `dir`, whose owner person, when one must be made, is named from `$USER`.
     pub fn at(dir: PathBuf) -> Self {
-        Trust { dir }
+        Trust {
+            dir,
+            owner_name: default_person_name(),
+        }
     }
 
-    /// The name of the device `token` was issued to, if it is still paired.
-    pub fn authorize(&self, token: &str) -> Result<Option<String>> {
+    /// The role of the person whose paired device `token` was issued to; `None` once it is revoked.
+    /// A device from before people acts as an owner, as [`Trust::adopt`] will make it.
+    pub fn authorize(&self, token: &str) -> Result<Option<Role>> {
         let wanted = token_sha256(token);
-        Ok(self
-            .store()?
+        let store = self.store()?;
+        let Some(device) = store
             .devices
-            .into_iter()
-            .find(|device| device.token_sha256.eq_ignore_ascii_case(&wanted))
-            .map(|device| device.name))
+            .iter()
+            .filter(|d| d.is_paired())
+            .find(|d| d.token_sha256.eq_ignore_ascii_case(&wanted))
+        else {
+            return Ok(None);
+        };
+        let person = store
+            .people
+            .iter()
+            .find(|p| Some(&p.id) == device.person.as_ref());
+        Ok(Some(person.map_or(Role::Owner, |p| p.role)))
     }
 
-    /// Makes a new pairing code, good once until [`CODE_LIFETIME`] after `now`, replacing any pending one.
-    pub fn issue(&self, now: SystemTime) -> Result<String> {
+    /// Makes a new pairing code for `person`'s next device, good once until [`CODE_LIFETIME`] after `now`, replacing any pending one.
+    /// A name no one has yet becomes a new operator; `None` picks the owner person.
+    pub fn issue(&self, now: SystemTime, person: Option<&str>) -> Result<Issued> {
+        if let Some(name) = person {
+            ensure!(
+                is_device_name(name),
+                "a person's name is 1 to 64 letters, digits, -, _ or ., starting with a letter or digit"
+            );
+        }
         let _held = self.lock()?;
+        let mut store = self.store()?;
+        let person = match person {
+            Some(name) => store.named_or_new(name, Role::Operator),
+            None => store.owner_or_new(&self.owner_name),
+        }
+        .clone();
+        self.save(&store)?;
         let code = new_code();
         let pending = Pending {
             code_sha256: code_sha256(&canonical(&code).expect("a new code reads back")),
             expires_at: unix_seconds(now + CODE_LIFETIME),
+            person: Some(person.id.clone()),
         };
         write_private(&self.pairing_file(), &serde_json::to_string(&pending)?)?;
-        Ok(code)
+        Ok(Issued { code, person })
     }
 
     /// Trades the pending `code` for a new token paired as `device`; the code is spent only when it pairs.
@@ -103,36 +209,159 @@ impl Trust {
             return Ok(Err(Refused::BadCode));
         }
         let mut store = self.store()?;
-        if store.devices.iter().any(|d| d.name == device) {
+        if store
+            .devices
+            .iter()
+            .any(|d| d.is_paired() && d.name == device)
+        {
             return Ok(Err(Refused::DeviceExists));
+        }
+        let person = match pending.person {
+            Some(id) if store.people.iter().any(|p| p.id == id) => id,
+            _ => store.owner_or_new(&self.owner_name).id.clone(),
+        };
+        if let Some(back) = store.people.iter_mut().find(|p| p.id == person) {
+            back.removed_at = None;
         }
         let token = new_token();
         store.devices.push(Device {
             name: device.to_string(),
             token_sha256: token_sha256(&token),
-            paired_at: humantime::format_rfc3339_seconds(now).to_string(),
+            paired_at: rfc3339(now),
+            person: Some(person),
+            revoked_at: None,
         });
         self.save(&store)?;
         self.spend_code()?;
         Ok(Ok(token))
     }
 
-    /// The paired devices, oldest pairing first.
-    pub fn devices(&self) -> Result<Vec<Device>> {
-        Ok(self.store()?.devices)
+    /// Makes the owner person from `$USER` when the authority has no owner, and moves every device
+    /// that has no person to them: how a store from before people gets them (D278 item 1). Changes
+    /// nothing once there is an owner and every device has a person.
+    pub fn adopt(&self) -> Result<()> {
+        let _held = self.lock()?;
+        let mut store = self.store()?;
+        let has_owner = store.people.iter().any(Person::owns);
+        if has_owner && store.devices.iter().all(|d| d.person.is_some()) {
+            return Ok(());
+        }
+        let owner = store.owner_or_new(&self.owner_name).id.clone();
+        for device in store.devices.iter_mut().filter(|d| d.person.is_none()) {
+            device.person = Some(owner.clone());
+        }
+        self.save(&store)
     }
 
-    /// Unpairs `device`; false when no device has that name. Its token stops working at once.
+    /// The paired devices, oldest pairing first; revoked ones are left out.
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        let mut devices = self.store()?.devices;
+        devices.retain(Device::is_paired);
+        Ok(devices)
+    }
+
+    /// Everyone, removed people included, in the order they were added.
+    pub fn people(&self) -> Result<Vec<PersonView>> {
+        let store = self.store()?;
+        Ok(store
+            .people
+            .iter()
+            .map(|person| PersonView {
+                person: person.clone(),
+                devices: store
+                    .paired_to(&person.id)
+                    .map(|d| d.name.clone())
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// Unpairs `device`; false when no paired device has that name. Its token stops working at once.
     pub fn revoke(&self, device: &str) -> Result<bool> {
         let _held = self.lock()?;
         let mut store = self.store()?;
-        let before = store.devices.len();
-        store.devices.retain(|d| d.name != device);
-        if store.devices.len() == before {
+        let now = rfc3339(SystemTime::now());
+        let Some(found) = store
+            .devices
+            .iter_mut()
+            .find(|d| d.is_paired() && d.name == device)
+        else {
             return Ok(false);
-        }
+        };
+        found.revoked_at = Some(now);
         self.save(&store)?;
         Ok(true)
+    }
+
+    /// Changes `name`'s role, and links their GitHub login (an empty one unlinks it); refused when it would leave no owner.
+    pub fn set_person(
+        &self,
+        name: &str,
+        role: Option<Role>,
+        github: Option<&str>,
+    ) -> Result<Result<Person, PeopleRefused>> {
+        if let Some(login) = github.filter(|login| !login.is_empty() && !is_github_login(login)) {
+            return Ok(Err(PeopleRefused::BadGithubLogin(login.to_string())));
+        }
+        let _held = self.lock()?;
+        let mut store = self.store()?;
+        let Some(at) = store.people.iter().position(|p| p.name == name) else {
+            return Ok(Err(PeopleRefused::NoSuchPerson(name.to_string())));
+        };
+        if role == Some(Role::Operator) && store.is_last_owner(at) {
+            return Ok(Err(PeopleRefused::LastOwner(name.to_string())));
+        }
+        let person = &mut store.people[at];
+        if let Some(role) = role {
+            person.role = role;
+        }
+        if let Some(login) = github {
+            person.github = Some(login.to_string()).filter(|login| !login.is_empty());
+        }
+        let person = person.clone();
+        self.save(&store)?;
+        Ok(Ok(person))
+    }
+
+    /// Revokes every device of `name`'s and marks them removed, returning the devices revoked.
+    /// `keepers` pairs each herd with its `keeper`, a person's name or ID; refused while `name` keeps
+    /// any, or when it would leave no owner.
+    pub fn remove_person(
+        &self,
+        name: &str,
+        keepers: &[(String, String)],
+    ) -> Result<Result<Vec<String>, PeopleRefused>> {
+        let _held = self.lock()?;
+        let mut store = self.store()?;
+        let Some(at) = store.people.iter().position(|p| p.name == name) else {
+            return Ok(Err(PeopleRefused::NoSuchPerson(name.to_string())));
+        };
+        let person = store.people[at].clone();
+        if person.removed_at.is_some() {
+            return Ok(Err(PeopleRefused::Removed(name.to_string())));
+        }
+        if store.is_last_owner(at) {
+            return Ok(Err(PeopleRefused::LastOwner(name.to_string())));
+        }
+        let kept: Vec<String> = keepers
+            .iter()
+            .filter(|(_, keeper)| *keeper == person.name || *keeper == person.id)
+            .map(|(herd, _)| herd.clone())
+            .collect();
+        if !kept.is_empty() {
+            return Ok(Err(PeopleRefused::Keeper(name.to_string(), kept)));
+        }
+        let now = rfc3339(SystemTime::now());
+        let mut revoked = Vec::new();
+        for device in store.devices.iter_mut() {
+            if device.is_paired() && device.person.as_deref() == Some(person.id.as_str()) {
+                device.revoked_at = Some(now.clone());
+                revoked.push(device.name.clone());
+            }
+        }
+        store.people[at].removed_at = Some(now);
+        self.save(&store)?;
+        Ok(Ok(revoked))
     }
 
     fn pending(&self) -> Result<Option<Pending>> {
@@ -179,6 +408,118 @@ impl Trust {
 
     fn pairing_file(&self) -> PathBuf {
         self.dir.join("pairing.json")
+    }
+}
+
+impl Store {
+    fn paired_to<'a>(&'a self, person: &'a str) -> impl Iterator<Item = &'a Device> {
+        self.devices
+            .iter()
+            .filter(move |d| d.is_paired() && d.person.as_deref() == Some(person))
+    }
+
+    fn is_last_owner(&self, at: usize) -> bool {
+        self.people[at].owns() && self.people.iter().filter(|p| p.owns()).count() == 1
+    }
+
+    fn named_or_new(&mut self, name: &str, role: Role) -> &Person {
+        match self.people.iter().position(|p| p.name == name) {
+            Some(at) => &self.people[at],
+            None => self.add_person(name, role),
+        }
+    }
+
+    /// The first owner still on the authority, made from `name` when there is none.
+    fn owner_or_new(&mut self, name: &str) -> &Person {
+        match self.people.iter().position(Person::owns) {
+            Some(at) => &self.people[at],
+            None => {
+                let name = self.free_name(name);
+                self.add_person(&name, Role::Owner)
+            }
+        }
+    }
+
+    /// `name`, or `name-2`, `name-3` … when someone already has it.
+    fn free_name(&self, name: &str) -> String {
+        let taken = |candidate: &str| self.people.iter().any(|p| p.name == candidate);
+        (1..)
+            .map(|n| match n {
+                1 => name.to_string(),
+                n => format!("{name}-{n}"),
+            })
+            .find(|candidate| !taken(candidate))
+            .expect("some suffix is free")
+    }
+
+    fn add_person(&mut self, name: &str, role: Role) -> &Person {
+        self.people.push(Person {
+            id: new_person_id(),
+            name: name.to_string(),
+            role,
+            github: None,
+            removed_at: None,
+        });
+        self.people.last().expect("just pushed")
+    }
+}
+
+/// The request verbs D277 gives a joined client, all of them operators' rights (D278 item 2).
+const OPERATOR_VERBS: [&str; 5] = ["tell", "feed", "pause", "resume", "mark_read"];
+
+impl Role {
+    /// Whether a person with this role may send a request with `verb`; any verb an operator
+    /// doesn't hold is an owner's.
+    pub fn may(self, verb: &str) -> bool {
+        self == Role::Owner || OPERATOR_VERBS.contains(&verb)
+    }
+}
+
+impl Device {
+    pub fn is_paired(&self) -> bool {
+        self.revoked_at.is_none()
+    }
+}
+
+impl Person {
+    fn owns(&self) -> bool {
+        self.role == Role::Owner && self.removed_at.is_none()
+    }
+}
+
+fn rfc3339(at: SystemTime) -> String {
+    humantime::format_rfc3339_seconds(at).to_string()
+}
+
+/// 1 to 39 ASCII letters, digits or `-`, not starting with `-`, as GitHub allows.
+fn is_github_login(login: &str) -> bool {
+    login.len() <= 39
+        && login.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn new_person_id() -> String {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).expect("the system's random source");
+    format!("p-{}", hex(&bytes))
+}
+
+/// `$USER` (`$USERNAME` on Windows) made into a person's name, or `owner` when neither makes one.
+pub fn default_person_name() -> String {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default();
+    let name: String = user
+        .chars()
+        .map(|c| match c.is_ascii_alphanumeric() || "-_.".contains(c) {
+            true => c,
+            false => '-',
+        })
+        .take(MAX_DEVICE_NAME)
+        .collect();
+    match is_device_name(&name) {
+        true => name,
+        false => "owner".to_string(),
     }
 }
 
