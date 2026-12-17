@@ -98,7 +98,7 @@ An event is one JSON object:
 ### Herd state
 
 `loopherd authority serve` keeps each herd's log in step with the
-desktop's files (D277, D315). Every second, and at once when herdr pushes
+desktop's files (D277, D317). Every second, and at once when herdr pushes
 an event, it reads each herd's stores, diffs them against the log's
 snapshot, and appends one event per difference. It serves every defined
 herd, and every herd that has a log. `src/herd_state.rs` is this section
