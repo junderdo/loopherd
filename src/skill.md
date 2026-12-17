@@ -909,7 +909,11 @@ UserPromptSubmit hook from `install-hook`; `loopherd herds` warns when
   in its mailbox, and `(lead, unsandboxed)` in `loopherd view`. `restart`
   refuses, under `require`, a lead started without its sandbox (before it
   existed, or on `prefer`): quit its Claude and run `loopherd revive
-  --name <lead>` to resume it sandboxed. Native Windows has no sandbox,
+  --name <lead>` to resume it sandboxed. A lead started before leads got
+  their own clone still runs in a linked worktree, where its sandbox's
+  read-only `.git/config.lock` is the main checkout's and blocks git
+  config writes there; doctor warns of it and names the move to a clone.
+  Native Windows has no sandbox,
   so a lead there needs `prefer` and runs flagged `unsandboxed`, its
   settings denying the PowerShell tool its hook can't read; `install =
   true` is refused there. The human's own

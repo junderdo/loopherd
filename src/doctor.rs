@@ -522,6 +522,32 @@ fn lead_path_check(paths: &Paths, lead: &str) -> Option<Check> {
     })
 }
 
+/// A lead started before D237 still in a linked worktree, where its sandbox's
+/// `config.lock` placeholder lands in the main checkout's shared `.git`.
+fn linked_worktree_lead_check(lead: &AgentRecord) -> Option<Check> {
+    let tree = lead.worktree.as_deref()?;
+    if !tree.join(".git").is_file() {
+        return None;
+    }
+    let name = &lead.name;
+    let herd = lead.herd.as_deref()?;
+    Some(warning(
+        &format!("lead {name}"),
+        format!(
+            "{name} works in {}, a linked worktree of its herd's main checkout, so its \
+             sandbox's read-only .git/config.lock is the main checkout's and blocks every git \
+             config write there while it runs: git push -u sets no upstream, git branch -d \
+             leaves its config, git config and git remote add fail; deleting the lock lasts \
+             only until its next sandboxed command",
+            tree.display()
+        ),
+        format!(
+            "once it has handed off and finished, run loopherd retire --force --close {name}, \
+             then loopherd lead {herd}, which starts it in its own clone"
+        ),
+    ))
+}
+
 /// Whether Claude and gh are signed in. The real one runs their CLIs; tests fake it.
 pub trait Logins {
     fn claude_logged_in(&self) -> Result<bool>;
@@ -1573,6 +1599,12 @@ fn state_checks(
             .iter()
             .filter(|r| !r.retired && r.is_lead())
             .filter_map(|lead| lead_path_check(&setup.paths, &lead.name)),
+    );
+    checks.extend(
+        members
+            .iter()
+            .filter(|r| !r.retired && r.is_lead())
+            .filter_map(linked_worktree_lead_check),
     );
     let leads: Vec<_> = members
         .iter()
@@ -4372,6 +4404,54 @@ mod tests {
                  installed), guarded by its tool hook alone; fix: quit its Claude and run \
                  loopherd revive --name lead-pre",
             ]
+        );
+    }
+
+    #[test]
+    fn a_lead_in_a_linked_worktree_warns_naming_its_move_to_a_clone_and_one_in_a_clone_does_not() {
+        let m = machine(&ALL);
+        let linked = m.dir.path().join("worktrees/lead-old");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: /r/.git/worktrees/lead-old\n").unwrap();
+        let cloned = m.dir.path().join("worktrees/lead-new");
+        std::fs::create_dir_all(cloned.join(".git")).unwrap();
+        let retired_dir = m.dir.path().join("worktrees/lead-gone");
+        std::fs::create_dir_all(&retired_dir).unwrap();
+        std::fs::write(
+            retired_dir.join(".git"),
+            "gitdir: /r/.git/worktrees/lead-gone\n",
+        )
+        .unwrap();
+        let lead = |name: &str, herd: &str, tree: &Path, retired: bool| {
+            let mut lead = member(name, herd, "w1:p1", None);
+            lead.role = Some(crate::ledger::Role::Lead);
+            lead.worktree = Some(tree.to_path_buf());
+            lead.retired = retired;
+            lead
+        };
+        m.ledger(&[
+            lead("lead-old", "old", &linked, false),
+            lead("lead-new", "new", &cloned, false),
+            lead("lead-gone", "gone", &retired_dir, true),
+        ]);
+
+        let found: Vec<_> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.contains("linked worktree"))
+            .collect();
+
+        assert_eq!(
+            found,
+            [format!(
+                "warning lead lead-old: lead-old works in {}, a linked worktree of its herd's \
+                 main checkout, so its sandbox's read-only .git/config.lock is the main \
+                 checkout's and blocks every git config write there while it runs: git push -u \
+                 sets no upstream, git branch -d leaves its config, git config and git remote \
+                 add fail; deleting the lock lasts only until its next sandboxed command; fix: \
+                 once it has handed off and finished, run loopherd retire --force --close \
+                 lead-old, then loopherd lead old, which starts it in its own clone",
+                linked.display()
+            )]
         );
     }
 

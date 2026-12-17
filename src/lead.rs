@@ -834,6 +834,75 @@ mod tests {
     }
 
     #[test]
+    fn retiring_a_linked_worktree_lead_and_leading_again_moves_it_and_its_gate_tree_off_the_main_checkout()
+     {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let paths = setup.paths();
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        let mailboxes = FileMailboxes::in_state(paths.state_dir());
+        let old = ensure_detached_worktree(&setup.repo, "lead-h").unwrap();
+        lead(
+            &herdr,
+            &mut ledger,
+            &mailboxes,
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+        let head = testing::head(&setup.repo);
+        let gate = crate::worktree::worktree_path(&setup.repo, "loopherd-gate-lead-h");
+        let add = [
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            gate.to_str().unwrap(),
+        ];
+        testing::git_in(&setup.repo, &add);
+
+        let mut out = vec![];
+        crate::retire::retire_and_close(
+            &herdr,
+            &crate::process::FakeProcs::default(),
+            &mut ledger,
+            &crate::authority::MemShepherd::default(),
+            &crate::sandbox::Guard::new(paths.clone(), None),
+            "lead-h",
+            std::time::SystemTime::now(),
+            crate::ledger::Outcome::Retired,
+            &FileMailboxes::at(Path::new("/nonexistent/reports")),
+            None,
+            None,
+            None,
+            &mut out,
+        )
+        .unwrap();
+        assert!(!old.exists(), "{out:?}");
+        lead(
+            &herdr,
+            &mut ledger,
+            &mailboxes,
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+        crate::worktree::merge_with_base(&setup.repo, "loopherd-gate-lead-h", &head, None).unwrap();
+
+        assert!(old.join(".git").is_dir(), "{} isn't a clone", old.display());
+        assert!(
+            gate.join(".git").is_dir(),
+            "{} isn't a clone",
+            gate.display()
+        );
+        assert_eq!(testing::head(&gate), head);
+        let worktrees = testing::worktree_list(&setup.repo);
+        assert_eq!(worktrees.matches("worktree ").count(), 1, "{worktrees}");
+    }
+
+    #[test]
     fn a_lead_start_asks_origin_for_its_worktree_once() {
         let setup = Setup::with_lead(PROMPT);
         let one_ensure = {
