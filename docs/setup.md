@@ -148,7 +148,11 @@ worktree = "pr-review-{number}"             # detached clone; or branch = "..."
 prompt = "You're {name}. Run `gh pr checkout --detach {number}` and review it."
 ```
 
-Then `loopherd add my-project pr 1050`. Patterns take `{param}`
+Then `loopherd add my-project pr 1050`. Feeding the same PR again moves
+its clean `pr-review-1050` clone to origin's default branch, except for a
+PR from a fork or one whose branch was force-pushed since the last round:
+its clone's HEAD is then on no origin branch, so the feed is refused until
+you remove the clone ([D292](decisions/D292.md)). Patterns take `{param}`
 placeholders and `{herd}`; `prompt`, `done` and `merged` also take
 `{name}`, `{branch}`, `{worktree}` and `{pane}`. A `prompt` also takes
 `{gh_account}`, the gh account a template's `done` or `merged` names with
