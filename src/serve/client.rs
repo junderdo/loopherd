@@ -34,34 +34,18 @@ type Socket = WebSocket<Stream>;
 
 impl RemoteLog {
     pub fn new(addr: SocketAddr, pin: [u8; 32], token: impl Into<String>) -> Result<Self> {
-        let provider = provider();
-        let verifier = Arc::new(Pinned {
-            fingerprint: pin,
-            provider: provider.clone(),
-        });
-        let tls = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
         Ok(RemoteLog {
             addr,
             token: token.into(),
-            tls: Arc::new(tls),
+            tls: client_config(Some(pin))?,
         })
     }
 
-    fn tls_stream(&self) -> Result<Stream, LogError> {
-        let tcp = retry_port_clashes(|| TcpStream::connect(self.addr), CONNECT_BACKOFF)
-            .map_err(transport)?;
-        tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
-        tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
-        let name = ServerName::try_from("localhost").map_err(transport)?;
-        let conn = ClientConnection::new(self.tls.clone(), name).map_err(transport)?;
-        Ok(StreamOwned::new(conn, tcp))
+    pub(super) fn tls_stream(&self) -> Result<Stream, LogError> {
+        tls_stream(self.addr, &self.tls)
     }
 
-    fn socket(&self, herd: &str) -> Result<Socket, LogError> {
+    pub(super) fn socket(&self, herd: &str) -> Result<Socket, LogError> {
         let mut request = format!("wss://{}{}", self.addr, log_path(herd))
             .into_client_request()
             .map_err(transport)?;
@@ -130,20 +114,12 @@ impl HerdLog for RemoteLog {
     }
 
     fn herds(&self) -> Result<Vec<String>, LogError> {
-        let mut stream = self.tls_stream()?;
         let request = format!(
             "GET /v1/herds HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
             self.addr, self.token
         );
-        stream.write_all(request.as_bytes()).map_err(transport)?;
-        let mut raw = Vec::new();
-        match stream.read_to_end(&mut raw) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
-            Err(e) => return Err(transport(e)),
-        }
-        let reply: Value = serde_json::from_slice(http_body(&raw)?).map_err(transport)?;
-        if !raw.starts_with(b"HTTP/1.1 200") {
+        let (status, reply) = exchange(&mut self.tls_stream()?, &request).map_err(transport)?;
+        if status != 200 {
             return Err(error_of(&reply, "", None));
         }
         let herds = reply.get("herds").ok_or_else(|| unexpected(&reply))?;
@@ -154,6 +130,119 @@ impl HerdLog for RemoteLog {
     fn compact(&self, _herd: &str, _through: u64) -> Result<(), LogError> {
         Err(LogError::Transport("compaction isn't on the socket".into()))
     }
+}
+
+/// An authority seen once, before any pin: the certificate it showed, for the human to check before the code is sent on a connection pinned to it.
+pub struct Pairing {
+    addr: SocketAddr,
+    fingerprint: [u8; 32],
+}
+
+impl Pairing {
+    pub fn connect(addr: SocketAddr) -> Result<Self> {
+        let mut stream = tls_stream(addr, &client_config(None)?)?;
+        stream.conn.complete_io(&mut stream.sock)?;
+        let fingerprint = match stream.conn.peer_certificates() {
+            Some([leaf, ..]) => fingerprint_of(leaf),
+            _ => anyhow::bail!("the authority showed no certificate"),
+        };
+        stream.conn.send_close_notify();
+        let _ = stream.conn.complete_io(&mut stream.sock);
+        Ok(Pairing { addr, fingerprint })
+    }
+
+    /// The SHA-256 of the certificate this connection was shown: the pin to keep.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+
+    /// Trades `code` for a token paired as `device`, per `docs/protocol.md`'s `POST /v1/pair`.
+    pub fn pair(self, code: &str, device: &str) -> Result<String, Refusal> {
+        let body = json!({ "code": code, "device": device }).to_string();
+        let request = format!(
+            "POST /v1/pair HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.addr,
+            body.len()
+        );
+        let pinned = client_config(Some(self.fingerprint)).map_err(Refusal::transport)?;
+        let mut stream = tls_stream(self.addr, &pinned).map_err(Refusal::transport)?;
+        let (status, reply) = exchange(&mut stream, &request).map_err(Refusal::transport)?;
+        match (status, reply["token"].as_str()) {
+            (200, Some(token)) => Ok(token.to_string()),
+            _ => Err(Refusal {
+                code: reply["code"].as_str().unwrap_or("transport").to_string(),
+                message: reply["message"]
+                    .as_str()
+                    .map_or_else(|| format!("HTTP {status}"), str::to_string),
+            }),
+        }
+    }
+}
+
+/// An authority's refusal: its stable `code` and human `message`, or `transport` when none was heard.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: String,
+    pub message: String,
+}
+
+impl Refusal {
+    pub fn transport(error: impl std::fmt::Display) -> Self {
+        Refusal {
+            code: "transport".to_string(),
+            message: format!("{error:#}"),
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn client_config(pin: Option<[u8; 32]>) -> Result<Arc<ClientConfig>> {
+    let provider = provider();
+    let verifier = Arc::new(Pinned {
+        fingerprint: pin,
+        provider: provider.clone(),
+    });
+    let tls = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok(Arc::new(tls))
+}
+
+fn tls_stream(addr: SocketAddr, tls: &Arc<ClientConfig>) -> Result<Stream, LogError> {
+    let tcp =
+        retry_port_clashes(|| TcpStream::connect(addr), CONNECT_BACKOFF).map_err(transport)?;
+    tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
+    tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
+    let name = ServerName::try_from("localhost").map_err(transport)?;
+    let conn = ClientConnection::new(tls.clone(), name).map_err(transport)?;
+    Ok(StreamOwned::new(conn, tcp))
+}
+
+/// Sends one HTTP request and reads the reply to the end: its status and JSON body.
+pub(super) fn exchange(stream: &mut Stream, request: &str) -> Result<(u16, Value)> {
+    stream.write_all(request.as_bytes())?;
+    let mut raw = Vec::new();
+    match stream.read_to_end(&mut raw) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        Err(e) => return Err(e.into()),
+    }
+    let status = std::str::from_utf8(&raw)
+        .ok()
+        .and_then(|text| text.split(' ').nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("no HTTP status"))?;
+    let reply = serde_json::from_slice(http_body(&raw)?)?;
+    Ok((status, reply))
 }
 
 /// Windows can hand a new connection a local port still held by a closed one (WSAEADDRINUSE); nothing was sent, so trying again is safe.
@@ -272,17 +361,18 @@ fn transport(e: impl std::fmt::Display) -> LogError {
 }
 
 /// The body of an HTTP response, after its head, or the whole of it if the head is broken.
-fn http_body(raw: &[u8]) -> Result<&[u8], LogError> {
+fn http_body(raw: &[u8]) -> Result<&[u8]> {
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| LogError::Transport("no HTTP head".into()))?;
+        .ok_or_else(|| anyhow::anyhow!("no HTTP head"))?;
     Ok(&raw[split + 4..])
 }
 
+/// Accepts only the certificate with this fingerprint, or, with none yet, whichever the server shows.
 #[derive(Debug)]
 struct Pinned {
-    fingerprint: [u8; 32],
+    fingerprint: Option<[u8; 32]>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -295,7 +385,10 @@ impl ServerCertVerifier for Pinned {
         _ocsp: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        match fingerprint_of(end_entity) == self.fingerprint {
+        match self
+            .fingerprint
+            .is_none_or(|pin| fingerprint_of(end_entity) == pin)
+        {
             true => Ok(ServerCertVerified::assertion()),
             false => Err(rustls::Error::General(
                 "the server's certificate isn't the paired one".into(),

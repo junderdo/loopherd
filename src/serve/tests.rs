@@ -1,11 +1,15 @@
+use std::io::Read;
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::devices::token_sha256;
-use super::{Config, Identity, JournaledLog, RemoteLog, Running, start};
+use super::client::{Pairing, Refusal, exchange};
+use super::trust::{Trust, token_sha256};
+use super::{Config, Identity, JournaledLog, RemoteLog, Running, join, start};
 use crate::herd_log::{
     Appended, Event, Fold, HerdLog, InProcessLog, LogError, Snapshot, bodies, herd_log_conformance,
 };
@@ -59,12 +63,21 @@ fn served(fold: Fold) -> Box<dyn HerdLog> {
 }
 
 fn serve_with_token(dir: &Path, log: Arc<dyn HerdLog>, token: &str) -> Running {
+    serve_with_head_timeout(dir, log, token, super::HEAD_TIMEOUT)
+}
+
+fn serve_with_head_timeout(
+    dir: &Path,
+    log: Arc<dyn HerdLog>,
+    token: &str,
+    head_timeout: Duration,
+) -> Running {
     write_devices(dir, &[("laptop", token)]);
     start(Config {
         listen: vec!["127.0.0.1:0".parse().unwrap()],
-        identity_dir: dir.join("authority"),
-        devices: dir.join("authority").join("devices.json"),
+        dir: dir.join("authority"),
         log,
+        head_timeout,
     })
     .unwrap()
 }
@@ -257,4 +270,289 @@ fn a_last_line_cut_short_by_a_crash_is_dropped_on_restart() {
     let log = JournaledLog::open(dir.path(), bodies).unwrap();
     assert_eq!(log.snapshot("alpha").unwrap().cursor, 2);
     assert_eq!(log.append("alpha", "a3", json!(3)), Ok(Appended::New(3)));
+}
+
+fn trust(dir: &Path) -> Trust {
+    Trust::at(dir.join("authority"))
+}
+
+fn pair(running: &Running, code: &str, device: &str) -> Result<String, Refusal> {
+    let pairing = Pairing::connect(running.addrs()[0]).map_err(Refusal::transport)?;
+    assert_eq!(pairing.fingerprint(), running.fingerprint());
+    pairing.pair(code, device)
+}
+
+#[test]
+fn a_pairing_code_trades_for_a_token_that_reads_the_log_and_only_its_hash_is_kept() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let token = pair(&running, &code.to_lowercase(), "phone").unwrap();
+    assert!(client(&running, &token).herds().is_ok());
+    let devices = std::fs::read_to_string(dir.path().join("authority/devices.json")).unwrap();
+    assert!(devices.contains(&token_sha256(&token)), "{devices}");
+    assert!(!devices.contains(&token), "{devices}");
+}
+
+fn refused_with(outcome: Result<String, Refusal>) -> String {
+    match outcome {
+        Ok(_) => panic!("paired"),
+        Err(refusal) => refusal.code,
+    }
+}
+
+#[test]
+fn a_wrong_code_is_refused_and_leaves_the_right_one_good() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let wrong = match code.starts_with('0') {
+        true => format!("1{}", &code[1..]),
+        false => format!("0{}", &code[1..]),
+    };
+    assert_eq!(
+        refused_with(pair(&running, &wrong, "phone")),
+        "bad_pairing_code"
+    );
+    assert_eq!(
+        refused_with(pair(&running, "not a code", "phone")),
+        "bad_pairing_code"
+    );
+    assert!(pair(&running, &code, "phone").is_ok());
+}
+
+#[test]
+fn a_used_code_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    pair(&running, &code, "phone").unwrap();
+    assert_eq!(
+        refused_with(pair(&running, &code, "tablet")),
+        "bad_pairing_code"
+    );
+}
+
+#[test]
+fn an_expired_code_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let ten_minutes_ago = SystemTime::now() - Duration::from_secs(10 * 60);
+    let code = trust(dir.path()).issue(ten_minutes_ago).unwrap();
+    assert_eq!(
+        refused_with(pair(&running, &code, "phone")),
+        "bad_pairing_code"
+    );
+}
+
+#[test]
+fn a_device_name_in_use_is_refused_and_the_code_stays_good_for_another() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    assert_eq!(
+        refused_with(pair(&running, &code, "laptop")),
+        "device_exists"
+    );
+    assert!(pair(&running, &code, "laptop-2").is_ok());
+}
+
+#[test]
+fn a_device_name_outside_the_rules_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    assert_eq!(refused_with(pair(&running, &code, "")), "bad_device_name");
+    assert_eq!(
+        refused_with(pair(&running, &code, "my laptop")),
+        "bad_device_name"
+    );
+    assert!(pair(&running, &code, "my-laptop").is_ok());
+}
+
+#[test]
+fn revoking_a_device_closes_its_open_socket_with_4401_at_once() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    log.append("alpha", "a1", json!(1)).unwrap();
+    let mut socket = client(&running, TOKEN).socket("alpha").unwrap();
+    let follow = json!({"type": "follow", "cursor": 0}).to_string();
+    socket.send(tungstenite::Message::text(follow)).unwrap();
+    while !socket.read().unwrap().to_string().contains("caught_up") {}
+    let tcp = &socket.get_ref().sock;
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    assert!(trust(dir.path()).revoke("laptop").unwrap());
+    let revoked = Instant::now();
+    let close = loop {
+        match socket.read().unwrap() {
+            tungstenite::Message::Close(frame) => break frame,
+            _ => continue,
+        }
+    };
+    assert_eq!(close.map(|frame| u16::from(frame.code)), Some(4401));
+    assert!(revoked.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_request_with_no_token_is_unauthorized() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let mut stream = client(&running, TOKEN).tls_stream().unwrap();
+    let request = "GET /v1/herds HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let (status, reply) = exchange(&mut stream, request).unwrap();
+    assert_eq!(
+        (status, reply["code"].as_str()),
+        (401, Some("unauthorized"))
+    );
+}
+
+#[test]
+fn a_certificate_other_than_the_pinned_one_is_refused_before_the_token_is_sent() {
+    let dir = TempDir::new().unwrap();
+    let imposter = Identity::load_or_create(&dir.path().join("imposter")).unwrap();
+    let paired = Identity::load_or_create(&dir.path().join("paired")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tls = imposter.server_config().unwrap();
+    let heard = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let conn = rustls::ServerConnection::new(tls).unwrap();
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        let mut plaintext = Vec::new();
+        let _ = stream.read_to_end(&mut plaintext);
+        plaintext
+    });
+    let refused = RemoteLog::new(addr, paired.fingerprint, TOKEN)
+        .unwrap()
+        .herds();
+    assert!(
+        matches!(refused, Err(LogError::Transport(_))),
+        "{refused:?}"
+    );
+    assert_eq!(heard.join().unwrap(), Vec::<u8>::new());
+}
+
+fn joining(
+    running: &Running,
+    config_dir: &Path,
+    live: &[String],
+    typed: &str,
+) -> (anyhow::Result<()>, String) {
+    let url = format!("https://{}", running.addrs()[0]);
+    let mut out = Vec::new();
+    let joined = join::join(
+        &join::Join {
+            url: &url,
+            device: "laptop-2",
+            config_dir,
+            live_herds: live,
+        },
+        &mut typed.as_bytes(),
+        &mut out,
+    );
+    (joined, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn join_shows_and_pins_the_certificate_and_keeps_the_token_owner_only() {
+    let dir = TempDir::new().unwrap();
+    let laptop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let (joined, said) = joining(&running, laptop.path(), &[], &format!("{code}\n"));
+    joined.unwrap();
+    let pin = super::hex(&running.fingerprint());
+    assert!(said.contains(&pin), "{said}");
+    let file = laptop.path().join("authority/client.json");
+    assert_eq!(platform::mode_of(&file).unwrap() & 0o777, 0o600);
+    let client_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(client_json["device"], "laptop-2");
+    assert_eq!(client_json["pin"], pin);
+    let token = client_json["token"].as_str().unwrap();
+    assert!(client(&running, token).herds().is_ok());
+    let url = format!("https://{}", running.addrs()[0]);
+    assert_eq!(client_json["url"], url);
+    let config = laptop.path().join("config.toml");
+    assert_eq!(crate::config::joined_authority(&config).unwrap(), Some(url));
+}
+
+#[test]
+fn join_refuses_with_a_live_embedded_herd_naming_it_before_asking_for_a_code() {
+    let dir = TempDir::new().unwrap();
+    let laptop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let live = ["alpha".to_string(), "beta".to_string()];
+    let (joined, said) = joining(&running, laptop.path(), &live, "");
+    let refusal = format!("{:#}", joined.unwrap_err());
+    assert!(refusal.contains("alpha, beta"), "{refusal}");
+    assert_eq!(said, "");
+    assert!(!laptop.path().join("authority").exists());
+    assert!(!laptop.path().join("config.toml").exists());
+}
+
+#[test]
+fn join_with_a_wrong_code_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let laptop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let (joined, _) = joining(&running, laptop.path(), &[], "0000-0000-0000-0000\n");
+    let refusal = format!("{:#}", joined.unwrap_err());
+    assert!(refusal.contains("bad_pairing_code"), "{refusal}");
+    assert!(!laptop.path().join("authority/client.json").exists());
+    assert!(!laptop.path().join("config.toml").exists());
+}
+
+#[test]
+fn joining_another_authority_says_which_it_replaces() {
+    let dir = TempDir::new().unwrap();
+    let laptop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let old = "https://old.lan:7443";
+    std::fs::write(
+        laptop.path().join("config.toml"),
+        format!("authority = \"{old}\"\n"),
+    )
+    .unwrap();
+    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let (joined, said) = joining(&running, laptop.path(), &[], &format!("{code}\n"));
+    joined.unwrap();
+    assert!(said.contains(&format!("joined to {old}")), "{said}");
+}
+
+#[test]
+fn a_code_typed_after_the_servers_request_timeout_still_pairs() {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(bodies));
+    let running = serve_with_head_timeout(dir.path(), log, TOKEN, Duration::from_millis(200));
+    let code = trust(dir.path()).issue(SystemTime::now()).unwrap();
+    let pairing = Pairing::connect(running.addrs()[0]).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let token = pairing.pair(&code, "phone").unwrap();
+    assert!(client(&running, &token).herds().is_ok());
+}
+
+#[test]
+fn an_open_socket_closes_when_the_devices_file_cannot_be_read() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    log.append("alpha", "a1", json!(1)).unwrap();
+    let mut socket = client(&running, TOKEN).socket("alpha").unwrap();
+    let follow = json!({"type": "follow", "cursor": 0}).to_string();
+    socket.send(tungstenite::Message::text(follow)).unwrap();
+    while !socket.read().unwrap().to_string().contains("caught_up") {}
+    let tcp = &socket.get_ref().sock;
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    std::fs::write(dir.path().join("authority/devices.json"), "{ not json").unwrap();
+    let broke = Instant::now();
+    let close = loop {
+        match socket.read().unwrap() {
+            tungstenite::Message::Close(frame) => break frame,
+            _ => continue,
+        }
+    };
+    assert_eq!(close.map(|frame| u16::from(frame.code)), Some(1011));
+    assert!(broke.elapsed() < Duration::from_secs(2));
 }
