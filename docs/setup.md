@@ -36,9 +36,9 @@ cloned as its main checkout. Then, in order:
    `s` then finds it:
 
    ```text
-   You're the shepherd for the <herd> herd in this repo. Read `loopherd --skill`
-   and follow its Shepherd section: feed the herd, watch it, verify members'
-   work, and clean up after merges.
+   You're the shepherd for the <herd> herd in this repo. Read
+   `loopherd --skill --section shepherd` and follow it: feed the herd,
+   watch it, verify members' work, and clean up after merges.
    ```
 
 6. **Start the lead,** if the herd file has a `[lead]` table:
@@ -124,7 +124,8 @@ shows what it would write now, against what it wrote.
 Its printed steps also cover adding an origin remote and writing by hand a
 repo file init left alone (a symlinked `AGENTS.md`, a doc that would land
 outside the repo), each when it applies, and always tailoring the herd to
-the repo per "Setting up a project" in `loopherd --skill`.
+the repo per "Setting up a project" in
+`loopherd --skill --section shepherd`.
 
 ## If a spawn blocks on the trust dialog
 
