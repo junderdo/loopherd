@@ -102,8 +102,10 @@ own pinned model otherwise.
 - **Sonnet** for rechecking known findings against a small diff (later
   review rounds), summarizing a report, drafting a card from settled
   answers.
-- **Your own model** for a first-round review, triage of findings, design
-  and grill questions, and anything whose answer is a judgment.
+- A first-round review runs the reviewer as its agent type defines it
+  (D46): pass it no `model`.
+- **Your own model** for triage of findings, design and grill questions,
+  and any other judgment no pinned agent type covers.
 
 A cheaper model gets a tighter brief: the exact commands, the success
 signal, and what makes a result invalid. For a test run that means
@@ -331,8 +333,8 @@ What differs from the shepherd:
   how long the task runs: **Haiku** for a fully specified errand with an
   exact command list and a mechanical outcome; **Sonnet** for rechecking
   known findings against a small diff, or a summary; your **own model**
-  for a first-round review, triage, design and anything that is a
-  judgment. Brief a cheaper one with the commands, the success signal and
+  for triage, design and other judgment. A first-round review runs the
+  reviewer as defined (D46). Brief a cheaper one with the commands, the success signal and
   what makes a result invalid, then spot-check its verdict against the
   raw output before you act on it.
 - **On `<worker> stalled`.** A paused worker has sat idle past

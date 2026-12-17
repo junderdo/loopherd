@@ -1370,11 +1370,13 @@ fn the_shepherd_offers_a_lead_on_four_triggers_and_never_drops_one_to_save_cost(
     assert!(!flat.contains("when they want one"), "{flat}");
 }
 
-const SUBAGENT_MODEL_TIERS: [&str; 5] = [
+const SUBAGENT_MODEL_TIERS: [&str; 7] = [
     "Pick by how much judgment the answer needs, not by how long the task runs",
     "**Haiku** for a fully specified errand with an exact command list and a mechanical outcome",
     "**Sonnet** for rechecking known findings against a small diff",
-    "own model** for a first-round review",
+    "a first-round review runs the reviewer as",
+    "(d46)",
+    "own model** for triage",
     "spot-check its verdict against the raw output before",
 ];
 
@@ -1395,6 +1397,10 @@ fn shepherd_and_lead_pick_a_subagents_model_by_judgment_and_spot_check_cheaper_o
                 "{role} core misses {rule:?}"
             );
         }
+        assert!(
+            !flat.contains("own model** for a first-round review"),
+            "{role} core gives a first-round review the caller's model"
+        );
     }
     let printed = loopherd(home.path(), &["--skill", "--section", "shepherd"]).stdout;
     let models = flat_section(
