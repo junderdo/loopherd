@@ -1010,3 +1010,111 @@ fn a_follower_hands_back_a_cursor_the_log_refuses_without_retrying() {
         LogError::CursorAhead { cursor: 7, head: 1 }
     );
 }
+
+/// A log whose appends and compactions in [`SteppedLog::at_once`] reach the
+/// serving socket's poll together, so a test decides what the poll can see.
+struct SteppedLog {
+    inner: InProcessLog,
+    step: std::sync::Mutex<()>,
+}
+
+impl SteppedLog {
+    fn at_once(&self, step: impl FnOnce(&InProcessLog)) {
+        let _held = self.step.lock().unwrap();
+        step(&self.inner);
+    }
+}
+
+impl HerdLog for SteppedLog {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        let _held = self.step.lock().unwrap();
+        self.inner.append(herd, write_id, body)
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        let _held = self.step.lock().unwrap();
+        self.inner.read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        let _held = self.step.lock().unwrap();
+        self.inner.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        let _held = self.step.lock().unwrap();
+        self.inner.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        let _held = self.step.lock().unwrap();
+        self.inner.compact(herd, through)
+    }
+}
+
+/// A raw socket following `alpha` from 0, read through its `caught_up`.
+fn caught_up_socket(running: &Running) -> super::client::Socket {
+    let mut socket = client(running, TOKEN).socket("alpha").unwrap();
+    let follow = json!({"type": "follow", "cursor": 0}).to_string();
+    socket.send(tungstenite::Message::text(follow)).unwrap();
+    while !socket.read().unwrap().to_string().contains("caught_up") {}
+    let tcp = &socket.get_ref().sock;
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket
+}
+
+fn stepped_log(dir: &Path) -> (Arc<SteppedLog>, Running) {
+    let log = Arc::new(SteppedLog {
+        inner: InProcessLog::new(bodies),
+        step: std::sync::Mutex::new(()),
+    });
+    let running = serve_with_token(dir, log.clone(), TOKEN);
+    (log, running)
+}
+
+#[test]
+fn an_open_follow_overtaken_by_compaction_is_closed_with_cursor_compacted() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = stepped_log(dir.path());
+    log.append("alpha", "w-1", json!(1)).unwrap();
+    log.append("alpha", "w-2", json!(2)).unwrap();
+    let mut socket = caught_up_socket(&running);
+
+    log.at_once(|log| {
+        log.append("alpha", "w-3", json!(3)).unwrap();
+        log.append("alpha", "w-4", json!(4)).unwrap();
+        log.compact("alpha", 3).unwrap();
+    });
+
+    let mut frame: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+    frame.as_object_mut().unwrap().remove("message");
+    assert_eq!(
+        frame,
+        json!({"type": "error", "code": "cursor_compacted", "cursor": 2, "compacted": 3})
+    );
+    let tungstenite::Message::Close(close) = socket.read().unwrap() else {
+        panic!("the socket stayed open");
+    };
+    assert_eq!(close.map(|frame| u16::from(frame.code)), Some(4410));
+}
+
+#[test]
+fn an_open_follow_at_the_compacted_seq_keeps_following() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = stepped_log(dir.path());
+    for n in 1..=3 {
+        log.append("alpha", &format!("w-{n}"), json!(n)).unwrap();
+    }
+    let mut socket = caught_up_socket(&running);
+
+    log.at_once(|log| {
+        log.append("alpha", "w-4", json!(4)).unwrap();
+        log.compact("alpha", 3).unwrap();
+    });
+
+    let frame: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(
+        frame,
+        json!({"type": "event", "seq": 4, "write_id": "w-4", "body": 4})
+    );
+}

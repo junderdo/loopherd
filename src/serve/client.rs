@@ -33,7 +33,7 @@ pub struct RemoteLog {
 }
 
 type Stream = StreamOwned<ClientConnection, TcpStream>;
-type Socket = WebSocket<Stream>;
+pub(super) type Socket = WebSocket<Stream>;
 
 impl RemoteLog {
     pub fn new(addr: SocketAddr, pin: [u8; 32], token: impl Into<String>) -> Result<Self> {
