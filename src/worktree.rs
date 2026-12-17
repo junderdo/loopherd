@@ -2433,6 +2433,8 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
 /// Makes a gate's detached clone at `path`, or keeps the one there. A linked
 /// worktree an older gate left there, or one deleted by hand, is removed
 /// first; a clone or worktree with a branch checked out is refused untouched.
+/// The clone is made beside `path` and moved there once whole, so a gate
+/// killed while cloning leaves only what the next one deletes.
 fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<()> {
     let refuse = |branch: String| {
         bail!(
@@ -2453,7 +2455,22 @@ fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<()> {
         }
         remove_worktree(repo, path)?;
     }
-    make_clone(repo, path, &[vec!["checkout", "--quiet", "--detach"]])
+    let making = gate_clone_in_making(path)?;
+    if making.symlink_metadata().is_ok() {
+        remove_clone(&making)?;
+    }
+    make_clone(repo, &making, &[vec!["checkout", "--quiet", "--detach"]])?;
+    std::fs::rename(&making, path)
+        .with_context(|| format!("move {} to {}", making.display(), path.display()))
+}
+
+/// Where [`ensure_gate_clone`] makes the clone it then moves to `path`.
+fn gate_clone_in_making(path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().context("a gate's path has a name")?;
+    let mut making = std::ffi::OsString::from(".");
+    making.push(name);
+    making.push(".making");
+    Ok(path.with_file_name(making))
 }
 
 /// Removes the clone or linked worktree at `path`, with whatever it holds.
@@ -6295,6 +6312,46 @@ mod tests {
                 Err(e) => eprintln!("fetch failed: {e:#}"),
             }
         }
+    }
+
+    /// Runs only as the child of [`in_child`], which sets its repo.
+    #[test]
+    fn makes_a_gate_clone() {
+        if let Some(repo) = std::env::var_os(CHILD_REPO) {
+            let repo = Path::new(&repo);
+            match ensure_gate_clone(repo, &worktree_path(repo, "loopherd-gate-lead-h")) {
+                Ok(()) => eprintln!("made"),
+                Err(e) => eprintln!("gate clone failed: {e:#}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_gate_clone_killed_while_cloning_leaves_nothing_the_next_gate_refuses() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let script = root.path().join("hung-origin");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let hang = format!("url.ext::{}.insteadOf", script.display());
+        git_in(&repo, &["config", "protocol.ext.allow", "always"]);
+        git_in(&repo, &["config", &hang, &origin_url(&repo).unwrap()]);
+
+        let out = in_child(
+            "makes_a_gate_clone",
+            &repo,
+            &[("LOOPHERD_GIT_TIMEOUT", "1")],
+        );
+        let left = worktree_path(&repo, "loopherd-gate-lead-h").exists();
+        git_in(&repo, &["config", "--unset-all", &hang]);
+        let sha = head(&repo);
+        let merged = merge_with_base(&repo, "loopherd-gate-lead-h", &sha, None);
+
+        assert!(out.contains("origin didn't answer within 1s"), "{out}");
+        assert!(!left, "a killed clone left its gate's path");
+        let merged = merged.unwrap();
+        assert_eq!(head(&merged.path), sha);
     }
 
     /// Runs only as the child of [`default_branch_in_child`], which sets its repo.
