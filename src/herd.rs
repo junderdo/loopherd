@@ -1580,6 +1580,18 @@ fn check_mcp_servers(servers: &[String]) -> Result<()> {
 }
 
 /// `defaults` is `None` while `config.toml` is invalid.
+/// `herds`' lines for a herd file an authority serves, checked only for its
+/// form: its prompt files and credentials are on the herd's host.
+pub fn describe_served(herd: &str, text: &str, paused: &str) -> Vec<String> {
+    match parse(text) {
+        Ok(parsed) => describe(herd, &parsed, paused, None),
+        Err(e) => vec![format!(
+            "invalid {herd}.toml: {}",
+            format!("{e:#}").trim_end()
+        )],
+    }
+}
+
 fn describe(
     herd: &str,
     parsed: &HerdFile,

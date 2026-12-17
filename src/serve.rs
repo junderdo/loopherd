@@ -27,7 +27,7 @@ use crate::herd_log::HerdLog;
 use client::RemoteLog;
 use identity::Identity;
 pub use identity::hex;
-pub use join::{Join, default_device_name, join, live_herds};
+pub use join::{Join, Joined, default_device_name, join, joined, live_herds, paired_url};
 pub use journal::JournaledLog;
 pub use mirror::{Mirror, run as mirror};
 use trust::Refused;

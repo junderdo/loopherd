@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
-use super::client::Pairing;
+use super::client::{Pairing, RemoteLog};
 use super::identity::hex;
 use super::trust::{is_device_name, write_private};
 use crate::ledger::AgentRecord;
@@ -72,6 +72,60 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
     crate::config::set_joined_authority(&config, &url)?;
     writeln!(out, "joined {url} as {}", join.device)?;
     Ok(())
+}
+
+/// This machine's pairing with the authority it joined, as [`join`] kept it.
+pub struct Joined {
+    pub url: String,
+    pub pin: [u8; 32],
+    pub log: RemoteLog,
+}
+
+/// The authority `config_dir`'s `authority/client.json` pairs this machine with.
+pub fn joined(config_dir: &Path) -> Result<Joined> {
+    #[derive(serde::Deserialize)]
+    struct Client {
+        url: String,
+        token: String,
+        pin: String,
+    }
+    let path = config_dir.join("authority").join("client.json");
+    let again = || {
+        format!(
+            "read {}; run `loopherd authority join` again",
+            path.display()
+        )
+    };
+    let text = std::fs::read_to_string(&path).with_context(again)?;
+    let client: Client = serde_json::from_str(&text).with_context(again)?;
+    let pin = unhex(&client.pin).with_context(again)?;
+    let log = RemoteLog::new(address(&client.url)?, pin, client.token)?;
+    Ok(Joined {
+        url: client.url,
+        pin,
+        log,
+    })
+}
+
+/// The URL in `config_dir`'s `authority/client.json`, if this machine holds a pairing.
+pub fn paired_url(config_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(config_dir.join("authority").join("client.json")).ok()?;
+    let client: serde_json::Value = serde_json::from_str(&text).ok()?;
+    client["url"].as_str().map(str::to_string)
+}
+
+fn unhex(text: &str) -> Result<[u8; 32]> {
+    let bytes: Option<Vec<u8>> = (0..text.len())
+        .step_by(2)
+        .map(|i| {
+            text.get(i..i + 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
+        .collect();
+    match bytes.map(<[u8; 32]>::try_from) {
+        Some(Ok(pin)) => Ok(pin),
+        _ => bail!("the pin {text:?} isn't 64 hex digits"),
+    }
 }
 
 /// This machine's hostname as a device name, its other characters turned to `-`.
@@ -172,6 +226,14 @@ mod tests {
         ]
         .into();
         assert_eq!(live_herds(&ledger), ["alpha", "loner (no herd)"]);
+    }
+
+    #[test]
+    fn a_pin_reads_back_from_the_hex_join_wrote() {
+        let pin: [u8; 32] = std::array::from_fn(|i| (i * 7) as u8);
+        assert_eq!(unhex(&crate::serve::hex(&pin)).unwrap(), pin);
+        assert!(unhex("abc").is_err());
+        assert!(unhex(&"zz".repeat(32)).is_err());
     }
 
     #[test]

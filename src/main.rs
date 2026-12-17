@@ -25,6 +25,7 @@ mod herdr;
 mod herdr_keys;
 mod init;
 mod install_hook;
+mod joined;
 mod land;
 mod lead;
 mod ledger;
@@ -1002,6 +1003,16 @@ fn main() -> ExitCode {
             )
             .exit();
     };
+    if let Some(joined) = joined_url()
+        && let Some((name, result)) = run_joined(&command, &joined.url)
+    {
+        if let Some(problem) = &joined.unread_config
+            && !name.ends_with("-hook")
+        {
+            eprintln!("loopherd {name}: warning: {problem}");
+        }
+        return finish(name, result);
+    }
     let authority = EmbeddedAuthority::from_env().context("ledger");
     if let Some((name, why)) = refused_to_leads(&command)
         && let Ok(authority) = &authority
@@ -1211,6 +1222,10 @@ fn main() -> ExitCode {
             ("min-herdr", Ok(0))
         }
     };
+    finish(command, result)
+}
+
+fn finish(command: &str, result: Result<i32>) -> ExitCode {
     match result {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
@@ -1218,6 +1233,186 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The authority this machine joined.
+struct JoinedUrl {
+    url: String,
+    /// Why `config.toml` couldn't be read, when the pairing named the URL instead.
+    unread_config: Option<String>,
+}
+
+/// The authority this machine joined, `None` when it is embedded or serves
+/// one. A `config.toml` that can't be read leaves a machine holding a
+/// pairing joined, so the host's commands still refuse there.
+fn joined_url() -> Option<JoinedUrl> {
+    let dir = herd::config_dir_from_env()?;
+    match config::joined_authority(&dir.join("config.toml")) {
+        Ok(url) => url.map(|url| JoinedUrl {
+            url,
+            unread_config: None,
+        }),
+        Err(e) => serve::paired_url(&dir).map(|url| JoinedUrl {
+            url,
+            unread_config: Some(format!(
+                "{e:#}; this machine holds a pairing, so it acts as joined"
+            )),
+        }),
+    }
+}
+
+/// Runs `command` as a machine joined to `url` does (D277), or `None` for
+/// one that runs as it does anywhere: the read commands go to the
+/// authority, the herd's host commands refuse, and hooks stay silent, since
+/// no member runs here.
+fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>)> {
+    if let Some(name) = host_only(command) {
+        let refusal =
+            anyhow!("`{name}` runs on the herd's host; this machine is joined to {url} (D277)");
+        return Some((name, Err(refusal)));
+    }
+    Some(match command {
+        Command::Herds { .. } => ("herds", run_joined_herds(url)),
+        Command::Status { all, strays, json } => (
+            "status",
+            run_joined_status(
+                Options {
+                    all: *all,
+                    strays: *strays,
+                },
+                *json,
+            ),
+        ),
+        Command::Reports {
+            names,
+            herd,
+            all,
+            since,
+            tail,
+        } => (
+            "reports",
+            joined_authority().and_then(|(a, _)| {
+                run_reports(&a, names.clone(), herd.clone(), *all, *since, *tail)
+            }),
+        ),
+        Command::Watch { herds, timeout, .. } => (
+            "watch",
+            run_joined_watch(herds, timeout.map(Duration::from_secs)),
+        ),
+        Command::Read { .. } => (
+            "read",
+            Err(anyhow!(
+                "`read` shows a member's pane, which stays on the herd's host; \
+                 this machine is joined to {url} (D277)"
+            )),
+        ),
+        Command::StopHook => ("stop-hook", Ok(0)),
+        Command::HerdrEventHook => ("herdr-event-hook", Ok(0)),
+        Command::SessionHook => ("session-hook", Ok(0)),
+        Command::PromptHook => ("prompt-hook", Ok(0)),
+        Command::SubagentHook => ("subagent-hook", Ok(0)),
+        Command::PermissionHook => ("permission-hook", Ok(0)),
+        Command::ToolHook => ("tool-hook", Ok(0)),
+        Command::FileHook => ("file-hook", Ok(0)),
+        _ => return None,
+    })
+}
+
+/// The commands only the herd's host runs (D277), named as they're typed.
+fn host_only(command: &Command) -> Option<&'static str> {
+    Some(match command {
+        Command::Spawn(_) => "spawn",
+        Command::Add(_) => "add",
+        Command::Retire { .. } => "retire",
+        Command::Release { .. } => "release",
+        Command::Revive { .. } => "revive",
+        Command::Lead(_) => "lead",
+        Command::Restart { .. } => "restart",
+        Command::View { .. } => "view",
+        Command::Init(_) => "init",
+        Command::Herd { action } => match action {
+            HerdAction::Set { .. } => "herd set",
+            HerdAction::Unset { .. } => "herd unset",
+            HerdAction::Upgrade { .. } => "herd upgrade",
+            HerdAction::Remove { .. } => "herd remove",
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// This machine's view of the authority it joined, caught up.
+fn joined_authority() -> Result<(joined::JoinedAuthority, serve::Joined)> {
+    let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
+    let pairing = serve::joined(&config)?;
+    let log: std::sync::Arc<dyn herd_log::HerdLog> = std::sync::Arc::new(pairing.log.clone());
+    let mut authority = joined::JoinedAuthority::from_env(log, &pairing.pin)?;
+    authority.sync()?;
+    Ok((authority, pairing))
+}
+
+fn run_joined_herds(url: &str) -> Result<i32> {
+    let (authority, _) = joined_authority()?;
+    let names = authority.herds().names()?;
+    if names.is_empty() {
+        println!("no herds on {url}");
+    }
+    for herd in names {
+        let paused = match authority.paused().read(&herd).pause() {
+            Some(pause) => format!("paused {}", pause.when()),
+            None => "paused no".into(),
+        };
+        let text = authority.herds().read(&herd)?;
+        for line in herd::describe_served(&herd, &text, &paused) {
+            println!("{line}");
+        }
+    }
+    Ok(0)
+}
+
+fn run_joined_status(options: Options, json: bool) -> Result<i32> {
+    use std::io::IsTerminal;
+    let (authority, _) = joined_authority()?;
+    let format = match json {
+        true => Format::Json,
+        false => Format::Text {
+            color: std::io::stdout().is_terminal(),
+        },
+    };
+    let out = joined::status(&authority, options, format)?;
+    print!("{}", out.stdout);
+    for line in out.stderr.lines() {
+        eprintln!("loopherd status: {line}");
+    }
+    Ok(out.code)
+}
+
+fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> {
+    let (mut authority, pairing) = joined_authority()?;
+    for herd in herds {
+        if !authority.states().contains_key(herd) {
+            eprintln!(
+                "loopherd watch: warning: {} has no herd {herd}",
+                pairing.url
+            );
+        }
+    }
+    let remote = pairing.log;
+    let follows: std::sync::Arc<joined::Follows> =
+        std::sync::Arc::new(move |herd: &str, cursor: u64| {
+            Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
+        });
+    let Some(wake) = joined::watch(&mut authority, follows, herds, timeout)? else {
+        return Ok(2);
+    };
+    let mut out = std::io::stdout().lock();
+    wake.lines
+        .iter()
+        .try_for_each(|line| writeln!(out, "{line}"))
+        .and_then(|()| out.flush())
+        .context("print the wake; left it unread")?;
+    wake.mark_read(authority.place())?;
+    Ok(0)
 }
 
 /// The commands a lead's pane refuses, named, with why (D110). Commands a
@@ -3363,18 +3558,51 @@ fn run_doctor(
         }
         Ok(checks)
     });
-    let checks = match checks {
+    let mut checks = match checks {
         Ok(checks) => checks,
         Err(e) => {
             eprintln!("loopherd doctor: {e:#}");
             return Ok(2);
         }
     };
+    if let Some(joined) = joined_url() {
+        checks.push(authority_check(&joined.url));
+    }
     match json {
         true => println!("{}", doctor::json(&checks)),
         false => print!("{}", doctor::text(&checks, verbose)),
     }
     Ok(doctor::exit_code(&checks))
+}
+
+/// Whether the authority this machine joined answers it, with its paired certificate and token.
+fn authority_check(url: &str) -> doctor::Check {
+    let reached = herd::config_dir_from_env()
+        .context(dirs::Unset::Config)
+        .and_then(|config| serve::joined(&config))
+        .and_then(|pairing| Ok(herd_log::HerdLog::herds(&pairing.log)?));
+    let (status, detail, fix) = match reached {
+        Ok(herds) => (
+            doctor::Status::Ok,
+            format!("{url} answers, serving {} herds", herds.len()),
+            None,
+        ),
+        Err(e) => (
+            doctor::Status::Failure,
+            format!("{url}: {e:#}"),
+            Some(
+                "start `loopherd authority serve` on the herd's host, \
+                 or pair again with `loopherd authority join`"
+                    .to_string(),
+            ),
+        ),
+    };
+    doctor::Check {
+        name: "authority".into(),
+        status,
+        detail,
+        fix,
+    }
 }
 
 fn run_update(
