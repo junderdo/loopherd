@@ -2,13 +2,13 @@
 # @READY_FOR_AGENT@ and none of blocked, @NEEDS_INFO@, @READY_FOR_HUMAN@, oldest
 # first, matching labels whatever their case.
 # $types maps a label to the branch type (else feat); a skill:<name> label
-# names the skill the worker builds with (else tdd).@ROUTING_NOTE@
+# names the skill the worker builds with (else tdd).@ROUTING_NOTE@@HERD_NOTE@
 source = '''
 @GH@ issue list --repo @OWNER_REPO@ --state open @READY_LABEL@--limit 1000 --json number,title,labels --jq '
   {"bug": "fix", "documentation": "docs"} as $types
   | sort_by(.number)[]
   | [.labels[].name | ascii_downcase] as $labels
-  | select(any($labels[]; . == "blocked" or . == "@NEEDS_INFO_LC@" or . == "@READY_FOR_HUMAN_LC@") | not)
+@HERD_SOURCE@  | select(any($labels[]; . == "blocked" or . == "@NEEDS_INFO_LC@" or . == "@READY_FOR_HUMAN_LC@") | not)
 @GITHUB_GRILLING@  | ([$labels[] | $types[.] | values][0] // "feat") as $type
   | ([$labels[] | select(startswith("skill:")) | ltrimstr("skill:") | select(test("^[a-z0-9._:-]+$"))][0] // "tdd") as $skill
 @ROUTE@  | ([.title | ascii_downcase | scan("[a-z0-9]+")][:5] | join("-")) as $slug
@@ -16,13 +16,13 @@ source = '''
 '''
 # Prints "<number> <title>" per open issue the source leaves out, but for
 # blocked ones, oldest first, matching labels whatever their case. Ones waiting
-# on the human stay, @READY_FOR_AGENT@ or not: they are what a dry queue forgets.@BACKLOG_NOTE@
+# on the human stay, @READY_FOR_AGENT@ or not: they are what a dry queue forgets.@BACKLOG_NOTE@@HERD_BACKLOG_NOTE@
 backlog = '''
 @GH@ issue list --repo @OWNER_REPO@ --state open --limit 1000 --json number,title,labels --jq '
   sort_by(.number)[]
   | [.labels[].name | ascii_downcase] as $labels
   | select(any($labels[]; . == "blocked") | not)
-  | select(@GITHUB_CLAIMABLE@ | not
-      or any($labels[]; . == "@NEEDS_INFO_LC@" or . == "@READY_FOR_HUMAN_LC@"))
+@HERD_BACKLOG@  | select(@BACKLOG_TWICE@@GITHUB_CLAIMABLE@ | not
+      or any($labels[]; . == "@NEEDS_INFO_LC@" or . == "@READY_FOR_HUMAN_LC@")@BACKLOG_TWICE_END@)
   | "\(.number) \(.title)"'
 '''

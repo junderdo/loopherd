@@ -83,12 +83,13 @@ fn checkout_above(common: &Path) -> Result<PathBuf> {
 /// branch that origin's is ahead of is fast-forwarded to it, so the new member
 /// sees what was pushed meanwhile.
 ///
-/// `held_by` names a live agent working in the worktree at the spawn path,
-/// which is then never moved.
-pub fn ensure_worktree(repo: &Path, branch: &str, held_by: Option<&str>) -> Result<PathBuf> {
+/// `occupant` names a live agent that may work in the worktree at the spawn
+/// path, which is then never moved. It is asked before catch-up reaches origin
+/// and again just before the fast-forward.
+pub fn ensure_worktree(repo: &Path, branch: &str, occupant: Option<Occupant>) -> Result<PathBuf> {
     if let Some(existing) = find_worktree(repo, branch)? {
         if same_dir(&existing, &worktree_path(repo, branch)) {
-            catch_up_with_origin(repo, &existing, branch, held_by);
+            catch_up_with_origin(repo, &existing, branch, occupant);
         }
         return Ok(existing);
     }
@@ -214,18 +215,32 @@ fn windows_settings(_: &Path) -> Vec<String> {
     Vec::new()
 }
 
+/// Names a live agent that may work in a worktree, or fails when it can't tell.
+pub type Occupant<'a> = &'a dyn Fn() -> Result<Option<String>>;
+
+/// Why a worktree `occupant` names an agent in is left as is.
+fn occupied(occupant: Option<Occupant>) -> Result<Option<String>> {
+    let Some(occupant) = occupant else {
+        return Ok(None);
+    };
+    Ok(occupant()
+        .context("herdr couldn't say who works in it")?
+        .map(|agent| format!("{agent} is working in it")))
+}
+
 /// Fast-forwards the worktree at `path` to origin's `branch` when that is
-/// strictly ahead. Never fails: when `held_by` works in it, it has changes or
-/// an operation in progress, origin can't be asked within [`CATCH_UP_TIMEOUT`],
+/// strictly ahead. Never fails: when `occupant` names an agent in it, before
+/// origin is asked or just before the fast-forward, it has changes or an
+/// operation in progress, origin can't be asked within [`CATCH_UP_TIMEOUT`],
 /// or any git call fails, it is left as is with a warning; a branch with
 /// commits origin lacks is left as is.
-fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str, held_by: Option<&str>) {
-    let left = match (held_by, remote_timeout()) {
-        (Some(agent), _) => Some(format!("{agent} is working in it")),
-        (None, Err(e)) => Some(format!("{e:#}")),
-        (None, Ok(timeout)) => {
+fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str, occupant: Option<Occupant>) {
+    let left = match (occupied(occupant), remote_timeout()) {
+        (Err(e), _) | (Ok(None), Err(e)) => Some(format!("{e:#}")),
+        (Ok(Some(why)), _) => Some(why),
+        (Ok(None), Ok(timeout)) => {
             let within = timeout.min(CATCH_UP_TIMEOUT);
-            catch_up(repo, path, branch, within).unwrap_or_else(|e| {
+            catch_up(repo, path, branch, within, occupant).unwrap_or_else(|e| {
                 // The timeout's own hint offers a limit catch-up never waits past.
                 Some(match e.downcast_ref::<TimedOut>() {
                     Some(_) => format!(
@@ -246,9 +261,15 @@ fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str, held_by: Option<
 }
 
 /// [`catch_up_with_origin`]'s work, with why it left the worktree as is, if it did.
-fn catch_up(repo: &Path, path: &Path, branch: &str, within: Duration) -> Result<Option<String>> {
+fn catch_up(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    within: Duration,
+    occupant: Option<Occupant>,
+) -> Result<Option<String>> {
     if is_clone(repo, path)? {
-        return catch_up_clone(repo, path, branch, within);
+        return catch_up_clone(repo, path, branch, within, occupant);
     }
     if let Some(op) = operation_in_progress(repo, path)? {
         return Ok(Some(format!("a {op} is in progress")));
@@ -274,6 +295,9 @@ fn catch_up(repo: &Path, path: &Path, branch: &str, within: Duration) -> Result<
     if ours == theirs || !is_ancestor(repo, &ours, &theirs)? {
         return Ok(None);
     }
+    if let Some(why) = occupied(occupant)? {
+        return Ok(Some(why));
+    }
     let merge = [&NO_HOOKS[..], &["merge", "--quiet", "--ff-only", &theirs]].concat();
     git_at(repo, path, &merge)?;
     Ok(None)
@@ -286,6 +310,7 @@ fn catch_up_clone(
     path: &Path,
     branch: &str,
     within: Duration,
+    occupant: Option<Occupant>,
 ) -> Result<Option<String>> {
     let clone = Borrowed::new(repo, path)?;
     if let Some(op) = clone.operation() {
@@ -309,6 +334,9 @@ fn catch_up_clone(
     let ours = &clone.head;
     if ours == &theirs || !has_commit(repo, ours) || !is_ancestor(repo, ours, &theirs)? {
         return Ok(None);
+    }
+    if let Some(why) = occupied(occupant)? {
+        return Ok(Some(why));
     }
     let tracking = format!("refs/remotes/origin/{branch}");
     let merge = ["merge", "--quiet", "--ff-only", &theirs];
@@ -4192,7 +4220,7 @@ mod tests {
             origin_aliased_to(&repo, &served);
             git_in(&repo, &["config", key, "never"]);
 
-            catch_up(&repo, &kept, "feat/x", CATCH_UP_TIMEOUT).unwrap();
+            catch_up(&repo, &kept, "feat/x", CATCH_UP_TIMEOUT, None).unwrap();
 
             assert_eq!(head(&kept), answer, "{key}");
         }
@@ -4215,7 +4243,7 @@ mod tests {
             std::fs::write(lock, "").unwrap();
         }
 
-        let err = catch_up(&repo, &kept, "feat/x", CATCH_UP_TIMEOUT).unwrap_err();
+        let err = catch_up(&repo, &kept, "feat/x", CATCH_UP_TIMEOUT, None).unwrap_err();
 
         let err = format!("{err:#}");
         for lock in &left {
@@ -4233,9 +4261,39 @@ mod tests {
         let (kept, _) = kept_behind_origin(root.path(), &repo);
         let ours = head(&kept);
 
-        let wt = ensure_worktree(&repo, "feat/x", Some("b-x")).unwrap();
+        let wt = ensure_worktree(&repo, "feat/x", Some(&|| Ok(Some("b-x".into())))).unwrap();
 
         assert!(is_clone(&repo, &wt).unwrap());
+        assert_eq!(head(&wt), ours);
+    }
+
+    #[test]
+    fn a_kept_clone_an_agent_starts_in_while_origin_is_asked_is_left_as_is() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let ours = head(&kept);
+        let asked = std::cell::Cell::new(0);
+        let started_after_the_first_ask = || {
+            asked.set(asked.get() + 1);
+            Ok((asked.get() > 1).then(|| "b-x".to_string()))
+        };
+
+        let wt = ensure_worktree(&repo, "feat/x", Some(&started_after_the_first_ask)).unwrap();
+
+        assert!(asked.get() > 1);
+        assert_eq!(head(&wt), ours);
+    }
+
+    #[test]
+    fn a_kept_clone_is_left_as_is_when_herdr_cant_say_who_works_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, _) = kept_behind_origin(root.path(), &repo);
+        let ours = head(&kept);
+
+        let wt = ensure_worktree(&repo, "feat/x", Some(&|| bail!("herdr is down"))).unwrap();
+
         assert_eq!(head(&wt), ours);
     }
 

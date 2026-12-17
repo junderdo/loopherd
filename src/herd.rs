@@ -2557,6 +2557,7 @@ args = ["--model", "opus"]
         )
         .unwrap();
 
+        let (config, _repo) = worker_config("sandbox = \"off\"");
         let spawned = herdr();
         let spawn_req = resolve(&config.paths(), &req).unwrap();
         crate::spawn::spawn(

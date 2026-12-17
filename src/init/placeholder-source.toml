@@ -1,7 +1,7 @@
 # Fill in from docs/agents/issue-tracker.md: a shell command printing
 # "@SOURCE_PRINTS@" per ready task, oldest first@ROUTING_NOTE@. Then adapt
 # the issue template's done check and prompt to the same tracker. Until this
-# is set, `loopherd herds` reports the herd invalid and feed refuses it.
+# is set, `loopherd herds` reports the herd invalid and feed refuses it.@HERD_NOTE@
 source = ""
 # Fill in the same way: a shell command printing "<key> <title>" per open task
 # that isn't ready, leaving out blocked ones and keeping ones waiting on the

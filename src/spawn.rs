@@ -85,8 +85,8 @@ impl Checkout {
     fn ensure(&self, repo: &Path, herdr: &dyn Herdr) -> Result<PathBuf> {
         match self {
             Checkout::Branch(branch) => {
-                let held_by = live_agent_in(herdr, &worktree_path(repo, branch))?;
-                ensure_worktree(repo, branch, held_by.as_deref())
+                let dir = worktree_path(repo, branch);
+                ensure_worktree(repo, branch, Some(&|| live_agent_in(herdr, &dir)))
             }
             Checkout::Detached(slug) => ensure_detached_clone(repo, slug),
             Checkout::Ensured { path, .. } => Ok(path.clone()),
@@ -102,24 +102,25 @@ impl Checkout {
     }
 }
 
-/// A live agent whose pane's directory is `dir` or inside it, as `<name> in pane <id>`.
+/// A live agent whose pane's directory is `dir` or inside it, or one herdr
+/// can't say the directory of, as `<name> in pane <id>`.
 fn live_agent_in(herdr: &dyn Herdr, dir: &Path) -> Result<Option<String>> {
     let agents = herdr.agents()?;
     let Ok(dir) = dir.canonicalize() else {
         return Ok(None);
     };
-    Ok(agents
-        .into_iter()
-        .find(|a| {
-            a.cwd
-                .as_ref()
-                .and_then(|cwd| cwd.canonicalize().ok())
-                .is_some_and(|cwd| cwd.starts_with(&dir))
-        })
-        .map(|a| {
-            let name = a.name.as_deref().unwrap_or("an agent");
-            format!("{name} in pane {}", a.pane_id)
-        }))
+    let inside = |cwd: &PathBuf| cwd.canonicalize().is_ok_and(|cwd| cwd.starts_with(&dir));
+    Ok(agents.into_iter().find_map(|a| {
+        let name = a.name.as_deref().unwrap_or("an agent");
+        match &a.cwd {
+            None => Some(format!(
+                "{name} in pane {}, whose directory herdr can't say,",
+                a.pane_id
+            )),
+            Some(cwd) if inside(cwd) => Some(format!("{name} in pane {}", a.pane_id)),
+            Some(_) => None,
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -666,7 +667,6 @@ mod tests {
     #[cfg(unix)]
     use crate::worktree::testing::current_branch;
     use crate::worktree::testing::repo_with_origin;
-    #[cfg(unix)]
     use crate::worktree::testing::{behind_origin, head};
 
     /// Trust kept beside `repo`'s project dir, which a test's temp dir holds.
@@ -1086,7 +1086,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn a_kept_worktree_a_live_agent_works_in_is_not_moved_to_origins_branch() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -1106,6 +1105,43 @@ mod tests {
 
         assert_eq!(herdr.tabs()[0].cwd, kept);
         assert_eq!(head(&kept), before);
+    }
+
+    #[test]
+    fn a_kept_worktree_is_not_moved_while_an_agent_works_where_herdr_cant_say() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let kept = ensure_worktree(&repo, "feat/x", None).unwrap();
+        let (kept, _) = behind_origin(root.path(), kept);
+        let before = head(&kept);
+        let herdr = herdr().with_live_agent(Some("b-y"), None, "w2:p7");
+        let req = SpawnRequest {
+            repo: repo.clone(),
+            worktree: Some("feat/x".into()),
+            ..request("a")
+        };
+
+        run(&herdr, &mut MemLedger::default(), &req).unwrap();
+
+        assert_eq!(head(&kept), before);
+    }
+
+    #[test]
+    fn an_agent_outside_a_kept_worktree_doesnt_stop_its_catch_up() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let kept = ensure_worktree(&repo, "feat/x", None).unwrap();
+        let (kept, theirs) = behind_origin(root.path(), kept);
+        let herdr = herdr().with_agent_at("b-y", "w2:p7", root.path());
+        let req = SpawnRequest {
+            repo: repo.clone(),
+            worktree: Some("feat/x".into()),
+            ..request("a")
+        };
+
+        run(&herdr, &mut MemLedger::default(), &req).unwrap();
+
+        assert_eq!(head(&kept), theirs);
     }
 
     #[test]

@@ -53,7 +53,7 @@ the human's answer, leaving out your own.
   if they name no place, write `docs/adr/<NNNN>-<slug>.md`, numbered one past
   the highest there. Say it came from a batch grill the human accepted.
 - File the implementation issues the accepted batch lists, as
-  @TRACKER_DOC@ says, marking ready only the ones it says.
+  @TRACKER_DOC@ says, marking ready only the ones it says@FILE_LABEL@.
 - @GRILL_HAND_IN@
 - Finish with `loopherd report --kind done "<@HANDED_IN@ and one-line summary>"`.
 

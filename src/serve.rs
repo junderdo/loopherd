@@ -1,20 +1,21 @@
 //! `loopherd authority serve`: herd logs over TLS, on the wire `docs/protocol.md` describes.
 
 mod client;
-mod devices;
 mod http;
 mod identity;
+mod join;
 mod journal;
 mod socket;
 #[cfg(test)]
 mod tests;
+mod trust;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -25,17 +26,22 @@ use crate::herd_log::HerdLog;
 use client::RemoteLog;
 use identity::Identity;
 pub use identity::hex;
+pub use join::{Join, default_device_name, join, live_herds};
 pub use journal::JournaledLog;
+use trust::Refused;
+pub use trust::Trust;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection may take to send its request head.
+pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 pub struct Config {
     pub listen: Vec<SocketAddr>,
-    pub identity_dir: PathBuf,
-    pub devices: PathBuf,
+    /// The config dir's `authority/`: the certificate, its key, and the trust files.
+    pub dir: PathBuf,
     pub log: Arc<dyn HerdLog>,
+    pub head_timeout: Duration,
 }
 
 pub struct Running {
@@ -46,11 +52,12 @@ pub struct Running {
 }
 
 pub fn start(config: Config) -> Result<Running> {
-    let identity = Identity::load_or_create(&config.identity_dir)?;
+    let identity = Identity::load_or_create(&config.dir)?;
     let shared = Arc::new(Shared {
         tls: identity.server_config()?,
-        devices: devices::Devices::at(config.devices),
+        trust: Trust::at(config.dir),
         log: config.log,
+        head_timeout: config.head_timeout,
     });
     let listeners = config
         .listen
@@ -75,6 +82,11 @@ pub fn start(config: Config) -> Result<Running> {
         stop,
         accepting,
     })
+}
+
+/// The SHA-256 of the certificate `serve` presents from `dir`, made now if it has none yet.
+pub fn fingerprint(dir: &std::path::Path) -> Result<[u8; 32]> {
+    Ok(Identity::load_or_create(dir)?.fingerprint)
 }
 
 impl Running {
@@ -131,19 +143,20 @@ fn accept(listener: TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
 
 struct Shared {
     tls: Arc<ServerConfig>,
-    devices: devices::Devices,
+    trust: Trust,
     log: Arc<dyn HerdLog>,
+    head_timeout: Duration,
 }
 
 impl Shared {
     fn connection(&self, tcp: TcpStream) {
-        let _ = tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        let _ = tcp.set_read_timeout(Some(self.head_timeout));
         let _ = tcp.set_write_timeout(Some(WRITE_TIMEOUT));
         let Ok(conn) = ServerConnection::new(self.tls.clone()) else {
             return;
         };
         let mut stream = StreamOwned::new(conn, tcp);
-        let Ok(head) = http::read_head(&mut stream, Instant::now() + HANDSHAKE_TIMEOUT) else {
+        let Ok(head) = http::read_head(&mut stream, Instant::now() + self.head_timeout) else {
             return;
         };
         match self.dispatch(&mut stream, &head) {
@@ -155,7 +168,12 @@ impl Shared {
                     tungstenite::protocol::Role::Server,
                     None,
                 );
-                socket::run(socket, &upgrade.herd, self.log.as_ref());
+                let still_paired = || {
+                    self.trust
+                        .authorize(&upgrade.token)
+                        .map(|device| device.is_some())
+                };
+                socket::run(socket, &upgrade.herd, self.log.as_ref(), &still_paired);
             }
             Err(failure) => failure.send(&mut stream),
         }
@@ -166,15 +184,23 @@ impl Shared {
         stream: &mut Conn,
         head: &http::Head,
     ) -> Result<Option<Upgrade>, http::Failure> {
-        if head.method != "GET" {
-            return Err(http::Failure::new(
-                405,
-                "method_not_allowed",
-                "the authority only reads over GET",
-            ));
-        }
         let path = head.path.split('?').next().unwrap_or_default();
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        match (head.method.as_str(), segments.as_slice()) {
+            ("POST", ["v1", "pair"]) => {
+                let paired = self.pair(stream, head)?;
+                http::reply_json(stream, 200, &paired);
+                return Ok(None);
+            }
+            ("GET", _) => {}
+            _ => {
+                return Err(http::Failure::new(
+                    405,
+                    "method_not_allowed",
+                    "the authority reads over GET and pairs over POST /v1/pair",
+                ));
+            }
+        }
         match segments.as_slice() {
             ["v1", "herds"] => {
                 self.authorize(head)?;
@@ -187,32 +213,70 @@ impl Shared {
         }
     }
 
+    fn pair(
+        &self,
+        stream: &mut Conn,
+        head: &http::Head,
+    ) -> Result<serde_json::Value, http::Failure> {
+        let bad = |why: &str| http::Failure::new(400, "bad_message", why.to_string());
+        let body = http::read_body(stream, head).map_err(|e| bad(&e.to_string()))?;
+        let request: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|_| bad("send {\"code\": …, \"device\": …}"))?;
+        let (Some(code), Some(device)) = (request["code"].as_str(), request["device"].as_str())
+        else {
+            return Err(bad("send {\"code\": …, \"device\": …}"));
+        };
+        match self.trust.redeem(code, device, SystemTime::now()) {
+            Ok(Ok(token)) => Ok(json!({ "device": device, "token": token })),
+            Ok(Err(Refused::BadDeviceName)) => Err(http::Failure::new(
+                400,
+                "bad_device_name",
+                "a device name is 1 to 64 letters, digits, -, _ or ., starting with a letter or digit",
+            )),
+            Ok(Err(Refused::BadCode)) => Err(http::Failure::new(
+                403,
+                "bad_pairing_code",
+                "that pairing code is wrong, used or expired",
+            )),
+            Ok(Err(Refused::DeviceExists)) => Err(http::Failure::new(
+                409,
+                "device_exists",
+                format!("a device named {device} is already paired; revoke it first"),
+            )),
+            Err(e) => Err(internal(format!("{e:#}"))),
+        }
+    }
+
     fn upgrade(&self, head: &http::Head, raw: &str) -> Result<Upgrade, http::Failure> {
-        self.authorize(head)?;
+        let token = self.authorize(head)?;
         let herd = http::percent_decode(raw)
             .filter(|herd| crate::herd::is_name(herd))
             .ok_or_else(|| http::Failure::new(400, "bad_herd_name", "that is not a herd name"))?;
         let key = http::websocket_key(head)
             .ok_or_else(|| http::Failure::new(426, "bad_message", "the log is a WebSocket"))?;
-        Ok(Upgrade { herd, key })
+        Ok(Upgrade { herd, key, token })
     }
 
+    /// The request's bearer token, if a paired device holds it.
     fn authorize(&self, head: &http::Head) -> Result<String, http::Failure> {
         let token = http::bearer_token(head).ok_or_else(|| {
             http::Failure::new(401, "unauthorized", "send Authorization: Bearer <token>")
         })?;
-        self.devices
-            .authorize(token)
-            .map_err(internal)?
-            .ok_or_else(|| {
-                http::Failure::new(401, "unauthorized", "that token is not a paired device's")
-            })
+        match self.trust.authorize(token).map_err(internal)? {
+            Some(_) => Ok(token.to_string()),
+            None => Err(http::Failure::new(
+                401,
+                "unauthorized",
+                "that token is not a paired device's",
+            )),
+        }
     }
 }
 
 struct Upgrade {
     herd: String,
     key: String,
+    token: String,
 }
 
 type Conn = StreamOwned<ServerConnection, TcpStream>;
