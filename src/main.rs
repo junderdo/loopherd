@@ -24,6 +24,7 @@ mod herd_view;
 mod herdr;
 mod herdr_keys;
 mod init;
+mod install_allows;
 mod install_hook;
 mod joined;
 mod keeper;
@@ -664,6 +665,14 @@ enum Command {
         #[arg(long)]
         remove: bool,
     },
+    /// Allow the shepherd's routine loopherd commands in Claude's user settings: the
+    /// lead's list plus watch, broker-restart, lead and spawn, each as `Bash(loopherd
+    /// <cmd>)` and `Bash(loopherd <cmd> *)`. Records the rules it adds to each settings
+    /// file in `allows` in the state dir; one already there is yours and never recorded
+    /// or removed. A
+    /// re-run adds new rules and drops recorded ones no longer in the set, and leaves
+    /// out a recorded rule you deleted. Backs the settings file up before changing it.
+    InstallAllows(InstallAllowsArgs),
     /// Print the oldest herdr loopherd supports, for the installer's herdr offers.
     #[command(hide = true)]
     MinHerdr,
@@ -807,6 +816,25 @@ enum HerdAction {
         #[arg(long)]
         keep_history: bool,
     },
+}
+
+/// A struct rather than inline fields: clap builds an inline variant's args in
+/// `Command`'s own augment_subcommands, whose debug frame nears Windows's 1 MB
+/// main-thread stack.
+#[derive(Args)]
+struct InstallAllowsArgs {
+    /// Take out only the recorded rules still in the settings.
+    #[arg(long)]
+    remove: bool,
+    /// Refresh only an install whose record exists; otherwise change nothing.
+    #[arg(long, conflicts_with = "remove")]
+    update: bool,
+    /// Edit this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
+    #[arg(long)]
+    settings: Option<PathBuf>,
+    /// Print the commands the rules allow, for the installer's offer.
+    #[arg(long, hide = true, conflicts_with_all = ["remove", "update", "settings"])]
+    commands: bool,
 }
 
 #[derive(Args)]
@@ -1219,6 +1247,7 @@ fn main() -> ExitCode {
         Command::InstallHerdrKeys { remove } => {
             ("install-herdr-keys", run_install_herdr_keys(remove))
         }
+        Command::InstallAllows(args) => ("install-allows", run_install_allows(args)),
         Command::MinHerdr => {
             println!("{}", doctor::MIN_HERDR);
             ("min-herdr", Ok(0))
@@ -4166,6 +4195,58 @@ fn hint_a_bare_install(err: anyhow::Error) -> anyhow::Error {
         ),
         false => err,
     }
+}
+
+fn run_install_allows(args: InstallAllowsArgs) -> Result<i32> {
+    let InstallAllowsArgs {
+        remove,
+        update,
+        settings,
+        commands,
+    } = args;
+    if commands {
+        println!("{}", install_allows::commands().join(", "));
+        return Ok(0);
+    }
+    let settings = match settings {
+        Some(path) => path,
+        None => install_hook::default_settings()?,
+    };
+    let state_dir = dirs::state(dirs::env).ok_or(dirs::Unset::State)?;
+    let record = install_allows::record_path(&state_dir);
+    let now = SystemTime::now();
+    let change = match (remove, update) {
+        (true, _) => install_allows::remove(&settings, &record, now)?,
+        (false, true) => match install_allows::update(&settings, &record, now)? {
+            Some(change) => change,
+            None => return Ok(0),
+        },
+        (false, false) => install_allows::install(&settings, &record, now)?,
+    };
+    let path = settings.display();
+    let count = |n: usize| match n {
+        1 => "1 allow rule".to_string(),
+        n => format!("{n} allow rules"),
+    };
+    if !change.added.is_empty() {
+        let added = count(change.added.len());
+        println!("added {added} for loopherd's routine commands to {path}");
+    }
+    if !change.removed.is_empty() {
+        let removed = count(change.removed.len());
+        println!("removed {removed} loopherd added from {path}");
+    }
+    if !change.theirs.is_empty() {
+        let theirs = count(change.theirs.len());
+        println!("left {theirs} already in {path} as yours");
+    }
+    if change.added.is_empty() && change.removed.is_empty() && change.theirs.is_empty() {
+        println!("loopherd's allow rules in {path} already up to date");
+    }
+    if let Some(backup) = change.backup {
+        println!("backup {}", backup.display());
+    }
+    Ok(0)
 }
 
 fn run_install_herdr_keys(remove: bool) -> Result<i32> {

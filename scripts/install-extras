@@ -3,12 +3,12 @@
 # checkout, and install.sh from the files a release tarball ships beside loopherd.
 #
 #   install-extras splash
-#   install-extras offers <agents> <skills> <herdr-plugin> <herdr-keys> <loopherd> [<settings file>]
+#   install-extras offers <agents> <skills> <herdr-plugin> <herdr-keys> <allows> <loopherd> [<settings file>]
 #
 # Each offer is ask, yes or no; ask reads its answer from stdin. Without a
 # terminal, ask skips, naming the scripts/install flag that adds the extra, or
-# printing the text of LOOPHERD_EXTRAS_NO_TERMINAL when it's set. Agents and skills also take
-# update, which refreshes only what is already installed.
+# printing the text of LOOPHERD_EXTRAS_NO_TERMINAL when it's set. Agents, skills and allows
+# also take update, which refreshes only what is already installed.
 # LOOPHERD_EXTRAS_RELEASE, set by install.sh, names the release tag whose herdr plugin to install.
 set -euo pipefail
 
@@ -40,8 +40,9 @@ play_splash() {
   splash_play
 }
 
+# The allows come last, and run whichever of the others are skipped.
 run_offers() {
-  local agents=$1 skills=$2 herdr_plugin=$3 herdr_keys=$4 loopherd=$5 settings=${6:-}
+  local agents=$1 skills=$2 herdr_plugin=$3 herdr_keys=$4 allows=$5 loopherd=$6 settings=${7:-}
   # shellcheck source=install-agents.bash
   source "$root/scripts/install-agents.bash"
   # shellcheck source=install-skills.bash
@@ -71,7 +72,8 @@ run_offers() {
     [[ -z "$check_herdr" ]] || herdr_below_minimum "$loopherd" || :
     [[ "$skills$herdr_plugin$herdr_keys" == nonono ]] ||
       echo "skipped the mattpocock-skills plugin and the herdr offers: they need jq; install it, then run this installer again"
-    return 0
+    offer_allows "$allows" "$loopherd" "$settings" || status=1
+    return "$status"
   fi
   # The plugin goes into the config dir beside --settings, like the hooks and agents (D27).
   # A failed install is reported, but the herdr offers still run before it fails the run.
@@ -82,11 +84,35 @@ run_offers() {
   fi
   if [[ -n "$check_herdr" ]] && herdr_below_minimum "$loopherd"; then
     [[ "$agents" == --update ]] || say_herdr_offers_skipped
+    offer_allows "$allows" "$loopherd" "$settings" || status=1
     return "$status"
   fi
   offer_herdr_plugin "$herdr_plugin" "$root/$herdr_plugin_dir/herdr-plugin.toml" "$settings"
   offer_herdr_keys "$herdr_keys" "$loopherd" "$settings"
+  offer_allows "$allows" "$loopherd" "$settings" || status=1
   return "$status"
+}
+
+# Usage: offer_allows <ask|yes|no|update> <installed loopherd> <--settings file, or empty>
+offer_allows() {
+  local want=$1 loopherd=$2 settings=$3 answer commands target
+  local run=("$loopherd" install-allows ${settings:+--settings "$settings"})
+  case "$want" in
+    no) return 0 ;;
+    update) "${run[@]}" --update; return ;;
+    ask)
+      if [[ ! -t 0 ]]; then
+        echo "skipped the allow rules for loopherd's commands (no terminal); ${LOOPHERD_EXTRAS_NO_TERMINAL:-add --with-allows to add them}"
+        return 0
+      fi
+      commands=$("$loopherd" install-allows --commands </dev/null 2>/dev/null) || commands=
+      target=${settings:-"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"}
+      echo "Project commands such as scripts/trello are yours to allow; this adds loopherd's own only."
+      read -r -p "Let Claude run loopherd's routine commands${commands:+ ($commands)} without asking, by adding allow rules to $target? [y/N] " answer || answer=
+      [[ "$answer" == [yY]* ]] || { echo "skipped the allow rules for loopherd's commands"; return 0; }
+      ;;
+  esac
+  "${run[@]}"
 }
 
 # Usage: herdr_below_minimum <installed loopherd>
@@ -121,11 +147,11 @@ case "${1:-}" in
   splash) play_splash ;;
   offers)
     shift
-    (($# == 5 || $# == 6)) || { echo "install-extras: offers takes <agents> <skills> <herdr-plugin> <herdr-keys> <loopherd> [<settings file>]" >&2; exit 2; }
+    (($# == 6 || $# == 7)) || { echo "install-extras: offers takes <agents> <skills> <herdr-plugin> <herdr-keys> <allows> <loopherd> [<settings file>]" >&2; exit 2; }
     run_offers "$@"
     ;;
   *)
-    echo "usage: install-extras splash | offers <agents> <skills> <herdr-plugin> <herdr-keys> <loopherd> [<settings file>]" >&2
+    echo "usage: install-extras splash | offers <agents> <skills> <herdr-plugin> <herdr-keys> <allows> <loopherd> [<settings file>]" >&2
     exit 2
     ;;
 esac

@@ -389,3 +389,8 @@ refuses.
   prompt unless its handoff is waiting.
   Plugins are global to the user, so never link or install one from a test
   or a dev session.
+- **Allow rules.** `scripts/install` offers, default no, to allow the
+  shepherd's routine loopherd commands in Claude's user settings
+  (`--with-allows` asks nothing); `loopherd install-allows --remove` takes
+  out only the rules it added (D274). A project's own commands are the
+  human's to allow.

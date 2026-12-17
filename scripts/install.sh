@@ -3,11 +3,12 @@
 #
 # Takes no options. Installs a released loopherd as ~/.local/bin/loopherd, its
 # Claude hooks and skill, then, like scripts/install, offers the agent types,
-# the mattpocock-skills plugin, the herdr plugin and its key bindings, asking
+# the mattpocock-skills plugin, the herdr plugin and its key bindings, and
+# allow rules for the shepherd's loopherd commands, asking
 # on /dev/tty, runs `loopherd setup` and, last, `loopherd doctor`.
 # LOOPHERD_NO_SPLASH=1 skips the splash. LOOPHERD_UPDATE=1, set by `loopherd
 # update`, also asks none of the offers, saying so: it refreshes only the agent
-# types loopherd installed and names the skills plugin's update, as
+# types and allow rules loopherd installed and names the skills plugin's update, as
 # `scripts/install --update` does. LOOPHERD_VERSION=vX.Y.Z pins a
 # release; LOOPHERD_RELEASE_BASE replaces
 # https://github.com/junderdo/loopherd/releases. Unless it does, the installed
@@ -141,11 +142,11 @@ run_extras() {
   if [ "$1" = splash ]; then
     bash "$extras" splash <"$tty"
   elif [ -n "$updating" ]; then
-    bash "$extras" offers update update no no "$bin_dir/loopherd" <"$tty" ||
+    bash "$extras" offers update update no no update "$bin_dir/loopherd" <"$tty" ||
       say "an extra failed to update (said above); the rest of the install is unaffected"
   else
     LOOPHERD_EXTRAS_NO_TERMINAL="run this installer again in a terminal to be asked" \
-      LOOPHERD_EXTRAS_RELEASE=$tag bash "$extras" offers ask ask ask ask "$bin_dir/loopherd" <"$tty" ||
+      LOOPHERD_EXTRAS_RELEASE=$tag bash "$extras" offers ask ask ask ask ask "$bin_dir/loopherd" <"$tty" ||
       say "an extra failed to install (said above); the rest of the install is unaffected"
   fi
 }

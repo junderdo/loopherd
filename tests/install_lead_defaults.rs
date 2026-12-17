@@ -153,9 +153,9 @@ fn a_first_install_on_a_terminal_asks_each_switch_and_keeps_the_rest_of_config_t
     let sandbox = Sandbox::new();
     sandbox.write_config("# mine\ncontext_window = 1000000\n");
 
-    // No to the agent types, then merge yes, install no, rebase yes, the rest
-    // by default, and Enter keeps revive_on_startup off.
-    let Some(out) = sandbox.install_on_terminal(&[], "n\ny\nn\ny\n\n\n\n") else {
+    // No to the agent types and the allow rules, then merge yes, install no,
+    // rebase yes, the rest by default, and Enter keeps revive_on_startup off.
+    let Some(out) = sandbox.install_on_terminal(&[], "n\nn\ny\nn\ny\n\n\n\n") else {
         return;
     };
 
@@ -181,7 +181,7 @@ fn once_lead_defaults_exist_a_plain_install_asks_nothing_about_them() {
     let text = "[lead_defaults]\nmerge = true\n\n[herdr_plugin]\nrevive_on_startup = false\n";
     sandbox.write_config(text);
 
-    let Some(out) = sandbox.install_on_terminal(&[], "n\n") else {
+    let Some(out) = sandbox.install_on_terminal(&[], "n\nn\n") else {
         return;
     };
 

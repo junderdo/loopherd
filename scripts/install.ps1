@@ -238,14 +238,14 @@ function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$L
         if ($What -eq "splash") {
             & $bash (& $slashed $extras) splash
         } elseif ($updating) {
-            & $bash (& $slashed $extras) offers update update no no (& $slashed $Loopherd)
+            & $bash (& $slashed $extras) offers update update no no update (& $slashed $Loopherd)
             if ($LASTEXITCODE -ne 0) { Say "an extra failed to update (said above); the rest of the install is unaffected" }
         } else {
             $env:LOOPHERD_EXTRAS_NO_TERMINAL = "run this installer again in a terminal to be asked"
             $env:LOOPHERD_EXTRAS_RELEASE = $Tag
             $PluginOffered.Value = $true
             try {
-                & $bash (& $slashed $extras) offers ask ask ask ask (& $slashed $Loopherd)
+                & $bash (& $slashed $extras) offers ask ask ask ask ask (& $slashed $Loopherd)
                 if ($LASTEXITCODE -ne 0) { Say "an extra failed to install (said above); the rest of the install is unaffected" }
             } finally {
                 Remove-Item Env:LOOPHERD_EXTRAS_NO_TERMINAL, Env:LOOPHERD_EXTRAS_RELEASE -ErrorAction SilentlyContinue
