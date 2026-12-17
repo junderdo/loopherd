@@ -69,8 +69,10 @@ comment with `scripts/trello show LH-{card}`, claim it (move to In Progress, com
 and resolve it with the skill its kind label names. Wayfinding output goes on this branch.
 
 Push as <gh-user>: `GH_TOKEN=$(gh auth token --user <gh-user>) git -c credential.helper= -c credential.helper='!gh auth git-credential' push ...`.
-Open the PR with --assignee @me, title `docs(LH-{card}): ...`, card URL as the first line. Comment the PR
-link and a three-line summary on the card and move it to Review. Never rebase or force-push.
+Open the PR with --assignee @me, title `docs(LH-{card}): ...`, card URL as the first line and
+`Requested by {requested_by}.` as the second. When that names a GitHub login, as `(@<login>)`, also pass
+`--assignee <login>`. Comment the PR link and a three-line summary on the card and move it to Review.
+Never rebase or force-push.
 
 If you hit a question only the human can answer, stop cleanly as the card workflow describes.
 Finish every stop with one report: `loopherd report --kind done "<PR link and summary>"`, or

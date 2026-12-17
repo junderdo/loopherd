@@ -94,7 +94,8 @@ impl Mirror<'_> {
         };
         let mut observed = herd_state::observe(self.authority, herd, self.home)?;
         let panes = add_panes(&mut observed, &folded, agents);
-        for (n, body) in (head + 1..).zip(herd_state::diff(&folded, &observed)) {
+        for (n, mut body) in (head + 1..).zip(herd_state::diff(&folded, &observed)) {
+            body["actor"] = Value::from("host");
             self.log
                 .append(herd, &format!("authority:{prefix}-{n}"), body)
                 .map_err(|e| anyhow!(e))?;
@@ -245,6 +246,21 @@ mod tests {
     }
 
     #[test]
+    fn every_event_the_mirror_appends_names_the_host_as_its_actor() {
+        let mut desk = Desk::new().with_member("ann");
+        desk.after(|a| {
+            a.paused()
+                .write("alpha", "2026-12-17T10:00:00Z", Some("lunch"))
+                .unwrap()
+        });
+        let events = desk.events();
+        assert!(events.len() > 2, "{events:?}");
+        for (_, body) in events {
+            assert_eq!(body["actor"], "host", "{body}");
+        }
+    }
+
+    #[test]
     fn a_herds_first_events_are_adopted_and_fold_to_its_definition() {
         let desk = Desk::new();
         desk.pass();
@@ -253,7 +269,7 @@ mod tests {
             events,
             [(
                 "authority:adopt-1".to_string(),
-                json!({"kind": "herd.defined", "definition": DEFINITION, "prompts": {}})
+                json!({"kind": "herd.defined", "actor": "host", "definition": DEFINITION, "prompts": {}})
             )]
         );
         let state = desk.log.snapshot("alpha").unwrap().state;
@@ -275,7 +291,7 @@ mod tests {
             [(
                 "authority:sync-3".to_string(),
                 json!({
-                    "kind": "mailbox.appended",
+                    "kind": "mailbox.appended", "actor": "host",
                     "member": "ann",
                     "index": 0,
                     "entry": {"at": "1970-01-01T00:00:00.000000000Z", "kind": "done", "text": "shipped"},
@@ -295,14 +311,16 @@ mod tests {
         });
         assert_eq!(
             appended_bodies(&paused),
-            [json!({"kind": "paused.set", "since": "2026-12-17T10:00:00Z", "reason": "lunch"})]
+            [
+                json!({"kind": "paused.set", "actor": "host", "since": "2026-12-17T10:00:00Z", "reason": "lunch"})
+            ]
         );
         let cleared = desk.after(|a| {
             a.paused().remove("alpha").unwrap();
         });
         assert_eq!(
             appended_bodies(&cleared),
-            [json!({"kind": "paused.cleared"})]
+            [json!({"kind": "paused.cleared", "actor": "host"})]
         );
     }
 
@@ -320,7 +338,7 @@ mod tests {
         assert_eq!(
             appended_bodies(&events),
             [json!({
-                "kind": "herd.defined",
+                "kind": "herd.defined", "actor": "host",
                 "definition": edited,
                 "prompts": {"alpha-lead.md": "lead well"},
             })]
@@ -349,7 +367,7 @@ mod tests {
         });
         assert_eq!(
             appended_bodies(&removed),
-            [json!({"kind": "ledger.member_removed", "member": "ann"})]
+            [json!({"kind": "ledger.member_removed", "actor": "host", "member": "ann"})]
         );
         let state = desk.log.snapshot("alpha").unwrap().state;
         assert_eq!(
@@ -369,14 +387,14 @@ mod tests {
         assert_eq!(
             appended_bodies(&set),
             [
-                json!({"kind": "marks.set", "member": "ann", "mark": "blocked", "text": ""}),
-                json!({"kind": "marks.set", "member": "ann", "mark": "merges", "text": "pr 7"}),
+                json!({"kind": "marks.set", "actor": "host", "member": "ann", "mark": "blocked", "text": ""}),
+                json!({"kind": "marks.set", "actor": "host", "member": "ann", "mark": "merges", "text": "pr 7"}),
             ]
         );
         let removed = desk.after(|a| a.mailboxes().marks().remove("ann", "blocked").unwrap());
         assert_eq!(
             appended_bodies(&removed),
-            [json!({"kind": "marks.removed", "member": "ann", "mark": "blocked"})]
+            [json!({"kind": "marks.removed", "actor": "host", "member": "ann", "mark": "blocked"})]
         );
         snapshot_is_the_stores(&desk);
     }
@@ -426,8 +444,8 @@ mod tests {
         assert_eq!(
             appended_bodies(&second),
             [
-                json!({"kind": "gates.trimmed", "count": 2}),
-                json!({"kind": "gates.recorded", "index": 1, "run": gate_run("d")}),
+                json!({"kind": "gates.trimmed", "actor": "host", "count": 2}),
+                json!({"kind": "gates.recorded", "actor": "host", "index": 1, "run": gate_run("d")}),
             ]
         );
         snapshot_is_the_stores(&desk);
@@ -445,7 +463,7 @@ mod tests {
         assert_eq!(kinds(&written), ["handoff.written"]);
         let body = written[0].1.as_object().unwrap();
         let fields: Vec<&str> = body.keys().map(String::as_str).collect();
-        assert_eq!(fields, ["kind", "member", "written_at"]);
+        assert_eq!(fields, ["kind", "member", "written_at", "actor"]);
         assert!(body["written_at"].as_str().unwrap().ends_with('Z'));
         let handoff = desk.authority.handoffs().find("ann").unwrap();
         let aside = desk.after(|a| {
@@ -453,7 +471,7 @@ mod tests {
         });
         assert_eq!(
             appended_bodies(&aside),
-            [json!({"kind": "handoff.set_aside", "member": "ann"})]
+            [json!({"kind": "handoff.set_aside", "actor": "host", "member": "ann"})]
         );
     }
 
@@ -502,7 +520,7 @@ mod tests {
             after,
             [(
                 id,
-                json!({"kind": "paused.set", "since": "2026-12-17T10:00:00Z", "reason": null})
+                json!({"kind": "paused.set", "actor": "host", "since": "2026-12-17T10:00:00Z", "reason": null})
             )]
         );
     }
@@ -575,9 +593,9 @@ mod tests {
         assert_eq!(
             seen,
             [
-                json!({"kind": "pane.state", "member": "ann", "state": "working"}),
-                json!({"kind": "pane.state", "member": "bobby", "state": "gone"}),
-                json!({"kind": "pane.state", "member": "ann", "state": "blocked"}),
+                json!({"kind": "pane.state", "actor": "host", "member": "ann", "state": "working"}),
+                json!({"kind": "pane.state", "actor": "host", "member": "bobby", "state": "gone"}),
+                json!({"kind": "pane.state", "actor": "host", "member": "ann", "state": "blocked"}),
             ]
         );
     }

@@ -1013,6 +1013,7 @@ mod tests {
 
     fn member(name: &str, role: Option<Role>) -> AgentRecord {
         AgentRecord {
+            started_by: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,

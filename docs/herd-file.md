@@ -79,7 +79,7 @@ done = "gh issue view {number} --repo my-org/my-app --json state --jq .state | g
 # `git merge-base --is-ancestor` check misses squash merges; this form catches them.
 merged = "gh pr list --repo my-org/my-app --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 # The member's first message. Besides params it takes {name}, {branch},
-# {worktree} and {pane}. `prompt_file = "<file>"`, beside the herd file,
+# {worktree}, {pane} and {requested_by}, who asked for it (D325). `prompt_file = "<file>"`, beside the herd file,
 # works too.
 prompt = '''
 You're {name}, working GitHub issue #{number} of my-org/my-app on branch

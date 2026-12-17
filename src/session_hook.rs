@@ -111,6 +111,7 @@ mod tests {
 
     fn member(name: &str, pane: &str, socket: Option<&str>, session: &str) -> AgentRecord {
         AgentRecord {
+            started_by: None,
             name: name.into(),
             pane_id: pane.into(),
             env_pane_id: None,

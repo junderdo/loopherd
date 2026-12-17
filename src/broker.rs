@@ -188,6 +188,8 @@ pub struct Caller {
     pub lead: Option<ForLead>,
     /// When the broker's request was made; `None` run directly.
     pub requested: Option<SystemTime>,
+    /// Whose request `serve` runs this for; `None` is the host's own person.
+    pub requester: Option<crate::requester::Requester>,
 }
 
 /// Takes an operation's output as it is made.
@@ -307,6 +309,7 @@ impl Op {
                     return_pane: ctx.caller.pane.clone(),
                     focus: !no_focus,
                     sandbox: crate::sandbox::probe,
+                    requester: ctx.caller.requester.clone(),
                 };
                 add(ctx, &req, *dry_run, sink)
             }
@@ -703,6 +706,7 @@ fn feed_request<'a>(
         lead: caller.lead.clone(),
         sandbox: crate::sandbox::probe,
         lfs: ctx.lfs,
+        requester: caller.requester.clone(),
     })
 }
 
@@ -1839,6 +1843,7 @@ impl Broker<'_> {
                 herd: self.herd.into(),
             }),
             requested: None,
+            requester: None,
         })
     }
 
@@ -4355,6 +4360,7 @@ mod tests {
                 workspace: None,
                 process: me(),
                 lead: None,
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
@@ -4948,6 +4954,7 @@ mod tests {
                 workspace: None,
                 process: me(),
                 lead: None,
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
@@ -4994,6 +5001,7 @@ mod tests {
                     name: "lead-h".into(),
                     herd: "h".into(),
                 }),
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
@@ -5044,6 +5052,7 @@ mod tests {
                 workspace: None,
                 process: me(),
                 lead: None,
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
@@ -5107,6 +5116,7 @@ mod tests {
                     name: "lead-h".into(),
                     herd: "h".into(),
                 }),
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
@@ -5166,6 +5176,7 @@ mod tests {
                     name: "lead-h".into(),
                     herd: "h".into(),
                 }),
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
@@ -8266,6 +8277,7 @@ mod tests {
                 workspace: Some("w1".into()),
                 process: me(),
                 lead: None,
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,

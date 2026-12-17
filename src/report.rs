@@ -974,6 +974,18 @@ pub struct Read {
 }
 
 impl Read {
+    /// The lines with each member that records who started it named `<member> (by <person>)`.
+    pub fn lines_naming_starters(&self, members: &BTreeMap<String, AgentRecord>) -> Vec<String> {
+        (self.entries.iter())
+            .flat_map(
+                |(name, entry)| match members.get(name).and_then(|m| m.started_by.as_ref()) {
+                    Some(started_by) => render(&format!("{name} (by {})", started_by.name), entry),
+                    None => render(name, entry),
+                },
+            )
+            .collect()
+    }
+
     /// Keeps only the entries `keep` passes, and their lines.
     pub fn retain(&mut self, keep: impl Fn(&str, &Entry) -> bool) {
         self.entries.retain(|(name, entry)| keep(name, entry));
@@ -1681,6 +1693,7 @@ mod tests {
 
     fn member(name: &str, pane: &str, herd: Option<&str>, retired: bool) -> AgentRecord {
         AgentRecord {
+            started_by: None,
             name: name.into(),
             pane_id: pane.into(),
             env_pane_id: None,
@@ -2091,6 +2104,43 @@ mod tests {
                 ),
             );
         }
+    }
+
+    #[test]
+    fn reports_name_who_started_each_member_that_records_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut started = member("lh-1", "w1:p1", None, false);
+        started.started_by = Some(crate::ledger::StartedBy {
+            person: "p-alice".into(),
+            name: "alice".into(),
+        });
+        let ledger = ledger(vec![started, member("lh-2", "w1:p2", None, false)]);
+        send(
+            &ledger,
+            dir.path(),
+            "lh-1",
+            Kind::Done,
+            "PR #9",
+            "2026-11-01T10:00:00Z",
+        );
+        send(
+            &ledger,
+            dir.path(),
+            "lh-2",
+            Kind::Note,
+            "hi",
+            "2026-11-01T11:00:00Z",
+        );
+
+        let read = reports(&ledger, dir.path(), &UNREAD).unwrap();
+
+        assert_eq!(
+            read.lines_naming_starters(&ledger.entries().unwrap()),
+            [
+                "lh-1 (by alice) done 2026-11-01 10:00 UTC PR #9",
+                "lh-2 note 2026-11-01 11:00 UTC hi",
+            ]
+        );
     }
 
     #[test]
