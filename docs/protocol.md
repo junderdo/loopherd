@@ -65,12 +65,56 @@ write IDs. Clients act on the desktop through `request` events (below).
 - Every other request carries `Authorization: Bearer <token>`. That includes
   the WebSocket upgrade, so tokens never appear in URLs.
 - Revoking a device (`loopherd authority revoke <device>`) invalidates its
-  token at once. Each open socket rechecks its token every 100 ms, so the
-  device's sockets close with close code `4401` within that. A socket that
+  token at once. Each open socket rechecks its token every 100 ms, and
+  before each `request` write, so the device's sockets close with close
+  code `4401` within that, and its next request is refused. A socket that
   can't check its token, because the devices file can't be read, closes
   with `1011`.
-- Device names are unique per authority. Pairing with a name already in use
+- Device names are unique among paired devices. Pairing with a name in use
   is refused with `device_exists`; revoke the old device first.
+
+## People and roles
+
+Every device belongs to a **person** (D278, D317), kept in `devices.json`
+beside the devices:
+
+```json
+{
+  "people": [
+    {"id": "p-3f9c0a1e7b2d4c58", "name": "dana", "role": "owner", "github": "dana-gh"},
+    {"id": "p-81d0e6b4a2c97f13", "name": "alice", "role": "operator", "removed_at": "2026-12-17T20:00:00Z"}
+  ],
+  "devices": [
+    {"name": "laptop", "token_sha256": "…", "paired_at": "2026-12-17T19:00:00Z", "person": "p-3f9c0a1e7b2d4c58"},
+    {"name": "phone", "token_sha256": "…", "paired_at": "2026-12-17T19:10:00Z", "person": "p-81d0e6b4a2c97f13", "revoked_at": "2026-12-17T20:00:00Z"}
+  ]
+}
+```
+
+- A person's `id` is stable and is the identity; `name` follows the
+  device-name rules and is unique; `github` is an optional linked login,
+  never the identity; `removed_at` marks a removed person, who still names
+  history. A device's `person` is that ID; `revoked_at` marks a revoked
+  device, whose token is refused. Times are RFC 3339, UTC, to the second.
+- `loopherd authority pair --person <name>` pairs the next device to that
+  person, made an operator when no one has the name; its ID waits in
+  `pairing.json` as `person`. Without `--person` the device goes to the
+  owner person, the first owner not removed.
+- An authority always has an owner. `serve`'s start makes one named from
+  `$USER` when there is none, and moves each device without a `person` to
+  them.
+- `loopherd authority people` lists people; `people set <name> --role
+  owner|operator --github <login>` changes one. `remove-person <name>`
+  revokes every device of theirs, spends a pending code issued for them,
+  and marks them removed; a later `pair --person` brings them back. The last owner
+  can't be made an operator or removed, and a herd's `keeper` can't be
+  removed.
+- **Roles.** An `owner` may do everything; an `operator` may send the
+  requests D277 names: `tell`, `feed`, `pause`, `resume` and `mark_read`.
+  Every other verb is an owner's. A write whose body is
+  `{"kind": "request", "verb": …}` is checked against the sending device's
+  person's role before it is appended; one the role doesn't allow is
+  refused with `forbidden` and never reaches the log, so nothing runs it.
 
 ## Events
 
@@ -233,7 +277,7 @@ Clients act on `code` and these fields, never on `message`.
 
 | `code` | HTTP | On the socket | When |
 |---|---|---|---|
-| `unauthorized` | 401 | close `4401` | Token missing, unknown or revoked |
+| `unauthorized` | 401 | close `4401` | Token missing, unknown or revoked; a revoked device's next write closes its socket at once |
 | `bad_pairing_code` | 403 | | Pairing code wrong, used or expired |
 | `bad_device_name` | 400 | | Pairing with a device name outside the rules |
 | `device_exists` | 409 | | Pairing with a device name already in use |
@@ -248,6 +292,7 @@ Clients act on `code` and these fields, never on `message`.
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
+| `forbidden` | | frame, socket stays open | A `request` whose verb the device's person's role doesn't allow |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |
 
 A failed certificate pin is the client's own refusal: it drops the

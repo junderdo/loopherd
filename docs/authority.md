@@ -8,7 +8,8 @@ runs the herd, such as a desktop
 ([D211](decisions/D211.md), [D277](decisions/D277.md)).
 
 This page covers what ships today: starting the server on the host, pairing
-another machine with it, and listing and removing paired machines. Reading
+another machine with it, listing and removing paired machines, and the
+people they belong to. Reading
 and steering the host's herds from the joined machine (`herds`, `status`,
 `watch`, `tell`, `feed`) comes in a later release. Until then a joined
 machine's other commands still act on its own herds.
@@ -69,13 +70,26 @@ loopherd authority pair
 ```
 
 ```text
-pairing code A7YV-MRK9-JZXP-TFS6, good once for 10 minutes
+pairing code A7YV-MRK9-JZXP-TFS6 for dana (owner), good once for 10 minutes
 certificate sha256 fd730dea…f631bd
 ```
 
 The code is a one-time password for one machine. It is good for one
 pairing and for 10 minutes, and a new `pair` replaces it. A running
 `serve` picks it up without a restart.
+
+Every paired machine belongs to a **person** ([D278](decisions/D278.md)).
+Without a flag, the machine is yours: it goes to the host's owner person,
+named after your login (`$USER`) the first time the host needs one. To pair
+someone else's laptop, name them:
+
+```bash
+loopherd authority pair --person alice
+```
+
+A name no one has yet becomes a new person with the **operator** role; a
+name already in use picks that person. See
+[People and roles](#7-people-and-roles).
 
 ## 5. Join: `join` on the other machine
 
@@ -134,8 +148,10 @@ loopherd authority devices
 ```
 
 ```text
-laptop  paired 2026-12-17T19:36:10Z
+laptop  dana  paired 2026-12-17T19:36:10Z
 ```
+
+Each line is the device, the person it belongs to, and when it paired.
 
 To unpair one, such as a lost laptop:
 
@@ -144,7 +160,57 @@ loopherd authority revoke laptop
 ```
 
 Its token stops working at once, and any connection it has open closes
-within a tenth of a second. To pair it again, run `pair` and `join` again.
+within a tenth of a second, and its next request is refused. The host
+keeps it on record as revoked, so the name is free to pair again: run
+`pair` and `join` again.
+
+## 7. People and roles
+
+Each person has one of two roles:
+
+- An **owner** may do everything, including pairing, revoking and
+  managing people. The host's own commands always act as an owner, and an
+  authority always keeps at least one.
+- An **operator** may run herds from a joined machine: `tell`, `feed`,
+  `pause`, `resume` and marking reports read. A request an operator's role
+  doesn't allow is refused with `forbidden` and never runs.
+
+List people on the host:
+
+```bash
+loopherd authority people
+```
+
+```text
+dana  owner  devices laptop
+alice  operator  github alice-gh  devices alice-phone
+```
+
+Change someone's role, or link their GitHub login (`--github ""` unlinks
+it); the last owner can't become an operator:
+
+```bash
+loopherd authority people set alice --role owner --github alice-gh
+```
+
+To remove someone, revoking every device of theirs at once:
+
+```bash
+loopherd authority remove-person alice
+```
+
+```text
+removed alice, revoked alice-phone
+```
+
+They stay listed with when they were removed, so history still names them,
+and pairing a new device for them brings them back. A pairing code issued
+for them before the removal stops working; run `pair` again. Removing is refused for
+the last owner, and for a person a herd file names as its `keeper`; the
+refusal names those herds.
+
+On the first `serve` after upgrading, machines paired before people
+existed move to the owner person, so a host with one human sees no change.
 
 ## Keep the host up
 

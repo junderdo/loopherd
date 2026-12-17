@@ -1311,6 +1311,20 @@ fn expand_home(path: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// Each herd whose definition names a `keeper` (D278 item 3), with the person it names; fails,
+/// naming the herd, on a definition that isn't TOML, so no keeper goes unseen.
+pub fn keepers(herds: &dyn crate::authority::Herds) -> Result<Vec<(String, String)>> {
+    let mut keepers = Vec::new();
+    for herd in herds.names()? {
+        let table: toml::Table = toml::from_str(&herds.read(&herd)?)
+            .with_context(|| format!("read {}'s keeper", shown(herds, &herd)))?;
+        if let Some(keeper) = table.get("keeper").and_then(toml::Value::as_str) {
+            keepers.push((herd, keeper.to_string()));
+        }
+    }
+    Ok(keepers)
+}
+
 /// Every herd file in `paths.definitions`, sorted by herd name, with a usage line
 /// per template. Exits 1 if `config.toml` or any herd file is invalid; warns,
 /// without changing the exit, when panes are labelled but Claude's `settings`
