@@ -337,6 +337,26 @@ impl Paths {
         &self.config
     }
 
+    /// The dir Claude Code keeps the human's user settings in:
+    /// `claude_config_dir` when set, else `~/.claude`.
+    pub fn claude_dir(&self) -> PathBuf {
+        self.claude_config_dir
+            .clone()
+            .unwrap_or_else(|| self.home.join(".claude"))
+    }
+
+    /// Every dir whose user settings some member's Claude reads: the home's
+    /// `~/.claude`, which a member started without `CLAUDE_CONFIG_DIR` reads,
+    /// and `claude_config_dir` when it is set and is another dir.
+    pub fn user_claude_dirs(&self) -> Vec<PathBuf> {
+        let home = self.home.join(".claude");
+        let config = self
+            .claude_config_dir
+            .clone()
+            .filter(|dir| !crate::worktree::same_dir(dir, &home));
+        std::iter::once(home).chain(config).collect()
+    }
+
     /// The brief locks' dir, which a sandboxed lead can't read, so it
     /// can't take a lock there and wedge the process that waits on it.
     pub fn locks_dir(&self) -> PathBuf {

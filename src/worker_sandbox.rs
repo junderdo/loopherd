@@ -303,7 +303,13 @@ fn judge(
             let own = settings(paths, name, herd, worktree)?;
             // A worktree not yet checked out has no project settings to read.
             let repo = herd::repo(paths, herd)?;
-            let loosened = loosenings(&paths.home, worktree, &repo, &own);
+            let loosened = loosenings(
+                &paths.user_claude_dirs(),
+                &paths.home,
+                worktree,
+                &repo,
+                &own,
+            );
             let why = settings_loosen(&loosened);
             if !loosened.is_empty()
                 && let Some(refused) =
@@ -850,7 +856,13 @@ pub fn check_running(paths: &Paths, record: &AgentRecord) -> Result<(Option<Stri
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| json!({})),
         Err(_) => settings(paths, name, herd, worktree)?,
     };
-    let loosened = loosenings(&paths.home, worktree, &herd::repo(paths, herd)?, &own);
+    let loosened = loosenings(
+        &paths.user_claude_dirs(),
+        &paths.home,
+        worktree,
+        &herd::repo(paths, herd)?,
+        &own,
+    );
     let credentials = herd::guards_by_credentials(paths, herd)?;
     let refusal = |why: &str| loosened_refusal(name, herd, credentials, worker.sandbox, "run", why);
     if !disallowed.is_empty() {
