@@ -107,6 +107,13 @@ pub fn joined(config_dir: &Path) -> Result<Joined> {
     })
 }
 
+/// The URL in `config_dir`'s `authority/client.json`, if this machine holds a pairing.
+pub fn paired_url(config_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(config_dir.join("authority").join("client.json")).ok()?;
+    let client: serde_json::Value = serde_json::from_str(&text).ok()?;
+    client["url"].as_str().map(str::to_string)
+}
+
 fn unhex(text: &str) -> Result<[u8; 32]> {
     let bytes: Option<Vec<u8>> = (0..text.len())
         .step_by(2)

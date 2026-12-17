@@ -407,6 +407,22 @@ fn a_joined_laptop_refuses_the_hosts_commands_keeps_hooks_silent_and_checks_the_
     }
     assert!(desktop.config().join("herds/alpha.toml").is_file());
 
+    let config = laptop.config().join("config.toml");
+    let joined = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{joined}context_windw = 5\n")).unwrap();
+    let (out, err, code) =
+        laptop.run_loopherd(&["herd", "set", "alpha", "stalled_after", "30"], "");
+    let refusal = format!(
+        "loopherd herd set: `herd set` runs on the herd's host; this machine is joined to {url} (D277)\n"
+    );
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.ends_with(&refusal), "{err}");
+    assert!(err.contains("context_windw"), "{err}");
+    assert!(!laptop.config().join("herds/alpha.toml").exists());
+    let ran = laptop.run_loopherd(&["stop-hook"], "{}");
+    assert_eq!(ran, (String::new(), String::new(), Some(0)));
+    std::fs::write(&config, joined).unwrap();
+
     for hook in [
         "stop-hook",
         "session-hook",

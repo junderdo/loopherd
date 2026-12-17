@@ -1003,9 +1003,14 @@ fn main() -> ExitCode {
             )
             .exit();
     };
-    if let Some(url) = joined_url()
-        && let Some((name, result)) = run_joined(&command, &url)
+    if let Some(joined) = joined_url()
+        && let Some((name, result)) = run_joined(&command, &joined.url)
     {
+        if let Some(problem) = &joined.unread_config
+            && !name.ends_with("-hook")
+        {
+            eprintln!("loopherd {name}: warning: {problem}");
+        }
         return finish(name, result);
     }
     let authority = EmbeddedAuthority::from_env().context("ledger");
@@ -1230,11 +1235,30 @@ fn finish(command: &str, result: Result<i32>) -> ExitCode {
     }
 }
 
+/// The authority this machine joined.
+struct JoinedUrl {
+    url: String,
+    /// Why `config.toml` couldn't be read, when the pairing named the URL instead.
+    unread_config: Option<String>,
+}
+
 /// The authority this machine joined, `None` when it is embedded or serves
-/// one, or its `config.toml` can't be read, which the commands report.
-fn joined_url() -> Option<String> {
-    let config = herd::config_dir_from_env()?.join("config.toml");
-    config::joined_authority(&config).ok().flatten()
+/// one. A `config.toml` that can't be read leaves a machine holding a
+/// pairing joined, so the host's commands still refuse there.
+fn joined_url() -> Option<JoinedUrl> {
+    let dir = herd::config_dir_from_env()?;
+    match config::joined_authority(&dir.join("config.toml")) {
+        Ok(url) => url.map(|url| JoinedUrl {
+            url,
+            unread_config: None,
+        }),
+        Err(e) => serve::paired_url(&dir).map(|url| JoinedUrl {
+            url,
+            unread_config: Some(format!(
+                "{e:#}; this machine holds a pairing, so it acts as joined"
+            )),
+        }),
+    }
 }
 
 /// Runs `command` as a machine joined to `url` does (D277), or `None` for
@@ -3541,8 +3565,8 @@ fn run_doctor(
             return Ok(2);
         }
     };
-    if let Some(url) = joined_url() {
-        checks.push(authority_check(&url));
+    if let Some(joined) = joined_url() {
+        checks.push(authority_check(&joined.url));
     }
     match json {
         true => println!("{}", doctor::json(&checks)),
