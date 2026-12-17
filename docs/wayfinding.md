@@ -317,6 +317,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D308](decisions/D308.md) | Shipped prompts and runbooks take the acting gh account from the herd: a prompt's `{gh_account}` is filled by `add` and `feed` from the account the herd file records, failing on a herd with none; `loopherd herds` shows it; repo slugs naming `junderdo/loopherd` stay (LH-1249). |
 | [D309](decisions/D309.md) | Refines D293. Spawn records a clone member's session dir (`CLAUDE_CONFIG_DIR`, else `~/.claude`) in its ledger entry; a revive in a clone refuses, untouched, when its own differs, naming both and the setting to use; older entries go unchecked (LH-1182). |
 | [D310](decisions/D310.md) | A lead's gate tree `loopherd-gate-<lead>` is a broker-owned clone of the main checkout, fed each gated commit and base by path, replacing an older gate's linked worktree; doctor warns of a lead still in a linked worktree and names the move to a clone (retire `--force --close`, then `lead`). Amends D149 (LH-1215). |
+| [D311](decisions/D311.md) | Refines D269. Besides its five topics, the shepherd's task life and the lead's review, sandbox and watch detail move to `loopherd docs` topics (`task-life`, `lead-review`, `lead-sandbox`, `lead-watch`) so both cores fit 12 KB; Commands keep their per-command rules beyond the tour, and a test fails on a `loopherd docs` link to a topic not in `ALL` (LH-1062). |
 
 ## Emerging model
 
