@@ -908,3 +908,39 @@ fn a_request_sent_right_after_its_device_is_revoked_is_refused() {
     assert_eq!(close.map(|frame| u16::from(frame.code)), Some(4401));
     assert!(log.read_after("alpha", 0).is_err());
 }
+
+#[test]
+fn a_code_issued_before_a_person_is_removed_no_longer_pairs_and_they_stay_removed() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let stale = trust(dir.path())
+        .issue(SystemTime::now(), Some("alice"))
+        .unwrap();
+    trust(dir.path())
+        .remove_person("alice", &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        refused_with(pair(&running, &stale.code, "phone")),
+        "bad_pairing_code"
+    );
+    let people = trust(dir.path()).people().unwrap();
+    assert!(person(&people, "alice").person.removed_at.is_some());
+}
+
+#[test]
+fn removing_a_person_leaves_a_code_for_someone_else_good() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    trust(dir.path())
+        .issue(SystemTime::now(), Some("alice"))
+        .unwrap();
+    let bob = trust(dir.path())
+        .issue(SystemTime::now(), Some("bob"))
+        .unwrap();
+    trust(dir.path())
+        .remove_person("alice", &[])
+        .unwrap()
+        .unwrap();
+    assert!(pair(&running, &bob.code, "phone").is_ok());
+}

@@ -105,7 +105,8 @@ beside the devices:
   them.
 - `loopherd authority people` lists people; `people set <name> --role
   owner|operator --github <login>` changes one. `remove-person <name>`
-  revokes every device of theirs and marks them removed. The last owner
+  revokes every device of theirs, spends a pending code issued for them,
+  and marks them removed; a later `pair --person` brings them back. The last owner
   can't be made an operator or removed, and a herd's `keeper` can't be
   removed.
 - **Roles.** An `owner` may do everything; an `operator` may send the

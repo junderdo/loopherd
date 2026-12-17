@@ -323,7 +323,8 @@ impl Trust {
         Ok(Ok(person))
     }
 
-    /// Revokes every device of `name`'s and marks them removed, returning the devices revoked.
+    /// Revokes every device of `name`'s, spends a pending code for their next device, and marks
+    /// them removed, returning the devices revoked.
     /// `keepers` pairs each herd with its `keeper`, a person's name or ID; refused while `name` keeps
     /// any, or when it would leave no owner.
     pub fn remove_person(
@@ -361,6 +362,9 @@ impl Trust {
         }
         store.people[at].removed_at = Some(now);
         self.save(&store)?;
+        if self.pending()?.and_then(|p| p.person) == Some(person.id) {
+            self.spend_code()?;
+        }
         Ok(Ok(revoked))
     }
 

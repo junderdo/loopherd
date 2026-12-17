@@ -204,7 +204,8 @@ removed alice, revoked alice-phone
 ```
 
 They stay listed with when they were removed, so history still names them,
-and pairing a new device for them brings them back. Removing is refused for
+and pairing a new device for them brings them back. A pairing code issued
+for them before the removal stops working; run `pair` again. Removing is refused for
 the last owner, and for a person a herd file names as its `keeper`; the
 refusal names those herds.
 
