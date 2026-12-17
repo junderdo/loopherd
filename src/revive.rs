@@ -971,6 +971,24 @@ impl Rearm {
     }
 }
 
+/// Why `record`, started in a clone, can't resume under `trust`: its
+/// sessions are kept in another config dir than the one its tab would get.
+fn elsewhere_sessions(record: &AgentRecord, trust: &crate::trust::Trust) -> Option<anyhow::Error> {
+    let started = record.claude_config_dir.as_ref()?;
+    let here = trust.session_dir()?;
+    (*started != here).then(|| {
+        anyhow!(
+            "{} keeps its sessions in {}, but this loopherd would start it with {}, \
+             where claude --resume finds no conversation; revive it with \
+             CLAUDE_CONFIG_DIR={}",
+            record.name,
+            started.display(),
+            here.display(),
+            started.display()
+        )
+    })
+}
+
 enum Outcome {
     Skipped(String),
     Alive {
@@ -1270,6 +1288,14 @@ fn revive_one(
             ),
         };
     }
+    let in_clone = crate::worktree::is_clone(&record.repo, cwd).unwrap_or(false);
+    let trust = crate::trust::Trust::of(&req.paths);
+    if in_clone && let Some(error) = elsewhere_sessions(record, &trust) {
+        return Outcome::Failed {
+            step: "trust",
+            error,
+        };
+    }
     let reusable = match shell_pane(
         herdr,
         &workspace.id,
@@ -1293,8 +1319,6 @@ fn revive_one(
         };
     }
     // Claude's save may have dropped the trust given at spawn.
-    let in_clone = crate::worktree::is_clone(&record.repo, cwd).unwrap_or(false);
-    let trust = crate::trust::Trust::of(&req.paths);
     let tab_env = match in_clone {
         true => trust.grant(cwd).and_then(|()| trust.pane_env()),
         false => Ok(vec![]),
@@ -1564,6 +1588,7 @@ mod tests {
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
+            claude_config_dir: None,
             earlier: vec![],
             unknown: Default::default(),
         }
@@ -1707,6 +1732,58 @@ mod tests {
                 .unwrap();
         let key = clone.to_str().unwrap();
         assert_eq!(config["projects"][key]["hasTrustDialogAccepted"], true);
+    }
+
+    #[test]
+    fn a_clone_worker_started_under_another_config_dir_is_refused_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let herdr = herdr();
+        let started_under = root.path().join("started-under");
+        let config_dir = root.path().join("claude-config");
+        let mut req = request();
+        req.paths.claude_json = config_dir.join(".claude.json");
+        req.paths.claude_config_dir = Some(config_dir.clone());
+        let worker = AgentRecord {
+            repo,
+            worktree: Some(clone.clone()),
+            claude_config_dir: Some(started_under.clone()),
+            ..record("w1", &clone)
+        };
+        let mut ledger = ledger([worker]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains(started_under.to_str().unwrap()), "{out}");
+        assert!(out.contains(config_dir.to_str().unwrap()), "{out}");
+        assert!(herdr.tabs().is_empty());
+        assert!(!req.paths.claude_json.exists());
+    }
+
+    #[test]
+    fn a_clone_worker_started_under_loopherds_config_dir_resumes() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let herdr = herdr();
+        let config_dir = root.path().join("claude-config");
+        let mut req = request();
+        req.paths.claude_json = config_dir.join(".claude.json");
+        req.paths.claude_config_dir = Some(config_dir.clone());
+        let worker = AgentRecord {
+            repo,
+            worktree: Some(clone.clone()),
+            claude_config_dir: Some(config_dir),
+            ..record("w1", &clone)
+        };
+        let mut ledger = ledger([worker]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(herdr.tabs().len(), 1);
     }
 
     #[test]
@@ -2939,6 +3016,7 @@ mod tests {
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
+            claude_config_dir: None,
             earlier: vec![],
             herd: Some("h".into()),
             ..record(name, cwd)

@@ -317,8 +317,8 @@ pub fn human_credentials(
     ];
     let named = [
         dir("GH_CONFIG_DIR").map(|d| (d, true)),
-        dir("CLAUDE_CONFIG_DIR").map(|d| (d.join(".claude.json"), false)),
-        dir("CLAUDE_CONFIG_DIR").map(|d| (d.join("backups"), true)),
+        claude_config_dir(env).map(|d| (d.join(".claude.json"), false)),
+        claude_config_dir(env).map(|d| (d.join("backups"), true)),
         dir("DOCKER_CONFIG").map(|d| (d.join("config.json"), false)),
         dir("NPM_CONFIG_USERCONFIG").map(|f| (f, false)),
         dir("npm_config_userconfig").map(|f| (f, false)),
@@ -483,7 +483,7 @@ pub fn confined(paths: &Paths, herd: &str, machine: &Machine) -> Result<Confined
     let mut deny_read = human_credentials(&paths.home, machine.env, &helpers);
     let claude_dirs = [
         Some(paths.home.clone()),
-        (machine.env)("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+        paths.claude_config_dir.clone(),
     ];
     // Literal paths: a glob here is expanded at each sandbox start, and one renamed away fails it.
     for dir in claude_dirs.into_iter().flatten() {
@@ -670,6 +670,43 @@ mod tests {
         assert_eq!(
             human_credentials(home, &cache_moved, "")[11..],
             [(PathBuf::from("/home/me/.c/git/credential"), true)]
+        );
+    }
+
+    #[test]
+    fn a_relative_claude_config_dir_is_denied_where_the_members_claude_reads_it() {
+        let env = |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| "cfg".into());
+        let absolute = std::env::current_dir().unwrap().join("cfg");
+
+        let found = human_credentials(Path::new("/home/me"), &env, "");
+
+        assert_eq!(
+            found[11..],
+            [
+                (absolute.join(".claude.json"), false),
+                (absolute.join("backups"), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_copies_claude_leaves_beside_a_moved_config_are_denied_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = credentials_herd(dir.path());
+        let moved = dir.path().join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join(".claude.json.backup"), "{}").unwrap();
+        paths.claude_config_dir = Some(moved.clone());
+        let none = || Ok(vec![]);
+
+        let confined = confined(&paths, "h", &machine(&none)).unwrap();
+
+        assert!(
+            confined
+                .deny_read
+                .contains(&(moved.join(".claude.json.backup"), false)),
+            "{:?}",
+            confined.deny_read
         );
     }
 
