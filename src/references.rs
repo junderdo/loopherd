@@ -12,7 +12,7 @@ pub struct Reference {
     raw: &'static str,
 }
 
-pub const ALL: [Reference; 7] = [
+pub const ALL: [Reference; 16] = [
     Reference {
         topic: "tour",
         summary: "every command and its flags",
@@ -54,6 +54,60 @@ pub const ALL: [Reference; 7] = [
         summary: "hosting a herd's authority and joining it on the LAN, WSL2 included",
         source: "docs/authority.md",
         raw: include_str!("../docs/authority.md"),
+    },
+    Reference {
+        topic: "task-life",
+        summary: "the shepherd's loop for each task: feed, watch, wake, verify, after merge",
+        source: "docs/skill/task-life.md",
+        raw: include_str!("../docs/skill/task-life.md"),
+    },
+    Reference {
+        topic: "handoffs",
+        summary: "a member's handoff, restarting it, and the shepherd's own handoff",
+        source: "docs/skill/handoffs.md",
+        raw: include_str!("../docs/skill/handoffs.md"),
+    },
+    Reference {
+        topic: "revive",
+        summary: "what a revive prompts, and when the human may force a restart after one",
+        source: "docs/skill/revive.md",
+        raw: include_str!("../docs/skill/revive.md"),
+    },
+    Reference {
+        topic: "notifying",
+        summary: "telling the human outside the pane: the [notify] table",
+        source: "docs/skill/notifying.md",
+        raw: include_str!("../docs/skill/notifying.md"),
+    },
+    Reference {
+        topic: "merge-guard",
+        summary: "what keeps a lead with merge off from merging",
+        source: "docs/skill/merge-guard.md",
+        raw: include_str!("../docs/skill/merge-guard.md"),
+    },
+    Reference {
+        topic: "commands",
+        summary: "what each command checks, prints and refuses, beyond the tour",
+        source: "docs/skill/commands.md",
+        raw: include_str!("../docs/skill/commands.md"),
+    },
+    Reference {
+        topic: "lead-review",
+        summary: "a lead verifying a member's PR, and its review rounds",
+        source: "docs/skill/lead-review.md",
+        raw: include_str!("../docs/skill/lead-review.md"),
+    },
+    Reference {
+        topic: "lead-sandbox",
+        summary: "what a lead's sandbox allows and how to work inside it",
+        source: "docs/skill/lead-sandbox.md",
+        raw: include_str!("../docs/skill/lead-sandbox.md"),
+    },
+    Reference {
+        topic: "lead-watch",
+        summary: "a lead's heartbeat watch and what each line it prints asks",
+        source: "docs/skill/lead-watch.md",
+        raw: include_str!("../docs/skill/lead-watch.md"),
     },
 ];
 

@@ -11,7 +11,7 @@ pub const SKILL: &str = include_str!("skill.md");
 
 /// The `## <name>` section, matched case-insensitively, up to the next `## `.
 pub fn section(name: &str) -> Option<&'static str> {
-    let starts = section_starts();
+    let starts = section_starts(SKILL);
     let i = starts
         .iter()
         .position(|&(_, title)| title.eq_ignore_ascii_case(name))?;
@@ -24,7 +24,7 @@ const CORES: [&str; 3] = ["shepherd", "lead", "groom"];
 /// The skill up to its first role core: what plain `--skill` prints and
 /// `install-hook` installs as SKILL.md. The cores are read with `section`.
 pub fn router() -> &'static str {
-    let end = section_starts()
+    let end = section_starts(SKILL)
         .into_iter()
         .find(|(_, title)| CORES.iter().any(|core| title.eq_ignore_ascii_case(core)))
         .map_or(SKILL.len(), |(at, _)| at);
@@ -33,17 +33,17 @@ pub fn router() -> &'static str {
 
 /// Each section's name, lowercased, as `section` takes it.
 pub fn section_names() -> Vec<String> {
-    section_starts()
+    section_starts(SKILL)
         .into_iter()
         .map(|(_, title)| title.to_lowercase())
         .collect()
 }
 
-fn section_starts() -> Vec<(usize, &'static str)> {
+fn section_starts(text: &str) -> Vec<(usize, &str)> {
     let mut at = 0;
     let mut fenced = false;
     let mut starts = Vec::new();
-    for line in SKILL.split_inclusive('\n') {
+    for line in text.split_inclusive('\n') {
         if line.trim_start().starts_with("```") {
             fenced = !fenced;
         } else if let Some(title) = line.strip_prefix("## ").filter(|_| !fenced) {
@@ -600,6 +600,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_fenced_heading_starts_no_section() {
+        let text = "## One\n```markdown\n## State\n```\n## Two\n";
+        let titles: Vec<&str> = section_starts(text).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(titles, ["One", "Two"]);
+    }
+
+    #[test]
     fn has_a_core_section_for_each_role() {
         let headings: Vec<&str> = SKILL.lines().filter(|l| l.starts_with("## ")).collect();
         for core in ["## Shepherd", "## Lead", "## Groom"] {
@@ -624,10 +631,34 @@ pub(crate) mod tests {
         word[..1].to_uppercase() + &word[1..]
     }
 
+    /// Topics holding detail moved out of the cores (D269, D314).
+    const DETAIL_TOPICS: [&str; 9] = [
+        "task-life",
+        "handoffs",
+        "revive",
+        "notifying",
+        "merge-guard",
+        "commands",
+        "lead-review",
+        "lead-sandbox",
+        "lead-watch",
+    ];
+
+    /// The skill followed by every detail topic: the whole of the guidance
+    /// the cores carry or send their reader to.
+    pub(crate) fn corpus() -> String {
+        DETAIL_TOPICS
+            .iter()
+            .map(|topic| crate::references::find(topic).expect(topic).text())
+            .fold(SKILL.to_owned(), |all, text| all + "\n" + &text)
+    }
+
     #[test]
-    fn the_router_and_groom_core_fit_their_budgets() {
+    fn the_router_and_cores_fit_their_budgets() {
         let budgets = [
             ("router", router(), 3 * 1024),
+            ("shepherd", super::section("shepherd").unwrap(), 12 * 1024),
+            ("lead", super::section("lead").unwrap(), 12 * 1024),
             ("groom", super::section("groom").unwrap(), 4 * 1024),
         ];
         for (name, text, budget) in budgets {
@@ -653,24 +684,49 @@ pub(crate) mod tests {
         }
         let lead = lead.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            lead.contains("the outline under Handoffs (`## State`, `## Next steps`, `## Gotchas`)"),
+            lead.contains(
+                "the outline in `loopherd docs handoffs` (`## State`, `## Next steps`, `## Gotchas`)"
+            ),
             "{lead}"
         );
+        let handoffs = topic("handoffs");
+        assert!(
+            handoffs.contains("```markdown ## State What's done"),
+            "{handoffs}"
+        );
+        for line in [
+            "wait for its `finished` line, then `loopherd restart <name>`",
+            "never `loopherd spawn … --prompt-file`",
+            "`<member> failed rate_limit`",
+            "`loopherd docs lead-review`",
+            "`loopherd docs lead-watch`",
+        ] {
+            assert!(lead.contains(line), "the lead core misses {line:?}");
+        }
+        let review = topic("lead-review");
         for line in [
             "the `reviewer` agent type, else `loopherd-reviewer`",
             "no loopherd or mutating herdr commands",
             "`review-<round>-<axis>.md`",
             "hunt for safety gaps",
-            "wait for its `finished` line, then `loopherd restart <name>`",
-            "never `loopherd spawn … --prompt-file`",
             "severity (blocking, minor or nit), failure scenario and file:line",
-            "`<member> failed rate_limit`",
+        ] {
+            assert!(review.contains(line), "lead-review misses {line:?}");
+        }
+        let watch = topic("lead-watch");
+        for line in [
             "`<herd> failing source",
             "`<herd> recovered <what>`",
             "`<herd> lead saturated waiting on lead: <n>, oldest <m>m`",
         ] {
-            assert!(lead.contains(line), "the lead core misses {line:?}");
+            assert!(watch.contains(line), "lead-watch misses {line:?}");
         }
+    }
+
+    /// A detail topic's text with its whitespace collapsed.
+    fn topic(name: &str) -> String {
+        let text = crate::references::find(name).expect(name).text();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     #[test]
@@ -696,7 +752,8 @@ pub(crate) mod tests {
     }
 
     fn section(start: &str, end: &str) -> String {
-        let (_, rest) = SKILL.split_once(start).expect("section start");
+        let corpus = corpus();
+        let (_, rest) = corpus.split_once(start).expect("section start");
         let (body, _) = rest.split_once(end).expect("section end");
         body.split_whitespace().collect::<Vec<_>>().join(" ")
     }
@@ -747,28 +804,38 @@ pub(crate) mod tests {
             "**Task life:**",
             "`loopherd feed <herd> --dry-run`",
             "read-only reviewer subagent",
+            "`loopherd docs lead-review`, read before each review",
             "`gh pr view <n> --json state`",
             "close out the task in the tracker",
             "`git worktree remove --force`",
             "`$XDG_STATE_HOME/loopherd/handoffs/<your name>/handoff.md`",
             "`## State`",
+            "current review file",
+        ] {
+            assert!(lead.contains(step), "missing {step}:\n{lead}");
+        }
+        let review = topic("lead-review");
+        for step in [
             "`<scratch>/pr<n>/review-<round>.md`",
             "`pass <head sha>: <m> minor, <k> nit`",
             "`fail <head sha>: <b> blocking, <m> minor, <k> nit`",
             "`gh pr comment <n> --body-file <scratch>/pr<n>/review-<round>-blocking.md`",
             "until the PR merges or closes",
-            "current review file",
             "`review-<round - 1>.md`",
             "`git diff <its head sha>..<new head>`",
             "later rounds pass `model: sonnet`",
+            "`loopherd gate <full head sha>`",
         ] {
-            assert!(lead.contains(step), "missing {step}:\n{lead}");
+            assert!(
+                review.contains(step),
+                "lead-review misses {step}:\n{review}"
+            );
         }
     }
 
     #[test]
     fn reviewers_write_findings_to_a_file_forwarded_as_a_pr_comment() {
-        let verify = section("4. **Verify**", "5. **After merge**");
+        let verify = section("4. **Verify** a finished", "5. **After merge**");
         for rule in [
             "<scratch>/pr<n>/review-<round>.md",
             "`pass <head sha>: <m> minor, <k> nit`",
@@ -780,7 +847,7 @@ pub(crate) mod tests {
         ] {
             assert!(verify.contains(rule), "Verify misses {rule:?}");
         }
-        let handoffs = section("\n### Handoffs\n", "\n### Your own handoff\n");
+        let handoffs = section("# Handoffs\n", "\n## Your own handoff\n");
         assert!(
             handoffs.contains("current review file"),
             "Handoffs misses the review file"
@@ -789,7 +856,7 @@ pub(crate) mod tests {
 
     #[test]
     fn later_review_rounds_run_the_reviewer_on_sonnet() {
-        let verify = section("4. **Verify**", "5. **After merge**");
+        let verify = section("4. **Verify** a finished", "5. **After merge**");
         assert!(
             verify.contains(
                 "A first review uses the reviewer as defined; later rounds pass `model: sonnet`"
@@ -815,7 +882,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_shepherds_handoff_lists_reports_waiting_on_it_even_unwatched_ones() {
-        let own = section("\n### Your own handoff\n", "\n### Notifying the human\n");
+        let own = section("\n## Your own handoff\n", "\n# ");
         for rule in [
             "`loopherd reports --all --since <whichever is earlier: your session start or your oldest report not acted on>`",
             "every `question` or `done` report you haven't acted on, gate requests included",
@@ -860,7 +927,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_resumed_shepherd_reads_the_runbook_before_the_handoffs_next_steps() {
-        let own = section("\n### Your own handoff\n", "\n### Notifying the human\n");
+        let own = section("\n## Your own handoff\n", "\n# ");
         let resume = &own[own.find("In a fresh session").expect(&own)..];
         let runbook = resume
             .find("read the shepherd runbook of the repo you run in and of each repo your herds sit in")
@@ -879,7 +946,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_handoffs_next_step_names_the_work_and_the_runbooks_procedure_not_a_method() {
-        let handoffs = section("\n### Handoffs\n", "**Restart**");
+        let handoffs = section("# Handoffs\n", "**Restart**");
         for rule in [
             "A shepherd's next step names the work and, where the runbook of the step's repo (the repo its work is in), else the runbook of the repo the shepherd runs in, has a procedure for it, points to that instead of a skill or method of its own",
             "grill <task> per <repo>'s runbook, Grilling section",
@@ -897,7 +964,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_leads_handoff_stops_every_background_shell_not_only_its_watch() {
-        let handoffs = section("\n### Handoffs\n", "\n### Your own handoff\n");
+        let handoffs = section("# Handoffs\n", "\n## Your own handoff\n");
         let own = section("- **Your own handoff.**", "- **Your checkout**");
         let step = section("6. **Handoff:**", "What differs from the shepherd:");
         let restarts = section("**A lead restarts itself.**", "\n\n");
@@ -918,7 +985,7 @@ pub(crate) mod tests {
     fn a_prs_review_shells_stop_before_its_scratch_dir_is_removed() {
         let shepherd = section("5. **After merge** (confirm", "6. **Triage**");
         let lead = section("5. **After merge** (`gh pr view", "6. **Handoff:**");
-        let handoffs = section("\n### Handoffs\n", "The handoff file has a fixed outline");
+        let handoffs = section("# Handoffs\n", "The handoff file has a fixed outline");
         for (name, text) in [
             ("Shepherd After merge", shepherd),
             ("Lead After merge", lead),
@@ -936,7 +1003,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_leads_wait_on_a_process_runs_in_the_call_that_started_it() {
-        let skill = SKILL.split_whitespace().collect::<Vec<_>>().join(" ");
+        let skill = corpus().split_whitespace().collect::<Vec<_>>().join(" ");
         for rule in [
             "Each Bash call also has its own pid namespace: `pgrep` or `kill` sees only \
              processes that same call started, so polling from another call reads done at once, \
@@ -954,12 +1021,73 @@ pub(crate) mod tests {
         }
     }
 
+    /// Each topic a `loopherd docs <topic>` names in `text`, placeholders left out.
+    fn docs_links(text: &str) -> Vec<String> {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        text.split("`loopherd docs ")
+            .skip(1)
+            .map(|rest| rest.split(['`', ' ']).next().unwrap().to_owned())
+            .filter(|topic| !topic.starts_with(['<', '[']))
+            .collect()
+    }
+
+    #[test]
+    fn every_loopherd_docs_link_names_a_shipped_topic() {
+        let texts = crate::references::ALL
+            .iter()
+            .map(|r| (r.topic, r.text()))
+            .chain([("skill", SKILL.to_owned())]);
+        for (name, text) in texts {
+            for topic in docs_links(&text) {
+                assert!(
+                    crate::references::find(&topic).is_some(),
+                    "{name} links `loopherd docs {topic}`, which isn't in ALL"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_docs_link_to_an_unknown_topic_is_caught() {
+        let links = docs_links(
+            "read `loopherd docs nowhere`, then `loopherd\n docs <topic>` or `loopherd docs [<topic>]`",
+        );
+        assert_eq!(links, ["nowhere"]);
+        assert!(crate::references::find("nowhere").is_none());
+    }
+
+    #[test]
+    fn the_router_and_cores_link_each_detail_topic_by_its_docs_name() {
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cores = ["shepherd", "lead"].map(|core| flat(super::section(core).unwrap()));
+        for topic in DETAIL_TOPICS {
+            assert!(
+                crate::references::find(topic).is_some(),
+                "{topic} isn't in ALL"
+            );
+            let link = format!("`loopherd docs {topic}`");
+            assert!(flat(router()).contains(&link), "the router misses {link}");
+            assert!(
+                cores.iter().any(|core| core.contains(&link)),
+                "no core links {link}"
+            );
+        }
+    }
+
     #[test]
     fn the_references_section_names_every_shipped_reference() {
-        let references = super::section("references").unwrap();
+        let references = super::section("references")
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         for reference in &crate::references::ALL {
             let file = format!("`references/{}`", reference.file_name());
-            assert!(references.contains(&file), "no {file} in {references}");
+            let docs = format!("`loopherd docs {}`", reference.topic);
+            assert!(
+                references.contains(&file) || references.contains(&docs),
+                "neither {file} nor {docs} in {references}"
+            );
         }
         assert!(
             references.contains("`loopherd docs <topic>`"),
@@ -985,7 +1113,7 @@ pub(crate) mod tests {
             "docs/agents/shepherd.md",
         ]
         .iter()
-        .fold(SKILL.to_owned(), |skill, path| skill.replace(path, ""));
+        .fold(corpus(), |skill, path| skill.replace(path, ""));
         for word in [
             "lh-",
             "LH-",
@@ -1001,12 +1129,12 @@ pub(crate) mod tests {
     }
 
     /// What follows the first word of each `| \`<member> <kind> …\` |` row in the line table.
-    fn table_kinds() -> Vec<&'static str> {
-        SKILL
+    fn table_kinds() -> Vec<String> {
+        corpus()
             .lines()
             .filter_map(|l| l.trim().strip_prefix("| `"))
             .filter_map(|l| l.split_once('`').map(|(cell, _)| cell))
-            .filter_map(|cell| cell.split_once(' ').map(|(_, kind)| kind))
+            .filter_map(|cell| cell.split_once(' ').map(|(_, kind)| kind.to_owned()))
             .collect()
     }
 
@@ -1018,7 +1146,7 @@ pub(crate) mod tests {
         let others = crate::watch::line::ALL.map(String::from);
         let table = table_kinds();
         for kind in reports.chain(others) {
-            let row = |cell: &&str| {
+            let row = |cell: &String| {
                 cell.strip_prefix(kind.as_str())
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
             };

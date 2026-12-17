@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-const TOPICS: [&str; 7] = [
+const TOPICS: [&str; 16] = [
     "tour",
     "setup",
     "install",
@@ -12,6 +12,15 @@ const TOPICS: [&str; 7] = [
     "herd-file",
     "runbook",
     "authority",
+    "task-life",
+    "handoffs",
+    "revive",
+    "notifying",
+    "merge-guard",
+    "commands",
+    "lead-review",
+    "lead-sandbox",
+    "lead-watch",
 ];
 
 fn loopherd(home: &Path, args: &[&str]) -> Output {
