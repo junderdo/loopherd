@@ -670,20 +670,7 @@ enum Command {
     /// or removed. A
     /// re-run adds new rules and drops recorded ones no longer in the set, and leaves
     /// out a recorded rule you deleted. Backs the settings file up before changing it.
-    InstallAllows {
-        /// Take out only the recorded rules still in the settings.
-        #[arg(long)]
-        remove: bool,
-        /// Refresh only an install whose record exists; otherwise change nothing.
-        #[arg(long, conflicts_with = "remove")]
-        update: bool,
-        /// Edit this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
-        #[arg(long)]
-        settings: Option<PathBuf>,
-        /// Print the commands the rules allow, for the installer's offer.
-        #[arg(long, hide = true, conflicts_with_all = ["remove", "update", "settings"])]
-        commands: bool,
-    },
+    InstallAllows(InstallAllowsArgs),
     /// Print the oldest herdr loopherd supports, for the installer's herdr offers.
     #[command(hide = true)]
     MinHerdr,
@@ -827,6 +814,25 @@ enum HerdAction {
         #[arg(long)]
         keep_history: bool,
     },
+}
+
+/// A struct rather than inline fields: clap builds an inline variant's args in
+/// `Command`'s own augment_subcommands, whose debug frame nears Windows's 1 MB
+/// main-thread stack.
+#[derive(Args)]
+struct InstallAllowsArgs {
+    /// Take out only the recorded rules still in the settings.
+    #[arg(long)]
+    remove: bool,
+    /// Refresh only an install whose record exists; otherwise change nothing.
+    #[arg(long, conflicts_with = "remove")]
+    update: bool,
+    /// Edit this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
+    #[arg(long)]
+    settings: Option<PathBuf>,
+    /// Print the commands the rules allow, for the installer's offer.
+    #[arg(long, hide = true, conflicts_with_all = ["remove", "update", "settings"])]
+    commands: bool,
 }
 
 #[derive(Args)]
@@ -1239,15 +1245,7 @@ fn main() -> ExitCode {
         Command::InstallHerdrKeys { remove } => {
             ("install-herdr-keys", run_install_herdr_keys(remove))
         }
-        Command::InstallAllows {
-            remove,
-            update,
-            settings,
-            commands,
-        } => (
-            "install-allows",
-            run_install_allows(remove, update, settings, commands),
-        ),
+        Command::InstallAllows(args) => ("install-allows", run_install_allows(args)),
         Command::MinHerdr => {
             println!("{}", doctor::MIN_HERDR);
             ("min-herdr", Ok(0))
@@ -4050,12 +4048,13 @@ fn hint_a_bare_install(err: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn run_install_allows(
-    remove: bool,
-    update: bool,
-    settings: Option<PathBuf>,
-    commands: bool,
-) -> Result<i32> {
+fn run_install_allows(args: InstallAllowsArgs) -> Result<i32> {
+    let InstallAllowsArgs {
+        remove,
+        update,
+        settings,
+        commands,
+    } = args;
     if commands {
         println!("{}", install_allows::commands().join(", "));
         return Ok(0);
