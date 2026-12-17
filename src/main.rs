@@ -686,6 +686,26 @@ enum AuthorityAction {
         #[arg(long = "listen", value_name = "ADDR")]
         listen: Vec<SocketAddr>,
     },
+    /// Print a one-time pairing code, good for 10 minutes, and the certificate
+    /// fingerprint a joining machine should see. A new code replaces the last;
+    /// only its hash is kept, in authority/pairing.json, which a running
+    /// `serve` reads.
+    Pair,
+    /// Pair this machine with the authority at <url> (https://<host>:<port>):
+    /// show its certificate's fingerprint, ask for the code `pair` printed
+    /// there, pin the certificate, keep the token in the config dir's
+    /// authority/client.json and set `authority = "<url>"` in config.toml.
+    /// Refuses while this machine has live embedded herds.
+    Join {
+        url: String,
+        /// The name the authority lists this machine under; defaults to its hostname.
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// List the paired devices and when each paired.
+    Devices,
+    /// Unpair a device: its token stops working and its open sockets close at once.
+    Revoke { device: String },
 }
 
 #[derive(Subcommand)]
@@ -1122,7 +1142,10 @@ fn main() -> ExitCode {
             run_install_hook(remove, settings, skills_dir),
         ),
         Command::Docs { topic } => ("docs", run_docs(topic)),
-        Command::Authority { action } => ("authority", run_authority(action)),
+        Command::Authority { action } => {
+            let live_herds = || Ok(serve::live_herds(&state()?.ledger().entries()?));
+            ("authority", run_authority(action, live_herds))
+        }
         Command::Update { check, version } => ("update", run_update(check, version, state())),
         Command::InstallHerdrKeys { remove } => {
             ("install-herdr-keys", run_install_herdr_keys(remove))
@@ -3409,9 +3432,56 @@ fn install_or_remove_skill(
     Ok(())
 }
 
-fn run_authority(action: AuthorityAction) -> Result<i32> {
+fn run_authority(
+    action: AuthorityAction,
+    live_herds: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<i32> {
+    let dir = || -> Result<PathBuf> { Ok(Paths::from_env()?.config_dir().join("authority")) };
     match action {
         AuthorityAction::Serve { listen } => run_authority_serve(listen),
+        AuthorityAction::Pair => {
+            let dir = dir()?;
+            let code = serve::Trust::at(dir.clone()).issue(std::time::SystemTime::now())?;
+            println!("pairing code {code}, good once for 10 minutes");
+            println!(
+                "certificate sha256 {}",
+                serve::hex(&serve::fingerprint(&dir)?)
+            );
+            Ok(0)
+        }
+        AuthorityAction::Join { url, device } => {
+            let device = match device {
+                Some(device) => device,
+                None => serve::default_device_name()?,
+            };
+            let config_dir = Paths::from_env()?.config_dir().to_path_buf();
+            let live_herds = live_herds().context("read this machine's herds")?;
+            let join = serve::Join {
+                url: &url,
+                device: &device,
+                config_dir: &config_dir,
+                live_herds: &live_herds,
+            };
+            serve::join(&join, &mut std::io::stdin().lock(), &mut std::io::stdout())?;
+            Ok(0)
+        }
+        AuthorityAction::Devices => {
+            let devices = serve::Trust::at(dir()?).devices()?;
+            if devices.is_empty() {
+                println!("no paired devices");
+            }
+            for device in devices {
+                println!("{}  paired {}", device.name, device.paired_at);
+            }
+            Ok(0)
+        }
+        AuthorityAction::Revoke { device } => match serve::Trust::at(dir()?).revoke(&device)? {
+            true => {
+                println!("revoked {device}");
+                Ok(0)
+            }
+            false => Err(anyhow!("no paired device named {device}")),
+        },
     }
 }
 
@@ -3428,13 +3498,11 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
             config.display()
         ));
     }
-    let identity_dir = paths.config_dir().join("authority");
     let log =
         serve::JournaledLog::open(&paths.state.join("authority").join("log"), herd_log::bodies)?;
     let mut running = serve::start(serve::Config {
         listen,
-        devices: identity_dir.join("devices.json"),
-        identity_dir,
+        dir: paths.config_dir().join("authority"),
         log: Arc::new(log),
     })?;
     let certificate = serve::hex(&running.fingerprint());

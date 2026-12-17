@@ -19,17 +19,22 @@ const POLL: Duration = Duration::from_millis(20);
 /// How often an idle socket is pinged, and how long one may stay silent before it is dropped.
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(90);
+/// How often a socket checks that its device is still paired.
+const REVOKE_CHECK: Duration = Duration::from_millis(100);
+const REVOKED: u16 = 4401;
 
-pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog) {
+pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog, still_paired: &dyn Fn() -> bool) {
     let _ = socket.get_ref().get_ref().set_read_timeout(Some(POLL));
     let mut session = Session {
         socket,
         herd,
         log,
+        still_paired,
         follow: None,
         opened: false,
         heard: Instant::now(),
         pinged: Instant::now(),
+        checked: Instant::now(),
     };
     let end = session.run();
     if let Some(code) = end {
@@ -51,11 +56,13 @@ struct Session<'a> {
     socket: Socket,
     herd: &'a str,
     log: &'a dyn HerdLog,
+    still_paired: &'a dyn Fn() -> bool,
     /// The cursor the client has been sent through, once it has taken a snapshot or follow.
     follow: Option<u64>,
     opened: bool,
     heard: Instant,
     pinged: Instant,
+    checked: Instant,
 }
 
 impl Session<'_> {
@@ -63,6 +70,12 @@ impl Session<'_> {
         loop {
             if self.heard.elapsed() > SILENCE {
                 return None;
+            }
+            if self.checked.elapsed() > REVOKE_CHECK {
+                self.checked = Instant::now();
+                if !(self.still_paired)() {
+                    return Some(REVOKED);
+                }
             }
             if self.pinged.elapsed() > PING_EVERY {
                 self.pinged = Instant::now();
