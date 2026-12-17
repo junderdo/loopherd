@@ -306,11 +306,19 @@ this page fixes only what compaction must keep:
   this history, but the events it lacks are gone, so the client starts
   again from a snapshot. A cursor equal to the compacted `seq` or above it
   reads as before.
+- **An open follow it overtakes is closed.** A `follow` whose next unsent
+  event has been compacted is refused the same way, mid-stream: a
+  `cursor_compacted` frame carrying the last `seq` it sent as `cursor` and
+  the compacted `seq` as `compacted`, then close `4410`. A follow that has
+  sent everything through the compacted `seq` or past it is unaffected. An
+  authority never holds compaction back for an open follow, so a stalled
+  client can't keep a herd's log whole.
 
 Compaction is per herd: compacting one herd's log leaves every other
 herd's untouched. Compacting through a `seq` at or below an earlier
-compaction changes nothing. Compaction has no message on the socket; it is
-the authority's own act. `HerdLog::compact` past the last `seq` is refused
+compaction changes nothing. Compaction has no message of its own on the
+socket, only the refusal of a follow it overtakes; it is the authority's
+own act. `HerdLog::compact` past the last `seq` is refused
 with `LogError::CursorAhead`, which no client ever sees.
 
 ### Write IDs
@@ -364,7 +372,10 @@ A client that reads sends one of these, once per socket:
   `caught_up` is what lets a client read a finite backlog and stop.
 - Following means each new event is sent as
   `{"type": "event", "seq": …, "write_id": …, "body": …}` as it is appended,
-  in `seq` order, with none skipped.
+  in `seq` order, with none skipped. If compaction overtakes the follow
+  first, it ends with `cursor_compacted` instead ([Compaction](#compaction)),
+  so a client expects that refusal after `caught_up` as well as at the
+  start, and starts again from a snapshot.
 
 A client may write at any time, including as its first message or on a
 socket that never reads:
@@ -408,7 +419,7 @@ Clients act on `code` and these fields, never on `message`.
 | `bad_message` | 426 | | A log path requested without a WebSocket upgrade |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
-| `cursor_compacted` | | frame, then close `4410` | `follow` cursor below the log's compaction; carries `cursor` and `compacted` |
+| `cursor_compacted` | | frame, then close `4410` | `follow` cursor below the log's compaction, at the start or once compaction passes an open follow's next unsent event; carries `cursor` and `compacted` |
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
@@ -437,6 +448,12 @@ writers.
 The compaction checks call `HerdLog::compact`, which the socket doesn't
 carry. A placement reached through the client runs them by compacting the
 served log directly, in the test that serves it.
+
+The suite doesn't check an open follow overtaken by compaction: whether a
+follow still owes the compacted events depends on when the authority sends
+them, which a check through `HerdLog` can't hold back. `serve`'s own tests
+check it with a log that appends and compacts in one step its follow can't
+read between (D295).
 
 A placement runs the suite with
 `herd_log_conformance!(|fold| <a fresh, empty log of that placement, folding with fold>)`.
