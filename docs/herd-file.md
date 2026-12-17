@@ -112,6 +112,7 @@ then `loopherd report --kind question "<the exact question>"`.
 # A lock held elsewhere makes the card, or the member, wait: a watch prints
 # `<member> waiting-lock <path> held by <holder> since <time>`, polls the
 # path, and starts the card or tells the member to lock again once it frees.
+# The gate fails a PR changing a `lockable` path its member holds no lock on.
 # locks = "gh issue view {number} --json body --jq .body"
 
 # The herd's lead, `lead-my-app`: a member that runs the shepherd's loop
