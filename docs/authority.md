@@ -1,0 +1,241 @@
+# Hosting a herd's authority on the LAN
+
+A herd's **authority** is the machine that holds the herd's state and
+serves it to other machines. Out of the box every machine is its own
+authority (`embedded`), and nothing leaves it. Hosting one lets a second
+machine on the same network, such as a laptop, pair with the machine that
+runs the herd, such as a desktop
+([D211](decisions/D211.md), [D277](decisions/D277.md)).
+
+This page covers what ships today: starting the server on the host, pairing
+another machine with it, and listing and removing paired machines. Reading
+and steering the host's herds from the joined machine (`herds`, `status`,
+`watch`, `tell`, `feed`) comes in a later release. Until then a joined
+machine's other commands still act on its own herds.
+
+Commands run on the host unless a step says otherwise. Every command here
+also answers `--help`.
+
+## 1. Pick the host
+
+The host is the machine whose herdr runs the herd's members: the one with
+the repo, the credentials and the herd files. It must stay on and awake
+while other machines use it (see [Keep the host up](#keep-the-host-up)).
+
+A machine either hosts an authority or joins one, never both.
+
+## 2. Set where it listens
+
+`serve` listens only on the addresses you give it, and refuses to start
+with none. Put them in the host's `config.toml` (on Linux and WSL,
+`~/.config/loopherd/config.toml`):
+
+```toml
+[authority]
+listen = ["0.0.0.0:7443"]
+```
+
+`0.0.0.0` means every network interface the machine has; give one address,
+such as `192.168.1.20:7443`, to listen on that interface only. Any free
+port works; this page uses `7443`. To listen on more than one address, list
+each.
+
+Or pass the addresses on the command line instead, repeating `--listen` for
+each: `loopherd authority serve --listen 0.0.0.0:7443`. Flags win over
+`config.toml`.
+
+## 3. Run `serve`
+
+```bash
+loopherd authority serve
+```
+
+It prints the addresses it listens on and its certificate's fingerprint:
+
+```text
+serving herd logs on 0.0.0.0:7443, certificate sha256 fd730dea…f631bd
+```
+
+It runs until you stop it (Ctrl-C), so give it its own terminal or herdr
+pane. The connection is always encrypted (TLS). The first `serve` makes a
+self-signed certificate and keeps it, owner-only, in the config dir's
+`authority/` folder; later runs reuse it, so the fingerprint stays the
+same. There is no unencrypted mode.
+
+## 4. Pair: `pair` on the host
+
+```bash
+loopherd authority pair
+```
+
+```text
+pairing code A7YV-MRK9-JZXP-TFS6, good once for 10 minutes
+certificate sha256 fd730dea…f631bd
+```
+
+The code is a one-time password for one machine. It is good for one
+pairing and for 10 minutes, and a new `pair` replaces it. A running
+`serve` picks it up without a restart.
+
+## 5. Join: `join` on the other machine
+
+On the machine that joins, give the host's address: its LAN IP or a name
+this machine can resolve, with the port, as `https://<host>:<port>`.
+
+```bash
+loopherd authority join https://192.168.1.20:7443
+```
+
+`join` connects first and prints the fingerprint of the certificate the
+host showed it:
+
+```text
+https://192.168.1.20:7443 shows certificate sha256 fd730dea…f631bd
+check it matches what `loopherd authority pair` printed there before typing the code
+pairing code:
+```
+
+**Compare the two fingerprints before typing the code.** If they match,
+you are talking to your host. If they differ, something else answered at
+that address: press Ctrl-C and don't type the code. Then type the code
+(case and dashes don't matter) and press Enter:
+
+```text
+joined https://192.168.1.20:7443 as laptop
+```
+
+`join` then remembers that certificate and refuses any other from then on.
+It keeps this machine's token in the config dir's `authority/client.json`
+and sets `authority = "https://192.168.1.20:7443"` in its `config.toml`.
+
+- **The device name** is how the host lists this machine. It defaults to
+  the hostname; pass `--device <name>` to pick another (letters, digits,
+  `-`, `_` and `.`, up to 64).
+- **A wrong or expired code** fails with `bad_pairing_code` and leaves a
+  good code good, so retype it, or run `pair` again if 10 minutes passed.
+  A name already paired fails with `device_exists`; pick another with
+  `--device`, or `revoke` the old one first.
+- **Joining refuses** on a machine that has members still running in its
+  own herds (retire them first), and on a machine that hosts an authority.
+  Joining another URL replaces the earlier join and says so.
+
+## 6. List and revoke devices
+
+On the host:
+
+```bash
+loopherd authority devices
+```
+
+```text
+laptop  paired 2026-12-17T19:36:10Z
+```
+
+To unpair one, such as a lost laptop:
+
+```bash
+loopherd authority revoke laptop
+```
+
+Its token stops working at once, and any connection it has open closes
+within a tenth of a second. To pair it again, run `pair` and `join` again.
+
+## Keep the host up
+
+Joined machines reach the herd only through the host's `serve`. When the
+host sleeps, shuts down, loses its network, or `serve` stops, every
+connection to it drops, and anything on a joined machine that connects to
+it, `join` included, fails with `the authority is unreachable:` and the
+reason, such as `Connection refused` (nothing listens at that port) or
+`Connection timed out`. Once joined machines read the host's herds, that
+is what they show until the host is back. The herd's
+members on the host keep their state; they pause only if the host itself
+sleeps.
+
+- Turn off sleep on the host while you use it from elsewhere, or at least
+  sleep on idle.
+- On WSL2, `wsl --shutdown`, a Windows restart or update, or closing the
+  last WSL terminal can stop `serve` with the rest of Linux. Start it again
+  afterwards.
+- A restarted `serve` keeps the same certificate and paired devices, so
+  nothing needs pairing again.
+
+## Hosting from WSL2
+
+Under WSL2's default networking (NAT), Linux runs behind its own virtual
+network adapter, so a port `serve` opens inside WSL isn't reachable from
+other machines on the LAN
+([Microsoft: Accessing a WSL 2 distribution from your local area network](https://learn.microsoft.com/en-us/windows/wsl/networking#accessing-a-wsl-2-distribution-from-your-local-area-network-lan)).
+**Mirrored** networking fixes that: Linux shares Windows' network
+interfaces, so `serve` listens on Windows' LAN addresses. It needs Windows
+11 22H2 or later.
+
+### Turn on mirrored networking
+
+1. In Windows, create or edit `.wslconfig` in your user folder
+   (`%UserProfile%\.wslconfig`, such as `C:\Users\you\.wslconfig`; it is a
+   Windows file, not one inside Linux) and add:
+
+   ```ini
+   [wsl2]
+   networkingMode=mirrored
+   ```
+
+2. Restart WSL so it takes effect: in PowerShell, run `wsl --shutdown`,
+   wait a few seconds, then open your Linux terminal again.
+
+([Microsoft: WSL config](https://learn.microsoft.com/en-us/windows/wsl/wsl-config#main-wsl-settings),
+[Mirrored mode networking](https://learn.microsoft.com/en-us/windows/wsl/networking#mirrored-mode-networking).)
+
+Inside WSL, `ip -4 addr` now lists the same addresses as `ipconfig` in
+Windows. The LAN one, often `192.168.x.x`, is the address other machines
+join.
+
+### Let the LAN in through the Hyper-V firewall
+
+In mirrored mode, traffic from the LAN into WSL passes the **Hyper-V
+firewall**, a separate firewall in front of WSL with its own rules, apart
+from the Windows Defender Firewall rules you may know. Open PowerShell
+**as administrator** and allow the port `serve` listens on:
+
+```powershell
+New-NetFirewallHyperVRule -Name "loopherd-authority" -DisplayName "loopherd authority" -Direction Inbound -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Protocol TCP -LocalPorts 7443
+```
+
+`{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}` is WSL's ID among the Hyper-V
+firewall's virtual machines; `Get-NetFirewallHyperVVMCreator` lists it as
+`WSL`. Use your own port if it isn't `7443`. To see the rule, run
+`Get-NetFirewallHyperVRule -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'`;
+to remove it, `Remove-NetFirewallHyperVRule -Name "loopherd-authority"`.
+
+Microsoft also shows
+`Set-NetFirewallHyperVVMSetting -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -DefaultInboundAction Allow`,
+which lets every port in. Prefer the one-port rule above.
+
+([Microsoft: Mirrored mode networking](https://learn.microsoft.com/en-us/windows/wsl/networking#mirrored-mode-networking),
+[Configure Hyper-V firewall](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/hyper-v-firewall).)
+
+### Check it from the joining machine
+
+With `serve` running in WSL, run `join` from the other machine against
+the host's Windows LAN address:
+
+```bash
+loopherd authority join https://192.168.1.20:7443
+```
+
+- **It prints the certificate's fingerprint:** the LAN reaches `serve`.
+  Go on with the code, or press Ctrl-C at the prompt to stop there; a code
+  is spent only by a pairing that succeeds.
+- **`Connection refused` at once:** the host answered, but nothing listens
+  on that port. Check `serve` is running, the port matches, and its
+  `listen` address isn't `127.0.0.1`, which only the host itself can reach.
+- **It waits about two minutes, then `Connection timed out`:** a firewall
+  is dropping the traffic, or the address is wrong. Check the Hyper-V rule
+  above, that mirrored mode is on (`ip -4 addr` in WSL shows the LAN
+  address), and that both machines are on the same network.
+
+## Out of scope here
+
+- A cloud authority, reachable from anywhere, comes later.
+- Running `serve` natively on Windows, outside WSL, isn't covered here.

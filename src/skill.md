@@ -49,6 +49,8 @@ its topic comes up. Without the files (this guide read from `loopherd
   `references/glossary.md`.
 - Writing or tailoring a herd file or lead prompt: `references/herd-file.md`.
 - What a project's shepherd runbook holds: `references/runbook.md`.
+- Hosting a herd's authority and joining it from another machine on the
+  LAN, WSL2 included: `references/authority.md`.
 
 ## Shepherd
 

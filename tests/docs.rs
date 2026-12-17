@@ -4,13 +4,14 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-const TOPICS: [&str; 6] = [
+const TOPICS: [&str; 7] = [
     "tour",
     "setup",
     "install",
     "glossary",
     "herd-file",
     "runbook",
+    "authority",
 ];
 
 fn loopherd(home: &Path, args: &[&str]) -> Output {
@@ -141,4 +142,42 @@ fn install_hook_beside_a_settings_file_updates_references_keeping_the_humans_and
 
     let again = stdout(&loopherd(home.path(), &install));
     assert!(again.contains("already up to date"), "{again}");
+}
+
+fn subcommands(help: &str) -> Vec<String> {
+    help.split_once("Commands:\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|line| line.starts_with("  "))
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| *name != "help")
+        .map(str::to_string)
+        .collect()
+}
+
+fn long_flags(help: &str) -> Vec<String> {
+    help.split_whitespace()
+        .filter(|word| word.starts_with("--") && *word != "--help")
+        .map(|word| word.trim_end_matches(',').to_string())
+        .collect()
+}
+
+#[test]
+fn the_authority_doc_names_every_authority_command_and_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let doc = stdout(&loopherd(home.path(), &["docs", "authority"]));
+    let commands = subcommands(&stdout(&loopherd(home.path(), &["authority", "--help"])));
+    assert!(commands.len() >= 5, "{commands:?}");
+    for command in commands {
+        let usage = format!("loopherd authority {command}");
+        assert!(doc.contains(&usage), "the authority doc misses `{usage}`");
+        let help = stdout(&loopherd(home.path(), &["authority", &command, "--help"]));
+        for flag in long_flags(&help) {
+            assert!(
+                doc.contains(&flag),
+                "the authority doc misses {command}'s {flag}"
+            );
+        }
+    }
 }
