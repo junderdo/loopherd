@@ -1769,10 +1769,25 @@ mod tests {
 
     #[test]
     fn a_long_line_of_semicolon_chained_pairs_is_summarised_in_linear_time() {
-        let line = "password=a; ".repeat(40_000);
+        let short = "password=a; ".repeat(1_000);
+        let long = "password=a; ".repeat(16_000);
+        let (mut fastest_short, mut fastest_long) =
+            (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..5 {
+            fastest_short = fastest_short.min(time_to_summarise(&short));
+            fastest_long = fastest_long.min(time_to_summarise(&long));
+        }
+        let growth = fastest_long.as_secs_f64() / fastest_short.as_secs_f64();
+        assert!(
+            growth < 64.0,
+            "16x the pairs took {growth:.1}x the time: linear is ~16x, quadratic ~256x"
+        );
+    }
+
+    fn time_to_summarise(line: &str) -> std::time::Duration {
         let started = std::time::Instant::now();
-        summary(&line);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        summary(line);
+        started.elapsed()
     }
 
     #[test]
