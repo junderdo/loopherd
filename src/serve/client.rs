@@ -20,6 +20,8 @@ use super::identity::{fingerprint_of, provider};
 use crate::herd_log::{Appended, Event, HerdLog, LogError, Snapshot};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TRIES: u32 = 20;
+const CONNECT_BACKOFF: Duration = Duration::from_millis(10);
 
 pub struct RemoteLog {
     addr: SocketAddr,
@@ -50,7 +52,8 @@ impl RemoteLog {
     }
 
     fn tls_stream(&self) -> Result<Stream, LogError> {
-        let tcp = TcpStream::connect(self.addr).map_err(transport)?;
+        let tcp = retry_port_clashes(|| TcpStream::connect(self.addr), CONNECT_BACKOFF)
+            .map_err(transport)?;
         tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
         tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
         let name = ServerName::try_from("localhost").map_err(transport)?;
@@ -150,6 +153,23 @@ impl HerdLog for RemoteLog {
     /// The socket doesn't carry compaction: a placement compacts its authority itself.
     fn compact(&self, _herd: &str, _through: u64) -> Result<(), LogError> {
         Err(LogError::Transport("compaction isn't on the socket".into()))
+    }
+}
+
+/// Windows can hand a new connection a local port still held by a closed one (WSAEADDRINUSE); nothing was sent, so trying again is safe.
+fn retry_port_clashes<T>(
+    mut connect: impl FnMut() -> std::io::Result<T>,
+    backoff: Duration,
+) -> std::io::Result<T> {
+    let mut tries = 1;
+    loop {
+        match connect() {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < CONNECT_TRIES => {
+                std::thread::sleep(backoff * tries);
+                tries += 1;
+            }
+            outcome => return outcome,
+        }
     }
 }
 
@@ -315,5 +335,50 @@ impl ServerCertVerifier for Pinned {
         self.provider
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind, Result};
+    use std::time::Duration;
+
+    use super::{CONNECT_TRIES, retry_port_clashes};
+
+    /// Retries a connect that fails `failures` times with `kind`, then succeeds; returns the outcome and the tries made.
+    fn retried(failures: u32, kind: ErrorKind) -> (Result<()>, u32) {
+        let mut tries = 0;
+        let outcome = retry_port_clashes(
+            || {
+                tries += 1;
+                match tries <= failures {
+                    true => Err(Error::from(kind)),
+                    false => Ok(()),
+                }
+            },
+            Duration::ZERO,
+        );
+        (outcome, tries)
+    }
+
+    #[test]
+    fn a_connect_that_clashes_on_its_local_port_is_retried() {
+        let (outcome, tries) = retried(3, ErrorKind::AddrInUse);
+        assert!(outcome.is_ok());
+        assert_eq!(tries, 4);
+    }
+
+    #[test]
+    fn a_connect_that_keeps_clashing_gives_up() {
+        let (outcome, tries) = retried(u32::MAX, ErrorKind::AddrInUse);
+        assert_eq!(outcome.unwrap_err().kind(), ErrorKind::AddrInUse);
+        assert_eq!(tries, CONNECT_TRIES);
+    }
+
+    #[test]
+    fn a_refused_connect_is_not_retried() {
+        let (outcome, tries) = retried(u32::MAX, ErrorKind::ConnectionRefused);
+        assert_eq!(outcome.unwrap_err().kind(), ErrorKind::ConnectionRefused);
+        assert_eq!(tries, 1);
     }
 }
