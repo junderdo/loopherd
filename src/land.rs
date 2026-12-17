@@ -471,7 +471,8 @@ impl Github for GhCli {
         let with_rollup = format!("{VIEW_FIELDS},statusCheckRollup");
         let unrolled = match self.gh(&["pr", "view", &pr, "--json", &with_rollup]) {
             Ok(json) => return parse_view(&json),
-            Err(e) => e,
+            Err(e) if refused_the_token(&e) => e,
+            Err(e) => return Err(e),
         };
         let mut view = parse_view(&self.gh(&["pr", "view", &pr, "--json", VIEW_FIELDS])?)?;
         view.checks = self.actions_checks(&view.head).with_context(|| {
@@ -514,6 +515,12 @@ impl GhCli {
         )?);
         Ok(checks)
     }
+}
+
+/// GitHub's refusal of a fine-grained token, as opposed to an outage or a
+/// rate limit, which must not drop the non-Actions checks the rollup holds.
+fn refused_the_token(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("Resource not accessible by personal access token")
 }
 
 fn parse_run_ids(json: &str) -> Result<Vec<u64>> {
@@ -1446,6 +1453,27 @@ esac
         assert_eq!(view.checks, [checked("c", CheckState::Passed)]);
         let asked = std::fs::read_to_string(dir.path().join("args")).unwrap();
         assert_eq!(asked.lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rollup_read_failing_for_another_reason_errs_without_the_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            r#"case "$*" in
+*statusCheckRollup*) echo 'GraphQL: Something went wrong while executing your query (HTTP 502)' >&2; exit 1 ;;
+"pr view"*) echo '{"state":"OPEN","headRefOid":"abc","headRefName":"feat/x","baseRefName":"main","mergeable":"MERGEABLE"}' ;;
+*) echo '{"workflow_runs":[],"statuses":[]}' ;;
+esac
+"#,
+        );
+
+        let err = gh.view(12).unwrap_err();
+
+        assert!(format!("{err:#}").ends_with("(HTTP 502)"), "{err:#}");
+        let asked = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert_eq!(asked.lines().count(), 1, "{asked}");
     }
 
     #[cfg(unix)]
