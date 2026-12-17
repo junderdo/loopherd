@@ -233,25 +233,45 @@ struct LfsLock {
     id: String,
     path: String,
     #[serde(default)]
-    owner: Option<LfsOwner>,
-    #[serde(default)]
     locked_at: String,
 }
 
-#[derive(Deserialize)]
-struct LfsOwner {
-    name: String,
+/// The lock `git lfs lock --json` printed: a one-item list, with no owner.
+fn taken_lock(stdout: &[u8], owner: &str) -> Result<ServerLock> {
+    let locks: Vec<LfsLock> =
+        serde_json::from_slice(stdout).context("read git lfs lock's answer")?;
+    let lock = locks
+        .into_iter()
+        .next()
+        .context("git lfs lock answered with no lock")?;
+    Ok(ServerLock {
+        id: lock.id,
+        path: lock.path,
+        owner: owner.to_string(),
+        locked_at: lock.locked_at,
+    })
 }
 
-impl From<LfsLock> for ServerLock {
-    fn from(lock: LfsLock) -> ServerLock {
-        ServerLock {
-            id: lock.id,
-            path: lock.path,
-            owner: lock.owner.map(|o| o.name).unwrap_or_default(),
-            locked_at: lock.locked_at,
-        }
+/// The locks `git lfs locks` printed as text, a `<path>\t<owner>\tID:<id>`
+/// line each. Its `--json` form prints `[]` when it can't reach the server.
+fn listed_locks(stdout: &str) -> Result<Vec<ServerLock>> {
+    let mut locks = vec![];
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let fields: Vec<&str> = line.split('\t').map(str::trim).collect();
+        let [path, owner, id] = fields[..] else {
+            bail!("can't read git lfs locks' line {line:?}");
+        };
+        let id = id
+            .strip_prefix("ID:")
+            .with_context(|| format!("can't read git lfs locks' line {line:?}"))?;
+        locks.push(ServerLock {
+            id: id.to_string(),
+            path: path.to_string(),
+            owner: owner.to_string(),
+            locked_at: String::new(),
+        });
     }
+    Ok(locks)
 }
 
 impl GitLfsAt {
@@ -297,9 +317,7 @@ impl LockServer for GitLfsAt {
     fn lock(&self, path: &str) -> Result<Locked> {
         let output = self.lfs(&["lock", "--json", path])?;
         if output.status.success() {
-            let lock: LfsLock =
-                serde_json::from_slice(&output.stdout).context("read git lfs lock's answer")?;
-            return Ok(Locked::Taken(lock.into()));
+            return Ok(Locked::Taken(taken_lock(&output.stdout, &self.user()?)?));
         }
         match self.list(path)?.into_iter().next() {
             Some(existing) => Ok(Locked::Held(existing)),
@@ -315,10 +333,9 @@ impl LockServer for GitLfsAt {
     }
 
     fn list(&self, path: &str) -> Result<Vec<ServerLock>> {
-        let out = self.lfs_ok(&["locks", "--json", "--path", path])?;
-        let locks: Vec<LfsLock> =
-            serde_json::from_slice(&out).context("read git lfs locks' answer")?;
-        Ok(locks.into_iter().map(ServerLock::from).collect())
+        let out = self.lfs_ok(&["locks", "--path", path])?;
+        let listed = listed_locks(&String::from_utf8_lossy(&out))?;
+        Ok(listed.into_iter().filter(|l| l.path == path).collect())
     }
 }
 
@@ -1226,6 +1243,49 @@ mod tests {
         );
         assert!(more("../a.psd").starts_with("../a.psd isn't a path in the repo"));
         assert_eq!(server.calls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn git_lfs_locks_text_lines_read_as_path_owner_and_id() {
+        let out = "a.bin\tsnuedev\tID:67673948\n\
+                   art/my hero.psd  \tKey SHA256:x (o/r)\tID:12\n\n";
+
+        let listed = listed_locks(out).unwrap();
+
+        assert_eq!(
+            listed,
+            [
+                ServerLock {
+                    id: "67673948".into(),
+                    path: "a.bin".into(),
+                    owner: "snuedev".into(),
+                    locked_at: String::new(),
+                },
+                ServerLock {
+                    id: "12".into(),
+                    path: "art/my hero.psd".into(),
+                    owner: "Key SHA256:x (o/r)".into(),
+                    locked_at: String::new(),
+                },
+            ]
+        );
+        assert!(listed_locks("a.bin snuedev 12\n").is_err());
+    }
+
+    #[test]
+    fn git_lfs_lock_json_is_a_one_item_list_without_an_owner() {
+        let out = br#"[{"id":"67673948","path":"a.bin","locked_at":"2026-12-17T18:15:38.67Z"}]"#;
+
+        assert_eq!(
+            taken_lock(out, "me").unwrap(),
+            ServerLock {
+                id: "67673948".into(),
+                path: "a.bin".into(),
+                owner: "me".into(),
+                locked_at: "2026-12-17T18:15:38.67Z".into(),
+            }
+        );
+        assert!(taken_lock(b"[]", "me").is_err());
     }
 
     #[test]
