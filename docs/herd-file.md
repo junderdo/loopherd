@@ -106,6 +106,7 @@ then `loopherd report --kind question "<the exact question>"`.
 # LFS locks to take first, all or none, among the paths .gitattributes marks
 # `lockable`; then the member's clone is caught up. {herd}, {name} and the
 # params are its placeholders. A member takes more with `loopherd lock <path>`.
+# The gate fails a PR changing a `lockable` path its member holds no lock on.
 # locks = "gh issue view {number} --json body --jq .body"
 
 # The herd's lead, `lead-my-app`: a member that runs the shepherd's loop

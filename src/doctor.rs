@@ -1446,16 +1446,10 @@ fn lfs_repo_checks(
     servers: &dyn crate::lfs_lock::LockServers,
 ) -> Vec<Check> {
     let shown = repo.display();
+    // The herd checks report a repo git can't read.
     match crate::lfs_lock::lockable_paths(repo) {
-        Ok(lockable) if lockable.is_empty() => return vec![],
-        Ok(_) => {}
-        Err(e) => {
-            return vec![warning(
-                name,
-                format!("can't read which files {shown} marks lockable: {e:#}"),
-                format!("check git check-attr works in {shown}"),
-            )];
-        }
+        Ok(lockable) if !lockable.is_empty() => {}
+        _ => return vec![],
     }
     let server = servers.at(repo);
     if let Err(e) = server.installed() {
@@ -5140,6 +5134,7 @@ mod tests {
                 live: |session| session.to_string(),
                 spawn_waiter: |_, _| Ok(()),
                 prs: &crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None)),
+                lfs: &crate::lfs_lock::GitLfs,
                 follow: None,
                 leash: None,
             };
@@ -6936,6 +6931,15 @@ mod tests {
 
         assert_eq!(lfs_lines(&m, &server), Vec::<String>::new());
         assert_eq!(server.calls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_repo_git_cant_read_gets_no_lfs_lock_checks() {
+        let (m, repo) = on_a_lockable_repo("*.psd lockable\n");
+        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+
+        assert_eq!(lfs_lines(&m, &server), Vec::<String>::new());
     }
 
     #[test]

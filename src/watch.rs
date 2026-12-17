@@ -20,6 +20,7 @@ use crate::herd_view::{LeadWait, Member, Options, View, lead_wait};
 use crate::herdr::events::PaneNotFound;
 use crate::herdr::{AgentStatus, Herdr};
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Process};
+use crate::lfs_lock::LockServers;
 use crate::lock::Lock;
 use crate::merge_alert::MergeAlerts;
 use crate::notify::{self, Waiting};
@@ -27,7 +28,6 @@ use crate::pane_event::{
     block_noted, record_blocked, record_blocked_at_start, record_blocked_with, record_gone_after,
     retracted,
 };
-use crate::lfs_lock::LockServers;
 use crate::pause;
 use crate::process::{Procs, live};
 use crate::report::{Body, Filter, Mailbox, Mailboxes, Pending, Stop, member_of_own_pane};
@@ -413,6 +413,7 @@ pub fn watch(
         if let Reader::Lead { name, .. } = &reader {
             report_names.push(crate::land::mailbox(name));
         }
+        report_names.extend(lock_mailboxes(ledger, req, &reader)?);
         if !report_names.is_empty() {
             let (mut read, reports_read) = mailboxes.peek_reports(
                 ledger,
@@ -995,7 +996,10 @@ impl HerdRound<'_> {
         }
         if budget.left().is_some() {
             let found = self.unrecorded_locks();
-            let problem = found.as_ref().err().map(|e| format!("warning: {herd}: {e:#}"));
+            let problem = found
+                .as_ref()
+                .err()
+                .map(|e| format!("warning: {herd}: {e:#}"));
             warn_once(&mut warned.unlisted_locks, problem, warn);
             events.extend(found.into_iter().flatten());
         }
@@ -2407,6 +2411,26 @@ fn herdr_wakes(
             _ => {}
         }
     }
+}
+
+/// The herd mailboxes of LFS lock questions `reader` reads: a lead's own
+/// herd's, or for the shepherd each herd in `req.herds` (every herd when
+/// empty) the ledger names with no lead running, its members retired or not.
+fn lock_mailboxes(ledger: &dyn Ledger, req: &Request, reader: &Reader) -> Result<Vec<String>> {
+    if let Reader::Lead { herd, .. } = reader {
+        return Ok(vec![crate::lfs_lock::mailbox(herd)]);
+    }
+    let entries = ledger.entries()?;
+    let herds: BTreeSet<&str> = entries.values().filter_map(|e| e.herd.as_deref()).collect();
+    let led = |herd: &str| {
+        (entries.values()).any(|e| !e.retired && e.is_lead() && e.herd.as_deref() == Some(herd))
+    };
+    Ok(herds
+        .into_iter()
+        .filter(|h| req.herds.is_empty() || req.herds.iter().any(|r| r == h))
+        .filter(|h| !led(h))
+        .map(crate::lfs_lock::mailbox)
+        .collect())
 }
 
 /// The view's non-retired members `reader` owns, narrowed to `req.herds`,
@@ -5137,6 +5161,90 @@ mod tests {
         .map(printed)
     }
 
+    /// Asks about `member`'s locks as feed or retire does once it has
+    /// retired: `art/a.psd` kept over its unmerged commits when `kept`, else
+    /// an unlock failed for the third time.
+    fn lock_question(dir: &Path, member: &AgentRecord, kept: bool) {
+        use crate::lfs_lock::{Leaving, LockServer, Taker, fake::FakeLfs};
+        let state = dir.join("state");
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let taker = Taker {
+            herd: member.herd.as_deref().unwrap(),
+            member: &member.name,
+        };
+        let path = ["art/a.psd".to_string()];
+        crate::lfs_lock::take_all(&me, &state, &path, taker, SystemTime::now()).unwrap();
+        let mailboxes = FileMailboxes::at(dir);
+        let touched = || Ok(["art/a.psd".to_string()].into());
+        if kept {
+            crate::lfs_lock::free_leaving(
+                &me,
+                &state,
+                &mailboxes,
+                member,
+                Leaving::Unmerged(&touched),
+            );
+            return;
+        }
+        server.fail_unlock(&me.list("art/a.psd").unwrap()[0].id);
+        crate::lfs_lock::free_leaving(&me, &state, &mailboxes, member, Leaving::Merged);
+        for _ in 0..2 {
+            crate::lfs_lock::retry_herd(&me, &state, &mailboxes, &member.repo, taker.herd);
+        }
+    }
+
+    #[test]
+    fn a_lock_question_about_a_retired_member_of_an_unled_herd_wakes_the_shepherds_watch() {
+        for (kept, asked) in [
+            (true, "zpr-2's unmerged commits touch art/a.psd"),
+            (false, "zpr-2's unlock of art/a.psd (L1) failed 3 times"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut zpr_2 = member("zpr-2", "w9:p2", Some("prs"));
+            zpr_2.retired = true;
+            let ledger = ledger(vec![zpr_2.clone()]);
+            lock_question(dir.path(), &zpr_2, kept);
+
+            let woke = run(
+                &FakeHerdr::new(&[]),
+                &ledger,
+                dir.path(),
+                &ONCE,
+                &mut steps(|_| {}),
+            );
+
+            let woke = woke.unwrap_or_default();
+            assert_eq!(woke.len(), 1, "{woke:?}");
+            assert!(woke[0].starts_with("locks+prs question "), "{woke:?}");
+            assert!(woke[0].contains(asked), "{woke:?}");
+        }
+    }
+
+    #[test]
+    fn a_lock_question_wakes_its_herds_lead_and_not_the_shepherd() {
+        for kept in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut ledger, herdr) = quiet_led_world();
+            let lh_1 = ledger.0.get_mut("lh-1").unwrap();
+            lh_1.retired = true;
+            let lh_1 = lh_1.clone();
+            lock_question(dir.path(), &lh_1, kept);
+
+            let lead =
+                run_dyn(&herdr, &ledger, dir.path(), &from_pane("w9:p0")).unwrap_or_default();
+            let shepherd = run_dyn(&herdr, &ledger, dir.path(), &ONCE).unwrap_or_default();
+
+            assert_eq!(lead.len(), 1, "{lead:?}");
+            assert!(lead[0].starts_with("locks+cards question "), "{lead:?}");
+            assert!(lead[0].contains("lh-1"), "{lead:?}");
+            assert!(
+                !shepherd.iter().any(|l| l.contains("locks+")),
+                "{shepherd:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_land_report_wakes_its_own_lead_s_watch_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -7498,7 +7606,11 @@ mod tests {
         }
 
         /// One poll of a fresh lead's watch, or the shepherd's, listing locks on `lfs`.
-        fn once_on(&self, lfs: &crate::lfs_lock::fake::FakeUser, lead: bool) -> Option<Vec<String>> {
+        fn once_on(
+            &self,
+            lfs: &crate::lfs_lock::fake::FakeUser,
+            lead: bool,
+        ) -> Option<Vec<String>> {
             let dir = self.config.path().join("reports");
             let req = match lead {
                 true => Request {

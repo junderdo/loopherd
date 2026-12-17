@@ -2365,6 +2365,13 @@ fn c() {}
         // The LFS lock ledger, shared by every herd on this host (D299).
         ("feed.rs", "take_locks"),
         ("feed.rs", "release_unstarted"),
+        ("feed.rs", "reap"),
+        ("feed.rs", "free_locks"),
+        ("broker.rs", "free_unmerged"),
+        ("broker.rs", "release"),
+        ("broker.rs", "unlocked_edits"),
+        ("doctor.rs", "lfs_lock_checks"),
+        ("watch.rs", "unrecorded_locks"),
         // Restart claims, liveness locks kept on this host.
         ("restart.rs", "adopt_claim"),
         ("restart.rs", "take"),
