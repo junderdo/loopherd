@@ -742,7 +742,8 @@ fn lease_refused(err: &anyhow::Error) -> bool {
 /// plans removing a worktree with changes, mid-operation or locked, nor
 /// touching the main checkout, one in use, another worktree on the branch,
 /// or origin's default branch, whatever the fate, nor a clone holding another
-/// ref with commits on no origin branch. [`Fate::Keep`] never asks origin.
+/// ref with commits on no origin branch, nor a clone made for `repo` whose
+/// origin is another repo's. [`Fate::Keep`] never asks origin.
 pub fn plan_clear(
     repo: &Path,
     worktree: Option<&Path>,
@@ -792,6 +793,9 @@ pub fn plan_clear(
             listed => listed,
         };
         let Some(listed) = listed else {
+            if let Some(why) = other_origin(repo, path)? {
+                return Ok(Plan::Taken(format!("{} is {why}", path.display())));
+            }
             let in_the_way = std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_some());
             if Some(path) == spawn_path.as_deref() && in_the_way {
                 return Ok(Plan::Taken(format!(
@@ -5574,6 +5578,48 @@ mod tests {
             matches!(&cleared, Plan::Clear(Clearing { dropped: 1, .. })),
             "{cleared:?}"
         );
+    }
+
+    #[test]
+    fn a_recorded_clone_of_another_origin_is_taken_and_left() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let recorded = ensure_worktree(&repo, "feat/old", None).unwrap();
+        commit_file(&recorded, "f", "only here");
+        git_in(
+            &recorded,
+            &["remote", "set-url", "origin", "/somewhere/else.git"],
+        );
+
+        for fate in [Fate::Keep, Fate::Clear, Fate::Drop] {
+            let cleared = clear(&repo, Some(&recorded), fate);
+
+            assert!(
+                matches!(&cleared, Plan::Taken(why)
+                    if why.starts_with(&format!("{} is a clone of /somewhere/else.git", recorded.display()))
+                        && why.contains("delete it by hand")),
+                "{fate:?}: {cleared:?}"
+            );
+        }
+        assert!(recorded.join("f").is_file());
+    }
+
+    #[test]
+    fn a_clone_of_another_origin_at_the_spawn_path_is_taken_and_left() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        git_in(&wt, &["remote", "set-url", "origin", "/somewhere/else.git"]);
+
+        let cleared = clear(&repo, None, Fate::Drop);
+
+        assert!(
+            matches!(&cleared, Plan::Taken(why)
+                if why.starts_with(&format!("{} is a clone of /somewhere/else.git", wt.display()))
+                    && why.contains("delete it by hand")),
+            "{cleared:?}"
+        );
+        assert!(wt.join(".git").is_dir());
     }
 
     #[test]
