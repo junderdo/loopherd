@@ -31,6 +31,7 @@ pub fn set(
         ),
         Kind::Blocked => format!("{} is blocked", waiting.member),
         Kind::NoBroker => format!("{} has no broker", waiting.member),
+        Kind::LockWait => format!("{} waits on a lock", waiting.member),
         // A lead's watch sends these for itself, and the shepherd's self-restart labels its own pane.
         Kind::MergeAlert | Kind::SelfRestart => return Ok(()),
     };

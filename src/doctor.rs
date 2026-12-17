@@ -2062,17 +2062,31 @@ fn skill_check(install: &Install) -> Option<Check> {
     let fix = install_hook(install);
     let skill_dir = skill.parent().expect("the skill sits in a directory");
     let stale = crate::skill::stale_references(skill_dir);
-    let installed = |found: String| match stale.is_empty() {
-        true => ok("skill", found),
-        false => warning(
-            "skill",
-            format!(
-                "{} doesn't match this binary's: {}",
-                skill_dir.join("references").display(),
-                stale.join(", ")
-            ),
-            fix.clone(),
-        ),
+    let skill_is_stale =
+        || std::fs::read(&skill).is_ok_and(|bytes| bytes != crate::skill::router().as_bytes());
+    let installed = |found: String| {
+        if skill_is_stale() {
+            warning(
+                "skill",
+                format!(
+                    "{} is stale: it doesn't match this binary's router",
+                    skill.display()
+                ),
+                fix.clone(),
+            )
+        } else if stale.is_empty() {
+            ok("skill", found)
+        } else {
+            warning(
+                "skill",
+                format!(
+                    "{} doesn't match this binary's: {}",
+                    skill_dir.join("references").display(),
+                    stale.join(", ")
+                ),
+                fix.clone(),
+            )
+        }
     };
     let no_skill = || warning("skill", format!("no {}", skill.display()), fix.clone());
     let Layout::Linked { real, link } = layout else {
@@ -2894,6 +2908,46 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("loopherd install-hook"), "{warning}");
+    }
+
+    #[test]
+    fn a_skill_that_differs_from_this_binarys_router_warns_stale_naming_install_hook() {
+        let m = machine(&ALL);
+        let skill = m.dir.path().join(".agents/skills/loopherd/SKILL.md");
+        std::fs::write(&skill, crate::skill::SKILL).unwrap();
+
+        let warning = skill_warning(&m);
+
+        assert!(
+            warning.contains(&format!(
+                "{} is stale: it doesn't match this binary's router",
+                skill.display()
+            )),
+            "{warning}"
+        );
+        assert!(warning.contains("loopherd install-hook"), "{warning}");
+    }
+
+    #[test]
+    fn a_skills_dir_install_with_a_stale_skill_warns_naming_its_skills_dir() {
+        let mut m = machine(&ALL);
+        let skills = direct(&mut m);
+        let skill = skills.join("loopherd/SKILL.md");
+        std::fs::write(&skill, "an older skill").unwrap();
+
+        let warning = skill_warning(&m);
+
+        assert!(
+            warning.contains(&format!("{} is stale", skill.display())),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(&format!(
+                "loopherd install-hook --skills-dir {}",
+                crate::shell::quote(&skills.to_string_lossy())
+            )),
+            "{warning}"
+        );
     }
 
     fn direct(m: &mut Machine) -> PathBuf {

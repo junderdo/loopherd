@@ -416,6 +416,9 @@ fn mark_stalls(
             else {
                 continue;
             };
+            let parked = parked.filter(|_| {
+                paths.is_none_or(|paths| !crate::lock_wait::parked(paths, &herd.name, &member.name))
+            });
             let stalled = stall::stalled(parked, after, member.lead, || watching(&member.name));
             member.stalled = stalled.map(|p| p.minutes());
         }
@@ -1989,6 +1992,54 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         let fallback = "warning: prs's stalled_after is unreadable, using the default 30m: ";
         let fell_back = out.stderr.lines().filter(|l| l.starts_with(fallback));
         assert_eq!(fell_back.count(), 1, "{}", out.stderr);
+    }
+
+    #[test]
+    fn a_member_waiting_on_a_lock_shows_idle_not_stalled() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        post(m, "zpr-1", "2026-11-21T09:00:00Z", stop_with(1));
+        let herdr = FakeHerdr::new(&[("w1", "main")]).with_raw_agent(agent(
+            Some("zpr-1"),
+            "w1:pzpr-1",
+            AgentStatus::Idle,
+        ));
+        let config = tempfile::tempdir().unwrap();
+        let herds = config.path().join("herds");
+        std::fs::create_dir(&herds).unwrap();
+        std::fs::write(herds.join("prs.toml"), "repo = \"/r\"\n").unwrap();
+        let paths = Paths::under(config.path());
+        let refusal = crate::lfs_lock::Refusal {
+            path: "a.psd".into(),
+            holder: "them".into(),
+            since: String::new(),
+            kept: vec![],
+        };
+        crate::lock_wait::LockWaits::of(&paths, "prs")
+            .wait("zpr-1", Some("a.psd"), &refusal, SystemTime::now())
+            .unwrap();
+        let queues = Queues {
+            paths: &paths,
+            timeout: Duration::from_secs(5),
+        };
+        let mailboxes = Subagents {
+            mailboxes: &FileMailboxes::at(m),
+            now: humantime::parse_rfc3339("2026-11-21T09:40:00Z").unwrap(),
+        };
+
+        let out = status(
+            &herdr,
+            &ledger(),
+            &not_paused(),
+            Some(&queues),
+            Options::default(),
+            PLAIN,
+            Some(&mailboxes),
+            &WatchLocks::in_dir(m),
+        )
+        .unwrap();
+
+        assert!(out.stdout.contains("  zpr-1  idle  "), "{}", out.stdout);
     }
 
     fn status_text(herdr: &FakeHerdr, ledger: &MemLedger, dir: &Path) -> String {

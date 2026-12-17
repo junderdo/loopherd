@@ -15,7 +15,7 @@ retire members is the same in every project.
 
 One paragraph: the herd's name, what its members work (issues, cards,
 PRs) and where the tracker's own guide lives. Say to read
-`loopherd --skill` first.
+`loopherd --skill --section shepherd` first.
 
 ## Each session
 

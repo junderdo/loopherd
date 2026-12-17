@@ -132,6 +132,7 @@ pub fn feed(
     let mut free = queue.max.saturating_sub(held);
     let mut taken = taken(ledger.entries().context("ledger")?);
 
+    let waits = crate::lock_wait::LockWaits::of(paths, &req.herd);
     let probed = std::cell::OnceCell::new();
     let probe = || probed.get_or_init(req.sandbox).clone();
     let (mut added, mut skipped, mut line_errors) = (0, 0, 0);
@@ -190,6 +191,19 @@ pub fn feed(
                 continue;
             }
         }
+        match waits.get(&name) {
+            Ok(Some(wait)) => {
+                lines.push(format!("skipped: {name} waits on a lock: {}", wait.held()));
+                skipped += 1;
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                lines.push(format!("error: {task}: lock waits: {e:#}"));
+                errors += 1;
+                continue;
+            }
+        }
         let wanted = match wanted_locks(&queue, req, template, &card_params, &name) {
             Ok(Ok(wanted)) => wanted,
             Ok(Err(why)) => {
@@ -232,6 +246,9 @@ pub fn feed(
             Ok(Taking::Taken(locked)) => locked,
             Ok(Taking::Refused(refusal)) => {
                 lines.push(format!("skipped: {name} waits on a lock: {refusal}"));
+                if let Err(e) = waits.wait(&name, None, &refusal, SystemTime::now()) {
+                    lines.push(format!("warning: {name}: record its lock wait: {e:#}"));
+                }
                 lines.extend(
                     refusal
                         .kept
@@ -489,7 +506,8 @@ pub fn claimable_count(
     Ok(unclaimed(ledger, paths, queue, herd, tasks, usize::MAX)?.len())
 }
 
-/// Up to `limit` names of tasks in `tasks` with no member.
+/// Up to `limit` names of tasks in `tasks` with no member and no wait on a
+/// lock. Unreadable lock waits count as none; a watch warns of them.
 fn unclaimed(
     ledger: &dyn Ledger,
     paths: &Paths,
@@ -499,6 +517,8 @@ fn unclaimed(
     limit: usize,
 ) -> Result<Vec<String>> {
     let mut taken = taken(ledger.entries().context("ledger")?);
+    let waits = crate::lock_wait::LockWaits::of(paths, herd).all();
+    taken.extend(waits.unwrap_or_default().into_iter().map(|w| w.name));
     let mut names = vec![];
     for task in tasks.lines().map(str::trim) {
         if names.len() == limit {
@@ -2048,6 +2068,62 @@ mod tests {
         assert_eq!(locking.recorded(&me), []);
         assert!(herdr.tabs().is_empty());
         assert!(ledger.0.is_empty());
+    }
+
+    #[test]
+    fn a_card_refused_a_lock_waits_and_the_next_feed_asks_no_server() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd\n");
+        let server = FakeLfs::new("o");
+        server.as_user("them").lock("art/a.psd").unwrap();
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        locking.feed(&herdr, &mut ledger, &me);
+        let asked = server.calls().len();
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "skipped: zpr-1 waits on a lock: art/a.psd is held by them since \
+                 2026-12-17T10:00:01Z",
+                "prs: 0 retired, 0 added, 1 skipped, 0 errors"
+            ]
+        );
+        assert_eq!(server.calls().len(), asked);
+        assert!(herdr.tabs().is_empty());
+        let waits = crate::lock_wait::LockWaits::of(&locking.paths(), "prs")
+            .all()
+            .unwrap();
+        assert_eq!(
+            waits
+                .iter()
+                .map(|w| (w.name.as_str(), w.path.as_str(), w.retry.as_deref()))
+                .collect::<Vec<_>>(),
+            [("zpr-1", "art/a.psd", None)]
+        );
+    }
+
+    #[test]
+    fn a_card_waiting_on_a_lock_is_not_claimable() {
+        let locking = Locking::new("1\n2\n");
+        locking.card("1", "locks: art/a.psd\n");
+        locking.card("2", "## Goal\nno binary files\n");
+        let server = FakeLfs::new("o");
+        server.as_user("them").lock("art/a.psd").unwrap();
+        let me = server.as_user("me");
+        let ledger = MemLedger::default();
+        let paths = locking.paths();
+        let queue = queue(&paths, "prs").unwrap();
+        locking.feed(&herdr(), &mut MemLedger::default(), &me);
+
+        let names = claimable(&ledger, &paths, &queue, "prs", 0, "1\n2\n").unwrap();
+        let count = claimable_count(&ledger, &paths, &queue, "prs", "1\n2\n").unwrap();
+
+        assert_eq!(names, ["zpr-2"]);
+        assert_eq!(count, 1);
     }
 
     #[test]

@@ -208,9 +208,9 @@ model isn't in the table, have the human set its `context_windows.<model>`. When
    so; say it in your first message.
 
 In a fresh session, given that resume (naming the `prev.md` path) or the
-pasted line, run `loopherd --skill`, read the handoff at the path it names
-(or `prev.md` beside it, if a resume already moved it there),
-`loopherd status` and `loopherd reports --all --tail 40` (for a fuller
+pasted line, run `loopherd --skill --section shepherd`, read the handoff at
+the path it names (or `prev.md` beside it, if a resume already moved it
+there), `loopherd status` and `loopherd reports --all --tail 40` (for a fuller
 history, `--since <time>` or plain `--all`), then re-arm your watch,
 read the shepherd runbook of the repo you run in and of each repo your herds
 sit in (the herd file's `repo =`), where each has one (`docs/agents/shepherd.md`
