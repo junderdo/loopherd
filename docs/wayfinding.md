@@ -314,6 +314,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D305](decisions/D305.md) | Amends D276: on Windows the broker and the `restart --self` waiter start with `CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP` instead of `DETACHED_PROCESS`, so the herdr, git, gh and Git Bash they run inherit a hidden console and open no window. |
 | [D306](decisions/D306.md) | Amends D193: a reader takes each read of a broker's lock record in one `read` call into a 64 KiB buffer, as `read_to_string`'s 32-byte first read of a file it saw empty let a clear cut a first record short, which doctor read as a broker naming no build; a record still empty past doctor's grace is reported as unrecorded, not as a broker from before builds were recorded (LH-1085). |
 | [D307](decisions/D307.md) | Amends D287: a clone's catch-up or move fetches before taking git's `.lock` files and names every one already there, so a loopherd killed mid-update leaves a warning that says which to delete; the borrowed config carries the main checkout's `insteadOf`, `protocol.*.allow`, `core.sshCommand`, `user.*` and `credential.*` as `make_clone` does (LH-1174). |
+| [D308](decisions/D308.md) | Shipped prompts and runbooks take the acting gh account from the herd: a prompt's `{gh_account}` is filled by `add` and `feed` from the account the herd file records, failing on a herd with none; `loopherd herds` shows it; repo slugs naming `junderdo/loopherd` stay (LH-1249). |
 
 ## Emerging model
 

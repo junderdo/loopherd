@@ -44,10 +44,10 @@ Outcome:
 - Show the human each impl card you'd file, in full, before filing it. Add
   `ready-for-agent` only to the cards the human says.
 - Comment a three-line summary of the outcome on LH-{card}.
-- Push and open the PR only when the human asks. Push as junderdo:
-  `GH_TOKEN=$(gh auth token --user junderdo) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
-  Open it as junderdo too:
-  `GH_TOKEN=$(gh auth token --user junderdo) gh pr create --assignee @me --title "docs(LH-{card}): <summary>" --body-file <file>`,
+- Push and open the PR only when the human asks. Push as your account, {gh_account}:
+  `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+  Open it as your account too:
+  `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --assignee @me --title "docs(LH-{card}): <summary>" --body-file <file>`,
   the body's first line the card URL. Comment the PR link on the card and move the
   card to Review.
 - Then report the PR once (D250):
@@ -71,7 +71,7 @@ exit wakes you:
 ```bash
 fails=0
 while :; do
-  state=$(GH_TOKEN=$(gh auth token --user junderdo) gh pr view <pr> --json state --jq .state)
+  state=$(GH_TOKEN=$(gh auth token --user {gh_account}) gh pr view <pr> --json state --jq .state)
   case $state in
     MERGED|CLOSED) echo "$state"; break ;;
     OPEN) fails=0 ;;
@@ -82,8 +82,8 @@ while :; do
 done
 ```
 
-On ERROR, `gh` failed five reads in a row (an expired or missing junderdo
-token, revoked auth, `gh` off PATH): tell the human, with `gh`'s errors from
+On ERROR, `gh` failed five reads in a row (an expired or missing token for
+your account, revoked auth, `gh` off PATH): tell the human, with `gh`'s errors from
 the loop's output, and close nothing out until they say it's fixed. When they do, start the
 same loop again in the background, so a later merge still wakes you and you
 close out on your own.
