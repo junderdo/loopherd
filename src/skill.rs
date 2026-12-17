@@ -718,9 +718,15 @@ pub(crate) mod tests {
             "`<herd> failing source",
             "`<herd> recovered <what>`",
             "`<herd> lead saturated waiting on lead: <n>, oldest <m>m`",
+            "`done` or `in review` (slot-holding, not attended)",
+            "verify the `done` ones, and merge or chase the `in review` ones",
         ] {
             assert!(watch.contains(line), "lead-watch misses {line:?}");
         }
+        assert!(
+            !watch.contains("close those out before anything else"),
+            "lead-watch still asks the lead to close out `in review` members it may not merge"
+        );
     }
 
     /// A detail topic's text with its whitespace collapsed.

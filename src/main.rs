@@ -3349,6 +3349,11 @@ fn run_doctor(
                 herd.as_deref(),
                 &rules,
             ));
+            checks.extend(doctor::lfs_lock_checks(
+                &setup.paths,
+                herd.as_deref(),
+                &lfs_lock::GitLfs,
+            ));
         }
         if trackers {
             let paths = &setup.as_ref().map_err(|e| anyhow!("{e:#}"))?.paths;
