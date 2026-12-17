@@ -237,8 +237,60 @@ fn install_remove_runs_no_doctor() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         fs::read_to_string(&sandbox.log).unwrap(),
-        "new install-hook --remove --settings /tmp/s.json\n"
+        "new install-hook --remove --settings /tmp/s.json\nnew install-allows --remove --settings /tmp/s.json\n"
     );
+}
+
+#[test]
+fn with_allows_runs_install_allows_and_asks_nothing_else() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--with-allows", "--settings", "/tmp/s.json"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(&sandbox.log).unwrap(),
+        "new install-hook --settings /tmp/s.json\nnew install-allows --settings /tmp/s.json\nnew doctor --settings /tmp/s.json\n"
+    );
+}
+
+#[test]
+fn update_refreshes_the_allows_only_through_install_allows_update() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--update", "--settings", "/tmp/s.json"]);
+
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(&sandbox.log).unwrap();
+    assert!(
+        log.contains("new install-allows --settings /tmp/s.json --update\n"),
+        "{log}"
+    );
+}
+
+#[test]
+fn without_a_terminal_install_skips_the_allows_naming_with_allows() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--settings", "/tmp/s.json"]);
+
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("add --with-allows"), "{stdout}");
+    let log = fs::read_to_string(&sandbox.log).unwrap();
+    assert!(!log.contains("install-allows"), "{log}");
+}
+
+#[test]
+fn with_allows_beside_no_extras_or_update_is_an_error_that_builds_nothing() {
+    for other in ["--no-extras", "--update"] {
+        let sandbox = Sandbox::new(false);
+
+        let out = sandbox.install(&["--with-allows", other]);
+
+        assert_eq!(out.status.code(), Some(2), "{other}: {out:?}");
+        assert!(!sandbox.installed().exists(), "{other}");
+    }
 }
 
 #[test]
@@ -1931,7 +1983,7 @@ fn update_runs_plain_setup_then_doctor_and_installs_no_agent_types_without_a_led
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         fs::read_to_string(&sandbox.log).unwrap(),
-        "new install-hook\nnew setup\nnew doctor\n"
+        "new install-hook\nnew install-allows --update\nnew setup\nnew doctor\n"
     );
     assert!(!sandbox.home.join(".claude/agents").exists());
     assert!(sandbox.record().is_some());
@@ -2030,6 +2082,7 @@ fn update_with_an_extra_or_a_setup_flag_is_an_error_that_builds_nothing() {
         "--with-skills",
         "--with-herdr-plugin",
         "--with-herdr-keys",
+        "--with-allows",
         "--lead-defaults",
         "--context",
         "--revive-on-startup",

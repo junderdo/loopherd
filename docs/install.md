@@ -41,7 +41,8 @@ as `https://github.com/junderdo/loopherd/releases/latest/download/install.sh`.
 
 The installer takes no options. It plays the splash and asks on the
 terminal about each extra as it installs: loopherd's agent types, the
-`mattpocock-skills` plugin, the herdr plugin and its key bindings (each
+`mattpocock-skills` plugin, the herdr plugin and its key bindings, and
+[allow rules](#allow-rules) for the shepherd's loopherd commands (each
 default no). With no terminal it installs loopherd and its hooks and skips
 the extras. Two environment variables reach it: `LOOPHERD_VERSION` pins a
 release, as above, and `LOOPHERD_NO_SPLASH=1` skips the splash:
@@ -52,8 +53,8 @@ curl -fsSL https://junderdo.dev/loopherd/install.sh | LOOPHERD_NO_SPLASH=1 sh
 
 **Update:** `loopherd update`, from 0.2.1 on (`--check` to only look,
 `--version vX.Y.Z` to pick a release, older ones included). It offers
-none of the extras: it refreshes only the agent types loopherd installed
-and prints the skills plugin's update command. `loopherd setup` still asks,
+none of the extras: it refreshes only the agent types and allow rules
+loopherd installed and prints the skills plugin's update command. `loopherd setup` still asks,
 on a terminal, about each group of settings that is still wholly unset.
 Enter at a handoff context limit saves the value shown, so once setup has
 asked them an update doesn't ask again. After it
@@ -76,16 +77,37 @@ scripts/install
 ```
 
 On a terminal it also offers loopherd's agent types (`builder`,
-`reviewer`, `researcher`, `scout`), the `mattpocock-skills` plugin and
-loopherd's herdr plugin (below), each default no. Unlike the release
-installer, `scripts/install` takes flags for working on loopherd:
-`--with-agents`, `--with-skills` and `--with-herdr-plugin` install one
+`reviewer`, `researcher`, `scout`), the `mattpocock-skills` plugin,
+loopherd's herdr plugin (below) and the allow rules, each default no.
+Unlike the release installer, `scripts/install` takes flags for working
+on loopherd: `--with-agents`, `--with-skills`, `--with-herdr-plugin` and
+`--with-allows` install one
 without asking (naming an extra skips the other offers and setup), and
 `scripts/install --help` lists the rest.
 
 **Update:** `loopherd update` (`--check` to only look), which then runs
 `loopherd herd upgrade` as a release update does, or
 `git pull && scripts/install --update` by hand.
+
+## Allow rules
+
+Auto mode can deny a routine `loopherd feed` or `loopherd watch` the
+shepherd runs. The allow-rules offer adds `Bash(loopherd <cmd>)` and
+`Bash(loopherd <cmd> *)` to `permissions.allow` in Claude's user settings
+for the commands a lead runs (`feed`, `add`, `tell`, `report`, `status`,
+`retire`, `restart`, …) plus `watch`, `broker-restart`, `lead` and
+`spawn`; the question lists them all. `loopherd install-allows` (or
+`scripts/install --with-allows`) adds them without asking, after backing
+the settings file up, and writes no deny rules. Your project's own
+commands are yours to allow.
+
+It records the rules it added in `allows` in loopherd's state dir. A rule
+already in your settings stays yours: it isn't recorded, and nothing
+removes it. An update adds rules new to the set and drops recorded ones
+taken out of it, asking nothing, and only where you took the offer; a
+recorded rule you deleted stays deleted. `loopherd install-allows
+--remove`, which `scripts/install --remove` runs, removes only the
+recorded rules still there.
 
 ## `loopherd setup`
 
@@ -123,6 +145,7 @@ with `install-hook --skills-dir <dir>`).
 
 ```bash
 loopherd install-hook --remove      # add --settings <file> if you installed with one
+loopherd install-allows --remove    # the same
 rm ~/.local/bin/loopherd
 ```
 
