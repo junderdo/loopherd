@@ -48,6 +48,9 @@ struct HerdFile {
     after_merge: Vec<String>,
     /// Minutes a member may sit idle on a paused stop before a watch says it stalled.
     stalled_after: Option<i64>,
+    /// Hours a card or member may wait on a Git LFS lock before the wait
+    /// becomes a question for the human (D299).
+    lock_wait_timeout: Option<i64>,
     /// Ids of upgrade migrations this herd turned down; `herd upgrade` skips them.
     #[serde(default)]
     declined: Vec<String>,
@@ -1838,6 +1841,7 @@ fn parse(text: &str) -> Result<HerdFile> {
         validate_queue(queue, &parsed.template).context("queue")?;
     }
     parsed.check_stalled_after()?;
+    parsed.check_lock_wait_timeout()?;
     if let Some(lead) = &parsed.lead {
         one_prompt(&lead.prompt, &lead.prompt_file).context("lead")?;
         crate::context::check_limit("context_limit", lead.context_limit).context("lead")?;
@@ -1871,6 +1875,22 @@ impl HerdFile {
         Ok(())
     }
 
+    fn check_lock_wait_timeout(&self) -> Result<()> {
+        if let Some(hours) = self.lock_wait_timeout
+            && hours < 1
+        {
+            bail!("lock_wait_timeout must be at least 1 hour, got {hours}");
+        }
+        Ok(())
+    }
+
+    fn lock_wait_timeout(&self) -> Duration {
+        self.lock_wait_timeout
+            .map_or(crate::lock_wait::DEFAULT_TIMEOUT, |hours| {
+                Duration::from_secs((hours as u64).saturating_mul(60 * 60))
+            })
+    }
+
     fn stalled_after(&self) -> Duration {
         self.stalled_after
             .map_or(crate::stall::DEFAULT_AFTER, |minutes| {
@@ -1898,6 +1918,30 @@ pub fn stalled_after(paths: &Paths, herd: &str) -> (Duration, Option<String>) {
             let minutes = default.as_secs() / 60;
             let why = format!(
                 "warning: {herd}'s stalled_after is unreadable, using the default {minutes}m: {e:#}"
+            );
+            (default, Some(why))
+        }
+    }
+}
+
+/// How long `herd`'s cards and members may wait on a Git LFS lock before
+/// the wait is put to the human, read as [`stalled_after`] is.
+pub fn lock_wait_timeout(paths: &Paths, herd: &str) -> (Duration, Option<String>) {
+    let read = || -> Result<Option<Duration>> {
+        if !paths.definitions.present(herd)? {
+            return Ok(None);
+        }
+        let file = load_unchecked(paths, herd)?;
+        file.check_lock_wait_timeout()?;
+        Ok(Some(file.lock_wait_timeout()))
+    };
+    let default = crate::lock_wait::DEFAULT_TIMEOUT;
+    match read() {
+        Ok(timeout) => (timeout.unwrap_or(default), None),
+        Err(e) => {
+            let hours = default.as_secs() / 3600;
+            let why = format!(
+                "warning: {herd}'s lock_wait_timeout is unreadable, using the default {hours}h: {e:#}"
             );
             (default, Some(why))
         }
@@ -3709,6 +3753,33 @@ args = ["--model", "opus"]
             ]
         );
         assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn lock_wait_timeout_is_hours_defaulting_to_24_and_below_1_is_invalid() {
+        let config = Config::with(&[
+            ("a", "repo = \"/r\"\nlock_wait_timeout = 2\n"),
+            ("b", "repo = \"/r\"\nlock_wait_timeout = 0\n"),
+            ("c", "repo = \"/r\"\n"),
+        ]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert_eq!(
+            report.lines().nth(1),
+            Some("invalid b.toml: lock_wait_timeout must be at least 1 hour, got 0")
+        );
+        assert_eq!(code, 1);
+        let hours = |h: u64| Duration::from_secs(h * 60 * 60);
+        assert_eq!(lock_wait_timeout(&config.paths(), "a"), (hours(2), None));
+        assert_eq!(lock_wait_timeout(&config.paths(), "c"), (hours(24), None));
+        let (timeout, why) = lock_wait_timeout(&config.paths(), "b");
+        assert_eq!(timeout, hours(24));
+        assert!(
+            why.unwrap().starts_with(
+                "warning: b's lock_wait_timeout is unreadable, using the default 24h: "
+            )
+        );
     }
 
     #[test]

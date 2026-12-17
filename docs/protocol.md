@@ -75,7 +75,7 @@ write IDs. Clients act on the desktop through `request` events (below).
 
 ## People and roles
 
-Every device belongs to a **person** (D278, D316), kept in `devices.json`
+Every device belongs to a **person** (D278, D317), kept in `devices.json`
 beside the devices:
 
 ```json

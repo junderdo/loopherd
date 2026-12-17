@@ -30,6 +30,7 @@ mod ledger;
 mod lfs_lock;
 mod line_ending;
 mod lock;
+mod lock_wait;
 mod matching;
 mod merge_alert;
 mod merge_guard;
@@ -2706,9 +2707,11 @@ fn run_lock(authority: &EmbeddedAuthority, path: &str) -> Result<i32> {
     };
     let server = lfs_lock::LockServers::at(&lfs_lock::GitLfs, &member.repo);
     let state = authority.local_paths().state;
-    let locked = lfs_lock::lock_more(
+    let waits = lock_wait::LockWaits::in_dir(state, herd);
+    let locked = lock_wait::lock(
         &*server,
         state,
+        &waits,
         &member.repo,
         path,
         taker,
@@ -2827,6 +2830,7 @@ fn run_watch(
         herd_files: Some(&herd_paths),
         paused: authority.paused(),
         locks: authority.locks(),
+        lfs: &lfs_lock::GitLfs,
         check_timeout: remote_timeout,
         shepherd_handoff: None,
         procs: &process::ProcFs,

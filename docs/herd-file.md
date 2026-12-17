@@ -23,6 +23,9 @@ after_merge = ["git pull --ff-only"]
 # Minutes a member may sit idle after a paused stop before a watch prints
 # `<member> stalled`. Optional; default 30.
 stalled_after = 30
+# Hours a card or member may wait on a Git LFS lock held elsewhere before a
+# watch asks the human about it. Optional; default 24, at least 1.
+lock_wait_timeout = 24
 
 # What `loopherd feed` starts.
 [queue]
@@ -106,6 +109,9 @@ then `loopherd report --kind question "<the exact question>"`.
 # LFS locks to take first, all or none, among the paths .gitattributes marks
 # `lockable`; then the member's clone is caught up. {herd}, {name} and the
 # params are its placeholders. A member takes more with `loopherd lock <path>`.
+# A lock held elsewhere makes the card, or the member, wait: a watch prints
+# `<member> waiting-lock <path> held by <holder> since <time>`, polls the
+# path, and starts the card or tells the member to lock again once it frees.
 # locks = "gh issue view {number} --json body --jq .body"
 
 # The herd's lead, `lead-my-app`: a member that runs the shepherd's loop
