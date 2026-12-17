@@ -190,7 +190,24 @@ A grill runs in one of two modes (D132, D298), picked by the human with the
   time. The human can say "batch the rest" partway; that grill stays
   attended in its pane.
 - **The human asks for batch**: that is the human adding the label. Never
-  start it with `add`:
+  start it with `add`. First, if an attended `grill-<n>` already claimed the
+  card:
+  - **The human hasn't answered any of its questions**: retire it and hand
+    the card back, then label it below.
+
+    ```bash
+    loopherd retire --force --close grill-<n>
+    scripts/trello move LH-<n> Backlog
+    scripts/trello comment LH-<n> "attended grill retired for a batch grill (D298)"
+    ```
+
+  - **The human has answered some**: ask them whether to say "batch the
+    rest" in its pane instead, which keeps those answers. If they say yes,
+    that grill stays attended and the card gets no label: stop here. If they
+    decline, retire it as above; the answers given in its pane are lost
+    unless the human puts them on the card.
+
+  Then add the label:
 
   ```bash
   scripts/trello label LH-<n> +grill:batch
@@ -198,18 +215,10 @@ A grill runs in one of two modes (D132, D298), picked by the human with the
   ```
 
   Leave the card in Backlog with no `need-human` or `blocked`; feed's route
-  starts `grill-batch-<n>`. If an attended `grill-<n>` already claimed the
-  card and the human hasn't answered any of its questions, retire it and
-  hand the card back first:
-
-  ```bash
-  loopherd retire --force --close grill-<n>
-  scripts/trello move LH-<n> Backlog
-  scripts/trello comment LH-<n> "attended grill retired for a batch grill (D298)"
-  ```
-
-  If the human has answered some, ask them whether to say "batch the rest"
-  in its pane instead, which keeps those answers.
+  starts `grill-batch-<n>`.
+- **A grill started on a `grill:batch` card**: it doesn't claim the card and
+  tells the human in its pane to have you retire it. Run `loopherd retire
+  --force --close grill-<n>`; the card stays in Backlog for feed's route.
 - **Batch**, always unattended: a `grill:batch` card in Backlog is claimable, and
   the herd's routed queue
   ([examples/loopherd-cards-routed.toml](../examples/loopherd-cards-routed.toml))
