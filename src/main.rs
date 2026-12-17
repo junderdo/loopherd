@@ -3350,6 +3350,11 @@ fn run_doctor(
                 &rules,
             ));
             checks.extend(doctor::token_checks(&setup.paths, herd.as_deref(), &rules));
+            checks.extend(doctor::lfs_lock_checks(
+                &setup.paths,
+                herd.as_deref(),
+                &lfs_lock::GitLfs,
+            ));
         }
         if trackers {
             let paths = &setup.as_ref().map_err(|e| anyhow!("{e:#}"))?.paths;

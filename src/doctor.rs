@@ -1456,6 +1456,111 @@ pub fn token_checks(paths: &Paths, only: Option<&str>, reads: &dyn TokenReads) -
     checks
 }
 
+/// For each herd repo whose `.gitattributes` mark files `lockable` (D299):
+/// git-lfs is installed and its lock endpoint answers, `lfs.locksverify`
+/// isn't off, and every lock the server lists as this git user's has a
+/// ledger entry. A repo with nothing lockable gets no check.
+pub fn lfs_lock_checks(
+    paths: &Paths,
+    only: Option<&str>,
+    servers: &dyn crate::lfs_lock::LockServers,
+) -> Vec<Check> {
+    let Ok(herds) = paths.definitions.names() else {
+        return vec![];
+    };
+    let mut repos: Vec<(PathBuf, Vec<String>)> = vec![];
+    for herd in herds.into_iter().filter(|h| only.is_none_or(|o| o == h)) {
+        let Ok(repo) = crate::herd::repo(paths, &herd) else {
+            continue;
+        };
+        match repos
+            .iter_mut()
+            .find(|(r, _)| crate::worktree::same_dir(r, &repo))
+        {
+            Some((_, herds)) => herds.push(herd),
+            None => repos.push((repo, vec![herd])),
+        }
+    }
+    let mut checks = vec![];
+    for (repo, herds) in repos {
+        // The herd checks already report a repo that isn't a directory.
+        if !repo.is_dir() {
+            continue;
+        }
+        let name = match herds.len() {
+            1 => format!("herd {} LFS locks", herds[0]),
+            _ => format!("herds {} LFS locks", herds.join(", ")),
+        };
+        checks.extend(lfs_repo_checks(&name, &repo, &paths.state, servers));
+    }
+    checks
+}
+
+fn lfs_repo_checks(
+    name: &str,
+    repo: &Path,
+    state: &Path,
+    servers: &dyn crate::lfs_lock::LockServers,
+) -> Vec<Check> {
+    let shown = repo.display();
+    // The herd checks report a repo git can't read.
+    match crate::lfs_lock::lockable_paths(repo) {
+        Ok(lockable) if !lockable.is_empty() => {}
+        _ => return vec![],
+    }
+    let server = servers.at(repo);
+    if let Err(e) = server.installed() {
+        return vec![failure(
+            name,
+            format!("{shown} marks files lockable, but git-lfs isn't installed: {e:#}"),
+            "install git-lfs (https://git-lfs.com), then loopherd doctor".into(),
+        )];
+    }
+    if let Err(e) = server.answers() {
+        return vec![failure(
+            name,
+            format!("git lfs locks --limit 1 doesn't answer in {shown}: {e:#}"),
+            "run git lfs locks --limit 1 there and fix its remote or credentials".into(),
+        )];
+    }
+    let mut checks = vec![ok(name, format!("git lfs locks answers in {shown}"))];
+    match server.verifies() {
+        Ok(keys) => checks.extend(keys.into_iter().filter(|(_, on)| !on).map(|(key, _)| {
+            warning(
+                name,
+                format!(
+                    "{key} is false in {shown}, so a push over another user's lock isn't stopped"
+                ),
+                format!("git -C {shown} config --unset {key}"),
+            )
+        })),
+        Err(e) => checks.push(warning(
+            name,
+            format!("can't read lfs.locksverify in {shown}: {e:#}"),
+            format!("check git config works in {shown}"),
+        )),
+    }
+    match crate::lfs_lock::unrecorded(&*server, state) {
+        Ok(locks) => checks.extend(locks.iter().map(|lock| {
+            warning(
+                name,
+                crate::lfs_lock::unrecorded_line(lock),
+                format!(
+                    "loopherd won't unlock it; if it's no longer wanted, ask whoever took it, \
+                     or run git -C {shown} lfs unlock --id {}",
+                    lock.id
+                ),
+            )
+        })),
+        Err(e) => checks.push(warning(
+            name,
+            format!("can't list this git user's LFS locks in {shown}: {e:#}"),
+            "run git lfs locks --verify there".into(),
+        )),
+    }
+    checks
+}
+
 /// The shape of a ruleset loopherd compares, leaving out ids and the like.
 fn ruleset_shape(ruleset: &Value) -> (Value, Value, Vec<String>, Vec<String>) {
     let mut rules: Vec<String> = ruleset["rules"]
@@ -6898,6 +7003,150 @@ mod tests {
 
         crate::credentials::write_host_block(m.paths(), "h").unwrap();
         assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+    }
+
+    /// Herd `h` on a repo whose `.gitattributes` holds `attributes`, with
+    /// `a.psd` committed.
+    fn on_a_lockable_repo(attributes: &str) -> (Machine, PathBuf) {
+        let m = machine(&ALL);
+        let repo = m.dir.path().join("repos/art");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::lfs_lock::fake::commit_files(
+            &repo,
+            &[(".gitattributes", attributes), ("a.psd", "x")],
+        );
+        m.herd_file("h", &format!("repo = {:?}\n", repo.to_str().unwrap()));
+        (m, repo)
+    }
+
+    fn lfs_lines(m: &Machine, server: &crate::lfs_lock::fake::FakeLfs) -> Vec<String> {
+        lfs_lock_checks(m.paths(), None, &server.as_user("me"))
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {}: {}; fix: {}",
+                    serde_json::to_value(c.status).unwrap().as_str().unwrap(),
+                    c.name,
+                    c.detail,
+                    c.fix.as_deref().unwrap_or("-")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_repo_with_nothing_lockable_gets_no_lfs_lock_checks() {
+        let (m, _) = on_a_lockable_repo("*.psd binary\n");
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+        server.without_lfs();
+
+        assert_eq!(lfs_lines(&m, &server), Vec::<String>::new());
+        assert_eq!(server.calls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_repo_git_cant_read_gets_no_lfs_lock_checks() {
+        let (m, repo) = on_a_lockable_repo("*.psd lockable\n");
+        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+
+        assert_eq!(lfs_lines(&m, &server), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_lockable_repo_where_the_lock_server_answers_passes() {
+        let (m, repo) = on_a_lockable_repo("*.psd lockable\n");
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+
+        assert_eq!(
+            lfs_lines(&m, &server),
+            [format!(
+                "ok herd h LFS locks: git lfs locks answers in {}; fix: -",
+                repo.display()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_lockable_repo_without_git_lfs_fails() {
+        let (m, repo) = on_a_lockable_repo("*.psd lockable\n");
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+        server.without_lfs();
+
+        assert_eq!(
+            lfs_lines(&m, &server),
+            [format!(
+                "failure herd h LFS locks: {} marks files lockable, but git-lfs isn't \
+                 installed: git: 'lfs' is not a git command; fix: install git-lfs \
+                 (https://git-lfs.com), then loopherd doctor",
+                repo.display()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_lockable_repo_whose_lock_server_doesnt_answer_fails() {
+        let (m, repo) = on_a_lockable_repo("*.psd lockable\n");
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+        server.unreachable();
+
+        assert_eq!(
+            lfs_lines(&m, &server),
+            [format!(
+                "failure herd h LFS locks: git lfs locks --limit 1 doesn't answer in {}: \
+                 Error while retrieving locks: connection refused; fix: run git lfs locks \
+                 --limit 1 there and fix its remote or credentials",
+                repo.display()
+            )]
+        );
+        assert!(!server.calls().contains(&"ours".to_string()));
+    }
+
+    #[test]
+    fn locksverify_off_is_warned() {
+        let (m, repo) = on_a_lockable_repo("*.psd lockable\n");
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+        server.set_verify("lfs.locksverify", false);
+        server.set_verify("lfs.https://host/o/r.git/info/lfs.locksverify", true);
+
+        assert_eq!(
+            lfs_lines(&m, &server),
+            [
+                format!(
+                    "ok herd h LFS locks: git lfs locks answers in {}; fix: -",
+                    repo.display()
+                ),
+                format!(
+                    "warning herd h LFS locks: lfs.locksverify is false in {}, so a push \
+                     over another user's lock isn't stopped; fix: git -C {} config --unset \
+                     lfs.locksverify",
+                    repo.display(),
+                    repo.display()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lock_of_this_user_with_no_ledger_entry_is_warned_of_and_left() {
+        let (m, repo) = on_a_lockable_repo("*.psd lockable\n");
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+        crate::lfs_lock::LockServer::lock(&server.as_user("me"), "a.psd").unwrap();
+
+        let lines = lfs_lines(&m, &server);
+
+        assert_eq!(
+            lines[1..],
+            [format!(
+                "warning herd h LFS locks: LFS lock L1 on a.psd, taken 2026-12-17T10:00:01Z, \
+                 is this git user's with no ledger entry: it may be yours from another herd \
+                 or machine; fix: loopherd won't unlock it; if it's no longer wanted, ask \
+                 whoever took it, or run git -C {} lfs unlock --id L1",
+                repo.display()
+            )]
+        );
+        assert_eq!(server.locks().len(), 1);
+        assert!(!server.calls().iter().any(|c| c.starts_with("unlock")));
     }
 
     /// The loopherd rulesets each repo has, or why they couldn't be read.
