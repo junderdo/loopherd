@@ -350,7 +350,8 @@ fn plain_git(dir: &Path) -> Command {
 }
 
 /// git in a clone [`make_clone`] has just made, before any member works in
-/// it: the pinned common dir makes git ignore a planted `commondir` file.
+/// it, or in a gate's, which no member works in: the pinned common dir makes
+/// git ignore a planted `commondir` file.
 fn clone_git(clone: &Path, args: &[&str]) -> Result<String> {
     let mut command = plain_git(clone);
     command
@@ -2366,19 +2367,19 @@ fn has_commit(repo: &Path, sha: &str) -> bool {
     git(repo, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok()
 }
 
-/// A commit merged with an origin branch in a detached worktree.
+/// A commit merged with an origin branch in a detached clone.
 pub struct Merged {
     pub path: PathBuf,
     /// The branch merged in, as `origin/<branch>`: the one asked for, else origin's default.
     pub base: String,
     pub base_sha: String,
-    /// The files a conflicting merge left unmerged; the worktree is then at `sha`.
+    /// The files a conflicting merge left unmerged; the clone is then at `sha`.
     pub conflicts: Vec<String>,
 }
 
-/// Checks out `sha` in the detached worktree at `slug`'s path and merges
-/// into it origin's `base` branch, which origin must list, else its default
-/// branch, with no hooks. The worktree is reused, its ignored files kept as a
+/// Checks out `sha` in the detached clone at `slug`'s path and merges into
+/// it origin's `base` branch, which origin must list, else its default
+/// branch, with no hooks. The clone is reused, its ignored files kept as a
 /// build cache, and holds nothing else; one with a branch is refused.
 pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -> Result<Merged> {
     let path = worktree_path(repo, slug);
@@ -2409,29 +2410,30 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
             (base, tip)
         }
     };
-    // A worktree deleted by hand stays registered, and git won't add one there.
-    git(repo, &["worktree", "prune"])?;
-    let path_str = path.to_str().context("worktree path is not UTF-8")?;
-    if !is_worktree(repo, &path)? {
-        let add = [
-            "worktree", "add", "--quiet", "--detach", path_str, &base_sha,
-        ];
-        git(repo, &[&NO_HOOKS[..], &add].concat())?;
-    } else if let Some(branch) = checked_out_branch(repo, &path)? {
-        bail!(
-            "refused: {} has branch {branch} checked out, so it isn't a gate's",
-            path.display()
-        );
-    }
+    ensure_gate_clone(repo, &path)?;
     // Gates run one at a time per lead, so a lock left here is a dead broker's.
-    let _ = std::fs::remove_file(git_dir(&path)?.join("index.lock"));
-    let in_worktree = |args: &[&str]| git_at(repo, &path, &[&NO_HOOKS[..], args].concat());
-    in_worktree(&["reset", "--quiet", "--hard"])?;
+    let _ = std::fs::remove_file(path.join(".git/index.lock"));
+    let in_gate = |args: &[&str]| clone_git(&path, &[&NO_HOOKS[..], args].concat());
+    let main = repo.to_str().context("repo path is not UTF-8")?;
+    // The main checkout's carried protocol.*.allow is for origin; this
+    // fetch reads the main checkout itself, by path.
+    in_gate(&[
+        "-c",
+        "protocol.file.allow=always",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        main,
+        sha,
+        &base_sha,
+    ])?;
+    in_gate(&["reset", "--quiet", "--hard"])?;
     // Cleaned again after the checkout and the merge: a file the old
     // checkout ignored is untracked, not ignored, once the new one doesn't.
-    let clean = || in_worktree(&["clean", "--quiet", "-ffd"]);
+    let clean = || in_gate(&["clean", "--quiet", "-ffd"]);
     clean()?;
-    in_worktree(&["checkout", "--quiet", "--force", "--detach", sha])?;
+    in_gate(&["checkout", "--quiet", "--force", "--detach", sha])?;
     clean()?;
     let merge = [
         "-c",
@@ -2447,13 +2449,13 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
         "--no-verify-signatures",
         &base_sha,
     ];
-    let merged = in_worktree(&merge);
-    let unmerged = in_worktree(&["diff", "--name-only", "--diff-filter=U"])?;
+    let merged = in_gate(&merge);
+    let unmerged = in_gate(&["diff", "--name-only", "--diff-filter=U"])?;
     let conflicts: Vec<String> = unmerged.lines().map(str::to_string).collect();
     match merged {
         Ok(_) => {}
         Err(_) if !conflicts.is_empty() => {
-            in_worktree(&["merge", "--abort"])?;
+            in_gate(&["merge", "--abort"])?;
         }
         Err(e) => return Err(e),
     }
@@ -2464,6 +2466,49 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
         base_sha,
         conflicts,
     })
+}
+
+/// Makes a gate's detached clone at `path`, or keeps the one there. A linked
+/// worktree an older gate left there, or one deleted by hand, is removed
+/// first; a clone or worktree with a branch checked out is refused untouched.
+/// The clone is made beside `path` and moved there once whole, so a gate
+/// killed while cloning leaves only what the next one deletes.
+fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<()> {
+    let refuse = |branch: String| {
+        bail!(
+            "refused: {} has branch {branch} checked out, so it isn't a gate's",
+            path.display()
+        )
+    };
+    if is_clone(repo, path)? {
+        return match clone_branch(path)? {
+            Some(branch) => refuse(branch),
+            None => Ok(()),
+        };
+    }
+    git(repo, &["worktree", "prune"])?;
+    if is_worktree(repo, path)? {
+        if let Some(branch) = checked_out_branch(repo, path)? {
+            return refuse(branch);
+        }
+        remove_worktree(repo, path)?;
+    }
+    let making = gate_clone_in_making(path)?;
+    if making.symlink_metadata().is_ok() {
+        remove_clone(&making)?;
+    }
+    make_clone(repo, &making, &[vec!["checkout", "--quiet", "--detach"]])?;
+    std::fs::rename(&making, path)
+        .with_context(|| format!("move {} to {}", making.display(), path.display()))
+}
+
+/// Where [`ensure_gate_clone`] makes the clone it then moves to `path`.
+fn gate_clone_in_making(path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().context("a gate's path has a name")?;
+    let mut making = std::ffi::OsString::from(".");
+    making.push(name);
+    making.push(".making");
+    Ok(path.with_file_name(making))
 }
 
 /// Removes the clone or linked worktree at `path`, with whatever it holds.
@@ -6385,6 +6430,46 @@ mod tests {
                 Err(e) => eprintln!("fetch failed: {e:#}"),
             }
         }
+    }
+
+    /// Runs only as the child of [`in_child`], which sets its repo.
+    #[test]
+    fn makes_a_gate_clone() {
+        if let Some(repo) = std::env::var_os(CHILD_REPO) {
+            let repo = Path::new(&repo);
+            match ensure_gate_clone(repo, &worktree_path(repo, "loopherd-gate-lead-h")) {
+                Ok(()) => eprintln!("made"),
+                Err(e) => eprintln!("gate clone failed: {e:#}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_gate_clone_killed_while_cloning_leaves_nothing_the_next_gate_refuses() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let script = root.path().join("hung-origin");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let hang = format!("url.ext::{}.insteadOf", script.display());
+        git_in(&repo, &["config", "protocol.ext.allow", "always"]);
+        git_in(&repo, &["config", &hang, &origin_url(&repo).unwrap()]);
+
+        let out = in_child(
+            "makes_a_gate_clone",
+            &repo,
+            &[("LOOPHERD_GIT_TIMEOUT", "1")],
+        );
+        let left = worktree_path(&repo, "loopherd-gate-lead-h").exists();
+        git_in(&repo, &["config", "--unset-all", &hang]);
+        let sha = head(&repo);
+        let merged = merge_with_base(&repo, "loopherd-gate-lead-h", &sha, None);
+
+        assert!(out.contains("origin didn't answer within 1s"), "{out}");
+        assert!(!left, "a killed clone left its gate's path");
+        let merged = merged.unwrap();
+        assert_eq!(head(&merged.path), sha);
     }
 
     /// Runs only as the child of [`default_branch_in_child`], which sets its repo.
