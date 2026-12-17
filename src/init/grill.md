@@ -42,7 +42,7 @@ Outcome:
   if they name no place, write `docs/adr/<NNNN>-<slug>.md`, numbered one past
   the highest there.
 - Show the human each implementation issue you'd file, in full, before
-  filing it, and file only the ones they approve.
+  filing it, and file only the ones they approve@FILE_LABEL@.
 - @GRILL_HAND_IN@
 - Once it's handed in, report it once, so the herd's lead or the shepherd
   sees it waiting on a merge:
