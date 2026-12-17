@@ -36,7 +36,7 @@ impl std::error::Error for Malformed {}
 pub fn wanted(card: &str) -> Result<Vec<String>, Malformed> {
     let mut entries = vec![];
     for line in card.lines().map(|l| l.trim_end_matches('\r')) {
-        if !line.trim_start().to_ascii_lowercase().starts_with(LINE) {
+        if !names_locks(line) {
             continue;
         }
         let malformed = || Malformed {
@@ -51,6 +51,11 @@ pub fn wanted(card: &str) -> Result<Vec<String>, Malformed> {
         }
     }
     Ok(entries)
+}
+
+/// Whether `line` reads as a `locks:` line, well spelled or not.
+fn names_locks(line: &str) -> bool {
+    line.trim_start().to_ascii_lowercase().starts_with(LINE)
 }
 
 fn is_repo_path(entry: &str) -> bool {
@@ -534,14 +539,22 @@ fn take_one(
             kept: vec![],
         })
     };
-    if let Some(recorded) = held.iter().find(|h| h.path == path) {
-        return Ok(match taker.holds(recorded) {
-            true => Step::Kept,
-            false => refused(recorded.holder(), &recorded.taken),
-        });
+    let recorded = held.iter().position(|h| h.path == path);
+    if let Some(other) = recorded.map(|at| &held[at]).filter(|h| !taker.holds(h)) {
+        return Ok(refused(other.holder(), &other.taken));
+    }
+    let listed = server.list(path)?;
+    if let Some(at) = recorded {
+        if listed.iter().any(|l| l.id == held[at].id) {
+            return Ok(Step::Kept);
+        }
+        let stale = held.remove(at);
+        ledger
+            .write(held)
+            .with_context(|| format!("drop {path}'s lock {}, gone from the server", stale.id))?;
     }
     let unrecorded = |lock: &ServerLock| refused(lock.owner.clone(), &lock.locked_at);
-    if let Some(listed) = server.list(path)?.first() {
+    if let Some(listed) = listed.first() {
         return Ok(unrecorded(listed));
     }
     let lock = match server.lock(path)? {
@@ -608,15 +621,14 @@ pub enum Wanted {
 /// The lockable paths `card` names in `repo`. A card with no `locks:` line,
 /// or a repo with no `lockable` paths, wants nothing.
 pub fn wanted_in(card: &str, repo: &Path) -> Result<Wanted> {
-    let entries = wanted(card)?;
-    if entries.is_empty() {
+    if !card.lines().any(names_locks) {
         return Ok(Wanted::Nothing);
     }
     let lockable = lockable_paths(repo).context("lockable paths")?;
     if lockable.is_empty() {
         return Ok(Wanted::Nothing);
     }
-    Ok(Wanted::Paths(expand(&entries, &lockable)?))
+    Ok(Wanted::Paths(expand(&wanted(card)?, &lockable)?))
 }
 
 /// Takes the lockable paths `entry` names in `repo` for `taker`, a member
@@ -949,6 +961,56 @@ mod tests {
             wanted_in("locks: a.psd\n", repo.path()).unwrap(),
             Wanted::Nothing
         );
+    }
+
+    #[test]
+    fn a_malformed_locks_line_in_a_repo_with_nothing_lockable_wants_nothing() {
+        let repo = committed_repo(&[("a.psd", "x")]);
+
+        for card in ["Locks: a.psd\n", " locks: a.psd\n", "locks: ../a.psd\n"] {
+            assert_eq!(
+                wanted_in(card, repo.path()).unwrap(),
+                Wanted::Nothing,
+                "{card}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_members_own_lock_gone_from_the_server_is_dropped_and_not_kept() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "zpr-1");
+        me.unlock("L1").unwrap();
+        server.as_user("them").lock("a.psd").unwrap();
+
+        let again = take(&me, state.path(), &["a.psd"], "h", "zpr-1");
+
+        let Taking::Refused(refusal) = again else {
+            panic!("{again:?}");
+        };
+        assert_eq!(refusal.holder, "them");
+        assert_eq!(ledger(state.path(), &me), []);
+    }
+
+    #[test]
+    fn a_members_own_lock_gone_from_a_free_path_is_taken_again() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "zpr-1");
+        me.unlock("L1").unwrap();
+
+        let again = take(&me, state.path(), &["a.psd"], "h", "zpr-1");
+
+        let Taking::Taken(new) = again else {
+            panic!("{again:?}");
+        };
+        assert_eq!(new[0].id, "L2");
+        let recorded = ledger(state.path(), &me);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].id, "L2");
     }
 
     #[test]

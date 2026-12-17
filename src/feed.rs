@@ -261,7 +261,7 @@ pub fn feed(
             inherited_workspace,
             &probe,
         );
-        if started.is_err() {
+        if started.is_err() && !runs(&*ledger, &name) {
             release_unstarted(req, paths, &queue, &name, &locked, &mut lines);
         }
         match started {
@@ -380,6 +380,15 @@ fn take_locks(
     };
     let server = req.lfs.at(&queue.repo);
     crate::lfs_lock::take_all(&*server, &paths.state, wanted, taker, SystemTime::now())
+}
+
+/// Whether the ledger records `name` unretired, as a spawn that failed after
+/// its member started leaves it. An unreadable ledger counts as yes, so its
+/// locks are kept.
+fn runs(ledger: &dyn Ledger, name: &str) -> bool {
+    ledger.entries().map_or(true, |entries| {
+        entries.get(name).is_some_and(|r| !r.retired)
+    })
 }
 
 /// Releases the locks taken for `name`, whose member didn't start.
@@ -2137,6 +2146,31 @@ mod tests {
         );
         assert_eq!(server.locks(), []);
         assert_eq!(locking.recorded(&me), []);
+    }
+
+    #[test]
+    fn a_member_recorded_before_its_spawn_failed_keeps_its_cards_locks() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd\n");
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let mut herdr = herdr();
+        herdr.fail_prompt = true;
+        let mut ledger = MemLedger::default();
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert!(
+            fed.lines[1].starts_with("error: 1: prompt: "),
+            "{:?}",
+            fed.lines
+        );
+        assert!(!ledger.0["zpr-1"].retired);
+        assert_eq!(server_holders(&server), [("art/a.psd".into(), "me".into())]);
+        assert_eq!(
+            locking.recorded(&me),
+            [("art/a.psd".into(), "prs/zpr-1".into())]
+        );
     }
 
     #[test]
