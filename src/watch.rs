@@ -165,9 +165,14 @@ pub struct Request<'a> {
     /// Labels the caller's pane with what wakes the shepherd's watch waiting
     /// on the human, until the human next prompts there.
     pub pane_label: bool,
+    /// The keeper of each herd this device's person doesn't keep (D278 item 3): the shepherd's
+    /// watch tags that herd's loop lines with them, and no watch here notifies for it.
+    /// `None` keeps every herd here.
+    pub kept_by: Option<&'a KeptBy<'a>>,
 }
 
 pub type NotifyOwn<'a> = &'a dyn Fn(&[Waiting]);
+pub type KeptBy<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
 /// How often a lead's watch runs its herd's checks, and the shepherd's its unled herds'.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -609,7 +614,7 @@ pub fn watch(
                     notify::broker_running(mailboxes, &own.name)?;
                 }
             }
-            if !events.is_empty() {
+            if !events.is_empty() && kept_elsewhere(req, herd).is_none() {
                 events.iter_mut().for_each(|e| e.herd = Some(herd.clone()));
                 notify_own(&events);
             }
@@ -643,7 +648,7 @@ pub fn watch(
             let waking = !lines.is_empty();
             let merged =
                 (checks.alerts).poll(checks.paths, ledger, merges, clock.now(), waking, warn);
-            if !merged.is_empty() {
+            if !merged.is_empty() && kept_elsewhere(req, &checks.herd).is_none() {
                 notify_own(&merged);
             }
         }
@@ -666,6 +671,18 @@ pub fn watch(
                     let recorded = entries.get(&event.member).and_then(|e| e.herd.clone());
                     event.herd = recorded.or(event.herd.take());
                 }
+                waiting.retain(|w| {
+                    w.herd
+                        .as_ref()
+                        .is_none_or(|h| kept_elsewhere(req, h).is_none())
+                });
+            }
+            if let (Some(_), Reader::Shepherd) = (req.kept_by, &reader) {
+                let entries = ledger.entries()?;
+                lines = lines
+                    .into_iter()
+                    .map(|line| tag_keeper(line, &entries, req))
+                    .collect();
             }
             // A lead relays its workers' questions as its own reports, which label its pane.
             if let (true, Reader::Shepherd, Some(pane), Some(first)) =
@@ -691,6 +708,34 @@ pub fn watch(
             return Ok(None);
         }
         clock.sleep(left.map_or(req.poll, |left| left.min(req.poll)));
+    }
+}
+
+fn kept_elsewhere(req: &Request, herd: &str) -> Option<String> {
+    req.kept_by.and_then(|kept_by| kept_by(herd))
+}
+
+/// `line` tagged `(keeper: <name>)` when it's one the herd's keeper acts on (an `out of work`, a
+/// `merged`, or a lead's handoff) and someone other than this device's person keeps the herd.
+fn tag_keeper(line: String, entries: &BTreeMap<String, AgentRecord>, req: &Request) -> String {
+    let Some((subject, rest)) = line.split_once(' ') else {
+        return line;
+    };
+    let member = entries.get(subject);
+    let herd = if rest.starts_with(line::OUT_OF_WORK) {
+        Some(subject)
+    } else if rest.starts_with(line::MERGED) {
+        member.and_then(|m| m.herd.as_deref())
+    } else if rest.starts_with(line::NO_START) || rest.starts_with("handoff ") {
+        member
+            .filter(|m| m.is_lead())
+            .and_then(|m| m.herd.as_deref())
+    } else {
+        None
+    };
+    match herd.and_then(|herd| kept_elsewhere(req, herd)) {
+        Some(keeper) => format!("{line} (keeper: {keeper})"),
+        None => line,
     }
 }
 
@@ -2832,6 +2877,7 @@ mod tests {
         merges: None,
         pane_label: false,
         own_lineage: &[],
+        kept_by: None,
     };
 
     fn run(
@@ -3652,6 +3698,7 @@ mod tests {
         merges: None,
         pane_label: false,
         own_lineage: &[],
+        kept_by: None,
     };
 
     /// One poll of a fresh watch.
@@ -8401,6 +8448,124 @@ mod tests {
             world.retire("lead-cards");
             world
         }
+    }
+
+    fn kept_by_bob(herd: &str) -> Option<String> {
+        (herd == "cards").then(|| "bob".to_string())
+    }
+
+    impl Checked {
+        /// One poll of a fresh shepherd's watch on a device whose person keeps no herd `kept_by` names.
+        fn shepherd_kept_by(&self, kept_by: &KeptBy<'_>) -> Option<Vec<String>> {
+            let req = Request {
+                kept_by: Some(kept_by),
+                ..self.shepherd_request()
+            };
+            run(
+                &self.herdr,
+                &self.ledger,
+                &self.reports(),
+                &req,
+                &mut steps(|_| {}),
+            )
+        }
+    }
+
+    #[test]
+    fn a_shepherd_not_the_keepers_sees_out_of_work_and_merged_tagged_with_the_keeper() {
+        let unled = Checked::unled();
+        assert_eq!(
+            unled.shepherd_kept_by(&kept_by_bob).unwrap(),
+            ["cards out of work (keeper: bob)"]
+        );
+
+        let merged = Checked::lead_retired();
+        merged.touch("merged-1", "");
+        assert_eq!(
+            merged.shepherd_kept_by(&kept_by_bob).unwrap(),
+            ["lh-1 merged (keeper: bob)"]
+        );
+    }
+
+    #[test]
+    fn the_keepers_own_shepherd_and_other_lines_go_untagged() {
+        let unled = Checked::unled();
+        assert_eq!(
+            unled.shepherd_kept_by(&|_| None).unwrap(),
+            ["cards out of work"]
+        );
+        unled.touch("tasks", "2\n");
+        assert_eq!(
+            unled.shepherd_kept_by(&kept_by_bob).unwrap(),
+            ["lh-2 claimable"]
+        );
+    }
+
+    #[test]
+    fn a_shepherd_not_the_keepers_sees_a_leads_handoff_and_its_missing_start_tagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr, _watch) = a_led_lead_is_watched(dir.path());
+        send(&ledger, dir.path(), "lead-cards", Kind::Handoff, "step 3");
+        let once = Request {
+            kept_by: Some(&kept_by_bob),
+            ..ONCE
+        };
+        let woke = run(&herdr, &ledger, dir.path(), &once, &mut steps(|_| {})).unwrap();
+        assert!(
+            woke.iter()
+                .all(|l| !l.contains("handoff") || l.ends_with(" (keeper: bob)")),
+            "{woke:?}"
+        );
+        assert!(woke.iter().any(|l| l.contains("handoff")), "{woke:?}");
+
+        let every_check = Request {
+            poll: CHECK_EVERY,
+            timeout: Some(RESTART_GRACE * 2),
+            ..once
+        };
+        assert_eq!(
+            run(
+                &herdr,
+                &ledger,
+                dir.path(),
+                &every_check,
+                &mut steps(|_| {})
+            )
+            .unwrap(),
+            ["lead-cards no start after handoff (keeper: bob)"]
+        );
+    }
+
+    #[test]
+    fn a_shepherd_not_the_keepers_sends_no_notification_for_the_herd() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![
+            member("lh-1", "w9:p1", Some("cards")),
+            member("zpr-2", "w9:p2", Some("prs")),
+        ]);
+        let herdr = FakeHerdr::new(&[])
+            .with_live_agent(Some("lh-1"), None, "w9:p1")
+            .with_live_agent(Some("zpr-2"), None, "w9:p2");
+        send(&ledger, dir.path(), "lh-1", Kind::Question, "which way?");
+        send(&ledger, dir.path(), "zpr-2", Kind::Question, "which DB?");
+        let req = Request {
+            kept_by: Some(&kept_by_bob),
+            ..ONCE
+        };
+        let wake = watch(
+            &herdr,
+            &ledger,
+            &FileMailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
+            &req,
+            &mut steps(|_| {}),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(wake.lines.len(), 2, "{:?}", wake.lines);
+        let notified: Vec<&str> = wake.waiting.iter().map(|w| w.member.as_str()).collect();
+        assert_eq!(notified, ["zpr-2"]);
     }
 
     #[test]
