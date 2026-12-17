@@ -108,6 +108,7 @@ use crate::ledger::{Ledger, Process, Role};
 use crate::process::Procs;
 use crate::report::{Filter, Kind, Reporter, report};
 use crate::revive::{ReviveRequest, revive};
+use crate::serve::requests::Request;
 use crate::spawn::{Checkout, Prompt, SHELL_TIMEOUT, SpawnRequest, spawn};
 use crate::status::{Format, Queues};
 use crate::worktree::{REMOTE_TIMEOUT, remote_timeout, repo_root};
@@ -1299,6 +1300,41 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
             "watch",
             run_joined_watch(herds, timeout.map(Duration::from_secs)),
         ),
+        Command::Tell {
+            name,
+            text,
+            text_file,
+        } => (
+            "tell",
+            tell_text(text.clone(), text_file.clone()).and_then(|text| run_joined_tell(name, text)),
+        ),
+        Command::Feed {
+            herd,
+            dry_run,
+            ready_timeout,
+        } => (
+            "feed",
+            run_joined_request(
+                Some(herd),
+                &Request::Feed {
+                    dry_run: *dry_run,
+                    ready_timeout: *ready_timeout,
+                },
+            ),
+        ),
+        Command::Pause { herds, reason } => (
+            "pause",
+            run_joined_request(
+                herds.herd.as_ref(),
+                &Request::Pause {
+                    reason: reason.clone(),
+                },
+            ),
+        ),
+        Command::Resume { herds } => (
+            "resume",
+            run_joined_request(herds.herd.as_ref(), &Request::Resume),
+        ),
         Command::Read { .. } => (
             "read",
             Err(anyhow!(
@@ -1349,6 +1385,62 @@ fn joined_authority() -> Result<(joined::JoinedAuthority, serve::Joined)> {
     let mut authority = joined::JoinedAuthority::from_env(log, &pairing.pin)?;
     authority.sync()?;
     Ok((authority, pairing))
+}
+
+/// How long a joined machine waits for the host to answer a request.
+const REQUEST_WAIT: Duration = Duration::from_secs(600);
+
+fn run_joined_tell(name: &str, text: String) -> Result<i32> {
+    let (authority, pairing) = joined_authority()?;
+    let herd = authority
+        .ledger()
+        .entries()?
+        .get(name)
+        .and_then(|record| record.herd.clone())
+        .ok_or_else(|| anyhow!("{} has no herd member named {name}", pairing.url))?;
+    send_requests(
+        &pairing,
+        &[herd],
+        &Request::Tell {
+            member: name.into(),
+            text,
+        },
+    )
+}
+
+/// Sends `request` to `herd`, or to every herd on the authority when `None`.
+fn run_joined_request(herd: Option<&String>, request: &Request) -> Result<i32> {
+    let (authority, pairing) = joined_authority()?;
+    let herds = match herd {
+        Some(herd) if !authority.states().contains_key(herd) => {
+            bail!("{} has no herd {herd}", pairing.url)
+        }
+        Some(herd) => vec![herd.clone()],
+        None => authority.herds().names()?,
+    };
+    send_requests(&pairing, &herds, request)
+}
+
+/// Has the host run `request` once in each of `herds`, printing each answer; exits with the worst code.
+fn send_requests(pairing: &serve::Joined, herds: &[String], request: &Request) -> Result<i32> {
+    let mut ids = serve::requests::WriteIds::new(&pairing.device);
+    let remote = pairing.log.clone();
+    let follow = move |herd: &str, cursor: u64| {
+        Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
+    };
+    let mut worst = 0;
+    for herd in herds {
+        let id = ids.next_id();
+        let done = serve::requests::send(&pairing.log, &follow, herd, &id, request, REQUEST_WAIT)?;
+        for line in done.message.lines() {
+            match done.code {
+                0 => println!("{line}"),
+                _ => eprintln!("{line}"),
+            }
+        }
+        worst = worst.max(done.code);
+    }
+    Ok(worst)
 }
 
 fn run_joined_herds(url: &str) -> Result<i32> {
@@ -2188,19 +2280,23 @@ fn run_prompt(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Res
     )
 }
 
+fn tell_text(text: Option<String>, text_file: Option<PathBuf>) -> Result<String> {
+    match (text, text_file) {
+        (Some(text), _) => Ok(text),
+        (None, Some(path)) => {
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))
+        }
+        (None, None) => unreachable!("clap requires text or --text-file"),
+    }
+}
+
 fn run_tell(
     authority: Result<EmbeddedAuthority>,
     name: &str,
     text: Option<String>,
     text_file: Option<PathBuf>,
 ) -> Result<i32> {
-    let text = match (text, text_file) {
-        (Some(text), _) => text,
-        (None, Some(path)) => {
-            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?
-        }
-        (None, None) => unreachable!("clap requires text or --text-file"),
-    };
+    let text = tell_text(text, text_file)?;
     let mut authority = authority?;
     run_routed(
         &mut authority,
@@ -3911,6 +4007,8 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
         head_timeout: serve::HEAD_TIMEOUT,
         log: log.clone(),
     })?;
+    let requests_log = log.clone();
+    std::thread::spawn(move || run_requests(&*requests_log));
     let authority = EmbeddedAuthority::from_env()?;
     let home = paths.home.clone();
     std::thread::spawn(move || {
@@ -3929,6 +4027,44 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
     }
     running.wait();
     Ok(0)
+}
+
+/// How often `serve` looks for requests to run.
+const REQUEST_POLL: Duration = Duration::from_millis(100);
+
+/// Runs the requests clients send, once each, on this host, for as long as `serve` runs.
+fn run_requests(log: &dyn herd_log::HerdLog) {
+    let desk = || -> Result<(EmbeddedAuthority, Paths, Process)> {
+        let authority = EmbeddedAuthority::from_env()?;
+        let paths = Paths::of(&authority)?;
+        Ok((authority, paths, own_process()?))
+    };
+    let (authority, paths, process) = match desk() {
+        Ok(desk) => desk,
+        Err(e) => {
+            eprintln!("loopherd authority serve: no request will run: {e:#}");
+            return;
+        }
+    };
+    let desk = serve::requests::Desk {
+        authority,
+        paths: &paths,
+        herdr: &CliHerdr,
+        procs: &process::ProcFs,
+        process,
+        claude_dir: install_hook::claude_dir().ok(),
+        live: live_session,
+        spawn_waiter,
+        prs: &github::GhCli::default(),
+        lfs: &crate::lfs_lock::GitLfs,
+    };
+    let mut requests = serve::requests::Requests::default();
+    loop {
+        for failure in requests.pass(log, &desk) {
+            eprintln!("loopherd authority serve: {failure}");
+        }
+        std::thread::sleep(REQUEST_POLL);
+    }
 }
 
 fn run_docs(topic: Option<String>) -> Result<i32> {

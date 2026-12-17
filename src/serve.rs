@@ -6,6 +6,7 @@ mod identity;
 mod join;
 mod journal;
 mod mirror;
+pub mod requests;
 mod socket;
 #[cfg(test)]
 mod tests;

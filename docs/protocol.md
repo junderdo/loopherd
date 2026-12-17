@@ -132,7 +132,7 @@ An event is one JSON object:
 - `body` is the change itself, any JSON value. The log orders and stores
   bodies without reading them. A served herd's bodies are objects with a
   `kind`, listed under [Herd state](#herd-state) below; `request` and
-  `request.done` are specified by the last card of D277's stack.
+  `request.done` under [Requests](#requests).
 - A herd's log exists from its first event. A served herd's first events
   hold the state the server adopted from its files, with authority write
   IDs (below).
@@ -216,6 +216,43 @@ and only those with something to hold.
   and unknown. A retired member's last state stays.
 - **Never served**: locks (the host's) and the shepherd record (each
   device's shepherd keeps its own).
+
+### Requests
+
+A client acts on the desktop by writing a `request` event to a herd's log
+(D277, D323). `serve` runs each once on the desktop, with its own herdr,
+stores and credentials, and appends a `request.done` answering it.
+
+| `verb` | Other fields | Runs on the desktop |
+|---|---|---|
+| `tell` | `member`, a member of this herd; `text` | `loopherd tell <member> <text>` |
+| `feed` | `dry_run`, a boolean; `ready_timeout`, seconds | `loopherd feed <herd>` with them |
+| `pause` | `reason`, a string or `null` | `loopherd pause <herd> --reason <reason>` |
+| `resume` | | `loopherd resume <herd>` |
+| `mark_read` | | nothing: each device keeps its own read place, so the desktop's is untouched |
+
+Every request body is `{"kind": "request", "verb": …}` plus its fields, and
+names its herd by the log it is written to. No body or answer carries a
+token, a credential or a file of the desktop's.
+
+`request.done` has `request`, the request's `seq`; `verb`, as the request
+gave it; `code`, the exit code; and `message`, what the run printed, one
+line per line. Its write ID is `authority:done-<seq>`.
+
+- **Once.** A retry under the same write ID is a duplicate, so it adds no
+  request and runs nothing again. `serve` answers each request it finds
+  without a `request.done`, in `seq` order, one at a time; on a restart it
+  reads the log again and runs only the requests still unanswered.
+- **Refused.** A `verb` outside the five, a request missing a field, or a
+  `tell` naming no member of the herd is answered with `code` 2 and a
+  `message` starting `refused:`, and nothing runs.
+- **Only the authority answers.** A `request.done` counts only with an
+  `authority:` write ID, so a client can't answer a request itself.
+- **A client** writes the request, retrying a write that may not have
+  landed under the same ID, then follows the log after the request's `seq`
+  until its `request.done` comes, and exits with its `code`. With no
+  answer in 10 minutes it stops waiting and fails, saying so; the request
+  still runs once, and a `watch` wakes on its answer.
 
 ### Cursors
 
