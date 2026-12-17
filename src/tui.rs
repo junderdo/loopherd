@@ -7,7 +7,7 @@ mod since;
 pub mod theme;
 mod ticker;
 mod title;
-mod watcher;
+pub(crate) mod watcher;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
