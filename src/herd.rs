@@ -35,6 +35,8 @@ struct HerdFile {
     /// Whether unlabeled cards on `repo` go to this herd (D280).
     #[serde(default)]
     default: bool,
+    /// The person, by name or ID, whose shepherd acts on this herd (D278 item 3); the owner person when unset.
+    keeper: Option<String>,
     workspace: Option<String>,
     #[serde(default)]
     args: Vec<String>,
@@ -1359,6 +1361,13 @@ pub fn herds(
             Ok(_) => {}
         }
     }
+    let roster = crate::keeper::Roster::read(paths.config_dir());
+    if let Err(e) = &roster {
+        lines.push(format!(
+            "warning: keepers can't be checked: {}",
+            format!("{e:#}").trim_end()
+        ));
+    }
     let names = paths.definitions.names()?;
     if names.is_empty() {
         lines.push(format!(
@@ -1399,6 +1408,9 @@ pub fn herds(
                     lines.push(format!("  warning: {why}; run {fix}"));
                 }
                 lines.extend(reading.warning(&herd).map(|w| format!("  {w}")));
+                if let Ok(roster) = &roster {
+                    lines.extend(keeper_line(&roster.keeper(parsed.keeper.as_deref())));
+                }
                 valid.push(herd);
             }
             Err(invalid) => {
@@ -1413,6 +1425,20 @@ pub fn herds(
         lines.insert(at, warning);
     }
     Ok((lines.join("\n"), code))
+}
+
+/// `herds`' line for a herd someone other than the host's person keeps, or whose keeper is no one.
+fn keeper_line(keeper: &crate::keeper::Keeper) -> Option<String> {
+    match (keeper.problem(), keeper.elsewhere()) {
+        (Some(problem), _) => Some(format!("  warning: {problem}")),
+        (None, Some(name)) => Some(format!("  keeper {name}")),
+        (None, None) => None,
+    }
+}
+
+/// The `keeper` `herd`'s file names, if any.
+pub fn keeper(paths: &Paths, herd: &str) -> Result<Option<String>> {
+    Ok(load(paths, herd)?.keeper)
 }
 
 /// A warning when `settings` lacks loopherd's prompt hook, or can't be read,
@@ -3621,6 +3647,40 @@ args = ["--model", "opus"]
              zissues  repo ~/src/z  workspace my-app  paused no  stalled after 30m\n\
              \x20 loopherd add zissues chat\n\
              \x20 loopherd add zissues issue <key> <slug>"
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn herds_flags_a_keeper_no_one_is_and_a_removed_one_but_not_a_present_one() {
+        let kept_by = |keeper: &str| format!("repo = \"/r\"\nkeeper = \"{keeper}\"\n");
+        let config = Config::with(&[
+            ("alpha", &kept_by("dave")),
+            ("beta", &kept_by("carol")),
+            ("gamma", &kept_by("bob")),
+            ("delta", "repo = \"/r\"\n"),
+        ]);
+        let trust = crate::serve::Trust::at(config.paths().config_dir().join("authority"));
+        trust.adopt().unwrap();
+        for name in ["bob", "carol"] {
+            trust
+                .issue(std::time::SystemTime::now(), Some(name))
+                .unwrap();
+        }
+        trust.remove_person("carol", &[]).unwrap().unwrap();
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        let flagged: Vec<&str> = report.lines().filter(|l| l.contains("keeper")).collect();
+        assert_eq!(
+            flagged,
+            [
+                "  warning: keeper dave is no one on this authority; the owner's shepherd keeps it \
+                 until the herd file names someone in `loopherd authority people`",
+                "  warning: keeper carol was removed; the owner's shepherd keeps it \
+                 until the herd file names someone in `loopherd authority people`",
+                "  keeper bob",
+            ]
         );
         assert_eq!(code, 0);
     }
