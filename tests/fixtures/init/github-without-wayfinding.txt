@@ -2,6 +2,7 @@
 # Herd widgets: one worker per ready GitHub issue in acme/widgets.
 # Written by `loopherd init`; yours to edit. loopherd changes it only on a yes to `loopherd herd upgrade`.
 repo = "<root>/widgets"
+default = true
 args = ["--permission-mode", "auto"]
 
 [queue]
@@ -11,11 +12,16 @@ template = "issue"
 # first, matching labels whatever their case.
 # $types maps a label to the branch type (else feat); a skill:<name> label
 # names the skill the worker builds with (else tdd).
+# An issue feeds this herd only when its herd: labels are exactly
+# herd:widgets or none, as this is the repo's default herd. One with two
+# herd: labels feeds no herd and stays in backlog.
 source = '''
 GH_TOKEN=$(gh auth token --user acme) gh issue list --repo acme/widgets --state open --label ready-for-agent --limit 1000 --json number,title,labels --jq '
   {"bug": "fix", "documentation": "docs"} as $types
   | sort_by(.number)[]
   | [.labels[].name | ascii_downcase] as $labels
+  | ([$labels[] | select(startswith("herd:"))] | unique) as $herds
+  | select($herds == ["herd:widgets"] or $herds == [])
   | select(any($labels[]; . == "blocked" or . == "needs-info" or . == "ready-for-human") | not)
   | ([$labels[] | $types[.] | values][0] // "feat") as $type
   | ([$labels[] | select(startswith("skill:")) | ltrimstr("skill:") | select(test("^[a-z0-9._:-]+$"))][0] // "tdd") as $skill
@@ -25,13 +31,17 @@ GH_TOKEN=$(gh auth token --user acme) gh issue list --repo acme/widgets --state 
 # Prints "<number> <title>" per open issue the source leaves out, but for
 # blocked ones, oldest first, matching labels whatever their case. Ones waiting
 # on the human stay, ready-for-agent or not: they are what a dry queue forgets.
+# Only issues whose herd: labels are exactly herd:widgets or none, and ones
+# with two herd: labels, which no source feeds.
 backlog = '''
 GH_TOKEN=$(gh auth token --user acme) gh issue list --repo acme/widgets --state open --limit 1000 --json number,title,labels --jq '
   sort_by(.number)[]
   | [.labels[].name | ascii_downcase] as $labels
   | select(any($labels[]; . == "blocked") | not)
-  | select(any($labels[]; . == "ready-for-agent") | not
-      or any($labels[]; . == "needs-info" or . == "ready-for-human"))
+  | ([$labels[] | select(startswith("herd:"))] | unique) as $herds
+  | select($herds == [] or ($herds | length) > 1 or any($herds[]; . == "herd:widgets"))
+  | select(($herds | length) > 1 or (any($labels[]; . == "ready-for-agent") | not
+      or any($labels[]; . == "needs-info" or . == "ready-for-human")))
   | "\(.number) \(.title)"'
 '''
 max = 3
@@ -51,7 +61,12 @@ Run every gh command as acme, prefixed with
 
 1. Read the issue and every comment:
    `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --comments`.
-2. Claim it: `GH_TOKEN=$(gh auth token --user acme) gh issue comment {number} --repo acme/widgets --body "claimed by {name}"`,
+2. Claim it: first check it's still this herd's to claim:
+   `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state,assignees,labels --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | .state == "OPEN" and all(.assignees[].login | ascii_downcase; . == "acme") and ($herds == ["herd:widgets"] or $herds == [])'`
+   prints `true` while it's open, assigned to no one but acme, and its only herd: label, if it has one, is herd:widgets.
+   If it prints anything else, claim nothing: run
+   `loopherd report --kind question "#{number} can't be claimed for herd widgets: <what the check found>. Should I work it?"`
+   and stop. Otherwise claim it: `GH_TOKEN=$(gh auth token --user acme) gh issue comment {number} --repo acme/widgets --body "claimed by {name}"`,
    then `GH_TOKEN=$(gh auth token --user acme) gh issue edit {number} --repo acme/widgets --add-assignee acme`.
 3. Build it with the {skill} skill.
 4. Before calling it done, run each check and fix what fails:
@@ -99,7 +114,7 @@ merge_guard = "hook"
 You're {name}, the lead of herd {herd}, in {worktree}, a detached checkout of
 acme/widgets you never commit in. No human is in this pane.
 
-Read `loopherd --skill` in full, its Lead section most closely. Tasks are GitHub issues in acme/widgets. A worker opens a PR whose body carries `Closes #<n>`, so its issue closes when the PR merges.
+Read `loopherd --skill` in full, its Lead section most closely. Tasks are GitHub issues in acme/widgets. A worker opens a PR whose body carries `Closes #<n>`, so its issue closes when the PR merges. Label each issue you file `herd:widgets`, so it stays with this herd.
 Run every gh command as acme, prefixed with
 `GH_TOKEN=$(gh auth token --user acme)`. You run the shepherd's loop for {herd}'s workers: feed, watch, verify
 each worker's PR with a reviewer subagent, send only blocking findings back
