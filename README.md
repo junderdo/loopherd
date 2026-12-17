@@ -41,8 +41,9 @@ for yourself. The herds run themselves in between.
   offers each herd what newer init writes (`loopherd herd upgrade`), unless
   `--version` names a release older than v0.2.1, the first with
   `herd upgrade`.
-- The release installer asks about each extra as it installs: agent types,
-  the `mattpocock-skills` plugin, the herdr plugin and its key bindings.
+- The release installer asks about each extra as it installs: [agent
+  types](docs/install.md#agent-types), the `mattpocock-skills` plugin, the
+  herdr plugin and its key bindings.
 - The view lists each member's running subagents, and `view.layout` (or
   `v` in the view) puts the shepherd beside it or below it.
 - The context window comes from each session's model; limits take `250k`
@@ -86,11 +87,12 @@ curl -fsSL https://junderdo.dev/loopherd/install.sh | sh
 It installs the latest release as `~/.local/bin/loopherd` (put
 `~/.local/bin` on `PATH`), adds loopherd's Claude hooks and skill (backing
 up `settings.json` first), runs `loopherd setup`, and finishes with
-`loopherd doctor`. It takes no options: it asks about each extra (agent
-types, skills, the herdr plugin, herdr key bindings) as it installs; all
-but the agent types need [`jq`](https://jqlang.github.io/jq/download/), and
-it skips them without it. When the herdr on `PATH` is older than
-loopherd supports, or its version can't be read, it warns and skips the
+`loopherd doctor`. It takes no options: it asks about each extra ([agent
+types](docs/install.md#agent-types), skills, the herdr plugin, herdr key
+bindings) as it installs; all but the agent types need
+[`jq`](https://jqlang.github.io/jq/download/), and it skips them without
+it. When the herdr on `PATH` is older than loopherd supports, or its
+version can't be read, it warns and skips the
 herdr plugin and key bindings. With no terminal it installs loopherd and its
 hooks and skips the extras.
 Unattended installs of the extras go through `scripts/install`'s flags,
