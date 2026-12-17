@@ -1743,7 +1743,7 @@ fn each_herd_also_gets_a_summary_per_template_over_its_merged_runs() {
 }
 
 #[test]
-fn help_and_the_skill_describe_until_and_the_template_summaries() {
+fn help_and_the_skills_commands_describe_until_and_the_template_summaries() {
     let state = tempfile::tempdir().unwrap();
     let help = stdout(&run(state.path(), &["--help"]));
     let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1752,7 +1752,7 @@ fn help_and_the_skill_describe_until_and_the_template_summaries() {
     assert!(help.contains("per template"), "{help}");
 
     let skill = Command::new(env!("CARGO_BIN_EXE_loopherd"))
-        .args(["--skill", "--section", "shepherd"])
+        .args(["docs", "commands"])
         .output()
         .unwrap();
     let skill = String::from_utf8_lossy(&skill.stdout);
