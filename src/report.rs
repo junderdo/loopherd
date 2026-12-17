@@ -378,6 +378,8 @@ pub trait Marks {
     fn remove(&self, member: &str, kind: &str) -> Result<()>;
     /// Every member with a `kind` mark, and its stamp.
     fn list(&self, kind: &str) -> Result<Vec<(String, Stamp)>>;
+    /// The kinds of `member`'s marks, sorted, without their locks and staging files.
+    fn kinds(&self, member: &str) -> Result<Vec<String>>;
     /// The mark's text, or `None` when there is no mark.
     fn read(&self, member: &str, kind: &str) -> Result<Option<String>>;
     /// Replaces the mark's text whole, so a writer killed midway leaves the
@@ -500,6 +502,31 @@ impl Marks for FileMarks<'_> {
             }
         }
         Ok(marks)
+    }
+
+    fn kinds(&self, member: &str) -> Result<Vec<String>> {
+        let entries = match fs::read_dir(self.dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+            entries => entries.with_context(|| format!("read {}", self.dir.display()))?,
+        };
+        let prefix = format!("{member}.");
+        let mut kinds = vec![];
+        for entry in entries {
+            let entry = entry.with_context(|| format!("read {}", self.dir.display()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(kind) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let mark = !(kind.is_empty()
+                || kind == "jsonl"
+                || kind.ends_with(".lock")
+                || kind.ends_with(".new"));
+            if mark && entry.file_type().is_ok_and(|t| t.is_file()) {
+                kinds.push(kind.to_string());
+            }
+        }
+        kinds.sort();
+        Ok(kinds)
     }
 
     fn read(&self, member: &str, kind: &str) -> Result<Option<String>> {

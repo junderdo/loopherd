@@ -1535,6 +1535,8 @@ struct FakeConnection {
 #[derive(Default)]
 struct Subscriptions {
     refusals: VecDeque<Refusal>,
+    /// When set, the only panes herdr has: a status subscribe naming any other is refused.
+    panes: Option<Vec<String>>,
     connections: Vec<FakeConnection>,
     attempts: usize,
 }
@@ -1547,6 +1549,11 @@ pub struct FakeSubscriber(Arc<Mutex<Subscriptions>>);
 impl FakeSubscriber {
     pub fn refuse_next(&self, refusal: Refusal) {
         self.0.lock().unwrap().refusals.push_back(refusal);
+    }
+
+    /// herdr has only `panes`, and refuses a subscribe naming another, as it does a closed pane.
+    pub fn only_panes(&self, panes: &[&str]) {
+        self.0.lock().unwrap().panes = Some(panes.iter().map(|p| p.to_string()).collect());
     }
 
     /// Every subscribe so far, refused or not.
@@ -1613,6 +1620,14 @@ impl Subscriber for FakeSubscriber {
             Some(Refusal::PaneNotFound) => bail!(PaneNotFound),
             Some(Refusal::Failed) => bail!("fake refusal"),
             None => {}
+        }
+        if let Some(panes) = &state.panes {
+            let closed = subscriptions.iter().any(
+                |s| matches!(s, Subscription::AgentStatusChanged(pane) if !panes.contains(pane)),
+            );
+            if closed {
+                bail!(PaneNotFound);
+            }
         }
         let on_push = Arc::new(on_push);
         let closed = Arc::new(AtomicBool::new(false));

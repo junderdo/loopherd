@@ -1,0 +1,584 @@
+//! Keeps each served herd's log in step with the desktop's state files and herdr panes (D277).
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+use serde_json::Value;
+
+use crate::authority::Authority;
+use crate::herd_log::{HerdLog, LogError};
+use crate::herd_state;
+use crate::herdr::{Agent, AgentStatus, Herdr};
+use crate::tui::watcher::{Signal, Watch};
+
+/// Runs passes until `stop` is set: every `poll`, and at once when herdr
+/// shows a change, which is the only time herdr is asked for pane states.
+pub fn run(mirror: &Mirror, herdr: &dyn Herdr, watch: &Watch, poll: Duration, stop: &AtomicBool) {
+    let mut herdr_changed = true;
+    let mut herdrs_panes: Vec<String> = vec![];
+    while !stop.load(Ordering::SeqCst) {
+        let agents = match std::mem::take(&mut herdr_changed) {
+            true => herdr.agents().ok(),
+            false => None,
+        };
+        if let Some(agents) = &agents {
+            herdrs_panes = agents.iter().map(|a| a.pane_id.clone()).collect();
+        }
+        let pass = mirror.pass(agents.as_deref());
+        for failure in &pass.failed {
+            eprintln!("loopherd authority serve: {failure}");
+        }
+        // herdr refuses a whole subscribe that names one pane it no longer has.
+        let mut panes = pass.panes;
+        panes.retain(|pane| herdrs_panes.contains(pane));
+        watch.show(panes);
+        match watch.signals.recv_timeout(poll) {
+            Ok(Signal::Invalidated) => herdr_changed = true,
+            Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(poll),
+        }
+    }
+}
+
+pub struct Mirror<'a> {
+    pub authority: &'a dyn Authority,
+    pub log: &'a dyn HerdLog,
+    pub home: &'a Path,
+}
+
+/// What one [`Mirror::pass`] did.
+#[derive(Debug, Default)]
+pub struct Pass {
+    /// The panes of the served herds' unretired members.
+    pub panes: Vec<String>,
+    /// Each herd that couldn't be brought in step, and why.
+    pub failed: Vec<String>,
+}
+
+impl Mirror<'_> {
+    /// Appends each herd's differences from its log's fold: every defined
+    /// herd, and every herd that has a log. `agents` is herdr's latest
+    /// answer; with `None`, pane states stay as the log holds them.
+    pub fn pass(&self, agents: Option<&[Agent]>) -> Pass {
+        let mut pass = Pass::default();
+        let mut herds = BTreeSet::new();
+        match self.authority.herds().names() {
+            Ok(names) => herds.extend(names),
+            Err(e) => pass.failed.push(format!("the herd definitions: {e:#}")),
+        }
+        match self.log.herds() {
+            Ok(names) => herds.extend(names),
+            Err(e) => pass.failed.push(format!("the logs: {e}")),
+        }
+        for herd in herds {
+            match self.sync(&herd, agents) {
+                Ok(panes) => pass.panes.extend(panes),
+                Err(e) => pass.failed.push(format!("{herd}: {e:#}")),
+            }
+        }
+        pass.panes.sort();
+        pass.panes.dedup();
+        pass
+    }
+
+    /// Brings `herd`'s log in step; returns its unretired members' panes.
+    fn sync(&self, herd: &str, agents: Option<&[Agent]>) -> Result<Vec<String>> {
+        let (folded, head, prefix) = match self.log.snapshot(herd) {
+            Ok(snapshot) => (snapshot.state, snapshot.cursor, "sync"),
+            Err(LogError::UnknownHerd(_)) => (Value::Null, 0, "adopt"),
+            Err(e) => return Err(anyhow!(e)),
+        };
+        let mut observed = herd_state::observe(self.authority, herd, self.home)?;
+        let panes = add_panes(&mut observed, &folded, agents);
+        for (n, body) in (head + 1..).zip(herd_state::diff(&folded, &observed)) {
+            self.log
+                .append(herd, &format!("authority:{prefix}-{n}"), body)
+                .map_err(|e| anyhow!(e))?;
+        }
+        Ok(panes)
+    }
+}
+
+/// Sets each member's pane state: herdr's for an unretired member when
+/// `agents` has its answer, else the one the log holds.
+fn add_panes(observed: &mut Value, folded: &Value, agents: Option<&[Agent]>) -> Vec<String> {
+    let mut panes = vec![];
+    let members: Vec<(String, Value)> = observed["ledger"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, record)| (name.clone(), record.clone()))
+        .collect();
+    for (name, record) in members {
+        let pane = record["pane_id"].as_str().unwrap_or_default();
+        let live = record["retired"] != true && !pane.is_empty();
+        if live {
+            panes.push(pane.to_string());
+        }
+        let state = match (agents, live) {
+            (Some(agents), true) => Value::from(pane_state(agents, pane)),
+            _ => folded["panes"][&name].clone(),
+        };
+        if !state.is_null() {
+            observed["panes"][&name] = state;
+        }
+    }
+    panes
+}
+
+/// What herdr shows in `pane`: `working`, `idle`, `blocked` on a dialog, or `gone`.
+fn pane_state(agents: &[Agent], pane: &str) -> &'static str {
+    match agents.iter().find(|a| a.pane_id == pane).map(|a| a.status) {
+        None => "gone",
+        Some(AgentStatus::Working) => "working",
+        Some(AgentStatus::Blocked) => "blocked",
+        Some(AgentStatus::Idle | AgentStatus::Done | AgentStatus::Unknown) => "idle",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::authority::EmbeddedAuthority;
+    use crate::gate_runs::{GateRun, Outcome};
+    use crate::herd_log::InProcessLog;
+    use crate::ledger::AgentRecord;
+    use crate::report::{Body, Entry};
+
+    const DEFINITION: &str = "repo = \"/src/app\"\n";
+
+    struct Desk {
+        dir: tempfile::TempDir,
+        authority: EmbeddedAuthority,
+        log: InProcessLog,
+    }
+
+    impl Desk {
+        fn new() -> Desk {
+            let dir = tempfile::tempdir().unwrap();
+            let authority = EmbeddedAuthority::at(dir.path());
+            authority.herds().create("alpha", DEFINITION, &[]).unwrap();
+            Desk {
+                dir,
+                authority,
+                log: InProcessLog::new(crate::herd_state::fold),
+            }
+        }
+
+        fn pass(&self) {
+            let pass = self.mirror().pass(None);
+            assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+        }
+
+        fn mirror(&self) -> Mirror<'_> {
+            Mirror {
+                authority: &self.authority,
+                log: &self.log,
+                home: self.dir.path(),
+            }
+        }
+
+        fn events(&self) -> Vec<(String, Value)> {
+            events_in(&self.log)
+        }
+
+        /// The events a pass appends, after one pass has caught the log up.
+        fn after(&mut self, change: impl FnOnce(&mut EmbeddedAuthority)) -> Vec<(String, Value)> {
+            self.pass();
+            let before = self.events().len();
+            change(&mut self.authority);
+            self.pass();
+            self.events().split_off(before)
+        }
+
+        fn with_member(mut self, name: &str) -> Desk {
+            self.authority.ledger_mut().record(member(name)).unwrap();
+            self
+        }
+    }
+
+    fn events_in(log: &dyn HerdLog) -> Vec<(String, Value)> {
+        log.read_after("alpha", 0)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.write_id, e.body))
+            .collect()
+    }
+
+    fn member(name: &str) -> AgentRecord {
+        serde_json::from_value(json!({
+            "name": name,
+            "pane_id": format!("w1:p{}", name.len()),
+            "session_id": null,
+            "repo": "/src/app",
+            "worktree": null,
+            "workspace": "w1",
+            "prompt": null,
+            "prompt_sent": true,
+            "created": "2026-12-17T09:00:00Z",
+            "herd": "alpha",
+        }))
+        .unwrap()
+    }
+
+    fn kinds(events: &[(String, Value)]) -> Vec<&str> {
+        events
+            .iter()
+            .map(|(_, body)| body["kind"].as_str().unwrap())
+            .collect()
+    }
+
+    fn snapshot_is_the_stores(desk: &Desk) {
+        let state = desk.log.snapshot("alpha").unwrap().state;
+        let observed = herd_state::observe(&desk.authority, "alpha", desk.dir.path()).unwrap();
+        assert_eq!(Value::Object(state.as_object().unwrap().clone()), {
+            let mut observed = observed;
+            observed["panes"] = state["panes"].clone();
+            observed
+        });
+    }
+
+    #[test]
+    fn a_herds_first_events_are_adopted_and_fold_to_its_definition() {
+        let desk = Desk::new();
+        desk.pass();
+        let events = desk.events();
+        assert_eq!(
+            events,
+            [(
+                "authority:adopt-1".to_string(),
+                json!({"kind": "herd.defined", "definition": DEFINITION, "prompts": {}})
+            )]
+        );
+        let state = desk.log.snapshot("alpha").unwrap().state;
+        assert_eq!(state["herd"]["definition"], DEFINITION);
+    }
+
+    #[test]
+    fn a_hook_style_mailbox_append_is_one_event_with_a_sync_id() {
+        let mut desk = Desk::new().with_member("ann");
+        let entry = Entry::new(
+            std::time::UNIX_EPOCH,
+            Body::Done {
+                text: "shipped".into(),
+            },
+        );
+        let appended = desk.after(|a| a.mailboxes().append("ann", &entry).unwrap());
+        assert_eq!(
+            appended,
+            [(
+                "authority:sync-3".to_string(),
+                json!({
+                    "kind": "mailbox.appended",
+                    "member": "ann",
+                    "index": 0,
+                    "entry": {"at": "1970-01-01T00:00:00.000000000Z", "kind": "done", "text": "shipped"},
+                })
+            )]
+        );
+        snapshot_is_the_stores(&desk);
+    }
+
+    #[test]
+    fn a_pause_and_its_clearing_are_one_event_each() {
+        let mut desk = Desk::new();
+        let paused = desk.after(|a| {
+            a.paused()
+                .write("alpha", "2026-12-17T10:00:00Z", Some("lunch"))
+                .unwrap()
+        });
+        assert_eq!(
+            appended_bodies(&paused),
+            [json!({"kind": "paused.set", "since": "2026-12-17T10:00:00Z", "reason": "lunch"})]
+        );
+        let cleared = desk.after(|a| {
+            a.paused().remove("alpha").unwrap();
+        });
+        assert_eq!(
+            appended_bodies(&cleared),
+            [json!({"kind": "paused.cleared"})]
+        );
+    }
+
+    #[test]
+    fn a_herd_edit_is_one_definition_with_its_prompt_files() {
+        let mut desk = Desk::new();
+        let edited = "repo = \"/src/app\"\n[lead]\nprompt_file = \"alpha-lead.md\"\n";
+        let events = desk.after(|a| {
+            a.herds()
+                .create_prompt(Path::new("alpha-lead.md"), "lead well")
+                .unwrap();
+            let change = Box::new(|_: &str, _: &Path| Ok(Some(edited.to_string())));
+            a.herds().update("alpha", change).unwrap();
+        });
+        assert_eq!(
+            appended_bodies(&events),
+            [json!({
+                "kind": "herd.defined",
+                "definition": edited,
+                "prompts": {"alpha-lead.md": "lead well"},
+            })]
+        );
+    }
+
+    #[test]
+    fn a_members_removal_is_one_event_that_drops_everything_of_its() {
+        let mut desk = Desk::new().with_member("ann");
+        desk.authority
+            .ledger_mut()
+            .update("ann", &mut |r| {
+                r.retired = true;
+                Ok(())
+            })
+            .unwrap();
+        desk.authority
+            .mailboxes()
+            .marks()
+            .write("ann", "fired", "x")
+            .unwrap();
+        let removed = desk.after(|a| {
+            a.ledger_mut()
+                .remove_herd("alpha", &mut |_| Ok(()))
+                .unwrap();
+        });
+        assert_eq!(
+            appended_bodies(&removed),
+            [json!({"kind": "ledger.member_removed", "member": "ann"})]
+        );
+        let state = desk.log.snapshot("alpha").unwrap().state;
+        assert_eq!(
+            (&state["ledger"], &state["marks"]),
+            (&json!({}), &json!({}))
+        );
+    }
+
+    #[test]
+    fn marks_are_set_and_removed_without_their_locks() {
+        let mut desk = Desk::new().with_member("ann");
+        let set = desk.after(|a| {
+            let marks = a.mailboxes().marks();
+            marks.write("ann", "merges", "pr 7").unwrap();
+            marks.create_new("ann", "blocked").unwrap();
+        });
+        assert_eq!(
+            appended_bodies(&set),
+            [
+                json!({"kind": "marks.set", "member": "ann", "mark": "blocked", "text": ""}),
+                json!({"kind": "marks.set", "member": "ann", "mark": "merges", "text": "pr 7"}),
+            ]
+        );
+        let removed = desk.after(|a| a.mailboxes().marks().remove("ann", "blocked").unwrap());
+        assert_eq!(
+            appended_bodies(&removed),
+            [json!({"kind": "marks.removed", "member": "ann", "mark": "blocked"})]
+        );
+        snapshot_is_the_stores(&desk);
+    }
+
+    fn gate_run(head: &str) -> GateRun {
+        GateRun {
+            member: Some("ann".into()),
+            head: head.into(),
+            base: "origin/main".into(),
+            base_sha: "def".into(),
+            queued: None,
+            started: "2026-12-17T10:00:00Z".into(),
+            ended: "2026-12-17T10:05:00Z".into(),
+            outcome: Outcome::Pass,
+        }
+    }
+
+    #[test]
+    fn a_gate_run_is_recorded_at_its_index() {
+        let mut desk = Desk::new();
+        let run = gate_run("abc");
+        let recorded = desk.after(|a| a.gates().record("alpha", &run).unwrap());
+        assert_eq!(kinds(&recorded), ["gates.recorded"]);
+        assert_eq!(recorded[0].1["index"], 0);
+        assert_eq!(recorded[0].1["run"]["head"], "abc");
+    }
+
+    #[test]
+    fn a_gate_files_second_rotation_drops_only_the_runs_it_dropped() {
+        let mut desk = Desk::new();
+        let gates = desk.dir.path().join("gates");
+        let rotate =
+            || std::fs::rename(gates.join("alpha.jsonl"), gates.join("alpha.1.jsonl")).unwrap();
+        desk.after(|a| {
+            for head in ["a", "b"] {
+                a.gates().record("alpha", &gate_run(head)).unwrap();
+            }
+        });
+        desk.after(|a| {
+            rotate();
+            a.gates().record("alpha", &gate_run("c")).unwrap();
+        });
+        let second = desk.after(|a| {
+            rotate();
+            a.gates().record("alpha", &gate_run("d")).unwrap();
+        });
+        assert_eq!(
+            appended_bodies(&second),
+            [
+                json!({"kind": "gates.trimmed", "count": 2}),
+                json!({"kind": "gates.recorded", "index": 1, "run": gate_run("d")}),
+            ]
+        );
+        snapshot_is_the_stores(&desk);
+    }
+
+    #[test]
+    fn a_handoff_is_served_as_its_member_and_time_alone() {
+        let mut desk = Desk::new().with_member("ann");
+        let state = desk.dir.path().to_path_buf();
+        let written = desk.after(|_| {
+            let path = crate::handoff::path(&state, "ann");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "secret plans in /home/me").unwrap();
+        });
+        assert_eq!(kinds(&written), ["handoff.written"]);
+        let body = written[0].1.as_object().unwrap();
+        let fields: Vec<&str> = body.keys().map(String::as_str).collect();
+        assert_eq!(fields, ["kind", "member", "written_at"]);
+        assert!(body["written_at"].as_str().unwrap().ends_with('Z'));
+        let handoff = desk.authority.handoffs().find("ann").unwrap();
+        let aside = desk.after(|a| {
+            a.handoffs().set_aside("ann", &handoff).unwrap();
+        });
+        assert_eq!(
+            appended_bodies(&aside),
+            [json!({"kind": "handoff.set_aside", "member": "ann"})]
+        );
+    }
+
+    #[test]
+    fn a_pass_with_nothing_changed_appends_nothing() {
+        let mut desk = Desk::new().with_member("ann");
+        assert_eq!(desk.after(|_| {}), []);
+    }
+
+    #[test]
+    fn a_restart_adopts_nothing_twice_and_brings_what_changed_while_down() {
+        let desk = Desk::new().with_member("ann");
+        let logs = desk.dir.path().join("authority/log");
+        let mirror_into = |log: &dyn HerdLog| {
+            let pass = Mirror {
+                authority: &desk.authority,
+                log,
+                home: desk.dir.path(),
+            }
+            .pass(None);
+            assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+        };
+        let first = {
+            let log = super::super::JournaledLog::open(&logs, herd_state::fold).unwrap();
+            mirror_into(&log);
+            events_in(&log)
+        };
+        assert!(
+            first
+                .iter()
+                .all(|(id, _)| id.starts_with("authority:adopt-"))
+        );
+        let restarted = super::super::JournaledLog::open(&logs, herd_state::fold).unwrap();
+        mirror_into(&restarted);
+        assert_eq!(events_in(&restarted), first);
+        drop(restarted);
+        desk.authority
+            .paused()
+            .write("alpha", "2026-12-17T10:00:00Z", None)
+            .unwrap();
+        let restarted = super::super::JournaledLog::open(&logs, herd_state::fold).unwrap();
+        mirror_into(&restarted);
+        let after = events_in(&restarted).split_off(first.len());
+        let id = format!("authority:sync-{}", first.len() + 1);
+        assert_eq!(
+            after,
+            [(
+                id,
+                json!({"kind": "paused.set", "since": "2026-12-17T10:00:00Z", "reason": null})
+            )]
+        );
+    }
+
+    /// Stops the mirror however the thread holding it ends, a failed assertion included.
+    struct StopOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn appended_bodies(events: &[(String, Value)]) -> Vec<Value> {
+        assert!(
+            events
+                .iter()
+                .all(|(id, _)| id.starts_with("authority:sync-"))
+        );
+        events.iter().map(|(_, body)| body.clone()).collect()
+    }
+
+    #[test]
+    fn pane_states_come_from_herdrs_events_for_unretired_members() {
+        use crate::herdr::events::Subscription;
+        use crate::herdr::fake::{FakeHerdr, FakeSubscriber, Which};
+        use std::time::Instant;
+
+        let desk = Desk::new().with_member("ann").with_member("bobby");
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("ann"), None, "w1:p3");
+        herdr.set_status("ann", AgentStatus::Working);
+        let subscriber = FakeSubscriber::default();
+        subscriber.only_panes(&["w1:p3"]);
+        let watch = crate::tui::watcher::watch(subscriber.clone());
+        let stop = AtomicBool::new(false);
+        let panes = |log: &InProcessLog| -> Vec<Value> {
+            events_in(log)
+                .into_iter()
+                .filter(|(_, body)| body["kind"] == "pane.state")
+                .map(|(_, body)| body)
+                .collect()
+        };
+        let seen = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let _stops_the_mirror = StopOnDrop(&stop);
+                let until = |what: &dyn Fn() -> bool| {
+                    let given_up = Instant::now() + Duration::from_secs(10);
+                    while !what() {
+                        assert!(Instant::now() < given_up, "timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                };
+                let status = Subscription::AgentStatusChanged("w1:p3".into());
+                until(&|| subscriber.open().contains(&vec![status.clone()]));
+                until(&|| panes(&desk.log).len() == 2);
+                herdr.set_status("ann", AgentStatus::Blocked);
+                subscriber.push(Which::Status);
+                until(&|| panes(&desk.log).len() == 3);
+            });
+            run(
+                &desk.mirror(),
+                &herdr,
+                &watch,
+                Duration::from_millis(10),
+                &stop,
+            );
+            watcher.join().unwrap();
+            panes(&desk.log)
+        });
+        assert_eq!(
+            seen,
+            [
+                json!({"kind": "pane.state", "member": "ann", "state": "working"}),
+                json!({"kind": "pane.state", "member": "bobby", "state": "gone"}),
+                json!({"kind": "pane.state", "member": "ann", "state": "blocked"}),
+            ]
+        );
+    }
+}
