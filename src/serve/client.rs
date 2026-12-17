@@ -1,5 +1,4 @@
 //! A `HerdLog` reached over the authority's TLS socket. It accepts only the certificate whose fingerprint it was paired with.
-#![cfg_attr(not(test), allow(dead_code))] // No production caller until a laptop reaches a remote authority.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -17,12 +16,16 @@ use tungstenite::handshake::client::ClientHandshake;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
 use super::identity::{fingerprint_of, provider};
-use crate::herd_log::{Appended, Event, HerdLog, LogError, Snapshot};
+use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError, Snapshot};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TRIES: u32 = 20;
 const CONNECT_BACKOFF: Duration = Duration::from_millis(10);
+/// How often a follower whose socket dropped tries to open another before giving up.
+const RECONNECT_TRIES: u32 = 5;
+const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 
+#[derive(Clone)]
 pub struct RemoteLog {
     addr: SocketAddr,
     token: String,
@@ -59,6 +62,99 @@ impl RemoteLog {
         let (socket, _) =
             tungstenite::client(request, stream).map_err(|e| handshake_error(e, herd, None))?;
         Ok(socket)
+    }
+}
+
+impl RemoteLog {
+    /// Follows `herd`'s log after `cursor`. The socket opens at the first [`Follower::next`].
+    pub fn follow(&self, herd: &str, cursor: u64) -> Follower {
+        Follower {
+            log: self.clone(),
+            herd: herd.to_string(),
+            cursor,
+            socket: None,
+        }
+    }
+}
+
+/// One herd's log followed over the socket. When the socket drops it opens
+/// another from the last event it handed out, so it neither misses nor
+/// repeats one.
+pub struct Follower {
+    log: RemoteLog,
+    herd: String,
+    cursor: u64,
+    socket: Option<Socket>,
+}
+
+impl Follower {
+    /// The `seq` of the last event handed out.
+    #[cfg(test)]
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    fn read_frame(&mut self) -> Result<Followed, LogError> {
+        let socket = match &mut self.socket {
+            Some(socket) => socket,
+            None => {
+                let mut socket = self.log.socket(&self.herd)?;
+                send(
+                    &mut socket,
+                    &json!({"type": "follow", "cursor": self.cursor}),
+                )?;
+                self.socket.insert(socket)
+            }
+        };
+        loop {
+            let frame = expect(next(socket)?, &self.herd, None)?;
+            match frame["type"].as_str() {
+                Some("event") => {
+                    let seq = seq_of(&frame)?;
+                    if seq <= self.cursor {
+                        continue;
+                    }
+                    self.cursor = seq;
+                    return Ok(Followed::Event(Event {
+                        seq,
+                        write_id: text_of(&frame, "write_id")?,
+                        body: frame["body"].clone(),
+                    }));
+                }
+                Some("caught_up") => return Ok(Followed::CaughtUp(self.cursor)),
+                _ => return Err(unexpected(&frame)),
+            }
+        }
+    }
+
+    /// Cuts the socket under the follower, as a network drop would.
+    #[cfg(test)]
+    pub fn drop_connection(&mut self) {
+        if let Some(socket) = &self.socket {
+            let _ = socket.get_ref().sock.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+impl Follow for Follower {
+    /// Transport failures reconnect; refusals, such as a cursor the log
+    /// won't read after, come back as they are.
+    fn next(&mut self) -> Result<Followed, LogError> {
+        let mut tries = 0;
+        loop {
+            match self.read_frame() {
+                Err(LogError::Transport(_)) if tries < RECONNECT_TRIES => {
+                    self.socket = None;
+                    tries += 1;
+                    std::thread::sleep(RECONNECT_BACKOFF * tries);
+                }
+                Err(e) => {
+                    self.socket = None;
+                    return Err(e);
+                }
+                Ok(followed) => return Ok(followed),
+            }
+        }
     }
 }
 

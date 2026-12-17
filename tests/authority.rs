@@ -1,40 +1,67 @@
 //! `loopherd authority pair|join|devices|revoke` through the binary, against a running `serve`.
 
 mod common;
+mod fakes;
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// A machine: its own config and state dirs.
+/// A machine: its own config and state dirs, and a `bin` of fakes as all of `PATH` beyond the system's.
 struct Machine(tempfile::TempDir);
 
 impl Machine {
     fn new() -> Self {
-        Machine(tempfile::tempdir().unwrap())
+        let machine = Machine(tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(machine.bin()).unwrap();
+        machine
     }
 
     fn config(&self) -> PathBuf {
         self.0.path().join("config")
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    fn state(&self) -> PathBuf {
+        self.0.path().join("state").join("loopherd")
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.0.path().join("bin")
+    }
+
+    fn loopherd(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_loopherd"));
         command
-            .arg("authority")
             .args(args)
             .env("LOOPHERD_CONFIG_DIR", self.config())
             .env("XDG_STATE_HOME", self.0.path().join("state"))
+            .env("PATH", fakes::path_with([self.bin()]))
+            .env("HERDR_SOCKET_PATH", self.0.path().join("no-herdr.sock"))
+            .env_remove("HERDR_BIN_PATH")
+            .env_remove("HERDR_PANE_ID")
             .env("USER", "dana")
             .env("USERNAME", "dana");
         command
     }
 
+    fn command(&self, args: &[&str]) -> Command {
+        let mut all = vec!["authority"];
+        all.extend(args);
+        self.loopherd(&all)
+    }
+
     fn run(&self, args: &[&str], stdin: &str) -> (String, String, Option<i32>) {
+        let mut all = vec!["authority"];
+        all.extend(args);
+        self.run_loopherd(&all, stdin)
+    }
+
+    fn run_loopherd(&self, args: &[&str], stdin: &str) -> (String, String, Option<i32>) {
         let mut child = self
-            .command(args)
+            .loopherd(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -230,4 +257,195 @@ fn remove_person_revokes_their_devices_and_is_refused_for_a_keeper_or_the_last_o
     assert!(alice.starts_with("alice  operator  removed 20"), "{said}");
     let (said, _, _) = desktop.run(&["devices"], "");
     assert!(!said.contains("alice-phone"), "{said}");
+}
+
+/// A desktop with herd `alpha`: its herd file, member `lh-1` in the ledger
+/// with a done report in its mailbox, and a `herdr` showing it working.
+fn desktop_with_a_herd() -> Machine {
+    let desktop = Machine::new();
+    let herds = desktop.config().join("herds");
+    std::fs::create_dir_all(&herds).unwrap();
+    std::fs::write(herds.join("alpha.toml"), "repo = \"/r\"\n").unwrap();
+    let state = desktop.state();
+    std::fs::create_dir_all(state.join("reports/lh-1")).unwrap();
+    let ledger = r#"{"lh-1": {"name": "lh-1", "pane_id": "w1:p1", "session_id": "s1",
+        "repo": "/desktop/r", "worktree": null, "workspace": "w1", "prompt": null,
+        "prompt_sent": true, "created": "2026-12-17T00:00:00Z", "herd": "alpha"}}"#;
+    std::fs::write(state.join("ledger.json"), ledger).unwrap();
+    report(&desktop, "done", "PR #7 is up");
+    let agents = r#"{"result": {"agents": [{"name": "lh-1", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "working", "agent_session": {"value": "s1"}}]}}"#;
+    fakes::executable(
+        &desktop.bin().join("herdr"),
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"agent list\") echo '{agents}' ;;\n  *) exit 1 ;;\nesac\n"
+        ),
+    );
+    desktop
+}
+
+fn report(desktop: &Machine, kind: &str, text: &str) {
+    use std::io::Write;
+    let line = serde_json::json!({"at": "2026-12-17T10:00:00Z", "kind": kind, "text": text});
+    let mailbox = desktop.state().join("reports/lh-1/mailbox.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(mailbox)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+fn join_from(laptop: &Machine, desktop: &Machine, url: &str) {
+    let (said, err, code) = desktop.run(&["pair"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let (said, err, code) = laptop.run(
+        &["join", url, "--device", "laptop"],
+        &format!("{}\n", code_in(&said)),
+    );
+    assert_eq!(code, Some(0), "{said}{err}");
+}
+
+/// `status --json` on `laptop` once it shows `lh-1` with `status`, within ten seconds.
+fn status_once(laptop: &Machine, status: &str) -> Value {
+    let start = Instant::now();
+    loop {
+        let (out, err, code) = laptop.run_loopherd(&["status", "--json"], "");
+        let json: Value = serde_json::from_str(&out).unwrap_or_default();
+        if json["herds"][0]["members"][0]["status"] == status {
+            assert_eq!(code, Some(0), "{err}");
+            return json;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{out}{err}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_joined_laptop_reads_the_desktops_herds_live() {
+    let desktop = desktop_with_a_herd();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+
+    let json = status_once(&laptop, "working");
+    assert_eq!(json["herds"][0]["name"], "alpha");
+    assert_eq!(json["herds"][0]["members"][0]["name"], "lh-1");
+
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.starts_with("alpha  repo /r"), "{out}");
+
+    let (out, err, code) = laptop.run_loopherd(&["reports"], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("lh-1 done") && out.contains("PR #7 is up"),
+        "{out}"
+    );
+    assert_eq!(
+        laptop.run_loopherd(&["reports"], ""),
+        (String::new(), String::new(), Some(0))
+    );
+
+    let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!(code, Some(2), "{out}{err}");
+    report(&desktop, "question", "which base?");
+    let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "30"], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("lh-1 question") && out.contains("which base?"),
+        "{out}"
+    );
+    let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!(code, Some(2), "{out}{err}");
+
+    let desktops_cursors = ["reports/.cursor", "reports/.watch-cursor"];
+    for cursor in desktops_cursors {
+        assert!(!desktop.state().join(cursor).exists(), "{cursor}");
+    }
+    let cursors = laptop.state().join("authority/cursors");
+    let pins: Vec<_> = std::fs::read_dir(&cursors).unwrap().collect();
+    assert_eq!(pins.len(), 1);
+    assert!(pins[0].as_ref().unwrap().path().join("alpha").is_file());
+}
+
+#[test]
+fn a_joined_laptop_refuses_the_hosts_commands_keeps_hooks_silent_and_checks_the_authority() {
+    let desktop = desktop_with_a_herd();
+    let laptop = Machine::new();
+    let (served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+
+    let refused: [&[&str]; 13] = [
+        &["spawn", "--name", "x"],
+        &["add", "alpha", "pr", "7"],
+        &["retire", "lh-1"],
+        &["release", "lh-1"],
+        &["revive"],
+        &["lead", "alpha"],
+        &["restart", "lh-1"],
+        &["view"],
+        &["init"],
+        &["herd", "set", "alpha", "repo", "/x"],
+        &["herd", "unset", "alpha", "max"],
+        &["herd", "upgrade", "alpha"],
+        &["herd", "remove", "alpha"],
+    ];
+    for args in refused {
+        let (out, err, code) = laptop.run_loopherd(args, "");
+        let name = match args[0] {
+            "herd" => format!("herd {}", args[1]),
+            other => other.to_string(),
+        };
+        let said = format!(
+            "loopherd {name}: `{name}` runs on the herd's host; this machine is joined to {url} (D277)\n"
+        );
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            ("", said.as_str(), Some(1)),
+            "{args:?}"
+        );
+    }
+    assert!(desktop.config().join("herds/alpha.toml").is_file());
+
+    for hook in [
+        "stop-hook",
+        "session-hook",
+        "prompt-hook",
+        "tool-hook",
+        "permission-hook",
+    ] {
+        let ran = laptop.run_loopherd(&[hook], r#"{"session_id": "s1", "cwd": "/"}"#);
+        assert_eq!(ran, (String::new(), String::new(), Some(0)), "{hook}");
+    }
+
+    let (out, err, _) = laptop.run_loopherd(&["doctor", "--json"], "");
+    let checks: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+    let authority = checks["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "authority")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(authority["status"], "ok", "{authority}");
+    assert!(
+        authority["detail"].as_str().unwrap().contains(&url),
+        "{authority}"
+    );
+
+    drop(served);
+    let (out, _, code) = laptop.run_loopherd(&["doctor", "--json"], "");
+    let checks: Value = serde_json::from_str(&out).unwrap();
+    let authority = checks["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "authority")
+        .unwrap();
+    assert_eq!(authority["status"], "failure", "{authority}");
+    assert_ne!(code, Some(0));
+
+    let (out, err, code) = laptop.run_loopherd(&["status"], "");
+    assert_eq!((out.as_str(), code), ("", Some(1)));
+    let unreachable = "loopherd status: list the authority's herds: the authority is unreachable: ";
+    assert!(err.starts_with(unreachable), "{err}");
 }

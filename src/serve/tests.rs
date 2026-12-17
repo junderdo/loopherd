@@ -7,11 +7,12 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::client::{Pairing, Refusal, exchange};
+use super::client::{Follower, Pairing, Refusal, exchange};
 use super::trust::{PeopleRefused, PersonView, Role, Trust, token_sha256};
 use super::{Config, Identity, JournaledLog, RemoteLog, Running, join, start};
 use crate::herd_log::{
-    Appended, Event, Fold, HerdLog, InProcessLog, LogError, Snapshot, bodies, herd_log_conformance,
+    Appended, Event, Fold, Follow, Followed, HerdLog, InProcessLog, LogError, Snapshot, bodies,
+    herd_log_conformance,
 };
 use crate::platform;
 
@@ -943,4 +944,69 @@ fn removing_a_person_leaves_a_code_for_someone_else_good() {
         .unwrap()
         .unwrap();
     assert!(pair(&running, &bob.code, "phone").is_ok());
+}
+
+/// The events a follower hands out until it has caught up through `head`.
+fn followed_through(follower: &mut Follower, head: u64) -> Vec<u64> {
+    let mut seqs = vec![];
+    loop {
+        match follower.next().unwrap() {
+            Followed::Event(event) => seqs.push(event.seq),
+            Followed::CaughtUp(cursor) if cursor >= head => return seqs,
+            Followed::CaughtUp(_) => {}
+        }
+    }
+}
+
+#[test]
+fn a_follower_whose_socket_drops_resumes_from_its_cursor_missing_and_repeating_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    for n in 1..=3 {
+        log.append("alpha", &format!("w-{n}"), json!(n)).unwrap();
+    }
+    let mut follower = client(&running, TOKEN).follow("alpha", 0);
+    let mut seqs = vec![];
+    for _ in 0..2 {
+        match follower.next().unwrap() {
+            Followed::Event(event) => seqs.push(event.seq),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    follower.drop_connection();
+    for n in 4..=5 {
+        log.append("alpha", &format!("w-{n}"), json!(n)).unwrap();
+    }
+    seqs.extend(followed_through(&mut follower, 5));
+
+    assert_eq!(seqs, [1, 2, 3, 4, 5]);
+    assert_eq!(follower.cursor(), 5);
+}
+
+#[test]
+fn a_follower_hears_events_appended_after_it_caught_up() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    log.append("alpha", "w-1", json!(1)).unwrap();
+    let mut follower = client(&running, TOKEN).follow("alpha", 1);
+    assert_eq!(followed_through(&mut follower, 1), Vec::<u64>::new());
+
+    log.append("alpha", "w-2", json!(2)).unwrap();
+    match follower.next().unwrap() {
+        Followed::Event(event) => assert_eq!((event.seq, event.body), (2, json!(2))),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_follower_hands_back_a_cursor_the_log_refuses_without_retrying() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    log.append("alpha", "w-1", json!(1)).unwrap();
+    let refused = client(&running, TOKEN).follow("alpha", 7).next();
+    assert_eq!(
+        refused.unwrap_err(),
+        LogError::CursorAhead { cursor: 7, head: 1 }
+    );
 }

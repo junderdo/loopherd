@@ -1432,7 +1432,7 @@ fn mailboxes(dir: &Path) -> Result<Vec<String>> {
     Ok(names.into_iter().collect())
 }
 
-fn render(name: &str, entry: &Entry) -> Vec<String> {
+pub fn render(name: &str, entry: &Entry) -> Vec<String> {
     let when = match entry.when() {
         cut if cut != entry.at => format!("{cut} UTC"),
         stored => stored,
