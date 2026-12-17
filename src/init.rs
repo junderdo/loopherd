@@ -1663,13 +1663,20 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     })
 }
 
-/// The gh account `[template.issue]`'s checks run as, from their `--user <login>`.
+/// The gh account the herd's checks run as, from the first `--user <login>`
+/// in a template's `done` or `merged`, `[template.issue]`'s first (D308).
 pub(crate) fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
     let herd: toml::Table = paths.definitions.read(herd).ok()?.parse().ok()?;
-    let issue = herd.get("template")?.get("issue")?;
-    ["done", "merged"]
-        .iter()
-        .filter_map(|key| issue.get(key)?.as_str())
+    let templates = herd.get("template")?.as_table()?;
+    let issue_first = (templates.get("issue").into_iter()).chain(
+        templates
+            .iter()
+            .filter(|(name, _)| *name != "issue")
+            .map(|(_, t)| t),
+    );
+    issue_first
+        .flat_map(|template| ["done", "merged"].map(|key| template.get(key)))
+        .filter_map(|check| check?.as_str())
         .find_map(|check| {
             let (_, after) = check.split_once("gh auth token --user ")?;
             let login = after

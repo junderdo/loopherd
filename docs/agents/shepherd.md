@@ -17,7 +17,7 @@ update loopherd`, and restart any open `loopherd view`; don't run them yourself.
 A small change the human asks for directly, with no card, goes to a subagent
 (D300): cut a worktree at `../worktrees/<branch-slug>` from the main checkout
 on a `<type>/<slug>` branch (no LH key), have it pass the checks in
-`AGENTS.md`, push as junderdo (see Gotchas), and open the PR with
+`AGENTS.md`, push as the herd's gh account (see Gotchas), and open the PR with
 `--assignee @me`.
 
 ## Feed
@@ -283,15 +283,15 @@ the reap (once the card is in Done) then close the grill's pane, worktree and
 branch.
 
 - **On the grill's line**: check
-  `GH_TOKEN=$(gh auth token --user junderdo) gh pr view <pr> --json state --jq .state`
+  `GH_TOKEN=$(gh auth token --user <account>) gh pr view <pr> --json state --jq .state`
   reads MERGED, then run `loopherd feed loopherd-cards`.
 - **On your watch's `grill-<n> merged`** with no line from the grill, or the
   human reports the merge with no line from the grill or note from the lead:
   find the branch in grill-<n>'s row under
   loopherd-cards in `loopherd status` (or `git worktree list | grep "/LH-<n>-"`) and
   its PR with
-  `GH_TOKEN=$(gh auth token --user junderdo) gh pr list --head <branch> --state all`.
-  Check `gh pr view <pr> --json state` (as junderdo) reads MERGED, then move
+  `GH_TOKEN=$(gh auth token --user <account>) gh pr list --head <branch> --state all`.
+  Check `gh pr view <pr> --json state` (as `<account>`) reads MERGED, then move
   the card to Done, run `scripts/trello unblock`, then
   `loopherd feed loopherd-cards`.
 
@@ -323,7 +323,7 @@ the `[lead]` table and prompt for `loopherd-cards`. Its merge line, for the
 human to paste:
 
 ```
-! GH_TOKEN=$(gh auth token --user junderdo) gh pr merge <n> --squash --match-head-commit <full sha>
+! GH_TOKEN=$(gh auth token --user <account>) gh pr merge <n> --squash --match-head-commit <full sha>
 ```
 
 A switch its `[lead]` leaves unset comes from `[lead_defaults]` in
@@ -420,12 +420,12 @@ to re-arm instead.
 Triage issues reported on `junderdo/loopherd` only when the human asks
 ("triage GitHub issues"); never on a schedule or at session start, and
 never through a lead (D302). Run every `gh` command, and so every comment,
-as junderdo, as Gotchas says for pushing.
+as the herd's gh account, as Gotchas says for pushing.
 
 1. **List** the untriaged ones, open with no label:
 
    ```bash
-   GH_TOKEN=$(gh auth token --user junderdo) gh issue list -R junderdo/loopherd --state open --search 'no:label'
+   GH_TOKEN=$(gh auth token --user <account>) gh issue list -R junderdo/loopherd --state open --search 'no:label'
    ```
 
 2. **Read** each with `gh issue view <n> -R junderdo/loopherd --comments`
@@ -447,7 +447,7 @@ as junderdo, as Gotchas says for pushing.
 
      ```bash
      scripts/trello create Backlog "<title> (GitHub #<n>)" --label <kind> [--label ready-for-agent] --desc-file card.md
-     GH_TOKEN=$(gh auth token --user junderdo) gh issue edit <n> -R junderdo/loopherd --add-label bug   # or enhancement
+     GH_TOKEN=$(gh auth token --user <account>) gh issue edit <n> -R junderdo/loopherd --add-label bug   # or enhancement
      ```
 
      Place the card in Backlog by priority like any other (reorder with
@@ -460,12 +460,12 @@ as junderdo, as Gotchas says for pushing.
      or card:
 
      ```bash
-     GH_TOKEN=$(gh auth token --user junderdo) gh issue edit <n> -R junderdo/loopherd --add-label duplicate
-     GH_TOKEN=$(gh auth token --user junderdo) gh issue close <n> -R junderdo/loopherd --comment "<approved text>"
+     GH_TOKEN=$(gh auth token --user <account>) gh issue edit <n> -R junderdo/loopherd --add-label duplicate
+     GH_TOKEN=$(gh auth token --user <account>) gh issue close <n> -R junderdo/loopherd --comment "<approved text>"
      ```
 
    A needs-info comment is `gh issue comment <n> -R junderdo/loopherd
-   --body "<approved text>"`, as junderdo.
+   --body "<approved text>"`, as `<account>`.
 5. **Closing an accepted issue** is the card's PR merging, through
    `Fixes #<n>`. If it merged without that line, close the issue by hand
    with an approved comment naming the PR.
@@ -492,5 +492,6 @@ is set), so they never send to the human; give such a run its own
   Check the highest D file first; card numbers are never reused. Two PRs
   colliding on a D number follow the renumber rule in
   [issue-tracker.md](issue-tracker.md).
-- Push as junderdo:
-  `GH_TOKEN=$(gh auth token --user junderdo) git -c credential.helper= -c credential.helper='!gh auth git-credential' push …`.
+- Push as the herd's gh account (`loopherd herds` shows it), written
+  `<account>` throughout this runbook:
+  `GH_TOKEN=$(gh auth token --user <account>) git -c credential.helper= -c credential.helper='!gh auth git-credential' push …`.

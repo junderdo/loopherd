@@ -810,6 +810,8 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
         let pane = a.return_pane.clone().unwrap_or_default();
         ("shepherd_pane".to_string(), pane)
     });
+    let gh_account = gh_account(paths, &req.herd, &checked.prompt)
+        .with_context(|| format!("template {} {}", req.template, checked.prompt.source))?;
 
     let name = match &checked.name {
         Some(pattern) => pattern.render(&values)?,
@@ -842,7 +844,7 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
             herd: req.herd.clone(),
             template: Some(req.template.clone()),
             params,
-            values: shepherd_pane.into_iter().collect(),
+            values: shepherd_pane.into_iter().chain(gh_account).collect(),
             role: None,
             no_slot: !template.slot || attended.is_some(),
             attended,
@@ -904,7 +906,7 @@ fn check_fields(template: &TemplateFile, paths: &Paths) -> Result<CheckedTemplat
     } else {
         &[]
     };
-    let prompt_keys = [&BUILT_INS[..], attended_keys].concat();
+    let prompt_keys = [&BUILT_INS[..], &[GH_ACCOUNT], attended_keys].concat();
     pattern(Some(&prompt.text), &template.params, &prompt_keys).context(prompt.source.clone())?;
     pattern(template.done.as_deref(), &template.params, &BUILT_INS).context("done")?;
     pattern(template.merged.as_deref(), &template.params, &BUILT_INS).context("merged")?;
@@ -1286,6 +1288,9 @@ pub fn herds(
                     None => "paused no".into(),
                 };
                 lines.extend(describe(&herd, &parsed, &paused, defaults.as_ref()));
+                if let Some(account) = crate::init::recorded_account(paths, &herd) {
+                    lines.push(format!("  gh account: {account}"));
+                }
                 let installs = parsed.lead.as_ref().is_some_and(|lead| {
                     lead.switches()
                         .over(defaults.as_ref().unwrap_or(&SwitchValues::default()))
@@ -1663,6 +1668,23 @@ fn pattern(text: Option<&str>, params: &[String], built_ins: &[&str]) -> Result<
 /// Placeholders every template gets, so no param may take their names.
 const BUILT_INS: [&str; 5] = ["name", "herd", "branch", "worktree", "pane"];
 
+/// The prompt placeholder for the gh account the herd's checks run as (D308).
+const GH_ACCOUNT: &str = "gh_account";
+
+/// `herd`'s recorded gh account, for a prompt that uses `{gh_account}`.
+fn gh_account(paths: &Paths, herd: &str, prompt: &Prompt) -> Result<Option<(String, String)>> {
+    if !Template::parse(&prompt.text)?.uses(GH_ACCOUNT) {
+        return Ok(None);
+    }
+    let Some(account) = crate::init::recorded_account(paths, herd) else {
+        bail!(
+            "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; name it with \
+             `gh auth token --user <login>` in a template's merged check"
+        );
+    };
+    Ok(Some((GH_ACCOUNT.to_string(), account)))
+}
+
 /// Fails as `feed` does when `herd` has no herd file.
 pub fn require(paths: &Paths, herd: &str) -> Result<()> {
     if !paths.definitions.present(herd).context("herd")? {
@@ -1861,7 +1883,7 @@ fn validate(template: &TemplateFile) -> Result<()> {
         bail!("set one of branch and worktree, not both");
     }
     for (i, param) in template.params.iter().enumerate() {
-        if BUILT_INS.contains(&param.as_str()) {
+        if BUILT_INS.contains(&param.as_str()) || param == GH_ACCOUNT {
             bail!("param {param} is a built-in placeholder");
         }
         if template.params[..i].contains(param) {
@@ -2951,6 +2973,71 @@ args = ["--model", "opus"]
         let err = add_err(&config, &request("h", "card", &[]));
 
         assert!(err.contains("unknown placeholder {shepherd_pane}"), "{err}");
+    }
+
+    /// A `[template.issue]` whose merged check records snuedev, as `init` writes one.
+    const ISSUE_AS_SNUEDEV: &str = "[template.issue]\nparams = []\nprompt = \"go\"\n\
+         merged = \"GH_TOKEN=$(gh auth token --user snuedev) gh pr view --json state\"\n";
+
+    fn account_herd() -> String {
+        format!(
+            "repo = \"/r\"\n{ISSUE_AS_SNUEDEV}[template.grill]\nparams = [\"key\"]\n\
+             prompt = \"grill {{key}}, push as {{gh_account}}\"\n"
+        )
+    }
+
+    #[test]
+    fn a_prompt_names_the_herds_recorded_gh_account() {
+        let config = Config::with(&[("h", &account_herd())]);
+
+        let (herdr, _, _) = add_ok(&config, &request("h", "grill", &["lh-1"]));
+
+        assert_eq!(herdr.prompts()[0].1, "grill lh-1, push as snuedev");
+    }
+
+    #[test]
+    fn the_issue_templates_account_wins_over_another_templates() {
+        let herd = format!(
+            "repo = \"/r\"\n[template.a]\nparams = []\nprompt = \"go\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user other) true\"\n{ISSUE_AS_SNUEDEV}"
+        );
+        let config = Config::with(&[("h", &herd)]);
+
+        let account = crate::init::recorded_account(&config.paths(), "h");
+
+        assert_eq!(account.as_deref(), Some("snuedev"));
+    }
+
+    #[test]
+    fn a_prompt_naming_the_gh_account_fails_on_a_herd_with_none_recorded() {
+        let herd =
+            "repo = \"/r\"\n[template.grill]\nparams = []\nprompt = \"push as {gh_account}\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        let err = add_err(&config, &request("h", "grill", &[]));
+
+        assert!(
+            err.contains(
+                "{gh_account}: herd h records no gh account; name it with \
+                 `gh auth token --user <login>` in a template's merged check"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn herds_shows_a_herds_recorded_gh_account() {
+        let config = Config::with(&[("h", &account_herd())]);
+
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert_eq!(
+            report,
+            "h  repo /r  workspace (current)  paused no  stalled after 30m\n\
+             \x20 loopherd add h grill <key>\n\
+             \x20 loopherd add h issue\n\
+             \x20 gh account: snuedev"
+        );
     }
 
     #[test]
@@ -5017,7 +5104,8 @@ args = ["--model", "opus"]
     fn the_documented_loopherd_cards_grill_adds_an_attended_member_on_the_cards_branch() {
         let root = tempfile::tempdir().unwrap();
         let repo = crate::worktree::testing::repo_with_origin(root.path());
-        let table = include_str!("../docs/examples/loopherd-cards-grill.toml");
+        let table = include_str!("../docs/examples/loopherd-cards-grill.toml")
+            .replace("<gh-user>", "snuedev");
         let herd = format!("repo = {:?}\n{table}", repo.display().to_string());
         let config = Config::with(&[("loopherd-cards", &herd)]);
         let prompt_dir = config.path().join("herds/docs/agents");
@@ -5053,9 +5141,13 @@ args = ["--model", "opus"]
         assert!(prompt.contains("runs no focus"), "{prompt}");
         assert!(!prompt.contains("git worktree remove"), "{prompt}");
         assert!(prompt.contains("then echo ERROR; break; fi"), "{prompt}");
+        assert_eq!(prompt.matches("gh auth token --user snuedev").count(), 3);
+        assert!(!prompt.contains("junderdo"), "{prompt}");
         let (checks, _) = lead_checks(&config.paths(), "loopherd-cards").unwrap();
         assert!(checks.done.contains_key("grill"));
         assert!(checks.merged.contains_key("grill"));
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+        assert!(report.contains("\n  gh account: snuedev"), "{report}");
     }
 
     #[test]

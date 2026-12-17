@@ -1247,6 +1247,7 @@ mod tests {
                      prompt = \"build {{card}}\"\n{}",
                     setup.repo.path().display().to_string(),
                     include_str!("../docs/examples/loopherd-cards-routed.toml")
+                        .replace("<gh-user>", "snuedev")
                 ),
             )
             .unwrap();

@@ -63,8 +63,8 @@ last part) as the human's answer, leaving out your own: those starting
 - File the cards the batch listed, as accepted or overridden. Add
   `ready-for-agent` only to the ones the accepted batch says.
 - Comment a three-line summary of the outcome on LH-{card}.
-- Push as junderdo:
-  `GH_TOKEN=$(gh auth token --user junderdo) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+- Push as your account, {gh_account}:
+  `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
   Open the PR titled `docs(LH-{card}): <summary>`, with `--assignee @me` and
   the card URL as the first line. Comment the PR link on the card and move it
   to Review. Never rebase or force-push.
