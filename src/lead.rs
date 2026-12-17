@@ -1561,9 +1561,37 @@ mod tests {
         serde_json::from_value(settings["permissions"]["allow"].clone()).unwrap()
     }
 
-    #[test]
-    fn a_leads_settings_allow_its_routine_loopherd_commands_in_both_forms() {
-        let setup = Setup::with_lead(PROMPT);
+    const INSTALL_LEAD: &str = "prompt = \"go\"\ninstall = true";
+
+    const INSTALL_ONLY_ALLOWS: [&str; 5] = [
+        "Bash(scripts/install)",
+        "Bash(scripts/install *)",
+        "Bash(./scripts/install)",
+        "Bash(./scripts/install *)",
+        "Bash(loopherd update)",
+    ];
+
+    const HUMAN_ONLY_COMMANDS: [&str; 16] = [
+        "pause",
+        "resume",
+        "herd set",
+        "herd unset",
+        "herd remove",
+        "config",
+        "setup",
+        "lead-defaults",
+        "merge-guard",
+        "install-hook",
+        "update",
+        "init",
+        "spawn",
+        "broker-restart",
+        "lead",
+        "prompt",
+    ];
+
+    fn allow_of_lead(lead_table: &str) -> Vec<String> {
+        let setup = Setup::with_lead(lead_table);
         let herdr = herdr();
 
         lead(
@@ -1576,11 +1604,18 @@ mod tests {
         )
         .unwrap();
 
+        started_allow(&herdr)
+    }
+
+    fn expected_allow(install: bool) -> Vec<String> {
         let mut expected = vec![
             "WebFetch(domain:*)".to_string(),
             "Bash(loopherd watch)".into(),
             "Bash(loopherd watch *)".into(),
         ];
+        if install {
+            expected.extend(INSTALL_ONLY_ALLOWS.map(String::from));
+        }
         for command in [
             "herds", "feed", "add", "tell", "report", "reports", "status", "read", "retire",
             "revive", "restart", "release", "gate", "handoff", "herd get", "--skill",
@@ -1588,50 +1623,85 @@ mod tests {
             expected.push(format!("Bash(loopherd {command})"));
             expected.push(format!("Bash(loopherd {command} *)"));
         }
-        assert_eq!(started_allow(&herdr), expected);
+        expected
+    }
+
+    #[test]
+    fn a_leads_settings_allow_its_routine_loopherd_commands_in_both_forms() {
+        assert_eq!(allow_of_lead(PROMPT), expected_allow(false));
+    }
+
+    #[test]
+    fn an_install_leads_settings_add_only_the_install_allows_to_its_routine_ones() {
+        assert_eq!(allow_of_lead(INSTALL_LEAD), expected_allow(true));
+    }
+
+    fn bash_rule_prefix(rule: &str) -> Option<&str> {
+        let command = rule.strip_prefix("Bash(")?;
+        Some(
+            command
+                .strip_suffix(" *)")
+                .or_else(|| command.strip_suffix(')'))
+                .unwrap_or(command),
+        )
+    }
+
+    fn is_word_prefix(prefix: &str, command: &str) -> bool {
+        command
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    }
+
+    fn assert_no_allow_reaches_a_human_only_command(allow: &[String]) {
+        for command in HUMAN_ONLY_COMMANDS {
+            let invocation = format!("loopherd {command}");
+            for rule in allow {
+                if let Some(prefix) = bash_rule_prefix(rule) {
+                    assert!(
+                        !is_word_prefix(prefix, &invocation),
+                        "{rule} reaches `{invocation}` in {allow:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn without_one_of_each(allow: &[String], dropped: &[&str]) -> Vec<String> {
+        let mut kept = allow.to_vec();
+        for rule in dropped {
+            if let Some(at) = kept.iter().position(|kept| kept == rule) {
+                kept.remove(at);
+            }
+        }
+        kept
+    }
+
+    #[test]
+    fn a_rule_reaches_a_command_it_is_a_word_prefix_of() {
+        let reaches = |rule| {
+            bash_rule_prefix(rule).is_some_and(|prefix| is_word_prefix(prefix, "loopherd herd set"))
+        };
+        assert!(reaches("Bash(loopherd herd *)"));
+        assert!(reaches("Bash(loopherd herd)"));
+        assert!(reaches("Bash(loopherd herd set)"));
+        assert!(!reaches("Bash(loopherd herd get *)"));
+        assert!(!reaches("Bash(loopherd herds *)"));
+        assert!(!reaches("WebFetch(domain:*)"));
     }
 
     #[test]
     fn a_leads_settings_leave_the_humans_loopherd_commands_to_the_permission_flow() {
-        let setup = Setup::with_lead(PROMPT);
-        let herdr = herdr();
+        assert_no_allow_reaches_a_human_only_command(&allow_of_lead(PROMPT));
+    }
 
-        lead(
-            &herdr,
-            &mut MemLedger::default(),
-            &FileMailboxes::in_state(setup.paths().state_dir()),
-            &setup.paths(),
-            &request(&[]),
-            Some("w1"),
-        )
-        .unwrap();
-
-        let allow = started_allow(&herdr);
-        for command in [
-            "pause",
-            "resume",
-            "herd set",
-            "herd unset",
-            "herd remove",
-            "config",
-            "setup",
-            "lead-defaults",
-            "merge-guard",
-            "install-hook",
-            "update",
-            "init",
-            "spawn",
-            "broker-restart",
-            "lead",
-            "prompt",
-        ] {
-            for rule in [
-                format!("Bash(loopherd {command})"),
-                format!("Bash(loopherd {command} *)"),
-            ] {
-                assert!(!allow.contains(&rule), "{rule} in {allow:?}");
-            }
-        }
+    #[test]
+    fn an_install_leads_settings_allow_update_through_its_install_rule_alone() {
+        let allow = allow_of_lead(INSTALL_LEAD);
+        assert!(allow.contains(&"Bash(loopherd update)".to_string()));
+        assert_no_allow_reaches_a_human_only_command(&without_one_of_each(
+            &allow,
+            &INSTALL_ONLY_ALLOWS,
+        ));
     }
 
     #[test]

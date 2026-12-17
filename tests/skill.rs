@@ -1369,3 +1369,63 @@ fn the_shepherd_offers_a_lead_on_four_triggers_and_never_drops_one_to_save_cost(
     let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!flat.contains("when they want one"), "{flat}");
 }
+
+const SHEPHERD_MODEL_TIERS: [&str; 7] = [
+    "Pick by how much judgment the answer needs, not by how long the task runs",
+    "**Haiku** for a fully specified errand with an exact command list and a mechanical outcome",
+    "**Sonnet** for rechecking known findings against a small diff",
+    "a first-round review runs the reviewer as",
+    "(d46)",
+    "own model** for triage",
+    "spot-check its verdict against the raw output before",
+];
+
+const LEAD_MODEL_TIERS: [&str; 6] = [
+    "by judgment, not duration",
+    "**haiku** for exact-command errands",
+    "**sonnet** to recheck findings on a small diff",
+    "own model** for triage",
+    "a first-round review runs the reviewer as defined (d46)",
+    "spot-check a cheaper model's verdict against the raw output",
+];
+
+#[test]
+fn shepherd_and_lead_pick_a_subagents_model_by_judgment_and_spot_check_cheaper_ones() {
+    let home = tempfile::tempdir().unwrap();
+    for (role, tiers) in [
+        ("shepherd", &SHEPHERD_MODEL_TIERS[..]),
+        ("lead", &LEAD_MODEL_TIERS[..]),
+    ] {
+        let printed = loopherd(home.path(), &["--skill", "--section", role]).stdout;
+        let flat = String::from_utf8(printed)
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        for rule in tiers {
+            assert!(
+                flat.contains(&rule.to_lowercase()),
+                "{role} core misses {rule:?}"
+            );
+        }
+        assert!(
+            !flat.contains("own model** for a first-round review"),
+            "{role} core gives a first-round review the caller's model"
+        );
+    }
+    let printed = loopherd(home.path(), &["--skill", "--section", "shepherd"]).stdout;
+    let models = flat_section(
+        &String::from_utf8(printed).unwrap(),
+        "### Subagent models\n",
+        "\n### ",
+    );
+    for caveat in [
+        "the exact commands, the success signal, and what makes a result invalid",
+        "`--nocapture`",
+        "never from a temp dir",
+        "a `skipped:` line or an implausible time makes it inconclusive, never a pass",
+    ] {
+        assert!(models.contains(caveat), "Subagent models misses {caveat:?}");
+    }
+}
