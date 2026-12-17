@@ -142,14 +142,14 @@ the human, though merges still need the human unless `merge` is on.
 
 ### Several herds on one tracker
 
-Herds sharing one tracker (one Trello board, or one repo's GitHub issues)
-split it by label (D280):
+Herds sharing one tracker (one board, or one repo's GitHub issues) split
+it by label (D280):
 
 - **Assignment.** A task belongs to a herd by a `herd:<herd file name>`
   label. One without a `herd:` label belongs to the repo's default herd,
   the herd file that sets `default = true`; at most one per repo does.
 - **Moving.** A task changes herd by relabeling, only while unclaimed
-  (in Backlog on Trello, unassigned on GitHub). A claimed task stays with
+  (still in the backlog, or unassigned on GitHub). A claimed task stays with
   the herd that claimed it until released.
 - **Filters.** The default herd's `source` matches its own label or none;
   any other herd's matches only its own. A task with two `herd:` labels
