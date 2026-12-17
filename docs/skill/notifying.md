@@ -10,7 +10,7 @@ the lead's, and a mark per event keeps it to one send:
 ```toml
 [notify]
 enabled = true                    # default false: nothing is sent
-kinds = ["question", "blocked", "merge_alert", "self_restart", "no_broker"]   # the default
+kinds = ["question", "blocked", "merge_alert", "self_restart", "no_broker", "lock_wait"]   # the default
 herdr = true                      # herdr's toast on the watched socket; default true
 command = "notify-send {herd}/{member} {text}"
 pane_label = true                 # label the relaying pane in herdr; default false
@@ -21,7 +21,7 @@ of arguments for spaces), each placeholder (`{herd}`, `{member}`, `{kind}`,
 `{text}`) filled within its own argument, never through a shell. `{text}`
 is the question's first non-blank line, cut to 200 characters with token-like words
 and URL passwords `[redacted]` (best-effort: a secret in an unknown shape
-gets through), `blocked` (`blocked: <reason>` when the permission hook noted one), `no broker`, or a merge alert's PR. Each send runs detached
+gets through), `blocked` (`blocked: <reason>` when the permission hook noted one), `no broker`, a merge alert's PR, or a `lock_wait`'s `waiting-lock <path> held by <holder> since <time>`. Each send runs detached
 within 30s; a failing one leaves a `note` in the member's mailbox, once until it next succeeds.
 `loopherd herds` reports a broken table, which sends nothing, and warns of
 an enabled one with `herdr = false`, no `command` and no `pane_label`.
@@ -29,6 +29,10 @@ Notifying doesn't replace relaying: still tell the human in your pane. Not
 sent: a question you read with `loopherd reports` before a watch saw it, and
 a member already blocked when every watch started. A lead relaying a worker's
 question as its own sends a second notification.
+
+A `lock_wait` is sent once per wait on a Git LFS lock, beside the watch's
+`waiting-lock` line; past the herd's `lock_wait_timeout` the wait is sent
+again as a `question`.
 
 A `no_broker` is sent once per outage of a lead's broker, by whichever
 watch sees it first: the lead's own, or yours, which prints `<lead> no

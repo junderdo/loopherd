@@ -20,7 +20,9 @@ use crate::herd_view::{LeadWait, Member, Options, View, lead_wait};
 use crate::herdr::events::PaneNotFound;
 use crate::herdr::{AgentStatus, Herdr};
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Process};
+use crate::lfs_lock::LockServers;
 use crate::lock::Lock;
+use crate::lock_wait::{LockWaits, Wait};
 use crate::merge_alert::MergeAlerts;
 use crate::notify::{self, Waiting};
 use crate::pane_event::{
@@ -44,6 +46,8 @@ pub mod line {
     pub const BLOCKED: &str = "blocked";
     pub const GONE: &str = "gone";
     pub const STALLED: &str = "stalled";
+    /// After a member's name, or the name of the member a waiting card would start.
+    pub const WAITING_LOCK: &str = "waiting-lock";
     /// After a herd's name, not a member's.
     pub const FAILING: &str = "failing";
     pub const RECOVERED: &str = "recovered";
@@ -60,7 +64,7 @@ pub mod line {
     /// After a lead's name, once its handoff has gone past the restart grace.
     pub const NO_START: &str = "no start after handoff";
     #[cfg(test)]
-    pub const ALL: [&str; 17] = [
+    pub const ALL: [&str; 18] = [
         PAUSED,
         FINISHED,
         FAILED,
@@ -70,6 +74,7 @@ pub mod line {
         BLOCKED,
         GONE,
         STALLED,
+        WAITING_LOCK,
         FAILING,
         RECOVERED,
         RUNNING_LOW,
@@ -136,6 +141,8 @@ pub struct Request<'a> {
     pub paused: &'a dyn Paused,
     /// Where the claimable check sees a feed running.
     pub locks: &'a dyn Locks,
+    /// Where the checks poll the Git LFS locks their herds' cards and members wait on.
+    pub lfs: &'a dyn LockServers,
     /// How long each check's command may run. The shepherd's watch reads it
     /// only when it has a herd to check, and warns rather than fails on it.
     pub check_timeout: fn() -> Result<Duration>,
@@ -273,6 +280,11 @@ pub fn watch(
     let mut seen_live: HashSet<String> = HashSet::new();
     // When each member was last seen working or blocked, which restarts its stall clock.
     let mut busy_at: HashMap<String, SystemTime> = HashMap::new();
+    let lock_poll = |now| LockPoll {
+        herdr,
+        lfs: req.lfs,
+        now,
+    };
     let mut code = 0;
     let mut own_questions_seen = HashSet::new();
     let mut own_no_broker = false;
@@ -460,7 +472,7 @@ pub fn watch(
         )?);
         let mut fired = None;
         if let Some(checks) = checks.as_mut().filter(|c| clock.elapsed() >= c.next) {
-            let mut events = checks.run(ledger, warn)?;
+            let mut events = checks.run(ledger, lock_poll(clock.now()), warn)?;
             if agents_read && statuses_known(&members) {
                 events.extend(checks.saturation(ledger, mailboxes, &members, clock.now())?);
             }
@@ -469,6 +481,7 @@ pub fn watch(
             let after = |_: &str| after;
             let stalled = Stalls {
                 mailboxes,
+                paths: checks.paths,
                 busy_at: &busy_at,
                 now: clock.now(),
                 watching: &lead_watching,
@@ -483,6 +496,7 @@ pub fn watch(
             checks.next = clock.elapsed() + CHECK_EVERY;
             if !events.is_empty() {
                 lines.extend(events.iter().map(|e| e.line.clone()));
+                waiting.extend(events.iter_mut().filter_map(|e| e.waiting.take()));
                 fired = Some(checks.fired.with(&events));
             }
         }
@@ -513,7 +527,7 @@ pub fn watch(
             }
             // Not on a poll already waking it, so its commands don't hold those lines back.
             if lines.is_empty() && clock.elapsed() >= unled.next {
-                events = unled.run(ledger, warn)?;
+                events = unled.run(ledger, lock_poll(clock.now()), warn)?;
                 let paths = unled.paths;
                 let read = RefCell::new(BTreeMap::new());
                 let after = |herd: &str| {
@@ -523,6 +537,7 @@ pub fn watch(
                 };
                 let stalled = Stalls {
                     mailboxes,
+                    paths,
                     busy_at: &busy_at,
                     now: clock.now(),
                     watching: &lead_watching,
@@ -542,6 +557,7 @@ pub fn watch(
                 }
                 unled.next = clock.elapsed() + CHECK_EVERY;
                 lines.extend(events.iter().map(|e| e.line.clone()));
+                waiting.extend(events.iter_mut().filter_map(|e| e.waiting.take()));
             }
             if !events.is_empty() {
                 fired = Some(unled.fired.with(&events));
@@ -643,7 +659,8 @@ pub fn watch(
             if !waiting.is_empty() {
                 let entries = ledger.entries()?;
                 for event in &mut waiting {
-                    event.herd = entries.get(&event.member).and_then(|e| e.herd.clone());
+                    let recorded = entries.get(&event.member).and_then(|e| e.herd.clone());
+                    event.herd = recorded.or(event.herd.take());
                 }
             }
             // A lead relays its workers' questions as its own reports, which label its pane.
@@ -763,6 +780,8 @@ impl Flight<'_> {
 /// What a watch needs to tell which of its members stalled.
 struct Stalls<'a> {
     mailboxes: &'a dyn Mailboxes,
+    /// Where its herds' lock waits are, whose waiting members never stall.
+    paths: &'a Paths,
     busy_at: &'a HashMap<String, SystemTime>,
     now: SystemTime,
     /// Whether a lead's watch runs; costly, so asked only past its threshold.
@@ -794,6 +813,7 @@ impl Stalls<'_> {
             else {
                 continue;
             };
+            let parked = parked.filter(|_| !crate::lock_wait::parked(self.paths, herd, name));
             let parked = stall::stalled(parked, after(herd), member.lead, || (self.watching)(name));
             let prefix = stall_prefix(name);
             let event = parked.map(|p| Event {
@@ -805,6 +825,7 @@ impl Stalls<'_> {
                     p.pending
                 ),
                 covers: None,
+                waiting: None,
             });
             let ended: Vec<String> = (fired.keys.iter())
                 .filter(|k| k.starts_with(&prefix) && event.as_ref().is_none_or(|e| e.key != **k))
@@ -839,7 +860,12 @@ struct Checks<'a> {
 }
 
 impl Checks<'_> {
-    fn run(&mut self, ledger: &dyn Ledger, warn: &mut dyn FnMut(&str)) -> Result<Vec<Event>> {
+    fn run(
+        &mut self,
+        ledger: &dyn Ledger,
+        lock_poll: LockPoll,
+        warn: &mut dyn FnMut(&str),
+    ) -> Result<Vec<Event>> {
         let budget = Budget {
             deadline: Instant::now() + CHECK_EVERY,
             each: self.timeout,
@@ -852,6 +878,7 @@ impl Checks<'_> {
             locks: self.locks,
             procs: self.procs,
             budget: &budget,
+            lock_poll,
         };
         let mailboxes = self.fired.mailboxes.clone();
         let shepherd_said = |key: &str| Fired::shepherd_holds(&*mailboxes, key);
@@ -878,6 +905,12 @@ struct RoundWarned {
     unreadable_pause: Option<String>,
     /// Why the other watch's fired marks were last unreadable.
     unreadable_other: Option<String>,
+    /// Why the herd's lock waits last couldn't be read or written.
+    lock_waits: Option<String>,
+    /// Why the herd's lock server last couldn't be polled.
+    lock_server: Option<String>,
+    /// Why the herd's `lock_wait_timeout` was last unreadable.
+    bad_lock_wait_timeout: Option<String>,
 }
 
 /// One herd's round of a lead's checks, which a lead's watch runs for its
@@ -891,7 +924,20 @@ struct HerdRound<'a> {
     locks: &'a dyn Locks,
     procs: &'a dyn Procs,
     budget: &'a Budget,
+    lock_poll: LockPoll<'a>,
 }
+
+/// What a round needs to poll its herd's Git LFS lock waits (D299).
+#[derive(Clone, Copy)]
+struct LockPoll<'a> {
+    /// Tells a waiting member its lock is free.
+    herdr: &'a dyn Herdr,
+    lfs: &'a dyn LockServers,
+    now: SystemTime,
+}
+
+/// The human's options for a wait on a lock, which only the human may force.
+const LOCK_OPTIONS: &str = "ask the holder to unlock it, wait, or confirm a --force unlock";
 
 impl HerdRound<'_> {
     /// The round's events, fired before or not. A check, the source or the
@@ -918,6 +964,11 @@ impl HerdRound<'_> {
         let Ok((checks, queue)) = loaded else {
             return Ok(vec![]);
         };
+        let locked = self.lock_events(ledger, fired, warned, warn);
+        let problem =
+            (locked.as_ref().err()).map(|e| format!("warning: {herd}'s lock waits: {e:#}"));
+        warn_once(&mut warned.lock_waits, problem, warn);
+        let locked = locked.unwrap_or_default();
         let budget = self.budget;
         let workers = ledger
             .entries()?
@@ -976,6 +1027,7 @@ impl HerdRound<'_> {
                         key,
                         line,
                         covers: None,
+                        waiting: None,
                     }),
                     None => events.push(Event::new(line)),
                 }
@@ -1030,16 +1082,11 @@ impl HerdRound<'_> {
                     }
                     // A running feed may be spawning these before it records them.
                     if !self.locks.feeding()? {
-                        events.extend(names.into_iter().map(|name| {
-                            let line = format!("{name} {}", line::CLAIMABLE);
-                            match self.shared {
-                                true => Event {
-                                    key: claimable_in(&line, herd),
-                                    line,
-                                    covers: None,
-                                },
-                                false => Event::new(line),
-                            }
+                        events.extend(names.into_iter().map(|name| Event {
+                            key: self.claimable_key(&name),
+                            line: format!("{name} {}", line::CLAIMABLE),
+                            covers: None,
+                            waiting: None,
                         }));
                     }
                 }
@@ -1051,6 +1098,7 @@ impl HerdRound<'_> {
             key: format!("{herd} {} {what}", line::FAILING),
             line: format!("{herd} {}  {what} {why}", line::FAILING),
             covers: None,
+            waiting: None,
         });
         let recovered = passing
             .into_iter()
@@ -1062,13 +1110,106 @@ impl HerdRound<'_> {
                 key: format!("{herd} {} {what}", line::RECOVERED),
                 line: format!("{herd} {}  {what}", line::RECOVERED),
                 covers: None,
+                waiting: None,
             });
         Ok(failed
             .chain(recovered)
             .chain(low)
             .chain(out)
+            .chain(locked)
             .chain(events)
             .collect())
+    }
+
+    /// Each of the herd's lock waits' `waiting-lock` event, and its question
+    /// once past the herd's `lock_wait_timeout`. A wait whose path is free
+    /// resumes first: a card's is cleared, so it is claimable again and
+    /// said so again, and a member is told to lock again. A member's wait
+    /// whose member isn't running, or a card's whose member is, is dropped.
+    fn lock_events(
+        &self,
+        ledger: &dyn Ledger,
+        fired: &mut Fired,
+        warned: &mut RoundWarned,
+        warn: &mut dyn FnMut(&str),
+    ) -> Result<Vec<Event>> {
+        let herd = self.herd;
+        let waits = LockWaits::of(self.paths, herd);
+        let recorded = waits.all()?;
+        if recorded.is_empty() {
+            return Ok(vec![]);
+        }
+        let entries = ledger.entries()?;
+        let running = |name: &str| entries.get(name).is_some_and(|e| !e.retired);
+        for gone in recorded
+            .iter()
+            .filter(|w| w.retry.is_some() != running(&w.name))
+        {
+            waits.clear(&gone.name)?;
+        }
+        let polled = herd::repo(self.paths, herd).and_then(|repo| {
+            let server = self.lock_poll.lfs.at(&repo);
+            crate::lock_wait::poll(&waits, &*server, self.lock_poll.now)
+        });
+        let problem = polled
+            .as_ref()
+            .err()
+            .map(|e| format!("warning: {herd}'s lock server: {e:#}"));
+        warn_once(&mut warned.lock_server, problem, warn);
+        for wait in polled.unwrap_or_default() {
+            self.resume(&waits, &wait, fired, warn)?;
+        }
+        let (timeout, problem) = herd::lock_wait_timeout(self.paths, herd);
+        warn_once(&mut warned.bad_lock_wait_timeout, problem, warn);
+        let mut events = vec![];
+        for wait in waits.all()? {
+            events.push(waiting_lock(herd, &wait));
+            if wait.waited(self.lock_poll.now) >= timeout {
+                events.push(lock_question(herd, &wait, timeout));
+            }
+        }
+        Ok(events)
+    }
+
+    /// Ends `wait`, whose path is free: a card's at once, a member's once
+    /// it is told to lock again. A member that can't be told now is told
+    /// on a later poll.
+    fn resume(
+        &self,
+        waits: &LockWaits,
+        wait: &Wait,
+        fired: &mut Fired,
+        warn: &mut dyn FnMut(&str),
+    ) -> Result<()> {
+        let Some(entry) = &wait.retry else {
+            waits.clear(&wait.name)?;
+            fired.end(&self.claimable_key(&wait.name));
+            return Ok(());
+        };
+        let text = format!(
+            "The lock on {} is free now: run `loopherd lock {entry}` again, then carry on.",
+            wait.path
+        );
+        let herdr = self.lock_poll.herdr;
+        match crate::tell::tell(herdr, &wait.name, &text, crate::tell::WORKING_TIMEOUT) {
+            Ok(_) => waits.clear(&wait.name),
+            Err(e) => {
+                warn(&format!(
+                    "warning: tell {} its lock is free: {e:#}",
+                    wait.name
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    /// The key of `name`'s `claimable` event in this round's fired file.
+    fn claimable_key(&self, name: &str) -> String {
+        let line = format!("{name} {}", line::CLAIMABLE);
+        match self.shared {
+            true => claimable_in(&line, self.herd),
+            false => line,
+        }
     }
 
     /// The `running low` event while claimable is at or below `low_at` with
@@ -1135,11 +1276,13 @@ fn saturation_event(fired: &Fired, herd: &str, wait: LeadWait) -> Vec<Event> {
             key: key.clone(),
             line: format!("{key}  {}", wait.text()),
             covers: None,
+            waiting: None,
         }],
         (false, true) => vec![Event {
             key: format!("{key}{ENDED}"),
             line: format!("{herd} lead no longer saturated"),
             covers: None,
+            waiting: None,
         }],
         _ => vec![],
     }
@@ -1249,7 +1392,12 @@ impl Unled<'_> {
     /// their watch lock free on this round and the last; none fired before,
     /// nor by a lead of its herd. Any herd with a lead or worker open ends
     /// its `out of work` streak, in scope or not.
-    fn run(&mut self, ledger: &dyn Ledger, warn: &mut dyn FnMut(&str)) -> Result<Vec<Event>> {
+    fn run(
+        &mut self,
+        ledger: &dyn Ledger,
+        lock_poll: LockPoll,
+        warn: &mut dyn FnMut(&str),
+    ) -> Result<Vec<Event>> {
         let names = self.paths.definitions.names();
         let problem = (names.as_ref().err()).map(|e| format!("warning: list herd files: {e:#}"));
         warn_once(&mut self.unlisted, problem, warn);
@@ -1334,6 +1482,7 @@ impl Unled<'_> {
                 locks: self.locks,
                 procs: self.procs,
                 budget: &budget,
+                lock_poll,
             };
             let warned = self.rounds.entry(herd.clone()).or_default();
             // Its retired leads' keys are handed over already.
@@ -1419,6 +1568,7 @@ impl Unled<'_> {
                     key: failing,
                     line: format!("{herd} {}  {what} {why}", line::FAILING),
                     covers: None,
+                    waiting: None,
                 }),
                 Some(Err(Unchecked::OutOfTime)) | None => {}
                 Some(Ok(merged)) => {
@@ -1427,6 +1577,7 @@ impl Unled<'_> {
                             key: format!("{herd} {} {since}", line::RECOVERED),
                             line: format!("{herd} {}  {what}", line::RECOVERED),
                             covers: None,
+                            waiting: None,
                         });
                     }
                     if merged {
@@ -1434,6 +1585,7 @@ impl Unled<'_> {
                             key: since,
                             line: what,
                             covers: None,
+                            waiting: None,
                         });
                     }
                 }
@@ -1479,7 +1631,15 @@ fn no_broker(
             notify::broker_running(mailboxes, &lead.name)?;
         } else if !down.insert(key.clone()) && !fired.keys.contains(&key) {
             let covers = None;
-            events.push((lead.name, Event { key, line, covers }));
+            events.push((
+                lead.name,
+                Event {
+                    key,
+                    line,
+                    covers,
+                    waiting: None,
+                },
+            ));
         }
     }
     down.retain(|k| seen.contains(k));
@@ -1493,6 +1653,8 @@ struct Event {
     line: String,
     /// Another key saved with this one, whose own line this one stands in for.
     covers: Option<String>,
+    /// What it tells the human through `[notify]`, beside its line.
+    waiting: Option<Waiting>,
 }
 
 impl Event {
@@ -1502,7 +1664,52 @@ impl Event {
             key: line.clone(),
             line,
             covers: None,
+            waiting: None,
         }
+    }
+}
+
+/// `wait`'s line, said once per wait, and its `lock_wait` notification.
+fn waiting_lock(herd: &str, wait: &Wait) -> Event {
+    let (name, kind) = (&wait.name, line::WAITING_LOCK);
+    let text = format!(
+        "{kind} {} held by {} since {}",
+        wait.path, wait.holder, wait.since
+    );
+    Event {
+        key: format!("{name} {kind} {} since {}", wait.path, wait.started),
+        line: format!("{name} {text}  {LOCK_OPTIONS}"),
+        covers: None,
+        waiting: Some(Waiting {
+            herd: Some(herd.to_string()),
+            member: name.clone(),
+            kind: notify::Kind::LockWait,
+            text,
+            at: Some(wait.started.clone()),
+        }),
+    }
+}
+
+/// The question a wait past `timeout` puts to the human, asked once per wait.
+fn lock_question(herd: &str, wait: &Wait, timeout: Duration) -> Event {
+    let hours = timeout.as_secs() / 3600;
+    let text = format!(
+        "waited {hours}h on a lock: {}. Ask the holder to unlock it, keep waiting, or confirm a \
+         --force unlock?",
+        wait.held()
+    );
+    let name = &wait.name;
+    Event {
+        key: format!("{name} lock question since {}", wait.started),
+        line: format!("{name} question  {text}"),
+        covers: None,
+        waiting: Some(Waiting {
+            herd: Some(herd.to_string()),
+            member: name.clone(),
+            kind: notify::Kind::Question,
+            text,
+            at: Some(format!("lock {}", wait.started)),
+        }),
     }
 }
 
@@ -1771,6 +1978,7 @@ impl Fired {
             key,
             line,
             covers: None,
+            waiting: None,
         })
     }
 
@@ -1824,6 +2032,7 @@ impl Fired {
             key,
             line,
             covers: None,
+            waiting: None,
         })
     }
 
@@ -2457,6 +2666,9 @@ mod tests {
     use crate::github::fake::FakeMerges;
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{FileLedger, MemLedger};
+    use crate::lfs_lock::LockServer as _;
+    use crate::lfs_lock::fake::FakeLfs;
+    use crate::lock_wait::LockWaits;
     use crate::report::FileMailboxes;
     use crate::report::{Background, Entry, Kind, Reporter, Tally, Unknown, report};
 
@@ -2555,6 +2767,7 @@ mod tests {
     }
 
     const EVERY: Request = Request {
+        lfs: &crate::lfs_lock::GitLfs,
         caller: None,
         as_lead: None,
         procs: &crate::process::ProcFs,
@@ -3374,6 +3587,7 @@ mod tests {
     }
 
     const ONCE: Request = Request {
+        lfs: &crate::lfs_lock::GitLfs,
         caller: None,
         as_lead: None,
         procs: &crate::process::ProcFs,
@@ -9562,6 +9776,7 @@ mod tests {
         let stalls_at = |at: &str| {
             Stalls {
                 mailboxes: &mailboxes,
+                paths: &world.paths,
                 busy_at: &HashMap::new(),
                 now: humantime::parse_rfc3339(at).unwrap(),
                 watching: &watching,
@@ -9658,5 +9873,209 @@ mod tests {
             world.lead_once_at("2026-11-01T10:15:00Z").unwrap(),
             ["lh-1 stalled  paused 75m: 1 shell"]
         );
+    }
+
+    /// The line a wait on `a.psd`, held by `them` on the fake server, prints.
+    const WAITING_LOCK: &str = "waiting-lock a.psd held by them since 2026-12-17T10:00:01Z  \
+                                ask the holder to unlock it, wait, or confirm a --force unlock";
+
+    impl Checked {
+        /// Records `name` waiting since 09:00 on `a.psd`, which `them` locks
+        /// on a fresh server: a card when `retry` is `None`.
+        fn waiting_on_a_lock(&self, name: &str, retry: Option<&str>) -> FakeLfs {
+            let server = FakeLfs::new("o");
+            server.as_user("them").lock("a.psd").unwrap();
+            let refusal = crate::lfs_lock::Refusal {
+                path: "a.psd".into(),
+                holder: "them".into(),
+                since: "2026-12-17T10:00:01Z".into(),
+                kept: vec![],
+            };
+            let started = humantime::parse_rfc3339("2026-11-01T09:00:00Z").unwrap();
+            LockWaits::of(&self.paths, "cards")
+                .wait(name, retry, &refusal, started)
+                .unwrap();
+            server
+        }
+
+        /// One poll of a fresh lead's watch at `at` as git user `me` on
+        /// `server`, its waiting events sent through `notifier`.
+        fn lead_with_locks_at(
+            &self,
+            server: &FakeLfs,
+            notifier: &Notifier,
+            at: &str,
+        ) -> Option<Vec<String>> {
+            let me = server.as_user("me");
+            let req = Request {
+                lfs: &me,
+                ..self.request("w9:p0")
+            };
+            let woke = watch(
+                &self.herdr,
+                &self.ledger,
+                &FileMailboxes::at(&self.reports()),
+                &WatchLocks::in_dir(&self.reports()),
+                &req,
+                &mut steps_from(at, |_| {}),
+                &mut |_| {},
+            )
+            .unwrap()?;
+            notifier.send(&woke.waiting);
+            Some(printed(woke))
+        }
+
+        fn lock_waits(&self) -> Vec<String> {
+            let waits = LockWaits::of(&self.paths, "cards").all().unwrap();
+            waits.into_iter().map(|w| w.name).collect()
+        }
+    }
+
+    fn lock_notifier(world: &Checked) -> Notifier {
+        fs::create_dir_all(world.reports()).unwrap();
+        Notifier::with_command(&world.reports(), "['n', '{member}', '{kind}', '{text}']")
+    }
+
+    #[test]
+    fn a_card_waiting_on_another_users_lock_is_said_and_sent_once_then_claimable_once_it_frees() {
+        let world = Checked::new();
+        world.touch("tasks", "2\n");
+        let server = world.waiting_on_a_lock("lh-2", None);
+        let notifier = lock_notifier(&world);
+
+        let first = world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:00:00Z");
+        let held = world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:01:00Z");
+        server.as_user("them").unlock("L1").unwrap();
+        let freed = world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:02:00Z");
+
+        assert_eq!(first, Some(vec![format!("lh-2 {WAITING_LOCK}")]));
+        assert_eq!(held, None);
+        assert_eq!(freed, Some(vec!["lh-2 claimable".to_string()]));
+        assert_eq!(
+            notifier.sent(),
+            [[
+                "n",
+                "lh-2",
+                "lock_wait",
+                "waiting-lock a.psd held by them since 2026-12-17T10:00:01Z"
+            ]]
+        );
+        assert_eq!(world.lock_waits(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_card_said_claimable_before_its_lock_wait_is_claimable_again_once_it_frees() {
+        let world = Checked::new();
+        world.touch("tasks", "2\n");
+        let notifier = lock_notifier(&world);
+        let idle = FakeLfs::new("o");
+        let said = world.lead_with_locks_at(&idle, &notifier, "2026-11-01T08:59:00Z");
+        let server = world.waiting_on_a_lock("lh-2", None);
+        world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:00:00Z");
+        server.as_user("them").unlock("L1").unwrap();
+
+        let freed = world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:02:00Z");
+
+        assert_eq!(said, Some(vec!["lh-2 claimable".to_string()]));
+        assert_eq!(freed, Some(vec!["lh-2 claimable".to_string()]));
+    }
+
+    #[test]
+    fn an_unled_herds_card_said_claimable_before_its_lock_wait_wakes_the_shepherd_once_it_frees() {
+        let world = Checked::unled();
+        world.touch("tasks", "2\n");
+        let shepherd_with = |server: &FakeLfs, at: &str| {
+            let me = server.as_user("me");
+            let req = Request {
+                lfs: &me,
+                ..world.shepherd_request()
+            };
+            let dir = world.config.path().join("reports");
+            let mut clock = steps_from(at, |_| {});
+            run(&world.herdr, &world.ledger, &dir, &req, &mut clock)
+        };
+        let said = shepherd_with(&FakeLfs::new("o"), "2026-11-01T08:59:00Z");
+        let server = world.waiting_on_a_lock("lh-2", None);
+        shepherd_with(&server, "2026-11-01T09:00:00Z");
+        server.as_user("them").unlock("L1").unwrap();
+
+        let freed = shepherd_with(&server, "2026-11-01T09:02:00Z");
+
+        assert_eq!(said, Some(vec!["lh-2 claimable".to_string()]));
+        assert_eq!(freed, Some(vec!["lh-2 claimable".to_string()]));
+    }
+
+    #[test]
+    fn a_member_waiting_on_a_lock_is_told_to_retry_once_it_frees() {
+        let world = Checked::new();
+        let server = world.waiting_on_a_lock("lh-1", Some("*.psd"));
+        let notifier = lock_notifier(&world);
+        world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:00:00Z");
+        server.as_user("them").unlock("L1").unwrap();
+
+        world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:01:00Z");
+
+        assert_eq!(
+            world.herdr.prompts(),
+            [(
+                "lh-1".to_string(),
+                "The lock on a.psd is free now: run `loopherd lock *.psd` again, then carry on."
+                    .to_string()
+            )]
+        );
+        assert_eq!(world.lock_waits(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_member_waiting_on_a_lock_never_stalls() {
+        let world = parked();
+        let server = world.waiting_on_a_lock("lh-1", Some("a.psd"));
+        let notifier = lock_notifier(&world);
+        world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:00:00Z");
+
+        let later = world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:45:00Z");
+
+        assert_eq!(later, None);
+    }
+
+    #[test]
+    fn a_wait_past_its_herds_lock_wait_timeout_is_asked_once_as_a_question() {
+        let world = Checked::new();
+        world.edit_herd(|h| format!("lock_wait_timeout = 2\n{h}"));
+        world.touch("tasks", "2\n");
+        let server = world.waiting_on_a_lock("lh-2", None);
+        let notifier = lock_notifier(&world);
+        world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:00:00Z");
+
+        let early = world.lead_with_locks_at(&server, &notifier, "2026-11-01T10:59:00Z");
+        let past = world.lead_with_locks_at(&server, &notifier, "2026-11-01T11:00:00Z");
+        let again = world.lead_with_locks_at(&server, &notifier, "2026-11-01T12:00:00Z");
+
+        let question = "waited 2h on a lock: a.psd is held by them since \
+                        2026-12-17T10:00:01Z. Ask the holder to unlock it, keep waiting, or \
+                        confirm a --force unlock?";
+        assert_eq!(early, None);
+        assert_eq!(past, Some(vec![format!("lh-2 question  {question}")]));
+        assert_eq!(again, None);
+        let sent = notifier.sent();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1][..3], ["n", "lh-2", "question"]);
+    }
+
+    #[test]
+    fn an_unreadable_lock_wait_store_warns_once_and_the_watch_goes_on() {
+        let world = Checked::new();
+        let store = world.config.path().join("lock-waits");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("cards.json"), "not json").unwrap();
+        let notifier = lock_notifier(&world);
+        let gh = FakeMerges::new(world.repo.path(), vec![]);
+
+        let warned = world.lead_warned_at(&notifier, &gh, "2026-11-01T09:00:00Z");
+
+        let lock_warnings: Vec<&String> = (warned.iter())
+            .filter(|w| w.starts_with("warning: cards's lock waits: "))
+            .collect();
+        assert_eq!(lock_warnings.len(), 1, "{warned:?}");
     }
 }

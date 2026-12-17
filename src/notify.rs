@@ -30,6 +30,9 @@ pub enum Kind {
     /// A lead with no broker running, so its loopherd commands fail.
     #[serde(rename = "no_broker")]
     NoBroker,
+    /// A card or member waiting on a Git LFS lock held elsewhere (D299).
+    #[serde(rename = "lock_wait")]
+    LockWait,
 }
 
 impl Kind {
@@ -40,6 +43,7 @@ impl Kind {
             Kind::MergeAlert => "merge_alert",
             Kind::SelfRestart => "self_restart",
             Kind::NoBroker => "no_broker",
+            Kind::LockWait => "lock_wait",
         }
     }
 }
@@ -147,6 +151,7 @@ fn check(table: Table) -> Result<Option<Config>> {
             Kind::MergeAlert,
             Kind::SelfRestart,
             Kind::NoBroker,
+            Kind::LockWait,
         ]),
         herdr: table.herdr.unwrap_or(true),
         command,
@@ -200,7 +205,7 @@ pub fn send(
             Kind::Blocked if event.text.is_empty() => Kind::Blocked.as_str().to_string(),
             Kind::Blocked => format!("blocked: {}", summary(&event.text)),
             Kind::NoBroker => "no broker".to_string(),
-            Kind::MergeAlert | Kind::SelfRestart => event.text.clone(),
+            Kind::MergeAlert | Kind::SelfRestart | Kind::LockWait => event.text.clone(),
         };
         let marked = match &event.at {
             Some(at) => first_to_notify(mailboxes, &event.member, event.kind, at),
@@ -1237,6 +1242,35 @@ mod tests {
         );
         let narrowed = enabled("kinds = ['question']\n");
         assert!(!narrowed.sends(Kind::SelfRestart));
+    }
+
+    #[test]
+    fn a_lock_wait_is_sent_by_default_once_per_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = enabled("command = ['n', '{kind}', '{member}', '{text}']\n");
+        let wait = || Waiting {
+            herd: Some("art".into()),
+            member: "zpr-1".into(),
+            kind: Kind::LockWait,
+            text: "waiting-lock a.psd held by them since 2026-12-17T10:00:01Z".into(),
+            at: Some("2026-12-17T10:00:05Z".into()),
+        };
+
+        let first = sent(&config, dir.path(), &[wait()]);
+        let again = sent(&config, dir.path(), &[wait()]);
+
+        assert_eq!(
+            first[1].args,
+            args(&[
+                "n",
+                "lock_wait",
+                "zpr-1",
+                "waiting-lock a.psd held by them since 2026-12-17T10:00:01Z"
+            ])
+        );
+        assert_eq!(again, []);
+        let toml: Table = toml::from_str("kinds = ['lock_wait']").unwrap();
+        assert_eq!(toml.kinds, Some(vec![Kind::LockWait]));
     }
 
     #[test]
