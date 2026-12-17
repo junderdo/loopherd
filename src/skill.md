@@ -332,14 +332,11 @@ What differs from the shepherd:
   decision that isn't yours goes out as `loopherd report --kind question
   "<the exact question>"`, then end your turn; the shepherd's watch sees it
   and relays it. Don't wait in a loop for an answer.
-- **Subagent models.** Pick by how much judgment the answer needs, not by
-  how long the task runs: **Haiku** for a fully specified errand with an
-  exact command list and a mechanical outcome; **Sonnet** for rechecking
-  known findings against a small diff, or a summary; your **own model**
-  for triage, design and other judgment. A first-round review runs the
-  reviewer as defined (D46). Brief a cheaper one with the commands, the success signal and
-  what makes a result invalid, then spot-check its verdict against the
-  raw output before you act on it.
+- **Subagent models.** By judgment, not duration: **Haiku** for
+  exact-command errands, **Sonnet** to recheck findings on a small diff,
+  your **own model** for triage. A first-round review runs the reviewer
+  as defined (D46). Spot-check a cheaper model's verdict against the raw
+  output.
 - **On `<worker> stalled`.** A paused worker has sat idle past
   `stalled_after`. Read its pane with `loopherd read <worker>`; if the
   shell or task it waits on is hung, `loopherd tell` it to stop that and
