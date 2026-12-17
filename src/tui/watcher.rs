@@ -1,5 +1,5 @@
-//! Keeps the herd view subscribed to herdr's events: one lifecycle connection,
-//! and one status connection covering the panes the view shows.
+//! Keeps a subscription to herdr's events for the herd view and for `serve`: one lifecycle connection,
+//! and one status connection covering the panes shown.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};

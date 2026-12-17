@@ -65,12 +65,56 @@ write IDs. Clients act on the desktop through `request` events (below).
 - Every other request carries `Authorization: Bearer <token>`. That includes
   the WebSocket upgrade, so tokens never appear in URLs.
 - Revoking a device (`loopherd authority revoke <device>`) invalidates its
-  token at once. Each open socket rechecks its token every 100 ms, so the
-  device's sockets close with close code `4401` within that. A socket that
+  token at once. Each open socket rechecks its token every 100 ms, and
+  before each `request` write, so the device's sockets close with close
+  code `4401` within that, and its next request is refused. A socket that
   can't check its token, because the devices file can't be read, closes
   with `1011`.
-- Device names are unique per authority. Pairing with a name already in use
+- Device names are unique among paired devices. Pairing with a name in use
   is refused with `device_exists`; revoke the old device first.
+
+## People and roles
+
+Every device belongs to a **person** (D278, D317), kept in `devices.json`
+beside the devices:
+
+```json
+{
+  "people": [
+    {"id": "p-3f9c0a1e7b2d4c58", "name": "dana", "role": "owner", "github": "dana-gh"},
+    {"id": "p-81d0e6b4a2c97f13", "name": "alice", "role": "operator", "removed_at": "2026-12-17T20:00:00Z"}
+  ],
+  "devices": [
+    {"name": "laptop", "token_sha256": "…", "paired_at": "2026-12-17T19:00:00Z", "person": "p-3f9c0a1e7b2d4c58"},
+    {"name": "phone", "token_sha256": "…", "paired_at": "2026-12-17T19:10:00Z", "person": "p-81d0e6b4a2c97f13", "revoked_at": "2026-12-17T20:00:00Z"}
+  ]
+}
+```
+
+- A person's `id` is stable and is the identity; `name` follows the
+  device-name rules and is unique; `github` is an optional linked login,
+  never the identity; `removed_at` marks a removed person, who still names
+  history. A device's `person` is that ID; `revoked_at` marks a revoked
+  device, whose token is refused. Times are RFC 3339, UTC, to the second.
+- `loopherd authority pair --person <name>` pairs the next device to that
+  person, made an operator when no one has the name; its ID waits in
+  `pairing.json` as `person`. Without `--person` the device goes to the
+  owner person, the first owner not removed.
+- An authority always has an owner. `serve`'s start makes one named from
+  `$USER` when there is none, and moves each device without a `person` to
+  them.
+- `loopherd authority people` lists people; `people set <name> --role
+  owner|operator --github <login>` changes one. `remove-person <name>`
+  revokes every device of theirs, spends a pending code issued for them,
+  and marks them removed; a later `pair --person` brings them back. The last owner
+  can't be made an operator or removed, and a herd's `keeper` can't be
+  removed.
+- **Roles.** An `owner` may do everything; an `operator` may send the
+  requests D277 names: `tell`, `feed`, `pause`, `resume` and `mark_read`.
+  Every other verb is an owner's. A write whose body is
+  `{"kind": "request", "verb": …}` is checked against the sending device's
+  person's role before it is appended; one the role doesn't allow is
+  refused with `forbidden` and never reaches the log, so nothing runs it.
 
 ## Events
 
@@ -86,20 +130,92 @@ An event is one JSON object:
 - `write_id` comes from the client that wrote the event, or from the
   authority for events it wrote itself (below).
 - `body` is the change itself, any JSON value. The log orders and stores
-  bodies without reading them. The stores that write them (ledger, mailboxes,
-  handoffs, paused, locks, shepherd record, herd definitions) will use
-  objects with a `kind` (D277): `ledger.member_set`, `ledger.member_removed`,
-  `mailbox.appended`, `marks.set`, `marks.removed`, `paused.set`,
-  `paused.cleared`, `herd.defined`, `herd.removed`, `gates.recorded`,
-  `handoff.written`, `handoff.set_aside` and `pane.state`, whose fields and
-  fold the serve-state card of D277's stack specifies here; and `request`
-  and `request.done`, specified by its last card. Locks and the shepherd
-  record are not served.
+  bodies without reading them. A served herd's bodies are objects with a
+  `kind`, listed under [Herd state](#herd-state) below; `request` and
+  `request.done` are specified by the last card of D277's stack.
 - A herd's log exists from its first event. A served herd's first events
   hold the state the server adopted from its files, with authority write
   IDs (below).
 - An authority keeps a herd's history whole until it compacts the log
   (below).
+
+### Herd state
+
+`loopherd authority serve` keeps each herd's log in step with the
+desktop's files (D277, D318). Every second, and at once when herdr pushes
+an event, it reads each herd's stores, diffs them against the log's
+snapshot, and appends one event per difference. It serves every defined
+herd, and every herd that has a log. `src/herd_state.rs` is this section
+in code: the fold, the reading and the diff.
+
+**The fold.** A herd's state is one JSON object keyed by sub-store. A
+herd's first event turns its state from `null` into this object with every
+key present, then applies; a `kind` the fold doesn't know changes nothing.
+
+```json
+{
+  "herd": {"definition": "<herd TOML>", "prompts": {"<prompt_file>": "<text>"}},
+  "ledger": {"<member>": {"name": "<member>", "pane_id": "w1:p2", "…": "…"}},
+  "mailboxes": {"<member>": [{"at": "…", "kind": "done", "text": "…"}]},
+  "marks": {"<member>": {"<mark>": "<text>"}},
+  "paused": {"since": "2026-12-17T10:00:00Z", "reason": "…"},
+  "gates": [{"member": "…", "head": "…", "outcome": "pass", "…": "…"}],
+  "handoffs": {"<member>": {"written_at": "2026-12-17T10:00:00.000000000Z"}},
+  "panes": {"<member>": "working"}
+}
+```
+
+`herd` and `paused` are `null` when there is none. `ledger` holds the
+herd's members, each a ledger record as `ledger.json` stores it, retired
+ones included. The other per-member keys hold only members in `ledger`,
+and only those with something to hold.
+
+**Events.** Every body names its `kind`; `member` is a ledger name.
+
+| `kind` | Other fields | Folds as |
+|---|---|---|
+| `herd.defined` | `definition`, the herd file's text; `prompts`, each prompt file its lead and templates name, keyed by its `prompt_file` as written, holding its text | `herd` becomes `{definition, prompts}` |
+| `herd.removed` | | `herd` becomes `null` |
+| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record` |
+| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `marks`, `handoffs` and `panes` |
+| `mailbox.appended` | `member`, `index`, `entry`, one mailbox line | `mailboxes[member]` is cut to `index` entries, then `entry` is added |
+| `marks.set` | `member`, `mark`, `text` | `marks[member][mark]` becomes `text` |
+| `marks.removed` | `member`, `mark` | `mark` leaves `marks[member]`, and `member` leaves `marks` with its last |
+| `paused.set` | `since`, `reason`, each a string or `null` | `paused` becomes `{since, reason}` |
+| `paused.cleared` | | `paused` becomes `null` |
+| `gates.recorded` | `index`, `run`, one gate run | `gates` is cut to `index` runs, then `run` is added |
+| `gates.trimmed` | `count` | the first `count` runs leave `gates` |
+| `handoff.written` | `member`, `written_at` | `handoffs[member]` becomes `{written_at}` |
+| `handoff.set_aside` | `member` | `member` leaves `handoffs` |
+| `pane.state` | `member`, `state`: `working`, `idle`, `blocked` or `gone` | `panes[member]` becomes `state` |
+
+- **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
+  events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each
+  pass numbers its events on from the last `seq` its snapshot held, so an ID
+  is never used twice. A restart diffs against the log's snapshot, so it
+  adopts nothing twice, appends nothing when nothing changed, and brings any
+  change made while `serve` was down.
+- **Mailboxes** only grow. A rewritten one is sent from its first changed
+  entry, at that `index`; one that only shrank has no event and stays as
+  folded.
+- **Gate runs** grow at the end and lose their oldest when the gate file
+  rotates. `gates.trimmed` drops the fewest leading runs that leave the
+  folded list a start of the stored one, then `gates.recorded` sends only
+  the runs after it, so a rotation never sends a kept run again.
+- **Marks** are a member's `<member>.<kind>` files beside the mailboxes,
+  without their `.lock` and `.new` files. Store-wide marks, the read and
+  watch cursors among them, are this host's and not served.
+- **Handoffs** carry only that one exists and when it was written. No path
+  or content leaves the desktop.
+- **Pane states** come from the desktop herdr. `serve` subscribes to its
+  pane lifecycle events and to agent status for every unretired member's
+  pane that herdr's latest answer has, since herdr refuses a whole
+  subscription naming a closed pane. It asks herdr for the panes only when
+  an event arrives. `gone` means
+  herdr has no agent in the member's pane; `idle` covers herdr's idle, done
+  and unknown. A retired member's last state stays.
+- **Never served**: locks (the host's) and the shepherd record (each
+  device's shepherd keeps its own).
 
 ### Cursors
 
@@ -233,7 +349,7 @@ Clients act on `code` and these fields, never on `message`.
 
 | `code` | HTTP | On the socket | When |
 |---|---|---|---|
-| `unauthorized` | 401 | close `4401` | Token missing, unknown or revoked |
+| `unauthorized` | 401 | close `4401` | Token missing, unknown or revoked; a revoked device's next write closes its socket at once |
 | `bad_pairing_code` | 403 | | Pairing code wrong, used or expired |
 | `bad_device_name` | 400 | | Pairing with a device name outside the rules |
 | `device_exists` | 409 | | Pairing with a device name already in use |
@@ -248,6 +364,7 @@ Clients act on `code` and these fields, never on `message`.
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
+| `forbidden` | | frame, socket stays open | A `request` whose verb the device's person's role doesn't allow |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |
 
 A failed certificate pin is the client's own refusal: it drops the

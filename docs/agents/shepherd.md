@@ -1,8 +1,8 @@
 # Shepherd runbook: loopherd-cards
 
-Read `loopherd --skill --section shepherd` first: it is the shepherd's
-guide for any herd (D19), and `loopherd --skill` alone prints only the
-router. This file adds only what's specific to this repo's herd,
+Read `loopherd --skill --section shepherd` first (a lead reads
+`--section lead`): they are the shepherd's and lead's guides for any herd
+(D19). This file adds only what's specific to this repo's herd,
 `loopherd-cards`, whose members work Trello cards per
 [issue-tracker.md](issue-tracker.md). Setting up a herd in another repo
 after `loopherd init` is "Setting up a project" in `loopherd --skill

@@ -45,8 +45,8 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const SHELL_POLL: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
-const START_PROMPT: &str = "You're the loopherd shepherd. Run `loopherd --skill` and follow its \
-     Shepherd section: feed the herds, watch them, verify members' work, and clean up after merges.";
+const START_PROMPT: &str = "You're the loopherd shepherd. Run `loopherd --skill --section shepherd` \
+     and follow that Shepherd section: feed the herds, watch them, verify members' work, and clean up after merges.";
 
 /// Focuses the live shepherd, or starts one beside the view's pane as
 /// `layout` places it; `None` is a view with no pane of its own. A failed
@@ -268,7 +268,7 @@ fn start_in(
                 "`continue as the loopherd shepherd from {}`",
                 resume.read.display()
             ),
-            None => "to run `loopherd --skill`".to_string(),
+            None => "to run `loopherd --skill --section shepherd`".to_string(),
         };
         return Ok(Some(format!(
             "{e:#}; if it didn't take its prompt, tell it {tell}"
@@ -276,7 +276,7 @@ fn start_in(
     };
     let Some(resume) = resume else {
         return Ok(Some(format!(
-            "{unprompted}, so it got no prompt; tell it to run `loopherd --skill`"
+            "{unprompted}, so it got no prompt; tell it to run `loopherd --skill --section shepherd`"
         )));
     };
     let (handoff, read) = (resume.handoff.clone(), resume.read.clone());
@@ -526,7 +526,10 @@ mod tests {
         );
         assert!(started.args.is_empty(), "{:?}", started.args);
         let [(_, prompt)] = herdr.prompts().try_into().unwrap();
-        assert!(prompt.contains("`loopherd --skill`"), "{prompt}");
+        assert!(
+            prompt.contains("`loopherd --skill --section shepherd`"),
+            "{prompt}"
+        );
         assert!(prompt.contains("Shepherd section"), "{prompt}");
         assert_eq!(herdr.focused(), vec![pane.clone()]);
 
@@ -924,7 +927,10 @@ mod tests {
         };
         assert_eq!(pane, split.pane);
         assert!(why.contains("isn't confirmed submitted"), "{why}");
-        assert!(why.contains("tell it to run `loopherd --skill`"), "{why}");
+        assert!(
+            why.contains("tell it to run `loopherd --skill --section shepherd`"),
+            "{why}"
+        );
         assert!(herdr.submits().is_empty());
     }
 
@@ -1042,7 +1048,10 @@ mod tests {
         };
         assert_eq!(pane, split.pane);
         assert!(why.contains("prompt refused"), "{why}");
-        assert!(why.contains("`loopherd --skill`"), "{why}");
+        assert!(
+            why.contains("`loopherd --skill --section shepherd`"),
+            "{why}"
+        );
         assert!(herdr.has_pane(&split.pane));
     }
 

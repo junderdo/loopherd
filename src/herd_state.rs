@@ -1,0 +1,325 @@
+//! A served herd's state, one JSON object keyed by sub-store, and the events
+//! that change it: the fold `serve` builds each herd's log with, and what it
+//! diffs the desktop's files against (D277, `docs/protocol.md` "Events").
+
+use std::path::Path;
+use std::time::SystemTime;
+
+use anyhow::Result;
+use serde_json::{Map, Value, json};
+
+use crate::authority::{Authority, Herds};
+use crate::herd_log::Event;
+
+/// The state of a herd that holds nothing yet.
+pub fn empty() -> Value {
+    json!({
+        "herd": null,
+        "ledger": {},
+        "mailboxes": {},
+        "marks": {},
+        "paused": null,
+        "gates": [],
+        "handoffs": {},
+        "panes": {},
+    })
+}
+
+/// Folds one event into a herd's state. A kind it doesn't know changes nothing.
+pub fn fold(state: &mut Value, event: &Event) {
+    if !state.is_object() {
+        *state = empty();
+    }
+    let body = &event.body;
+    let member = body["member"].as_str().unwrap_or_default();
+    match body["kind"].as_str().unwrap_or_default() {
+        "herd.defined" => {
+            state["herd"] = json!({"definition": body["definition"], "prompts": body["prompts"]})
+        }
+        "herd.removed" => state["herd"] = Value::Null,
+        "ledger.member_set" => state["ledger"][member] = body["record"].clone(),
+        "ledger.member_removed" => {
+            for store in ["ledger", "mailboxes", "marks", "handoffs", "panes"] {
+                remove(&mut state[store], member);
+            }
+        }
+        "mailbox.appended" => put_at(
+            &mut state["mailboxes"][member],
+            &body["index"],
+            &body["entry"],
+        ),
+        "marks.set" => state["marks"][member][mark_of(body)] = body["text"].clone(),
+        "marks.removed" => {
+            remove(&mut state["marks"][member], mark_of(body));
+            if state["marks"][member]
+                .as_object()
+                .is_some_and(Map::is_empty)
+            {
+                remove(&mut state["marks"], member);
+            }
+        }
+        "paused.set" => state["paused"] = json!({"since": body["since"], "reason": body["reason"]}),
+        "paused.cleared" => state["paused"] = Value::Null,
+        "gates.recorded" => put_at(&mut state["gates"], &body["index"], &body["run"]),
+        "gates.trimmed" => {
+            if let Some(runs) = state["gates"].as_array_mut() {
+                let count = body["count"].as_u64().unwrap_or_default() as usize;
+                runs.drain(..count.min(runs.len()));
+            }
+        }
+        "handoff.written" => state["handoffs"][member] = json!({"written_at": body["written_at"]}),
+        "handoff.set_aside" => remove(&mut state["handoffs"], member),
+        "pane.state" => state["panes"][member] = body["state"].clone(),
+        _ => {}
+    }
+}
+
+fn mark_of(body: &Value) -> &str {
+    body["mark"].as_str().unwrap_or_default()
+}
+
+fn remove(object: &mut Value, key: &str) {
+    if let Some(object) = object.as_object_mut() {
+        object.remove(key);
+    }
+}
+
+/// Puts `item` at `index` of `list`, dropping what was there and after it.
+fn put_at(list: &mut Value, index: &Value, item: &Value) {
+    if !list.is_array() {
+        *list = json!([]);
+    }
+    let items = list.as_array_mut().expect("made an array above");
+    items.truncate(index.as_u64().unwrap_or(u64::MAX) as usize);
+    items.push(item.clone());
+}
+
+/// `herd`'s stores as they are now, in the fold's shape, without `panes`,
+/// which herdr has. Locks and the shepherd record are never read, and a
+/// handoff is only when it was written.
+pub fn observe(authority: &dyn Authority, herd: &str, home: &Path) -> Result<Value> {
+    let mut state = empty();
+    state["herd"] = definition(authority.herds(), herd, home)?;
+    let mailboxes = authority.mailboxes();
+    let marks = mailboxes.marks();
+    let members = authority.ledger().entries()?.into_iter();
+    for (name, record) in members.filter(|(_, r)| r.herd.as_deref() == Some(herd)) {
+        state["ledger"][&name] = serde_json::to_value(&record)?;
+        let (entries, _) = mailboxes.history(&name)?;
+        if !entries.is_empty() {
+            state["mailboxes"][&name] = serde_json::to_value(entries)?;
+        }
+        for kind in marks.kinds(&name)? {
+            if let Some(text) = marks.read(&name, &kind)? {
+                state["marks"][&name][kind] = text.into();
+            }
+        }
+        let handoffs = authority.handoffs();
+        let written = handoffs.find(&name).map(|h| handoffs.written_at(&h));
+        if let Some(at) = written.transpose()?.flatten() {
+            state["handoffs"][&name] = json!({"written_at": timestamp(at)});
+        }
+    }
+    if let Some(pause) = authority.paused().read(herd).pause() {
+        state["paused"] = json!({"since": pause.since, "reason": pause.reason});
+    }
+    state["gates"] = serde_json::to_value(authority.gates().read(herd).0)?;
+    Ok(state)
+}
+
+fn timestamp(at: SystemTime) -> String {
+    humantime::format_rfc3339_nanos(at).to_string()
+}
+
+/// The definition and the prompt files its lead and templates name, each by
+/// its `prompt_file` as written; `null` when `herd` has no definition.
+fn definition(herds: &dyn Herds, herd: &str, home: &Path) -> Result<Value> {
+    if !herds.defines(herd)? {
+        return Ok(Value::Null);
+    }
+    let text = herds.read(herd)?;
+    let mut prompts = Map::new();
+    for file in prompt_files(&text) {
+        let path = crate::herd::expand_home(&file, home);
+        if let Ok(prompt) = herds.read_prompt(&path) {
+            prompts.insert(file, prompt.into());
+        }
+    }
+    Ok(json!({"definition": text, "prompts": prompts}))
+}
+
+fn prompt_files(definition: &str) -> Vec<String> {
+    let Ok(table) = definition.parse::<toml::Table>() else {
+        return vec![];
+    };
+    let named = |t: &toml::Value| t.get("prompt_file")?.as_str().map(str::to_string);
+    let templates = table.get("template").and_then(toml::Value::as_table);
+    let mut files: Vec<String> = templates
+        .into_iter()
+        .flat_map(|t| t.values())
+        .filter_map(named)
+        .chain(table.get("lead").and_then(named))
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// The event bodies that fold `folded` into `observed`, in the order they
+/// apply. A mailbox that only shrank has no event, so it stays as folded.
+pub fn diff(folded: &Value, observed: &Value) -> Vec<Value> {
+    let blank = empty();
+    let folded = if folded.is_object() { folded } else { &blank };
+    let mut bodies = vec![];
+    if folded["herd"] != observed["herd"] {
+        bodies.push(match &observed["herd"] {
+            Value::Null => json!({"kind": "herd.removed"}),
+            herd => json!({
+                "kind": "herd.defined",
+                "definition": herd["definition"],
+                "prompts": herd["prompts"],
+            }),
+        });
+    }
+    for (member, record) in entries(&observed["ledger"]) {
+        if folded["ledger"][member] != *record {
+            bodies.push(json!({"kind": "ledger.member_set", "member": member, "record": record}));
+        }
+        let appended = appended(&folded["mailboxes"][member], &observed["mailboxes"][member]);
+        bodies.extend(appended.map(|(index, entry)| {
+            json!({"kind": "mailbox.appended", "member": member, "index": index, "entry": entry})
+        }));
+        bodies.extend(marks(
+            member,
+            &folded["marks"][member],
+            &observed["marks"][member],
+        ));
+        let (was, is) = (&folded["handoffs"][member], &observed["handoffs"][member]);
+        match (was == is, is) {
+            (true, _) => {}
+            (false, Value::Null) => {
+                bodies.push(json!({"kind": "handoff.set_aside", "member": member}))
+            }
+            (false, handoff) => bodies.push(json!({
+                "kind": "handoff.written",
+                "member": member,
+                "written_at": handoff["written_at"],
+            })),
+        }
+        let pane = &observed["panes"][member];
+        if !pane.is_null() && folded["panes"][member] != *pane {
+            bodies.push(json!({"kind": "pane.state", "member": member, "state": pane}));
+        }
+    }
+    if folded["paused"] != observed["paused"] {
+        bodies.push(match &observed["paused"] {
+            Value::Null => json!({"kind": "paused.cleared"}),
+            pause => {
+                json!({"kind": "paused.set", "since": pause["since"], "reason": pause["reason"]})
+            }
+        });
+    }
+    bodies.extend(gate_runs(&folded["gates"], &observed["gates"]));
+    for (member, _) in entries(&folded["ledger"]) {
+        if observed["ledger"][member].is_null() {
+            bodies.push(json!({"kind": "ledger.member_removed", "member": member}));
+        }
+    }
+    bodies
+}
+
+fn entries(object: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    object.as_object().into_iter().flatten()
+}
+
+fn items(list: &Value) -> &[Value] {
+    list.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+/// `observed`'s items from the first that differs from `folded`'s, with their indexes.
+fn appended<'a>(folded: &Value, observed: &'a Value) -> impl Iterator<Item = (usize, &'a Value)> {
+    let (was, is) = (items(folded), items(observed));
+    let same = was.iter().zip(is).take_while(|(a, b)| a == b).count();
+    is.iter().enumerate().skip(same)
+}
+
+/// The gate runs rotation dropped from the front, then those recorded since.
+fn gate_runs(folded: &Value, observed: &Value) -> Vec<Value> {
+    let (was, is) = (items(folded), items(observed));
+    let dropped = (0..=was.len())
+        .find(|&start| is.starts_with(&was[start..]))
+        .unwrap_or(was.len());
+    let kept = was.len() - dropped;
+    let trimmed = (dropped > 0).then(|| json!({"kind": "gates.trimmed", "count": dropped}));
+    let recorded = is
+        .iter()
+        .enumerate()
+        .skip(kept)
+        .map(|(index, run)| json!({"kind": "gates.recorded", "index": index, "run": run}));
+    trimmed.into_iter().chain(recorded).collect()
+}
+
+fn marks(member: &str, folded: &Value, observed: &Value) -> Vec<Value> {
+    let set = entries(observed)
+        .filter(|(mark, text)| folded[mark.as_str()] != **text)
+        .map(|(mark, text)| json!({"kind": "marks.set", "member": member, "mark": mark, "text": text}));
+    let removed = entries(folded)
+        .filter(|(mark, _)| observed[mark.as_str()].is_null())
+        .map(|(mark, _)| json!({"kind": "marks.removed", "member": member, "mark": mark}));
+    set.chain(removed).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folded(bodies: Vec<Value>) -> Value {
+        let mut state = Value::Null;
+        for (seq, body) in (1..).zip(bodies) {
+            let write_id = format!("w-{seq}");
+            fold(
+                &mut state,
+                &Event {
+                    seq,
+                    write_id,
+                    body,
+                },
+            );
+        }
+        state
+    }
+
+    fn with_mailbox(lines: &[&str]) -> Value {
+        let mut state = empty();
+        state["ledger"]["ann"] = json!({"name": "ann"});
+        state["mailboxes"]["ann"] = json!(lines);
+        state
+    }
+
+    #[test]
+    fn a_rewritten_mailbox_is_sent_from_its_first_changed_line() {
+        let before = with_mailbox(&["a", "b", "c"]);
+        let after = with_mailbox(&["a", "x"]);
+        let bodies = diff(&before, &after);
+        assert_eq!(
+            bodies,
+            [json!({"kind": "mailbox.appended", "member": "ann", "index": 1, "entry": "x"})]
+        );
+        let mut state = folded(diff(&Value::Null, &before));
+        let next = Event {
+            seq: 99,
+            write_id: "w-99".into(),
+            body: bodies[0].clone(),
+        };
+        fold(&mut state, &next);
+        assert_eq!(state, after);
+    }
+
+    #[test]
+    fn an_unknown_kind_folds_to_an_empty_herd() {
+        assert_eq!(
+            folded(vec![json!({"kind": "request", "verb": "tell"})]),
+            empty()
+        );
+    }
+}

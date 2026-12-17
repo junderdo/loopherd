@@ -5,6 +5,7 @@ mod http;
 mod identity;
 mod join;
 mod journal;
+mod mirror;
 mod socket;
 #[cfg(test)]
 mod tests;
@@ -28,13 +29,16 @@ use identity::Identity;
 pub use identity::hex;
 pub use join::{Join, default_device_name, join, live_herds};
 pub use journal::JournaledLog;
+pub use mirror::{Mirror, run as mirror};
 use trust::Refused;
-pub use trust::Trust;
+pub use trust::{Person, Role, Trust};
 
 /// How long a connection may take to send its request head.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// How often the mirror reads the state files, which nothing announces a change to.
+pub const MIRROR_POLL: Duration = Duration::from_secs(1);
 
 pub struct Config {
     pub listen: Vec<SocketAddr>,
@@ -53,9 +57,11 @@ pub struct Running {
 
 pub fn start(config: Config) -> Result<Running> {
     let identity = Identity::load_or_create(&config.dir)?;
+    let trust = Trust::at(config.dir);
+    trust.adopt()?;
     let shared = Arc::new(Shared {
         tls: identity.server_config()?,
-        trust: Trust::at(config.dir),
+        trust,
         log: config.log,
         head_timeout: config.head_timeout,
     });
@@ -168,12 +174,8 @@ impl Shared {
                     tungstenite::protocol::Role::Server,
                     None,
                 );
-                let still_paired = || {
-                    self.trust
-                        .authorize(&upgrade.token)
-                        .map(|device| device.is_some())
-                };
-                socket::run(socket, &upgrade.herd, self.log.as_ref(), &still_paired);
+                let role = || self.trust.authorize(&upgrade.token);
+                socket::run(socket, &upgrade.herd, self.log.as_ref(), &role);
             }
             Err(failure) => failure.send(&mut stream),
         }
