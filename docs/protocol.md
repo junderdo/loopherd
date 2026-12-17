@@ -36,8 +36,12 @@ write IDs. Clients act on the desktop through `request` events (below).
 
 ## Devices and tokens
 
-- `loopherd authority pair` on the server prints a one-time code. The code
-  is good for one pairing and expires after 10 minutes. A terminal QR of it
+- `loopherd authority pair` on the server prints a one-time code and the
+  certificate's fingerprint. The code is good for one pairing and expires
+  after 10 minutes; a new `pair` replaces it. Only its SHA-256 and expiry
+  are kept, in the config dir's `authority/pairing.json`, which `serve`
+  reads. A wrong code, or a pairing refused with `device_exists`, leaves it
+  good. A terminal QR of it
   comes with the phone page (LH-731, D277).
 - The code is 16 random characters of Crockford base32 (80 bits), printed
   in groups of four, such as `7K2M-QX9D-4RTW-H0BZ`. The server reads it as
@@ -48,11 +52,23 @@ write IDs. Clients act on the desktop through `request` events (below).
   `{"code": "<code>", "device": "<device name>"}`. The server answers
   `{"device": "<device name>", "token": "<token>"}`. The token is 32 random
   bytes, base64url without padding, and is shown only this once. The server
-  keeps only its SHA-256.
+  keeps only its SHA-256, with the device's name and pairing date, in
+  `authority/devices.json`.
+- A device name is 1 to 64 ASCII letters, digits, `-`, `_` or `.`,
+  starting with a letter or digit.
+- `loopherd authority join https://<host>:<port>` connects, prints the
+  certificate's fingerprint for the human to compare with `pair`'s, then
+  asks for the code and sends it on a new connection pinned to that
+  certificate. It keeps the token, the pin and the device name in the config
+  dir's `authority/client.json`, owner-only, and sets `authority = "<url>"`
+  in `config.toml` (D312).
 - Every other request carries `Authorization: Bearer <token>`. That includes
   the WebSocket upgrade, so tokens never appear in URLs.
-- Revoking a device invalidates its token at once. The server closes the
-  device's open sockets with close code `4401`.
+- Revoking a device (`loopherd authority revoke <device>`) invalidates its
+  token at once. Each open socket rechecks its token every 100 ms, so the
+  device's sockets close with close code `4401` within that. A socket that
+  can't check its token, because the devices file can't be read, closes
+  with `1011`.
 - Device names are unique per authority. Pairing with a name already in use
   is refused with `device_exists`; revoke the old device first.
 
@@ -219,10 +235,12 @@ Clients act on `code` and these fields, never on `message`.
 |---|---|---|---|
 | `unauthorized` | 401 | close `4401` | Token missing, unknown or revoked |
 | `bad_pairing_code` | 403 | | Pairing code wrong, used or expired |
+| `bad_device_name` | 400 | | Pairing with a device name outside the rules |
 | `device_exists` | 409 | | Pairing with a device name already in use |
 | `bad_herd_name` | 400 | | The path's herd isn't a herd name |
 | `not_found` | 404 | | No such path |
-| `method_not_allowed` | 405 | | A method other than `GET` |
+| `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` |
+| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}` |
 | `bad_message` | 426 | | A log path requested without a WebSocket upgrade |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
