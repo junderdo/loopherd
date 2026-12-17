@@ -6026,7 +6026,7 @@ mod tests {
         let marker = "You were revived after a restart";
         assert!(REARM_PROMPT.starts_with(marker), "{REARM_PROMPT}");
         let quoted = format!("`{marker}`");
-        let skill = crate::skill::SKILL
+        let skill = crate::skill::tests::corpus()
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");

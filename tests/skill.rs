@@ -22,11 +22,28 @@ fn skill(home: &Path) -> Vec<u8> {
     loopherd(home, &["--skill"]).stdout
 }
 
-/// The router and every role's core, as `--skill` and `--section` serve them.
+/// The topics the cores send their reader to, in the order `loopherd docs` lists them.
+const DETAIL_TOPICS: [&str; 9] = [
+    "task-life",
+    "handoffs",
+    "revive",
+    "notifying",
+    "merge-guard",
+    "commands",
+    "lead-review",
+    "lead-sandbox",
+    "lead-watch",
+];
+
+/// The router, every role's core and every detail topic, as `--skill`,
+/// `--section` and `docs` serve them.
 fn served_skill(home: &Path) -> String {
     let mut served = skill(home);
     for role in ["shepherd", "lead", "groom"] {
         served.extend(loopherd(home, &["--skill", "--section", role]).stdout);
+    }
+    for topic in DETAIL_TOPICS {
+        served.extend(loopherd(home, &["docs", topic]).stdout);
     }
     String::from_utf8(served).unwrap()
 }
@@ -398,6 +415,22 @@ fn the_skill_tells_the_shepherd_to_edit_herd_files_with_herd_set() {
     }
 }
 
+/// The shepherd's core and the topics it sends the shepherd to, flattened.
+fn shepherd_guide(printed: &str) -> String {
+    let core = flat_section(printed, "\n## Shepherd\n", "\n## Lead\n");
+    let topics = flat_section(printed, "# A task's life\n", "\n# A lead's reviews\n");
+    format!("{core} {topics}")
+}
+
+/// The lead's core and the topics written to the lead, flattened.
+fn lead_guide(printed: &str) -> String {
+    let core = flat_section(printed, "\n## Lead\n", "\n## Groom\n");
+    let handoffs = flat_section(printed, "# Handoffs\n", "\n# Notifying the human\n");
+    let guard = flat_section(printed, "# The merge guard\n", "\n# Commands\n");
+    let topics = flat_section(printed, "# A lead's reviews\n", "\0");
+    format!("{core} {handoffs} {guard} {topics}")
+}
+
 fn flat_section(printed: &str, start: &str, end: &str) -> String {
     let (_, rest) = printed.split_once(start).expect("section start");
     let body = rest.split_once(end).map_or(rest, |(body, _)| body);
@@ -438,9 +471,9 @@ const MEMBER_PUSHBACK: [&str; 12] = [
 fn review_rounds_let_a_member_push_back_with_wont_fix_and_the_next_round_rules() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
-    let verify = flat_section(&printed, "4. **Verify**", "5. **After merge**");
-    let brief = flat_section(&printed, "**Task life:**", "5. **After merge**");
-    let rounds = flat_section(&printed, "- **Review rounds.**", "- **Heartbeat.**");
+    let verify = flat_section(&printed, "4. **Verify** a finished", "5. **After merge**");
+    let brief = flat_section(&printed, "\n## Verify\n", "\n## Review rounds\n");
+    let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
     for (section, text) in [("Verify", &verify), ("Review rounds", &rounds)] {
         for rule in MEMBER_PUSHBACK {
             assert!(text.contains(rule), "{section} misses {rule:?}");
@@ -475,7 +508,7 @@ const NITS_COMMENT_ONCE: &str = "comment marked non-blocking";
 fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
-    let verify = flat_section(&printed, "4. **Verify**", "5. **After merge**");
+    let verify = flat_section(&printed, "4. **Verify** a finished", "5. **After merge**");
     for rule in SEND_BACK_ONLY_BLOCKING
         .into_iter()
         .chain(GATHER_MINORS_ONCE)
@@ -490,7 +523,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         assert!(verify.contains(rule), "Verify misses {rule:?}");
     }
     assert!(!verify.contains("fits within the task's scope"), "{verify}");
-    let brief = flat_section(&printed, "**Task life:**", "5. **After merge**");
+    let brief = flat_section(&printed, "\n## Verify\n", "\n## Review rounds\n");
     for (section, text) in [("Verify", &verify), ("Task life", &brief)] {
         for rule in PASS_WHEN_NOTHING_BLOCKS {
             assert!(text.contains(rule), "{section} misses {rule:?}");
@@ -523,7 +556,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         "{brief}"
     );
     let lead = flat_section(&printed, "\n## Lead\n", "\n## ");
-    let rounds = flat_section(&printed, "- **Review rounds.**", "- **Heartbeat.**");
+    let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
     for rule in SEND_BACK_ONLY_BLOCKING.into_iter().chain(GATHER_MINORS_ONCE).chain([
         "one nit comment marked non-blocking; the follow-up is routed as above, and nits are not tasks",
         "After your herd's review-round limit (in your prompt; 3 when unset) start no other round",
@@ -538,7 +571,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         ),
         "{lead}"
     );
-    let handoffs = flat_section(&printed, "\n### Handoffs\n", "\n### Your own handoff\n");
+    let handoffs = flat_section(&printed, "# Handoffs\n", "\n## Your own handoff\n");
     assert!(!handoffs.contains("no `--self` behind it"), "{handoffs}");
     assert!(
         handoffs.contains(
@@ -546,7 +579,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         ),
         "{handoffs}"
     );
-    let own_handoff = flat_section(&printed, "\n### Your own handoff\n", "\n### ");
+    let own_handoff = flat_section(&printed, "\n## Your own handoff\n", "\n# ");
     assert!(
         own_handoff.contains("whether each PR's minors and nits are gathered"),
         "{own_handoff}"
@@ -590,8 +623,8 @@ const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 9] = [
 fn triage_sorts_each_finding_before_it_leaves_the_review_file_in_verify_and_review_rounds() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
-    let verify = flat_section(&printed, "4. **Verify**", "5. **After merge**");
-    let rounds = flat_section(&printed, "- **Review rounds.**", "- **Heartbeat.**");
+    let verify = flat_section(&printed, "4. **Verify** a finished", "5. **After merge**");
+    let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
     for (section, text) in [("Verify", &verify), ("Review rounds", &rounds)] {
         for rule in TRIAGE_BEFORE_LEAVING_THE_FILE {
             assert!(text.contains(rule), "{section} misses {rule:?}");
@@ -617,7 +650,7 @@ fn cleanup_gathers_a_merged_prs_minors_and_nits_before_deleting_its_scratch_dir(
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
     let gather = "gather the PR's minors and nits if not yet gathered";
-    let shepherd = flat_section(&printed, "5. **After merge**", "6. **Triage**");
+    let shepherd = flat_section(&printed, "5. **After merge** (confirm", "6. **Triage**");
     assert_gathers_before_deleting(
         "Shepherd after merge",
         &shepherd,
@@ -643,7 +676,7 @@ fn cleanup_gathers_a_merged_prs_minors_and_nits_before_deleting_its_scratch_dir(
         )),
         "{lead}"
     );
-    let handoffs = flat_section(&printed, "\n### Handoffs\n", "\n### Your own handoff\n");
+    let handoffs = flat_section(&printed, "# Handoffs\n", "\n## Your own handoff\n");
     assert_gathers_before_deleting(
         "Handoffs",
         &handoffs,
@@ -703,14 +736,14 @@ fn skill_section_prints_only_that_section() {
 }
 
 #[test]
-fn skill_section_runs_to_the_next_section_past_fenced_headings() {
+fn skill_section_runs_to_the_next_section() {
     let home = tempfile::tempdir().unwrap();
     let printed =
         String::from_utf8(loopherd(home.path(), &["--skill", "--section", "Shepherd"]).stdout)
             .unwrap();
     assert!(printed.starts_with("## Shepherd\n"), "{printed}");
-    assert!(printed.contains("\n## State\n"), "{printed}");
     assert!(printed.contains("\n### Talking to members\n"), "{printed}");
+    assert!(printed.contains("\n### Gotchas\n"), "{printed}");
     assert!(!printed.contains("\n## Lead\n"), "{printed}");
 }
 
@@ -786,7 +819,7 @@ fn only_the_humans_shepherd_names_its_herdr_agent_at_session_start() {
 fn only_a_forced_restart_is_the_humans_call() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
-    let handoffs = flat_section(&printed, "\n### Handoffs\n", "\n### Your own handoff\n");
+    let handoffs = flat_section(&printed, "# Handoffs\n", "\n## Your own handoff\n");
     assert!(
         handoffs.contains(
             "Forcing is the human's call (a lead's PreToolUse hook denies it); \
@@ -795,11 +828,7 @@ fn only_a_forced_restart_is_the_humans_call() {
         "{handoffs}"
     );
     assert!(!handoffs.contains("It's the human's call"), "{handoffs}");
-    let own = flat_section(
-        &printed,
-        "\n### Your own handoff\n",
-        "\n### Notifying the human\n",
-    );
+    let own = flat_section(&printed, "\n## Your own handoff\n", "\n# ");
     assert!(
         own.contains(
             "First restart any member whose `handoff` and `finished` lines you've already read \
@@ -828,7 +857,7 @@ fn a_lead_restarts_itself_after_its_handoff() {
         "{whole}"
     );
     assert!(!whole.contains("The shepherd restarts you"), "{whole}");
-    let handoffs = flat_section(&printed, "\n### Handoffs\n", "\n### Your own handoff\n");
+    let handoffs = flat_section(&printed, "# Handoffs\n", "\n## Your own handoff\n");
     assert!(
         handoffs.contains("**A lead restarts itself.**"),
         "{handoffs}"
@@ -839,11 +868,7 @@ fn a_lead_restarts_itself_after_its_handoff() {
 fn the_shepherd_tells_the_human_to_clear_and_send_any_message_with_the_paste_line_as_fallback() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
-    let own = flat_section(
-        &printed,
-        "\n### Your own handoff\n",
-        "\n### Notifying the human\n",
-    );
+    let own = flat_section(&printed, "\n## Your own handoff\n", "\n# ");
     let clear = own.find("Run `/clear`, then send any message (e.g. `go`)");
     let paste = own.find("`continue as the loopherd shepherd from ");
     assert!(clear.is_some() && clear < paste, "{own}");
@@ -857,11 +882,7 @@ fn the_shepherd_tells_the_human_to_clear_and_send_any_message_with_the_paste_lin
 fn unless_self_restart_is_set_off_the_shepherd_arms_its_own_restart_and_warns_the_human() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
-    let own = flat_section(
-        &printed,
-        "\n### Your own handoff\n",
-        "\n### Notifying the human\n",
-    );
+    let own = flat_section(&printed, "\n## Your own handoff\n", "\n# ");
     for part in [
         "Self-restart is on unless `config.toml` sets `[shepherd] self_restart = false`",
         "your Stop hook arms the restart when this turn ends, with no command from you",
@@ -886,7 +907,7 @@ fn with_follow_ups_ready_on_a_lead_files_a_qualifying_follow_up_ready_and_blocke
     ] {
         assert!(lead.contains(rule), "Lead misses {rule:?}");
     }
-    let rounds = flat_section(&lead, "**Review rounds.**", "- **Heartbeat.**");
+    let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
     for rule in [
         "With `new_cards` and `follow_ups_ready` on, file a qualifying follow-up with `--label ready-for-agent --label blocked` and the line `blocked-by: <parent key>` in its description, in your tracker's key form",
         "File it before the parent merges, so the after-merge unblock frees it; if the parent is already Done, unblock in the tracker right after filing",
@@ -899,7 +920,7 @@ fn with_follow_ups_ready_on_a_lead_files_a_qualifying_follow_up_ready_and_blocke
     ] {
         assert!(rounds.contains(rule), "Review rounds misses {rule:?}");
     }
-    let shepherd = flat_section(&printed, "\n## Shepherd\n", "\n## Lead\n");
+    let shepherd = shepherd_guide(&printed);
     assert!(
         shepherd.contains(
             "a lead's note naming a follow-up it filed ready: tell the human, who may veto it"
@@ -1020,9 +1041,9 @@ fn the_shepherd_starts_an_unled_herds_groomer_and_runs_only_the_approved_batch_l
 fn a_lead_getting_ready_for_a_revive_keeps_its_watch_and_reports_every_handoff() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
-    let lead = flat_section(&printed, "\n## Lead\n", "\n## Groom\n");
+    let lead = lead_guide(&printed);
     for rule in [
-        "**Getting ready for a revive.** Keep your watch armed and keep working until the human quits your Claude",
+        "## A lead getting ready for a revive Keep your watch armed and keep working until the human quits your Claude",
         "Stopping every background shell and Monitor you started, your watch among them, applies only before `restart --self`",
         "Any handoff you write, for any reason, is followed by `loopherd report --kind handoff`, never a plain `note`",
     ] {
@@ -1039,8 +1060,8 @@ fn verify_tells_the_reviewer_to_bound_waits_and_stop_its_shells() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
     let rule = "every wait it runs has a timeout, and it stops every background shell it started before it returns";
-    let verify = flat_section(&printed, "4. **Verify**", "5. **After merge**");
-    let brief = flat_section(&printed, "**Task life:**", "5. **After merge**");
+    let verify = flat_section(&printed, "4. **Verify** a finished", "5. **After merge**");
+    let brief = flat_section(&printed, "\n## Verify\n", "\n## Review rounds\n");
     for (section, text) in [("Verify", &verify), ("Task life", &brief)] {
         assert!(text.contains(rule), "{section} misses {rule:?}");
     }
@@ -1116,7 +1137,7 @@ fn every_hand_written_hook_list_matches_the_hooks_install_hook_installs() {
 fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
-    let shepherd = flat_section(&printed, "\n## Shepherd\n", "\n## Lead\n");
+    let shepherd = shepherd_guide(&printed);
     assert!(
         shepherd.contains(
             "| `<herd> drained` | Lead's watch only: your herd is paused and has no open (non-retired) worker."
@@ -1141,7 +1162,8 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
     );
     assert!(
         shepherd.contains(
-            "Write your own handoff (steps 2 and 3 of Your own handoff), then tell the human to run \
+            "Write your own handoff (steps 2 and 3 of Your own handoff in `loopherd docs \
+             handoffs`), then tell the human to run \
              `/clear` and paste step 4's `continue as the loopherd shepherd from <path>` line, with \
              the path spelled out: a `go` alone resumes nothing here, since only a `shepherd \
              handoff` line records the resume. Arm no `restart --self`; don't re-arm."
@@ -1170,7 +1192,7 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
         ),
         "{shepherd}"
     );
-    let lead = flat_section(&printed, "\n## Lead\n", "\n## Groom\n");
+    let lead = lead_guide(&printed);
     assert!(
         lead.contains(
             "On `<herd> drained` (your herd is paused and no worker is open), stop every \
@@ -1193,8 +1215,7 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
 fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_restarted() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
-    let lead = flat_section(&printed, "\n## Lead\n", "\n## Groom\n");
-    let revive = flat_section(&lead, "**Getting ready for a revive.**", "- **");
+    let revive = flat_section(&printed, "\n## A lead getting ready for a revive\n", "\n# ");
     assert!(
         revive.contains(
             "the revive's start makes a plain `loopherd restart` refuse you anyway, so the report \
@@ -1208,14 +1229,14 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
         "{revive}"
     );
 
-    let handoffs = flat_section(&printed, "\n### Handoffs\n", "\n### Your own handoff\n");
+    let handoffs = flat_section(&printed, "# Handoffs\n", "\n# Notifying the human\n");
     for rule in [
         "A lead getting ready for a revive keeps its watch armed, so its handoff gets no \
          `finished` and no `start`: its stops read `paused` while the watch runs. Don't \
-         restart it; after the revive, the human forces its restart only as below.",
+         restart it; after the revive, the human forces its restart only as `loopherd docs revive` says.",
         "or a `self-restart` note arrives, restart the lead yourself; the locks make that safe \
          beside a waiter. A note naming a revive's start is the exception: after a revive, \
-         forcing it is the human's, only as below.",
+         forcing it is the human's, only as `loopherd docs revive` says.",
         "A lead stops every background shell and Monitor it started (TaskStop each), its \
          `loopherd watch` among them, before ending a handoff turn that runs `restart --self`",
         "**A lead restarts itself.** In a handoff turn, after reporting `--kind handoff` and \
@@ -1273,7 +1294,7 @@ fn the_skill_gives_d178s_context_window_order() {
 fn the_shepherds_handoff_reads_reports_from_the_earlier_bound() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
-    let own_handoff = flat_section(&printed, "\n### Your own handoff\n", "\n### ");
+    let own_handoff = flat_section(&printed, "\n## Your own handoff\n", "\n# ");
     assert!(
         own_handoff.contains(
             "`loopherd reports --all --since <whichever is earlier: your session start or your oldest report not acted on>`"

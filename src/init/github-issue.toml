@@ -13,7 +13,7 @@ Run every gh command as @ACCOUNT@, prefixed with
 
 1. Read the issue and every comment:
    `@GH_TOKEN@ gh issue view {number} --repo @OWNER_REPO@ --comments`.
-2. Claim it: `@GH_TOKEN@ gh issue comment {number} --repo @OWNER_REPO@ --body "claimed by {name}"`,
+2. Claim it: @CLAIM_CHECK@`@GH_TOKEN@ gh issue comment {number} --repo @OWNER_REPO@ --body "claimed by {name}"`,
    then `@GH_TOKEN@ gh issue edit {number} --repo @OWNER_REPO@ --add-assignee @ACCOUNT@`.
 3. Build it with the {skill} skill.
 4. Before calling it done, run each check and fix what fails:
