@@ -78,6 +78,11 @@ pub struct AgentRecord {
     /// `None` is a worker.
     #[serde(default)]
     pub role: Option<Role>,
+    /// The person whose request started it, else the host's owner person
+    /// (D278 item 6). Missing for a member of a host that had no people yet,
+    /// and in ledgers written before members recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<StartedBy>,
     /// Set on a member of an attended template, whose pane the human sits in (D112).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attended: Option<Attended>,
@@ -107,6 +112,14 @@ pub struct AgentRecord {
     /// Fields another loopherd version wrote, saved back unchanged (D99).
     #[serde(flatten)]
     pub unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// A person as a member records them: the ID is who they are, and the name
+/// lets a joined machine, which holds no people, show them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartedBy {
+    pub person: String,
+    pub name: String,
 }
 
 /// How a retired run ended (D92).
@@ -650,6 +663,7 @@ mod tests {
 
     fn record(name: &str, prompt_sent: bool) -> AgentRecord {
         AgentRecord {
+            started_by: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,

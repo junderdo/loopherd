@@ -199,6 +199,7 @@ mod tests {
 
     fn lead(name: &str, pane: &str) -> AgentRecord {
         AgentRecord {
+            started_by: None,
             name: name.into(),
             pane_id: pane.into(),
             env_pane_id: None,

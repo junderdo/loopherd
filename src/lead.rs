@@ -265,6 +265,7 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
             role: Some(Role::Lead),
             attended: None,
             no_slot: false,
+            started_by: crate::requester::Requester::host(paths.config_dir()).started_by(),
         }),
     })
 }
@@ -4402,6 +4403,7 @@ mod tests {
                     start: crate::process::ProcFs.start(pid).unwrap(),
                 },
                 lead: None,
+                requester: None,
             },
             live: |session| session.into(),
             spawn_waiter: |_, _| Ok(()),

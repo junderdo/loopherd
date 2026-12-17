@@ -55,6 +55,8 @@ pub struct FeedRequest<'a> {
     pub shepherd: &'a dyn ShepherdRecord,
     /// The lead a broker runs this feed for, which no pane names.
     pub lead: Option<ForLead>,
+    /// Whose request this feed is; `None` is the host's own person.
+    pub requester: Option<crate::requester::Requester>,
     /// Asked only when the herd's `[worker] sandbox` is on.
     pub sandbox: crate::sandbox::Probe,
     /// Where a card's Git LFS locks are taken (D299).
@@ -158,6 +160,7 @@ pub fn feed(
             req.sandbox,
             template,
             params,
+            req.requester.clone(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -529,7 +532,7 @@ fn unclaimed(
         }
         let Ok(spawn_req) = task_params(queue, task).and_then(|(template, params)| {
             let blocked = || Ok(crate::sandbox::Sockets::Blocked);
-            task_request(paths, herd, Duration::ZERO, blocked, template, params)
+            task_request(paths, herd, Duration::ZERO, blocked, template, params, None)
         }) else {
             continue;
         };
@@ -1244,6 +1247,7 @@ fn task_request(
     sandbox: crate::sandbox::Probe,
     template: &str,
     params: Vec<String>,
+    requester: Option<crate::requester::Requester>,
 ) -> Result<crate::spawn::SpawnRequest> {
     resolve(
         paths,
@@ -1256,6 +1260,7 @@ fn task_request(
             return_pane: None,
             focus: false,
             sandbox,
+            requester,
         },
     )
 }
@@ -1464,6 +1469,7 @@ mod tests {
                         lead: None,
                         sandbox: || Ok(crate::sandbox::Sockets::Blocked),
                         lfs: &crate::lfs_lock::GitLfs,
+                        requester: None,
                     };
                     task_request(
                         &self.paths(),
@@ -1472,6 +1478,7 @@ mod tests {
                         req.sandbox,
                         template,
                         params,
+                        None,
                     )
                     .unwrap()
                     .worktree
@@ -1571,6 +1578,7 @@ mod tests {
 
     fn member(name: &str, herd: Option<&str>, retired: bool) -> AgentRecord {
         AgentRecord {
+            started_by: None,
             name: name.into(),
             pane_id: "w1:p9".into(),
             env_pane_id: None,
@@ -3518,6 +3526,7 @@ mod tests {
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
         };
         let herdr = herdr();
         let mut ledger = MemLedger::default();
@@ -3652,6 +3661,7 @@ mod tests {
             own_lineage: vec![],
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -3726,6 +3736,7 @@ mod tests {
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -3875,6 +3886,7 @@ mod tests {
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -4717,6 +4729,7 @@ mod tests {
             own_lineage: vec![],
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
         }
     }
 
@@ -5804,6 +5817,7 @@ mod clone_tests {
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
         };
         let paths = Paths::under(config.path());
         let herdr = FakeHerdr::new(&[("w1", "loopherd")]);

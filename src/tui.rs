@@ -1588,6 +1588,7 @@ mod tests {
 
     fn entry(name: &str, herd: Option<&str>) -> AgentRecord {
         AgentRecord {
+            started_by: None,
             name: name.into(),
             pane_id: format!("w1:p{name}"),
             env_pane_id: None,

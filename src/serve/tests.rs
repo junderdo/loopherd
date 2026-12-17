@@ -1010,3 +1010,37 @@ fn a_follower_hands_back_a_cursor_the_log_refuses_without_retrying() {
         LogError::CursorAhead { cursor: 7, head: 1 }
     );
 }
+
+#[test]
+fn serve_stamps_each_request_with_its_tokens_person_and_device_over_any_actor_in_the_body() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let phone = client(
+        &running,
+        &paired(&running, dir.path(), Some("alice"), "phone"),
+    );
+    let mut forged = request("tell");
+    forged["actor"] = json!({"person": "p-owner", "device": "laptop"});
+    phone.append("alpha", "phone-1", forged).unwrap();
+    phone
+        .append("alpha", "phone-2", json!({"kind": "note", "actor": "kept"}))
+        .unwrap();
+
+    let alice = person(&trust(dir.path()).people().unwrap(), "alice")
+        .person
+        .id
+        .clone();
+    let bodies: Vec<Value> = log
+        .read_after("alpha", 0)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.body)
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            json!({"kind": "request", "verb": "tell", "actor": {"person": alice, "device": "phone"}}),
+            json!({"kind": "note", "actor": "kept"}),
+        ]
+    );
+}

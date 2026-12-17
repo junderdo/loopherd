@@ -232,6 +232,16 @@ authority, `doctor` warns of each herd without `merge_guard =
 "credentials"`: its members push and merge with the host's credentials,
 whoever asked.
 
+### Who started a member
+
+Each request a joined machine sends carries the person and device its
+token belongs to, and a member a request feeds records that person as
+who started it; a member started on the host records the owner person
+([D325](decisions/D325.md)). `loopherd status` shows `<member> by <name>`,
+`loopherd reports` `<member> (by <name>)`, and a prompt's `{requested_by}`
+names them, with their linked GitHub login. Only the person who started an
+attended member, or an owner, may `tell` it from a joined machine.
+
 ## 8. Read the host's herds from the joined machine
 
 Once joined, these commands on the joined machine show the host's herds,

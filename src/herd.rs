@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::authority::Herds;
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Attended, Ledger};
+use crate::requester::Requester;
 use crate::sandbox::{Probe, SandboxMode, UnixSockets};
 use crate::spawn::{Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, preview};
 use crate::template::Template;
@@ -465,6 +466,8 @@ pub struct AddRequest {
     pub focus: bool,
     /// Asked only when the herd's `[worker] sandbox` is on.
     pub sandbox: Probe,
+    /// Whose request this is; `None` is the host's own person.
+    pub requester: Option<Requester>,
 }
 
 #[derive(Debug)]
@@ -887,6 +890,8 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
     });
     let gh_account = gh_account(paths, &req.herd, &checked.prompt)
         .with_context(|| format!("template {} {}", req.template, checked.prompt.source))?;
+    let requester = (req.requester.clone()).unwrap_or_else(|| Requester::host(paths.config_dir()));
+    let requested_by = (REQUESTED_BY.to_string(), requester.placeholder());
 
     let name = match &checked.name {
         Some(pattern) => pattern.render(&values)?,
@@ -919,10 +924,13 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
             herd: req.herd.clone(),
             template: Some(req.template.clone()),
             params,
-            values: shepherd_pane.into_iter().chain(gh_account).collect(),
+            values: (shepherd_pane.into_iter().chain(gh_account))
+                .chain([requested_by])
+                .collect(),
             role: None,
             no_slot: !template.slot || attended.is_some(),
             attended,
+            started_by: requester.started_by(),
         }),
     })
 }
@@ -981,7 +989,7 @@ fn check_fields(template: &TemplateFile, paths: &Paths) -> Result<CheckedTemplat
     } else {
         &[]
     };
-    let prompt_keys = [&BUILT_INS[..], &[GH_ACCOUNT], attended_keys].concat();
+    let prompt_keys = [&BUILT_INS[..], &[GH_ACCOUNT, REQUESTED_BY], attended_keys].concat();
     pattern(Some(&prompt.text), &template.params, &prompt_keys).context(prompt.source.clone())?;
     pattern(template.done.as_deref(), &template.params, &BUILT_INS).context("done")?;
     pattern(template.merged.as_deref(), &template.params, &BUILT_INS).context("merged")?;
@@ -1796,6 +1804,8 @@ const BUILT_INS: [&str; 5] = ["name", "herd", "branch", "worktree", "pane"];
 
 /// The prompt placeholder for the gh account the herd's checks run as (D308).
 const GH_ACCOUNT: &str = "gh_account";
+/// The person who asked for the member, and their linked GitHub login (D278 item 5).
+const REQUESTED_BY: &str = "requested_by";
 
 /// `herd`'s recorded gh account, for a prompt that uses `{gh_account}`.
 fn gh_account(paths: &Paths, herd: &str, prompt: &Prompt) -> Result<Option<(String, String)>> {
@@ -2198,6 +2208,7 @@ args = ["--model", "opus"]
             return_pane: None,
             focus: true,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            requester: None,
         }
     }
 
@@ -3141,6 +3152,63 @@ args = ["--model", "opus"]
         let err = add_err(&config, &request("h", "card", &[]));
 
         assert!(err.contains("unknown placeholder {shepherd_pane}"), "{err}");
+    }
+
+    const REQUESTED_HERD: &str = "repo = \"/r\"\n[template.card]\nparams = []\n\
+                                  prompt = \"go; requested by {requested_by}\"\n";
+
+    #[test]
+    fn a_requested_add_records_its_requester_and_names_them_with_their_login_in_the_prompt() {
+        let config = Config::with(&[("h", REQUESTED_HERD)]);
+        let req = AddRequest {
+            requester: Some(Requester {
+                person: Some("p-alice".into()),
+                name: "alice".into(),
+                github: Some("alice-gh".into()),
+            }),
+            ..request("h", "card", &[])
+        };
+
+        let (herdr, ledger, name) = add_ok(&config, &req);
+
+        assert_eq!(herdr.prompts()[0].1, "go; requested by alice (@alice-gh)");
+        let record = &ledger.entries().unwrap()[&name];
+        assert_eq!(record.started_by.as_ref().unwrap().person, "p-alice");
+    }
+
+    #[test]
+    fn an_add_on_the_host_is_started_by_the_owner_person() {
+        let config = Config::with(&[("h", REQUESTED_HERD)]);
+        let authority = config.paths().config_dir().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        let people = serde_json::json!({"people": [
+            {"id": "p-ann", "name": "ann", "role": "operator"},
+            {"id": "p-own", "name": "olive", "role": "owner"},
+        ]});
+        std::fs::write(authority.join("devices.json"), people.to_string()).unwrap();
+
+        let (herdr, ledger, name) = add_ok(&config, &request("h", "card", &[]));
+
+        assert_eq!(herdr.prompts()[0].1, "go; requested by olive");
+        let record = &ledger.entries().unwrap()[&name];
+        assert_eq!(
+            record.started_by,
+            Some(crate::ledger::StartedBy {
+                person: "p-own".into(),
+                name: "olive".into()
+            })
+        );
+    }
+
+    #[test]
+    fn an_add_on_a_host_that_never_paired_names_the_default_person_and_records_no_id() {
+        let config = Config::with(&[("h", REQUESTED_HERD)]);
+
+        let (herdr, ledger, name) = add_ok(&config, &request("h", "card", &[]));
+
+        let expected = format!("go; requested by {}", crate::serve::default_person_name());
+        assert_eq!(herdr.prompts()[0].1, expected);
+        assert_eq!(ledger.entries().unwrap()[&name].started_by, None);
     }
 
     /// A `[template.issue]` whose merged check records snuedev, as `init` writes one.
@@ -5438,6 +5506,7 @@ args = ["--model", "opus"]
 
     fn record(herd: Option<&str>, template: Option<&str>, lead: bool) -> AgentRecord {
         AgentRecord {
+            started_by: None,
             name: "m".into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,

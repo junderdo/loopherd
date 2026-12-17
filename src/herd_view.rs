@@ -39,6 +39,8 @@ pub struct Member {
     pub lead: bool,
     /// A member the human sits in, started from an attended template.
     pub attended: bool,
+    /// The person whose request started it (D278 item 6).
+    pub started_by: Option<crate::ledger::StartedBy>,
     /// Why this lead runs without its sandbox, guarded by its tool hook alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsandboxed: Option<String>,
@@ -380,6 +382,7 @@ pub(crate) fn member(
         tab: live.map(|a| a.tab_id.clone()),
         lead: record.is_lead(),
         attended: record.attended.is_some(),
+        started_by: record.started_by.clone(),
         unsandboxed: record.unsandboxed.clone(),
         sockets_unblocked: record.sockets_unblocked.clone(),
         template: record.template.clone(),
@@ -407,6 +410,7 @@ mod tests {
     fn entry(name: &str, herd: Option<&str>) -> AgentRecord {
         let n = name.len();
         AgentRecord {
+            started_by: None,
             name: name.into(),
             pane_id: format!("w1:p{name}"),
             env_pane_id: None,

@@ -10,7 +10,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, Message};
 use tungstenite::{Error, WebSocket};
 
-use super::trust::Role;
+use super::trust::Holder;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
 
 pub type Socket = WebSocket<StreamOwned<ServerConnection, TcpStream>>;
@@ -25,17 +25,17 @@ const REVOKE_CHECK: Duration = Duration::from_millis(100);
 const REVOKED: u16 = 4401;
 const INTERNAL: u16 = 1011;
 
-/// The role of the socket's device's person, or `None` once the device is revoked.
-pub type CurrentRole<'a> = &'a dyn Fn() -> anyhow::Result<Option<Role>>;
+/// Who holds the socket's device now, or `None` once the device is revoked.
+pub type CurrentHolder<'a> = &'a dyn Fn() -> anyhow::Result<Option<Holder>>;
 
-/// `role` is asked every [`REVOKE_CHECK`] and before each request is written; an error closes the socket, never keeps it open.
-pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog, role: CurrentRole) {
+/// `holder` is asked every [`REVOKE_CHECK`] and before each request is written; an error closes the socket, never keeps it open.
+pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog, holder: CurrentHolder) {
     let _ = socket.get_ref().get_ref().set_read_timeout(Some(POLL));
     let mut session = Session {
         socket,
         herd,
         log,
-        role,
+        holder,
         follow: None,
         opened: false,
         heard: Instant::now(),
@@ -62,7 +62,7 @@ struct Session<'a> {
     socket: Socket,
     herd: &'a str,
     log: &'a dyn HerdLog,
-    role: CurrentRole<'a>,
+    holder: CurrentHolder<'a>,
     /// The cursor the client has been sent through, once it has taken a snapshot or follow.
     follow: Option<u64>,
     opened: bool,
@@ -79,7 +79,7 @@ impl Session<'_> {
             }
             if self.checked.elapsed() > REVOKE_CHECK {
                 self.checked = Instant::now();
-                if let Err(end) = self.current_role() {
+                if let Err(end) = self.current_holder() {
                     return end;
                 }
             }
@@ -142,18 +142,20 @@ impl Session<'_> {
             );
             return self.reply(&frame);
         }
+        let mut body = body.clone();
         if body["kind"] == "request" {
             let verb = body["verb"].as_str().unwrap_or_default();
-            let role = match self.current_role() {
-                Ok(role) => role,
+            let holder = match self.current_holder() {
+                Ok(holder) => holder,
                 Err(end) => return Some(end),
             };
-            if !role.may(verb) {
+            if !holder.role.may(verb) {
                 let message = format!("an operator may not send a {verb:?} request");
                 return self.reply(&error_frame("forbidden", &message, Some(write_id)));
             }
+            body["actor"] = holder.actor();
         }
-        match self.log.append(self.herd, write_id, body.clone()) {
+        match self.log.append(self.herd, write_id, body) {
             Ok(outcome) => {
                 let (seq, duplicate) = match outcome {
                     Appended::New(seq) => (seq, false),
@@ -224,10 +226,10 @@ impl Session<'_> {
         }
     }
 
-    /// The device's role now; `Err` holds how the session ends when it is revoked or can't be told.
-    fn current_role(&self) -> Result<Role, End> {
-        match (self.role)() {
-            Ok(Some(role)) => Ok(role),
+    /// Who holds the device now; `Err` holds how the session ends when it is revoked or can't be told.
+    fn current_holder(&self) -> Result<Holder, End> {
+        match (self.holder)() {
+            Ok(Some(holder)) => Ok(holder),
             Ok(None) => Err(Some(REVOKED)),
             Err(_) => Err(Some(INTERNAL)),
         }

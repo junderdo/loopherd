@@ -51,6 +51,22 @@ pub enum Role {
     Operator,
 }
 
+/// Who holds a paired device's token: what `serve` vouches for on each request (D278 item 6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Holder {
+    /// The [`Person::id`]; `None` for a device from before people, which acts as an owner.
+    pub person: Option<String>,
+    pub device: String,
+    pub role: Role,
+}
+
+impl Holder {
+    /// The `actor` a request event carries.
+    pub fn actor(&self) -> serde_json::Value {
+        serde_json::json!({"person": self.person, "device": self.device})
+    }
+}
+
 /// A new pairing code and the person whose device it pairs.
 pub struct Issued {
     pub code: String,
@@ -139,9 +155,9 @@ impl Trust {
         }
     }
 
-    /// The role of the person whose paired device `token` was issued to; `None` once it is revoked.
+    /// Who holds the paired device `token` was issued to; `None` once it is revoked.
     /// A device from before people acts as an owner, as [`Trust::adopt`] will make it.
-    pub fn authorize(&self, token: &str) -> Result<Option<Role>> {
+    pub fn authorize(&self, token: &str) -> Result<Option<Holder>> {
         let wanted = token_sha256(token);
         let store = self.store()?;
         let Some(device) = store
@@ -156,7 +172,11 @@ impl Trust {
             .people
             .iter()
             .find(|p| Some(&p.id) == device.person.as_ref());
-        Ok(Some(person.map_or(Role::Owner, |p| p.role)))
+        Ok(Some(Holder {
+            person: device.person.clone(),
+            device: device.name.clone(),
+            role: person.map_or(Role::Owner, |p| p.role),
+        }))
     }
 
     /// Makes a new pairing code for `person`'s next device, good once until [`CODE_LIFETIME`] after `now`, replacing any pending one.

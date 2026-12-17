@@ -51,6 +51,7 @@ mod read;
 mod references;
 mod release;
 mod report;
+mod requester;
 mod restart;
 mod retire;
 mod revive;
@@ -2368,6 +2369,7 @@ fn run_op(
                 .filter(|v| !v.is_empty()),
             process: own_process()?,
             lead: None,
+            requester: None,
         },
         live: live_session,
         spawn_waiter,
@@ -3073,7 +3075,7 @@ fn run_reports(
         tail,
     };
     let read = authority.mailboxes().reports(ledger, &filter)?;
-    for line in read.lines {
+    for line in read.lines_naming_starters(&ledger.entries()?) {
         println!("{line}");
     }
     for warning in read.warnings {

@@ -349,6 +349,7 @@ mod tests {
             tab: None,
             lead: false,
             attended: false,
+            started_by: None,
             unsandboxed: None,
             sockets_unblocked: None,
             template: None,

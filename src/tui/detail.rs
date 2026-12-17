@@ -254,6 +254,7 @@ mod tests {
             tab: None,
             lead: false,
             attended: true,
+            started_by: None,
             unsandboxed: Some("bubblewrap not installed".into()),
             sockets_unblocked: None,
             template: None,
