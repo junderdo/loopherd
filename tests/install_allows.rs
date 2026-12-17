@@ -37,9 +37,21 @@ impl Sandbox {
         self.state().join("loopherd/allows")
     }
 
+    /// The rules recorded for the one settings file the record holds.
     fn recorded(&self) -> Option<Vec<String>> {
         let text = fs::read_to_string(self.record()).ok()?;
-        Some(text.lines().map(str::to_string).collect())
+        let entries: serde_json::Map<String, Value> = serde_json::from_str(&text).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        serde_json::from_value(entries.into_iter().next()?.1).ok()
+    }
+
+    fn set_recorded(&self, rules: &[String]) {
+        let text = fs::read_to_string(self.record()).unwrap();
+        let mut entries: serde_json::Map<String, Value> = serde_json::from_str(&text).unwrap();
+        for rules_of_one in entries.values_mut() {
+            *rules_of_one = json!(rules);
+        }
+        fs::write(self.record(), Value::Object(entries).to_string()).unwrap();
     }
 
     fn write_settings(&self, value: Value) {
@@ -201,9 +213,9 @@ fn an_update_adds_new_rules_and_drops_recorded_ones_no_longer_in_the_set() {
     let gone = "Bash(loopherd gone *)";
     let mut had: Vec<String> = all_rules().into_iter().filter(|r| r != FEED).collect();
     had.push(gone.into());
+    sandbox.loopherd(&[]);
     sandbox.write_settings(json!({"permissions": {"allow": had}}));
-    fs::create_dir_all(sandbox.record().parent().unwrap()).unwrap();
-    fs::write(sandbox.record(), had.join("\n") + "\n").unwrap();
+    sandbox.set_recorded(&had);
 
     let out = sandbox.offer("update");
 
@@ -325,4 +337,24 @@ fn on_a_terminal_yes_adds_them() {
 
     assert_eq!(sandbox.allow(), all_rules());
     assert_eq!(sandbox.recorded(), Some(all_rules()));
+}
+
+#[test]
+fn rules_added_to_another_settings_file_never_remove_the_humans_own() {
+    let sandbox = Sandbox::new();
+    sandbox.write_settings(json!({"permissions": {"allow": [FEED]}}));
+    let other = sandbox.dir.path().join("other/settings.json");
+    let mut elsewhere = Command::new(LOOPHERD);
+    elsewhere.args(["install-allows", "--settings"]).arg(&other);
+    sandbox.env(&mut elsewhere);
+    assert!(elsewhere.output().unwrap().status.success());
+
+    let update = sandbox.offer("update");
+    sandbox.loopherd(&["--remove"]);
+
+    assert_eq!(stdout(&update), "");
+    assert_eq!(sandbox.allow(), vec![FEED.to_string()]);
+    let other: Value = serde_json::from_str(&fs::read_to_string(other).unwrap()).unwrap();
+    assert_eq!(other["permissions"]["allow"], json!(all_rules()));
+    assert!(sandbox.record().exists());
 }

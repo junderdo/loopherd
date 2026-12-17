@@ -101,7 +101,8 @@ for the commands a lead runs (`feed`, `add`, `tell`, `report`, `status`,
 the settings file up, and writes no deny rules. Your project's own
 commands are yours to allow.
 
-It records the rules it added in `allows` in loopherd's state dir. A rule
+It records the rules it added to each settings file in `allows` in
+loopherd's state dir, so a run against one file never touches another's. A rule
 already in your settings stays yours: it isn't recorded, and nothing
 removes it. An update adds rules new to the set and drops recorded ones
 taken out of it, asking nothing, and only where you took the offer; a

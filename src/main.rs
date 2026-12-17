@@ -664,8 +664,9 @@ enum Command {
     },
     /// Allow the shepherd's routine loopherd commands in Claude's user settings: the
     /// lead's list plus watch, broker-restart, lead and spawn, each as `Bash(loopherd
-    /// <cmd>)` and `Bash(loopherd <cmd> *)`. Records the rules it adds in `allows` in
-    /// the state dir; one already there is yours and never recorded or removed. A
+    /// <cmd>)` and `Bash(loopherd <cmd> *)`. Records the rules it adds to each settings
+    /// file in `allows` in the state dir; one already there is yours and never recorded
+    /// or removed. A
     /// re-run adds new rules and drops recorded ones no longer in the set, and leaves
     /// out a recorded rule you deleted. Backs the settings file up before changing it.
     InstallAllows {

@@ -54,7 +54,7 @@ pub struct Change {
 /// install it also drops recorded rules no longer in the set, and leaves out a
 /// recorded rule the human deleted.
 pub fn install(settings: &Path, record: &Path, now: SystemTime) -> Result<Change> {
-    let recorded = read_record(record)?.unwrap_or_default();
+    let recorded = read_record(record, settings)?.unwrap_or_default();
     let wanted = rules();
     let mut change = Change::default();
     let outcome = install_hook::edit(settings, now, |root| {
@@ -78,21 +78,22 @@ pub fn install(settings: &Path, record: &Path, now: SystemTime) -> Result<Change
     change.backup = backup_of(outcome);
     let kept = recorded.into_iter().filter(|rule| wanted.contains(rule));
     let now_recorded: Vec<String> = kept.chain(change.added.iter().cloned()).collect();
-    write_record(record, &now_recorded)?;
+    write_record(record, settings, Some(&now_recorded))?;
     Ok(change)
 }
 
 /// [`install`], only where a record says an earlier run took the offer.
 pub fn update(settings: &Path, record: &Path, now: SystemTime) -> Result<Option<Change>> {
-    match read_record(record)? {
+    match read_record(record, settings)? {
         Some(_) => install(settings, record, now).map(Some),
         None => Ok(None),
     }
 }
 
-/// Takes out the recorded rules still in the settings, then the record.
+/// Takes out the rules recorded for these settings that are still in them,
+/// then their entry in the record.
 pub fn remove(settings: &Path, record: &Path, now: SystemTime) -> Result<Change> {
-    let recorded = read_record(record)?.unwrap_or_default();
+    let recorded = read_record(record, settings)?.unwrap_or_default();
     let mut change = Change::default();
     if !recorded.is_empty() {
         let outcome = install_hook::edit(settings, now, |root| {
@@ -106,11 +107,8 @@ pub fn remove(settings: &Path, record: &Path, now: SystemTime) -> Result<Change>
         })?;
         change.backup = backup_of(outcome);
     }
-    match fs::remove_file(record) {
-        Ok(()) => Ok(change),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(change),
-        Err(e) => Err(e).with_context(|| format!("remove {}", record.display())),
-    }
+    write_record(record, settings, None)?;
+    Ok(change)
 }
 
 fn backup_of(outcome: Outcome) -> Option<PathBuf> {
@@ -160,24 +158,65 @@ fn rewrite_allow(root: &mut Map<String, Value>, drop: &[String], add: &[String])
     Ok(())
 }
 
-/// The recorded rules, one a line; `None` when no run has recorded any.
-fn read_record(record: &Path) -> Result<Option<Vec<String>>> {
-    match fs::read_to_string(record) {
-        Ok(text) => Ok(Some(
-            text.lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(str::to_string)
-                .collect(),
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("read {}", record.display())),
+/// The settings file a path names, spelled one way however it's given, so
+/// each settings file keeps its own entry in the record.
+fn settings_key(settings: &Path) -> Result<String> {
+    let file = std::path::absolute(install_hook::through_symlinks(settings)?)
+        .with_context(|| format!("resolve {}", settings.display()))?;
+    let resolved = file.ancestors().skip(1).find_map(|dir| {
+        let real = fs::canonicalize(dir).ok()?;
+        Some(real.join(file.strip_prefix(dir).ok()?))
+    });
+    Ok(resolved.unwrap_or(file).to_string_lossy().into_owned())
+}
+
+/// Each settings file's recorded rules, keyed by [`settings_key`].
+fn read_entries(record: &Path) -> Result<Map<String, Value>> {
+    let text = match fs::read_to_string(record) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", record.display())),
+    };
+    match serde_json::from_str(&text) {
+        Ok(Value::Object(entries)) => Ok(entries),
+        _ => bail!(
+            "{} is not loopherd's record of allow rules",
+            record.display()
+        ),
     }
 }
 
-/// Written even when empty: an empty record still says the offer was taken.
-fn write_record(record: &Path, rules: &[String]) -> Result<()> {
-    let text: String = rules.iter().map(|rule| format!("{rule}\n")).collect();
-    install_hook::write_atomically(record, text.as_bytes())
+/// The rules recorded for `settings`; `None` when no run has recorded any there.
+fn read_record(record: &Path, settings: &Path) -> Result<Option<Vec<String>>> {
+    let key = settings_key(settings)?;
+    let Some(rules) = read_entries(record)?.remove(&key) else {
+        return Ok(None);
+    };
+    serde_json::from_value(rules)
+        .map(Some)
+        .with_context(|| format!("read {}'s entry in {}", key, record.display()))
+}
+
+/// Sets `settings`' entry, or with `None` drops it, removing the record once
+/// it's empty. An empty entry is kept: it still says the offer was taken.
+fn write_record(record: &Path, settings: &Path, rules: Option<&[String]>) -> Result<()> {
+    let key = settings_key(settings)?;
+    let mut entries = read_entries(record)?;
+    match rules {
+        Some(rules) => entries.insert(key, rules.into()),
+        None => entries.remove(&key),
+    };
+    if entries.is_empty() {
+        return match fs::remove_file(record) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", record.display()))
+            }
+            _ => Ok(()),
+        };
+    }
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(entries))?;
+    bytes.push(b'\n');
+    install_hook::write_atomically(record, &bytes)
 }
 
 #[cfg(test)]
@@ -216,7 +255,7 @@ mod tests {
         }
 
         fn recorded(&self) -> Option<Vec<String>> {
-            read_record(&self.record()).unwrap()
+            read_record(&self.record(), &self.settings()).unwrap()
         }
 
         fn install(&self) -> Change {
@@ -342,7 +381,7 @@ mod tests {
         let mut allow = vec![old.clone()];
         allow.extend(rules().into_iter().filter(|r| *r != feed()));
         files.write_settings(json!({"permissions": {"allow": allow}}));
-        write_record(&files.record(), &allow).unwrap();
+        write_record(&files.record(), &files.settings(), Some(&allow)).unwrap();
 
         let change = files.install();
 
@@ -431,5 +470,45 @@ mod tests {
         assert!(format!("{err:#}").contains("not an array"), "{err:#}");
         assert_eq!(fs::read_to_string(files.settings()).unwrap(), before);
         assert_eq!(files.recorded(), None);
+    }
+
+    #[test]
+    fn each_settings_file_keeps_its_own_record() {
+        let files = Files::new();
+        let other = files.dir.path().join("other/settings.json");
+        files.write_settings(json!({"permissions": {"allow": [feed()]}}));
+        install(&other, &files.record(), SystemTime::now()).unwrap();
+
+        let change = files.install();
+        remove(&files.settings(), &files.record(), SystemTime::now()).unwrap();
+
+        assert_eq!(change.theirs, vec![feed()]);
+        assert_eq!(files.allow(), vec![feed()]);
+        assert_eq!(read_record(&files.record(), &other).unwrap(), Some(rules()));
+    }
+
+    #[test]
+    fn removing_one_settings_files_rules_leaves_anothers_tracked() {
+        let files = Files::new();
+        let other = files.dir.path().join("other/settings.json");
+        files.install();
+        install(&other, &files.record(), SystemTime::now()).unwrap();
+
+        remove(&other, &files.record(), SystemTime::now()).unwrap();
+        remove(&files.settings(), &files.record(), SystemTime::now()).unwrap();
+
+        assert_eq!(files.allow(), Vec::<String>::new());
+        assert!(!files.record().exists());
+    }
+
+    #[test]
+    fn another_spelling_of_the_same_settings_file_finds_its_record() {
+        let files = Files::new();
+        files.install();
+        let spelled = files.dir.path().join("claude/../claude/settings.json");
+
+        remove(&spelled, &files.record(), SystemTime::now()).unwrap();
+
+        assert_eq!(files.allow(), Vec::<String>::new());
     }
 }
