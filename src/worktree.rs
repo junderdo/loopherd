@@ -1406,7 +1406,11 @@ impl Borrowed {
         };
         let main = repo.to_str().context("repo path is not UTF-8")?;
         let refspec = format!("+{tracking}:{tracking}");
+        // The main checkout's carried protocol.*.allow is for origin; this
+        // fetch reads the main checkout itself, by path.
         in_clone(&[
+            "-c",
+            "protocol.file.allow=always",
             "fetch",
             "--quiet",
             "--no-recurse-submodules",
@@ -4066,6 +4070,22 @@ mod tests {
         let main = carried(&repo.join(".git/config"));
         assert!(main.contains("credential.helper cache"), "{main}");
         assert_eq!(carried(&borrowed.dir.path().join("config")), main);
+    }
+
+    #[test]
+    fn a_kept_clone_catches_up_where_the_main_checkout_bans_local_fetches() {
+        for key in ["protocol.file.allow", "protocol.allow"] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let (kept, answer) = kept_behind_origin(root.path(), &repo);
+            let (served, _) = flaky_origin(root.path(), 0..=0, "");
+            origin_aliased_to(&repo, &served);
+            git_in(&repo, &["config", key, "never"]);
+
+            catch_up(&repo, &kept, "feat/x", CATCH_UP_TIMEOUT).unwrap();
+
+            assert_eq!(head(&kept), answer, "{key}");
+        }
     }
 
     #[test]
