@@ -2070,10 +2070,16 @@ fn move_detached_clone(
         || (has_commit(repo, &clone.head) && is_ancestor(repo, &clone.head, sha)?)
         // A PR reviewer's clone, left at the PR's head.
         || clone.held_elsewhere(repo, &clone.head, None, &mut None)?;
-    if !clean || !held {
+    if !clean {
         bail!(
             "{path} has commits or changes not on {base}; save or drop them, \
              or remove the clone, so it can start at {base}"
+        );
+    }
+    if !held {
+        bail!(
+            "{path}'s HEAD is on no origin branch and not on {base}; push or drop \
+             its commits, or remove the clone, so it can start at {base}"
         );
     }
     if clone.head == sha && clone.branch.is_none() {
@@ -4644,14 +4650,7 @@ mod tests {
 
         let err = ensure_detached_clone(&repo, "lead-h").unwrap_err();
 
-        assert_eq!(
-            format!("{err:#}"),
-            format!(
-                "{} has commits or changes not on origin/main; save or drop them, \
-                 or remove the clone, so it can start at origin/main",
-                wt.display()
-            )
-        );
+        assert_eq!(format!("{err:#}"), on_no_origin_branch(&wt));
         assert_eq!(head(&wt), start);
     }
 
@@ -4715,14 +4714,7 @@ mod tests {
 
         let err = ensure_detached_clone(&repo, "lead-h").unwrap_err();
 
-        assert_eq!(
-            format!("{err:#}"),
-            format!(
-                "{} has commits or changes not on origin/main; save or drop them, \
-                 or remove the clone, so it can start at origin/main",
-                wt.display()
-            )
-        );
+        assert_eq!(format!("{err:#}"), on_no_origin_branch(&wt));
         assert_eq!(head(&wt), start);
     }
 
@@ -4826,7 +4818,20 @@ mod tests {
             std::fs::write(wt.join("README"), "edited").unwrap();
             git_in(wt, &["add", "README"]);
         };
-        for change in [&own_commit as &dyn Fn(&Path), &staged] {
+        let changes_refusal = |wt: &Path| {
+            format!(
+                "{} has commits or changes not on origin/main; save or drop them, \
+                 or remove the clone, so it can start at origin/main",
+                wt.display()
+            )
+        };
+        for (change, refusal) in [
+            (
+                &own_commit as &dyn Fn(&Path),
+                &on_no_origin_branch as &dyn Fn(&Path) -> String,
+            ),
+            (&staged, &changes_refusal),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let repo = repo_with_origin(root.path());
             let wt = ensure_detached_clone(&repo, "groom-h").unwrap();
@@ -4837,17 +4842,18 @@ mod tests {
 
             let err = ensure_detached_clone(&repo, "groom-h").unwrap_err();
 
-            assert_eq!(
-                format!("{err:#}"),
-                format!(
-                    "{} has commits or changes not on origin/main; save or drop them, \
-                     or remove the clone, so it can start at origin/main",
-                    wt.display()
-                )
-            );
+            assert_eq!(format!("{err:#}"), refusal(&wt));
             assert_eq!(head(&wt), start);
             assert_eq!(std::fs::read_to_string(wt.join("README")).ok(), readme);
         }
+    }
+
+    fn on_no_origin_branch(wt: &Path) -> String {
+        format!(
+            "{}'s HEAD is on no origin branch and not on origin/main; push or drop \
+             its commits, or remove the clone, so it can start at origin/main",
+            wt.display()
+        )
     }
 
     /// A worker clone checked out at the head of `feat/pr`, an open PR's
@@ -4879,6 +4885,63 @@ mod tests {
         let repo = repo_with_origin(root.path());
         let wt = ensure_detached_clone(&repo, "pr-review-7").unwrap();
         detach_at_open_pr(&repo, &wt);
+
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_reused_lead_clone_at_an_open_prs_head_moves_to_origins_default_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+        std::fs::write(wt.join("notes.txt"), "scratch").unwrap();
+        detach_at_open_pr(&repo, &wt);
+
+        ensure_detached_clone(&repo, "lead-h").unwrap();
+
+        assert_eq!(head(&wt), head_of(&repo, "origin/main"));
+        assert_eq!(current_branch(&wt), "");
+        assert!(wt.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn a_reused_clone_at_a_force_pushed_prs_old_head_is_refused_as_on_no_origin_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "pr-review-7").unwrap();
+        detach_at_open_pr(&repo, &wt);
+        let reviewed = head(&wt);
+        let pr = worktree_path(&repo, "feat/pr");
+        git_in(&pr, &["reset", "--quiet", "--hard", "origin/main"]);
+        commit_file(&pr, "rewritten.txt", "round two\n");
+        git_in(
+            &pr,
+            &["push", "--quiet", "--force", "origin", "HEAD:feat/pr"],
+        );
+
+        let err = ensure_detached_clone(&repo, "pr-review-7").unwrap_err();
+
+        assert_eq!(format!("{err:#}"), on_no_origin_branch(&wt));
+        assert_eq!(head(&wt), reviewed);
+    }
+
+    #[test]
+    fn a_detached_clone_at_the_head_of_a_branch_since_deleted_from_origin_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "pr-review-7").unwrap();
+        commit(&wt, "pushed then deleted");
+        git_in(
+            &wt,
+            &["push", "--quiet", "origin", "HEAD:refs/heads/feat/gone"],
+        );
+        git_in(&repo, &["fetch", "--quiet", "origin"]);
+        git_in(
+            &root.path().join("origin.git"),
+            &["branch", "--quiet", "-D", "feat/gone"],
+        );
+        assert_eq!(head_of(&repo, "origin/feat/gone"), head(&wt));
 
         assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
         assert!(!wt.exists());
