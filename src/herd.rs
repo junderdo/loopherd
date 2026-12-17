@@ -5245,6 +5245,12 @@ args = ["--model", "opus"]
                 .contains("Read `loopherd --skill --section lead`")
         );
         assert!(!lead.prompt.text.contains("docs/agents/"));
+        assert!(
+            lead.prompt
+                .text
+                .contains("`loopherd land <n> <full head sha>`")
+        );
+        assert!(!lead.prompt.text.contains("background task, as it"));
 
         assert_eq!(lead.switches, Switches::default());
         assert_eq!(lead.args, ["--model", "opus"]);

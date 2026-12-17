@@ -48,20 +48,30 @@ comment <n> --body-file <scratch>/pr<n>/review-<round>-blocking.md`),
 numbered `<round>.<k>`, offering `won't fix <id>: <reason>` as Review
 rounds says, then `loopherd tell` the member to read it. Keep the files until the PR
 merges or closes.
-Before you merge a passing PR or ask to, except a grill's (D250), run `loopherd gate <full head
-sha>` when your herd file sets `[lead] gate`: your broker runs those
-checks outside your sandbox on that head merged with origin's default
-branch, sockets and all. For a PR into another branch (a stacked PR's
-parent, a release branch), add `--base <branch>` from `gh pr view <n>
---json baseRefName`; the gate otherwise checks it against the default
-branch, not its real base. Once a stacked PR's parent is squash-merged,
-`loopherd tell` the member to merge `origin/<default>` into the child and
-push, never force-push, before the child's gate and merge. It prints
-`gate <sha> merged with origin/<base> <base sha>: pass`, or `failed:` with the command and its output's tail
-(exit 1), which goes back to the member. It refuses a sha not on one of
-origin's branches, and without a `gate` ask the human to add one. It can
-take many minutes, so run it as a background task and act on its
-completion; killed mid-wait, it runs on unread.
+Before you merge a passing PR or ask to, run `loopherd land <n> <full
+head sha>` with the head your reviewer verified, then end your turn
+(D270). It answers at once; a
+waiter your broker starts waits for every check on that head, Windows
+included, runs your gate on it merged with its PR's base, sockets and
+all, then squash-merges pinned to the sha with `merge` on, or with
+`merge` off files the merge question for you. With `merge` on, success brings the usual
+`<member> merged` line. It wakes you with a `land` line only on a failed
+check, gate or merge, a conflict or a moved head: send a failure or
+conflict back to the member, and land a fixed PR's new head after its
+next round passes. One land runs per PR, so a second for it is refused;
+it stops without merging if you retire. Where it refuses (on Windows), run `loopherd gate
+<full head sha>` yourself, adding `--base <branch>` from `gh pr view <n> --json
+baseRefName` for a PR into another branch (a stacked PR's parent, a
+release branch), and merge or ask as Asking to merge in your core says.
+It prints `gate <sha> merged with origin/<base> <base sha>: pass`, or
+`failed:` with the command and its output's tail (exit 1), which goes
+back to the member. It refuses a sha not on one of origin's branches.
+When your herd file sets no `[lead] gate`, land waits on the checks,
+then wakes you saying it ran none: ask the human to add one, or ask the
+shepherd as below. Once a stacked PR's
+parent is squash-merged, `loopherd tell` the member to merge
+`origin/<default>` into the child and push, never force-push, before the
+child's land.
 When the shepherd runs your herd's gates instead, ask with `loopherd
 report --kind gate "Gate request: #<n> <branch> at <full sha>"`, not a
 note, and end your turn. Like a question, it waits until a prompt
@@ -165,11 +175,11 @@ Attended members are the human's (D112). Your broker refuses
 attended template; your watch shows only its `done`, `merged` and `gone`.
 A grill's `done` carries its PR (D250). Start no reviewer and run no gate
 for it: the human approved its outcome in the grill. `tell` a grill only
-after its `done`, since it replaces what the human may be typing there. With `merge` on, check that CI
-passes and it is mergeable (`gh pr view <n> --json
-mergeable,statusCheckRollup`), merge with `--squash` as for a worker's
-PR, then run the after-merge steps. Send a failing check or a conflict
-back to the grill with `loopherd tell`, the one command your broker lets
-through to it. With `merge` off, relay it as a `question` carrying the
-merge line for the head whose CI you checked. After its merge, move its card to Done and run `feed`, which
+after its `done`, since it replaces what the human may be typing there.
+Hand its PR to `loopherd land <n> <full head sha>` as for a worker's: on
+an attended member's PR it waits on the checks alone, runs no gate, and
+merges with `merge` on or asks the human with it off. Send a failing
+check or a conflict it wakes you with back to the grill with `loopherd
+tell`, the one command your broker lets through to it, then run the
+after-merge steps once it merges. After its merge, move its card to Done and run `feed`, which
 reaps it.

@@ -55,20 +55,25 @@ For an attended `grill-<n>`, whose pane that feed's reap closes before it can
 ping the shepherd, then run
 `loopherd report "grill-<n> merged: LH-<n> closed out"` (D145).
 
-Before merging a verified PR other than a grill's, or asking the human to, run `loopherd gate
-<full head sha>`, with `--base <branch>` for a PR stacked on another
-branch (once that parent is squash-merged, tell the member to merge
-origin/main into the child and push, never force-push, before its gate): your broker runs the herd's full check gate on that head merged
-with its base (main by default), outside your sandbox; run it as a background task, as it
-takes minutes. Merge, or ask, only on its `pass`
-line, and put that line in a merge question; on `failed`, send the failing
-command and its tail back to the member. When the shepherd runs your gates
-instead, ask with `loopherd report --kind gate "Gate request: #<n> <branch> at
-<full sha>"`, not a note, and end your turn; it waits like a question.
+Before merging a verified PR, a grill's included, or asking the human to,
+run `loopherd land <n> <full head sha>` with the head your reviewer
+verified (none for a grill: the head whose `done` it sent), then end your
+turn. Your broker waits for every check on that head, runs the herd's gate
+on it merged with its base (none for a grill), and merges, or with merge off
+asks the human for you. It wakes you only on a failed check, gate or merge,
+a conflict or a moved head: send the failure back to the member, and land
+the fixed head after its next round passes. Where land refuses, run
+`loopherd gate <full head sha>` yourself (`--base <branch>` for a PR stacked
+on another branch) and merge, or ask, only on its `pass` line. Once a
+stacked PR's parent is squash-merged, tell the member to merge origin/main
+into the child and push, never force-push, before its land. When the
+shepherd runs your gates instead, ask with `loopherd report --kind gate
+"Gate request: #<n> <branch> at <full sha>"`, not a note, and end your
+turn; it waits like a question.
 
 When you need the human, run `loopherd report --kind question "<the exact
-question>"` and end your turn. With merge off, a merge question carries the PR
-link, any PR that must merge first, and the line
+question>"` and end your turn. With merge off where land can't ask, a merge
+question carries the PR link, any PR that must merge first, and the line
 `! GH_TOKEN=$(gh auth token --user <gh-user>) gh pr merge <n> --squash --match-head-commit <full sha>`
 for the head your reviewer verified, without `--delete-branch`. Single-quote that
 question ('...', not "..."): double quotes run the $(...) and leak the token.
