@@ -481,10 +481,7 @@ pub fn confined(paths: &Paths, herd: &str, machine: &Machine) -> Result<Confined
     let config = paths.config_dir();
     let helpers = (machine.credential_helpers)(&paths.home);
     let mut deny_read = human_credentials(&paths.home, machine.env, &helpers);
-    let claude_dirs = [
-        Some(paths.home.clone()),
-        paths.claude_config_dir.clone(),
-    ];
+    let claude_dirs = [Some(paths.home.clone()), paths.claude_config_dir.clone()];
     // Literal paths: a glob here is expanded at each sandbox start, and one renamed away fails it.
     for dir in claude_dirs.into_iter().flatten() {
         deny_read.extend(

@@ -1267,8 +1267,11 @@ pub fn clone_heads(clone: &Path, branch: &str) -> Vec<String> {
             let file = crate::report::plain_file_to_read(&git.join(name)).ok();
             let loose = file
                 .and_then(|file| {
-                    std::io::Read::read_to_string(&mut std::io::Read::take(file, 1 << 10), &mut text)
-                        .ok()
+                    std::io::Read::read_to_string(
+                        &mut std::io::Read::take(file, 1 << 10),
+                        &mut text,
+                    )
+                    .ok()
                 })
                 .map(|_| text.trim().to_string());
             loose.or_else(|| in_packed.take())

@@ -798,7 +798,15 @@ mod tests {
         };
 
         for req in [&clone, &linked] {
-            spawn(&herdr(), &mut ledger, &mailboxes, req, Some("w1"), Some(&trust)).unwrap();
+            spawn(
+                &herdr(),
+                &mut ledger,
+                &mailboxes,
+                req,
+                Some("w1"),
+                Some(&trust),
+            )
+            .unwrap();
         }
 
         assert_eq!(
