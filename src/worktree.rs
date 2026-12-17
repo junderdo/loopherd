@@ -1243,7 +1243,8 @@ fn remove_clone(path: &Path) -> Result<()> {
 /// The heads of `branch` and of origin's `branch` in `clone`, read from its
 /// ref files and `packed-refs` without running git there: its member can plant
 /// a config, symlink or FIFO in its `.git`. A linked worktree, whose `.git` is
-/// a file, has none of its own.
+/// a file, has none of its own; nor has a clone in the reftable ref format,
+/// whose refs this doesn't read (D293).
 pub fn clone_heads(clone: &Path, branch: &str) -> Vec<String> {
     let git = clone.join(".git");
     let is_dir = git.symlink_metadata().is_ok_and(|meta| meta.is_dir());
@@ -1254,31 +1255,62 @@ pub fn clone_heads(clone: &Path, branch: &str) -> Vec<String> {
     {
         return vec![];
     }
-    let read = |path: &Path| {
-        let mut text = String::new();
-        let file = crate::report::plain_file_to_read(path).ok()?;
-        std::io::Read::read_to_string(&mut std::io::Read::take(file, 1 << 20), &mut text).ok()?;
-        Some(text)
-    };
-    let packed = read(&git.join("packed-refs")).unwrap_or_default();
     let names = [
         format!("refs/heads/{branch}"),
         format!("refs/remotes/origin/{branch}"),
     ];
+    let mut packed = packed_heads(&git.join("packed-refs"), &names);
     names
         .iter()
-        .filter_map(|name| {
-            let loose = read(&git.join(name)).map(|text| text.trim().to_string());
-            let in_packed = || {
-                packed.lines().find_map(|line| {
-                    let (head, packed_name) = line.split_once(' ')?;
-                    (packed_name == name).then(|| head.to_string())
+        .zip(packed.iter_mut())
+        .filter_map(|(name, in_packed)| {
+            let mut text = String::new();
+            let file = crate::report::plain_file_to_read(&git.join(name)).ok();
+            let loose = file
+                .and_then(|file| {
+                    std::io::Read::read_to_string(
+                        &mut std::io::Read::take(file, 1 << 10),
+                        &mut text,
+                    )
+                    .ok()
                 })
-            };
-            loose.or_else(in_packed)
+                .map(|_| text.trim().to_string());
+            loose.or_else(|| in_packed.take())
         })
         .filter(|head| head.len() >= 40 && head.chars().all(|c| c.is_ascii_hexdigit()))
         .collect()
+}
+
+/// The head `packed` gives each of `names`, read a line at a time, so neither
+/// its size nor a line that isn't UTF-8 hides another line's ref.
+fn packed_heads(packed: &Path, names: &[String]) -> Vec<Option<String>> {
+    const LINE_MAX: u64 = 1 << 12;
+    let mut heads = vec![None; names.len()];
+    let Ok(file) = crate::report::plain_file_to_read(packed) else {
+        return heads;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = std::io::BufRead::read_until(
+            &mut std::io::Read::take(&mut reader, LINE_MAX),
+            b'\n',
+            &mut line,
+        );
+        if !matches!(read, Ok(1..)) {
+            return heads;
+        }
+        let Ok(text) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        let Some((head, name)) = text.trim_end().split_once(' ') else {
+            continue;
+        };
+        if let Some(i) = names.iter().position(|n| n == name) {
+            heads[i].get_or_insert_with(|| head.to_string());
+        }
+    }
 }
 
 const NOT_HELD: &str = "neither the main checkout nor origin holds";
@@ -2877,14 +2909,18 @@ fn core_ssh_command_unset(repo: &Path) -> bool {
 
 /// The git dir of the checkout at `checkout`, read from its `.git` without
 /// asking git, which would follow a `commondir` file anyone who can write the
-/// shared `.git` (a sandboxed lead) can plant.
+/// shared `.git` (a sandboxed lead) can plant. A `.git` file must be a plain
+/// one: a member can make its clone's a FIFO, which a read would block on.
 fn git_dir(checkout: &Path) -> Result<PathBuf> {
     let dot_git = checkout.join(".git");
     if dot_git.is_dir() {
         return Ok(dot_git);
     }
-    let text = std::fs::read_to_string(&dot_git)
-        .with_context(|| format!("{} is not a git checkout", checkout.display()))?;
+    let not_a_checkout = || format!("{} is not a git checkout", checkout.display());
+    let mut text = String::new();
+    let file = crate::report::plain_file_to_read(&dot_git).with_context(not_a_checkout)?;
+    std::io::Read::read_to_string(&mut std::io::Read::take(file, 1 << 16), &mut text)
+        .with_context(not_a_checkout)?;
     Ok(checkout.join(
         text.strip_prefix("gitdir:")
             .with_context(|| format!("{} has no gitdir line", dot_git.display()))?
@@ -3015,17 +3051,36 @@ impl PinnedGit {
     }
 }
 
+/// The largest `config.worktree` read whole to check; git would read a bigger
+/// one past any part checked, so it is refused.
+const CONFIG_WORKTREE_MAX: u64 = 1 << 20;
+
 /// Fails, with `refusal`, when `git_dir`'s `config.worktree` sets anything
-/// but sparse checkout.
+/// but sparse checkout, isn't a plain file, or is past [`CONFIG_WORKTREE_MAX`].
+/// git reads a copy, so a FIFO swapped in after the check can't block it.
 fn refuse_config_worktree(git_dir: &Path, refusal: &str) -> Result<()> {
     let file = git_dir.join("config.worktree");
-    if !file
-        .try_exists()
-        .with_context(|| format!("read {}", file.display()))?
-    {
-        return Ok(());
+    let mut text = Vec::new();
+    match crate::report::plain_file_to_read(&file) {
+        Ok(read) => {
+            let mut past_max = std::io::Read::take(read, CONFIG_WORKTREE_MAX + 1);
+            std::io::Read::read_to_end(&mut past_max, &mut text)
+                .with_context(|| format!("read {}", file.display()))?
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => bail!("{}: {e}; {refusal}", file.display()),
+    };
+    if text.len() as u64 > CONFIG_WORKTREE_MAX {
+        bail!(
+            "{} is over {CONFIG_WORKTREE_MAX} bytes, too big to check for what a sandboxed \
+             lead could have written; {refusal}",
+            file.display()
+        );
     }
-    let keys = config_values(&file, &["--name-only", "--list"])?;
+    let copy = tempfile::NamedTempFile::new().context("copy a config.worktree to read")?;
+    std::fs::write(copy.path(), &text).context("copy a config.worktree to read")?;
+    let keys = config_values(copy.path(), &["--name-only", "--list"])
+        .with_context(|| format!("read {}", file.display()))?;
     if let Some(key) = keys.lines().find(|key| !SPARSE_KEYS.contains(key)) {
         bail!(
             "{} sets {key}, which a sandboxed lead could have written; {refusal}",
@@ -7102,6 +7157,32 @@ mod tests {
             format!("{err:#}").contains("sets core.fsmonitor"),
             "{err:#}"
         );
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_config_worktree_hiding_a_setting_past_a_mebibyte_gets_no_git_run_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = linked_worktree(&repo, "feat/x");
+        git(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let ran = root.path().join("ran");
+        let padding = "# padding\n".repeat(110_000);
+        let admin = repo.join(".git/worktrees/feat-x/config.worktree");
+        std::fs::write(
+            admin,
+            format!(
+                "[core]\n\tsparseCheckout = true\n{padding}\tfsmonitor = touch {}; false\n",
+                ran.display()
+            ),
+        )
+        .unwrap();
+
+        let result = remove_if_merged(&repo, &wt);
+
+        assert!(!ran.exists(), "{result:?}");
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("too big to check"), "{err}");
         assert!(wt.exists());
     }
 

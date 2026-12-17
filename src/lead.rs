@@ -4485,6 +4485,7 @@ mod tests {
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
+            claude_config_dir: None,
             earlier: vec![],
             ..ledger.0["lead-a"].clone()
         };
@@ -4535,6 +4536,7 @@ mod tests {
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
+            claude_config_dir: None,
             earlier: vec![],
             prompt: Some("a plain spawn".into()),
             ..ledger.0["lead-h"].clone()
