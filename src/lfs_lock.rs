@@ -135,6 +135,12 @@ fn name_matches(pattern: &str, name: &str) -> bool {
 /// `lockable`.
 pub fn lockable_paths(repo: &Path) -> Result<BTreeSet<String>> {
     let listed = git_output(repo, &["ls-files", "-z"], None)?;
+    marked_lockable(repo, listed)
+}
+
+/// Those of the NUL-separated `listed` paths that `repo`'s `.gitattributes` mark
+/// `lockable`, whether or not the files exist.
+fn marked_lockable(repo: &Path, listed: Vec<u8>) -> Result<BTreeSet<String>> {
     if listed.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -211,6 +217,15 @@ pub trait LockServer {
     fn lock(&self, path: &str) -> Result<Locked>;
     fn unlock(&self, id: &str) -> Result<()>;
     fn list(&self, path: &str) -> Result<Vec<ServerLock>>;
+    /// Whether git-lfs is installed.
+    fn installed(&self) -> Result<()>;
+    /// Whether the lock endpoint answers `git lfs locks --limit 1`.
+    fn answers(&self) -> Result<()>;
+    /// Each `lfs.locksverify` git config key set, a remote's
+    /// `lfs.<url>.locksverify` included, with its value.
+    fn verifies(&self) -> Result<Vec<(String, bool)>>;
+    /// The locks the server lists as this git user's.
+    fn ours(&self) -> Result<Vec<ServerLock>>;
 }
 
 /// The [`LockServer`] of each repo.
@@ -342,6 +357,79 @@ impl LockServer for GitLfsAt {
         let listed = listed_locks(&String::from_utf8_lossy(&out))?;
         Ok(listed.into_iter().filter(|l| l.path == path).collect())
     }
+
+    fn installed(&self) -> Result<()> {
+        self.lfs_ok(&["version"]).map(drop)
+    }
+
+    fn answers(&self) -> Result<()> {
+        self.lfs_ok(&["locks", "--limit", "1"]).map(drop)
+    }
+
+    fn verifies(&self) -> Result<Vec<(String, bool)>> {
+        let mut command = crate::worktree::git_command(&self.repo, &self.repo)?;
+        command.args(["config", "--type=bool", "--get-regexp", r"^lfs\..*locksverify$"]);
+        let output = command.output().context("run git config")?;
+        // git config exits 1 when no key matches.
+        if output.status.code() == Some(1) {
+            return Ok(vec![]);
+        }
+        if !output.status.success() {
+            bail!(
+                "git config lfs.locksverify: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.rsplit_once(' '))
+            .map(|(key, value)| (key.to_string(), value == "true"))
+            .collect())
+    }
+
+    /// Asked only after [`LockServer::answers`], since `--json` prints no
+    /// locks when the server can't be reached.
+    fn ours(&self) -> Result<Vec<ServerLock>> {
+        our_locks(&self.lfs_ok(&["locks", "--verify", "--json"])?)
+    }
+}
+
+/// The `ours` half of what `git lfs locks --verify --json` printed.
+fn our_locks(stdout: &[u8]) -> Result<Vec<ServerLock>> {
+    let verified: Verified =
+        serde_json::from_slice(stdout).context("read git lfs locks --verify's answer")?;
+    Ok(verified
+        .ours
+        .into_iter()
+        .map(|lock| ServerLock {
+            id: lock.id,
+            path: lock.path,
+            owner: lock.owner.name,
+            locked_at: lock.locked_at,
+        })
+        .collect())
+}
+
+/// What `git lfs locks --verify --json` prints.
+#[derive(Deserialize)]
+struct Verified {
+    ours: Vec<OwnedLock>,
+}
+
+#[derive(Deserialize)]
+struct OwnedLock {
+    id: String,
+    path: String,
+    #[serde(default)]
+    owner: Owner,
+    #[serde(default)]
+    locked_at: String,
+}
+
+#[derive(Default, Deserialize)]
+struct Owner {
+    #[serde(default)]
+    name: String,
 }
 
 /// A lock the ledger records as loopherd's.
@@ -659,6 +747,107 @@ pub fn lock_more(
     }
 }
 
+/// The paths `sha` changes since it left `base` in `repo`, that `tree`'s
+/// `.gitattributes` mark `lockable` and the ledger doesn't record as held by
+/// `taker`: every one of them when no member is known. Asks the ledger
+/// nothing when no changed path is lockable.
+pub fn unheld(
+    server: &dyn LockServer,
+    state: &Path,
+    repo: &Path,
+    tree: &Path,
+    (base, sha): (&str, &str),
+    taker: Option<Taker>,
+) -> Result<Vec<String>> {
+    let range = format!("{base}...{sha}");
+    let changed = git_output(
+        repo,
+        &["diff", "--name-only", "-z", "--no-renames", &range],
+        None,
+    )?;
+    let lockable = marked_lockable(tree, changed).context("lockable paths")?;
+    if lockable.is_empty() {
+        return Ok(vec![]);
+    }
+    let Some(taker) = taker else {
+        return Ok(lockable.into_iter().collect());
+    };
+    let ledger = LockLedger::of(state, server).context("the LFS lock ledger")?;
+    let held = {
+        let _turn = ledger.turn()?;
+        ledger.read()?
+    };
+    Ok(lockable
+        .into_iter()
+        .filter(|path| !held.iter().any(|h| &h.path == path && taker.holds(h)))
+        .collect())
+}
+
+/// The locks the server lists as this git user's that the ledger has no
+/// record of. loopherd never unlocks them (D299).
+pub fn unrecorded(server: &dyn LockServer, state: &Path) -> Result<Vec<ServerLock>> {
+    let ours = server.ours()?;
+    if ours.is_empty() {
+        return Ok(vec![]);
+    }
+    let ledger = LockLedger::of(state, server).context("the LFS lock ledger")?;
+    let held = {
+        let _turn = ledger.turn()?;
+        ledger.read()?
+    };
+    Ok(ours
+        .into_iter()
+        .filter(|lock| !held.iter().any(|h| h.id == lock.id))
+        .collect())
+}
+
+/// How doctor and the watch name an [`unrecorded`] lock.
+pub fn unrecorded_line(lock: &ServerLock) -> String {
+    let taken = match lock.locked_at.is_empty() {
+        true => "at an unknown time".to_string(),
+        false => lock.locked_at.clone(),
+    };
+    format!(
+        "LFS lock {} on {}, taken {taken}, is this git user's with no ledger entry: \
+         it may be yours from another herd or machine",
+        lock.id, lock.path
+    )
+}
+
+#[cfg(test)]
+pub mod testing {
+    use std::path::Path;
+
+    /// A git repo in a new temp dir with `files` committed on `main`.
+    pub fn committed_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        commit_files(repo.path(), files);
+        repo
+    }
+
+    /// Makes `dir` a git repo with `files` committed on `main`.
+    pub fn commit_files(dir: &Path, files: &[(&str, &str)]) {
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        for (path, text) in files {
+            let file = dir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "files"]);
+    }
+}
+
 #[cfg(test)]
 pub mod fake {
     //! An LFS lock server in memory: any second lock of a path is a `409`,
@@ -675,6 +864,9 @@ pub mod fake {
         calls: Vec<String>,
         on_lock: Option<Arc<dyn Fn() + Send + Sync>>,
         failing_unlocks: BTreeSet<String>,
+        no_lfs: bool,
+        unreachable: bool,
+        verify: Vec<(String, bool)>,
     }
 
     #[derive(Clone)]
@@ -714,6 +906,22 @@ pub mod fake {
         pub fn fail_unlock(&self, id: &str) {
             let mut state = self.state.lock().unwrap();
             state.failing_unlocks.insert(id.to_string());
+        }
+
+        /// As if git-lfs weren't installed.
+        pub fn without_lfs(&self) {
+            self.state.lock().unwrap().no_lfs = true;
+        }
+
+        /// As if the lock endpoint couldn't be reached.
+        pub fn unreachable(&self) {
+            self.state.lock().unwrap().unreachable = true;
+        }
+
+        /// Sets the git config key `key`, such as `lfs.locksverify`.
+        pub fn set_verify(&self, key: &str, verify: bool) {
+            let mut state = self.state.lock().unwrap();
+            state.verify.push((key.to_string(), verify));
         }
     }
 
@@ -782,6 +990,37 @@ pub mod fake {
                 .cloned()
                 .collect())
         }
+
+        fn installed(&self) -> Result<()> {
+            match self.server.state.lock().unwrap().no_lfs {
+                true => bail!("git: 'lfs' is not a git command"),
+                false => Ok(()),
+            }
+        }
+
+        fn answers(&self) -> Result<()> {
+            let mut state = self.server.state.lock().unwrap();
+            state.calls.push("answers".into());
+            match state.unreachable {
+                true => bail!("Error while retrieving locks: connection refused"),
+                false => Ok(()),
+            }
+        }
+
+        fn verifies(&self) -> Result<Vec<(String, bool)>> {
+            Ok(self.server.state.lock().unwrap().verify.clone())
+        }
+
+        fn ours(&self) -> Result<Vec<ServerLock>> {
+            let mut state = self.server.state.lock().unwrap();
+            state.calls.push("ours".into());
+            Ok(state
+                .locks
+                .iter()
+                .filter(|l| l.owner == self.user)
+                .cloned()
+                .collect())
+        }
     }
 
     impl LockServers for FakeUser {
@@ -794,6 +1033,7 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::fake::FakeLfs;
+    use super::testing::committed_repo;
     use super::*;
 
     const NOW: Duration = Duration::from_secs(1_797_000_000);
@@ -911,29 +1151,6 @@ mod tests {
             "notes.txt names no path .gitattributes marks lockable"
         );
         assert!(expand(&strings(&["*.umap"]), &lockable).is_err());
-    }
-
-    fn committed_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
-        let repo = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo.path())
-                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-        };
-        git(&["init", "--quiet", "-b", "main"]);
-        for (path, text) in files {
-            let file = repo.path().join(path);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, text).unwrap();
-        }
-        git(&["add", "."]);
-        git(&["commit", "--quiet", "-m", "files"]);
-        repo
     }
 
     #[test]
@@ -1175,6 +1392,18 @@ mod tests {
             fn list(&self, _: &str) -> Result<Vec<ServerLock>> {
                 Ok(vec![])
             }
+            fn installed(&self) -> Result<()> {
+                self.0.installed()
+            }
+            fn answers(&self) -> Result<()> {
+                self.0.answers()
+            }
+            fn verifies(&self) -> Result<Vec<(String, bool)>> {
+                self.0.verifies()
+            }
+            fn ours(&self) -> Result<Vec<ServerLock>> {
+                self.0.ours()
+            }
         }
         let state = tempfile::tempdir().unwrap();
         let server = FakeLfs::new("o");
@@ -1364,5 +1593,72 @@ mod tests {
         assert_eq!(kept, Vec::<String>::new());
         assert_eq!(server.locks(), []);
         assert_eq!(ledger(state.path(), &me), []);
+    }
+
+    #[test]
+    fn a_lock_of_this_user_the_ledger_has_no_record_of_is_unrecorded_and_left() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "lh-1");
+        me.lock("b.psd").unwrap();
+        server.as_user("them").lock("c.psd").unwrap();
+
+        let found = unrecorded(&me, state.path()).unwrap();
+
+        assert_eq!(
+            found.iter().map(unrecorded_line).collect::<Vec<_>>(),
+            [
+                "LFS lock L2 on b.psd, taken 2026-12-17T10:00:02Z, is this git user's with no \
+                 ledger entry: it may be yours from another herd or machine"
+            ]
+        );
+        assert_eq!(server.locks().len(), 3);
+        assert!(!server.calls().iter().any(|c| c.starts_with("unlock")));
+    }
+
+    #[test]
+    fn our_locks_are_the_ours_half_of_a_verified_listing_with_owner_and_time() {
+        let stdout = br#"{"ours":[{"id":"67673948","path":"a.bin","owner":{"name":"snuedev"},
+            "locked_at":"2026-12-17T18:15:00Z"}],"theirs":[{"id":"9","path":"b.bin",
+            "owner":{"name":"Key x"},"locked_at":"2026-12-17T18:16:00Z"}]}"#;
+
+        assert_eq!(
+            our_locks(stdout).unwrap(),
+            [ServerLock {
+                id: "67673948".into(),
+                path: "a.bin".into(),
+                owner: "snuedev".into(),
+                locked_at: "2026-12-17T18:15:00Z".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn locksverify_is_read_plain_and_per_remote_as_a_bool() {
+        let repo = committed_repo(&[("a.txt", "x")]);
+        let at = GitLfsAt {
+            repo: repo.path().to_path_buf(),
+        };
+        assert_eq!(at.verifies().unwrap(), []);
+        let set = |key: &str, value: &str| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(["config", key, value])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        set("lfs.locksverify", "no");
+        set("lfs.https://host/o/r.git/info/lfs.locksverify", "true");
+
+        assert_eq!(
+            at.verifies().unwrap(),
+            [
+                ("lfs.locksverify".to_string(), false),
+                ("lfs.https://host/o/r.git/info/lfs.locksverify".to_string(), true),
+            ]
+        );
     }
 }

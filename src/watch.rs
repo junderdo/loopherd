@@ -27,6 +27,7 @@ use crate::pane_event::{
     block_noted, record_blocked, record_blocked_at_start, record_blocked_with, record_gone_after,
     retracted,
 };
+use crate::lfs_lock::LockServers;
 use crate::pause;
 use crate::process::{Procs, live};
 use crate::report::{Body, Filter, Mailbox, Mailboxes, Pending, Stop, member_of_own_pane};
@@ -59,8 +60,10 @@ pub mod line {
     pub const NO_BROKER: &str = "no broker";
     /// After a lead's name, once its handoff has gone past the restart grace.
     pub const NO_START: &str = "no start after handoff";
+    /// After a herd's name: an LFS lock of this git user's the lock ledger lacks.
+    pub const UNRECORDED_LOCK: &str = "unrecorded lock";
     #[cfg(test)]
-    pub const ALL: [&str; 17] = [
+    pub const ALL: [&str; 18] = [
         PAUSED,
         FINISHED,
         FAILED,
@@ -78,6 +81,7 @@ pub mod line {
         OUT_OF_WORK,
         NO_BROKER,
         NO_START,
+        UNRECORDED_LOCK,
     ];
 }
 
@@ -136,6 +140,8 @@ pub struct Request<'a> {
     pub paused: &'a dyn Paused,
     /// Where the claimable check sees a feed running.
     pub locks: &'a dyn Locks,
+    /// The LFS lock servers the checks list this git user's locks on.
+    pub lfs: &'a dyn LockServers,
     /// How long each check's command may run. The shepherd's watch reads it
     /// only when it has a herd to check, and warns rather than fails on it.
     pub check_timeout: fn() -> Result<Duration>,
@@ -231,6 +237,7 @@ pub fn watch(
             paths,
             paused: req.paused,
             locks: req.locks,
+            lfs: req.lfs,
             procs: req.procs,
             timeout: (req.check_timeout)()?,
             fired: Fired::load(mailboxes, name, created),
@@ -246,6 +253,7 @@ pub fn watch(
             paths,
             paused: req.paused,
             locks: req.locks,
+            lfs: req.lfs,
             procs: req.procs,
             mailboxes,
             herds: req.herds,
@@ -825,6 +833,7 @@ struct Checks<'a> {
     paths: &'a Paths,
     paused: &'a dyn Paused,
     locks: &'a dyn Locks,
+    lfs: &'a dyn LockServers,
     procs: &'a dyn Procs,
     timeout: Duration,
     fired: Fired,
@@ -849,6 +858,7 @@ impl Checks<'_> {
             paths: self.paths,
             paused: self.paused,
             locks: self.locks,
+            lfs: self.lfs,
             procs: self.procs,
             budget: &budget,
         };
@@ -877,6 +887,8 @@ struct RoundWarned {
     unreadable_pause: Option<String>,
     /// Why the other watch's fired marks were last unreadable.
     unreadable_other: Option<String>,
+    /// Why this git user's LFS locks were last unlisted.
+    unlisted_locks: Option<String>,
 }
 
 /// One herd's round of a lead's checks, which a lead's watch runs for its
@@ -888,6 +900,7 @@ struct HerdRound<'a> {
     paths: &'a Paths,
     paused: &'a dyn Paused,
     locks: &'a dyn Locks,
+    lfs: &'a dyn LockServers,
     procs: &'a dyn Procs,
     budget: &'a Budget,
 }
@@ -980,6 +993,12 @@ impl HerdRound<'_> {
                 }
             }
         }
+        if budget.left().is_some() {
+            let found = self.unrecorded_locks();
+            let problem = found.as_ref().err().map(|e| format!("warning: {herd}: {e:#}"));
+            warn_once(&mut warned.unlisted_locks, problem, warn);
+            events.extend(found.into_iter().flatten());
+        }
         // Read last, so a pause during the member checks counts.
         let reading = self.paused.read(herd);
         let warning = reading.warning(herd);
@@ -1067,6 +1086,37 @@ impl HerdRound<'_> {
             .chain(low)
             .chain(out)
             .chain(events)
+            .collect())
+    }
+
+    /// An event for each lock the LFS server lists as this git user's on the
+    /// herd's repo that the lock ledger has no record of, once per lock;
+    /// none when the repo marks nothing `lockable`. Nothing unlocks them (D299).
+    fn unrecorded_locks(&self) -> Result<Vec<Event>> {
+        let herd = self.herd;
+        // Feed and doctor report a repo they can't read.
+        let lockable = herd::repo(self.paths, herd)
+            .and_then(|repo| Ok((crate::lfs_lock::lockable_paths(&repo)?, repo)));
+        let Ok((lockable, repo)) = lockable else {
+            return Ok(vec![]);
+        };
+        if lockable.is_empty() {
+            return Ok(vec![]);
+        }
+        let server = self.lfs.at(&repo);
+        let locks = crate::lfs_lock::unrecorded(&*server, &self.paths.state)
+            .context("list this git user's LFS locks")?;
+        Ok(locks
+            .iter()
+            .map(|lock| Event {
+                key: format!("{herd} {} {}", line::UNRECORDED_LOCK, lock.id),
+                line: format!(
+                    "{herd} {}  {}",
+                    line::UNRECORDED_LOCK,
+                    crate::lfs_lock::unrecorded_line(lock)
+                ),
+                covers: None,
+            })
             .collect())
     }
 
@@ -1162,6 +1212,7 @@ struct Unled<'a> {
     paths: &'a Paths,
     paused: &'a dyn Paused,
     locks: &'a dyn Locks,
+    lfs: &'a dyn LockServers,
     procs: &'a dyn Procs,
     /// Where the leads' fired marks are.
     mailboxes: &'a dyn Mailboxes,
@@ -1331,6 +1382,7 @@ impl Unled<'_> {
                 paths: self.paths,
                 paused: self.paused,
                 locks: self.locks,
+                lfs: self.lfs,
                 procs: self.procs,
                 budget: &budget,
             };
@@ -2545,6 +2597,7 @@ mod tests {
         herd_files: None,
         paused: &crate::authority::Unpaused,
         locks: &crate::authority::FreeLocks,
+        lfs: &crate::lfs_lock::GitLfs,
         check_timeout: || bail!("no check timeout in this test"),
         shepherd_handoff: None,
         notify_own: None,
@@ -3364,6 +3417,7 @@ mod tests {
         herd_files: None,
         paused: &crate::authority::Unpaused,
         locks: &crate::authority::FreeLocks,
+        lfs: &crate::lfs_lock::GitLfs,
         check_timeout: || bail!("no check timeout in this test"),
         shepherd_handoff: None,
         notify_own: None,
@@ -7432,6 +7486,78 @@ mod tests {
             ..world.request("w9:p0")
         };
         assert_eq!(run(&world.herdr, &file, &dir, &req, &mut clock), None);
+    }
+
+    impl Checked {
+        /// Makes the herd's repo a git repo marking `a.psd` lockable.
+        fn lockable(&self) {
+            crate::lfs_lock::testing::commit_files(
+                self.repo.path(),
+                &[(".gitattributes", "*.psd lockable\n"), ("a.psd", "x")],
+            );
+        }
+
+        /// One poll of a fresh lead's watch, or the shepherd's, listing locks on `lfs`.
+        fn once_on(&self, lfs: &crate::lfs_lock::fake::FakeUser, lead: bool) -> Option<Vec<String>> {
+            let dir = self.config.path().join("reports");
+            let req = match lead {
+                true => Request {
+                    lfs,
+                    ..self.request("w9:p0")
+                },
+                false => Request {
+                    lfs,
+                    ..self.shepherd_request()
+                },
+            };
+            run(&self.herdr, &self.ledger, &dir, &req, &mut steps(|_| {}))
+        }
+    }
+
+    const UNRECORDED_A: &str = "cards unrecorded lock  LFS lock L1 on a.psd, taken \
+        2026-12-17T10:00:01Z, is this git user's with no ledger entry: it may be yours \
+        from another herd or machine";
+
+    #[test]
+    fn a_leads_watch_reports_an_unrecorded_lock_of_this_git_user_once_and_leaves_it() {
+        use crate::lfs_lock::LockServer;
+        let world = Checked::new();
+        world.lockable();
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+        let me = server.as_user("me");
+        me.lock("a.psd").unwrap();
+        server.as_user("them").lock("b.psd").unwrap();
+
+        assert_eq!(world.once_on(&me, true).unwrap(), [UNRECORDED_A]);
+        assert_eq!(world.once_on(&me, true), None, "reported twice");
+        assert_eq!(server.locks().len(), 2);
+        assert!(!server.calls().iter().any(|c| c.starts_with("unlock")));
+    }
+
+    #[test]
+    fn the_shepherds_watch_reports_an_unled_herds_unrecorded_lock() {
+        use crate::lfs_lock::LockServer;
+        let mut world = Checked::new();
+        world.retire("lead-cards");
+        world.lockable();
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+        let me = server.as_user("me");
+        me.lock("a.psd").unwrap();
+
+        assert_eq!(world.once_on(&me, false).unwrap(), [UNRECORDED_A]);
+    }
+
+    #[test]
+    fn a_watch_asks_no_lock_server_for_a_repo_with_nothing_lockable() {
+        use crate::lfs_lock::LockServer;
+        let world = Checked::new();
+        crate::lfs_lock::testing::commit_files(world.repo.path(), &[("a.psd", "x")]);
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+        let me = server.as_user("me");
+        me.lock("a.psd").unwrap();
+
+        assert_eq!(world.once_on(&me, true), None);
+        assert!(!server.calls().contains(&"ours".to_string()));
     }
 
     impl Checked {

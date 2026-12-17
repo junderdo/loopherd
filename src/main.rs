@@ -2781,6 +2781,7 @@ fn run_watch(
         herd_files: Some(&herd_paths),
         paused: authority.paused(),
         locks: authority.locks(),
+        lfs: &lfs_lock::GitLfs,
         check_timeout: remote_timeout,
         shepherd_handoff: None,
         procs: &process::ProcFs,
@@ -3297,6 +3298,11 @@ fn run_doctor(
                 &setup.paths,
                 herd.as_deref(),
                 &rules,
+            ));
+            checks.extend(doctor::lfs_lock_checks(
+                &setup.paths,
+                herd.as_deref(),
+                &lfs_lock::GitLfs,
             ));
         }
         if trackers {
