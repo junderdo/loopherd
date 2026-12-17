@@ -1241,9 +1241,10 @@ pub fn serve<A: Authority + Clone + Send>(
         text: format!("{remote}\n{MARKS}\n{binary}"),
     };
     record.write();
-    write_replacing(&pid_file(paths, lead), &std::process::id().to_string())?;
     // Its process took on the lead's PATH as it started, which is what a restart owed is for.
+    // Before its pid: a restart that reads the pid then owes itself again, after this clears it.
     let _ = std::fs::remove_file(owed_file(paths, lead));
+    write_replacing(&pid_file(paths, lead), &std::process::id().to_string())?;
     let _pid = RemovedOnExit(pid_file(paths, lead));
     let herd = sandbox::Lead::kept(paths, lead)?
         .ok_or_else(|| anyhow!("{lead} has no launch record, so its broker has no herd"))?
@@ -3257,6 +3258,8 @@ fn restart_broker_with(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    // Again: a broker that was still starting as this began has cleared it since.
+    write_replacing(&owed, "")?;
     // What a new broker would fail on at once, so the old one isn't stopped for nothing.
     lead_env(paths, lead).with_context(|| {
         format!(
@@ -9361,6 +9364,44 @@ mod tests {
         );
         assert!(why.contains("run loopherd broker-restart lead-h"), "{why}");
         assert_eq!(serving.join().unwrap().0.unwrap(), Served::Stopped);
+        assert!(restart_owed(&world.paths, "lead-h"));
+    }
+
+    #[test]
+    fn a_restart_stays_owed_when_the_broker_it_stops_was_still_starting_as_it_began() {
+        let world = World::new();
+        let starting = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+
+        std::thread::scope(|scope| {
+            let restart = scope.spawn(|| {
+                restart_broker_with(
+                    &world.paths,
+                    "lead-h",
+                    &lead_h_broker(),
+                    Duration::from_secs(10),
+                    &std::env::current_exe().unwrap(),
+                    None,
+                    &mut Kept::default(),
+                    &mut || spawn(&world.paths, "lead-h", Path::new("/nonexistent/loopherd")),
+                )
+            });
+            let owed = owed_file(&world.paths, "lead-h");
+            wait_for("the restart to owe itself", || owed.exists());
+
+            std::fs::remove_file(&owed).unwrap();
+            write_replacing(
+                &pid_file(&world.paths, "lead-h"),
+                &std::process::id().to_string(),
+            )
+            .unwrap();
+            let stop = stop_file(&world.paths, "lead-h");
+            wait_for("the restart to ask the broker to stop", || stop.exists());
+            std::fs::remove_file(pid_file(&world.paths, "lead-h")).unwrap();
+            drop(starting);
+
+            restart.join().unwrap().unwrap_err();
+        });
+
         assert!(restart_owed(&world.paths, "lead-h"));
     }
 
