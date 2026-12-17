@@ -61,6 +61,12 @@ pub fn fold(state: &mut Value, event: &Event) {
         "paused.set" => state["paused"] = json!({"since": body["since"], "reason": body["reason"]}),
         "paused.cleared" => state["paused"] = Value::Null,
         "gates.recorded" => put_at(&mut state["gates"], &body["index"], &body["run"]),
+        "gates.trimmed" => {
+            if let Some(runs) = state["gates"].as_array_mut() {
+                let count = body["count"].as_u64().unwrap_or_default() as usize;
+                runs.drain(..count.min(runs.len()));
+            }
+        }
         "handoff.written" => state["handoffs"][member] = json!({"written_at": body["written_at"]}),
         "handoff.set_aside" => remove(&mut state["handoffs"], member),
         "pane.state" => state["panes"][member] = body["state"].clone(),
@@ -160,8 +166,7 @@ fn prompt_files(definition: &str) -> Vec<String> {
 }
 
 /// The event bodies that fold `folded` into `observed`, in the order they
-/// apply. A mailbox or the gate runs that only shrank have no event, so
-/// they stay as folded.
+/// apply. A mailbox that only shrank has no event, so it stays as folded.
 pub fn diff(folded: &Value, observed: &Value) -> Vec<Value> {
     let blank = empty();
     let folded = if folded.is_object() { folded } else { &blank };
@@ -214,10 +219,7 @@ pub fn diff(folded: &Value, observed: &Value) -> Vec<Value> {
             }
         });
     }
-    let runs = appended(&folded["gates"], &observed["gates"]);
-    bodies.extend(
-        runs.map(|(index, run)| json!({"kind": "gates.recorded", "index": index, "run": run})),
-    );
+    bodies.extend(gate_runs(&folded["gates"], &observed["gates"]));
     for (member, _) in entries(&folded["ledger"]) {
         if observed["ledger"][member].is_null() {
             bodies.push(json!({"kind": "ledger.member_removed", "member": member}));
@@ -239,6 +241,22 @@ fn appended<'a>(folded: &Value, observed: &'a Value) -> impl Iterator<Item = (us
     let (was, is) = (items(folded), items(observed));
     let same = was.iter().zip(is).take_while(|(a, b)| a == b).count();
     is.iter().enumerate().skip(same)
+}
+
+/// The gate runs rotation dropped from the front, then those recorded since.
+fn gate_runs(folded: &Value, observed: &Value) -> Vec<Value> {
+    let (was, is) = (items(folded), items(observed));
+    let dropped = (0..=was.len())
+        .find(|&start| is.starts_with(&was[start..]))
+        .unwrap_or(was.len());
+    let kept = was.len() - dropped;
+    let trimmed = (dropped > 0).then(|| json!({"kind": "gates.trimmed", "count": dropped}));
+    let recorded = is
+        .iter()
+        .enumerate()
+        .skip(kept)
+        .map(|(index, run)| json!({"kind": "gates.recorded", "index": index, "run": run}));
+    trimmed.into_iter().chain(recorded).collect()
 }
 
 fn marks(member: &str, folded: &Value, observed: &Value) -> Vec<Value> {

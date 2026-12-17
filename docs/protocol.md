@@ -140,6 +140,7 @@ and only those with something to hold.
 | `paused.set` | `since`, `reason`, each a string or `null` | `paused` becomes `{since, reason}` |
 | `paused.cleared` | | `paused` becomes `null` |
 | `gates.recorded` | `index`, `run`, one gate run | `gates` is cut to `index` runs, then `run` is added |
+| `gates.trimmed` | `count` | the first `count` runs leave `gates` |
 | `handoff.written` | `member`, `written_at` | `handoffs[member]` becomes `{written_at}` |
 | `handoff.set_aside` | `member` | `member` leaves `handoffs` |
 | `pane.state` | `member`, `state`: `working`, `idle`, `blocked` or `gone` | `panes[member]` becomes `state` |
@@ -150,9 +151,13 @@ and only those with something to hold.
   is never used twice. A restart diffs against the log's snapshot, so it
   adopts nothing twice, appends nothing when nothing changed, and brings any
   change made while `serve` was down.
-- **Mailboxes and gate runs** only grow. A rewritten one is sent from its
-  first changed entry, at that `index`; one that only shrank has no event
-  and stays as folded.
+- **Mailboxes** only grow. A rewritten one is sent from its first changed
+  entry, at that `index`; one that only shrank has no event and stays as
+  folded.
+- **Gate runs** grow at the end and lose their oldest when the gate file
+  rotates. `gates.trimmed` drops the fewest leading runs that leave the
+  folded list a start of the stored one, then `gates.recorded` sends only
+  the runs after it, so a rotation never sends a kept run again.
 - **Marks** are a member's `<member>.<kind>` files beside the mailboxes,
   without their `.lock` and `.new` files. Store-wide marks, the read and
   watch cursors among them, are this host's and not served.
@@ -160,7 +165,9 @@ and only those with something to hold.
   or content leaves the desktop.
 - **Pane states** come from the desktop herdr. `serve` subscribes to its
   pane lifecycle events and to agent status for every unretired member's
-  pane, and asks herdr for the panes only when one arrives. `gone` means
+  pane that herdr's latest answer has, since herdr refuses a whole
+  subscription naming a closed pane. It asks herdr for the panes only when
+  an event arrives. `gone` means
   herdr has no agent in the member's pane; `idle` covers herdr's idle, done
   and unknown. A retired member's last state stays.
 - **Never served**: locks (the host's) and the shepherd record (each

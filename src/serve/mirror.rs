@@ -19,16 +19,23 @@ use crate::tui::watcher::{Signal, Watch};
 /// shows a change, which is the only time herdr is asked for pane states.
 pub fn run(mirror: &Mirror, herdr: &dyn Herdr, watch: &Watch, poll: Duration, stop: &AtomicBool) {
     let mut herdr_changed = true;
+    let mut herdrs_panes: Vec<String> = vec![];
     while !stop.load(Ordering::SeqCst) {
         let agents = match std::mem::take(&mut herdr_changed) {
             true => herdr.agents().ok(),
             false => None,
         };
+        if let Some(agents) = &agents {
+            herdrs_panes = agents.iter().map(|a| a.pane_id.clone()).collect();
+        }
         let pass = mirror.pass(agents.as_deref());
         for failure in &pass.failed {
             eprintln!("loopherd authority serve: {failure}");
         }
-        watch.show(pass.panes);
+        // herdr refuses a whole subscribe that names one pane it no longer has.
+        let mut panes = pass.panes;
+        panes.retain(|pane| herdrs_panes.contains(pane));
+        watch.show(panes);
         match watch.signals.recv_timeout(poll) {
             Ok(Signal::Invalidated) => herdr_changed = true,
             Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
@@ -46,7 +53,7 @@ pub struct Mirror<'a> {
 /// What one [`Mirror::pass`] did.
 #[derive(Debug, Default)]
 pub struct Pass {
-    /// The panes of the served herds' unretired members, for the status subscription.
+    /// The panes of the served herds' unretired members.
     pub panes: Vec<String>,
     /// Each herd that couldn't be brought in step, and why.
     pub failed: Vec<String>,
@@ -374,23 +381,56 @@ mod tests {
         snapshot_is_the_stores(&desk);
     }
 
-    #[test]
-    fn a_gate_run_is_recorded_at_its_index() {
-        let mut desk = Desk::new();
-        let run = GateRun {
+    fn gate_run(head: &str) -> GateRun {
+        GateRun {
             member: Some("ann".into()),
-            head: "abc".into(),
+            head: head.into(),
             base: "origin/main".into(),
             base_sha: "def".into(),
             queued: None,
             started: "2026-12-17T10:00:00Z".into(),
             ended: "2026-12-17T10:05:00Z".into(),
             outcome: Outcome::Pass,
-        };
+        }
+    }
+
+    #[test]
+    fn a_gate_run_is_recorded_at_its_index() {
+        let mut desk = Desk::new();
+        let run = gate_run("abc");
         let recorded = desk.after(|a| a.gates().record("alpha", &run).unwrap());
         assert_eq!(kinds(&recorded), ["gates.recorded"]);
         assert_eq!(recorded[0].1["index"], 0);
         assert_eq!(recorded[0].1["run"]["head"], "abc");
+    }
+
+    #[test]
+    fn a_gate_files_second_rotation_drops_only_the_runs_it_dropped() {
+        let mut desk = Desk::new();
+        let gates = desk.dir.path().join("gates");
+        let rotate =
+            || std::fs::rename(gates.join("alpha.jsonl"), gates.join("alpha.1.jsonl")).unwrap();
+        desk.after(|a| {
+            for head in ["a", "b"] {
+                a.gates().record("alpha", &gate_run(head)).unwrap();
+            }
+        });
+        desk.after(|a| {
+            rotate();
+            a.gates().record("alpha", &gate_run("c")).unwrap();
+        });
+        let second = desk.after(|a| {
+            rotate();
+            a.gates().record("alpha", &gate_run("d")).unwrap();
+        });
+        assert_eq!(
+            appended_bodies(&second),
+            [
+                json!({"kind": "gates.trimmed", "count": 2}),
+                json!({"kind": "gates.recorded", "index": 1, "run": gate_run("d")}),
+            ]
+        );
+        snapshot_is_the_stores(&desk);
     }
 
     #[test]
@@ -467,6 +507,15 @@ mod tests {
         );
     }
 
+    /// Stops the mirror however the thread holding it ends, a failed assertion included.
+    struct StopOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn appended_bodies(events: &[(String, Value)]) -> Vec<Value> {
         assert!(
             events
@@ -486,6 +535,7 @@ mod tests {
         let herdr = FakeHerdr::new(&[]).with_live_agent(Some("ann"), None, "w1:p3");
         herdr.set_status("ann", AgentStatus::Working);
         let subscriber = FakeSubscriber::default();
+        subscriber.only_panes(&["w1:p3"]);
         let watch = crate::tui::watcher::watch(subscriber.clone());
         let stop = AtomicBool::new(false);
         let panes = |log: &InProcessLog| -> Vec<Value> {
@@ -497,6 +547,7 @@ mod tests {
         };
         let seen = std::thread::scope(|scope| {
             let watcher = scope.spawn(|| {
+                let _stops_the_mirror = StopOnDrop(&stop);
                 let until = |what: &dyn Fn() -> bool| {
                     let given_up = Instant::now() + Duration::from_secs(10);
                     while !what() {
@@ -505,12 +556,11 @@ mod tests {
                     }
                 };
                 let status = Subscription::AgentStatusChanged("w1:p3".into());
-                until(&|| subscriber.open().iter().any(|s| s.contains(&status)));
+                until(&|| subscriber.open().contains(&vec![status.clone()]));
                 until(&|| panes(&desk.log).len() == 2);
                 herdr.set_status("ann", AgentStatus::Blocked);
                 subscriber.push(Which::Status);
                 until(&|| panes(&desk.log).len() == 3);
-                stop.store(true, Ordering::SeqCst);
             });
             run(
                 &desk.mirror(),
