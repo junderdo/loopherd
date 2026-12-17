@@ -6,6 +6,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 const MAX_HEAD: usize = 16 * 1024;
+const MAX_BODY: usize = 4 * 1024;
 
 pub struct Head {
     pub method: String,
@@ -62,6 +63,26 @@ pub fn read_head(stream: &mut impl Read, deadline: Instant) -> io::Result<Head> 
             })
             .collect(),
     })
+}
+
+/// The body `Content-Length` announces; refuses one over 4 KiB, which no request of this protocol needs.
+pub fn read_body(stream: &mut impl Read, head: &Head) -> io::Result<Vec<u8>> {
+    let length = match head.header("Content-Length") {
+        Some(length) => length
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        None => 0,
+    };
+    if length > MAX_BODY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request body too long",
+        ));
+    }
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body)?;
+    Ok(body)
 }
 
 pub fn bearer_token(head: &Head) -> Option<&str> {
@@ -131,6 +152,8 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         405 => "Method Not Allowed",
         401 => "Unauthorized",
+        403 => "Forbidden",
+        409 => "Conflict",
         404 => "Not Found",
         426 => "Upgrade Required",
         500 => "Internal Server Error",

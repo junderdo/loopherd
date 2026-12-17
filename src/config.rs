@@ -30,10 +30,37 @@ pub struct ConfigFile {
     pub herdr_plugin: Option<HerdrPluginConfig>,
     pub view: Option<ViewConfig>,
     pub doctor: Option<DoctorConfig>,
-    pub authority: Option<AuthorityConfig>,
+    pub authority: Option<AuthoritySetting>,
     /// Read and checked by `notify`, so a broken table can't cost the rest.
     #[serde(rename = "notify")]
     _notify: Option<toml::Value>,
+}
+
+/// `authority`: `"embedded"`, the `https://` URL of an authority this machine joined, or the `[authority]` table of one it serves.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "toml::Value")]
+pub enum AuthoritySetting {
+    Embedded,
+    Joined(String),
+    Serves(AuthorityConfig),
+}
+
+impl TryFrom<toml::Value> for AuthoritySetting {
+    type Error = String;
+
+    fn try_from(value: toml::Value) -> Result<Self, String> {
+        match value {
+            toml::Value::String(s) if s == "embedded" => Ok(AuthoritySetting::Embedded),
+            toml::Value::String(s) if s.starts_with("https://") => Ok(AuthoritySetting::Joined(s)),
+            table @ toml::Value::Table(_) => table
+                .try_into()
+                .map(AuthoritySetting::Serves)
+                .map_err(|e: toml::de::Error| e.message().to_string()),
+            other => Err(format!(
+                "authority must be \"embedded\", an https:// URL or an [authority] table, got {other}"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -82,10 +109,34 @@ pub fn read(config: &Path) -> Result<ConfigFile> {
 
 /// The addresses `[authority] listen` names, none when `config` has no such table.
 pub fn authority_listen(config: &Path) -> Result<Vec<SocketAddr>> {
-    Ok(read(config)?
-        .authority
-        .map(|a| a.listen)
-        .unwrap_or_default())
+    match read(config)?.authority {
+        Some(AuthoritySetting::Serves(serves)) => Ok(serves.listen),
+        _ => Ok(vec![]),
+    }
+}
+
+/// The URL of the authority this machine joined, `None` when it is embedded or serves.
+pub fn joined_authority(config: &Path) -> Result<Option<String>> {
+    match read(config)?.authority {
+        Some(AuthoritySetting::Joined(url)) => Ok(Some(url)),
+        _ => Ok(None),
+    }
+}
+
+/// Writes `authority = "<url>"`, replacing an earlier join; refuses on a machine whose `[authority]` table serves.
+pub fn set_joined_authority(config: &Path, url: &str) -> Result<()> {
+    edit(config, |doc| {
+        match doc.get("authority") {
+            Some(item) if item.is_table_like() => bail!(
+                "this machine serves an authority ([authority] in {}), so it doesn't join one",
+                config.display()
+            ),
+            Some(_) => {}
+            None => lift_header(doc),
+        }
+        replace_value(doc.as_table_mut(), "authority", Value::from(url));
+        Ok(())
+    })
 }
 
 /// The `[lead_defaults]` table, `None` when `config` has none.
@@ -1455,5 +1506,69 @@ mod key_tests {
         let (palette, warning) = view_theme(&path);
         assert_eq!(palette, Palette::PurpleOrange);
         assert!(warning.unwrap().contains(&path.display().to_string()));
+    }
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+
+    fn file(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_joined_machine_names_its_authority_url_and_listens_nowhere() {
+        let (_dir, config) = file("authority = \"https://desktop.lan:7443\"\n");
+        assert_eq!(
+            joined_authority(&config).unwrap().as_deref(),
+            Some("https://desktop.lan:7443")
+        );
+        assert_eq!(authority_listen(&config).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn a_serving_machine_listens_and_is_joined_to_nothing() {
+        let (_dir, config) = file("[authority]\nlisten = [\"0.0.0.0:7443\"]\n");
+        assert_eq!(joined_authority(&config).unwrap(), None);
+        assert_eq!(authority_listen(&config).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn embedded_is_joined_to_nothing() {
+        let (_dir, config) = file("authority = \"embedded\"\n");
+        assert_eq!(joined_authority(&config).unwrap(), None);
+    }
+
+    #[test]
+    fn an_authority_that_is_neither_embedded_nor_https_is_refused() {
+        let (_dir, config) = file("authority = \"http://desktop.lan:7443\"\n");
+        assert!(read(&config).is_err());
+    }
+
+    #[test]
+    fn joining_writes_the_url_and_keeps_the_rest() {
+        let (_dir, config) = file("# mine\n\n[view]\ntheme = \"dark\"\n");
+        set_joined_authority(&config, "https://desktop.lan:7443").unwrap();
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "# mine\nauthority = \"https://desktop.lan:7443\"\n\n[view]\ntheme = \"dark\"\n"
+        );
+        set_joined_authority(&config, "https://other.lan:7443").unwrap();
+        assert_eq!(
+            joined_authority(&config).unwrap().as_deref(),
+            Some("https://other.lan:7443")
+        );
+    }
+
+    #[test]
+    fn joining_is_refused_on_a_machine_that_serves() {
+        let text = "[authority]\nlisten = [\"0.0.0.0:7443\"]\n";
+        let (_dir, config) = file(text);
+        assert!(set_joined_authority(&config, "https://desktop.lan:7443").is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
     }
 }
