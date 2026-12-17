@@ -1,15 +1,17 @@
 # Shepherd runbook: loopherd-cards
 
-Read `loopherd --skill` first: it is the shepherd's and lead's guide for any
-herd (D19). This file adds only what's specific to this repo's herd,
+Read `loopherd --skill --section shepherd` first: it is the shepherd's
+guide for any herd (D19), and `loopherd --skill` alone prints only the
+router. This file adds only what's specific to this repo's herd,
 `loopherd-cards`, whose members work Trello cards per
 [issue-tracker.md](issue-tracker.md). Setting up a herd in another repo
-after `loopherd init` is the skill's "Setting up a project".
+after `loopherd init` is "Setting up a project" in `loopherd --skill
+--section shepherd`.
 
 ## Each session
 
-Start with `loopherd doctor`, as the skill's Shepherd section says, and relay
-any failure to the human with the fix it names. `scripts/install` also runs it
+Start with `loopherd doctor`, as `loopherd --skill --section shepherd`
+says, and relay any failure to the human with the fix it names. `scripts/install` also runs it
 last, so a failure there is the same report. A `release` warning means a newer
 loopherd is out: recommend the human run `loopherd update`, then `herdr plugin
 update loopherd`, and restart any open `loopherd view`; don't run them yourself.
@@ -52,7 +54,7 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
 - A member's `done` report carries its PR; the card sits in Review. A card
   back in Backlog with `need-human` carries the question.
   A groomer's `done` carries a batch, not a PR: relay it, unreviewed (see
-  the skill's Triage).
+  Triage in `loopherd docs task-life`).
 - **Verify** with a read-only subagent: no `LOOPHERD_LIVE=1`, its worktrees
   and `CARGO_TARGET_DIR` under one `<scratch>/pr<n>/` (see Verify in `loopherd docs task-life`).
 - **After merge:** move the card to Done, run `scripts/trello unblock`, then
@@ -105,7 +107,7 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
   herd's `lock_wait_timeout` (default 24h) the wait comes back as a
   `question` for the human.
 
-- **Triage** (the skill's Triage, D60, D116): the herd file's `[queue] backlog`
+- **Triage** (Triage in `loopherd docs task-life`, D60, D116): the herd file's `[queue] backlog`
   (see [examples/loopherd-cards-routed.toml](../examples/loopherd-cards-routed.toml))
   lists the unready cards. A herd with that file's `[template.groom]` gets
   a `groom-<herd>` member on `running low`, started by its lead, or by you
@@ -389,7 +391,7 @@ may run a command it planted; loopherd's git for a herd's members
 doesn't (D89). Check a hand-spawned entry's `repo` in the ledger before
 `retire --close` or `release` on it.
 
-**A drained lead hands off** (D188). Its attended grills' merges are yours to close out then (the grill close-out rule in `loopherd --skill`, D243). On `loopherd-cards drained` the lead
+**A drained lead hands off** (D188). Its attended grills' merges are yours to close out then (the `<grill> merged` row in `loopherd docs task-life`, D243). On `loopherd-cards drained` the lead
 writes its handoff, reports `--kind handoff` and then `done`, and stops
 without restarting itself; leave it stopped while the herd is paused. On
 `all drained`, write your own handoff before telling the human, and give
@@ -485,7 +487,7 @@ as the herd's gh account, as Gotchas says for pushing.
 
 The human's `[notify]` table in `~/.config/loopherd/config.toml` decides
 whether questions and blocked dialogs also reach them outside herdr (see
-"Notifying the human" in `loopherd --skill`). Each lead's watch sends its
+`loopherd docs notifying`). Each lead's watch sends its
 workers' and its own; yours sends the rest and, deduplicated by per-event
 marks in the reports directory, the leads' too. Tests and manual runs set a
 temp `LOOPHERD_CONFIG_DIR` (`scripts/herdr-dev` exports
