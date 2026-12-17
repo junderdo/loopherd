@@ -697,7 +697,7 @@ impl Freed {
         for (lock, why) in &self.failed {
             if lock.releasing == Some(UNLOCK_TRIES) {
                 asks.push(format!(
-                    "unlock {} ({}) failed {UNLOCK_TRIES} times: {why}. loopherd retries it each round; free it by hand with `git lfs unlock --id {}`?",
+                    "{name}'s unlock of {} ({}) failed {UNLOCK_TRIES} times: {why}. loopherd retries it each round; free it by hand with `git lfs unlock --id {}`?",
                     lock.path, lock.id, lock.id
                 ));
             }
@@ -860,13 +860,11 @@ pub fn free_leaving(
         return vec![];
     }
     let name = &record.name;
-    let holder = Taker {
-        herd: record.herd.as_deref().unwrap_or_default(),
-        member: name,
-    };
+    let herd = record.herd.as_deref().unwrap_or_default();
+    let holder = Taker { herd, member: name };
     let server = servers.at(&record.repo);
     match free(&*server, state, holder, leaving) {
-        Ok(freed) => said(mailboxes, name, &freed),
+        Ok(freed) => said(mailboxes, herd, name, &freed),
         Err(e) => vec![format!("warning: {name}: free its LFS locks: {e:#}")],
     }
 }
@@ -886,18 +884,26 @@ pub fn retry_herd(
     match retry(&*servers.at(repo), state, herd) {
         Ok(members) => members
             .iter()
-            .flat_map(|(name, freed)| said(mailboxes, name, freed))
+            .flat_map(|(name, freed)| said(mailboxes, herd, name, freed))
             .collect(),
         Err(e) => vec![format!("warning: {herd}: retry its LFS unlocks: {e:#}")],
     }
 }
 
-fn said(mailboxes: &dyn Mailboxes, name: &str, freed: &Freed) -> Vec<String> {
+/// The mailbox where `herd`'s lock questions wait for its lead's watch, or
+/// the shepherd's when no lead runs: the member who left is retired, so no
+/// watch reads its own. No member is named so, as a name holds no `+`.
+pub fn mailbox(herd: &str) -> String {
+    format!("locks+{herd}")
+}
+
+fn said(mailboxes: &dyn Mailboxes, herd: &str, name: &str, freed: &Freed) -> Vec<String> {
     let mut lines = freed.lines(name);
     if let Some(text) = freed.question(name) {
         let entry = Entry::new(SystemTime::now(), Body::Question { text });
-        if let Err(e) = mailboxes.append(name, &entry) {
-            lines.push(format!("warning: ask in {name}'s mailbox: {e:#}"));
+        let mailbox = mailbox(herd);
+        if let Err(e) = mailboxes.append(&mailbox, &entry) {
+            lines.push(format!("warning: ask in {mailbox}: {e:#}"));
         }
     }
     lines
@@ -1832,7 +1838,7 @@ mod tests {
                 .1
                 .question("m")
                 .unwrap()
-                .contains("unlock a.psd (L1) failed 3 times")
+                .contains("m's unlock of a.psd (L1) failed 3 times")
         );
 
         server.unfail_unlock("L1");

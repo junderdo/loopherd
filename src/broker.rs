@@ -4649,7 +4649,7 @@ mod tests {
         fn questions(&self) -> Vec<String> {
             let mailboxes = FileMailboxes::in_state(self.world.paths.state_dir());
             mailboxes
-                .history("pr-1")
+                .history(&crate::lfs_lock::mailbox("h"))
                 .unwrap()
                 .0
                 .into_iter()

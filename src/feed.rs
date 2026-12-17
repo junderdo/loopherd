@@ -2263,8 +2263,9 @@ mod tests {
             fs::write(self.repo.join(file), "").unwrap();
         }
 
-        /// The text of each question in `name`'s mailbox.
-        fn questions(&self, name: &str) -> Vec<String> {
+        /// The text of each question in herd `prs`'s lock mailbox.
+        fn questions(&self) -> Vec<String> {
+            let name = crate::lfs_lock::mailbox("prs");
             let mailbox = self
                 .setup
                 .config
@@ -2390,7 +2391,7 @@ mod tests {
             locking.recorded(&me),
             [("art/a.psd".into(), "prs/zpr-1".into())]
         );
-        let questions = locking.questions("zpr-1");
+        let questions = locking.questions();
         assert_eq!(questions.len(), 1);
         assert!(questions[0].contains("art/a.psd"));
     }
@@ -2411,7 +2412,7 @@ mod tests {
 
         assert!(ledger.0["zpr-1"].retired, "{:?}", fed.lines);
         assert_eq!(server.locks(), [], "{:?}", fed.lines);
-        assert_eq!(locking.questions("zpr-1"), Vec::<String>::new());
+        assert_eq!(locking.questions(), Vec::<String>::new());
     }
 
     #[test]
@@ -2437,12 +2438,12 @@ mod tests {
         };
         assert!(failed(&first), "{:?}", first.lines);
         assert!(failed(&second), "{:?}", second.lines);
-        assert_eq!(locking.questions("zpr-1"), Vec::<String>::new());
+        assert_eq!(locking.questions(), Vec::<String>::new());
 
         let third = locking.feed(&herdr, &mut ledger, &me);
 
         assert!(failed(&third), "{:?}", third.lines);
-        let questions = locking.questions("zpr-1");
+        let questions = locking.questions();
         assert_eq!(questions.len(), 1, "{:?}", third.lines);
         assert!(questions[0].contains("failed 3 times"));
 
