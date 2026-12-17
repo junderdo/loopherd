@@ -2,6 +2,7 @@
 # Herd widgets: one worker per ready task in the tracker docs/agents/issue-tracker.md.
 # Written by `loopherd init`; yours to edit. loopherd changes it only on a yes to `loopherd herd upgrade`.
 repo = "<root>/widgets"
+default = true
 args = ["--permission-mode", "auto"]
 
 [queue]
@@ -10,6 +11,9 @@ template = "issue"
 # "<number> <type> <skill> <slug>" per ready task, oldest first. Then adapt
 # the issue template's done check and prompt to the same tracker. Until this
 # is set, `loopherd herds` reports the herd invalid and feed refuses it.
+# A task feeds this herd only when its herd: labels are exactly
+# herd:widgets or none, as this is the repo's default herd. One with two
+# herd: labels feeds no herd and stays in backlog.
 source = ""
 # Fill in the same way: a shell command printing "<key> <title>" per open task
 # that isn't ready, leaving out blocked ones and keeping ones waiting on the
@@ -83,7 +87,7 @@ merge_guard = "hook"
 You're {name}, the lead of herd {herd}, in {worktree}, a detached checkout of
 widgets you never commit in. No human is in this pane.
 
-Read `loopherd --skill` in full, its Lead section most closely. Tasks come from the tracker docs/agents/issue-tracker.md describes. Fill in from docs/agents/issue-tracker.md: how a worker's task closes when its PR merges. (fill in)
+Read `loopherd --skill` in full, its Lead section most closely. Tasks come from the tracker docs/agents/issue-tracker.md describes. Fill in from docs/agents/issue-tracker.md: how a worker's task closes when its PR merges. (fill in) Label each task you file `herd:widgets`, so it stays with this herd.
 Run every gh command as acme, prefixed with
 `GH_TOKEN=$(gh auth token --user acme)`. You run the shepherd's loop for {herd}'s workers: feed, watch, verify
 each worker's PR with a reviewer subagent, send only blocking findings back
