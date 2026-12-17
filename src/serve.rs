@@ -32,7 +32,7 @@ pub use join::{Join, Joined, default_device_name, join, joined, live_herds, pair
 pub use journal::JournaledLog;
 pub use mirror::{Mirror, run as mirror};
 use trust::Refused;
-pub use trust::{Person, Role, Trust};
+pub use trust::{Person, Role, Trust, default_person_name};
 
 /// How long a connection may take to send its request head.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);

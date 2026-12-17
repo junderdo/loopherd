@@ -211,6 +211,27 @@ refusal names those herds.
 On the first `serve` after upgrading, machines paired before people
 existed move to the owner person, so a host with one human sees no change.
 
+### Keepers
+
+Each herd has one keeper: the person its herd file's `keeper` names, by
+name or ID, or the owner person when it names no one. Any shepherd may
+watch any herd, but only the keeper's acts on it. On the host, whose own
+commands are the owner person's, a shepherd's watch tags `out of work`,
+`merged` and a lead's handoff lines with `(keeper: <name>)` for a herd
+someone else keeps, and its watches send no `[notify]` for that herd.
+Give a herd a keeper on the host:
+
+```bash
+loopherd herd set cards keeper '"alice"'
+```
+
+`loopherd herds` shows `keeper alice` under that herd, and warns of a
+keeper who is no one on the authority or was removed; until that's fixed,
+the owner's shepherd keeps the herd. Once more than one person shares the
+authority, `doctor` warns of each herd without `merge_guard =
+"credentials"`: its members push and merge with the host's credentials,
+whoever asked.
+
 ## 8. Read the host's herds from the joined machine
 
 Once joined, these commands on the joined machine show the host's herds,
@@ -232,7 +253,7 @@ live ([D322](decisions/D322.md)):
 `loopherd doctor` adds an `authority` check that the host answers.
 
 These run on the host from the joined machine
-([D323](decisions/D323.md)): `serve` runs each once, there, with the
+([D324](decisions/D324.md)): `serve` runs each once, there, with the
 host's herdr and credentials, and the joined machine prints what it
 printed and exits with its code:
 

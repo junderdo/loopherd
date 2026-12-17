@@ -220,7 +220,7 @@ and only those with something to hold.
 ### Requests
 
 A client acts on the desktop by writing a `request` event to a herd's log
-(D277, D323). `serve` runs each once on the desktop, with its own herdr,
+(D277, D324). `serve` runs each once on the desktop, with its own herdr,
 stores and credentials, and appends a `request.done` answering it.
 
 | `verb` | Other fields | Runs on the desktop |

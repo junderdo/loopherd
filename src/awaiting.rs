@@ -163,6 +163,7 @@ fn marked_panes(mailboxes: &dyn Mailboxes, lead: &str) -> Result<Vec<String>> {
     // Staged marks, left by a writer killed before it renamed them into place.
     panes.retain(|pane| !pane.ends_with(".staged"));
     panes.retain(|pane| marks.read("", &kind(pane)).ok().flatten().as_deref() == Some(lead));
+    panes.sort();
     Ok(panes)
 }
 
@@ -789,13 +790,26 @@ mod tests {
     }
 
     #[test]
+    fn marked_panes_come_in_name_order_whatever_order_they_were_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        for pane in names {
+            mark(&FileMailboxes::at(dir.path()), pane, "lead-h").unwrap();
+        }
+
+        let panes = marked_panes(&FileMailboxes::at(dir.path()), "lead-h").unwrap();
+
+        assert_eq!(panes, names);
+    }
+
+    #[test]
     fn a_start_spent_on_a_held_mark_still_clears_the_free_ones() {
         let dir = tempfile::tempdir().unwrap();
         let free: Vec<String> = (0..50).map(|i| format!("p-{i}")).collect();
-        for pane in free.iter().chain([&"p-held".to_string()]) {
+        for pane in free.iter().chain([&"a-held".to_string()]) {
             mark(&FileMailboxes::at(dir.path()), pane, "lead-h").unwrap();
         }
-        let _held = lock(dir.path(), "p-held").unwrap();
+        let _held = lock(dir.path(), "a-held").unwrap();
 
         let warning = started_within(
             &FileMailboxes::at(dir.path()),
@@ -804,9 +818,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(warning.contains(".awaiting-p-held.lock"), "{warning}");
+        assert!(warning.contains(".awaiting-a-held.lock"), "{warning}");
         assert!(!warning.contains("more"), "{warning}");
-        assert!(mark_path(dir.path(), "p-held").exists());
+        assert!(mark_path(dir.path(), "a-held").exists());
         for pane in &free {
             assert!(!mark_path(dir.path(), pane).exists(), "{pane}");
         }

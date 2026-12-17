@@ -877,6 +877,22 @@ fn windows_lead_checks(herd: &str, lead: Option<(Switches, SandboxMode)>) -> Vec
     checks
 }
 
+/// D278 item 5's warning: on an authority several people share, a herd not guarded by
+/// credentials has members that push and merge as the host's GitHub account for everyone.
+fn shared_host_credentials(herd: &str, people: usize) -> Check {
+    warning(
+        &format!("herd {herd} people"),
+        format!(
+            "{people} people share this authority, and every member pushes and merges with \
+             this host's credentials (D278), whoever asked"
+        ),
+        format!(
+            "loopherd herd set {herd} lead.merge_guard '\"credentials\"' with merge off, so no \
+             member holds credentials that merge"
+        ),
+    )
+}
+
 fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
     let herds = match only {
         Some(herd) => vec![herd.to_string()],
@@ -889,6 +905,17 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
         },
     };
     let mut checks = vec![];
+    let people = crate::keeper::Roster::read(paths.config_dir()).map(|roster| roster.people());
+    if let Err(e) = &people {
+        checks.push(warning(
+            "people",
+            message(e),
+            format!(
+                "fix {} by hand",
+                paths.config_dir().join("authority/devices.json").display()
+            ),
+        ));
+    }
     for herd in herds {
         let file = paths.definitions.location(&herd).unwrap_or_default();
         let name = format!("herd {herd}");
@@ -947,6 +974,11 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
                 }
             }
             _ => {}
+        }
+        if let Ok(people @ 2..) = people
+            && !crate::herd::guards_by_credentials(paths, &herd).unwrap_or(false)
+        {
+            checks.push(shared_host_credentials(&herd, people));
         }
         let lead = crate::herd::lead_sandbox(paths, &herd);
         if paths.native_windows {
@@ -6931,6 +6963,52 @@ mod tests {
                  merge-guard h"
             ]
         );
+    }
+
+    fn add_people(m: &Machine, names: &[&str]) {
+        let trust = crate::serve::Trust::at(m.paths().config_dir().join("authority"));
+        trust.adopt().unwrap();
+        for name in names {
+            trust
+                .issue(std::time::SystemTime::now(), Some(name))
+                .unwrap();
+        }
+    }
+
+    const SHARED_HOST_CREDENTIALS: &str = "warning herd h people: 2 people share this authority, \
+         and every member pushes and merges with this host's credentials (D278), whoever asked; \
+         fix: loopherd herd set h lead.merge_guard '\"credentials\"' with merge off, so no member \
+         holds credentials that merge";
+
+    #[test]
+    fn an_unled_herd_on_an_authority_with_two_people_is_warned_of_the_hosts_credentials() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file("h", &format!("repo = {:?}\n", repo.to_str().unwrap()));
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+
+        add_people(&m, &["bob"]);
+
+        assert_eq!(problems(&m, &herdr()), [SHARED_HOST_CREDENTIALS]);
+    }
+
+    #[test]
+    fn a_hook_guarded_herd_on_a_shared_authority_gets_both_warnings() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        add_people(&m, &["bob"]);
+
+        let problems = problems(&m, &herdr());
+
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems.contains(&SHARED_HOST_CREDENTIALS.to_string()));
     }
 
     #[test]
