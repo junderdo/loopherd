@@ -337,6 +337,14 @@ impl Paths {
         &self.config
     }
 
+    /// The dir Claude Code keeps the human's user settings in:
+    /// `claude_config_dir` when set, else `~/.claude`.
+    pub fn claude_dir(&self) -> PathBuf {
+        self.claude_config_dir
+            .clone()
+            .unwrap_or_else(|| self.home.join(".claude"))
+    }
+
     /// The brief locks' dir, which a sandboxed lead can't read, so it
     /// can't take a lock there and wedge the process that waits on it.
     pub fn locks_dir(&self) -> PathBuf {

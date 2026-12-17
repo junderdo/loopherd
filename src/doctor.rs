@@ -557,11 +557,7 @@ fn hidden_by_sandbox(file: &Path) -> bool {
 /// Whether a sandbox hides Claude's credentials file: as `/dev/null`, an
 /// empty file, or one this process can't open.
 fn credentials_hidden(paths: &Paths) -> bool {
-    let dir = paths
-        .claude_config_dir
-        .clone()
-        .unwrap_or_else(|| paths.home.join(".claude"));
-    let file = dir.join(".credentials.json");
+    let file = paths.claude_dir().join(".credentials.json");
     hidden_by_sandbox(&file)
         || std::fs::metadata(&file).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
         || (file.exists() && std::fs::File::open(&file).is_err())
