@@ -61,7 +61,7 @@ write IDs. Clients act on the desktop through `request` events (below).
   asks for the code and sends it on a new connection pinned to that
   certificate. It keeps the token, the pin and the device name in the config
   dir's `authority/client.json`, owner-only, and sets `authority = "<url>"`
-  in `config.toml` (D311).
+  in `config.toml` (D312).
 - Every other request carries `Authorization: Bearer <token>`. That includes
   the WebSocket upgrade, so tokens never appear in URLs.
 - Revoking a device (`loopherd authority revoke <device>`) invalidates its

@@ -101,6 +101,12 @@ then `loopherd report --kind question "<the exact question>"`.
 # args = ["--model", "sonnet"]   # after the herd's args
 # attended = true                # the human sits in the member's pane; only `add` starts one
 # slot = false                   # its members hold no `max` slot
+# A command printing a task's card, run in `repo` before feed starts its
+# member. A `locks: <path>[, <glob>…]` line in what it prints names the Git
+# LFS locks to take first, all or none, among the paths .gitattributes marks
+# `lockable`; then the member's clone is caught up. {herd}, {name} and the
+# params are its placeholders. A member takes more with `loopherd lock <path>`.
+# locks = "gh issue view {number} --json body --jq .body"
 
 # The herd's lead, `lead-my-app`: a member that runs the shepherd's loop
 # for the herd with no human in its pane. Started by `loopherd lead my-app`.

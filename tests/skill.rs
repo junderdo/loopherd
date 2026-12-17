@@ -941,7 +941,11 @@ fn the_groom_section_gives_the_groomers_rights_limits_and_report() {
         "The edits you made",
         "A numbered batch of proposed actions, one per line, each with the exact command that applies it",
         "in your tracker's command form, as your prompt or the project's tracker doc gives it",
-        "mark ready, archive, or comment what's missing on a needs-spec card",
+        "mark ready, archive, relabel to another herd, or comment what's missing on a needs-spec card",
+        "Triage only the tasks your herd's `backlog` lists",
+        "For the default herd, that includes tasks with no `herd:` label; you may propose relabeling one to another herd's `herd:<name>` as a batch line",
+        "A task with two `herd:` labels needs one removed",
+        "Any task you file carries your herd's label",
         "Each line is `<n>. <command>`, and the command is complete on its own: it needs no setup line, variable or earlier command",
         "Give the reason after the command as a shell comment, `# <reason>`",
         "Double-quote each text argument and escape any `\"`, `$`, `` ` `` or `\\` inside it with a backslash",
@@ -950,6 +954,35 @@ fn the_groom_section_gives_the_groomers_rights_limits_and_report() {
         assert!(groom.contains(rule), "Groom misses {rule:?}: {groom}");
     }
     assert!(!groom.contains("Single-quote"), "{groom}");
+}
+
+#[test]
+fn the_lead_and_shepherd_state_the_herd_label_rules() {
+    let home = tempfile::tempdir().unwrap();
+    let lead = skill_section(home.path(), "lead");
+    for rule in [
+        "every task you file, follow-ups included, carries your herd's `herd:` label, even when yours is the default herd",
+        "Your workers' claim re-checks that label",
+        "Unblock dependents tracker-wide",
+    ] {
+        assert!(lead.contains(rule), "Lead misses {rule:?}: {lead}");
+    }
+    let shepherd = skill_section(home.path(), "shepherd");
+    for rule in [
+        "A task belongs to a herd by a `herd:<herd file name>` label",
+        "the herd file that sets `default = true`",
+        "A task changes herd by relabeling, only while unclaimed",
+        "A task with two `herd:` labels matches no `source` and shows in `backlog`",
+        "re-checks that the task is still unclaimed and still matches its herd",
+        "A task a lead, groomer or worker files carries its herd's label",
+        "its groomer may propose a `herd:` relabel",
+        "Unblocking stays tracker-wide",
+    ] {
+        assert!(
+            shepherd.contains(rule),
+            "Shepherd misses {rule:?}: {shepherd}"
+        );
+    }
 }
 
 #[test]
