@@ -963,7 +963,7 @@ impl HerdRound<'_> {
         let Ok((checks, queue)) = loaded else {
             return Ok(vec![]);
         };
-        let locked = self.lock_events(ledger, warned, warn);
+        let locked = self.lock_events(ledger, fired, warned, warn);
         let problem =
             (locked.as_ref().err()).map(|e| format!("warning: {herd}'s lock waits: {e:#}"));
         warn_once(&mut warned.lock_waits, problem, warn);
@@ -1081,17 +1081,11 @@ impl HerdRound<'_> {
                     }
                     // A running feed may be spawning these before it records them.
                     if !self.locks.feeding()? {
-                        events.extend(names.into_iter().map(|name| {
-                            let line = format!("{name} {}", line::CLAIMABLE);
-                            match self.shared {
-                                true => Event {
-                                    key: claimable_in(&line, herd),
-                                    line,
-                                    covers: None,
-                                    waiting: None,
-                                },
-                                false => Event::new(line),
-                            }
+                        events.extend(names.into_iter().map(|name| Event {
+                            key: self.claimable_key(&name),
+                            line: format!("{name} {}", line::CLAIMABLE),
+                            covers: None,
+                            waiting: None,
                         }));
                     }
                 }
@@ -1128,12 +1122,13 @@ impl HerdRound<'_> {
 
     /// Each of the herd's lock waits' `waiting-lock` event, and its question
     /// once past the herd's `lock_wait_timeout`. A wait whose path is free
-    /// resumes first: a card's is cleared, so it is claimable again, and a
-    /// member is told to lock again. A member's wait whose member isn't
-    /// running, or a card's whose member is, is dropped.
+    /// resumes first: a card's is cleared, so it is claimable again and
+    /// said so again, and a member is told to lock again. A member's wait
+    /// whose member isn't running, or a card's whose member is, is dropped.
     fn lock_events(
         &self,
         ledger: &dyn Ledger,
+        fired: &mut Fired,
         warned: &mut RoundWarned,
         warn: &mut dyn FnMut(&str),
     ) -> Result<Vec<Event>> {
@@ -1161,7 +1156,7 @@ impl HerdRound<'_> {
             .map(|e| format!("warning: {herd}'s lock server: {e:#}"));
         warn_once(&mut warned.lock_server, problem, warn);
         for wait in polled.unwrap_or_default() {
-            self.resume(&waits, &wait, warn)?;
+            self.resume(&waits, &wait, fired, warn)?;
         }
         let (timeout, problem) = herd::lock_wait_timeout(self.paths, herd);
         warn_once(&mut warned.bad_lock_wait_timeout, problem, warn);
@@ -1178,9 +1173,17 @@ impl HerdRound<'_> {
     /// Ends `wait`, whose path is free: a card's at once, a member's once
     /// it is told to lock again. A member that can't be told now is told
     /// on a later poll.
-    fn resume(&self, waits: &LockWaits, wait: &Wait, warn: &mut dyn FnMut(&str)) -> Result<()> {
+    fn resume(
+        &self,
+        waits: &LockWaits,
+        wait: &Wait,
+        fired: &mut Fired,
+        warn: &mut dyn FnMut(&str),
+    ) -> Result<()> {
         let Some(entry) = &wait.retry else {
-            return waits.clear(&wait.name);
+            waits.clear(&wait.name)?;
+            fired.end(&self.claimable_key(&wait.name));
+            return Ok(());
         };
         let text = format!(
             "The lock on {} is free now: run `loopherd lock {entry}` again, then carry on.",
@@ -1196,6 +1199,15 @@ impl HerdRound<'_> {
                 ));
                 Ok(())
             }
+        }
+    }
+
+    /// The key of `name`'s `claimable` event in this round's fired file.
+    fn claimable_key(&self, name: &str) -> String {
+        let line = format!("{name} {}", line::CLAIMABLE);
+        match self.shared {
+            true => claimable_in(&line, self.herd),
+            false => line,
         }
     }
 
@@ -9844,6 +9856,48 @@ mod tests {
             ]]
         );
         assert_eq!(world.lock_waits(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_card_said_claimable_before_its_lock_wait_is_claimable_again_once_it_frees() {
+        let world = Checked::new();
+        world.touch("tasks", "2\n");
+        let notifier = lock_notifier(&world);
+        let idle = FakeLfs::new("o");
+        let said = world.lead_with_locks_at(&idle, &notifier, "2026-11-01T08:59:00Z");
+        let server = world.waiting_on_a_lock("lh-2", None);
+        world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:00:00Z");
+        server.as_user("them").unlock("L1").unwrap();
+
+        let freed = world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:02:00Z");
+
+        assert_eq!(said, Some(vec!["lh-2 claimable".to_string()]));
+        assert_eq!(freed, Some(vec!["lh-2 claimable".to_string()]));
+    }
+
+    #[test]
+    fn an_unled_herds_card_said_claimable_before_its_lock_wait_wakes_the_shepherd_once_it_frees() {
+        let world = Checked::unled();
+        world.touch("tasks", "2\n");
+        let shepherd_with = |server: &FakeLfs, at: &str| {
+            let me = server.as_user("me");
+            let req = Request {
+                lfs: &me,
+                ..world.shepherd_request()
+            };
+            let dir = world.config.path().join("reports");
+            let mut clock = steps_from(at, |_| {});
+            run(&world.herdr, &world.ledger, &dir, &req, &mut clock)
+        };
+        let said = shepherd_with(&FakeLfs::new("o"), "2026-11-01T08:59:00Z");
+        let server = world.waiting_on_a_lock("lh-2", None);
+        shepherd_with(&server, "2026-11-01T09:00:00Z");
+        server.as_user("them").unlock("L1").unwrap();
+
+        let freed = shepherd_with(&server, "2026-11-01T09:02:00Z");
+
+        assert_eq!(said, Some(vec!["lh-2 claimable".to_string()]));
+        assert_eq!(freed, Some(vec!["lh-2 claimable".to_string()]));
     }
 
     #[test]
