@@ -2286,15 +2286,10 @@ mod tests {
         }
     }
 
-    /// Runs `script` in bash in `dir` with `env`, a fake `gh` that answers as
-    /// GitHub does for the herd's PR-only token, and a fake `ssh` that serves
-    /// any host from the bare repos under `remotes`, logging each host it's asked for.
-    fn as_worker_shell(
-        dir: &Path,
-        env: &serde_json::Map<String, Value>,
-        remotes: &Path,
-        script: &str,
-    ) -> std::process::Output {
+    /// Writes, under `remotes/bin`, a fake `gh` that answers as GitHub does for
+    /// the herd's PR-only token, and a fake `ssh` that serves any host from the
+    /// bare repos under `remotes`, logging each host it's asked for.
+    fn fake_github(remotes: &Path) {
         let bin = remotes.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let fakes = [
@@ -2316,10 +2311,19 @@ mod tests {
             ),
         ];
         for (name, body) in fakes {
-            let file = bin.join(name);
-            std::fs::write(&file, format!("#!/bin/bash\n{body}")).unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_fakes::executable(&bin.join(name), format!("#!/bin/bash\n{body}"));
         }
+    }
+
+    /// Runs `script` in bash in `dir` with `env` and the fakes [`fake_github`]
+    /// wrote under `remotes`.
+    fn as_worker_shell(
+        dir: &Path,
+        env: &serde_json::Map<String, Value>,
+        remotes: &Path,
+        script: &str,
+    ) -> std::process::Output {
+        let bin = remotes.join("bin");
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         std::process::Command::new("bash")
             .args(["-c", script])
@@ -2361,6 +2365,7 @@ mod tests {
         // As init writes them for a credentials herd.
         let token = "GH_TOKEN=${GH_TOKEN:-$(gh auth token --user acme)}";
         let line = |command: &str| format!("{token} {command}");
+        fake_github(&remotes);
 
         let pushed = as_worker_shell(
             &h.repo,
