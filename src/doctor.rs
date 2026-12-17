@@ -1691,22 +1691,16 @@ impl std::fmt::Display for BrokersOwn {
     }
 }
 
-/// The binary `lead`'s broker records, given until `own`'s deadline to move
-/// onto `own` when it follows that install, or to write a record it hasn't yet.
-fn recorded_after_moving(
-    paths: &Paths,
-    lead: &str,
-    own: &BrokersOwn,
-) -> Option<crate::broker::Binary> {
+/// What `lead`'s broker records, given until `own`'s deadline to move onto
+/// `own` when it follows that install, or to write a record it hasn't yet.
+fn recorded_after_moving(paths: &Paths, lead: &str, own: &BrokersOwn) -> crate::broker::Recorded {
     use crate::broker::Recorded;
     loop {
-        let (recorded, waits) = match crate::broker::recorded(paths, lead) {
-            Recorded::Binary(r) => {
-                let waits = !own.runs(&r) && own.followed_by(&r);
-                (Some(r), waits)
-            }
-            Recorded::Unwritten => (None, own.on_path),
-            Recorded::NoBuild => (None, false),
+        let recorded = crate::broker::recorded(paths, lead);
+        let waits = match &recorded {
+            Recorded::Binary(r) => !own.runs(r) && own.followed_by(r),
+            Recorded::Unwritten => own.on_path,
+            Recorded::NoBuild => false,
         };
         let moved_by = own
             .moved_by
@@ -1752,22 +1746,28 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
         ));
     }
     let recorded = match failed {
-        true => crate::broker::recorded_binary(paths, lead),
+        true => crate::broker::recorded(paths, lead),
         false => recorded_after_moving(paths, lead, own),
     };
+    use crate::broker::Recorded;
     let runs = match recorded {
-        Some(recorded) if own.runs(&recorded) => return None,
-        Some(recorded) if own.is_at(&recorded.path) => format!(
+        Recorded::Binary(recorded) if own.runs(&recorded) => return None,
+        Recorded::Binary(recorded) if own.is_at(&recorded.path) => format!(
             "an earlier build of {} (loopherd {})",
             own.path.display(),
             recorded.version
         ),
-        Some(recorded) => format!(
+        Recorded::Binary(recorded) => format!(
             "loopherd {} at {}, not {own}",
             recorded.version,
             recorded.path.display()
         ),
-        None => format!("a loopherd from before brokers recorded their build, not {own}"),
+        Recorded::NoBuild => {
+            format!("a loopherd from before brokers recorded their build, not {own}")
+        }
+        Recorded::Unwritten => {
+            format!("a build it hasn't recorded yet, as it is starting or exiting, maybe not {own}")
+        }
     };
     if failed {
         return Some(warning(
@@ -4748,6 +4748,24 @@ mod tests {
     }
 
     #[test]
+    fn a_broker_whose_record_stays_empty_past_the_grace_is_warned_about_as_unrecorded() {
+        let mut m = machine(&ALL);
+        let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, "").unwrap();
+        m.install.broker_move_grace = Duration::from_millis(100);
+
+        let brokers = broker_problems(&m);
+
+        assert_eq!(brokers.len(), 1, "{brokers:?}");
+        assert!(
+            brokers[0].contains("a build it hasn't recorded yet, as it is starting or exiting")
+                && !brokers[0].contains("before brokers recorded their build"),
+            "{}",
+            brokers[0]
+        );
+    }
+
+    #[test]
     fn a_broker_writing_its_first_record_is_never_read_as_naming_no_build() {
         let mut m = machine(&ALL);
         let (_held, lock, current) = lead_on_an_earlier_build(&mut m);
@@ -4768,7 +4786,7 @@ mod tests {
         let unrecorded = (0..2000)
             .filter(|_| {
                 let own = BrokersOwn::of(&m.install);
-                recorded_after_moving(m.paths(), "lead-h", &own).is_none()
+                recorded_after_moving(m.paths(), "lead-h", &own) == crate::broker::Recorded::NoBuild
             })
             .count();
 
