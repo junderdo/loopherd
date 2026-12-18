@@ -200,7 +200,7 @@ main() {
   "$bin_dir/loopherd" setup </dev/null || say "setup failed; run loopherd setup once config.toml is fixed"
 
   warn_missing
-  say "next: loopherd herds"
+  say "next: loopherd start"
   # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
   "$bin_dir/loopherd" doctor </dev/null || true
 }

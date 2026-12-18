@@ -2249,6 +2249,8 @@ fn c() {}
         // The view's split pane, pinned to this state dir, and the mailbox
         // paths its warnings print.
         ("main.rs", "run_view"),
+        // The state dir a shepherd's tab, opened by `start`, is pinned to.
+        ("main.rs", "run_start"),
         // The mailbox paths doctor's fixes print.
         ("doctor.rs", "state_checks"),
         // The mailbox and handoff files herd remove deletes and prints.

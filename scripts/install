@@ -276,5 +276,6 @@ if [[ -n "$record" ]]; then
 fi
 
 [[ "$setup" != ask ]] || "$bin_dir/loopherd" setup || echo "install: setup failed; run loopherd setup once config.toml is fixed" >&2
+[[ -n "$removing" ]] || echo "install: next: loopherd start"
 # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
 [[ -n "$removing" ]] || "$bin_dir/loopherd" doctor ${settings:+--settings "$settings"} || true

@@ -162,6 +162,15 @@ pub fn checks(
     Ok(checks)
 }
 
+/// The install and herdr checks alone, which `init` runs before it asks anything.
+pub fn install_checks(install: &Install, herdr: &dyn Herdr) -> Vec<Check> {
+    let mut checks = hook_checks(install);
+    checks.extend(skill_check(install));
+    checks.push(running_binary(install));
+    checks.extend(herdr_checks(herdr, install).0);
+    checks
+}
+
 /// Only ever warns, and says nothing when the lookup fails, so an offline
 /// doctor stays clean. Skipped on native Windows, where `update` can't run.
 fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {

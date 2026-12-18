@@ -1,5 +1,13 @@
 # Setting up a repo
 
+**Run `loopherd start` in the repo.** It checks the install with doctor's
+checks, then finds the first step below not yet done and offers it: on a
+terminal it asks before running the step, and without one it prints it.
+Run it again after each step to get the next one, until it prints the three
+commands you'll use from then on (`loopherd view`, `loopherd start` and
+`loopherd docs tour`). It explains herd, member, shepherd and lead the
+first time a step brings each up, and changes nothing you didn't accept.
+
 The [README](../README.md#a-first-herd) has the short version. This page
 walks the same steps with the detail: what `init` writes, the trust dialog,
 the shepherd, the lead and its sandbox, and writing a herd file by hand.

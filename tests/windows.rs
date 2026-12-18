@@ -546,7 +546,7 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         "{settings}"
     );
     assert!(
-        stdout.contains("install: next: loopherd herds") && !stdout.contains("setup failed"),
+        stdout.contains("install: next: loopherd start") && !stdout.contains("setup failed"),
         "{stdout}"
     );
     assert!(!stdout.contains(RESTART_HERDR), "{stdout}");

@@ -20,6 +20,7 @@ mod rerun;
 mod tracker;
 
 pub use tracker::Choice as Tracker;
+pub use tracker::making_ready;
 
 const HERD: &str = include_str!("init/herd.toml");
 const LEAD_TABLE: &str = include_str!("init/lead-table.toml");
@@ -2683,7 +2684,7 @@ fn herd_running(paths: &Paths, repo: &Path) -> Result<Option<String>> {
 }
 
 /// The herds that run `repo`; an error for a herd file init can't read.
-fn herds_running(paths: &Paths, repo: &Path) -> Result<Vec<String>> {
+pub fn herds_running(paths: &Paths, repo: &Path) -> Result<Vec<String>> {
     let mut running = vec![];
     for other in paths.definitions.names()? {
         if !paths.definitions.defines(&other).unwrap_or(false) {

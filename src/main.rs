@@ -66,6 +66,7 @@ mod shepherd_resume;
 mod skill;
 mod spawn;
 mod stall;
+mod start;
 mod stats;
 mod status;
 mod stop_hook;
@@ -159,6 +160,12 @@ enum Command {
     /// to confirm, then offers the herd's pending `herd upgrade` changes.
     /// Without a terminal, flags change their settings and nothing is upgraded.
     Init(InitArgs),
+    /// Walk a first run, one step per run: runs doctor's checks, printing each
+    /// failure with its fix and exiting 1, else offers the first step not done
+    /// for the repo around the current directory (init, Claude's trust, a fix
+    /// to its herd file, the shepherd, its lead, a ready task, feed). On a
+    /// terminal it asks before running a step; without one it only prints it.
+    Start,
     /// List herd files with a usage line per template; exits 1 if any is invalid.
     Herds {
         /// Check for the prompt hook in this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
@@ -1030,7 +1037,7 @@ fn main() -> ExitCode {
         Cli::command()
             .error(
                 ErrorKind::MissingSubcommand,
-                "a subcommand or --skill is required",
+                "a subcommand or --skill is required; new here? run `loopherd start`",
             )
             .exit();
     };
@@ -1061,6 +1068,7 @@ fn main() -> ExitCode {
         Command::Spawn(args) => ("spawn", state().and_then(|mut a| run_spawn(&mut a, args))),
         Command::Add(args) => ("add", state().and_then(|mut a| run_add(&mut a, args))),
         Command::Init(args) => ("init", run_init(args, state())),
+        Command::Start => ("start", run_start(state())),
         Command::MergeGuard { herd } => ("merge-guard", run_merge_guard(&herd, state())),
         Command::Herds { settings } => ("herds", state().and_then(|a| run_herds(&a, settings))),
         Command::Herd { action } => ("herd", run_herd(action, state())),
@@ -1559,6 +1567,7 @@ fn refused_to_leads(command: &Command) -> Option<(&'static str, &'static str)> {
             action: HerdAction::Remove { .. },
         } => ("herd remove", HERD_FILE),
         Command::Init(_) => ("init", HERD_FILE),
+        Command::Start => ("start", "a first run's setup is the human's"),
         Command::LeadDefaults { set: Some(_) } => ("lead-defaults", CONFIG),
         Command::Config {
             action: ConfigAction::Set { .. } | ConfigAction::Unset { .. },
@@ -2177,6 +2186,7 @@ fn run_view_beside_shepherd(authority: &EmbeddedAuthority) -> Result<i32> {
         authority.shepherd(),
         current.as_deref(),
         layout,
+        &[],
     )? {
         view_pane::Opened::BesideShepherd { pane, how } => {
             println!("{} beside the shepherd's pane {pane}", view_outcome(&how))
@@ -3669,28 +3679,7 @@ fn run_doctor(
         })
     });
     let checks = doctor_install(settings, skills_dir).and_then(|install| {
-        let mut checks = doctor::checks(
-            &install,
-            &setup,
-            herd.as_deref(),
-            &CliHerdr,
-            &process::ProcFs,
-            &doctor::CliLogins,
-        )?;
-        if let Ok(setup) = &setup {
-            let rules = github::GhCli::default();
-            checks.extend(doctor::ruleset_checks(
-                &setup.paths,
-                herd.as_deref(),
-                &rules,
-            ));
-            checks.extend(doctor::token_checks(&setup.paths, herd.as_deref(), &rules));
-            checks.extend(doctor::lfs_lock_checks(
-                &setup.paths,
-                herd.as_deref(),
-                &lfs_lock::GitLfs,
-            ));
-        }
+        let mut checks = doctor_checks(&install, &setup, herd.as_deref())?;
         if trackers {
             let paths = &setup.as_ref().map_err(|e| anyhow!("{e:#}"))?.paths;
             let only = herd.as_deref();
@@ -3713,6 +3702,33 @@ fn run_doctor(
         false => print!("{}", doctor::text(&checks, verbose)),
     }
     Ok(doctor::exit_code(&checks))
+}
+
+/// Every doctor check but `--trackers`' and the joined authority's.
+fn doctor_checks(
+    install: &doctor::Install,
+    setup: &Result<doctor::Setup>,
+    herd: Option<&str>,
+) -> Result<Vec<doctor::Check>> {
+    let mut checks = doctor::checks(
+        install,
+        setup,
+        herd,
+        &CliHerdr,
+        &process::ProcFs,
+        &doctor::CliLogins,
+    )?;
+    if let Ok(setup) = setup {
+        let rules = github::GhCli::default();
+        checks.extend(doctor::ruleset_checks(&setup.paths, herd, &rules));
+        checks.extend(doctor::token_checks(&setup.paths, herd, &rules));
+        checks.extend(doctor::lfs_lock_checks(
+            &setup.paths,
+            herd,
+            &lfs_lock::GitLfs,
+        ));
+    }
+    Ok(checks)
 }
 
 /// Whether the authority this machine joined answers it, with its paired certificate and token.
@@ -4464,8 +4480,106 @@ fn own_process() -> Result<Process> {
     Ok(Process { pid, start })
 }
 
+fn run_start(authority: Result<EmbeddedAuthority>) -> Result<i32> {
+    let setup = paths_of(&authority).and_then(|paths| {
+        Ok(doctor::Setup {
+            paths,
+            authority: authority?,
+        })
+    });
+    let install = doctor_install(None, None)?;
+    let mut checks = doctor_checks(&install, &setup, None)?;
+    // Doctor only warns without config and state; start can't go on without them.
+    if setup.is_err() {
+        for check in &mut checks {
+            if check.name == "config and state" {
+                check.status = doctor::Status::Failure;
+            }
+        }
+    }
+    if let Some(code) = start::failures(&checks, &mut std::io::stdout())? {
+        return Ok(code);
+    }
+    let setup = setup?;
+    let dir = std::env::current_dir().context("current directory")?;
+    let repo = worktree::checkout_root(&dir).with_context(|| {
+        format!(
+            "run `loopherd start` inside your repo's checkout, not {}",
+            dir.display()
+        )
+    })?;
+    let (state, config) = (
+        setup.authority.local_paths().state.to_path_buf(),
+        config_path()?,
+    );
+    let tab = match std::env::var("HERDR_WORKSPACE_ID") {
+        Ok(workspace) if !workspace.is_empty() => Some(start::TabAt {
+            workspace,
+            env: vec![
+                ("XDG_STATE_HOME".into(), env_path(state.parent())?),
+                ("LOOPHERD_CONFIG_DIR".into(), env_path(config.parent())?),
+            ],
+        }),
+        _ => None,
+    };
+    let ground = start::Ground {
+        paths: &setup.paths,
+        repo: &repo,
+        herdr: &CliHerdr,
+        procs: &process::ProcFs,
+        shepherd: setup.authority.shepherd(),
+        ledger: setup.authority.ledger(),
+        tab,
+        layout: config::view_layout(&config).0,
+    };
+    let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let mut yes = |question: &str| -> Result<bool> {
+        loop {
+            eprint!("{question} [Y/n] ");
+            let mut answer = String::new();
+            if std::io::stdin().read_line(&mut answer)? == 0 {
+                eprintln!();
+                return Ok(false);
+            }
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "" | "y" | "yes" => return Ok(true),
+                "n" | "no" => return Ok(false),
+                _ => eprintln!("answer y or n"),
+            }
+        }
+    };
+    let ask: start::Ask = match terminal {
+        true => Some(&mut yes),
+        false => None,
+    };
+    start::run(&ground, &checks, ask, &CliAct, &mut std::io::stdout())
+}
+
+/// Runs a step `start` offers as this binary's own subcommand.
+struct CliAct;
+
+impl start::Act for CliAct {
+    fn loopherd(&self, args: &[&str]) -> Result<i32> {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(args)
+            .status()
+            .with_context(|| format!("run loopherd {}", args.join(" ")))?;
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
 fn run_init(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let diff = args.diff;
+    if !diff {
+        match doctor_install(None, None) {
+            Ok(install) => {
+                for warning in start::warnings(&doctor::install_checks(&install, &CliHerdr)) {
+                    eprintln!("loopherd init: {warning}");
+                }
+            }
+            Err(e) => eprintln!("loopherd init: warning: setup not checked: {e:#}"),
+        }
+    }
     match init_or_diff(args, authority) {
         // diff(1)'s codes, so trouble can't read as drift.
         Err(e) if diff => {
