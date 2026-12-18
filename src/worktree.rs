@@ -2376,7 +2376,7 @@ fn move_detached_clone(
     clone.update(repo, &refspec, &["checkout", "--quiet", "--detach", sha])
 }
 
-/// A file in a worktree that checking out a rev would overwrite.
+/// A file or directory in a worktree that checking out a rev would overwrite.
 struct InTheWay {
     file: String,
     /// The path the rev tracks there: the file itself, a file where its
@@ -2405,17 +2405,17 @@ fn untracked_in_the_way(
     git: impl Fn(&[&str]) -> Result<String>,
     cone: impl FnOnce(&mut dyn Iterator<Item = &str>) -> Result<Option<BTreeSet<String>>>,
 ) -> Result<Option<InTheWay>> {
-    let ignored_args = [
-        "ls-files",
-        "-z",
-        "--others",
-        "--ignored",
-        "--exclude-standard",
-    ];
     let untracked = git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
     // A wholly ignored directory, such as target/, is listed once.
     let ignored = match with_ignored {
-        true => git(&[ignored_args.as_slice(), &["--directory"]].concat())?,
+        true => git(&[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ])?,
         false => String::new(),
     };
     let tree = git(&["ls-tree", "-r", "-z", rev])?;
@@ -2472,20 +2472,45 @@ fn untracked_in_the_way(
     {
         return Ok(Some(found));
     }
-    for entry in entries(&ignored) {
-        // Walk a listed directory only where rev writes into it.
-        let files = match entry.ends_with('/') && first_inside(&entry, None).is_some() {
-            true => {
-                let only = format!(":(literal){entry}");
-                entries(&git(&[ignored_args.as_slice(), &["--", &only]].concat())?)
-            }
-            false => vec![entry],
-        };
-        if let Some(found) = files.iter().find_map(|f| in_the_way(f, true)) {
+    // Everything in a listed directory is ignored, and git won't list it
+    // level by level, so walk it only where rev writes into it.
+    let mut pending = entries(&ignored);
+    while let Some(entry) = pending.pop() {
+        let dir = path.join(&entry);
+        let nested_repo = dir.join(".git").exists();
+        if entry.ends_with('/') && !nested_repo && first_inside(&entry, None).is_some() {
+            let mut children = std::fs::read_dir(&dir)
+                .with_context(|| format!("read {}", dir.display()))?
+                .map(|child| {
+                    let child = child?;
+                    let slash = if child.file_type()?.is_dir() { "/" } else { "" };
+                    Ok(format!(
+                        "{entry}{}{slash}",
+                        child.file_name().to_string_lossy()
+                    ))
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            children.sort_unstable_by(|a, b| b.cmp(a));
+            pending.extend(children);
+            continue;
+        }
+        // git replaces a directory that holds no file.
+        if let Some(found) = in_the_way(&entry, true).filter(|_| holds_a_file(&dir)) {
             return Ok(Some(found));
         }
     }
     Ok(None)
+}
+
+/// Whether `path` is a file or symlink, or a directory with one somewhere
+/// inside. An unreadable directory counts as holding one.
+fn holds_a_file(path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        return true;
+    }
+    std::fs::read_dir(path).map_or(true, |children| {
+        children.flatten().any(|child| holds_a_file(&child.path()))
+    })
 }
 
 /// Those of `paths` the sparse checkout at `path` writes, or `None` when it
@@ -5322,7 +5347,7 @@ mod tests {
         for (mine, tracked, refused) in [
             ("out/a/mine.txt", "out/a/mine.txt", Some("out/a/mine.txt")),
             ("out/a/mine.txt", "out/a/mine.txt/x", Some("out/a/mine.txt")),
-            ("out/a/mine.txt", "out/a", Some("out/a/mine.txt")),
+            ("out/a/mine.txt", "out/a", Some("out/a")),
             ("out/a/mine.txt", "out/b/theirs.txt", None),
         ] {
             let root = tempfile::tempdir().unwrap();
@@ -5352,6 +5377,115 @@ mod tests {
             }
             assert_eq!(std::fs::read_to_string(wt.join(mine)).unwrap(), "mine");
         }
+    }
+
+    #[test]
+    fn a_reused_lead_clone_with_an_ignored_file_beside_an_untracked_one_origin_now_tracks_is_refused()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+        std::fs::write(wt.join(".git/info/exclude"), "*.log\n").unwrap();
+        std::fs::create_dir(wt.join("notes")).unwrap();
+        std::fs::write(wt.join("notes/app.log"), "mine").unwrap();
+        std::fs::write(wt.join("notes/todo.md"), "mine").unwrap();
+        land_tracked_file(root.path(), &repo, "notes/app.log");
+
+        let err = ensure_detached_clone(&repo, "lead-h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "{} has ignored file notes/app.log where origin/main tracks notes/app.log; \
+                 save or remove it, or remove the clone, so it can start at origin/main",
+                wt.display()
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("notes/app.log")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[test]
+    fn a_reused_lead_clone_moves_over_an_empty_ignored_directory_where_origin_now_tracks_a_file() {
+        for (ignore, dirs, file, tracked) in [
+            ("out/", "out", None, "out"),
+            ("out/", "out/x/y", None, "out"),
+            ("lib/", "lib/out/x", Some("lib/keep/mine.txt"), "lib/out"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+            std::fs::write(wt.join(".git/info/exclude"), format!("{ignore}\n")).unwrap();
+            std::fs::create_dir_all(wt.join(dirs)).unwrap();
+            if let Some(file) = file {
+                std::fs::create_dir_all(wt.join(file).parent().unwrap()).unwrap();
+                std::fs::write(wt.join(file), "mine").unwrap();
+            }
+            land_tracked_file(root.path(), &repo, tracked);
+
+            ensure_detached_clone(&repo, "lead-h").unwrap();
+
+            assert_eq!(head(&wt), head_of(&repo, "origin/main"), "{dirs}");
+            assert_eq!(
+                std::fs::read_to_string(wt.join(tracked)).unwrap(),
+                "from origin"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reused_lead_clone_moves_without_opening_an_ignored_directory_origin_tracks_nothing_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+        std::fs::write(wt.join(".git/info/exclude"), "target/\n").unwrap();
+        let build = wt.join("crates/new/target/debug");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("build.o"), "").unwrap();
+        land_tracked_file(root.path(), &repo, "crates/new/Cargo.toml");
+        let target = wt.join("crates/new/target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let moved = ensure_detached_clone(&repo, "lead-h");
+
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        moved.unwrap();
+        assert_eq!(head(&wt), head_of(&repo, "origin/main"));
+        assert!(build.join("build.o").exists());
+    }
+
+    #[test]
+    fn the_in_the_way_check_lists_no_file_in_an_ignored_directory_beside_one_origin_now_tracks() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+        std::fs::write(wt.join(".git/info/exclude"), "out/\n").unwrap();
+        std::fs::create_dir_all(wt.join("out/a/debug")).unwrap();
+        std::fs::write(wt.join("out/a/debug/build.o"), "").unwrap();
+        land_tracked_file(root.path(), &repo, "out/b/theirs.txt");
+        fetch(&repo).unwrap();
+        let clone = Borrowed::new(&repo, &wt).unwrap();
+        let listed = std::cell::RefCell::new(String::new());
+
+        let in_the_way = untracked_in_the_way(
+            &wt,
+            &head_of(&repo, "origin/main"),
+            true,
+            |args| {
+                let out = clone.git(args)?;
+                listed.borrow_mut().push_str(&out);
+                Ok(out)
+            },
+            |_| Ok(None),
+        )
+        .unwrap();
+
+        assert!(in_the_way.is_none());
+        let listed = listed.into_inner();
+        assert!(!listed.contains("build.o"), "{listed:?}");
     }
 
     #[test]
