@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::client::{Follower, Pairing, Refusal, exchange};
+use super::client::{Certificate, Follower, Pairing, Refusal, exchange};
 use super::trust::{PeopleRefused, PersonView, Role, Trust, token_sha256};
 use super::{Config, Identity, JournaledLog, RemoteLog, Running, join, start};
 use crate::herd_log::{
@@ -54,7 +54,7 @@ fn served(fold: Fold) -> Box<dyn HerdLog> {
     let dir = TempDir::new().unwrap();
     let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(fold));
     let running = serve_with_token(dir.path(), served.clone(), TOKEN);
-    let remote = RemoteLog::new(running.addrs()[0], running.fingerprint(), TOKEN).unwrap();
+    let remote = client(&running, TOKEN);
     Box::new(Placement {
         remote,
         served,
@@ -101,7 +101,8 @@ fn served_log(dir: &Path) -> (Arc<dyn HerdLog>, Running) {
 }
 
 fn client(running: &Running, token: &str) -> RemoteLog {
-    RemoteLog::new(running.addrs()[0], running.fingerprint(), token).unwrap()
+    let pin = Certificate::Pinned(running.fingerprint());
+    RemoteLog::new(running.addrs()[0].into(), pin, token).unwrap()
 }
 
 #[test]
@@ -278,8 +279,9 @@ fn trust(dir: &Path) -> Trust {
 }
 
 fn pair(running: &Running, code: &str, device: &str) -> Result<String, Refusal> {
-    let pairing = Pairing::connect(running.addrs()[0]).map_err(Refusal::transport)?;
-    assert_eq!(pairing.fingerprint(), running.fingerprint());
+    let pairing = Pairing::connect(running.addrs()[0].into()).map_err(Refusal::transport)?;
+    let pin = Certificate::Pinned(running.fingerprint());
+    assert_eq!(pairing.certificate(), pin);
     pairing.pair(code, device)
 }
 
@@ -439,7 +441,7 @@ fn a_certificate_other_than_the_pinned_one_is_refused_before_the_token_is_sent()
         let _ = stream.read_to_end(&mut plaintext);
         plaintext
     });
-    let refused = RemoteLog::new(addr, paired.fingerprint, TOKEN)
+    let refused = RemoteLog::new(addr.into(), Certificate::Pinned(paired.fingerprint), TOKEN)
         .unwrap()
         .herds();
     assert!(
@@ -553,7 +555,7 @@ fn a_code_typed_after_the_servers_request_timeout_still_pairs() {
         .issue(SystemTime::now(), None)
         .unwrap()
         .code;
-    let pairing = Pairing::connect(running.addrs()[0]).unwrap();
+    let pairing = Pairing::connect(running.addrs()[0].into()).unwrap();
     std::thread::sleep(Duration::from_millis(600));
     let token = pairing.pair(&code, "phone").unwrap();
     assert!(client(&running, &token).herds().is_ok());
@@ -1200,6 +1202,32 @@ fn serve_stamps_each_request_with_its_tokens_person_and_device_over_any_actor_in
     );
 }
 
+/// The suite as `tests/cloud_conformance.rs` runs it: every check the socket
+/// carries, through the client, on herd names of its own, against one
+/// authority that all of them share. The race already runs through the client
+/// above; a second copy's 8000 connections would exhaust Windows' ephemeral ports.
+mod on_one_shared_authority {
+    use std::sync::{Arc, OnceLock};
+
+    use tempfile::TempDir;
+
+    use super::{RemoteLog, Running, TOKEN, client, serve_with_token};
+    use crate::herd_log::conformance::fresh_herds;
+    use crate::herd_log::{HerdLog, InProcessLog, bodies, herd_log_conformance};
+
+    fn shared() -> RemoteLog {
+        static SERVED: OnceLock<(Running, TempDir)> = OnceLock::new();
+        let (running, _) = SERVED.get_or_init(|| {
+            let dir = TempDir::new().unwrap();
+            let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(bodies));
+            (serve_with_token(dir.path(), log, TOKEN), dir)
+        });
+        client(running, TOKEN)
+    }
+
+    herd_log_conformance!(wire without racing: |_fold| fresh_herds(Box::new(shared())), if true);
+}
+
 fn over_quota(write_id: &str) -> LogError {
     LogError::QuotaExceeded {
         write_id: write_id.into(),
@@ -1291,7 +1319,12 @@ fn refusing_upgrades(dir: &Path, status: &'static str, body: Value) -> RemoteLog
         tls.conn.send_close_notify();
         let _ = std::io::Write::flush(&mut tls);
     });
-    RemoteLog::new(addr, identity.fingerprint, TOKEN).unwrap()
+    RemoteLog::new(
+        addr.into(),
+        Certificate::Pinned(identity.fingerprint),
+        TOKEN,
+    )
+    .unwrap()
 }
 
 #[test]

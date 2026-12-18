@@ -1,14 +1,14 @@
-//! `loopherd authority join`: pair this machine with a served authority, pin its certificate, and point `config.toml` at it (D277).
+//! `loopherd authority join`: pair this machine with an authority, pin its certificate unless it chains to a trusted root, and point `config.toml` at it (D277).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
-use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
-use super::client::{Pairing, RemoteLog};
+use super::client::{Address, Certificate, Pairing, RemoteLog};
 use super::identity::hex;
 use super::trust::{is_device_name, write_private};
 use crate::ledger::AgentRecord;
@@ -21,7 +21,7 @@ pub struct Join<'a> {
     pub live_herds: &'a [String],
 }
 
-/// Pairs with the authority at `join.url`: shows its certificate's fingerprint, reads the code from `input`, then writes the token, pin and device name to `authority/client.json` and the URL to `config.toml`.
+/// Pairs with the authority at `join.url`: shows a self-signed certificate's fingerprint, reads the code from `input`, then writes the token, any pin and the device name to `authority/client.json` and the URL to `config.toml`.
 pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
     if !join.live_herds.is_empty() {
         bail!(
@@ -47,14 +47,32 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
             "this machine is joined to {old}; joining {url} replaces it"
         )?;
     }
-    let pairing = Pairing::connect(address(&url)?)
+    let pairing = Pairing::connect(Address::of_url(&url)?)
         .with_context(|| format!("reach the authority at {url}"))?;
-    let pin = hex(&pairing.fingerprint());
-    writeln!(out, "{url} shows certificate sha256 {pin}")?;
-    writeln!(
-        out,
-        "check it matches what `loopherd authority pair` printed there before typing the code"
-    )?;
+    let pin = match pairing.certificate() {
+        Certificate::Public => {
+            writeln!(
+                out,
+                "{url}'s certificate chains to a root this machine trusts"
+            )?;
+            None
+        }
+        Certificate::Pinned(fingerprint) => {
+            let pin = hex(&fingerprint);
+            if let Some(why) = pairing.unchained() {
+                writeln!(
+                    out,
+                    "{url}'s certificate doesn't chain to a root this machine trusts ({why}), so it is pinned"
+                )?;
+            }
+            writeln!(out, "{url} shows certificate sha256 {pin}")?;
+            writeln!(
+                out,
+                "check it matches what `loopherd authority pair` printed there before typing the code"
+            )?;
+            Some(pin)
+        }
+    };
     write!(out, "pairing code: ")?;
     out.flush()?;
     let mut code = String::new();
@@ -64,7 +82,10 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
     let token = pairing
         .pair(code.trim(), join.device)
         .context("pair with the authority")?;
-    let client = json!({ "url": url, "device": join.device, "token": token, "pin": pin });
+    let mut client = json!({ "url": url, "device": join.device, "token": token });
+    if let Some(pin) = pin {
+        client["pin"] = json!(pin);
+    }
     write_private(
         &join.config_dir.join("authority").join("client.json"),
         &serde_json::to_string_pretty(&client)?,
@@ -78,7 +99,8 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
 pub struct Joined {
     pub url: String,
     pub device: String,
-    pub pin: [u8; 32],
+    /// Tells this authority apart from others joined before: its pin, or the SHA-256 of its URL when it has none.
+    pub key: [u8; 32],
     pub log: RemoteLog,
 }
 
@@ -89,7 +111,7 @@ pub fn joined(config_dir: &Path) -> Result<Joined> {
         url: String,
         device: String,
         token: String,
-        pin: String,
+        pin: Option<String>,
     }
     let path = config_dir.join("authority").join("client.json");
     let again = || {
@@ -100,12 +122,18 @@ pub fn joined(config_dir: &Path) -> Result<Joined> {
     };
     let text = std::fs::read_to_string(&path).with_context(again)?;
     let client: Client = serde_json::from_str(&text).with_context(again)?;
-    let pin = unhex(&client.pin).with_context(again)?;
-    let log = RemoteLog::new(address(&client.url)?, pin, client.token)?;
+    let (certificate, key) = match &client.pin {
+        Some(pin) => {
+            let pin = unhex(pin).with_context(again)?;
+            (Certificate::Pinned(pin), pin)
+        }
+        None => (Certificate::Public, Sha256::digest(&client.url).into()),
+    };
+    let log = RemoteLog::new(Address::of_url(&client.url)?, certificate, client.token)?;
     Ok(Joined {
         url: client.url,
         device: client.device,
-        pin,
+        key,
         log,
     })
 }
@@ -186,19 +214,11 @@ pub fn authority_url(url: &str) -> Result<String> {
         .with_context(shape)?
         .trim_end_matches('/');
     let (host, port) = host_port.rsplit_once(':').with_context(shape)?;
-    if host.is_empty() || host.contains('/') || port.parse::<u16>().is_err() {
+    let bare_ipv6 = host.contains(':') && !host.starts_with('[');
+    if host.is_empty() || host.contains('/') || bare_ipv6 || port.parse::<u16>().is_err() {
         bail!(shape());
     }
     Ok(format!("https://{host_port}"))
-}
-
-fn address(url: &str) -> Result<SocketAddr> {
-    let host_port = url.trim_start_matches("https://");
-    host_port
-        .to_socket_addrs()
-        .with_context(|| format!("look up {host_port}"))?
-        .next()
-        .with_context(|| format!("{host_port} has no address"))
 }
 
 #[cfg(test)]
@@ -248,5 +268,10 @@ mod tests {
         assert!(authority_url("http://desktop.lan:7443").is_err());
         assert!(authority_url("https://desktop.lan").is_err());
         assert!(authority_url("https://desktop.lan:7443/v1").is_err());
+        assert!(authority_url("https://::1:7443").is_err());
+        assert_eq!(
+            authority_url("https://[::1]:7443").unwrap(),
+            "https://[::1]:7443"
+        );
     }
 }
