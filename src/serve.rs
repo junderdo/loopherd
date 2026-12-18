@@ -198,9 +198,9 @@ impl Shared {
                 return Ok(None);
             }
             ("POST", ["v1", "phone", "herds", raw, "requests"]) => {
+                let (_, holder) = self.authorize(head)?;
                 let sent = http::read_body(stream, head)
                     .map_err(|e| http::Failure::new(400, "bad_message", e.to_string()))?;
-                let (_, holder) = self.authorize(head)?;
                 let sent = phone::request(self.log.as_ref(), &herd_name(raw)?, &holder, &sent)?;
                 http::reply_json(stream, 200, &sent);
                 return Ok(None);

@@ -317,7 +317,8 @@ The phone keeps its token in the browser's storage for that page. List it
 with `loopherd authority devices` and remove it with `loopherd authority
 revoke <name>`; the page stops getting data at once and asks to pair again.
 
-`pair` builds the link from the first `[authority] listen` address, naming
+`pair` builds the link from the first `[authority] listen` address that
+isn't loopback, naming
 a `0.0.0.0` one by the address this machine's network traffic leaves from.
 When that isn't the one the phone reaches, such as on WSL2 without mirrored
 networking, or when `serve` was started with `--listen` alone, give it:

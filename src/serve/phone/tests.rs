@@ -158,6 +158,35 @@ fn state_shows_each_herds_members_with_state_and_host_its_mailbox_and_queue() {
 }
 
 #[test]
+fn a_question_answered_or_followed_by_a_restart_is_no_longer_shown() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let question = |served: &Served| {
+        get(served, "/v1/phone/state").json()["herds"][0]["members"][0]["question"].clone()
+    };
+    assert_eq!(question(&served), json!("merge or rebase?"));
+    for (n, entry) in [
+        json!({"at": "2026-12-18T10:07:00Z", "kind": "answered"}),
+        json!({"at": "2026-12-18T10:08:00Z", "kind": "question", "text": "squash?"}),
+        json!({"at": "2026-12-18T10:09:00Z", "kind": "start"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body =
+            json!({"kind": "mailbox.appended", "member": "lh-1", "index": 3 + n, "entry": entry});
+        append(
+            served.log.as_ref(),
+            "alpha",
+            &format!("authority:sync-{n}"),
+            body,
+        );
+        let expected = [Value::Null, json!("squash?"), Value::Null][n].clone();
+        assert_eq!(question(&served), expected, "after entry {n}");
+    }
+}
+
+#[test]
 fn a_state_asked_since_its_version_waits_for_the_next_event() {
     let served = served();
     herd_with_a_questioning_member(served.log.as_ref());
@@ -341,6 +370,15 @@ fn an_unpaired_or_revoked_browser_gets_no_data_and_no_verbs() {
             assert!(!reply.body.contains("lh-1"), "{}", reply.body);
         }
     }
+    let oversized = "x".repeat(5000);
+    let reply = http(
+        &served,
+        "POST",
+        "/v1/phone/herds/alpha/requests",
+        None,
+        &oversized,
+    );
+    assert_eq!(reply.status, 401, "{}", reply.body);
     assert_eq!(served.log.read_after("alpha", 0).unwrap().len(), 12);
 }
 
@@ -360,6 +398,10 @@ fn the_pairing_link_names_where_serve_listens_with_the_code_kept_out_of_the_requ
         Some("https://192.168.1.20:7443")
     );
     assert_eq!(at(&["[::1]:7443"]).as_deref(), Some("https://[::1]:7443"));
+    assert_eq!(
+        at(&["127.0.0.1:7443", "10.0.0.5:7443"]).as_deref(),
+        Some("https://10.0.0.5:7443")
+    );
     assert_eq!(at(&[]), None);
     let none: Vec<SocketAddr> = vec!["0.0.0.0:7443".parse().unwrap()];
     assert_eq!(phone_url(&none, || None), None);

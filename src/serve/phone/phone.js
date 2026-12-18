@@ -32,23 +32,6 @@ function toast(text, failed) {
 
 class Unauthorized extends Error {}
 
-async function api(method, path, body) {
-  const headers = { Authorization: "Bearer " + localStorage.getItem(TOKEN) };
-  const init = { method, headers, cache: "no-store" };
-  if (body !== undefined) {
-    headers["Content-Type"] = "application/json";
-    init.body = JSON.stringify(body);
-  }
-  const reply = await fetch(path, init);
-  const json = await reply.json().catch(() => ({}));
-  if (reply.status === 401) {
-    localStorage.removeItem(TOKEN);
-    throw new Unauthorized(json.message || "unauthorized");
-  }
-  if (!reply.ok) throw new Error(json.message || "HTTP " + reply.status);
-  return json;
-}
-
 function unpaired(why) {
   main.replaceChildren(
     el("p", { textContent: why || "This browser isn't paired with the authority." }),
@@ -79,16 +62,53 @@ function pairing(code) {
   );
 }
 
+class Refused extends Error {}
+
+async function api(method, path, body) {
+  const headers = { Authorization: "Bearer " + localStorage.getItem(TOKEN) };
+  const init = { method, headers, cache: "no-store" };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const reply = await fetch(path, init);
+  const json = await reply.json().catch(() => ({}));
+  if (reply.status === 401) {
+    localStorage.removeItem(TOKEN);
+    throw new Unauthorized(json.message || "unauthorized");
+  }
+  if (!reply.ok) throw new Refused(json.message || "HTTP " + reply.status);
+  return json;
+}
+
+// A network failure may or may not have landed the write, so it is sent again under the same ID, which the authority applies once.
+async function write(path, body) {
+  for (let tries = 1; ; tries++) {
+    try {
+      return await api("POST", path, body);
+    } catch (error) {
+      if (error instanceof Unauthorized || error instanceof Refused || tries >= 3) throw error;
+      await sleep(1000 * tries);
+    }
+  }
+}
+
 async function send(herd, request, what) {
   const device = localStorage.getItem(DEVICE) || "phone";
   const write_id = `${device}-${writer}-${++writes}`;
+  const requests = `/v1/phone/herds/${encodeURIComponent(herd)}/requests`;
   try {
     toast(`${what}: sent, waiting for the host…`);
-    const { seq } = await api("POST", `/v1/phone/herds/${encodeURIComponent(herd)}/requests`, { write_id, request });
+    const { seq } = await write(requests, { write_id, request });
     const until = Date.now() + ANSWER_WAIT_MS;
     while (Date.now() < until) {
-      const { done } = await api("GET", `/v1/phone/herds/${encodeURIComponent(herd)}/requests/${seq}`);
-      if (done) return toast(`${what}: ${done.message || "done"}`, done.code !== 0);
+      try {
+        const { done } = await api("GET", `${requests}/${seq}`);
+        if (done) return toast(`${what}: ${done.message || "done"}`, done.code !== 0);
+      } catch (error) {
+        if (error instanceof Unauthorized || error instanceof Refused) throw error;
+        await sleep(2000);
+      }
     }
     toast(`${what}: no answer in 10 minutes; it still runs once`, true);
   } catch (error) {
@@ -169,8 +189,8 @@ function herdView(herd) {
     herd.mailbox.length
       ? herd.mailbox.map((entry) =>
           el("div", { className: "entry" },
-            el("span", { className: "muted", textContent: `${entry.at.slice(5, 16).replace("T", " ")} ${entry.member} ${entry.kind} ` }),
-            entry.text))
+            el("span", { className: "muted", textContent: `${String(entry.at ?? "").slice(5, 16).replace("T", " ")} ${entry.member} ${entry.kind} ` }),
+            String(entry.text ?? "")))
       : el("div", { className: "muted", textContent: "empty" }),
   );
 }
@@ -188,12 +208,17 @@ function render(herds) {
 async function follow() {
   const live = document.getElementById("live");
   let since = null;
+  let shown = null;
   while (localStorage.getItem(TOKEN)) {
     try {
       const query = since === null ? "" : "?since=" + encodeURIComponent(since);
       const state = await api("GET", "/v1/phone/state" + query);
       since = state.version;
-      render(state.herds);
+      const view = JSON.stringify(state.herds);
+      if (view !== shown) {
+        shown = view;
+        render(state.herds);
+      }
       live.textContent = "live";
     } catch (error) {
       if (error instanceof Unauthorized) return unpaired("This browser's pairing was revoked.");

@@ -38,25 +38,46 @@ pub fn asset(path: &str) -> Option<Asset> {
     Some(Asset { content_type, body })
 }
 
-/// Every herd's view and their version; with `since` equal to the version now, waits up to [`LONG_POLL`] for it to change.
+/// Every herd's view and their version; with `since` equal to the version now, waits up to [`LONG_POLL`] for a log to move.
 pub fn state(log: &dyn HerdLog, since: Option<&str>) -> Result<Value, Failure> {
     let deadline = Instant::now() + LONG_POLL;
-    loop {
-        let mut cursors = BTreeMap::new();
-        let mut herds = vec![];
-        for herd in log.herds().map_err(log_failure)? {
-            let Snapshot { cursor, state } = log.snapshot(&herd).map_err(log_failure)?;
-            cursors.insert(herd.clone(), cursor);
-            if state.is_object() {
-                herds.push(herd_view(&herd, &state));
-            }
+    let mut cursors = BTreeMap::new();
+    let mut herds = vec![];
+    for herd in log.herds().map_err(log_failure)? {
+        let Snapshot { cursor, state } = log.snapshot(&herd).map_err(log_failure)?;
+        cursors.insert(herd.clone(), cursor);
+        if state.is_object() {
+            herds.push(herd_view(&herd, &state));
         }
-        let version = serde_json::to_string(&cursors).unwrap_or_default();
-        if since != Some(version.as_str()) || Instant::now() >= deadline {
-            return Ok(json!({"version": version, "herds": herds}));
-        }
-        thread::sleep(POLL);
     }
+    let version = serde_json::to_string(&cursors).unwrap_or_default();
+    if since == Some(version.as_str()) {
+        while Instant::now() < deadline && !moved(log, &cursors)? {
+            thread::sleep(POLL);
+        }
+        if Instant::now() < deadline {
+            return state(log, None);
+        }
+    }
+    Ok(json!({"version": version, "herds": herds}))
+}
+
+/// Whether a herd gained an event past `cursors` or a herd came or went; cheaper than a snapshot, which clones the fold.
+fn moved(log: &dyn HerdLog, cursors: &BTreeMap<String, u64>) -> Result<bool, Failure> {
+    let herds = log.herds().map_err(log_failure)?;
+    if !herds.iter().eq(cursors.keys()) {
+        return Ok(true);
+    }
+    for (herd, &cursor) in cursors {
+        if !log
+            .read_after(herd, cursor)
+            .map_err(log_failure)?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What the page shows of one herd's fold: no herd file, prompt, mark or gate run, and nothing of a pane but its state.
@@ -97,10 +118,15 @@ fn herd_view(name: &str, state: &Value) -> Value {
         if record["retired"] == true {
             continue;
         }
-        let question = reports
-            .last()
-            .filter(|e| e["kind"] == "question")
-            .map(|e| e["text"].clone());
+        let mut question = None;
+        for entry in &entries {
+            match entry["kind"].as_str().unwrap_or_default() {
+                "question" => question = Some(entry["text"].clone()),
+                "answered" | "start" => question = None,
+                kind if REPORT_KINDS.contains(&kind) => question = None,
+                _ => {}
+            }
+        }
         members.push(json!({
             "name": member,
             "state": state["panes"][member],
@@ -195,9 +221,12 @@ fn log_failure(error: LogError) -> Failure {
     Failure::new(status, error.code(), error.to_string())
 }
 
-/// The `https://<host>:<port>` a phone on the LAN reaches `serve` at, from the first address it listens on; an unspecified one is named by `lan_ip`.
+/// The `https://<host>:<port>` a phone on the LAN reaches `serve` at, from the first address it listens on that isn't loopback; an unspecified one is named by `lan_ip`.
 pub fn phone_url(listen: &[SocketAddr], lan_ip: impl FnOnce() -> Option<IpAddr>) -> Option<String> {
-    let first = *listen.first()?;
+    let first = *listen
+        .iter()
+        .find(|addr| !addr.ip().is_loopback())
+        .or(listen.first())?;
     let addr = match first.ip().is_unspecified() {
         true => SocketAddr::new(lan_ip()?, first.port()),
         false => first,

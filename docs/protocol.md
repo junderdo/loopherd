@@ -428,8 +428,8 @@ and never opens the log socket (D329).
 
   `members` are the unretired ones; `state` is the fold's `panes` entry
   and `host` the record's (`null`: the authority's own machine);
-  `question` is the text of a member's last report when that report is a
-  question. `mailbox` holds the latest 30 reports (`done`, `question`,
+  `question` is the text of a member's last question, until a later report,
+  `answered` or `start` entry closes it. `mailbox` holds the latest 30 reports (`done`, `question`,
   `note`, `handoff`, `gate`, `land`) of every member, newest first. The
   herd file, prompts, marks, gate runs, handoffs and pane contents are
   left out. With `?since=<version>` equal to the current version, the
@@ -445,11 +445,13 @@ and never opens the log socket (D329).
   `{"done": {"code": …, "message": …}}` once the authority's
   `request.done` for that `seq` is in the log, holding the reply up to 25
   seconds for it, else `{"done": null}`.
-- **Every `/v1/phone/` path** needs a paired device's bearer token, checked
-  before reading and again before a held reply is sent; without one it is
-  `unauthorized` (401) and nothing is read or written. Errors are the JSON
-  objects below, with HTTP statuses: `forbidden` 403, `write_id_reused`
-  409.
+- **Every `/v1/phone/` endpoint above** needs a paired device's bearer
+  token, checked before a body is read and again before a held reply is
+  sent; without one it is `unauthorized` (401) and nothing is read or
+  written. Errors are the JSON objects below, with HTTP statuses:
+  `bad_message`, `bad_write_id` and `bad_herd_name` 400, `forbidden` 403,
+  `unknown_herd` 404, `write_id_reused` and `cursor_ahead` (an answer asked
+  for a `seq` past the log's last) 409.
 
 ## Errors
 
@@ -473,7 +475,7 @@ Clients act on `code` and these fields, never on `message`.
 | `bad_herd_name` | 400 | | The path's herd isn't a herd name |
 | `not_found` | 404 | | No such path |
 | `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` and `POST /v1/phone/herds/<herd>/requests` |
-| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}` |
+| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}`, or a phone request that isn't `{"write_id": …, "request": {"verb": …}}` with one of the phone's verbs |
 | `bad_message` | 426 | | A log path requested without a WebSocket upgrade |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |

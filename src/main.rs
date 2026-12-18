@@ -731,8 +731,8 @@ enum AuthorityAction {
         #[arg(long)]
         person: Option<String>,
         /// Where a phone reaches `serve`, as https://<host>:<port>; defaults to
-        /// the first `[authority] listen` address, a 0.0.0.0 one named by this
-        /// machine's LAN address.
+        /// the first `[authority] listen` address that isn't loopback, a
+        /// 0.0.0.0 one named by this machine's LAN address.
         #[arg(long)]
         url: Option<String>,
     },
