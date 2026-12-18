@@ -3,6 +3,8 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # A dry run of Cargo.toml's version: every job but publish and site.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -10,19 +12,26 @@ permissions:
 jobs:
   gate:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Tag matches Cargo.toml
+        id: tag
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            # Only in this checkout, so a dry run builds as the tag would.
+            git tag -f "v$version"
+          elif [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "tag $GITHUB_REF_NAME doesn't match Cargo.toml's version $version" >&2
             exit 1
           fi
+          echo "tag=v$version" >>"$GITHUB_OUTPUT"
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: shellcheck scripts/install.sh
+      - run: shellcheck scripts/install.sh scripts/stamp-release scripts/install-test
       - name: install.ps1 parses
         shell: pwsh
         run: |
@@ -30,9 +39,11 @@ jobs:
           [System.Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/install.ps1", [ref]$null, [ref]$errors) | Out-Null
           if ($errors) { $errors | ForEach-Object { $_.ToString() }; exit 1 }
       - name: A build of the tag prints the bare version
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           printed=$(cargo run -q --locked -- --version)
-          [ "$printed" = "loopherd ${GITHUB_REF_NAME#v}" ] || { echo "a tag build printed: $printed" >&2; exit 1; }
+          [ "$printed" = "loopherd ${TAG#v}" ] || { echo "a tag build printed: $printed" >&2; exit 1; }
 
   build:
     needs: gate
@@ -54,6 +65,11 @@ jobs:
       # The bash helpers in the zip must keep LF to run under Git Bash.
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: git tag -f "$TAG"
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup target add ${{ matrix.target }}
@@ -82,8 +98,78 @@ jobs:
           name: loopherd-${{ matrix.target }}
           path: dist/loopherd-${{ matrix.target }}.*
 
+  # The release's own installers, on machines with nothing installed, before anything is published.
+  install-test:
+    needs: [gate, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [debian, alpine, macos, windows]
+        mode: [piped, pty]
+        exclude:
+          # Until LH-1342: setup asks on the hidden console's CONIN$ and hangs; its criteria re-enable this run.
+          - machine: windows
+            mode: piped
+        include:
+          - machine: debian
+            runner: ubuntu-latest
+            image: debian:stable-slim
+            prepare: apt-get update && apt-get install -y --no-install-recommends curl jq
+          - machine: alpine
+            runner: ubuntu-latest
+            image: alpine:latest
+            prepare: apk add --no-cache bash curl jq util-linux-misc
+          - machine: macos
+            runner: macos-latest
+            prepare: command -v jq || brew install jq
+          - machine: windows
+            runner: windows-2025
+            prepare: python -m pip install pywinpty
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ needs.gate.outputs.tag }}
+    steps:
+      # The scripts run under Git Bash on Windows, and install.ps1 is stamped line by line.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - run: scripts/stamp-release dist "$TAG"
+      - name: Install it, ${{ matrix.mode }}, on ${{ matrix.machine }}
+        env:
+          IMAGE: ${{ matrix.image }}
+          PREPARE: ${{ matrix.prepare }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          mkdir -p "releases/download/$TAG"
+          cp dist/* "releases/download/$TAG/"
+          python=python3
+          [ "$RUNNER_OS" != Windows ] || python=python
+          (cd releases && exec "$python" -m http.server 8000 --bind 127.0.0.1) >/dev/null 2>&1 &
+          for try in $(seq 30); do
+            curl -fsS -o /dev/null "http://127.0.0.1:8000/download/$TAG/SHA256SUMS" 2>/dev/null && break
+            [ "$try" -lt 30 ] || { echo "the release server never answered" >&2; exit 1; }
+            sleep 1
+          done
+          if [ -n "$IMAGE" ]; then
+            docker run --rm --network host -v "$PWD:/repo:ro" -w /repo -e PREPARE -e MODE -e TAG "$IMAGE" \
+              sh -c 'eval "$PREPARE" && scripts/install-test "$MODE" http://127.0.0.1:8000 "$TAG"'
+          else
+            eval "$PREPARE"
+            scripts/install-test "$MODE" http://127.0.0.1:8000 "$TAG"
+          fi
+
   publish:
-    needs: build
+    needs: [build, install-test]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -95,14 +181,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Checksums and installer
-        run: |
-          cd dist
-          sha256sum loopherd-*.tar.gz loopherd-*.zip > SHA256SUMS
-          sed "s/^release_tag=\$/release_tag=$GITHUB_REF_NAME/" ../scripts/install.sh > install.sh
-          grep -qx "release_tag=$GITHUB_REF_NAME" install.sh
-          sed "s/^\\\$releaseTag = ''\$/\$releaseTag = '$GITHUB_REF_NAME'/" ../scripts/install.ps1 > install.ps1
-          grep -qx "\\\$releaseTag = '$GITHUB_REF_NAME'" install.ps1
+      - name: Checksums and installers
+        run: scripts/stamp-release dist "$GITHUB_REF_NAME"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
