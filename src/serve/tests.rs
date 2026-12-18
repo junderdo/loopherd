@@ -457,6 +457,16 @@ fn joining(
     live: &[String],
     typed: &str,
 ) -> (anyhow::Result<()>, String) {
+    joining_as(running, config_dir, live, typed, false)
+}
+
+fn joining_as(
+    running: &Running,
+    config_dir: &Path,
+    live: &[String],
+    typed: &str,
+    host: bool,
+) -> (anyhow::Result<()>, String) {
     let url = format!("https://{}", running.addrs()[0]);
     let mut out = Vec::new();
     let joined = join::join(
@@ -465,6 +475,7 @@ fn joining(
             device: "laptop-2",
             config_dir,
             live_herds: live,
+            host,
         },
         &mut typed.as_bytes(),
         &mut out,
@@ -511,6 +522,26 @@ fn join_refuses_with_a_live_embedded_herd_naming_it_before_asking_for_a_code() {
     assert_eq!(said, "");
     assert!(!laptop.path().join("authority").exists());
     assert!(!laptop.path().join("config.toml").exists());
+}
+
+#[test]
+fn joining_as_the_host_of_live_herds_pairs_and_names_the_authority_as_the_one_it_hosts_on() {
+    let dir = TempDir::new().unwrap();
+    let desktop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+    let live = ["alpha".to_string()];
+    let (joined, said) = joining_as(&running, desktop.path(), &live, &format!("{code}\n"), true);
+    joined.unwrap();
+    assert!(said.contains("loopherd host"), "{said}");
+    let config = desktop.path().join("config.toml");
+    let url = format!("https://{}", running.addrs()[0]);
+    assert_eq!(crate::config::hosted_authority(&config).unwrap(), Some(url));
+    assert_eq!(crate::config::joined_authority(&config).unwrap(), None);
+    assert_eq!(super::joined(desktop.path()).unwrap().device, "laptop-2");
 }
 
 #[test]
@@ -1199,6 +1230,43 @@ fn serve_stamps_each_request_with_its_tokens_person_and_device_over_any_actor_in
             json!({"kind": "request", "verb": "tell", "actor": {"person": alice, "device": "phone"}}),
             json!({"kind": "note", "actor": "kept"}),
         ]
+    );
+}
+
+#[test]
+fn a_devices_answer_to_a_request_is_stamped_with_its_actor_and_refused_from_an_operator() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let operator = client(
+        &running,
+        &paired(&running, dir.path(), Some("alice"), "phone"),
+    );
+    let owner = client(&running, TOKEN);
+    let answer = json!({
+        "kind": "request.done", "request": 1, "verb": "tell", "code": 0, "message": "told",
+        "actor": {"person": "p-forged", "device": "desktop"},
+    });
+
+    let refused = operator.append("alpha", "phone-done-1", answer.clone());
+    assert!(
+        matches!(&refused, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
+        "{refused:?}"
+    );
+    owner.append("alpha", "laptop-done-1", answer).unwrap();
+
+    let events = log.read_after("alpha", 0).unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let owner_id = trust(dir.path())
+        .people()
+        .unwrap()
+        .into_iter()
+        .find(|view| view.person.role == Role::Owner)
+        .unwrap()
+        .person
+        .id;
+    assert_eq!(
+        events[0].body["actor"],
+        json!({"person": owner_id, "device": "laptop"})
     );
 }
 
