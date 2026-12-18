@@ -535,23 +535,24 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
 
 #[test]
 fn install_ps1_never_touches_a_release_whose_loopherd_exe_is_running() {
-    let profile = tempfile::tempdir().unwrap();
-    let releases = profile.path().join("releases");
+    let dir = tempfile::tempdir().unwrap();
+    // Spelled in 8.3 short names, as a runner's %TEMP% is, while Windows names a process's image in full.
+    let profile = std::path::PathBuf::from(powershell(&format!(
+        "(New-Object -ComObject Scripting.FileSystemObject).GetFolder('{}').ShortPath",
+        dir.path().display()
+    )));
+    assert_ne!(profile, dir.path());
+    let releases = profile.join("releases");
     release(&releases, "v0.0.7", None);
     release(&releases, "v0.0.8", None);
     let key = PathKey::new();
-    let first = install_ps1(
-        profile.path(),
-        &releases,
-        &key,
-        &[("LOOPHERD_VERSION", "v0.0.7")],
-    );
+    let first = install_ps1(&profile, &releases, &key, &[("LOOPHERD_VERSION", "v0.0.7")]);
     assert!(
         succeeded(&first),
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    let root = programs(profile.path());
+    let root = programs(&profile);
     // The Stop hook inside a pane reads its input to the end, so it runs until stdin closes.
     // Through bin, as the hooks run it.
     let mut running = Command::new(root.join("bin/loopherd.exe"))
@@ -568,18 +569,8 @@ fn install_ps1_never_touches_a_release_whose_loopherd_exe_is_running() {
         "stop-hook exited early"
     );
 
-    let again = install_ps1(
-        profile.path(),
-        &releases,
-        &key,
-        &[("LOOPHERD_VERSION", "v0.0.7")],
-    );
-    let next = install_ps1(
-        profile.path(),
-        &releases,
-        &key,
-        &[("LOOPHERD_VERSION", "v0.0.8")],
-    );
+    let again = install_ps1(&profile, &releases, &key, &[("LOOPHERD_VERSION", "v0.0.7")]);
+    let next = install_ps1(&profile, &releases, &key, &[("LOOPHERD_VERSION", "v0.0.8")]);
 
     drop(running.stdin.take());
     running.wait().unwrap();

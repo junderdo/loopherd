@@ -89,12 +89,25 @@ function Test-Running([string]$Dir) {
         $ERROR_SHARING_VIOLATION = 32
         if (($e.HResult -band 0xffff) -ne $ERROR_SHARING_VIOLATION) { return $false }
     }
-    $folders = @($Dir, (Join-Path (Split-Path -Parent $Dir) "bin")) | ForEach-Object { $_.TrimEnd('\') + '\' }
-    $running = Get-Process | Where-Object {
-        $image = $_.Path
-        $image -and ($folders | Where-Object { $image.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) })
+    $folders = @($Dir, (Join-Path (Split-Path -Parent $Dir) "bin")) | ForEach-Object { (Get-LongPath $_).TrimEnd('\') + '\' }
+    $running = Get-Process | Where-Object { $_.Path } | Where-Object {
+        $image = Get-LongPath $_.Path
+        $folders | Where-Object { $image.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }
     }
     return [bool]$running
+}
+
+# A path spelled in full, so one with 8.3 short names, as %TEMP% may hold, compares equal.
+function Get-LongPath([string]$Path) {
+    if (-not ("Loopherd.LongPath" -as [type])) {
+        Add-Type -Namespace Loopherd -Name LongPath -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern uint GetLongPathName(string shortPath, System.Text.StringBuilder longPath, uint size);
+'@
+    }
+    $long = New-Object System.Text.StringBuilder 32768
+    if ([Loopherd.LongPath]::GetLongPathName($Path, $long, [uint32]$long.Capacity) -eq 0) { return $Path }
+    return $long.ToString()
 }
 
 function Format-Stuck([string]$Dir, $Why) {
