@@ -64,7 +64,7 @@ impl Synced {
 }
 
 /// Where a joined machine keeps what it read from one authority: the
-/// cursors by `D277`'s `$STATE/authority/cursors/<pin prefix>/<herd>`, and
+/// cursors by `D277`'s `$STATE/authority/cursors/<key prefix>/<herd>`, and
 /// its copy of the mailboxes, whose read and watch cursors are its own.
 #[derive(Debug, Clone)]
 pub struct Place {
@@ -103,8 +103,9 @@ impl Refused {
 }
 
 impl Place {
-    pub fn new(state: &Path, pin: &[u8; 32]) -> Self {
-        let prefix = &crate::serve::hex(pin)[..16];
+    /// `key` tells the authority apart: its pin, or a hash of its URL when it has none.
+    pub fn new(state: &Path, key: &[u8; 32]) -> Self {
+        let prefix = &crate::serve::hex(key)[..16];
         let authority = state.join("authority");
         Place {
             cursors: authority.join("cursors").join(prefix),
@@ -202,8 +203,8 @@ pub struct JoinedAuthority {
 }
 
 impl JoinedAuthority {
-    pub fn new(log: Arc<dyn HerdLog>, state: &Path, pin: &[u8; 32]) -> Self {
-        let place = Place::new(state, pin);
+    pub fn new(log: Arc<dyn HerdLog>, state: &Path, key: &[u8; 32]) -> Self {
+        let place = Place::new(state, key);
         JoinedAuthority {
             log,
             mailboxes: CopiedMailboxes(FileMailboxes::at(&place.mailboxes)),
@@ -220,9 +221,9 @@ impl JoinedAuthority {
     }
 
     /// Reads `log` into this machine's state dir.
-    pub fn from_env(log: Arc<dyn HerdLog>, pin: &[u8; 32]) -> Result<Self> {
+    pub fn from_env(log: Arc<dyn HerdLog>, key: &[u8; 32]) -> Result<Self> {
         let state = crate::authority::state_dir_from_env()?;
-        Ok(Self::new(log, &state, pin))
+        Ok(Self::new(log, &state, key))
     }
 
     pub fn place(&self) -> &Place {

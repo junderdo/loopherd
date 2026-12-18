@@ -306,8 +306,13 @@ impl HerdLog for InProcessLog {
     }
 }
 
+/// Whether `herd` can name a herd file, and so a herd on the wire.
+pub fn is_name(herd: &str) -> bool {
+    !(herd.is_empty() || herd.starts_with('.') || herd.contains('/'))
+}
+
 fn check_herd(herd: &str) -> Result<(), LogError> {
-    match crate::herd::is_name(herd) {
+    match is_name(herd) {
         true => Ok(()),
         false => Err(LogError::BadHerdName(herd.into())),
     }
@@ -330,7 +335,9 @@ pub mod conformance {
 
     use serde_json::{Value, json};
 
-    use super::{Appended, Event, Fold, HerdLog, LogError, MAX_WRITE_ID, bodies};
+    use super::{
+        Appended, Event, Fold, HerdLog, LogError, MAX_WRITE_ID, Snapshot, bodies, is_name,
+    };
 
     pub type Make<'a> = &'a dyn Fn(Fold) -> Box<dyn HerdLog>;
 
@@ -476,6 +483,76 @@ pub mod conformance {
         }
         let state = log.snapshot("alpha").unwrap().state;
         assert_eq!(state, json!((1..=rounds).collect::<Vec<_>>()));
+    }
+
+    /// `log` as a log of its own, for an authority other checks and runs share:
+    /// each herd name the check uses goes to the authority with a random suffix.
+    /// Names that are bad already go as they are, so they stay bad.
+    pub fn fresh_herds(log: Box<dyn HerdLog>) -> Box<dyn HerdLog> {
+        let mut random = [0u8; 6];
+        getrandom::fill(&mut random).unwrap();
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        Box::new(FreshHerds {
+            log,
+            suffix: format!("-{suffix}"),
+        })
+    }
+
+    struct FreshHerds {
+        log: Box<dyn HerdLog>,
+        suffix: String,
+    }
+
+    impl FreshHerds {
+        fn sent(&self, herd: &str) -> String {
+            match is_name(herd) {
+                true => format!("{herd}{}", self.suffix),
+                false => herd.to_string(),
+            }
+        }
+
+        /// `error` naming the herd as the check did.
+        fn heard(&self, herd: &str, error: LogError) -> LogError {
+            match error {
+                LogError::UnknownHerd(_) => LogError::UnknownHerd(herd.into()),
+                LogError::BadHerdName(_) => LogError::BadHerdName(herd.into()),
+                other => other,
+            }
+        }
+    }
+
+    impl HerdLog for FreshHerds {
+        fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            let sent = self.sent(herd);
+            self.log
+                .append(&sent, write_id, body)
+                .map_err(|e| self.heard(herd, e))
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            let sent = self.sent(herd);
+            self.log
+                .read_after(&sent, cursor)
+                .map_err(|e| self.heard(herd, e))
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+            let sent = self.sent(herd);
+            self.log.snapshot(&sent).map_err(|e| self.heard(herd, e))
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            let herds = self.log.herds()?;
+            let own = herds.iter().filter_map(|h| h.strip_suffix(&self.suffix));
+            Ok(own.map(str::to_string).collect())
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            let sent = self.sent(herd);
+            self.log
+                .compact(&sent, through)
+                .map_err(|e| self.heard(herd, e))
+        }
     }
 
     fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
@@ -674,38 +751,58 @@ pub mod conformance {
 }
 
 /// One `#[test]` per [`conformance`] check, each building a fresh log with
-/// `$make`, a `Fn(Fold) -> Box<dyn HerdLog>`.
+/// `$make`, a `Fn(Fold) -> Box<dyn HerdLog>`. `wire: $make, if $run` makes
+/// only the checks the socket can carry, each skipped unless `$run` holds;
+/// `wire without racing:` makes those but the race.
 #[cfg(test)]
 macro_rules! herd_log_conformance {
     ($make:expr) => {
+        $crate::herd_log::herd_log_conformance!(@wire $make, true);
         $crate::herd_log::herd_log_conformance!(
-            $make;
+            @checks $make, true;
+            racing_retries_of_one_write_apply_once,
+            a_read_from_below_the_compaction_is_refused,
+            a_retry_of_a_compacted_write_still_applies_once,
+            compaction_keeps_the_snapshot_and_the_numbering,
+            compacting_past_the_last_event_or_an_unknown_herd_is_refused,
+            compacting_at_or_below_an_earlier_compaction_changes_nothing,
+        );
+    };
+    (wire: $make:expr, if $run:expr) => {
+        $crate::herd_log::herd_log_conformance!(@wire $make, $run);
+        $crate::herd_log::herd_log_conformance!(
+            @checks $make, $run;
+            racing_retries_of_one_write_apply_once,
+        );
+    };
+    (wire without racing: $make:expr, if $run:expr) => {
+        $crate::herd_log::herd_log_conformance!(@wire $make, $run);
+    };
+    (@wire $make:expr, $run:expr) => {
+        $crate::herd_log::herd_log_conformance!(
+            @checks $make, $run;
             each_herd_numbers_its_events_from_1_with_no_gaps,
             a_read_resumes_after_its_cursor,
             a_cursor_past_the_last_event_is_refused,
-            a_read_from_below_the_compaction_is_refused,
             a_repeated_write_id_applies_once,
             a_write_id_reused_with_another_body_is_refused,
-            a_retry_of_a_compacted_write_still_applies_once,
-            racing_retries_of_one_write_apply_once,
             a_retry_with_its_object_keys_reordered_is_a_duplicate,
             write_ids_are_per_herd,
             a_snapshot_is_the_fold_of_every_event_up_to_its_cursor,
             following_a_snapshot_misses_and_repeats_nothing,
-            compaction_keeps_the_snapshot_and_the_numbering,
-            compacting_past_the_last_event_or_an_unknown_herd_is_refused,
-            compacting_at_or_below_an_earlier_compaction_changes_nothing,
             a_snapshot_taken_during_writes_matches_its_cursor,
             a_herd_never_written_is_unknown,
             a_bad_herd_name_or_write_id_is_refused_and_appends_nothing,
             concurrent_writers_get_one_total_order,
         );
     };
-    ($make:expr; $($check:ident),+ $(,)?) => {
+    (@checks $make:expr, $run:expr; $($check:ident),+ $(,)?) => {
         $(
             #[test]
             fn $check() {
-                $crate::herd_log::conformance::$check(&$make);
+                if $run {
+                    $crate::herd_log::conformance::$check(&$make);
+                }
             }
         )+
     };
