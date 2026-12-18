@@ -4690,7 +4690,7 @@ mod tests {
             },
             ..windows_request("sandbox = \"prefer\"")
         };
-        broker::owe_restart(&req.paths, "lead-h").unwrap();
+        broker::testing::owe_restart(&req.paths, "lead-h");
 
         let (out, code) = run(&herdr, &mut ledger, &req);
 

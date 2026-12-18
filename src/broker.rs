@@ -1161,6 +1161,9 @@ pub struct Host<'a> {
     /// a request still running [`LEASH_GRACE`] later makes [`serve`] exit the process, with
     /// status [`LEASH_ABANDONED`].
     pub leash: Option<u32>,
+    /// The `PATH` the broker took on from its lead's launch record as it
+    /// started. It pays off a restart owed for that `PATH`, or for none named.
+    pub path: Option<String>,
 }
 
 /// How a broker follows a reinstall of the loopherd on its PATH.
@@ -1245,9 +1248,11 @@ pub fn serve<A: Authority + Clone + Send>(
         text: format!("{remote}\n{MARKS}\n{binary}"),
     };
     record.write();
-    // Its process took on the lead's PATH as it started, which is what a restart owed is for.
     // Before its pid: a restart that reads the pid then owes itself again, after this clears it.
-    let _ = std::fs::remove_file(owed_file(paths, lead));
+    pay_off_restart(paths, lead, |owed| match owed {
+        Owed::Any => true,
+        Owed::Path(path) => *path == host.path,
+    });
     write_replacing(&pid_file(paths, lead), &std::process::id().to_string())?;
     let _pid = RemovedOnExit(pid_file(paths, lead));
     let herd = sandbox::Lead::kept(paths, lead)?
@@ -3233,8 +3238,7 @@ fn restart_broker_with(
             restart.display()
         );
     };
-    let owed = owed_file(paths, lead);
-    write_replacing(&owed, "")?;
+    owe_any_restart(paths, lead)?;
     let stop = stop_file(paths, lead);
     // A killed restart's leftover, which a broker given its pid would obey.
     let _ = std::fs::remove_file(&stop);
@@ -3243,7 +3247,7 @@ fn restart_broker_with(
     let old = loop {
         if !running(paths, lead) {
             let started = start().with_context(|| format!("start {lead}'s broker"))?;
-            let _ = std::fs::remove_file(&owed);
+            pay_off_restart(paths, lead, |owed| matches!(owed, Owed::Any));
             sink.out(&format!("started {lead}'s broker: pid {}", started.pid()));
             warn_of_another_binary(paths, lead, started, exe, path, sink);
             return Ok(());
@@ -3265,7 +3269,7 @@ fn restart_broker_with(
         std::thread::sleep(Duration::from_millis(20));
     };
     // Again: a broker that was still starting as this began has cleared it since.
-    write_replacing(&owed, "")?;
+    owe_any_restart(paths, lead)?;
     // What a new broker would fail on at once, so the old one isn't stopped for nothing.
     lead_env(paths, lead).with_context(|| {
         format!(
@@ -3307,7 +3311,7 @@ fn restart_broker_with(
              no broker"
         )
     })?;
-    let _ = std::fs::remove_file(&owed);
+    pay_off_restart(paths, lead, |owed| matches!(owed, Owed::Any));
     sink.out(&format!(
         "restarted {lead}'s broker: pid {old} stopped, pid {} serves",
         new.pid()
@@ -4061,14 +4065,73 @@ pub fn restart_under_way(paths: &Paths, lead: &str) -> bool {
 /// How long a restart that just took its lock may take to record itself in it.
 const RECORD_GRACE: Duration = Duration::from_millis(50);
 
-/// Marks a restart of `lead`'s broker owed, as keeping a lead's changed `PATH` does.
-pub fn owe_restart(paths: &Paths, lead: &str) -> Result<()> {
+/// What a restart owed is for, as its file records it.
+enum Owed {
+    /// Any broker that starts pays it off: a restart begun, or one an older loopherd owed.
+    Any,
+    /// Only a broker that took on this kept `PATH` pays it off.
+    Path(Option<String>),
+}
+
+/// Marks a restart of `lead`'s broker owed until one serves `path`, as
+/// keeping a lead's changed `PATH` does.
+pub fn owe_restart(paths: &Paths, lead: &str, path: Option<&str>) -> Result<()> {
     validate_name(lead)?;
     let owed = owed_file(paths, lead);
     if let Some(dir) = owed.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
-    write_replacing(&owed, "")
+    write_replacing(&owed, &serde_json::to_string(&path)?)
+}
+
+/// Moves a restart owed for another `PATH` onto `path`, the one a launch
+/// record keeps now: the other was never kept, or was replaced since.
+pub fn owe_restart_for_kept(paths: &Paths, lead: &str, path: Option<&str>) -> Result<()> {
+    validate_name(lead)?;
+    let text = std::fs::read_to_string(owed_file(paths, lead)).unwrap_or_default();
+    match serde_json::from_str::<Option<String>>(&text) {
+        Ok(owed) if owed.as_deref() != path => owe_restart(paths, lead, path),
+        _ => Ok(()),
+    }
+}
+
+/// Marks a restart owed until any broker starts, keeping one owed for a `PATH`.
+fn owe_any_restart(paths: &Paths, lead: &str) -> Result<()> {
+    let owed = owed_file(paths, lead);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&owed)
+    {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            Err(e).with_context(|| format!("create {}", owed.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Clears the restart owed to `lead` when `paid` says so; one owed afresh meanwhile stays.
+fn pay_off_restart(paths: &Paths, lead: &str, paid: impl FnOnce(&Owed) -> bool) {
+    static CLAIMS: AtomicU64 = AtomicU64::new(0);
+    let owed = owed_file(paths, lead);
+    let n = CLAIMS.fetch_add(1, Ordering::Relaxed);
+    let claimed = owed.with_extension(format!("restart-owed.{}-{n}", std::process::id()));
+    // Taken aside first, so an owe landing while this reads it isn't removed with it.
+    if std::fs::rename(&owed, &claimed).is_err() {
+        return;
+    }
+    let text = std::fs::read_to_string(&claimed).unwrap_or_default();
+    let what = serde_json::from_str(&text).map_or(Owed::Any, Owed::Path);
+    if !paid(&what) {
+        // A link, not a rename: it fails rather than replace a restart owed since.
+        match std::fs::hard_link(&claimed, &owed) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::rename(&claimed, &owed);
+            }
+            _ => {}
+        }
+    }
+    let _ = std::fs::remove_file(&claimed);
 }
 
 /// Names the pid of the broker `broker-restart` is stopping; in the config
@@ -4081,7 +4144,8 @@ fn stop_file(paths: &Paths, lead: &str) -> PathBuf {
 pub mod testing {
     /// Leaves `lead` a restart owed, as one that failed or never began does.
     pub fn owe_restart(paths: &crate::herd::Paths, lead: &str) {
-        super::owe_restart(paths, lead).unwrap();
+        std::fs::create_dir_all(super::dir(paths)).unwrap();
+        super::owe_any_restart(paths, lead).unwrap();
     }
 
     /// Holds `lead`'s restart lock, as a `broker-restart` under way does.
@@ -4230,6 +4294,7 @@ mod tests {
                         paused: &paused,
                         gates: &gates,
                         spawn_waiter,
+                        path: kept_path(&paths),
                         ..host(&herdr)
                     },
                     &MemAuthority::new(ledger).with_mailboxes(&mailboxes),
@@ -4308,6 +4373,12 @@ mod tests {
         }
     }
 
+    /// The `PATH` lead-h's broker takes on from its launch record, as `loopherd broker` does.
+    fn kept_path(paths: &Paths) -> Option<String> {
+        let kept = sandbox::Lead::kept(paths, "lead-h").ok().flatten()?;
+        kept.path.filter(|p| !p.is_empty())
+    }
+
     /// Root writes past file modes, so nothing is read-only to it.
     fn is_root() -> bool {
         // SAFETY: geteuid has no preconditions.
@@ -4331,6 +4402,7 @@ mod tests {
             lfs: &crate::lfs_lock::GitLfs,
             follow: None,
             leash: None,
+            path: None,
         }
     }
 
@@ -9502,6 +9574,78 @@ mod tests {
         }
         world.retire("lead-h");
         assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+    }
+
+    #[test]
+    fn a_broker_serving_the_path_a_restart_is_owed_for_pays_it_off() {
+        let world = World::new();
+        let path = kept_path(&world.paths);
+        assert!(path.is_some(), "the test's PATH keeps no entry");
+        owe_restart(&world.paths, "lead-h", path.as_deref()).unwrap();
+
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let given_up = Instant::now() + Duration::from_secs(5);
+        while restart_owed(&world.paths, "lead-h") {
+            assert!(Instant::now() < given_up, "the restart is still owed");
+            std::thread::sleep(POLL);
+        }
+        world.retire("lead-h");
+        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+    }
+
+    #[test]
+    fn a_restart_owed_for_a_path_never_kept_is_owed_for_the_one_kept_next() {
+        let world = World::new();
+        // A keep that owed its PATH, then died or failed before writing it.
+        owe_restart(&world.paths, "lead-h", Some("/never/kept")).unwrap();
+        world.launch("lead-h", "h");
+
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let given_up = Instant::now() + Duration::from_secs(5);
+        while restart_owed(&world.paths, "lead-h") {
+            assert!(Instant::now() < given_up, "the restart is still owed");
+            std::thread::sleep(POLL);
+        }
+        world.retire("lead-h");
+        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+    }
+
+    #[test]
+    fn a_broker_that_read_the_old_path_leaves_a_restart_owed_for_a_newer_one() {
+        let world = World::new();
+        // The broker read the kept PATH before a revive kept a new one and owed it.
+        owe_restart(&world.paths, "lead-h", Some("/new/bin")).unwrap();
+
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        // Its pid is written once it has settled what it owes.
+        let pid = pid_file(&world.paths, "lead-h");
+        wait_for("the broker to record its pid", || pid.exists());
+        assert!(restart_owed(&world.paths, "lead-h"));
+        world.retire("lead-h");
+        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+    }
+
+    #[test]
+    fn a_broker_restart_whose_start_finds_a_broker_on_the_old_path_leaves_the_newer_one_owed() {
+        let world = World::new();
+        owe_restart(&world.paths, "lead-h", Some("/new/bin")).unwrap();
+
+        restart_broker_with(
+            &world.paths,
+            "lead-h",
+            &lead_h_broker(),
+            Duration::from_secs(10),
+            &std::env::current_exe().unwrap(),
+            None,
+            &mut Kept::default(),
+            &mut || Ok(Started::Another(4242)),
+        )
+        .unwrap();
+
+        assert!(restart_owed(&world.paths, "lead-h"));
     }
 
     #[test]
