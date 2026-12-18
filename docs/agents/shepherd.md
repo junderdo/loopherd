@@ -359,8 +359,7 @@ here while a herd has a lead, and `[lead] sandbox = "require"`, the
 default, then refuses to start the lead; `prefer` starts it guarded by its
 hook alone, flagged in `loopherd view`, and only the human sets it. Native
 Windows has no sandbox (D276): a lead there needs `prefer`, doctor fails a
-herd whose lead is on `require` or `install = true`, and `restart --self`
-isn't there yet, so restart a Windows lead yourself. The
+herd whose lead is on `require` or `install = true`. The
 same mode governs what the human's own `~/.claude/settings.json` loosens
 (D100): `require` refuses the lead naming each file and key, `prefer`
 starts it sandboxed with them as warnings; doctor reports them. A lead's
