@@ -1,0 +1,40 @@
+#!/bin/sh
+# Usage: stamp-release <dist dir> <tag>
+#
+# Finishes a release's files in <dist dir>, beside the archives the build
+# made: SHA256SUMS, and install.sh and install.ps1 stamped with <tag> so each
+# installs that release. release.yml's publish uploads them and its
+# install-test installs from them.
+set -eu
+
+die() {
+  printf 'stamp-release: %s\n' "$*" >&2
+  exit 1
+}
+
+[ "$#" -eq 2 ] || {
+  echo "usage: stamp-release <dist dir> <tag>" >&2
+  exit 2
+}
+dist=$1
+tag=$2
+# The tag goes into a sed expression, so nothing but a release tag may pass.
+case "$tag" in
+  *[!0-9A-Za-z.-]*) die "'$tag' isn't a release tag vX.Y.Z" ;;
+  v[0-9]*.[0-9]*.[0-9]*) ;;
+  *) die "'$tag' isn't a release tag vX.Y.Z" ;;
+esac
+scripts=$(cd "$(dirname "$0")" && pwd)
+if command -v sha256sum >/dev/null; then
+  sha256=sha256sum
+else
+  sha256="shasum -a 256"
+fi
+
+cd "$dist"
+# shellcheck disable=SC2086 # $sha256 is a command and its flags.
+$sha256 loopherd-*.tar.gz loopherd-*.zip >SHA256SUMS
+sed "s/^release_tag=\$/release_tag=$tag/" "$scripts/install.sh" >install.sh
+grep -qx "release_tag=$tag" install.sh || die "install.sh has no empty release_tag= line to stamp"
+sed "s/^\\\$releaseTag = ''\$/\$releaseTag = '$tag'/" "$scripts/install.ps1" >install.ps1
+grep -qx "\\\$releaseTag = '$tag'" install.ps1 || die "install.ps1 has no empty \$releaseTag = '' line to stamp"
