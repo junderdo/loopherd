@@ -340,6 +340,27 @@ fn cancel_and_wait_out_the_shepherds_waiter(state: &Path) {
 }
 
 #[test]
+fn a_second_restart_self_while_one_is_pending_names_it_and_changes_nothing() {
+    let state = tempfile::tempdir().unwrap();
+    write_shepherd(state.path());
+    let out = as_shepherd(state.path(), &["restart", "--self"], "");
+    assert!(out.status.success(), "{out:?}");
+    let record = state.path().join("loopherd/shepherd.json");
+    let armed = fs::read_to_string(&record).unwrap();
+
+    let again = as_shepherd(state.path(), &["restart", "--self"], "");
+
+    assert!(again.status.success(), "{again:?}");
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(said.starts_with("already armed at "), "{said}");
+    // Not even a failed relabel of the pane: nothing was armed.
+    assert_eq!(String::from_utf8_lossy(&again.stderr), "");
+    assert_eq!(fs::read_to_string(&record).unwrap(), armed);
+    assert!(shepherd_waiter_holds_its_claim(state.path()));
+    cancel_and_wait_out_the_shepherds_waiter(state.path());
+}
+
+#[test]
 fn two_concurrent_restart_selfs_arm_one_waiter_and_both_succeed() {
     let state = tempfile::tempdir().unwrap();
     write_shepherd(state.path());
