@@ -322,8 +322,9 @@ enum Command {
     /// `retired` (`loopherd retire`, with or without `--close`), or `-` for a
     /// run retired before outcomes were recorded. A summary per herd counts
     /// each outcome and gives medians and maxima over `merged` runs only,
-    /// repeated per template within the herd; open members are listed apart,
-    /// and a lead overhead line gives the lead's tokens within `--since` and
+    /// repeated per template within the herd; open members are listed apart.
+    /// A run from an attended template is marked `(attended)` in its row and
+    /// its template's line, and left out of the herd's summary. A lead overhead line gives the lead's tokens within `--since` and
     /// `--until`; the lead gets no row. `gates`, `re-gates`, `gate time` and
     /// `lead wait` (the first unanswered `done` to the lead's next gate, PR
     /// review or merge)

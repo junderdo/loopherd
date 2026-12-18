@@ -27,8 +27,10 @@ pub struct Query<'a> {
 #[derive(Debug, Serialize)]
 pub struct Herd {
     pub herd: String,
+    /// Its retired workers; attended runs are left out.
     pub summary: Summary,
-    /// `summary` again for each template's retired members, by template name.
+    /// `summary` again for each template's retired members, by template name,
+    /// an attended template's apart.
     pub templates: Vec<TemplateSummary>,
     /// The lead's tokens within the window, its subagents' included.
     pub lead_overhead: Option<Usage>,
@@ -39,6 +41,8 @@ pub struct Herd {
 #[derive(Debug, Serialize)]
 pub struct TemplateSummary {
     pub template: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attended: bool,
     pub summary: Summary,
 }
 
@@ -46,6 +50,9 @@ pub struct TemplateSummary {
 pub struct Retired {
     pub name: String,
     pub template: Option<String>,
+    /// From an attended template: shown, but left out of the herd's summary (D273).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attended: bool,
     pub started: String,
     pub first_done_secs: Option<u64>,
     /// `done` reports: one per review round; `None` when its mailbox is unreadable.
@@ -76,6 +83,8 @@ pub struct Retired {
 pub struct Open {
     pub name: String,
     pub template: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attended: bool,
     pub started: String,
     pub so_far_secs: Option<u64>,
     pub tokens: Option<Usage>,
@@ -121,7 +130,7 @@ pub struct Spread {
     pub max_secs: Option<u64>,
 }
 
-/// Herds by name, from members with a herd; leads and attended members are left out.
+/// Herds by name, from members with a herd; leads are left out.
 pub fn stats(
     ledger: &dyn Ledger,
     mailboxes: &dyn Mailboxes,
@@ -137,7 +146,7 @@ pub fn stats(
         let Some(herd) = record.herd.clone() else {
             continue;
         };
-        if query.herd.is_some_and(|h| h != herd) || record.attended.is_some() {
+        if query.herd.is_some_and(|h| h != herd) {
             continue;
         }
         if record.is_lead() {
@@ -221,8 +230,10 @@ pub fn stats(
                     usage::sessions(life.iter().map(|(_, e)| e), record.session_id.as_deref());
                 usage::of_sessions(dir, &run, &Window::default())
             });
+            let attended = record.attended.is_some();
             if !record.retired {
                 lives.push(Life::Open(Open {
+                    attended,
                     so_far_secs: started.map(|s| secs_between(s, query.now)),
                     tokens,
                     lives: record.fold.then_some(1),
@@ -314,6 +325,7 @@ pub fn stats(
                 outcome: record.outcome,
                 lives: record.fold.then_some(1),
                 waited_secs: record.fold.then_some(0),
+                attended,
                 name: record.name,
                 template: record.template,
                 started: record.created,
@@ -335,20 +347,25 @@ pub fn stats(
         if records_were_empty && !lead_was_busy {
             continue;
         }
-        let mut by_template: BTreeMap<&Option<String>, Vec<&Retired>> = BTreeMap::new();
+        let mut by_template: BTreeMap<(&Option<String>, bool), Vec<&Retired>> = BTreeMap::new();
         for run in &retired {
-            by_template.entry(&run.template).or_default().push(run);
+            by_template
+                .entry((&run.template, run.attended))
+                .or_default()
+                .push(run);
         }
         let templates = by_template
             .into_iter()
-            .map(|(template, runs)| TemplateSummary {
+            .map(|((template, attended), runs)| TemplateSummary {
                 template: template.clone(),
+                attended,
                 summary: summarize(&runs),
             })
             .collect();
+        let workers: Vec<&Retired> = retired.iter().filter(|r| !r.attended).collect();
         herds.push(Herd {
             herd,
-            summary: summarize(&retired.iter().collect::<Vec<_>>()),
+            summary: summarize(&workers),
             templates,
             lead_overhead,
             retired,
@@ -670,7 +687,7 @@ pub fn render(herds: &[Herd]) -> String {
             ])];
             rows.extend(herd.retired.iter().map(|r| {
                 vec![
-                    r.name.clone(),
+                    marked(&r.name, r.attended),
                     template(&r.template),
                     minute(&r.started),
                     duration(r.first_done_secs),
@@ -694,7 +711,7 @@ pub fn render(herds: &[Herd]) -> String {
         for t in &herd.templates {
             out.push_str(&format!(
                 "  template {}: {}\n",
-                template(&t.template),
+                marked(&template(&t.template), t.attended),
                 summary_line(&t.summary)
             ));
         }
@@ -717,7 +734,7 @@ pub fn render(herds: &[Herd]) -> String {
             ])];
             rows.extend(herd.open.iter().map(|o| {
                 vec![
-                    o.name.clone(),
+                    marked(&o.name, o.attended),
                     template(&o.template),
                     minute(&o.started),
                     duration(o.so_far_secs),
@@ -792,6 +809,14 @@ fn table(rows: &[Vec<String>]) -> String {
         out.push_str(&format!("  {}\n", line.join("  ").trim_end()));
     }
     out
+}
+
+/// `<name> (attended)` for an attended run or template.
+fn marked(name: &str, attended: bool) -> String {
+    match attended {
+        true => format!("{name} (attended)"),
+        false => name.to_string(),
+    }
 }
 
 fn template(template: &Option<String>) -> String {
