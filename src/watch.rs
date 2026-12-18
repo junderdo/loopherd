@@ -506,7 +506,7 @@ pub fn watch(
             if !events.is_empty() {
                 lines.extend(events.iter().map(|e| e.line.clone()));
                 waiting.extend(events.iter_mut().filter_map(|e| e.waiting.take()));
-                fired = Some(checks.fired.with(&events));
+                fired = Some(checks.fired.with(&events, warn));
             }
         }
         for mailbox in &wakes {
@@ -569,7 +569,7 @@ pub fn watch(
                 waiting.extend(events.iter_mut().filter_map(|e| e.waiting.take()));
             }
             if !events.is_empty() {
-                fired = Some(unled.fired.with(&events));
+                fired = Some(unled.fired.with(&events, warn));
             }
         }
         if let (Some(notify_own), Some(own), Reader::Lead { herd, .. }) =
@@ -2041,8 +2041,10 @@ impl Fired {
         Ok(keys.is_some_and(|keys| keys.contains(key)))
     }
 
-    /// The keys to append once `events` print.
-    fn with(&self, events: &[Event]) -> Fired {
+    /// The keys to append once `events` print. Warns first, so the save
+    /// doesn't repeat this poll's warning.
+    fn with(&mut self, events: &[Event], warn: &mut dyn FnMut(&str)) -> Fired {
+        self.warn(warn);
         Fired {
             mailboxes: self.mailboxes.clone(),
             member: self.member.clone(),
@@ -6960,13 +6962,15 @@ mod tests {
     #[test]
     fn fired_keys_saved_by_overlapping_watches_are_all_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let first = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
-        let second = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
+        let mut first = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
+        let mut second = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
         first
-            .with(&[Event::new("lh-1 merged".into())])
+            .with(&[Event::new("lh-1 merged".into())], &mut |w| panic!("{w}"))
             .save(&mut |w| panic!("{w}"));
         second
-            .with(&[Event::new("lh-2 claimable".into())])
+            .with(&[Event::new("lh-2 claimable".into())], &mut |w| {
+                panic!("{w}")
+            })
             .save(&mut |w| panic!("{w}"));
         let keys = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0").keys;
         assert_eq!(
@@ -9247,7 +9251,8 @@ mod tests {
             // SAFETY: mkfifo on a path this test owns.
             assert_eq!(unsafe { libc::mkfifo(mark.as_ptr(), 0o600) }, 0);
         };
-        for plant in [&link as &dyn Fn(&Path, &Path), &fifo] {
+        // A FIFO's write is refused with its own error, so its save warns of that.
+        for (plant, warned) in [(&link as &dyn Fn(&Path, &Path), 1), (&fifo, 2)] {
             let world = Checked::unled();
             let dir = world.reports();
             fs::create_dir_all(&dir).unwrap();
@@ -9272,7 +9277,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(lines, ["cards out of work"]);
-            assert_eq!(warnings.len(), 2, "a read and a save: {warnings:?}");
+            assert_eq!(warnings.len(), warned, "{warnings:?}");
             assert!(
                 warnings.iter().all(|w| w.contains("watch.fired")),
                 "{warnings:?}"
