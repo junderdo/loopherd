@@ -955,16 +955,18 @@ pub struct MemShepherd(std::sync::Mutex<Option<MemRecord>>);
 struct MemRecord {
     place: Place,
     shell: Option<Process>,
+    at: SystemTime,
     used: bool,
     restart: crate::shepherd_resume::Restart,
 }
 
 #[cfg(test)]
 impl ShepherdRecord for MemShepherd {
-    fn record(&self, place: &Place, shell: Option<Process>, _: &str, _: SystemTime) -> Result<()> {
+    fn record(&self, place: &Place, shell: Option<Process>, _: &str, at: SystemTime) -> Result<()> {
         *self.0.lock().unwrap() = Some(MemRecord {
             place: place.clone(),
             shell,
+            at,
             used: false,
             restart: Default::default(),
         });
@@ -977,6 +979,7 @@ impl ShepherdRecord for MemShepherd {
             return Ok(false);
         };
         let mut recorded = Recorded {
+            at: Some(record.at),
             used: record.used,
             handoff_written: false,
             handoff_skipped: None,

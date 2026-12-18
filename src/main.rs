@@ -2506,6 +2506,11 @@ fn arm_shepherd_at_stop(
     )?;
     match outcome {
         shepherd_restart::AtStop::Nothing => {}
+        shepherd_restart::AtStop::NoHandoff(since) => label_shepherd(
+            authority,
+            place,
+            &format!("shepherd: no handoff since {since}"),
+        ),
         shepherd_restart::AtStop::Off => label_shepherd(
             authority,
             place,
