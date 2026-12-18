@@ -262,7 +262,8 @@ enum Command {
     /// done, question or handoff report since its last start, unless --force.
     Retire {
         name: String,
-        /// Also close its tab, and remove its worktree and branch if clean and merged.
+        /// Also close its tab, and remove its clone if clean and merged or pushed
+        /// (a linked worktree and its branch: if clean and merged).
         /// Works on an already-retired entry, to finish or retry cleanup.
         #[arg(long)]
         close: bool,
