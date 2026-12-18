@@ -296,7 +296,10 @@ fn catch_up(
         return Ok(Some(format!("a {op} is in progress")));
     }
     if let Some(sub) = submodule(repo, path)? {
-        return Ok(Some(format!("it holds {sub}")));
+        return Ok(Some(format!(
+            "it holds {}",
+            with_submodule_hint(sub, REMOVE_WORKTREE)
+        )));
     }
     if !git_at(
         repo,
@@ -338,7 +341,10 @@ fn catch_up_clone(
         return Ok(Some(format!("a {op} is in progress")));
     }
     if let Some(sub) = clone.submodule()? {
-        return Ok(Some(format!("it holds {sub}")));
+        return Ok(Some(format!(
+            "it holds {}",
+            with_submodule_hint(sub, DELETE_CLONE)
+        )));
     }
     if !clone
         .git(&["status", "--porcelain", "--ignore-submodules=all"])?
@@ -575,10 +581,7 @@ pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
             return Ok(Removal::Kept(format!("{op} in progress")));
         }
         if let Some(reason) = clone.unclean()? {
-            return Ok(Removal::Kept(with_submodule_hint(
-                reason,
-                "delete it by hand",
-            )));
+            return Ok(Removal::Kept(with_submodule_hint(reason, DELETE_CLONE)));
         }
         if let Some(reason) = clone.unmerged(repo)? {
             return Ok(Removal::Kept(reason));
@@ -601,8 +604,7 @@ pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
         return Ok(Removal::Kept(format!("{op} in progress")));
     }
     if let Some(reason) = unclean(repo, path)? {
-        let hint = "run git worktree remove --force on it";
-        return Ok(Removal::Kept(with_submodule_hint(reason, hint)));
+        return Ok(Removal::Kept(with_submodule_hint(reason, REMOVE_WORKTREE)));
     }
     let head = git_at(repo, path, &["rev-parse", "HEAD"])?
         .trim()
@@ -619,6 +621,9 @@ pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
     }
     Ok(Removal::Removed)
 }
+
+const DELETE_CLONE: &str = "delete it by hand";
+const REMOVE_WORKTREE: &str = "run git worktree remove --force on it";
 
 /// `reason`, and when it's a held submodule, how the human removes the tree.
 fn with_submodule_hint(reason: String, how: &str) -> String {
@@ -923,14 +928,19 @@ pub fn plan_clear(
         if !path.exists() {
             continue;
         }
-        let (op, unclean) = match &w.clone {
-            Some(clone) => (clone.operation(), clone.unclean()?),
-            None => (operation_in_progress(repo, path)?, unclean(repo, path)?),
+        let (op, unclean, how) = match &w.clone {
+            Some(clone) => (clone.operation(), clone.unclean()?, DELETE_CLONE),
+            None => (
+                operation_in_progress(repo, path)?,
+                unclean(repo, path)?,
+                REMOVE_WORKTREE,
+            ),
         };
         if let Some(op) = op {
             return Ok(Plan::Dirty(format!("{} has a {op} in progress", w.path)));
         }
         if let Some(reason) = unclean {
+            let reason = with_submodule_hint(reason, how);
             return Ok(Plan::Dirty(format!("{} has {reason}", w.path)));
         }
     }
@@ -4378,6 +4388,38 @@ mod tests {
             catch_up(&repo, &kept, "feat/x", CATCH_UP_TIMEOUT, None).unwrap();
 
             assert_eq!(head(&kept), answer, "{key}");
+        }
+    }
+
+    #[test]
+    fn catching_up_a_kept_tree_holding_a_submodule_says_how_to_remove_it() {
+        type Kept = fn(&Path, &Path) -> (PathBuf, String);
+        let cases: [(Kept, &str); 2] = [
+            (kept_behind_origin, "delete it by hand"),
+            (
+                kept_linked_behind_origin,
+                "run git worktree remove --force on it",
+            ),
+        ];
+        for (kept_behind, how) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let (kept, _) = kept_behind(root.path(), &repo);
+            let sub = kept.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            git_in(&sub, &["init", "--quiet"]);
+            commit(&sub, "nested");
+            git_in(&kept, &["add", "sub"]);
+
+            let left = catch_up(&repo, &kept, "feat/x", CATCH_UP_TIMEOUT, None).unwrap();
+
+            assert_eq!(
+                left,
+                Some(format!(
+                    "it holds a submodule, which loopherd won't look inside; \
+                     once its work is pushed, {how}"
+                ))
+            );
         }
     }
 
