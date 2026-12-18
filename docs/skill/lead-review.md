@@ -135,15 +135,17 @@ its reason. The one gathered nit comment lists each minor's follow-up,
 each nit and each drop with its reason; there is no separate triage
 comment. The human reverses a triage call by telling the shepherd.
 
-When a round fails, number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)
-in `review-<round>-blocking.md`, and the `loopherd tell` says: fix each, or
-reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the
-finding is wrong: the code doesn't fail as its scenario says, or (b) it
-isn't blocking under the bar above. Cost is never a ground. The member
-posts one such line per finding in a PR comment before its next `done`,
-which says how many it fixed and how many it pushed back on; save that
-comment as `<scratch>/pr<n>/pushback-<round>.md`. A `done` with an
-unchanged head still starts a round, with an empty fix diff.
+When a round fails, number each blocking finding you forward `<round>.<k>`
+(`1.1`, `1.2`, …) in `review-<round>-blocking.md`, and the `loopherd tell`
+says, in these words: "Fix each finding in the blocking comment, or reply on
+the PR `won't fix <id>: <reason>`; a reason counts only if (a) the finding
+is wrong: the code doesn't fail as its scenario says, or (b) it isn't
+blocking: it's neither inside the acceptance criteria nor a correctness or
+safety bug the PR introduces. Cost is never a ground. Post one such line per
+finding you push back on, all in one PR comment, before your next `done`,
+and say in that `done` how many you fixed and how many you pushed back on."
+Save the member's comment as `<scratch>/pr<n>/pushback-<round>.md`. A `done`
+with an unchanged head still starts a round, with an empty fix diff.
 Each round after the first checks the previous round's blocking findings
 and only the diff since its head: hand the reviewer
 `review-<round - 1>.md`, any `pushback-<round - 1>.md`, and
