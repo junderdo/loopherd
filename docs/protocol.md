@@ -128,9 +128,11 @@ beside the devices:
   `{"kind": "request", "verb": …}` is checked against the sending device's
   person's role before it is appended; one the role doesn't allow is
   refused with `forbidden` and never reaches the log, so nothing runs it.
-- **Actor.** `serve` sets each `request` body's `actor` to
+  An operator's `request.done` is refused the same way: only an owner's
+  device answers a request (D331).
+- **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
   `{"person": <person id>, "device": <device name>}` from the sending
-  token, replacing any `actor` the body carried (D278, D325). The events
+  token, replacing any `actor` the body carried (D278, D325, D331). The events
   `serve` writes from the desktop's files carry `"actor": "host"`, since a
   file change can't say who made it.
 
@@ -163,7 +165,7 @@ An event is one JSON object:
 desktop's files (D277, D318). Every second, and at once when herdr pushes
 an event, it reads each herd's stores, diffs them against the log's
 snapshot, and appends one event per difference. It serves every defined
-herd, and every herd that has a log. `src/herd_state.rs` is this section
+herd, and every herd that has a log but another writer's (below). `src/herd_state.rs` is this section
 in code: the fold, the reading and the diff.
 
 **The fold.** A herd's state is one JSON object keyed by sub-store. A
@@ -213,6 +215,14 @@ and only those with something to hold.
   is never used twice. A restart diffs against the log's snapshot, so it
   adopts nothing twice, appends nothing when nothing changed, and brings any
   change made while `serve` was down.
+- **A host on a remote authority** (D331): `loopherd host` does the same as
+  a client, under `<device>-adopt-<n>` and `<device>-sync-<n>`, with the
+  device name it paired as.
+- **Whose herds.** A writer publishes the herds defined on its machine, and
+  every other herd with a log, so a herd removed there is published as
+  removed, except another writer's: one whose log holds another writer's
+  `adopt-<n>` or `sync-<n>` events and none of its own. `serve` neither
+  mirrors such a herd nor runs its requests.
 - **Mailboxes** only grow. A rewritten one is sent from its first changed
   entry, at that `index`; one that only shrank has no event and stays as
   folded.
@@ -256,7 +266,8 @@ token, a credential or a file of the desktop's.
 
 `request.done` has `request`, the request's `seq`; `verb`, as the request
 gave it; `code`, the exit code; and `message`, what the run printed, one
-line per line. Its write ID is `authority:done-<seq>`.
+line per line. Its write ID is `authority:done-<seq>`, or
+`<device>-done-<seq>` from a host on a remote authority.
 
 - **Once.** A retry under the same write ID is a duplicate, so it adds no
   request and runs nothing again. `serve` answers each request it finds
@@ -270,8 +281,17 @@ line per line. Its write ID is `authority:done-<seq>`.
   person as `started_by`, `{"person": <id>, "name": <name>}`, and its
   prompt's `{requested_by}` names them. A request with no `actor` was
   written on the desktop and runs as its owner person.
-- **Only the authority answers.** A `request.done` counts only with an
-  `authority:` write ID, so a client can't answer a request itself.
+- **Only the host answers.** A `request.done` counts with an `authority:`
+  write ID, or with the `actor.device` its authority stamped on it (above),
+  so a client can't answer a request by writing the body alone (D331).
+- **A host on a remote authority** runs the requests of its herds as
+  `serve` does, keeping its place per herd (a cursor below every
+  unanswered request, and the answers not yet sent), so a restart neither
+  skips nor repeats one; only a run cut off before its answer is kept may
+  run again. An answer the authority refuses for good, such as
+  `forbidden`, is logged and dropped, so it can't hold up the requests
+  behind it. The host can't read the authority's people, so each request
+  runs as the host's own person, as an owner.
 - **A client** writes the request, retrying a write that may not have
   landed under the same ID, then follows the log after the request's `seq`
   until its `request.done` comes, and exits with its `code`. With no

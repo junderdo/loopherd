@@ -10,7 +10,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, Message};
 use tungstenite::{Error, WebSocket};
 
-use super::trust::Holder;
+use super::trust::{Holder, Role};
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
 
 pub type Socket = WebSocket<StreamOwned<ServerConnection, TcpStream>>;
@@ -143,14 +143,12 @@ impl Session<'_> {
             return self.reply(&frame);
         }
         let mut body = body.clone();
-        if body["kind"] == "request" {
-            let verb = body["verb"].as_str().unwrap_or_default();
+        if matches!(body["kind"].as_str(), Some("request" | "request.done")) {
             let holder = match self.current_holder() {
                 Ok(holder) => holder,
                 Err(end) => return Some(end),
             };
-            if !holder.role.may(verb) {
-                let message = format!("an operator may not send a {verb:?} request");
+            if let Some(message) = forbidden(&body, holder.role) {
                 return self.reply(&error_frame("forbidden", &message, Some(write_id)));
             }
             body["actor"] = holder.actor();
@@ -271,6 +269,20 @@ impl Session<'_> {
 
     fn send(&mut self, frame: &Value) -> bool {
         self.socket.send(Message::text(frame.to_string())).is_ok()
+    }
+}
+
+/// Why `role` may not write `body`, a `request` or a `request.done`: an operator sends only its verbs and answers none.
+fn forbidden(body: &Value, role: Role) -> Option<String> {
+    match body["kind"].as_str() {
+        Some("request.done") if role != Role::Owner => {
+            Some("an operator may not answer a request".into())
+        }
+        Some("request") => {
+            let verb = body["verb"].as_str().unwrap_or_default();
+            (!role.may(verb)).then(|| format!("an operator may not send a {verb:?} request"))
+        }
+        _ => None,
     }
 }
 

@@ -303,6 +303,40 @@ They are `spawn`, `add`, `retire`, `release`, `revive`, `lead`, `restart`,
 refuses too: it shows a member's screen, which never leaves the host. No
 members run on a joined machine, so its Claude hooks do nothing.
 
+## Host on a remote authority
+
+A host can publish its herds to an authority it doesn't run, such as a
+cloud one, instead of serving them itself
+([D279](decisions/D279.md), [D331](decisions/D331.md)). The herds, their
+members and every command stay on the host; the authority only stores.
+
+On the host, pair with `--host`. It pairs even while herds are live, and
+sets `[authority] url` in config.toml instead of joining:
+
+```sh
+loopherd authority join https://<authority>:<port> --host
+```
+
+Then keep the host loop running, as you would `serve`:
+
+```sh
+loopherd host
+```
+
+It publishes the herds' state and members' pane states, and runs the
+`tell`, `feed`, `pause`, `resume` and `mark_read` requests other machines
+send, each once, answering under this machine's device name. It keeps its
+place in the state dir, so a restart neither skips nor repeats a request,
+unless it stopped in the middle of running one.
+Other machines `join` the same authority as in step 5.
+
+- Requests run as this host's own person, so an attended member takes a
+  `tell` from anyone the authority lets send one. The authority checks
+  each sender's role against the verb.
+- Pair the host as an owner's device: an operator's device can't answer
+  requests, and the host logs each answer the authority refuses.
+- The host must stay up, as with `serve` ([Keep the host up](#keep-the-host-up)).
+
 ## Keep the host up
 
 Joined machines reach the herd only through the host's `serve`. When the

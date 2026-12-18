@@ -369,7 +369,8 @@ fn copy_mailboxes(dir: &Path, mailboxes: &Value) -> Result<()> {
     Ok(())
 }
 
-fn write_replacing(path: &Path, text: &str) -> Result<()> {
+/// Writes `text` to `path` through a `.new` file beside it, so a reader never sees half of it.
+pub fn write_replacing(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().expect("a file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut temp = path.as_os_str().to_owned();

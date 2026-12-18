@@ -2374,6 +2374,8 @@ fn c() {}
         ("install_allows.rs", "record_path"),
         // The authority's herd logs, journaled under this host's state dir.
         ("main.rs", "run_authority_serve"),
+        // The host loop's place in each remote herd log, kept under this host's state dir.
+        ("main.rs", "run_host"),
         // The LFS lock ledger, shared by every herd on this host (D299).
         ("feed.rs", "take_locks"),
         ("feed.rs", "release_unstarted"),
