@@ -12,6 +12,7 @@ getrandom = "0.4.4"
 httparse = "1.10.1"
 humantime = "2.4.0"
 interprocess = "2.4.11"
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 ratatui = "0.30.2"
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
