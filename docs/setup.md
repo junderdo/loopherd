@@ -116,7 +116,10 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
 
 `loopherd init` infers the repo, herd name, GitHub repo and account,
 default branch, and checks from `Cargo.toml` and `package.json`, and on a
-terminal asks for each with the inferred value as the default. For a local
+terminal asks for each with the inferred value as the default. After a
+yes to a lead, it asks each lead switch `config.toml`'s `[lead_defaults]`
+leaves unset (off means you do it) and writes the answers there with the
+herd; the installers leave them unset, and off a terminal init asks none. For a local
 tracker on a GitHub origin, the GitHub repo question defaults to none (no gh
 calls, no PR `merged` check); `--no-github` makes that choice off a
 terminal. It writes `<herd>.toml`, `<herd>-lead.md` and `<herd>-grill.md` in

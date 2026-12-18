@@ -386,7 +386,9 @@ function Install-Loopherd {
         }
         # Only once the hooks are in, so a failed install leaves the old record and update retries it.
         Save-InstallRecord $tag
-        & $loopherd setup
+        & $loopherd setup --skip-lead-defaults
+        # A pinned release from before --skip-lead-defaults refuses it as a usage error.
+        if ($LASTEXITCODE -eq 2) { & $loopherd setup }
         if ($LASTEXITCODE -ne 0) { Say "setup failed; run loopherd setup once config.toml is fixed" }
 
         foreach ($tool in "herdr", "claude") {

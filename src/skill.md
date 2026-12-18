@@ -351,7 +351,7 @@ What differs from the shepherd:
 - **Switches.** Your prompt lists seven, each `on` or `off`; off means the
   human does it, so ask instead. Each comes from your herd file's `[lead]`,
   else `[lead_defaults]` in `$LOOPHERD_CONFIG_DIR/config.toml` (set by
-  `scripts/install`), else off; `loopherd herds` shows which:
+  `loopherd init` or `loopherd setup`), else off; `loopherd herds` shows which:
 
   | Switch | When on, you may |
   |---|---|

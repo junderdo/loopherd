@@ -329,8 +329,9 @@ enum Command {
     /// `retired` (`loopherd retire`, with or without `--close`), or `-` for a
     /// run retired before outcomes were recorded. A summary per herd counts
     /// each outcome and gives medians and maxima over `merged` runs only,
-    /// repeated per template within the herd; open members are listed apart,
-    /// and a lead overhead line gives the lead's tokens within `--since` and
+    /// repeated per template within the herd; open members are listed apart.
+    /// A run from an attended template is marked `(attended)` in its row and
+    /// its template's line, and left out of the herd's summary. A lead overhead line gives the lead's tokens within `--since` and
     /// `--until`; the lead gets no row. `gates`, `re-gates`, `gate time` and
     /// `lead wait` (the first unanswered `done` to the lead's next gate, PR
     /// review or merge)
@@ -850,6 +851,9 @@ struct SetupArgs {
     /// Ask every group again, current values as defaults.
     #[arg(long, conflicts_with_all = ["lead_defaults", "context", "revive_on_startup"])]
     again: bool,
+    /// Ask nothing about the lead defaults: the installers' run.
+    #[arg(long, hide = true, conflicts_with_all = ["again", "lead_defaults"])]
+    skip_lead_defaults: bool,
     /// Turn these lead switches on and the rest off: a comma list such as
     /// `merge,install`, or `none`. Alone, ask about them again.
     #[arg(long, value_name = "SWITCHES", num_args = 0..=1)]
@@ -1767,6 +1771,7 @@ fn run_setup(args: SetupArgs) -> Result<i32> {
         setup::Request {
             config: &config,
             again: args.again,
+            skip_lead_defaults: args.skip_lead_defaults,
             lead_defaults: args.lead_defaults,
             context: args.context,
             revive_on_startup: args.revive_on_startup,

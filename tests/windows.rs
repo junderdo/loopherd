@@ -432,12 +432,12 @@ fn run_installer(
     key: &PathKey,
     envs: &[(&str, &str)],
 ) -> Output {
-    // PowerShell needs a console, on which setup would ask about anything unset.
+    // PowerShell needs a console, on which setup would ask about anything unset
+    // but the lead defaults, which the installer's setup never asks.
     let seeded = on_windows(
         profile,
         &[
             "setup",
-            "--lead-defaults=none",
             "--context=window=1000000",
             "--revive-on-startup=false",
         ],
@@ -566,6 +566,10 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         "{stdout}"
     );
     assert!(!stdout.contains(RESTART_HERDR), "{stdout}");
+    let config =
+        std::fs::read_to_string(profile.path().join("AppData/Roaming/loopherd/config.toml"))
+            .unwrap();
+    assert!(!config.contains("lead_defaults"), "{config}");
 }
 
 #[test]

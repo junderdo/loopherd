@@ -98,6 +98,9 @@ refuses.
   means midnight UTC, so `--until` excludes that day),
   `--json` (the per-model split, and `templates`); it marks nothing read.
   Runs without a template are summarized as `-`, `null` in JSON.
+  A run from an attended template (a grill) is shown as `<name> (attended)`
+  and summarized on its own `template <name> (attended):` line, but left out
+  of the herd's `summary:` line; JSON marks it `attended: true` (D273).
   To judge a template or prompt change, run it once per window, before and
   after, and compare the template's lines (D92).
 - `loopherd retire <name>` marks a member finished in the ledger only;

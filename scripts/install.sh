@@ -42,6 +42,13 @@ target() {
   echo "$arch-$os"
 }
 
+# Lead defaults are asked by init, once a herd gets a lead. A pinned release
+# from before --skip-lead-defaults refuses it as a usage error, exit 2.
+run_setup() {
+  "$bin_dir/loopherd" setup --skip-lead-defaults </dev/null && return 0
+  [ $? -eq 2 ] && "$bin_dir/loopherd" setup </dev/null
+}
+
 need_tools() {
   if command -v curl >/dev/null; then
     fetch=curl
@@ -197,7 +204,7 @@ main() {
   run_extras offers
   # Only once the hooks are in, so a failed install leaves the old record and update retries it.
   record_install "$tag" || unrecord_install
-  "$bin_dir/loopherd" setup </dev/null || say "setup failed; run loopherd setup once config.toml is fixed"
+  run_setup || say "setup failed; run loopherd setup once config.toml is fixed"
 
   warn_missing
   say "next: loopherd start"

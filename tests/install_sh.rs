@@ -92,6 +92,7 @@ impl Release {
     }
 
     /// Sets the exit code of the fake `loopherd`'s `subcommand`.
+    /// `subcommand` is the first argument, or the first two joined by a space.
     fn exits(&self, subcommand: &str, code: i32) {
         fs::write(self.exits_dir().join(subcommand), code.to_string()).unwrap();
     }
@@ -116,7 +117,7 @@ impl Release {
             executable(
                 &stage.join("loopherd"),
                 format!(
-                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\n[ \"$1\" != min-herdr ] || {{ echo 0.9.5; exit; }}\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ ! -f \"{exits}/$1\" ] || exit \"$(cat \"{exits}/$1\")\"\n",
+                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\n[ \"$1\" != min-herdr ] || {{ echo 0.9.5; exit; }}\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\nfor key in \"$1 $2\" \"$1\"; do [ ! -f \"{exits}/$key\" ] || exit \"$(cat \"{exits}/$key\")\"; done\n",
                     self.log.display(),
                     exits = self.exits_dir().display(),
                     version = tag.trim_start_matches('v'),
@@ -245,7 +246,7 @@ fn installs_the_latest_release_then_its_hooks_and_setup() {
     assert_eq!(mode & 0o777, 0o755);
     assert_eq!(
         release.log(),
-        "v0.2.0 install-hook\nv0.2.0 setup\nv0.2.0 doctor\n"
+        "v0.2.0 install-hook\nv0.2.0 setup --skip-lead-defaults\nv0.2.0 doctor\n"
     );
     assert!(
         text(&out).contains("next: loopherd start"),
@@ -329,7 +330,7 @@ fn a_record_it_cant_write_is_warned_about_and_the_install_finishes() {
     );
     assert_eq!(
         release.log(),
-        "v0.2.0 install-hook\nv0.2.0 setup\nv0.2.0 doctor\n"
+        "v0.2.0 install-hook\nv0.2.0 setup --skip-lead-defaults\nv0.2.0 doctor\n"
     );
 }
 
@@ -492,9 +493,39 @@ fn loopherd_version_pins_a_release() {
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(
         release.log(),
-        "v0.1.0 install-hook\nv0.1.0 setup\nv0.1.0 doctor\n"
+        "v0.1.0 install-hook\nv0.1.0 setup --skip-lead-defaults\nv0.1.0 doctor\n"
     );
     assert!(!release.record().exists());
+}
+
+#[test]
+fn a_pinned_release_that_refuses_skip_lead_defaults_runs_plain_setup() {
+    let release = Release::new("Linux", "x86_64");
+    release.exits("setup --skip-lead-defaults", 2);
+
+    let out = release.install(&[("LOOPHERD_VERSION", "v0.1.0")]);
+
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        release.log(),
+        "v0.1.0 install-hook\nv0.1.0 setup --skip-lead-defaults\nv0.1.0 setup\nv0.1.0 doctor\n"
+    );
+    assert!(!text(&out).contains("setup failed"), "{}", text(&out));
+}
+
+#[test]
+fn a_setup_that_fails_otherwise_is_not_run_again() {
+    let release = Release::new("Linux", "x86_64");
+    release.exits("setup", 1);
+
+    let out = release.install(&[]);
+
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        release.log(),
+        "v0.2.0 install-hook\nv0.2.0 setup --skip-lead-defaults\nv0.2.0 doctor\n"
+    );
+    assert!(text(&out).contains("setup failed"), "{}", text(&out));
 }
 
 #[test]
@@ -517,7 +548,7 @@ fn a_script_stamped_by_a_release_installs_that_release() {
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(
         release.log(),
-        "v0.1.0 install-hook\nv0.1.0 setup\nv0.1.0 doctor\n"
+        "v0.1.0 install-hook\nv0.1.0 setup --skip-lead-defaults\nv0.1.0 doctor\n"
     );
     assert_eq!(
         fs::read_to_string(release.record()).unwrap(),
@@ -577,7 +608,7 @@ fn without_a_terminal_each_offer_is_skipped_saying_how_to_be_asked() {
     assert!(!release.home.join(".claude/agents").exists());
     assert_eq!(
         release.log(),
-        "v0.2.0 install-hook\nv0.2.0 setup\nv0.2.0 doctor\n"
+        "v0.2.0 install-hook\nv0.2.0 setup --skip-lead-defaults\nv0.2.0 doctor\n"
     );
 }
 
@@ -1196,7 +1227,7 @@ fn on_a_terminal_an_update_offers_nothing_and_plays_no_splash() {
     assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
     assert_eq!(
         release.log(),
-        "v0.2.0 install-hook\nv0.2.0 install-allows --update\nv0.2.0 setup\nv0.2.0 doctor\n"
+        "v0.2.0 install-hook\nv0.2.0 install-allows --update\nv0.2.0 setup --skip-lead-defaults\nv0.2.0 doctor\n"
     );
 }
 

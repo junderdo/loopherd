@@ -56,7 +56,8 @@ curl -fsSL https://junderdo.dev/loopherd/install.sh | LOOPHERD_NO_SPLASH=1 sh
 `--version vX.Y.Z` to pick a release, older ones included). It offers
 none of the extras: it refreshes only the agent types and allow rules
 loopherd installed and prints the skills plugin's update command. `loopherd setup` still asks,
-on a terminal, about each group of settings that is still wholly unset.
+on a terminal, about each group of settings that is still wholly unset,
+lead defaults aside.
 Enter at a handoff context limit saves the value shown, so once setup has
 asked them an update doesn't ask again. After it
 installs, or finds nothing new, it runs the installed binary's
@@ -151,7 +152,11 @@ and there they'd override your own definitions of the same name.
 `loopherd setup` asks for `config.toml`'s machine-wide settings while
 they're unset: what a lead may do by default, the handoff limits, then
 whether herdr's startup hook also resumes members (alive leads' brokers
-start either way). The context window comes from each session's model; set
+start either way). The installers' run asks no lead defaults, so they stay
+unset and every switch is off: `loopherd init` asks each unset one right
+after a yes to giving the herd a lead, and doctor warns about them only
+once a herd file has a `[lead]`. `loopherd setup` run by hand, or
+`--lead-defaults`, still asks them. The context window comes from each session's model; set
 `context_windows.<model>` (one model) or `context_window` (every model) only
 to override it. Token counts take `250k` or `1.5M`,
 and a handoff limit may be a percentage of the window (`65%`). Run it again
