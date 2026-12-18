@@ -1013,7 +1013,7 @@ fn on_a_terminal_yes_moves_a_plugin_pinned_to_an_older_tag_to_the_release() {
     let ours = shipped_plugin_version();
     assert!(
         said.contains(&format!(
-            "Reinstall loopherd's herdr plugin at v0.2.0 (installed 0.1.1, this release {ours})? [y/N]"
+            "Reinstall loopherd's herdr plugin at v0.2.0 (installed 0.1.1, this release {ours})? [Y/n]"
         )),
         "{said}"
     );
@@ -1117,7 +1117,7 @@ fn a_herdr_that_cant_install_at_a_ref_updates_an_older_plugin() {
     let ours = shipped_plugin_version();
     assert!(
         said.contains(&format!(
-            "Update loopherd's herdr plugin (installed 0.1.1, this release {ours})? [y/N]"
+            "Update loopherd's herdr plugin (installed 0.1.1, this release {ours})? [Y/n]"
         )),
         "{said}"
     );
@@ -1129,12 +1129,12 @@ fn a_herdr_that_cant_install_at_a_ref_updates_an_older_plugin() {
 }
 
 #[test]
-fn on_a_terminal_an_older_herdr_plugin_is_left_by_default() {
+fn on_a_terminal_no_leaves_an_older_herdr_plugin() {
     let release = Release::new("Linux", "x86_64");
     release.agents_and_skills_installed();
     release.herdr_lists_plugin("0.1.1", "github");
 
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };

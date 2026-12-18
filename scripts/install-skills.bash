@@ -82,8 +82,8 @@ offer_skills() {
   fi
   skills_list_overlaps "$skills_dir"
   if [[ "$want" == ask ]]; then
-    read -r -p "Install the $skills_plugin plugin ($skills_id)$where? [y/N] " answer || answer=
-    [[ "$answer" == [yY]* ]] || { echo "skipped the $skills_plugin plugin"; return 0; }
+    read -r -p "Install the $skills_plugin plugin ($skills_id)$where? [Y/n] " answer || answer=
+    [[ "$answer" != [nN]* ]] || { echo "skipped the $skills_plugin plugin"; return 0; }
   fi
   # Neither call asks anything, and Bun on macOS fails on a terminal stdin (kqueue EINVAL).
   if [[ -z "$(skills_marketplace_dir)" ]]; then
