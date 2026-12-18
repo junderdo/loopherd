@@ -1317,7 +1317,7 @@ pub fn expand_home(path: &str, home: &Path) -> PathBuf {
         Some("") => home.to_path_buf(),
         Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
         // Init on Windows once wrote repo lines with git-breaking \\?\ prefixes.
-        _ => dunce::simplified(Path::new(path)).to_path_buf(),
+        _ => crate::worktree::plain_path(Path::new(path)),
     }
 }
 
@@ -2117,21 +2117,6 @@ mod tests {
         assert_eq!(paths.herds_dir(), dir.path().join("config/herds"));
         assert_eq!(paths.definitions_dir, paths.herds_dir());
         assert_eq!(paths.definitions.names().unwrap(), ["h"]);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_verbatim_repo_line_reads_as_the_plain_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::configured(&dir.path().join("config"), &dir.path().join("state"));
-        fs::create_dir_all(paths.herds_dir()).unwrap();
-        fs::write(
-            paths.herds_dir().join("h.toml"),
-            "repo = '\\\\?\\C:\\work\\r'\n",
-        )
-        .unwrap();
-
-        assert_eq!(repo(&paths, "h").unwrap(), Path::new(r"C:\work\r"));
     }
 
     #[test]
@@ -5647,5 +5632,26 @@ context_limit = 90000
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("gone.toml"), "{err:#}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn a_verbatim_repo_line_reads_as_the_plain_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::configured(&dir.path().join("config"), &dir.path().join("state"));
+        fs::create_dir_all(paths.herds_dir()).unwrap();
+        fs::write(
+            paths.herds_dir().join("h.toml"),
+            "repo = '\\\\?\\C:\\work\\r'\n",
+        )
+        .unwrap();
+
+        assert_eq!(repo(&paths, "h").unwrap(), Path::new(r"C:\work\r"));
     }
 }
