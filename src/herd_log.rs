@@ -59,6 +59,17 @@ pub enum LogError {
         compacted: u64,
     },
     WriteIdReused(String),
+    /// The write would take its account or herd over a cap; retrying it is refused alike.
+    QuotaExceeded {
+        write_id: String,
+        message: String,
+    },
+    /// The write came faster than the authority takes them; send it again
+    /// under the same write ID after `retry_after_ms`.
+    RateLimited {
+        write_id: String,
+        retry_after_ms: u64,
+    },
     /// The authority failed to store the write; the client retries with the same write ID.
     Internal(String),
     /// The authority couldn't be reached, or refused the client. Never sent on the wire.
@@ -75,6 +86,8 @@ impl LogError {
             LogError::CursorAhead { .. } => "cursor_ahead",
             LogError::CursorCompacted { .. } => "cursor_compacted",
             LogError::WriteIdReused(_) => "write_id_reused",
+            LogError::QuotaExceeded { .. } => "quota_exceeded",
+            LogError::RateLimited { .. } => "rate_limited",
             LogError::Internal(_) => "internal",
             LogError::Transport(_) => "transport",
         }
@@ -103,9 +116,30 @@ impl std::fmt::Display for LogError {
                     "write ID {id:?} was already applied with a different body"
                 )
             }
+            LogError::QuotaExceeded { write_id, message } => write!(
+                f,
+                "the authority refused {} with quota_exceeded: {message}",
+                refused(write_id)
+            ),
+            LogError::RateLimited {
+                write_id,
+                retry_after_ms,
+            } => write!(
+                f,
+                "the authority refused {} with rate_limited; retry after {retry_after_ms} ms",
+                refused(write_id)
+            ),
             LogError::Internal(message) => write!(f, "the authority failed: {message}"),
             LogError::Transport(message) => write!(f, "the authority is unreachable: {message}"),
         }
+    }
+}
+
+/// What a refusal refused: the write it names, or the connection when it names none.
+fn refused(write_id: &str) -> String {
+    match write_id.is_empty() {
+        true => "the connection".to_string(),
+        false => format!("write {write_id:?}"),
     }
 }
 
