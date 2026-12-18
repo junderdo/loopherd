@@ -211,14 +211,20 @@ shepherd`.
    already fixed on the head, or already covered by an open card, and its
    reason names that ground, plus the card if covered. Every re-sort and
    every drop carries a one-line reason. In rounds after the first, a raise
-   must be an unfixed earlier blocker or a new correctness or safety bug in
-   the fix diff. A round whose blocking findings are all downgraded or
+   must be an unfixed earlier finding the reviewer labelled blocking,
+   whether you forwarded, downgraded or dropped it, or a new correctness or
+   safety bug in the fix diff. A round whose blocking findings are all downgraded or
    dropped passes. There is no fix-now bucket: minors go to the follow-up as
    above. The blocking comment lists what goes back, then each downgraded or
-   dropped finding with its reason. The one gathered nit comment lists each
-   minor's follow-up, each nit and each drop with its reason; there is no
-   separate triage comment. The human reverses a triage call by telling the
-   shepherd.
+   dropped finding with its reason, unnumbered. The one gathered nit comment
+   lists each minor's follow-up, each nit and each drop with its reason;
+   there is no separate triage comment. The merge question reuses that
+   triage: it lists only the follow-ups, nits and drops the gathering
+   sorted, never a review file's own labels. Triage a passing round's
+   minors and nits before deciding it passes: a finding raised to blocking
+   fails the round, so forward it numbered as a failing round's and start
+   the next round; gather only once nothing is raised. That raise never applies to a finding a `## Pushback` ruling froze. The human reverses a
+   triage call by telling the shepherd.
    A finding ruled in a review file's `## Pushback` is never re-sorted or
    dropped on any ground: a rejected one is forwarded as blocking with its
    ruling, and one accepted on (b) stays a minor through the gathering and
@@ -244,9 +250,13 @@ shepherd`.
    and `review-<round - 1>-blocking.md`, which holds the ids the pushback
    names, and `git diff <its head sha>..<new head>`, and give it a
    narrower bar:
-   is each previous forwarded blocking finding fixed, or its pushback accepted on ground
-   (a) or (b), and does the fix diff introduce a new correctness or safety
-   bug? Its `<b> blocking` counts only those. Its review file gets a
+   is each previous forwarded blocking finding fixed, or its pushback
+   accepted on ground (a) or (b), and does the fix diff introduce a new
+   correctness or safety bug? Its `<b> blocking` counts only those. A
+   previous blocking finding is one forwarded with a `<round>.<k>` id, not
+   one the review file labels blocking: the reviewer skips each finding you
+   downgraded or dropped. Raising one back is a re-sort whose reason says
+   why the downgrade or drop was wrong, and never applies to a finding a `## Pushback` ruling froze. Its review file gets a
    `## Pushback` section ruling each pushback `accepted` or `rejected`, with a
    reason. Accepted on (a), the finding is dropped; accepted on (b), it
    becomes a minor in that round's file, gathered as above. Rejected, it
@@ -259,7 +269,7 @@ shepherd`.
    current review file carries it. Every answered round counts toward
    `review_rounds`, a pushback-only one included. After round 3, start no
    other round: ask the human whether to merge as-is, narrow the scope, or
-   change approach, listing the open blocking findings from the last
+   change approach, listing the open forwarded blocking findings from the last
    review file, with each rejected pushback's reason and ruling beside its
    finding.
 5. **After merge** (confirm with `gh pr view <n> --json state`): close out
