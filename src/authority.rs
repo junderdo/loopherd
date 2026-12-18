@@ -955,16 +955,18 @@ pub struct MemShepherd(std::sync::Mutex<Option<MemRecord>>);
 struct MemRecord {
     place: Place,
     shell: Option<Process>,
+    at: SystemTime,
     used: bool,
     restart: crate::shepherd_resume::Restart,
 }
 
 #[cfg(test)]
 impl ShepherdRecord for MemShepherd {
-    fn record(&self, place: &Place, shell: Option<Process>, _: &str, _: SystemTime) -> Result<()> {
+    fn record(&self, place: &Place, shell: Option<Process>, _: &str, at: SystemTime) -> Result<()> {
         *self.0.lock().unwrap() = Some(MemRecord {
             place: place.clone(),
             shell,
+            at,
             used: false,
             restart: Default::default(),
         });
@@ -977,6 +979,7 @@ impl ShepherdRecord for MemShepherd {
             return Ok(false);
         };
         let mut recorded = Recorded {
+            at: Some(record.at),
             used: record.used,
             handoff_written: false,
             handoff_skipped: None,
@@ -2249,6 +2252,8 @@ fn c() {}
         // The view's split pane, pinned to this state dir, and the mailbox
         // paths its warnings print.
         ("main.rs", "run_view"),
+        // The state dir a shepherd's tab, opened by `start`, is pinned to.
+        ("main.rs", "run_start"),
         // The mailbox paths doctor's fixes print.
         ("doctor.rs", "state_checks"),
         // The mailbox and handoff files herd remove deletes and prints.

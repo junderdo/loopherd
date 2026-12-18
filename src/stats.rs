@@ -27,8 +27,10 @@ pub struct Query<'a> {
 #[derive(Debug, Serialize)]
 pub struct Herd {
     pub herd: String,
+    /// Its retired workers; attended runs are left out.
     pub summary: Summary,
-    /// `summary` again for each template's retired members, by template name.
+    /// `summary` again for each template's retired members, by template name,
+    /// an attended template's apart.
     pub templates: Vec<TemplateSummary>,
     /// The lead's tokens within the window, its subagents' included.
     pub lead_overhead: Option<Usage>,
@@ -39,6 +41,8 @@ pub struct Herd {
 #[derive(Debug, Serialize)]
 pub struct TemplateSummary {
     pub template: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attended: bool,
     pub summary: Summary,
 }
 
@@ -46,6 +50,9 @@ pub struct TemplateSummary {
 pub struct Retired {
     pub name: String,
     pub template: Option<String>,
+    /// From an attended template: shown, but left out of the herd's summary (D273).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attended: bool,
     pub started: String,
     pub first_done_secs: Option<u64>,
     /// `done` reports: one per review round; `None` when its mailbox is unreadable.
@@ -56,6 +63,11 @@ pub struct Retired {
     pub tokens: Option<Usage>,
     /// `None` for a run retired before retire recorded it.
     pub outcome: Option<Outcome>,
+    /// The lives folded into this run; this and `waited_secs` are `None`
+    /// unless its record is a fold record (D273).
+    pub lives: Option<usize>,
+    /// From each folded life's retirement to the next life's start, summed.
+    pub waited_secs: Option<u64>,
     /// The lead's gate runs of its head. This and the three after it are
     /// `None` for a run that started before its herd's first recorded gate run.
     pub gate_runs: Option<usize>,
@@ -71,9 +83,14 @@ pub struct Retired {
 pub struct Open {
     pub name: String,
     pub template: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attended: bool,
     pub started: String,
     pub so_far_secs: Option<u64>,
     pub tokens: Option<Usage>,
+    /// As on [`Retired`], the open life counted.
+    pub lives: Option<usize>,
+    pub waited_secs: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,7 +130,7 @@ pub struct Spread {
     pub max_secs: Option<u64>,
 }
 
-/// Herds by name, from members with a herd; leads and attended members are left out.
+/// Herds by name, from members with a herd; leads are left out.
 pub fn stats(
     ledger: &dyn Ledger,
     mailboxes: &dyn Mailboxes,
@@ -129,7 +146,7 @@ pub fn stats(
         let Some(herd) = record.herd.clone() else {
             continue;
         };
-        if query.herd.is_some_and(|h| h != herd) || record.attended.is_some() {
+        if query.herd.is_some_and(|h| h != herd) {
             continue;
         }
         if record.is_lead() {
@@ -175,8 +192,7 @@ pub fn stats(
         }
         let reviews = reviews(&lead_entries);
         records.sort_by(|a, b| (&a.created, &a.name).cmp(&(&b.created, &b.name)));
-        let mut retired = vec![];
-        let mut open = vec![];
+        let mut lives = vec![];
         for record in records {
             let started = parse_time(&record.created);
             let retired_at = record.retired_at.as_deref().and_then(parse_time);
@@ -214,14 +230,18 @@ pub fn stats(
                     usage::sessions(life.iter().map(|(_, e)| e), record.session_id.as_deref());
                 usage::of_sessions(dir, &run, &Window::default())
             });
+            let attended = record.attended.is_some();
             if !record.retired {
-                open.push(Open {
+                lives.push(Life::Open(Open {
+                    attended,
                     so_far_secs: started.map(|s| secs_between(s, query.now)),
                     tokens,
+                    lives: record.fold.then_some(1),
+                    waited_secs: record.fold.then_some(0),
                     name: record.name,
                     template: record.template,
                     started: record.created,
-                });
+                }));
                 continue;
             }
             let dones: Option<Vec<SystemTime>> = life.as_ref().map(|life| {
@@ -268,7 +288,7 @@ pub fn stats(
                 .filter(in_life)
                 .collect();
             actions.sort_unstable();
-            retired.push(Retired {
+            let run = Retired {
                 gate_runs: covered.then_some(own_gates.len()),
                 regates: covered.then(|| {
                     own_gates
@@ -303,11 +323,16 @@ pub fn stats(
                 total_secs: started.zip(retired_at).map(|(s, r)| secs_between(s, r)),
                 tokens,
                 outcome: record.outcome,
+                lives: record.fold.then_some(1),
+                waited_secs: record.fold.then_some(0),
+                attended,
                 name: record.name,
                 template: record.template,
                 started: record.created,
-            });
+            };
+            lives.push(Life::Retired(run, retired_at));
         }
+        let (retired, open) = fold(lives);
         let lead_overhead = query.claude_dir.and_then(|dir| {
             let mut sessions: Vec<String> = lead_runs
                 .iter()
@@ -322,20 +347,25 @@ pub fn stats(
         if records_were_empty && !lead_was_busy {
             continue;
         }
-        let mut by_template: BTreeMap<&Option<String>, Vec<&Retired>> = BTreeMap::new();
+        let mut by_template: BTreeMap<(&Option<String>, bool), Vec<&Retired>> = BTreeMap::new();
         for run in &retired {
-            by_template.entry(&run.template).or_default().push(run);
+            by_template
+                .entry((&run.template, run.attended))
+                .or_default()
+                .push(run);
         }
         let templates = by_template
             .into_iter()
-            .map(|(template, runs)| TemplateSummary {
+            .map(|((template, attended), runs)| TemplateSummary {
                 template: template.clone(),
+                attended,
                 summary: summarize(&runs),
             })
             .collect();
+        let workers: Vec<&Retired> = retired.iter().filter(|r| !r.attended).collect();
         herds.push(Herd {
             herd,
-            summary: summarize(&retired.iter().collect::<Vec<_>>()),
+            summary: summarize(&workers),
             templates,
             lead_overhead,
             retired,
@@ -343,6 +373,100 @@ pub fn stats(
         });
     }
     Ok((herds, warnings))
+}
+
+enum Life {
+    /// With its retirement time.
+    Retired(Retired, Option<SystemTime>),
+    Open(Open),
+}
+
+/// The runs of `lives`, sorted by start: each released life of a fold run
+/// folded into its name's next life.
+fn fold(lives: Vec<Life>) -> (Vec<Retired>, Vec<Open>) {
+    let mut held: BTreeMap<String, (Retired, Option<SystemTime>)> = BTreeMap::new();
+    let (mut retired, mut open) = (vec![], vec![]);
+    for life in lives {
+        let name = match &life {
+            Life::Retired(run, _) => &run.name,
+            Life::Open(run) => &run.name,
+        };
+        let life = match held.remove(name) {
+            Some((earlier, earlier_end)) => fold_into(earlier, earlier_end, life),
+            None => life,
+        };
+        match life {
+            Life::Retired(run, end)
+                if run.lives.is_some() && run.outcome == Some(Outcome::Released) =>
+            {
+                held.insert(run.name.clone(), (run, end));
+            }
+            Life::Retired(run, _) => retired.push(run),
+            Life::Open(run) => open.push(run),
+        }
+    }
+    retired.extend(held.into_values().map(|(run, _)| run));
+    retired.sort_by(|a, b| (&a.started, &a.name).cmp(&(&b.started, &b.name)));
+    open.sort_by(|a, b| (&a.started, &a.name).cmp(&(&b.started, &b.name)));
+    (retired, open)
+}
+
+/// `later` with `earlier`, which ended at `earlier_end`, folded in: its
+/// start, and the lives' machine time and tokens summed.
+fn fold_into(earlier: Retired, earlier_end: Option<SystemTime>, later: Life) -> Life {
+    let lives = |later: Option<usize>| Some(earlier.lives.unwrap_or(1) + later.unwrap_or(1));
+    let waited = |later_started: &str, later_waited: Option<u64>| {
+        let gap = secs_between(earlier_end?, parse_time(later_started)?);
+        Some(earlier.waited_secs? + gap + later_waited.unwrap_or(0))
+    };
+    match later {
+        Life::Open(later) => Life::Open(Open {
+            so_far_secs: plus(earlier.total_secs, later.so_far_secs),
+            tokens: sum_usage(&earlier.tokens, &later.tokens),
+            lives: lives(later.lives),
+            waited_secs: waited(&later.started, later.waited_secs),
+            started: earlier.started,
+            ..later
+        }),
+        Life::Retired(later, end) => Life::Retired(
+            Retired {
+                first_done_secs: earlier
+                    .first_done_secs
+                    .or_else(|| plus(earlier.total_secs, later.first_done_secs)),
+                rounds: plus(earlier.rounds, later.rounds),
+                total_secs: plus(earlier.total_secs, later.total_secs),
+                tokens: sum_usage(&earlier.tokens, &later.tokens),
+                gate_runs: plus(earlier.gate_runs, later.gate_runs),
+                regates: plus(earlier.regates, later.regates),
+                gate_secs: plus(earlier.gate_secs, later.gate_secs),
+                // A covered life's `None` means the lead had nothing to act on.
+                lead_wait_secs: plus(earlier.gate_runs, later.gate_runs).and_then(|_| {
+                    match (earlier.lead_wait_secs, later.lead_wait_secs) {
+                        (None, None) => None,
+                        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+                    }
+                }),
+                lives: lives(later.lives),
+                waited_secs: waited(&later.started, later.waited_secs),
+                started: earlier.started,
+                ..later
+            },
+            end,
+        ),
+    }
+}
+
+/// `None` when either is unknown.
+fn plus<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
+    Some(a? + b?)
+}
+
+fn sum_usage(a: &Option<Usage>, b: &Option<Usage>) -> Option<Usage> {
+    let (mut sum, b) = (a.clone()?, b.as_ref()?);
+    for (model, tokens) in b {
+        sum.entry(model.clone()).or_default().add(tokens);
+    }
+    Some(sum)
 }
 
 /// When the lead started each subagent whose description names a PR, and its number.
@@ -557,11 +681,13 @@ pub fn render(herds: &[Herd]) -> String {
                 "lead wait",
                 "in",
                 "out",
+                "lives",
+                "waited",
                 "outcome",
             ])];
             rows.extend(herd.retired.iter().map(|r| {
                 vec![
-                    r.name.clone(),
+                    marked(&r.name, r.attended),
                     template(&r.template),
                     minute(&r.started),
                     duration(r.first_done_secs),
@@ -574,6 +700,8 @@ pub fn render(herds: &[Herd]) -> String {
                     duration(r.lead_wait_secs),
                     count(r.tokens.as_ref().map(|t| usage::total(t).read())),
                     count(r.tokens.as_ref().map(|t| usage::total(t).output)),
+                    number(r.lives),
+                    duration(r.waited_secs),
                     r.outcome.as_ref().map_or("-", Outcome::as_str).to_string(),
                 ]
             }));
@@ -583,7 +711,7 @@ pub fn render(herds: &[Herd]) -> String {
         for t in &herd.templates {
             out.push_str(&format!(
                 "  template {}: {}\n",
-                template(&t.template),
+                marked(&template(&t.template), t.attended),
                 summary_line(&t.summary)
             ));
         }
@@ -601,15 +729,19 @@ pub fn render(herds: &[Herd]) -> String {
                 "so far",
                 "in",
                 "out",
+                "lives",
+                "waited",
             ])];
             rows.extend(herd.open.iter().map(|o| {
                 vec![
-                    o.name.clone(),
+                    marked(&o.name, o.attended),
                     template(&o.template),
                     minute(&o.started),
                     duration(o.so_far_secs),
                     count(o.tokens.as_ref().map(|t| usage::total(t).read())),
                     count(o.tokens.as_ref().map(|t| usage::total(t).output)),
+                    number(o.lives),
+                    duration(o.waited_secs),
                 ]
             }));
             out.push_str(&table(&rows));
@@ -677,6 +809,14 @@ fn table(rows: &[Vec<String>]) -> String {
         out.push_str(&format!("  {}\n", line.join("  ").trim_end()));
     }
     out
+}
+
+/// `<name> (attended)` for an attended run or template.
+fn marked(name: &str, attended: bool) -> String {
+    match attended {
+        true => format!("{name} (attended)"),
+        false => name.to_string(),
+    }
 }
 
 fn template(template: &Option<String>) -> String {

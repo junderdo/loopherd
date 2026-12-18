@@ -194,6 +194,30 @@ impl SwitchValues {
         self.values().iter().any(Option::is_some)
     }
 
+    /// The switches this layer leaves unset, in [`Self::NAMES`] order.
+    pub fn unset(&self) -> Vec<&'static str> {
+        Self::NAMES
+            .into_iter()
+            .zip(self.values())
+            .filter_map(|(name, value)| value.is_none().then_some(name))
+            .collect()
+    }
+
+    /// Sets the switch `name`, one of [`Self::NAMES`].
+    pub fn set(&mut self, name: &str, on: bool) {
+        let value = match name {
+            "merge" => &mut self.merge,
+            "install" => &mut self.install,
+            "rebase" => &mut self.rebase,
+            "new_cards" => &mut self.new_cards,
+            "design_escalation" => &mut self.design_escalation,
+            "blocked_dialogs" => &mut self.blocked_dialogs,
+            "follow_ups_ready" => &mut self.follow_ups_ready,
+            other => unreachable!("no lead switch {other:?}"),
+        };
+        *value = Some(on);
+    }
+
     fn values(&self) -> [Option<bool>; 7] {
         [
             self.merge,
@@ -277,6 +301,9 @@ struct TemplateFile {
     /// `false`: its members hold no `max` slot and aren't workers to the watch (D116).
     #[serde(default = "yes")]
     slot: bool,
+    /// Its members' released lives fold into one `stats` run (D273).
+    #[serde(default)]
+    fold: bool,
 }
 
 fn yes() -> bool {
@@ -929,6 +956,7 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
                 .collect(),
             role: None,
             no_slot: !template.slot || attended.is_some(),
+            fold: template.fold,
             attended,
             started_by: requester.started_by(),
         }),
@@ -1317,7 +1345,7 @@ pub fn expand_home(path: &str, home: &Path) -> PathBuf {
         Some("") => home.to_path_buf(),
         Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
         // Init on Windows once wrote repo lines with git-breaking \\?\ prefixes.
-        _ => dunce::simplified(Path::new(path)).to_path_buf(),
+        _ => crate::worktree::plain_path(Path::new(path)),
     }
 }
 
@@ -2119,21 +2147,6 @@ mod tests {
         assert_eq!(paths.definitions.names().unwrap(), ["h"]);
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn a_verbatim_repo_line_reads_as_the_plain_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::configured(&dir.path().join("config"), &dir.path().join("state"));
-        fs::create_dir_all(paths.herds_dir()).unwrap();
-        fs::write(
-            paths.herds_dir().join("h.toml"),
-            "repo = '\\\\?\\C:\\work\\r'\n",
-        )
-        .unwrap();
-
-        assert_eq!(repo(&paths, "h").unwrap(), Path::new(r"C:\work\r"));
-    }
-
     #[test]
     fn the_config_dir_drops_doubled_slashes_dot_steps_and_a_trailing_slash() {
         let config = |dir: &'static str| {
@@ -2854,6 +2867,33 @@ args = ["--model", "opus"]
         assert!(entries["groom-prs"].no_slot);
         assert!(!entries["zpr-1"].no_slot, "slot defaults to true");
         assert_eq!(members(&ledger, "prs").unwrap(), 2);
+    }
+
+    #[test]
+    fn a_fold_true_template_marks_its_members_record_fold() {
+        let herd = format!(
+            "{}\n[template.grill]\nparams = []\nname = \"grill-{{herd}}\"\nprompt = \"grill\"\nfold = true\n",
+            queue_herd(2)
+        );
+        let config = Config::with(&[("prs", &herd)]);
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        for (template, params) in [("grill", &[][..]), ("pr", &["1"][..])] {
+            add(
+                &herdr,
+                &mut ledger,
+                &config.paths().locks(),
+                &crate::report::FileMailboxes::in_state(config.paths().state_dir()),
+                &config.paths(),
+                &request("prs", template, params),
+                Some("w1"),
+            )
+            .unwrap();
+        }
+
+        let entries = ledger.entries().unwrap();
+        assert!(entries["grill-prs"].fold);
+        assert!(!entries["zpr-1"].fold, "fold defaults to false");
     }
 
     #[test]
@@ -5534,6 +5574,7 @@ args = ["--model", "opus"]
             role: lead.then_some(crate::ledger::Role::Lead),
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
@@ -5647,5 +5688,26 @@ context_limit = 90000
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("gone.toml"), "{err:#}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn a_verbatim_repo_line_reads_as_the_plain_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::configured(&dir.path().join("config"), &dir.path().join("state"));
+        fs::create_dir_all(paths.herds_dir()).unwrap();
+        fs::write(
+            paths.herds_dir().join("h.toml"),
+            "repo = '\\\\?\\C:\\work\\r'\n",
+        )
+        .unwrap();
+
+        assert_eq!(repo(&paths, "h").unwrap(), Path::new(r"C:\work\r"));
     }
 }

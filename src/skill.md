@@ -40,6 +40,8 @@ loopherd's user docs sit beside this file in `references/`; read one when
 its topic comes up. Without the files (this guide read from `loopherd
 --skill`), `loopherd docs <topic>` prints the same text.
 
+- New to loopherd: install, `loopherd start` and the four terms:
+  `references/getting-started.md`.
 - Every command and its flags: `references/tour.md`.
 - Setting up a project and a first herd with `loopherd init`:
   `references/setup.md`.
@@ -351,7 +353,7 @@ What differs from the shepherd:
 - **Switches.** Your prompt lists seven, each `on` or `off`; off means the
   human does it, so ask instead. Each comes from your herd file's `[lead]`,
   else `[lead_defaults]` in `$LOOPHERD_CONFIG_DIR/config.toml` (set by
-  `scripts/install`), else off; `loopherd herds` shows which:
+  `loopherd init` or `loopherd setup`), else off; `loopherd herds` shows which:
 
   | Switch | When on, you may |
   |---|---|

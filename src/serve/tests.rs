@@ -954,6 +954,7 @@ fn followed_through(follower: &mut Follower, head: u64) -> Vec<u64> {
             Followed::Event(event) => seqs.push(event.seq),
             Followed::CaughtUp(cursor) if cursor >= head => return seqs,
             Followed::CaughtUp(_) => {}
+            other => panic!("{other:?}"),
         }
     }
 }
@@ -1009,6 +1010,27 @@ fn a_follower_hands_back_a_cursor_the_log_refuses_without_retrying() {
         refused.unwrap_err(),
         LogError::CursorAhead { cursor: 7, head: 1 }
     );
+}
+
+#[test]
+fn a_follower_from_below_the_compaction_restarts_from_a_snapshot_and_follows_on() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    for n in 1..=4 {
+        log.append("alpha", &format!("w-{n}"), json!(n)).unwrap();
+    }
+    log.compact("alpha", 3).unwrap();
+    let mut follower = client(&running, TOKEN).follow("alpha", 1);
+
+    let restarted = follower.next().unwrap();
+    log.append("alpha", "w-5", json!(5)).unwrap();
+
+    let snapshot = Snapshot {
+        cursor: 4,
+        state: json!([1, 2, 3, 4]),
+    };
+    assert_eq!(restarted, Followed::Restarted(snapshot));
+    assert_eq!(followed_through(&mut follower, 5), [5]);
 }
 
 /// A log whose appends and compactions in [`SteppedLog::at_once`] reach the
@@ -1096,6 +1118,31 @@ fn an_open_follow_overtaken_by_compaction_is_closed_with_cursor_compacted() {
         panic!("the socket stayed open");
     };
     assert_eq!(close.map(|frame| u16::from(frame.code)), Some(4410));
+}
+
+#[test]
+fn a_follower_overtaken_by_compaction_restarts_from_a_snapshot_and_follows_on() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = stepped_log(dir.path());
+    log.append("alpha", "w-1", json!(1)).unwrap();
+    log.append("alpha", "w-2", json!(2)).unwrap();
+    let mut follower = client(&running, TOKEN).follow("alpha", 0);
+    assert_eq!(followed_through(&mut follower, 2), [1, 2]);
+
+    log.at_once(|log| {
+        log.append("alpha", "w-3", json!(3)).unwrap();
+        log.append("alpha", "w-4", json!(4)).unwrap();
+        log.compact("alpha", 3).unwrap();
+    });
+    let restarted = follower.next().unwrap();
+    log.append("alpha", "w-5", json!(5)).unwrap();
+
+    let snapshot = Snapshot {
+        cursor: 4,
+        state: json!([1, 2, 3, 4]),
+    };
+    assert_eq!(restarted, Followed::Restarted(snapshot));
+    assert_eq!(followed_through(&mut follower, 5), [5]);
 }
 
 #[test]

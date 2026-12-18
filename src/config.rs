@@ -225,14 +225,22 @@ pub fn view_layout(config: &Path) -> (Layout, Option<String>) {
 /// Refuses, changing nothing, when the result would be an invalid config.
 pub fn set_lead_defaults(config: &Path, on: &str) -> Result<()> {
     let on = switch_list(on)?;
+    set_lead_switches(
+        config,
+        &SwitchValues::NAMES.map(|name| (name, on.contains(&name))),
+    )
+}
+
+/// Sets each named switch in `[lead_defaults]`, leaving the others as they are.
+pub fn set_lead_switches(config: &Path, switches: &[(&str, bool)]) -> Result<()> {
     edit(config, |doc| {
         let table = doc
             .entry("lead_defaults")
             .or_insert_with(|| Item::Table(Table::new()))
             .as_table_like_mut()
             .context("lead_defaults is not a table")?;
-        for name in SwitchValues::NAMES {
-            replace_value(table, name, Value::from(on.contains(&name)));
+        for &(name, on) in switches {
+            replace_value(table, name, Value::from(on));
         }
         Ok(())
     })

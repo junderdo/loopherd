@@ -26,6 +26,7 @@ mod herdr_keys;
 mod init;
 mod install_allows;
 mod install_hook;
+mod install_summary;
 mod joined;
 mod keeper;
 mod land;
@@ -66,6 +67,7 @@ mod shepherd_resume;
 mod skill;
 mod spawn;
 mod stall;
+mod start;
 mod stats;
 mod status;
 mod stop_hook;
@@ -159,6 +161,12 @@ enum Command {
     /// to confirm, then offers the herd's pending `herd upgrade` changes.
     /// Without a terminal, flags change their settings and nothing is upgraded.
     Init(InitArgs),
+    /// Walk a first run, one step per run: runs doctor's checks, printing each
+    /// failure with its fix and exiting 1, else offers the first step not done
+    /// for the repo around the current directory (init, Claude's trust, a fix
+    /// to its herd file, the shepherd, its lead, a ready task, feed). On a
+    /// terminal it asks before running a step; without one it only prints it.
+    Start,
     /// List herd files with a usage line per template; exits 1 if any is invalid.
     Herds {
         /// Check for the prompt hook in this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
@@ -322,12 +330,15 @@ enum Command {
     /// `retired` (`loopherd retire`, with or without `--close`), or `-` for a
     /// run retired before outcomes were recorded. A summary per herd counts
     /// each outcome and gives medians and maxima over `merged` runs only,
-    /// repeated per template within the herd; open members are listed apart,
-    /// and a lead overhead line gives the lead's tokens within `--since` and
+    /// repeated per template within the herd; open members are listed apart.
+    /// A run from an attended template is marked `(attended)` in its row and
+    /// its template's line, and left out of the herd's summary. A lead overhead line gives the lead's tokens within `--since` and
     /// `--until`; the lead gets no row. `gates`, `re-gates`, `gate time` and
     /// `lead wait` (the first unanswered `done` to the lead's next gate, PR
     /// review or merge)
-    /// come from the gate runs the lead's broker records. To judge a template or prompt change,
+    /// come from the gate runs the lead's broker records. A `fold = true`
+    /// template's member gets one row across its released lives: `lives`
+    /// counts them and `waited` sums the gaps between them; `-` otherwise. To judge a template or prompt change,
     /// run it over the window before and the window after. Read-only, and
     /// marks no report read.
     Stats {
@@ -609,7 +620,7 @@ enum Command {
     /// Print one of loopherd's user docs, the references `install-hook` writes
     /// beside the skill. Without a topic, list the topics.
     Docs {
-        /// tour, setup, install, glossary, herd-file, runbook or authority.
+        /// getting-started, tour, setup, install, glossary, herd-file, runbook or authority.
         topic: Option<String>,
     },
     /// Serve herd logs over TLS to paired devices (docs/protocol.md).
@@ -677,6 +688,10 @@ enum Command {
     /// Print the oldest herdr loopherd supports, for the installer's herdr offers.
     #[command(hide = true)]
     MinHerdr,
+    /// Print the installers' end-of-install summary: each choice and the
+    /// command that changes it.
+    #[command(hide = true)]
+    InstallSummary(InstallSummaryArgs),
     /// Block until a member needs the shepherd, print what happened, and exit:
     /// an unread report (marked read), a stop from the Stop hook that leaves a
     /// member paused, finished or failed, or one going blocked or gone in
@@ -820,8 +835,8 @@ enum HerdAction {
 }
 
 /// A struct rather than inline fields: clap builds an inline variant's args in
-/// `Command`'s own augment_subcommands, whose debug frame nears Windows's 1 MB
-/// main-thread stack.
+/// `Command`'s own augment_subcommands, whose debug frame outgrew Windows's
+/// default 1 MB main-thread stack (build.rs raises it to 8 MB).
 #[derive(Args)]
 struct InstallAllowsArgs {
     /// Take out only the recorded rules still in the settings.
@@ -839,10 +854,28 @@ struct InstallAllowsArgs {
 }
 
 #[derive(Args)]
+struct InstallSummaryArgs {
+    /// The installed loopherd.
+    #[arg(long)]
+    binary: PathBuf,
+    /// The release tag a release installer installed.
+    #[arg(long)]
+    release: Option<String>,
+    /// The file the extras' offers wrote their outcomes to.
+    #[arg(long)]
+    extras: Option<PathBuf>,
+    #[arg(long)]
+    settings: Option<PathBuf>,
+}
+
+#[derive(Args)]
 struct SetupArgs {
     /// Ask every group again, current values as defaults.
     #[arg(long, conflicts_with_all = ["lead_defaults", "context", "revive_on_startup"])]
     again: bool,
+    /// Ask nothing about the lead defaults: the installers' run.
+    #[arg(long, hide = true, conflicts_with_all = ["again", "lead_defaults"])]
+    skip_lead_defaults: bool,
     /// Turn these lead switches on and the rest off: a comma list such as
     /// `merge,install`, or `none`. Alone, ask about them again.
     #[arg(long, value_name = "SWITCHES", num_args = 0..=1)]
@@ -1030,7 +1063,7 @@ fn main() -> ExitCode {
         Cli::command()
             .error(
                 ErrorKind::MissingSubcommand,
-                "a subcommand or --skill is required",
+                "a subcommand or --skill is required; new here? run `loopherd start`",
             )
             .exit();
     };
@@ -1061,6 +1094,7 @@ fn main() -> ExitCode {
         Command::Spawn(args) => ("spawn", state().and_then(|mut a| run_spawn(&mut a, args))),
         Command::Add(args) => ("add", state().and_then(|mut a| run_add(&mut a, args))),
         Command::Init(args) => ("init", run_init(args, state())),
+        Command::Start => ("start", run_start(state())),
         Command::MergeGuard { herd } => ("merge-guard", run_merge_guard(&herd, state())),
         Command::Herds { settings } => ("herds", state().and_then(|a| run_herds(&a, settings))),
         Command::Herd { action } => ("herd", run_herd(action, state())),
@@ -1253,6 +1287,7 @@ fn main() -> ExitCode {
             println!("{}", doctor::MIN_HERDR);
             ("min-herdr", Ok(0))
         }
+        Command::InstallSummary(args) => ("install-summary", run_install_summary(args)),
     };
     finish(command, result)
 }
@@ -1559,6 +1594,7 @@ fn refused_to_leads(command: &Command) -> Option<(&'static str, &'static str)> {
             action: HerdAction::Remove { .. },
         } => ("herd remove", HERD_FILE),
         Command::Init(_) => ("init", HERD_FILE),
+        Command::Start => ("start", "a first run's setup is the human's"),
         Command::LeadDefaults { set: Some(_) } => ("lead-defaults", CONFIG),
         Command::Config {
             action: ConfigAction::Set { .. } | ConfigAction::Unset { .. },
@@ -1750,6 +1786,31 @@ fn run_config(action: ConfigAction) -> Result<i32> {
     Ok(0)
 }
 
+fn run_install_summary(args: InstallSummaryArgs) -> Result<i32> {
+    let hooks_file = match &args.settings {
+        Some(settings) => settings.clone(),
+        None => install_hook::default_settings()?,
+    };
+    // A missing file means no offers ran, as from an installer without bash.
+    let extras = match &args.extras {
+        Some(file) => std::fs::read_to_string(file).unwrap_or_default(),
+        None => String::new(),
+    };
+    let install = install_summary::Install {
+        binary: &args.binary,
+        settings: args.settings.as_deref(),
+        hooks_file: &hooks_file,
+        hooks: install_hook::installed(&hooks_file)?,
+        release: args.release.as_deref(),
+        extras: &extras,
+        allows: install_allows::present(&hooks_file),
+    };
+    install_summary::lines(&install, &config_path()?)
+        .iter()
+        .for_each(|line| println!("{line}"));
+    Ok(0)
+}
+
 fn run_setup(args: SetupArgs) -> Result<i32> {
     let config = config_path()?;
     let mut terminal =
@@ -1758,6 +1819,7 @@ fn run_setup(args: SetupArgs) -> Result<i32> {
         setup::Request {
             config: &config,
             again: args.again,
+            skip_lead_defaults: args.skip_lead_defaults,
             lead_defaults: args.lead_defaults,
             context: args.context,
             revive_on_startup: args.revive_on_startup,
@@ -2165,7 +2227,7 @@ fn workspace_cwd() -> Result<PathBuf> {
     }
 }
 
-fn run_view_beside_shepherd(authority: &dyn Authority) -> Result<i32> {
+fn run_view_beside_shepherd(authority: &EmbeddedAuthority) -> Result<i32> {
     let current = std::env::var("HERDR_PANE_ID")
         .ok()
         .filter(|p| !p.is_empty());
@@ -2177,6 +2239,7 @@ fn run_view_beside_shepherd(authority: &dyn Authority) -> Result<i32> {
         authority.shepherd(),
         current.as_deref(),
         layout,
+        &[],
     )? {
         view_pane::Opened::BesideShepherd { pane, how } => {
             println!("{} beside the shepherd's pane {pane}", view_outcome(&how))
@@ -2505,6 +2568,11 @@ fn arm_shepherd_at_stop(
     )?;
     match outcome {
         shepherd_restart::AtStop::Nothing => {}
+        shepherd_restart::AtStop::NoHandoff(since) => label_shepherd(
+            authority,
+            place,
+            &format!("shepherd: no handoff since {since}"),
+        ),
         shepherd_restart::AtStop::Off => label_shepherd(
             authority,
             place,
@@ -3669,28 +3737,7 @@ fn run_doctor(
         })
     });
     let checks = doctor_install(settings, skills_dir).and_then(|install| {
-        let mut checks = doctor::checks(
-            &install,
-            &setup,
-            herd.as_deref(),
-            &CliHerdr,
-            &process::ProcFs,
-            &doctor::CliLogins,
-        )?;
-        if let Ok(setup) = &setup {
-            let rules = github::GhCli::default();
-            checks.extend(doctor::ruleset_checks(
-                &setup.paths,
-                herd.as_deref(),
-                &rules,
-            ));
-            checks.extend(doctor::token_checks(&setup.paths, herd.as_deref(), &rules));
-            checks.extend(doctor::lfs_lock_checks(
-                &setup.paths,
-                herd.as_deref(),
-                &lfs_lock::GitLfs,
-            ));
-        }
+        let mut checks = doctor_checks(&install, &setup, herd.as_deref())?;
         if trackers {
             let paths = &setup.as_ref().map_err(|e| anyhow!("{e:#}"))?.paths;
             let only = herd.as_deref();
@@ -3713,6 +3760,33 @@ fn run_doctor(
         false => print!("{}", doctor::text(&checks, verbose)),
     }
     Ok(doctor::exit_code(&checks))
+}
+
+/// Every doctor check but `--trackers`' and the joined authority's.
+fn doctor_checks(
+    install: &doctor::Install,
+    setup: &Result<doctor::Setup>,
+    herd: Option<&str>,
+) -> Result<Vec<doctor::Check>> {
+    let mut checks = doctor::checks(
+        install,
+        setup,
+        herd,
+        &CliHerdr,
+        &process::ProcFs,
+        &doctor::CliLogins,
+    )?;
+    if let Ok(setup) = setup {
+        let rules = github::GhCli::default();
+        checks.extend(doctor::ruleset_checks(&setup.paths, herd, &rules));
+        checks.extend(doctor::token_checks(&setup.paths, herd, &rules));
+        checks.extend(doctor::lfs_lock_checks(
+            &setup.paths,
+            herd,
+            &lfs_lock::GitLfs,
+        ));
+    }
+    Ok(checks)
 }
 
 /// Whether the authority this machine joined answers it, with its paired certificate and token.
@@ -4368,7 +4442,7 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
     };
     let repo = match &args.repo {
         Some(repo) => {
-            dunce::canonicalize(repo).with_context(|| format!("repo: {}", repo.display()))?
+            worktree::canonical(repo).with_context(|| format!("repo: {}", repo.display()))?
         }
         None => repo_root(&std::env::current_dir().context("repo: current directory")?)
             .context("repo")?,
@@ -4464,8 +4538,106 @@ fn own_process() -> Result<Process> {
     Ok(Process { pid, start })
 }
 
+fn run_start(authority: Result<EmbeddedAuthority>) -> Result<i32> {
+    let setup = paths_of(&authority).and_then(|paths| {
+        Ok(doctor::Setup {
+            paths,
+            authority: authority?,
+        })
+    });
+    let install = doctor_install(None, None)?;
+    let mut checks = doctor_checks(&install, &setup, None)?;
+    // Doctor only warns without config and state; start can't go on without them.
+    if setup.is_err() {
+        for check in &mut checks {
+            if check.name == "config and state" {
+                check.status = doctor::Status::Failure;
+            }
+        }
+    }
+    if let Some(code) = start::failures(&checks, &mut std::io::stdout())? {
+        return Ok(code);
+    }
+    let setup = setup?;
+    let dir = std::env::current_dir().context("current directory")?;
+    let repo = worktree::checkout_root(&dir).with_context(|| {
+        format!(
+            "run `loopherd start` inside your repo's checkout, not {}",
+            dir.display()
+        )
+    })?;
+    let (state, config) = (
+        setup.authority.local_paths().state.to_path_buf(),
+        config_path()?,
+    );
+    let tab = match std::env::var("HERDR_WORKSPACE_ID") {
+        Ok(workspace) if !workspace.is_empty() => Some(start::TabAt {
+            workspace,
+            env: vec![
+                ("XDG_STATE_HOME".into(), env_path(state.parent())?),
+                ("LOOPHERD_CONFIG_DIR".into(), env_path(config.parent())?),
+            ],
+        }),
+        _ => None,
+    };
+    let ground = start::Ground {
+        paths: &setup.paths,
+        repo: &repo,
+        herdr: &CliHerdr,
+        procs: &process::ProcFs,
+        shepherd: setup.authority.shepherd(),
+        ledger: setup.authority.ledger(),
+        tab,
+        layout: config::view_layout(&config).0,
+    };
+    let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let mut yes = |question: &str| -> Result<bool> {
+        loop {
+            eprint!("{question} [Y/n] ");
+            let mut answer = String::new();
+            if std::io::stdin().read_line(&mut answer)? == 0 {
+                eprintln!();
+                return Ok(false);
+            }
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "" | "y" | "yes" => return Ok(true),
+                "n" | "no" => return Ok(false),
+                _ => eprintln!("answer y or n"),
+            }
+        }
+    };
+    let ask: start::Ask = match terminal {
+        true => Some(&mut yes),
+        false => None,
+    };
+    start::run(&ground, &checks, ask, &CliAct, &mut std::io::stdout())
+}
+
+/// Runs a step `start` offers as this binary's own subcommand.
+struct CliAct;
+
+impl start::Act for CliAct {
+    fn loopherd(&self, args: &[&str]) -> Result<i32> {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(args)
+            .status()
+            .with_context(|| format!("run loopherd {}", args.join(" ")))?;
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
 fn run_init(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let diff = args.diff;
+    if !diff {
+        match doctor_install(None, None) {
+            Ok(install) => {
+                for warning in start::warnings(&doctor::install_checks(&install, &CliHerdr)) {
+                    eprintln!("loopherd init: {warning}");
+                }
+            }
+            Err(e) => eprintln!("loopherd init: warning: setup not checked: {e:#}"),
+        }
+    }
     match init_or_diff(args, authority) {
         // diff(1)'s codes, so trouble can't read as drift.
         Err(e) if diff => {
@@ -4571,19 +4743,38 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn the_host_only_commands_d277_lists_are_the_ones_taking_an_embedded_authority() {
+    /// The `run_*` commands whose signature, up to its body, passes `keep`.
+    fn commands_whose_signature(keep: impl Fn(&str) -> bool) -> BTreeSet<String> {
         let (code, _) = include_str!("main.rs").split_once("mod tests {").unwrap();
-        let taking_embedded = run_names(code, "fn run_", |rest| {
+        run_names(code, "fn run_", |rest| {
             rest.split_once('{')
-                .is_some_and(|(signature, _)| signature.contains("EmbeddedAuthority"))
-        });
+                .is_some_and(|(signature, _)| keep(signature))
+        })
+    }
+
+    /// D277's host-only section, split into its intro and its bullets.
+    fn d277_host_only() -> (&'static str, &'static str) {
         let decision = include_str!("../docs/decisions/D277.md");
         let (_, section) = decision.split_once("## Host-only commands").unwrap();
         let section = section.split("\n## ").next().unwrap();
-        let (_, section) = section.split_once("\n- ").unwrap();
-        let listed = run_names(section, "`run_", |_| true);
+        section.split_once("\n- ").unwrap()
+    }
+
+    #[test]
+    fn the_host_only_commands_d277_lists_are_the_ones_taking_an_embedded_authority() {
+        let taking_embedded = commands_whose_signature(|s| s.contains("EmbeddedAuthority"));
+        let listed = run_names(d277_host_only().1, "`run_", |_| true);
         assert_eq!(listed, taking_embedded);
+    }
+
+    #[test]
+    fn the_commands_d277_names_as_taking_an_authority_are_the_ones_whose_signature_does() {
+        let taking_authority = commands_whose_signature(|s| {
+            s.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|word| word == "Authority")
+        });
+        let named = run_names(d277_host_only().0, "`run_", |_| true);
+        assert_eq!(named, taking_authority);
     }
 
     #[test]

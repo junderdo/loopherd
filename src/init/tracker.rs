@@ -115,6 +115,22 @@ pub fn resolve(repo: &Path, choice: Option<Choice>) -> Result<Tracker> {
     })
 }
 
+/// How to make a task ready in the tracker the repo's tracker doc names.
+pub fn making_ready(repo: &Path) -> Result<String> {
+    let label = read_labels(repo)?.ready_for_agent;
+    let kind = read(&repo.join(TRACKER_DOC))?.map_or(Kind::Other, |doc| kind_named(&doc));
+    Ok(match kind {
+        Kind::GitHub => format!("add the `{label}` label to an open GitHub issue"),
+        Kind::Local => format!(
+            "write an issue file under .scratch/<feature>/issues/ whose `Status:` line says \
+             `{label}`"
+        ),
+        Kind::Other => format!(
+            "make a task ready as {TRACKER_DOC} says, so the herd's `[queue] source` prints it"
+        ),
+    })
+}
+
 /// Today's built-in for each tracker doc the repo has, for `--diff`: the
 /// tracker doc when its title names a built-in tracker, and the labels doc.
 pub fn built_in(repo: &Path, sections: &str) -> Result<Vec<Doc>> {

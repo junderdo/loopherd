@@ -108,6 +108,8 @@ then `loopherd report --kind question "<the exact question>"`.
 # args = ["--model", "sonnet"]   # after the herd's args
 # attended = true                # the human sits in the member's pane; only `add` starts one
 # slot = false                   # its members hold no `max` slot
+# fold = true                    # `stats` folds a member's released lives,
+#                                # such as batch grill rounds, into one run
 # A command printing a task's card, run in `repo` before feed starts its
 # member. A `locks: <path>[, <glob>…]` line in what it prints names the Git
 # LFS locks to take first, all or none, among the paths .gitattributes marks

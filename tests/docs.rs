@@ -4,7 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-const TOPICS: [&str; 16] = [
+const TOPICS: [&str; 17] = [
+    "getting-started",
     "tour",
     "setup",
     "install",
@@ -188,5 +189,34 @@ fn the_authority_doc_names_every_authority_command_and_flag() {
                 "the authority doc misses {command}'s {flag}"
             );
         }
+    }
+}
+
+#[test]
+fn the_getting_started_page_covers_install_start_the_terms_and_the_three_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let page = stdout(&loopherd(home.path(), &["docs", "getting-started"]));
+    assert!(page.lines().count() <= 80, "{} lines", page.lines().count());
+    for needed in [
+        "curl -fsSL https://junderdo.dev/loopherd/install.sh | sh",
+        "scripts/install",
+        "(install.md)",
+        "loopherd doctor",
+        "loopherd init",
+        "`claude`",
+        "loopherd lead",
+        "loopherd feed",
+        "**Herd**",
+        "**Member** (worker)",
+        "**Shepherd**",
+        "**Lead**",
+        "loopherd view",
+        "loopherd start",
+        "loopherd docs tour",
+    ] {
+        assert!(
+            page.contains(needed),
+            "the getting-started page misses {needed:?}"
+        );
     }
 }

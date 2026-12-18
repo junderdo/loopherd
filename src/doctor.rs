@@ -162,6 +162,15 @@ pub fn checks(
     Ok(checks)
 }
 
+/// The install and herdr checks alone, which `init` runs before it asks anything.
+pub fn install_checks(install: &Install, herdr: &dyn Herdr) -> Vec<Check> {
+    let mut checks = hook_checks(install);
+    checks.extend(skill_check(install));
+    checks.push(running_binary(install));
+    checks.extend(herdr_checks(herdr, install).0);
+    checks
+}
+
 /// Only ever warns, and says nothing when the lookup fails, so an offline
 /// doctor stays clean. Skipped on native Windows, where `update` can't run.
 fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {
@@ -816,9 +825,26 @@ fn config_checks(paths: &Paths, install: &Install) -> Vec<Check> {
     let shepherd = file.shepherd.as_ref().and_then(|s| s.context_limit);
     let limits_unset =
         file.context_window.is_none() && file.default_context_limit.is_none() && shepherd.is_none();
-    checks.push(unset("lead defaults", file.lead_defaults.is_none()));
+    // Lead defaults mean nothing until a herd has a lead, so a fresh install doesn't warn.
+    if file.lead_defaults.is_some() || some_herd_has_a_lead(paths) {
+        checks.push(unset("lead defaults", file.lead_defaults.is_none()));
+    }
     checks.push(unset("context limits", limits_unset));
     checks
+}
+
+/// Whether any herd file, valid or not, has a `[lead]` table.
+fn some_herd_has_a_lead(paths: &Paths) -> bool {
+    paths.definitions.names().is_ok_and(|herds| {
+        herds.iter().any(|herd| {
+            paths
+                .definitions
+                .read(herd)
+                .ok()
+                .and_then(|text| text.parse::<toml::Table>().ok())
+                .is_some_and(|table| table.contains_key("lead"))
+        })
+    })
 }
 
 /// With `[shepherd] self_restart` on, set or by default: a prompt can't cancel
@@ -4163,12 +4189,36 @@ mod tests {
             run(&m, &herdr()),
             (
                 format!(
-                    "warning lead defaults: unset in {config}; fix: loopherd setup\n\
-                     warning context limits: unset in {config}; fix: loopherd setup\n\
-                     doctor: 19 ok, 2 warnings, 0 failures\n"
+                    "warning context limits: unset in {config}; fix: loopherd setup\n\
+                     doctor: 19 ok, 1 warnings, 0 failures\n"
                 ),
                 0
             )
+        );
+    }
+
+    #[test]
+    fn unset_lead_defaults_warn_only_while_some_herd_file_has_a_lead() {
+        let m = machine(&ALL);
+        std::fs::write(m.config(), "context_window = 200000\n").unwrap();
+        let lead_defaults_lines = |m: &Machine| {
+            let (out, _) = run(m, &herdr());
+            out.lines()
+                .filter(|l| l.contains("lead defaults"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        m.herd_file("unled", "repo = \"/r\"\n");
+        assert_eq!(lead_defaults_lines(&m), Vec::<String>::new());
+
+        m.herd_file("led", "repo = \"/r\"\n[lead]\nprompt = \"go\"\n");
+
+        assert_eq!(
+            lead_defaults_lines(&m),
+            vec![format!(
+                "warning lead defaults: unset in {}; fix: loopherd setup",
+                m.config().display()
+            )]
         );
     }
 

@@ -10,6 +10,10 @@
 # printing the text of LOOPHERD_EXTRAS_NO_TERMINAL when it's set. Agents, skills and allows
 # also take update, which refreshes only what is already installed.
 # LOOPHERD_EXTRAS_RELEASE, set by install.sh, names the release tag whose herdr plugin to install.
+# LOOPHERD_EXTRAS_PLUGIN_MARK, set by install.ps1, names a file the offers
+# create when loopherd's herdr plugin is installed once they end.
+# LOOPHERD_EXTRAS_SUMMARY names a file each offer appends
+# <extra>=yes|no|skipped|partly|failed to, for loopherd install-summary.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -29,6 +33,13 @@ run_read_only() {
   fi
   ! command -v setsid >/dev/null || run=(setsid "${run[@]}")
   "${run[@]}" </dev/null 2>/dev/null
+}
+
+# Usage: record_extra <agents|skills|herdr-plugin|herdr-keys|allows> <yes|no|skipped|partly|failed>
+# Never fails: the summary is only informational.
+record_extra() {
+  [[ -z "${LOOPHERD_EXTRAS_SUMMARY:-}" ]] ||
+    printf '%s=%s\n' "$1" "$2" 2>/dev/null >>"$LOOPHERD_EXTRAS_SUMMARY" || :
 }
 
 play_splash() {
@@ -62,7 +73,15 @@ run_offers() {
       claude_dir="$PWD/${claude_dir#./}"
     fi
   fi
-  local status=0
+  local status=0 name want
+  # An offer that neither installs nor is declined, say for want of a terminal, was skipped.
+  for name in agents skills herdr-plugin herdr-keys allows; do
+    case $name in
+      agents) want=$agents ;; skills) want=$skills ;; herdr-plugin) want=$herdr_plugin ;;
+      herdr-keys) want=$herdr_keys ;; allows) want=$allows ;;
+    esac
+    case $want in no) record_extra "$name" no ;; ask | yes) record_extra "$name" skipped ;; esac
+  done
   case "$agents" in yes) agents=--with-agents ;; no) agents=--no-extras ;; update) agents=--update ;; esac
   offer_agents "$agents" "$root/agents" "$claude_dir/agents" "${XDG_STATE_HOME:-$HOME/.local/state}/loopherd/agents.sha256"
   local check_herdr=
@@ -88,6 +107,8 @@ run_offers() {
     return "$status"
   fi
   offer_herdr_plugin "$herdr_plugin" "$root/$herdr_plugin_dir/herdr-plugin.toml" "$settings"
+  [[ -z "${herdr_plugin_installed:-}" || -z "${LOOPHERD_EXTRAS_PLUGIN_MARK:-}" ]] ||
+    : >"$LOOPHERD_EXTRAS_PLUGIN_MARK"
   offer_herdr_keys "$herdr_keys" "$loopherd" "$settings"
   offer_allows "$allows" "$loopherd" "$settings" || status=1
   return "$status"
@@ -109,10 +130,11 @@ offer_allows() {
       target=${settings:-"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"}
       echo "Project commands such as scripts/trello are yours to allow; this adds loopherd's own only."
       read -r -p "Let Claude run loopherd's routine commands${commands:+ ($commands)} without asking, by adding allow rules to $target? [y/N] " answer || answer=
-      [[ "$answer" == [yY]* ]] || { echo "skipped the allow rules for loopherd's commands"; return 0; }
+      [[ "$answer" == [yY]* ]] || { echo "skipped the allow rules for loopherd's commands"; record_extra allows no; return 0; }
       ;;
   esac
-  "${run[@]}"
+  "${run[@]}" || { record_extra allows failed; return 1; }
+  record_extra allows yes
 }
 
 # Usage: herdr_below_minimum <installed loopherd>

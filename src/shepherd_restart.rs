@@ -35,6 +35,8 @@ pub const POLL: Duration = Duration::from_secs(2);
 const GAP: Duration = Duration::from_secs(30);
 /// How long arming waits for a cancelled waiter to let go of its claim.
 const CLAIM_WAIT: Duration = Duration::from_secs(5);
+/// How long after its handoff line a shepherd's stop without a handoff is reported.
+const NO_HANDOFF_AFTER: Duration = Duration::from_secs(30 * 60);
 
 const MANUAL: &str = "your handoff stays for the human's `/clear` and `go`";
 
@@ -61,12 +63,14 @@ pub enum Arm {
 
 /// What a shepherd's stop at its recorded place does with its self-restart.
 pub enum AtStop {
-    /// Nothing to arm: the record is used, its handoff isn't written, or it already holds an attempt.
+    /// Nothing to do: the record is used, holds an attempt, or has no handoff and no notice due.
     Nothing,
     Off,
     /// The reason, for the pane's label; a notification has gone for the refusals that need one.
     Refused(String),
     Armed(Armed),
+    /// No handoff followed the handoff line recorded at this time, and the human was notified.
+    NoHandoff(String),
 }
 
 enum Arming {
@@ -112,16 +116,29 @@ pub fn arm_at_stop(
     clock: &mut dyn Clock,
     notify: &mut dyn FnMut(&str),
 ) -> Result<AtStop> {
-    let unarmed = shepherd.update(place, |r| {
-        !r.used && r.handoff_written && r.restart.self_restart.is_none()
+    let now = clock.now();
+    let found = shepherd.update(place, |r| {
+        if r.used || r.restart.self_restart.is_some() {
+            None
+        } else if r.handoff_written {
+            Some(Found::Unarmed)
+        } else {
+            no_handoff_notice(r, now).map(Found::NoHandoffSince)
+        }
     })?;
-    if unarmed != Some(true) {
-        return Ok(AtStop::Nothing);
+    match found.flatten() {
+        Some(Found::Unarmed) => {}
+        Some(Found::NoHandoffSince(since)) => {
+            notify(&format!(
+                "handoff asked at {since}, none written; resume by hand"
+            ));
+            return Ok(AtStop::NoHandoff(since));
+        }
+        None => return Ok(AtStop::Nothing),
     }
     if !switches.enabled {
         return Ok(AtStop::Off);
     }
-    let now = clock.now();
     if !switches.prompt_hook {
         notify(&format!("self-restart refused: {NO_PROMPT_HOOK}"));
         record_unstarted(shepherd, place, now, NO_PROMPT_HOOK)?;
@@ -138,6 +155,21 @@ pub fn arm_at_stop(
             }
         },
     )
+}
+
+enum Found {
+    Unarmed,
+    NoHandoffSince(String),
+}
+
+/// Marks the record's no-handoff notice sent, once it's due, returning the handoff line's time.
+fn no_handoff_notice(r: &mut Recorded, now: SystemTime) -> Option<String> {
+    let asked = r.at?;
+    if r.restart.no_handoff_notice.is_some() || now < asked + NO_HANDOFF_AFTER {
+        return None;
+    }
+    r.restart.no_handoff_notice = Some(time(now));
+    Some(humantime::format_rfc3339_seconds(asked).to_string())
 }
 
 /// Records an attempt that never started, as given up, so no later stop arms this record.
@@ -962,6 +994,103 @@ mod tests {
         assert!(matches!(w.arm_at_stop_with(on()), AtStop::Nothing));
         assert!(w.saved().get("self_restart").is_none());
         assert!(w.notified.borrow().is_empty());
+    }
+
+    const NO_HANDOFF: &str = "handoff asked at 2026-11-19T10:00:00Z, none written; resume by hand";
+
+    fn without_handoff() -> World {
+        let w = World::new();
+        fs::remove_file(w.path().join("handoffs/shepherd/handoff.md")).unwrap();
+        w
+    }
+
+    fn no_handoff_since(stop: AtStop) -> String {
+        let AtStop::NoHandoff(since) = stop else {
+            panic!("the stop didn't report the missing handoff");
+        };
+        since
+    }
+
+    #[test]
+    fn a_stop_30_minutes_after_the_handoff_line_with_no_handoff_notifies_once() {
+        let w = without_handoff();
+
+        let since = no_handoff_since(w.arm_at_stop_at("2026-11-19T10:30:00Z", on()));
+
+        assert_eq!(since, "2026-11-19T10:00:00Z");
+        assert_eq!(*w.notified.borrow(), [NO_HANDOFF]);
+        assert!(w.saved()["no_handoff_notice"].is_string(), "{}", w.saved());
+        assert!(w.saved().get("self_restart").is_none());
+        assert!(matches!(
+            w.arm_at_stop_at("2026-11-19T11:30:00Z", on()),
+            AtStop::Nothing
+        ));
+        assert_eq!(w.notified.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_stop_under_30_minutes_after_the_handoff_line_says_nothing() {
+        let w = without_handoff();
+
+        assert!(matches!(
+            w.arm_at_stop_at("2026-11-19T10:29:59Z", on()),
+            AtStop::Nothing
+        ));
+        assert!(w.notified.borrow().is_empty());
+        assert!(w.saved().get("no_handoff_notice").is_none());
+    }
+
+    #[test]
+    fn a_used_record_with_no_handoff_says_nothing() {
+        let w = without_handoff();
+        fs::write(w.path().join("shepherd.json"), {
+            let mut saved = w.saved();
+            saved["used"] = json!(true);
+            saved.to_string()
+        })
+        .unwrap();
+
+        assert!(matches!(
+            w.arm_at_stop_at("2026-11-19T10:30:00Z", on()),
+            AtStop::Nothing
+        ));
+        assert!(w.notified.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_new_handoff_line_gets_its_own_no_handoff_notice() {
+        let w = without_handoff();
+        no_handoff_since(w.arm_at_stop_at("2026-11-19T10:30:00Z", on()));
+        EmbeddedAuthority::at(w.path())
+            .shepherd()
+            .record(&place(), None, "s-next", at("2026-11-19T11:00:00Z"))
+            .unwrap();
+        assert!(w.saved().get("no_handoff_notice").is_none());
+
+        let since = no_handoff_since(w.arm_at_stop_at("2026-11-19T11:30:00Z", on()));
+
+        assert_eq!(since, "2026-11-19T11:00:00Z");
+        assert_eq!(w.notified.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_handoff_written_after_the_no_handoff_notice_still_arms() {
+        let w = without_handoff();
+        no_handoff_since(w.arm_at_stop_at("2026-11-19T10:30:00Z", on()));
+        let handoff = handoff::path(w.path(), context::SHEPHERD);
+        fs::write(&handoff, "## Next steps\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&handoff)
+            .unwrap()
+            .set_modified(at("2026-11-19T10:40:00Z"))
+            .unwrap();
+
+        let AtStop::Armed(armed) = w.arm_at_stop_at("2026-11-19T10:41:00Z", on()) else {
+            panic!("the late handoff didn't arm a restart");
+        };
+        w.claims.borrow_mut().push(armed.waiter);
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
     }
 
     #[test]

@@ -1,5 +1,13 @@
 # Setting up a repo
 
+**Run `loopherd start` in the repo.** It checks the install with doctor's
+checks, then finds the first step below not yet done and offers it: on a
+terminal it asks before running the step, and without one it prints it.
+Run it again after each step to get the next one, until it prints the three
+commands you'll use from then on (`loopherd view`, `loopherd start` and
+`loopherd docs tour`). It explains herd, member, shepherd and lead the
+first time a step brings each up, and changes nothing you didn't accept.
+
 The [README](../README.md#a-first-herd) has the short version. This page
 walks the same steps with the detail: what `init` writes, the trust dialog,
 the shepherd, the lead and its sandbox, and writing a herd file by hand.
@@ -108,7 +116,10 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
 
 `loopherd init` infers the repo, herd name, GitHub repo and account,
 default branch, and checks from `Cargo.toml` and `package.json`, and on a
-terminal asks for each with the inferred value as the default. For a local
+terminal asks for each with the inferred value as the default. After a
+yes to a lead, it asks each lead switch `config.toml`'s `[lead_defaults]`
+leaves unset (off means you do it) and writes the answers there with the
+herd; the installers leave them unset, and off a terminal init asks none. For a local
 tracker on a GitHub origin, the GitHub repo question defaults to none (no gh
 calls, no PR `merged` check); `--no-github` makes that choice off a
 terminal. It writes `<herd>.toml`, `<herd>-lead.md` and `<herd>-grill.md` in

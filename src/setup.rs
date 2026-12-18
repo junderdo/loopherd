@@ -16,6 +16,9 @@ use crate::herd::SwitchValues;
 pub struct Request<'a> {
     pub config: &'a Path,
     pub again: bool,
+    /// Ask nothing about the lead defaults and name no flag for them, as the
+    /// installers run setup: lead defaults are asked when `init` gives a herd a lead.
+    pub skip_lead_defaults: bool,
     pub lead_defaults: Option<Option<String>>,
     pub context: Option<Option<String>>,
     pub revive_on_startup: Option<Option<String>>,
@@ -27,7 +30,8 @@ pub struct Tty<'a> {
     pub output: &'a mut dyn Write,
 }
 
-const SWITCH_HELP: [(&str, &str); 7] = [
+/// Each lead switch and what turning it on lets a lead do.
+pub const SWITCH_HELP: [(&str, &str); 7] = [
     ("merge", "merge a PR its reviewer verified"),
     ("install", "run scripts/install and loopherd install-hook"),
     ("rebase", "have a member rebase and force-push"),
@@ -75,7 +79,7 @@ pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
         .lead_defaults
         .as_ref()
         .is_some_and(SwitchValues::sets_a_switch);
-    let ask_lead = wants(&req.lead_defaults, switches_unset);
+    let ask_lead = !req.skip_lead_defaults && wants(&req.lead_defaults, switches_unset);
     let ask_context = wants(&req.context, context_unset);
     let revive = file.herdr_plugin.as_ref().and_then(|p| p.revive_on_startup);
     let ask_revive = wants(&req.revive_on_startup, revive.is_none());
@@ -103,7 +107,8 @@ pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
 
     let Some(tty) = tty else {
         let mut flags = vec![];
-        if switches_unset && !matches!(req.lead_defaults, Some(Some(_))) {
+        if switches_unset && !req.skip_lead_defaults && !matches!(req.lead_defaults, Some(Some(_)))
+        {
             flags.push(LEAD_FLAG);
         }
         if context_unset && !matches!(req.context, Some(Some(_))) {

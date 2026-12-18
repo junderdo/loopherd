@@ -60,6 +60,10 @@ esac
 status=$(cat "$dir/jq-status.$$"); rm -f "$dir/jq-status.$$"; exit "$status"
 "#;
 
+const ALL_LEAD_DEFAULTS_OFF: &str = "[lead_defaults]\nmerge = false\ninstall = false\n\
+    rebase = false\nnew_cards = false\ndesign_escalation = false\nblocked_dialogs = false\n\
+    follow_ups_ready = false\n";
+
 struct Fixture {
     root: TempDir,
     dir: String,
@@ -100,8 +104,41 @@ impl Fixture {
         fixture.gh_json("labels.json", "[]");
         fixture.gh_json("issues.json", "[]");
         fs::create_dir_all(fixture.config()).unwrap();
+        // Every lead switch set, so a lead on a terminal asks none of them.
+        fs::write(fixture.config().join("config.toml"), ALL_LEAD_DEFAULTS_OFF).unwrap();
         fs::create_dir_all(fixture.state()).unwrap();
+        fixture.set_up_machine();
         fixture
+    }
+
+    /// A herdr that answers on a stub socket with loopherd's plugin, and
+    /// loopherd's hooks installed, so init's setup checks pass.
+    fn set_up_machine(&self) {
+        let plugins = serde_json::json!({
+            "id": "cli:plugin",
+            "result": {"type": "plugin_list", "plugins": [{
+                "plugin_id": "loopherd", "name": "loopherd", "enabled": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "plugin_root": "/src/loopherd/herdr-plugin", "source": {"kind": "github"},
+            }]},
+        });
+        fs::write(self.gh_dir().join("plugins.json"), plugins.to_string()).unwrap();
+        executable(
+            &self.gh_dir().join("herdr"),
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 'status server --json') echo '{{\"running\":true,\"version\":\"9.9.9\",\"socket\":\"/run/stub/herdr.sock\"}}' ;;\n\
+                 'plugin list --plugin loopherd --json') cat '{}' ;;\n\
+                 *) exit 64 ;;\nesac\n",
+                fakes::sh_path(&self.gh_dir().join("plugins.json"))
+            ),
+        );
+        fs::create_dir_all(self.home()).unwrap();
+        assert_ok(&self.loopherd(&["install-hook"]));
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.path().join("home")
     }
 
     fn repo(&self) -> PathBuf {
@@ -207,12 +244,18 @@ impl Fixture {
         if command.get_current_dir().is_none() {
             command.current_dir(self.repo());
         }
-        let path = fakes::path_before([self.gh_dir()]);
+        // A test that sets or removes HOME keeps its own.
+        if !command.get_envs().any(|(key, _)| key == HOME) {
+            command.env(HOME, self.home());
+        }
+        let built = Path::new(env!("CARGO_BIN_EXE_loopherd")).parent().unwrap();
+        let path = fakes::path_before([self.gh_dir().as_path(), built]);
         isolate_git_config(command)
             .env("PATH", path)
             .env("LOOPHERD_CONFIG_DIR", self.config())
             .env("XDG_STATE_HOME", self.state())
             .env("CLAUDE_CONFIG_DIR", self.config().join("claude"))
+            .env_remove("HERDR_SOCKET_PATH")
             .env_remove("HERDR_PANE_ID")
             .env_remove("LOOPHERD_BROKER_OF")
             .env_remove("HERDR_WORKSPACE_ID")
@@ -231,12 +274,16 @@ impl Fixture {
     }
 
     /// Everything under the config dir, so a refusal can be shown to change nothing.
+    /// Claude's own dir, where the fixture installed loopherd's hooks, is left out.
     fn config_listing(&self) -> Vec<(PathBuf, String)> {
         let mut out = vec![];
         let mut dirs = vec![self.config()];
         while let Some(dir) = dirs.pop() {
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
+                if path == self.config().join("claude") {
+                    continue;
+                }
                 match path.is_dir() {
                     true => dirs.push(path),
                     false => out.push((path.clone(), fs::read_to_string(&path).unwrap())),
@@ -3401,7 +3448,7 @@ fn on_a_terminal_the_limit_question_and_summary_show_config_tomls_default() {
     let fixture = Fixture::new(&["acme"]);
     fs::write(
         fixture.config().join("config.toml"),
-        "default_context_limit = 90000\n",
+        format!("default_context_limit = 90000\n{ALL_LEAD_DEFAULTS_OFF}"),
     )
     .unwrap();
 
@@ -3764,7 +3811,7 @@ fn on_a_terminal_a_configured_window_alone_leaves_the_default_limit() {
     let fixture = Fixture::new(&["acme"]);
     fs::write(
         fixture.config().join("config.toml"),
-        "context_window = 1000000\n",
+        format!("context_window = 1000000\n{ALL_LEAD_DEFAULTS_OFF}"),
     )
     .unwrap();
 
@@ -3784,7 +3831,7 @@ fn on_a_terminal_a_configured_limit_over_the_cap_names_the_cap() {
     let fixture = Fixture::new(&["acme"]);
     fs::write(
         fixture.config().join("config.toml"),
-        "default_context_limit = 900000\n",
+        format!("default_context_limit = 900000\n{ALL_LEAD_DEFAULTS_OFF}"),
     )
     .unwrap();
 
@@ -3807,7 +3854,7 @@ fn on_a_terminal_a_default_limit_over_a_configured_windows_cap_names_that_window
     let fixture = Fixture::new(&["acme"]);
     fs::write(
         fixture.config().join("config.toml"),
-        "context_window = 100000\n",
+        format!("context_window = 100000\n{ALL_LEAD_DEFAULTS_OFF}"),
     )
     .unwrap();
 
@@ -7116,10 +7163,12 @@ fn an_unknown_with_is_refused_before_anything_is_written() {
 
     assert!(!out.status.success());
     assert!(text(&out.stderr).contains("bogus"), "{}", text(&out.stderr));
-    assert!(
-        fixture.config_listing().is_empty(),
-        "{:?}",
-        fixture.config_listing()
+    assert_eq!(
+        fixture.config_listing(),
+        vec![(
+            fixture.config().join("config.toml"),
+            ALL_LEAD_DEFAULTS_OFF.to_string()
+        )]
     );
     assert!(!fixture.repo().join("docs").exists());
 }
@@ -9005,6 +9054,7 @@ fn the_github_grill_batch_template_takes_the_issues_settings_on_a_docs_branch() 
             "branch",
             "context_limit",
             "done",
+            "fold",
             "merged",
             "name",
             "params",
@@ -9023,6 +9073,7 @@ fn the_github_grill_batch_template_takes_the_issues_settings_on_a_docs_branch() 
         template["prompt_file"].as_str(),
         Some("widgets-grill-batch.md")
     );
+    assert_eq!(template["fold"].as_bool(), Some(true));
 }
 
 impl Fixture {
@@ -11158,4 +11209,204 @@ fn a_second_herd_waits_for_a_herd_written_before_herd_labels_to_take_the_rule() 
         text(&diff.stdout)
     );
     assert_ok(&fixture.init(&["--herd", "gizmos"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_a_yes_to_a_lead_asks_each_lead_default_and_writes_the_answers() {
+    let fixture = Fixture::new(&["acme"]);
+    fs::remove_file(fixture.config().join("config.toml")).unwrap();
+
+    // Tracker, GitHub repo, max and lead by default; then merge and rebase yes,
+    // the other switches off by default, and Enter for the rest.
+    let out = fixture.init_on_terminal(&[], "\n\n\n\ny\n\ny\n");
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("What a lead may do on its own wherever its herd file's [lead] doesn't say"),
+        "{shown}"
+    );
+    for question in [
+        "  merge: merge a PR its reviewer verified (off means you do it)? [y/N]: ",
+        "  follow_ups_ready: file a qualifying review follow-up ready to claim \
+         (off means you do it)? [y/N]: ",
+    ] {
+        assert!(shown.contains(question), "missing {question:?} in\n{shown}");
+    }
+    assert!(!shown.contains("How is it kept from merging?"), "{shown}");
+    assert!(
+        shown.contains(
+            "sets the lead defaults in config.toml: merge = true, \
+             install = false, rebase = true, new_cards = false"
+        ),
+        "{shown}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.config().join("config.toml")).unwrap(),
+        "[lead_defaults]\nmerge = true\ninstall = false\nrebase = true\nnew_cards = false\n\
+         design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
+    );
+    let herds = text(&fixture.loopherd(&["herds"]).stdout);
+    assert!(
+        herds.contains("merge on (herd file), install off (herd file), rebase on (herd file)"),
+        "{herds}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_a_lead_asks_only_the_lead_defaults_config_toml_leaves_unset() {
+    let fixture = Fixture::new(&["acme"]);
+    let config = fixture.config().join("config.toml");
+    fs::write(
+        &config,
+        "# mine\n[lead_defaults]\nmerge = false\nrebase = true\n",
+    )
+    .unwrap();
+
+    // Tracker, GitHub repo, max and lead by default; then install yes, the
+    // other unset switches off, and Enter for the rest.
+    let out = fixture.init_on_terminal(&[], "\n\n\n\ny\n\n\n\n\n");
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(!shown.contains("  merge: "), "{shown}");
+    assert!(!shown.contains("  rebase: "), "{shown}");
+    assert!(
+        shown.contains("  install: run scripts/install and loopherd install-hook (off means you do it)? [y/N]: "),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("The lead has merge off. How is it kept from merging?"),
+        "{shown}"
+    );
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "# mine\n[lead_defaults]\nmerge = false\nrebase = true\ninstall = true\nnew_cards = false\n\
+         design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_set_lead_defaults_or_a_no_to_a_lead_ask_none() {
+    let fixture = Fixture::new(&["acme"]);
+
+    let out = fixture.init_on_terminal(&[], "\n\n\n");
+    assert_ok(&out);
+    assert!(!text(&out.stdout).contains("off means you do it"));
+
+    let fixture = Fixture::new(&["acme"]);
+    fs::remove_file(fixture.config().join("config.toml")).unwrap();
+
+    let out = fixture.init_on_terminal(&[], "\n\n\nn\n");
+
+    assert_ok(&out);
+    assert!(!text(&out.stdout).contains("off means you do it"));
+    assert!(!fixture.config().join("config.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_declining_the_summary_leaves_the_lead_defaults_unset() {
+    let fixture = Fixture::new(&["acme"]);
+    fs::remove_file(fixture.config().join("config.toml")).unwrap();
+
+    let out = fixture.on_terminal(
+        &["--check", "cargo test"],
+        &format!("{}n\n", "\n".repeat(20)),
+    );
+
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(text(&out.stdout).contains("off means you do it"));
+    assert!(text(&out.stdout).contains("nothing written"));
+    assert!(!fixture.config().join("config.toml").exists());
+}
+
+#[test]
+fn off_a_terminal_a_lead_asks_no_lead_defaults_and_leaves_them_unset() {
+    let fixture = Fixture::new(&["acme"]);
+    fs::remove_file(fixture.config().join("config.toml")).unwrap();
+
+    let out = fixture.init(&[]);
+
+    assert_ok(&out);
+    assert!(!text(&out.stderr).contains("off means you do it"));
+    assert!(fixture.herds().join("widgets-lead.md").exists());
+    assert!(!fixture.config().join("config.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_a_rerun_adding_a_lead_asks_the_unset_lead_defaults_and_writes_them() {
+    let fixture = Fixture::new(&["acme"]);
+    let config = fixture.config().join("config.toml");
+    fs::write(&config, "[lead_defaults]\nrebase = false\n").unwrap();
+    assert_ok(&fixture.init(&["--no-lead"]));
+    fill_in_the_source(&fixture);
+    let typed = [
+        "",  // repo
+        "",  // checks
+        "",  // max
+        "y", // lead
+        "y", // merge
+        "", "", "", "", "",  // the other unset switches
+        "y", // apply
+    ];
+    // Enter for the rest, the template upgrades included.
+    let input = typed.join("\n") + &"\n".repeat(12);
+
+    let out = fixture.on_terminal(&[], &input);
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(!shown.contains("  rebase: "), "{shown}");
+    assert!(!shown.contains("How is it kept from merging?"), "{shown}");
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "[lead_defaults]\nrebase = false\nmerge = true\ninstall = false\nnew_cards = false\n\
+         design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
+    );
+    assert_eq!(herd_toml(&fixture)["lead"]["merge"].as_bool(), Some(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_a_merge_guard_with_merge_answered_on_is_refused() {
+    let fixture = Fixture::new(&["acme"]);
+    fs::remove_file(fixture.config().join("config.toml")).unwrap();
+
+    let out = fixture.init_on_terminal(&["--merge-guard", "hook"], "\n\n\n\ny\n");
+
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(
+        text(&out.stdout).contains(
+            "--merge-guard is for a lead with merge off, and [lead_defaults] turns merge on"
+        ),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(!fixture.config().join("config.toml").exists());
+    assert!(!fixture.herds().exists());
+}
+
+#[test]
+fn a_failed_setup_check_is_warned_of_naming_loopherd_start_and_init_goes_on() {
+    let fixture = Fixture::new(&["acme"]);
+    executable(
+        &fixture.gh_dir().join("herdr"),
+        "#!/bin/sh\necho '{\"running\":false,\"version\":null,\"socket\":\"/run/stub/herdr.sock\"}'\n",
+    );
+
+    let out = fixture.init(&[]);
+
+    assert_ok(&out);
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("loopherd init: warning: herdr: ")
+            && stderr.contains("(`loopherd start` walks you through setup)"),
+        "{stderr}"
+    );
+    assert!(fixture.herds().join("widgets.toml").exists());
 }

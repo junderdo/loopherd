@@ -92,6 +92,8 @@ branch = "{type}/LH-{card}-{slug}"
 done = "s=$(scripts/trello show LH-{card} | head -4); echo \"$s\" | grep -qx 'list: Done' || (echo \"$s\" | grep -qx 'list: Backlog' && echo \"$s\" | grep -q '^labels: .*need-human')"
 merged = "GH_TOKEN=$(gh auth token --user <gh-user>) gh pr list --head {branch} --state merged --json number --jq length | grep -qx 1"
 prompt_file = "docs/agents/grill-batch-prompt.md"
+# Each round is a released life; `stats` shows them as one run (D273).
+fold = true
 
 # The groomer (D116): started on `running low` by the lead (or the shepherd
 # for an unled herd) with `loopherd add <herd> groom`, never by feed, so it

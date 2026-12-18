@@ -17,14 +17,14 @@ SubagentStop and PermissionRequest hooks and the loopherd skill.
 On a terminal it then offers loopherd's agent types (builder, reviewer,
 researcher, scout), the mattpocock-skills plugin, loopherd's herdr
 plugin, herdr key bindings for that plugin's actions, and allow rules
-for the shepherd's routine loopherd commands, each default no,
-then runs `loopherd setup`, which asks, while
-config.toml leaves them unset, which lead switches are on wherever a herd
-file's [lead] doesn't set them, the context window and handoff limits, and
+for the shepherd's routine loopherd commands (the skills and herdr
+plugins default yes, the rest no), then runs `loopherd setup`, which asks, while
+config.toml leaves them unset, the context window and handoff limits and
 whether herdr's startup hook also resumes members (alive leads' brokers
-start either way). Last, unless --remove, it runs
-`loopherd doctor` (against --settings when given), whose failures don't
-fail the install.
+start either way). It asks no lead switches: `loopherd init` asks those
+once a herd gets a lead. Last, unless --remove, it prints a summary of
+each choice with the command that changes it, then runs `loopherd doctor`
+(against --settings when given), whose failures don't fail the install.
 Other arguments go to `loopherd install-hook`. --remove takes out the
 hooks and skill, and the allow rules loopherd added, but still installs
 the binary, so it still records the source install for `loopherd update`.
@@ -52,8 +52,8 @@ the binary, so it still records the source install for `loopherd update`.
   scripts/install --update             reinstall after a git pull: no splash, and offers none of a fresh
                                        install's extras; refreshes loopherd's agent types and allow rules only
                                        where it installed them, prints the update command for an installed mattpocock-skills
-                                       plugin, then runs plain loopherd setup, which asks only about settings
-                                       still unset
+                                       plugin, then runs loopherd setup, which asks only about settings
+                                       still unset, lead switches aside
   scripts/install -h, --help           print this and exit
 
 Values given with --lead-defaults, --context or --revive-on-startup are set right after the
@@ -267,7 +267,11 @@ fi
 "$bin_dir/loopherd" install-hook ${args[@]+"${args[@]}"}
 [[ -z "$removing" ]] || "$bin_dir/loopherd" install-allows --remove ${settings:+--settings "$settings"}
 
-"$root/scripts/install-extras" offers "$agents" "$skills" "$herdr_plugin" "$herdr_keys" "$allows" "$bin_dir/loopherd" "$settings"
+extras_summary=$(mktemp)
+trap 'rm -f "$extras_summary"' EXIT
+summary_file=$extras_summary
+[[ -z "$updating" ]] || summary_file=
+LOOPHERD_EXTRAS_SUMMARY=$summary_file "$root/scripts/install-extras" offers "$agents" "$skills" "$herdr_plugin" "$herdr_keys" "$allows" "$bin_dir/loopherd" "$settings"
 
 # Only once hook and extras succeed, so a failed install leaves the commit before it and update retries it.
 if [[ -n "$record" ]]; then
@@ -275,6 +279,12 @@ if [[ -n "$record" ]]; then
   write_record "${commit:+commit = \"$commit\"}"
 fi
 
-[[ "$setup" != ask ]] || "$bin_dir/loopherd" setup || echo "install: setup failed; run loopherd setup once config.toml is fixed" >&2
+[[ "$setup" != ask ]] || "$bin_dir/loopherd" setup --skip-lead-defaults || echo "install: setup failed; run loopherd setup once config.toml is fixed" >&2
+if [[ -z "$removing" ]]; then
+  # An update offers no extras, so the summary says none were offered.
+  "$bin_dir/loopherd" install-summary --binary "$bin_dir/loopherd" ${summary_file:+--extras "$summary_file"} \
+    ${settings:+--settings "$settings"} || echo "install: couldn't print the summary" >&2
+  echo "install: next: loopherd start"
+fi
 # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
 [[ -n "$removing" ]] || "$bin_dir/loopherd" doctor ${settings:+--settings "$settings"} || true

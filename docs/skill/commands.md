@@ -97,7 +97,17 @@ refuses.
   (started before; an `--until` at or before `--since` is refused; a date
   means midnight UTC, so `--until` excludes that day),
   `--json` (the per-model split, and `templates`); it marks nothing read.
-  Runs without a template are summarized as `-`, `null` in JSON.
+  Runs without a template are summarized as `-`, `null` in JSON. A member of
+  a `fold = true` template (D273) gets one row across its lives: each
+  `released` life folds into its name's next, open or retired, with `lives`
+  counting them, `total`, `rounds` and tokens summed over the lives, `waited`
+  the gaps from one life's retirement to the next's start, and the last
+  life's outcome; under `--since`/`--until` only the lives started in the
+  window fold. Other rows print `-` for both (`lives` and `waited_secs`
+  `null` in JSON).
+  A run from an attended template (a grill) is shown as `<name> (attended)`
+  and summarized on its own `template <name> (attended):` line, but left out
+  of the herd's `summary:` line; JSON marks it `attended: true` (D273).
   To judge a template or prompt change, run it once per window, before and
   after, and compare the template's lines (D92).
 - `loopherd retire <name>` marks a member finished in the ledger only;
@@ -363,8 +373,9 @@ refuses.
   member going `blocked` or `gone` in its mailbox for the next watch, and
   following a member's pane moved to another tab or workspace in the
   ledger. On Linux and macOS the plugin needs the `loopherd` on PATH or
-  in `~/.local/bin`; on Windows it needs `loopherd` on PATH, with no
-  fallback (D281). It never installs loopherd or its hooks; installing
+  in `~/.local/bin`; on Windows it needs `loopherd` on herdr's server's
+  PATH (restart herdr after install.ps1 adds it; a new shell finding it
+  says nothing about the server), with no fallback (D281, D286). It never installs loopherd or its hooks; installing
   stays as above. It needs herdr 0.7.5+.
   Its startup hook runs `loopherd revive --startup` each time herdr
   restores a session or a new server takes over. It touches only

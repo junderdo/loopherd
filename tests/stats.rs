@@ -204,6 +204,8 @@ fn a_retired_member_gets_a_row_of_its_flow() {
             "-",
             "-",
             "-",
+            "-",
+            "-",
             "merged"
         ],
         "{out}"
@@ -241,8 +243,106 @@ fn each_herd_gets_a_summary_of_medians_and_maxima() {
     );
 }
 
+/// grill-1 retired and grill-2 open from the attended `grill`, beside lh-1 from `card`.
+fn attended_beside_a_worker(state: &Path) {
+    write_ledger(
+        state,
+        &[
+            Member::new("grill-1", "2026-11-01T00:00:00Z")
+                .template("grill")
+                .attended()
+                .retired("2026-11-01T02:00:00Z"),
+            Member::new("grill-2", "2026-11-02T00:00:00Z")
+                .template("grill")
+                .attended(),
+            Member::new("lh-1", "2026-11-01T00:00:00Z").retired("2026-11-01T05:00:00Z"),
+        ],
+    );
+    write_mailbox(state, "grill-1", &[("2026-11-01T01:00:00Z", "done")]);
+    write_mailbox(state, "lh-1", &[("2026-11-01T02:00:00Z", "done")]);
+}
+
 #[test]
-fn attended_members_are_left_out() {
+fn attended_runs_get_marked_rows_in_both_tables() {
+    let state = tempfile::tempdir().unwrap();
+    attended_beside_a_worker(state.path());
+
+    let out = stdout(&run(state.path(), &[]));
+
+    let row = |name: &str| -> Vec<String> {
+        out.lines()
+            .find(|l| l.trim_start().starts_with(name))
+            .unwrap_or_else(|| panic!("no {name} row in:\n{out}"))
+            .split_whitespace()
+            .map(String::from)
+            .collect()
+    };
+    assert_eq!(
+        row("grill-1")[..6],
+        [
+            "grill-1",
+            "(attended)",
+            "grill",
+            "2026-11-01",
+            "00:00",
+            "1h00m"
+        ],
+        "{out}"
+    );
+    assert_eq!(row("grill-1").last().unwrap(), "merged", "{out}");
+    assert_eq!(
+        row("grill-2")[..5],
+        ["grill-2", "(attended)", "grill", "2026-11-02", "00:00"],
+        "{out}"
+    );
+    assert_eq!(row("lh-1")[..2], ["lh-1", "card"], "{out}");
+}
+
+#[test]
+fn the_herd_summary_counts_no_attended_run() {
+    let state = tempfile::tempdir().unwrap();
+    attended_beside_a_worker(state.path());
+
+    let out = stdout(&run(state.path(), &[]));
+
+    assert!(
+        out.contains(
+            "  summary: 1 members: 1 merged; first done median 2h00m, max 2h00m; \
+             rounds median 1; merge wait median 3h00m, max 3h00m; \
+             total median 5h00m, max 5h00m;"
+        ),
+        "{out}"
+    );
+    let json = json(state.path(), &[]);
+    let summary = &json["herds"][0]["summary"];
+    assert_eq!(summary["members"], 1);
+    assert_eq!(summary["outcomes"]["merged"], 1);
+    assert_eq!(summary["total"]["median_secs"], 18_000);
+}
+
+#[test]
+fn an_attended_template_gets_its_own_marked_line() {
+    let state = tempfile::tempdir().unwrap();
+    attended_beside_a_worker(state.path());
+
+    let out = stdout(&run(state.path(), &[]));
+
+    assert!(
+        out.contains("\n  template card: 1 members: 1 merged; first done median 2h00m,"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "\n  template grill (attended): 1 members: 1 merged; \
+             first done median 1h00m, max 1h00m; rounds median 1; \
+             merge wait median 1h00m, max 1h00m; total median 2h00m, max 2h00m;"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_attended_and_an_unattended_run_of_one_template_are_summarized_apart() {
     let state = tempfile::tempdir().unwrap();
     write_ledger(
         state.path(),
@@ -251,14 +351,75 @@ fn attended_members_are_left_out() {
                 .template("grill")
                 .attended()
                 .retired("2026-11-01T02:00:00Z"),
-            Member::new("lh-1", "2026-11-01T00:00:00Z").retired("2026-11-01T05:00:00Z"),
+            Member::new("grill-2", "2026-11-02T00:00:00Z")
+                .template("grill")
+                .retired("2026-11-02T03:00:00Z"),
         ],
     );
 
     let out = stdout(&run(state.path(), &[]));
 
-    assert!(!out.contains("grill"), "{out}");
-    assert!(out.contains("summary: 1 members: 1 merged;"), "{out}");
+    assert!(
+        out.contains("\n  template grill: 1 members: 1 merged;"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\n  template grill (attended): 1 members: 1 merged;"),
+        "{out}"
+    );
+}
+
+#[test]
+fn json_marks_attended_runs_open_members_and_template_summaries() {
+    let state = tempfile::tempdir().unwrap();
+    attended_beside_a_worker(state.path());
+
+    let json = json(state.path(), &[]);
+
+    let herd = &json["herds"][0];
+    let by_name = |list: &str, name: &str| -> serde_json::Value {
+        herd[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} in {list}: {herd}"))
+            .clone()
+    };
+    assert_eq!(by_name("retired", "grill-1")["attended"], true);
+    assert_eq!(by_name("retired", "grill-1")["template"], "grill");
+    assert_eq!(by_name("open", "grill-2")["attended"], true);
+    assert_eq!(by_name("retired", "lh-1").get("attended"), None, "{herd}");
+    let templates = herd["templates"].as_array().unwrap();
+    let grill = templates
+        .iter()
+        .find(|t| t["template"] == "grill")
+        .unwrap_or_else(|| panic!("no grill template in {herd}"));
+    assert_eq!(grill["attended"], true);
+    assert_eq!(grill["summary"]["members"], 1);
+    let card = templates.iter().find(|t| t["template"] == "card").unwrap();
+    assert_eq!(card.get("attended"), None, "{herd}");
+}
+
+#[test]
+fn a_herd_with_only_attended_runs_is_shown_with_an_empty_summary() {
+    let state = tempfile::tempdir().unwrap();
+    write_ledger(
+        state.path(),
+        &[Member::new("grill-1", "2026-11-01T00:00:00Z")
+            .template("grill")
+            .attended()
+            .retired("2026-11-01T02:00:00Z")],
+    );
+
+    let out = stdout(&run(state.path(), &[]));
+
+    assert!(out.contains("grill-1 (attended)"), "{out}");
+    assert!(out.contains("  summary: 0 members: 0 merged;"), "{out}");
+    assert!(
+        out.contains("\n  template grill (attended): 1 members: 1 merged;"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -395,6 +556,7 @@ fn json_gives_the_same_data() {
             "name": "lh-1", "template": "card", "started": "2026-11-01T00:00:00Z",
             "first_done_secs": 7200, "rounds": 2, "merge_wait_secs": 3600,
             "total_secs": 18000, "tokens": null, "outcome": "merged",
+            "lives": null, "waited_secs": null,
             "gate_runs": null, "regates": null, "gate_secs": null, "lead_wait_secs": null,
         })
     );
@@ -575,6 +737,7 @@ fn a_member_without_a_done_keeps_its_row_but_not_the_rounds_median() {
             "name": "lh-2", "template": "card", "started": "2026-11-02T00:00:00Z",
             "first_done_secs": null, "rounds": 0, "merge_wait_secs": null,
             "total_secs": 3600, "tokens": null, "outcome": "merged",
+            "lives": null, "waited_secs": null,
             "gate_runs": null, "regates": null, "gate_secs": null, "lead_wait_secs": null,
         })
     );
@@ -749,6 +912,8 @@ fn an_unreadable_mailbox_warns_and_its_row_keeps_the_ledger_columns() {
             "-",
             "-",
             "-",
+            "-",
+            "-",
             "merged"
         ]
     );
@@ -763,6 +928,8 @@ fn an_unreadable_mailbox_warns_and_its_row_keeps_the_ledger_columns() {
             "-",
             "-",
             "3h00m",
+            "-",
+            "-",
             "-",
             "-",
             "-",
@@ -1049,8 +1216,8 @@ fn the_table_shows_in_and_out_and_the_summary_their_medians() {
     };
     let header = row("member");
     assert_eq!(
-        header[header.len() - 3..],
-        ["in", "out", "outcome"],
+        header[header.len() - 5..],
+        ["in", "out", "lives", "waited", "outcome"],
         "{out}"
     );
     assert_eq!(row("lh-1")[12..14], ["1.0k", "50"], "{out}");
@@ -1058,7 +1225,7 @@ fn the_table_shows_in_and_out_and_the_summary_their_medians() {
     assert_eq!(row("lh-3")[12..14], ["-", "-"], "{out}");
     assert_eq!(
         row("lh-4")[5..],
-        ["3", "7"],
+        ["3", "7", "-", "-"],
         "open members show theirs: {out}"
     );
     assert!(
@@ -2164,4 +2331,313 @@ fn a_second_done_before_the_lead_acts_keeps_the_wait_from_the_first() {
 
     let row = &json["herds"][0]["retired"][0];
     assert_eq!(row["lead_wait_secs"], 60 * 60, "{row}");
+}
+
+/// `lives` as one ledger entry: the last is current, the rest its `earlier`.
+fn write_lives(state: &Path, lives: &[serde_json::Value]) {
+    let (current, earlier) = lives.split_last().unwrap();
+    let mut current = current.clone();
+    current["earlier"] = serde_json::json!(earlier);
+    let name = current["name"].as_str().unwrap().to_string();
+    fs::create_dir_all(state.join("loopherd")).unwrap();
+    fs::write(
+        state.join("loopherd/ledger.json"),
+        serde_json::json!({ name: current }).to_string(),
+    )
+    .unwrap();
+}
+
+fn folding(member: Member) -> serde_json::Value {
+    let mut json = member.json();
+    json["fold"] = true.into();
+    json
+}
+
+fn usage_at(at: &str, input: u64, output: u64) -> serde_json::Value {
+    serde_json::json!({
+        "at": at, "kind": "usage",
+        "models": {"opus": {"input": input, "cache_write": 0, "cache_read": 0, "output": output}},
+    })
+}
+
+/// g-1 ran 1h, waited 2h, ran 1h, waited 3h, then ran 2h to its merge.
+fn three_folded_lives(state: &Path) {
+    write_lives(
+        state,
+        &[
+            folding(
+                Member::new("g-1", "2026-11-01T00:00:00Z")
+                    .template("grill")
+                    .ended("2026-11-01T01:00:00Z", Some("released")),
+            ),
+            folding(
+                Member::new("g-1", "2026-11-01T03:00:00Z")
+                    .template("grill")
+                    .ended("2026-11-01T04:00:00Z", Some("released")),
+            ),
+            folding(
+                Member::new("g-1", "2026-11-01T07:00:00Z")
+                    .template("grill")
+                    .retired("2026-11-01T09:00:00Z"),
+            ),
+        ],
+    );
+    write_mailbox(
+        state,
+        "g-1",
+        &[
+            ("2026-11-01T03:30:00Z", "done"),
+            ("2026-11-01T08:00:00Z", "done"),
+        ],
+    );
+    append_entries(
+        state,
+        "g-1",
+        &[
+            usage_at("2026-11-01T00:59:00Z", 10, 1),
+            usage_at("2026-11-01T03:59:00Z", 20, 2),
+            usage_at("2026-11-01T08:59:00Z", 30, 3),
+        ],
+    );
+}
+
+#[test]
+fn a_fold_records_released_lives_fold_into_its_next_life() {
+    let state = tempfile::tempdir().unwrap();
+    three_folded_lives(state.path());
+
+    let json = json(state.path(), &[]);
+
+    let herd = &json["herds"][0];
+    let retired = herd["retired"].as_array().unwrap();
+    assert_eq!(retired.len(), 1, "{retired:?}");
+    let row = &retired[0];
+    assert_eq!(row["started"], "2026-11-01T00:00:00Z");
+    assert_eq!(row["lives"], 3);
+    assert_eq!(row["total_secs"], 4 * 3600);
+    assert_eq!(row["waited_secs"], 5 * 3600);
+    assert_eq!(row["rounds"], 2);
+    assert_eq!(row["outcome"], "merged");
+    assert_eq!(
+        row["tokens"],
+        serde_json::json!({"opus": {"input": 60, "cache_write": 0, "cache_read": 0, "output": 6}})
+    );
+    assert_eq!(herd["summary"]["members"], 1);
+    assert_eq!(herd["summary"]["outcomes"]["released"], 0);
+}
+
+#[test]
+fn a_folded_row_prints_its_lives_and_waited() {
+    let state = tempfile::tempdir().unwrap();
+    three_folded_lives(state.path());
+
+    let out = stdout(&run(state.path(), &[]));
+
+    let header: Vec<&str> = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("member"))
+        .unwrap()
+        .split("  ")
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    let row: Vec<&str> = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("g-1"))
+        .unwrap_or_else(|| panic!("no g-1 row in:\n{out}"))
+        .split_whitespace()
+        .collect();
+    let at = |column: &str| header.iter().position(|c| *c == column).unwrap() + 1;
+    assert_eq!(row[at("total")], "4h00m", "{out}");
+    assert_eq!(row[at("lives")], "3", "{out}");
+    assert_eq!(row[at("waited")], "5h00m", "{out}");
+    assert_eq!(row.last(), Some(&"merged"), "{out}");
+}
+
+#[test]
+fn released_lives_without_fold_count_each_life_as_today() {
+    let state = tempfile::tempdir().unwrap();
+    write_lives(
+        state.path(),
+        &[
+            Member::new("g-1", "2026-11-01T00:00:00Z")
+                .ended("2026-11-01T01:00:00Z", Some("released"))
+                .json(),
+            Member::new("g-1", "2026-11-01T03:00:00Z")
+                .retired("2026-11-01T04:00:00Z")
+                .json(),
+        ],
+    );
+
+    let json = json(state.path(), &[]);
+    let out = stdout(&run(state.path(), &[]));
+
+    let rows = json["herds"][0]["retired"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in rows {
+        assert_eq!(row["lives"], serde_json::Value::Null, "{row}");
+        assert_eq!(row["waited_secs"], serde_json::Value::Null, "{row}");
+    }
+    assert_eq!(json["herds"][0]["summary"]["outcomes"]["released"], 1);
+    let first: Vec<&str> = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("g-1"))
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(first[first.len() - 3..], ["-", "-", "released"], "{out}");
+}
+
+#[test]
+fn an_open_last_life_takes_its_released_lives_into_its_open_row() {
+    let state = tempfile::tempdir().unwrap();
+    write_lives(
+        state.path(),
+        &[
+            folding(
+                Member::new("g-1", "2026-11-01T00:00:00Z")
+                    .ended("2026-11-01T01:00:00Z", Some("released")),
+            ),
+            folding(Member::new("g-1", "2026-11-01T03:00:00Z")),
+        ],
+    );
+    append_entries(
+        state.path(),
+        "g-1",
+        &[
+            usage_at("2026-11-01T00:59:00Z", 10, 1),
+            usage_at("2026-11-01T03:59:00Z", 20, 2),
+        ],
+    );
+
+    let json = json(state.path(), &[]);
+    let out = stdout(&run(state.path(), &[]));
+
+    let herd = &json["herds"][0];
+    assert_eq!(herd["retired"], serde_json::json!([]));
+    let open = herd["open"].as_array().unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0]["started"], "2026-11-01T00:00:00Z");
+    assert_eq!(open[0]["lives"], 2);
+    assert_eq!(open[0]["waited_secs"], 2 * 3600);
+    assert_eq!(
+        open[0]["tokens"],
+        serde_json::json!({"opus": {"input": 30, "cache_write": 0, "cache_read": 0, "output": 3}})
+    );
+    let row: Vec<&str> = out
+        .lines()
+        .skip_while(|l| !l.trim_start().starts_with("open"))
+        .find(|l| l.trim_start().starts_with("g-1"))
+        .unwrap_or_else(|| panic!("no open g-1 in:\n{out}"))
+        .split_whitespace()
+        .collect();
+    assert_eq!(row[row.len() - 2..], ["2", "2h00m"], "{out}");
+}
+
+#[test]
+fn a_fold_records_last_released_life_keeps_its_row_with_the_lives_before_it() {
+    let state = tempfile::tempdir().unwrap();
+    write_lives(
+        state.path(),
+        &[
+            folding(
+                Member::new("g-1", "2026-11-01T00:00:00Z")
+                    .ended("2026-11-01T01:00:00Z", Some("released")),
+            ),
+            folding(
+                Member::new("g-1", "2026-11-01T02:00:00Z")
+                    .ended("2026-11-01T03:00:00Z", Some("released")),
+            ),
+        ],
+    );
+
+    let json = json(state.path(), &[]);
+
+    let rows = json["herds"][0]["retired"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["lives"], 2);
+    assert_eq!(rows[0]["waited_secs"], 3600);
+    assert_eq!(rows[0]["outcome"], "released");
+}
+
+#[test]
+fn a_folded_run_keeps_the_lead_wait_of_a_life_the_lead_acted_on() {
+    let state = tempfile::tempdir().unwrap();
+    write_lives(
+        state.path(),
+        &[
+            folding(
+                Member::new("g-1", "2026-11-01T09:00:00Z")
+                    .ended("2026-11-01T10:30:00Z", Some("released")),
+            ),
+            folding(Member::new("g-1", "2026-11-02T09:00:00Z").retired("2026-11-02T12:00:00Z")),
+        ],
+    );
+    write_mailbox(
+        state.path(),
+        "g-1",
+        &[
+            ("2026-11-01T10:00:00Z", "done"),
+            ("2026-11-02T10:00:00Z", "done"),
+        ],
+    );
+    write_gate_runs(
+        state.path(),
+        "h",
+        &[gate_run(
+            Some("g-1"),
+            "aaa",
+            "b1",
+            [
+                "2026-11-02T10:30:00Z",
+                "2026-11-02T10:30:00Z",
+                "2026-11-02T10:40:00Z",
+            ],
+        )],
+    );
+
+    let json = json(state.path(), &[]);
+
+    let row = &json["herds"][0]["retired"][0];
+    assert_eq!(row["lives"], 2, "{row}");
+    assert_eq!(row["lead_wait_secs"], 30 * 60, "{row}");
+    assert_eq!(row["gate_runs"], 1, "{row}");
+}
+
+#[test]
+fn open_rows_stay_in_start_order_after_folding() {
+    let state = tempfile::tempdir().unwrap();
+    let mut ledger: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    let mut g = folding(Member::new("g-1", "2026-11-06T00:00:00Z"));
+    g["earlier"] = serde_json::json!([folding(
+        Member::new("g-1", "2026-11-01T00:00:00Z").ended("2026-11-01T01:00:00Z", Some("released"))
+    )]);
+    ledger.insert("g-1".into(), g);
+    ledger.insert(
+        "lh-5".into(),
+        Member::new("lh-5", "2026-11-05T00:00:00Z").json(),
+    );
+    fs::create_dir_all(state.path().join("loopherd")).unwrap();
+    fs::write(
+        state.path().join("loopherd/ledger.json"),
+        serde_json::Value::Object(ledger).to_string(),
+    )
+    .unwrap();
+
+    let json = json(state.path(), &[]);
+
+    assert_eq!(names(&json, "open"), ["g-1", "lh-5"]);
+}
+
+#[test]
+fn a_folded_runs_first_done_counts_the_machine_time_before_it() {
+    let state = tempfile::tempdir().unwrap();
+    three_folded_lives(state.path());
+
+    let json = json(state.path(), &[]);
+
+    assert_eq!(
+        json["herds"][0]["retired"][0]["first_done_secs"],
+        3600 + 30 * 60
+    );
 }
