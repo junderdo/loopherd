@@ -68,7 +68,7 @@ pub fn checkout_root(dir: &Path) -> Result<PathBuf> {
 fn git_common_dir(dir: &Path) -> Result<PathBuf> {
     // For git's own reason when it won't read the repo (safe.directory, say); the
     // answer comes from the walk below, which no planted commondir can redirect.
-    let asked = Command::new("git")
+    let asked = git_process()
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--git-dir"])
@@ -383,9 +383,16 @@ pub(crate) fn origin_url(repo: &Path) -> Result<String> {
     })
 }
 
+/// Every git this module runs starts here.
+fn git_process() -> Command {
+    #[cfg(test)]
+    testing::GIT_PROCESSES.with(|n| n.set(n.get() + 1));
+    Command::new("git")
+}
+
 /// git with none of the caller's repo-selecting environment.
 fn plain_git(dir: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = git_process();
     command.arg("-C").arg(dir);
     for var in [
         "GIT_DIR",
@@ -934,12 +941,26 @@ pub fn plan_clear(
             return Ok(Plan::Dirty(format!("{} has {reason}", w.path)));
         }
     }
+    fetch(repo)?;
+    let base = default_branch(repo)?;
+    if let Some(b) = branch
+        && base.strip_prefix("origin/") == Some(b)
+    {
+        return Ok(Plan::Taken(format!(
+            "{b} is origin's default branch, which release never deletes; \
+             pass --keep-branch to release it without clearing"
+        )));
+    }
     let clones: Vec<&Borrowed> = worktrees.iter().filter_map(|w| w.clone.as_ref()).collect();
     let mut clone_heads = vec![];
     let mut on_no_commit = false;
+    let mut origin_tips = None;
     for clone in &clones {
         clone_heads.extend(clone.branch_heads()?.into_iter().map(|(_, head)| head));
-        for (_, commit) in clone.peeled(repo, clone.other_refs()?)? {
+        // A tag or note another branch holds stays safe, so only the rest can
+        // be ahead; checking each would cost gits per tag.
+        let unheld = clone.unheld(repo, clone.other_refs()?, &[], branch, &mut origin_tips)?;
+        for (_, commit) in unheld {
             match commit {
                 Some(commit) => clone_heads.push(commit),
                 None => on_no_commit = true,
@@ -958,16 +979,6 @@ pub fn plan_clear(
         .chain(clone_heads.iter().map(String::as_str))
         .filter(|h| !h.is_empty())
         .collect();
-    fetch(repo)?;
-    let base = default_branch(repo)?;
-    if let Some(b) = branch
-        && base.strip_prefix("origin/") == Some(b)
-    {
-        return Ok(Plan::Taken(format!(
-            "{b} is origin's default branch, which release never deletes; \
-             pass --keep-branch to release it without clearing"
-        )));
-    }
     let count = |heads: &[&str], not: &[&str]| -> Result<usize> {
         let mut args = vec!["rev-list", "--count"];
         args.extend(heads);
@@ -1600,7 +1611,13 @@ impl Borrowed {
                 continue;
             }
             let held = self
-                .unheld(repo, vec![(branch.clone(), head)], &[], &mut origin_tips)?
+                .unheld(
+                    repo,
+                    vec![(branch.clone(), head)],
+                    &[],
+                    None,
+                    &mut origin_tips,
+                )?
                 .is_empty();
             match in_base {
                 _ if held => {}
@@ -1612,7 +1629,7 @@ impl Borrowed {
                 _ => return Ok(Some(format!("{branch} has commits {NOT_HELD}"))),
             }
         }
-        let unheld = self.unheld(repo, self.other_refs()?, &[], &mut origin_tips)?;
+        let unheld = self.unheld(repo, self.other_refs()?, &[], None, &mut origin_tips)?;
         Ok(unheld
             .first()
             .map(|(name, _)| format!("{name} is on commits {NOT_HELD}")))
@@ -1624,14 +1641,16 @@ impl Borrowed {
 
     /// Those of `refs`, each named with its object, that no ref of the main
     /// checkout, commit in `holders` or branch or tag origin lists holds, with
-    /// the commit each is on. A ref on no commit, or on one git can't find, is
-    /// never held. A fixed number of gits checks any number of refs; origin is
-    /// asked once, filling `origin_tips`, and only when needed.
+    /// the commit each is on, counting neither the main checkout's nor origin's
+    /// `except` branch. A ref on no commit, or on one git can't find, is never
+    /// held. A fixed number of gits checks any number of refs; origin is asked
+    /// once, filling `origin_tips`, and only when needed.
     fn unheld(
         &self,
         repo: &Path,
         refs: Vec<(String, String)>,
         holders: &[String],
+        except: Option<&str>,
         origin_tips: &mut Option<Vec<(String, String)>>,
     ) -> Result<Vec<(String, Option<String>)>> {
         let refs = self.peeled(repo, refs)?;
@@ -1639,9 +1658,20 @@ impl Borrowed {
         if !on_commits(&refs) {
             return Ok(refs);
         }
-        let main_tips = git(repo, &["for-each-ref", "--format=%(objectname)"])?;
-        let tips: Vec<&str> = main_tips
+        let excepted = except
+            .map(|b| {
+                [
+                    format!("refs/heads/{b}"),
+                    format!("refs/remotes/origin/{b}"),
+                ]
+            })
+            .unwrap_or_default();
+        let main_refs = git(repo, &["for-each-ref", "--format=%(objectname) %(refname)"])?;
+        let tips: Vec<&str> = main_refs
             .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(_, name)| !excepted.iter().any(|e| e == name))
+            .map(|(tip, _)| tip)
             .chain(holders.iter().map(String::as_str))
             .collect();
         let refs = self.unreached(repo, refs, &tips)?;
@@ -1652,7 +1682,11 @@ impl Borrowed {
             Some(tips) => tips,
             None => origin_tips.insert(origin_refs(repo)?),
         };
-        let tips: Vec<&str> = tips.iter().map(|(tip, _)| tip.as_str()).collect();
+        let tips: Vec<&str> = tips
+            .iter()
+            .filter(|(_, name)| Some(name.as_str()) != except)
+            .map(|(tip, _)| tip.as_str())
+            .collect();
         self.unreached(repo, refs, &tips)
     }
 
@@ -1712,7 +1746,7 @@ impl Borrowed {
         let own: Vec<String> = own.into_iter().map(|(_, head)| head).collect();
         let objects = [self.objects()?];
         let (mut on_commits, mut on_none) = (vec![], vec![]);
-        for (name, commit) in self.unheld(repo, side, &own, &mut None)? {
+        for (name, commit) in self.unheld(repo, side, &own, None, &mut None)? {
             match commit {
                 None => on_none.push(name),
                 Some(c) if all_in(repo, &objects, &[&c], base)? != InBase::All => {
@@ -2296,7 +2330,7 @@ fn move_detached_clone(
         || (has_commit(repo, &clone.head) && is_ancestor(repo, &clone.head, sha)?)
         // A PR reviewer's clone, left at the PR's head.
         || clone
-            .unheld(repo, vec![("HEAD".into(), clone.head.clone())], &[], &mut None)?
+            .unheld(repo, vec![("HEAD".into(), clone.head.clone())], &[], None, &mut None)?
             .is_empty();
     if !clean {
         bail!(
@@ -3221,7 +3255,7 @@ impl PinnedGit {
         if self.worktree_config {
             self.refuse_own_config(dir)?;
         }
-        let mut command = Command::new("git");
+        let mut command = git_process();
         command
             .arg("-C")
             .arg(plain_path(dir))
@@ -3370,6 +3404,15 @@ fn output_raw(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 pub mod testing {
+    thread_local! {
+        pub(super) static GIT_PROCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// How many gits this module has started on this thread.
+    pub fn git_processes() -> usize {
+        GIT_PROCESSES.with(std::cell::Cell::get)
+    }
+
     use super::*;
 
     /// git as a test runs it, unpinned, so it works in a dir that isn't a checkout yet.

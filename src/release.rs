@@ -260,8 +260,8 @@ mod tests {
     use crate::report::Mailboxes;
     use crate::worktree::ensure_worktree;
     use crate::worktree::testing::{
-        commit, commit_file, git_in, has_branch, head, head_of, land_on_origin, linked_worktree,
-        push_head, repo_with_origin,
+        commit, commit_file, git_in, git_processes, has_branch, head, head_of, land_on_origin,
+        linked_worktree, push_head, repo_with_origin,
     };
 
     fn record(name: &str, repo: PathBuf, retired: bool) -> AgentRecord {
@@ -1084,6 +1084,81 @@ mod tests {
             ]
         );
         assert!(!wt.exists());
+    }
+
+    /// Pushes `n` tags on origin's main and `n` on a commit only a deleted
+    /// branch of origin's had, which a clone made after carries.
+    fn tag_origin(s: &Setup, n: usize) {
+        let tagger = s.root.path().join("tagger");
+        let origin = s.root.path().join("origin.git");
+        git_in(
+            s.root.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().unwrap(),
+                tagger.to_str().unwrap(),
+            ],
+        );
+        let main = head(&tagger);
+        git_in(&tagger, &["checkout", "--quiet", "-b", "rel"]);
+        commit_file(&tagger, "r", "release fix");
+        let rel = head(&tagger);
+        for i in 0..n {
+            git_in(&tagger, &["tag", &format!("m{i}"), &main]);
+            git_in(&tagger, &["tag", &format!("r{i}"), &rel]);
+        }
+        git_in(&tagger, &["push", "--quiet", "origin", "--tags"]);
+    }
+
+    /// The gits a `fate` release of `zpr-1` runs once its clone carries
+    /// `tags` of origin's tags of each kind and `work` ran in it.
+    fn gits_releasing(tags: usize, fate: Fate, work: impl Fn(&Setup, &Path)) -> usize {
+        let mut s = Setup::new();
+        tag_origin(&s, tags);
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        work(&s, &wt);
+        let before = git_processes();
+        s.release("zpr-1", fate).unwrap();
+        assert!(!wt.exists());
+        git_processes() - before
+    }
+
+    #[test]
+    fn clear_of_a_squash_merged_branch_runs_as_many_gits_with_30_tags_as_with_1() {
+        let landed = |s: &Setup, wt: &Path| {
+            commit_file(wt, "f", "the member's own");
+            push_head(wt, "feat/zpr-1");
+            land_on_origin(s.root.path(), "feat/zpr-1", "--squash");
+        };
+
+        assert_eq!(
+            gits_releasing(30, Fate::Clear, landed),
+            gits_releasing(1, Fate::Clear, landed)
+        );
+    }
+
+    #[test]
+    fn drop_of_a_pushed_branch_runs_as_many_gits_with_30_tags_as_with_1() {
+        let pushed = |_: &Setup, wt: &Path| {
+            commit_file(wt, "f", "the member's own");
+            push_head(wt, "feat/zpr-1");
+        };
+
+        assert_eq!(
+            gits_releasing(30, Fate::Drop, pushed),
+            gits_releasing(1, Fate::Drop, pushed)
+        );
+    }
+
+    #[test]
+    fn drop_of_an_unpushed_branch_runs_as_many_gits_with_30_tags_as_with_1() {
+        let unpushed = |_: &Setup, wt: &Path| commit_file(wt, "f", "the member's own");
+
+        assert_eq!(
+            gits_releasing(30, Fate::Drop, unpushed),
+            gits_releasing(1, Fate::Drop, unpushed)
+        );
     }
 
     #[test]
