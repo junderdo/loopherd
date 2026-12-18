@@ -1857,10 +1857,7 @@ pub fn require(paths: &Paths, herd: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `herd` can name a herd file.
-pub fn is_name(herd: &str) -> bool {
-    !(herd.is_empty() || herd.starts_with('.') || herd.contains('/'))
-}
+pub use crate::herd_log::is_name;
 
 fn load(paths: &Paths, herd: &str) -> Result<HerdFile> {
     let herds = &*paths.definitions;
