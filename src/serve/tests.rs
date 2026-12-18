@@ -1204,7 +1204,8 @@ fn serve_stamps_each_request_with_its_tokens_person_and_device_over_any_actor_in
 
 /// The suite as `tests/cloud_conformance.rs` runs it: every check the socket
 /// carries, through the client, on herd names of its own, against one
-/// authority that all of them share.
+/// authority that all of them share. The race already runs through the client
+/// above; a second copy's 8000 connections would exhaust Windows' ephemeral ports.
 mod on_one_shared_authority {
     use std::sync::{Arc, OnceLock};
 
@@ -1224,5 +1225,5 @@ mod on_one_shared_authority {
         client(running, TOKEN)
     }
 
-    herd_log_conformance!(wire: |_fold| fresh_herds(Box::new(shared())), if true);
+    herd_log_conformance!(wire without racing: |_fold| fresh_herds(Box::new(shared())), if true);
 }

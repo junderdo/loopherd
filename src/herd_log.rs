@@ -718,13 +718,15 @@ pub mod conformance {
 
 /// One `#[test]` per [`conformance`] check, each building a fresh log with
 /// `$make`, a `Fn(Fold) -> Box<dyn HerdLog>`. `wire: $make, if $run` makes
-/// only the checks the socket can carry, each skipped unless `$run` holds.
+/// only the checks the socket can carry, each skipped unless `$run` holds;
+/// `wire without racing:` makes those but the race.
 #[cfg(test)]
 macro_rules! herd_log_conformance {
     ($make:expr) => {
         $crate::herd_log::herd_log_conformance!(@wire $make, true);
         $crate::herd_log::herd_log_conformance!(
             @checks $make, true;
+            racing_retries_of_one_write_apply_once,
             a_read_from_below_the_compaction_is_refused,
             a_retry_of_a_compacted_write_still_applies_once,
             compaction_keeps_the_snapshot_and_the_numbering,
@@ -733,6 +735,13 @@ macro_rules! herd_log_conformance {
         );
     };
     (wire: $make:expr, if $run:expr) => {
+        $crate::herd_log::herd_log_conformance!(@wire $make, $run);
+        $crate::herd_log::herd_log_conformance!(
+            @checks $make, $run;
+            racing_retries_of_one_write_apply_once,
+        );
+    };
+    (wire without racing: $make:expr, if $run:expr) => {
         $crate::herd_log::herd_log_conformance!(@wire $make, $run);
     };
     (@wire $make:expr, $run:expr) => {
@@ -743,7 +752,6 @@ macro_rules! herd_log_conformance {
             a_cursor_past_the_last_event_is_refused,
             a_repeated_write_id_applies_once,
             a_write_id_reused_with_another_body_is_refused,
-            racing_retries_of_one_write_apply_once,
             a_retry_with_its_object_keys_reordered_is_a_duplicate,
             write_ids_are_per_herd,
             a_snapshot_is_the_fold_of_every_event_up_to_its_cursor,
