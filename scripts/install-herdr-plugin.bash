@@ -129,8 +129,9 @@ offer_herdr_plugin() {
   elif ((status != 0)); then
     echo "install: herdr plugin $verb failed; the rest of the install is unaffected" >&2
   else
-    herdr_plugin_installed=1
     case $verb in
+      # herdr exits 0 when its own install preview is declined, so only a listing proves it.
+      install) [[ -z "$(list_herdr_plugin)" ]] || herdr_plugin_installed=1 ;;
       update) say_updated_herdr_plugin "$version" "$ours" "$from" ;;
       reinstall) say_reinstalled_herdr_plugin "$version" "$release" ;;
     esac

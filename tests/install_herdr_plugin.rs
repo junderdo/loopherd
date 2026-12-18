@@ -162,6 +162,9 @@ case "$*" in
   "plugin install"* | "plugin update"*)
     [ ! -e '{stub_dir}/fails' ] || {{ echo "herdr: no network" >&2; exit 1; }}
     [ ! -e '{stub_dir}/updated.json' ] || mv '{stub_dir}/updated.json' '{stub_dir}/list.json'
+    case "$*" in
+      "plugin install"*) [ -e '{stub_dir}/list.json' ] || [ -e '{stub_dir}/preview-declined' ] || cp '{stub_dir}/fresh.json' '{stub_dir}/list.json' ;;
+    esac
     echo "herdr says: done" ;;
 esac
 "#
@@ -183,6 +186,7 @@ exec "$@"
 "#
             ),
         );
+        fs::write(stub.join("fresh.json"), plugin_list(&github_entry("0.3.0"))).unwrap();
         Sandbox {
             dir,
             root,
@@ -518,6 +522,20 @@ fn a_plugin_already_installed_and_left_as_is_is_marked() {
         &["--with-herdr-plugin"]
     ));
     assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+}
+
+/// herdr exits 0 when its own install preview is declined, installing nothing.
+#[test]
+fn an_install_that_leaves_no_plugin_is_not_marked() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.stub.join("preview-declined"), "").unwrap();
+
+    assert!(!marks_the_plugin(
+        &sandbox,
+        &sandbox.path(),
+        &["--with-herdr-plugin"]
+    ));
+    assert_eq!(sandbox.changes(), [format!("{INSTALL} --yes")]);
 }
 
 #[test]
