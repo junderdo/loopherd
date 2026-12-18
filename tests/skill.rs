@@ -448,7 +448,7 @@ const SEND_BACK_ONLY_BLOCKING: [&str; 12] = [
     "never hold the merge",
     "one follow-up task per PR",
     "when the member has a next PR in the same card's stack, into that PR's scope",
-    "is each previous blocking finding fixed, or its pushback accepted on ground (a) or (b), and does the fix diff introduce a new correctness or safety bug?",
+    "is each previous forwarded blocking finding fixed, or its pushback accepted on ground (a) or (b), and does the fix diff introduce a new correctness or safety bug?",
     "never fails the round",
 ];
 
@@ -607,7 +607,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
     }
 }
 
-const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 9] = [
+const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 11] = [
     "sort it into blocking, follow-up, nit or drop against the bar above, before forwarding a failing round's blocking findings, and at the gathering for minors and nits",
     "A drop is a finding that is wrong, a duplicate, already fixed on the head, or already covered by an open card",
     "Every re-sort and every drop carries a one-line reason",
@@ -617,6 +617,8 @@ const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 9] = [
     "The blocking comment lists what goes back, then each downgraded or dropped finding with its reason",
     "The one gathered nit comment lists each minor's follow-up, each nit and each drop with its reason; there is no separate triage comment",
     "The human reverses a triage call by telling the shepherd",
+    "A finding ruled in a review file's `## Pushback` is never re-sorted or dropped on any ground: a rejected one is forwarded as blocking with its ruling, and one accepted on (b) stays a minor through the gathering and is never raised back as an unfixed earlier blocker",
+    "Only the human reverses a ruling, by telling the shepherd",
 ];
 
 #[test]
