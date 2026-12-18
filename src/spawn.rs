@@ -144,6 +144,8 @@ pub struct MemberOf {
     pub attended: Option<Attended>,
     /// Holds no `max` slot.
     pub no_slot: bool,
+    /// Its released lives fold into one `stats` run.
+    pub fold: bool,
     pub started_by: Option<crate::ledger::StartedBy>,
 }
 
@@ -353,6 +355,7 @@ pub fn spawn(
         attended: req.member_of.as_ref().and_then(|m| m.attended.clone()),
         started_by: req.member_of.as_ref().and_then(|m| m.started_by.clone()),
         no_slot: req.member_of.as_ref().is_some_and(|m| m.no_slot),
+        fold: req.member_of.as_ref().is_some_and(|m| m.fold),
         after_merge: None,
         unsandboxed: None,
         sockets_unblocked: None,
@@ -1633,6 +1636,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
             started_by: None,
         }
     }

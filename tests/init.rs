@@ -9005,6 +9005,7 @@ fn the_github_grill_batch_template_takes_the_issues_settings_on_a_docs_branch() 
             "branch",
             "context_limit",
             "done",
+            "fold",
             "merged",
             "name",
             "params",
@@ -9023,6 +9024,7 @@ fn the_github_grill_batch_template_takes_the_issues_settings_on_a_docs_branch() 
         template["prompt_file"].as_str(),
         Some("widgets-grill-batch.md")
     );
+    assert_eq!(template["fold"].as_bool(), Some(true));
 }
 
 impl Fixture {

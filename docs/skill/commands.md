@@ -97,7 +97,14 @@ refuses.
   (started before; an `--until` at or before `--since` is refused; a date
   means midnight UTC, so `--until` excludes that day),
   `--json` (the per-model split, and `templates`); it marks nothing read.
-  Runs without a template are summarized as `-`, `null` in JSON.
+  Runs without a template are summarized as `-`, `null` in JSON. A member of
+  a `fold = true` template (D273) gets one row across its lives: each
+  `released` life folds into its name's next, open or retired, with `lives`
+  counting them, `total`, `rounds` and tokens summed over the lives, `waited`
+  the gaps from one life's retirement to the next's start, and the last
+  life's outcome; under `--since`/`--until` only the lives started in the
+  window fold. Other rows print `-` for both (`lives` and `waited_secs`
+  `null` in JSON).
   To judge a template or prompt change, run it once per window, before and
   after, and compare the template's lines (D92).
 - `loopherd retire <name>` marks a member finished in the ledger only;

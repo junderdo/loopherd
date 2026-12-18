@@ -357,6 +357,7 @@ pub(crate) mod tests {
             role,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,

@@ -327,7 +327,9 @@ enum Command {
     /// `--until`; the lead gets no row. `gates`, `re-gates`, `gate time` and
     /// `lead wait` (the first unanswered `done` to the lead's next gate, PR
     /// review or merge)
-    /// come from the gate runs the lead's broker records. To judge a template or prompt change,
+    /// come from the gate runs the lead's broker records. A `fold = true`
+    /// template's member gets one row across its released lives: `lives`
+    /// counts them and `waited` sums the gaps between them; `-` otherwise. To judge a template or prompt change,
     /// run it over the window before and the window after. Read-only, and
     /// marks no report read.
     Stats {
