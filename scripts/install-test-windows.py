@@ -2,8 +2,8 @@
 
 Usage: install-test-windows.py <piped|pty> <install.ps1 url> <log> <exit code file>
 
-piped starts Windows PowerShell with no console, as a non-interactive caller
-would; pty starts it on a pseudoconsole (pywinpty's ConPTY) and presses Enter
+piped starts Windows PowerShell on a console of its own that no window shows,
+with stdin from NUL, so nobody answers; pty starts it on a pseudoconsole (pywinpty's ConPTY) and presses Enter
 every second, so each question takes its default.
 """
 
@@ -26,7 +26,7 @@ def piped(url, log):
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=subprocess.STDOUT,
-            creationflags=subprocess.DETACHED_PROCESS,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
         try:
             return child.wait(timeout=LIMIT)
@@ -40,7 +40,7 @@ def pty(url, log):
     from winpty import PtyProcess
 
     # Wide, so the console wraps none of the lines the checks look for.
-    child = PtyProcess.spawn(powershell(url), dimensions=(50, 400))
+    child = PtyProcess.spawn(powershell(url), dimensions=(500, 400))
     with open(log, "w", encoding="utf-8") as out:
 
         def copy_out():
@@ -75,6 +75,8 @@ def pty(url, log):
 
 
 def main():
+    # A pipe takes the ANSI code page, which can't encode the splash's block characters.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     mode, url, log, code_file = sys.argv[1:]
     code = piped(url, log) if mode == "piped" else pty(url, log)
     if mode == "piped":

@@ -69,7 +69,7 @@ fn lists_every_archive_in_sha256sums() {
 
 #[test]
 fn refuses_a_tag_that_isnt_a_release_tag_and_writes_nothing() {
-    for tag in ["1.2.3", "v1.2.3/x", "v1.2.3'", ""] {
+    for tag in ["1.2.3", "v1x.2.3", "v1.2.3.4", "v1.2.3/x", "v1.2.3'", "v1.2.3\nv1.2.4", ""] {
         let dist = dist_with_archives();
         let out = stamp(dist.path(), tag);
         assert!(!out.status.success(), "{tag}: {out:?}");

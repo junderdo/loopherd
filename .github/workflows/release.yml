@@ -150,8 +150,9 @@ jobs:
           python=python3
           [ "$RUNNER_OS" != Windows ] || python=python
           (cd releases && exec "$python" -m http.server 8000 --bind 127.0.0.1) >/dev/null 2>&1 &
-          for _ in $(seq 30); do
-            curl -fsS -o /dev/null "http://127.0.0.1:8000/download/$TAG/SHA256SUMS" && break
+          for try in $(seq 30); do
+            curl -fsS -o /dev/null "http://127.0.0.1:8000/download/$TAG/SHA256SUMS" 2>/dev/null && break
+            [ "$try" -lt 30 ] || { echo "the release server never answered" >&2; exit 1; }
             sleep 1
           done
           if [ -n "$IMAGE" ]; then

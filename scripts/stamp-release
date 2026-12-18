@@ -19,11 +19,9 @@ die() {
 dist=$1
 tag=$2
 # The tag goes into a sed expression, so nothing but a release tag may pass.
-case "$tag" in
-  *[!0-9A-Za-z.-]*) die "'$tag' isn't a release tag vX.Y.Z" ;;
-  v[0-9]*.[0-9]*.[0-9]*) ;;
-  *) die "'$tag' isn't a release tag vX.Y.Z" ;;
-esac
+printf '%s\n' "$tag" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' ||
+  die "'$tag' isn't a release tag vX.Y.Z"
+[ "$(printf '%s\n' "$tag" | wc -l)" -eq 1 ] || die "'$tag' isn't a release tag vX.Y.Z"
 scripts=$(cd "$(dirname "$0")" && pwd)
 if command -v sha256sum >/dev/null; then
   sha256=sha256sum
