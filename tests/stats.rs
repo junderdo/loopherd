@@ -241,8 +241,106 @@ fn each_herd_gets_a_summary_of_medians_and_maxima() {
     );
 }
 
+/// grill-1 retired and grill-2 open from the attended `grill`, beside lh-1 from `card`.
+fn attended_beside_a_worker(state: &Path) {
+    write_ledger(
+        state,
+        &[
+            Member::new("grill-1", "2026-11-01T00:00:00Z")
+                .template("grill")
+                .attended()
+                .retired("2026-11-01T02:00:00Z"),
+            Member::new("grill-2", "2026-11-02T00:00:00Z")
+                .template("grill")
+                .attended(),
+            Member::new("lh-1", "2026-11-01T00:00:00Z").retired("2026-11-01T05:00:00Z"),
+        ],
+    );
+    write_mailbox(state, "grill-1", &[("2026-11-01T01:00:00Z", "done")]);
+    write_mailbox(state, "lh-1", &[("2026-11-01T02:00:00Z", "done")]);
+}
+
 #[test]
-fn attended_members_are_left_out() {
+fn attended_runs_get_marked_rows_in_both_tables() {
+    let state = tempfile::tempdir().unwrap();
+    attended_beside_a_worker(state.path());
+
+    let out = stdout(&run(state.path(), &[]));
+
+    let row = |name: &str| -> Vec<String> {
+        out.lines()
+            .find(|l| l.trim_start().starts_with(name))
+            .unwrap_or_else(|| panic!("no {name} row in:\n{out}"))
+            .split_whitespace()
+            .map(String::from)
+            .collect()
+    };
+    assert_eq!(
+        row("grill-1")[..6],
+        [
+            "grill-1",
+            "(attended)",
+            "grill",
+            "2026-11-01",
+            "00:00",
+            "1h00m"
+        ],
+        "{out}"
+    );
+    assert_eq!(row("grill-1").last().unwrap(), "merged", "{out}");
+    assert_eq!(
+        row("grill-2")[..5],
+        ["grill-2", "(attended)", "grill", "2026-11-02", "00:00"],
+        "{out}"
+    );
+    assert_eq!(row("lh-1")[..2], ["lh-1", "card"], "{out}");
+}
+
+#[test]
+fn the_herd_summary_counts_no_attended_run() {
+    let state = tempfile::tempdir().unwrap();
+    attended_beside_a_worker(state.path());
+
+    let out = stdout(&run(state.path(), &[]));
+
+    assert!(
+        out.contains(
+            "  summary: 1 members: 1 merged; first done median 2h00m, max 2h00m; \
+             rounds median 1; merge wait median 3h00m, max 3h00m; \
+             total median 5h00m, max 5h00m;"
+        ),
+        "{out}"
+    );
+    let json = json(state.path(), &[]);
+    let summary = &json["herds"][0]["summary"];
+    assert_eq!(summary["members"], 1);
+    assert_eq!(summary["outcomes"]["merged"], 1);
+    assert_eq!(summary["total"]["median_secs"], 18_000);
+}
+
+#[test]
+fn an_attended_template_gets_its_own_marked_line() {
+    let state = tempfile::tempdir().unwrap();
+    attended_beside_a_worker(state.path());
+
+    let out = stdout(&run(state.path(), &[]));
+
+    assert!(
+        out.contains("\n  template card: 1 members: 1 merged; first done median 2h00m,"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "\n  template grill (attended): 1 members: 1 merged; \
+             first done median 1h00m, max 1h00m; rounds median 1; \
+             merge wait median 1h00m, max 1h00m; total median 2h00m, max 2h00m;"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_attended_and_an_unattended_run_of_one_template_are_summarized_apart() {
     let state = tempfile::tempdir().unwrap();
     write_ledger(
         state.path(),
@@ -251,14 +349,75 @@ fn attended_members_are_left_out() {
                 .template("grill")
                 .attended()
                 .retired("2026-11-01T02:00:00Z"),
-            Member::new("lh-1", "2026-11-01T00:00:00Z").retired("2026-11-01T05:00:00Z"),
+            Member::new("grill-2", "2026-11-02T00:00:00Z")
+                .template("grill")
+                .retired("2026-11-02T03:00:00Z"),
         ],
     );
 
     let out = stdout(&run(state.path(), &[]));
 
-    assert!(!out.contains("grill"), "{out}");
-    assert!(out.contains("summary: 1 members: 1 merged;"), "{out}");
+    assert!(
+        out.contains("\n  template grill: 1 members: 1 merged;"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\n  template grill (attended): 1 members: 1 merged;"),
+        "{out}"
+    );
+}
+
+#[test]
+fn json_marks_attended_runs_open_members_and_template_summaries() {
+    let state = tempfile::tempdir().unwrap();
+    attended_beside_a_worker(state.path());
+
+    let json = json(state.path(), &[]);
+
+    let herd = &json["herds"][0];
+    let by_name = |list: &str, name: &str| -> serde_json::Value {
+        herd[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} in {list}: {herd}"))
+            .clone()
+    };
+    assert_eq!(by_name("retired", "grill-1")["attended"], true);
+    assert_eq!(by_name("retired", "grill-1")["template"], "grill");
+    assert_eq!(by_name("open", "grill-2")["attended"], true);
+    assert_eq!(by_name("retired", "lh-1").get("attended"), None, "{herd}");
+    let templates = herd["templates"].as_array().unwrap();
+    let grill = templates
+        .iter()
+        .find(|t| t["template"] == "grill")
+        .unwrap_or_else(|| panic!("no grill template in {herd}"));
+    assert_eq!(grill["attended"], true);
+    assert_eq!(grill["summary"]["members"], 1);
+    let card = templates.iter().find(|t| t["template"] == "card").unwrap();
+    assert_eq!(card.get("attended"), None, "{herd}");
+}
+
+#[test]
+fn a_herd_with_only_attended_runs_is_shown_with_an_empty_summary() {
+    let state = tempfile::tempdir().unwrap();
+    write_ledger(
+        state.path(),
+        &[Member::new("grill-1", "2026-11-01T00:00:00Z")
+            .template("grill")
+            .attended()
+            .retired("2026-11-01T02:00:00Z")],
+    );
+
+    let out = stdout(&run(state.path(), &[]));
+
+    assert!(out.contains("grill-1 (attended)"), "{out}");
+    assert!(out.contains("  summary: 0 members: 0 merged;"), "{out}");
+    assert!(
+        out.contains("\n  template grill (attended): 1 members: 1 merged;"),
+        "{out}"
+    );
 }
 
 #[test]
