@@ -1023,13 +1023,12 @@ pub fn is_herdr(exe: &Path) -> bool {
     })
 }
 
-const CLAUDE_CODE_WRAPPER: &str = "@anthropic-ai/claude-code/cli-wrapper.cjs";
-
 /// A native install runs from `…/claude/versions/`; an npm install runs the
 /// package's own `bin/claude.exe` or its platform package's `claude`, or in
 /// versions before 2.1.113 is `node` running its `cli.js`, often through npm's
 /// `bin/claude` symlink. `node …/cli-wrapper.cjs`, the fallback invoked by hand
-/// when postinstall didn't run, only launches the platform package's `claude`.
+/// when postinstall didn't run or couldn't place the binary, only launches the
+/// platform package's `claude`.
 fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     let dirs: Vec<_> = exe
         .parent()
@@ -1058,7 +1057,7 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     let script = args.iter().skip(1).find(|a| !a.starts_with('-'));
     // A shebang launch puts the invoked path, not the symlink's target, in argv.
     let resolved = script.and_then(|s| procs.resolve(pid, s));
-    let names_wrapper = |path: &str| package_path(path).ends_with(CLAUDE_CODE_WRAPPER);
+    let names_wrapper = |path: &str| in_claude_code(path).as_deref() == Some("cli-wrapper.cjs");
     if script.is_some_and(|s| names_wrapper(s))
         || resolved
             .as_ref()
@@ -1071,11 +1070,17 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
 }
 
 fn names_claude_code(path: &str) -> bool {
+    in_claude_code(path).is_some()
+}
+
+/// The part of `path` after its last `@anthropic-ai/claude-code/` folder.
+fn in_claude_code(path: &str) -> Option<String> {
     let path = package_path(path);
     let parts: Vec<_> = path.split('/').collect();
-    parts
+    let at = parts
         .windows(3)
-        .any(|w| w[0] == "@anthropic-ai" && unretired(w[1]) == "claude-code")
+        .rposition(|w| w[0] == "@anthropic-ai" && unretired(w[1]) == "claude-code")?;
+    Some(parts[at + 2..].join("/"))
 }
 
 /// npm's update moves a package folder it replaces to `.<name>-<hash>`
@@ -1797,7 +1802,8 @@ mod tests {
     }
 
     /// `node …/claude-code/cli-wrapper.cjs`, run by hand when postinstall
-    /// didn't, spawns the platform package's native binary and waits on it.
+    /// didn't run or couldn't place the binary, spawns the platform package's
+    /// native binary and waits on it.
     #[test]
     fn a_claude_run_from_its_platform_package_is_the_claude_not_its_node_wrapper() {
         let wrapper = "/usr/lib/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs";
@@ -1842,6 +1848,22 @@ mod tests {
                 start: 300
             })
         );
+    }
+
+    #[test]
+    fn a_wrapper_whose_package_an_update_moved_aside_is_still_not_a_claude() {
+        let retired = "/usr/lib/node_modules/@anthropic-ai/.claude-code-KQvZwdgF";
+        let native = format!("{retired}/node_modules/@anthropic-ai/claude-code-linux-x64/claude");
+        let mut p = FakeProcs::default();
+        p.add(10, "/usr/bin/herdr", 1, 100);
+        p.add(20, "/bin/bash", 10, 200);
+        p.add(25, NODE, 20, 250);
+        p.set_cmdline(25, &["node", "cli-wrapper.cjs"]);
+        p.link("cli-wrapper.cjs", &format!("{retired}/cli-wrapper.cjs"));
+        p.add(30, &native, 25, 300);
+
+        assert!(!is_claude(&p, 25, Path::new(NODE)));
+        assert!(is_top_level(&p, 30));
     }
 
     #[test]
