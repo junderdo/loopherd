@@ -36,6 +36,24 @@ pub fn rules() -> Vec<String> {
         .collect()
 }
 
+/// Whether `settings` allows every rule, whoever added them; false when it
+/// is missing or unreadable.
+pub fn present(settings: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(settings) else {
+        return false;
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let allowed = root["permissions"]["allow"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    rules()
+        .iter()
+        .all(|rule| allowed.iter().any(|a| a.as_str() == Some(rule)))
+}
+
 /// `allows` in loopherd's state dir.
 pub fn record_path(state_dir: &Path) -> PathBuf {
     state_dir.join("allows")
