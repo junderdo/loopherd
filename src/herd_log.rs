@@ -137,6 +137,9 @@ pub enum Followed {
     Event(Event),
     /// Every event appended so far has been read, through this cursor.
     CaughtUp(u64),
+    /// The events after the cursor were compacted away: the herd's state is
+    /// this snapshot instead, and following goes on after its cursor.
+    Restarted(Snapshot),
 }
 
 /// One herd's log followed after a cursor, as the socket's `follow` serves it.
