@@ -755,6 +755,18 @@ fn install_ps1_runs_the_bash_offers_under_git_bash() {
             .is_file()
     );
     assert!(installed.join("agents/builder.md").is_file());
+    let summary = stdout
+        .find("install: summary")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    let next = stdout.find("install: next: loopherd start").unwrap();
+    assert!(summary < next, "{stdout}");
+    for line in [
+        "  agent types: skipped; to add: run the installer again on a terminal",
+        "  herdr plugin: skipped; to add: herdr plugin install junderdo/loopherd/herdr-plugin-windows --ref v0.0.7",
+        "  allow rules: skipped; to add: loopherd install-allows",
+    ] {
+        assert!(stdout.contains(line), "{line}\n---\n{stdout}");
+    }
 }
 
 /// PATH led by a Git Bash `herdr` at 0.9.5 that lists `plugins` as its
@@ -886,6 +898,11 @@ fn install_ps1_under_update_refreshes_the_extras_without_asking() {
     );
     assert!(!stdout.contains("no terminal"), "{stdout}");
     assert!(!stdout.contains(RESTART_HERDR), "{stdout}");
+    assert!(
+        stdout
+            .contains("  agent types: not offered; to add: run the installer again on a terminal"),
+        "{stdout}"
+    );
 }
 
 #[test]

@@ -368,7 +368,7 @@ fn yes_on_a_terminal_installs_the_plugin_and_prints_herdrs_result() {
     };
 
     assert!(
-        out.contains("Install loopherd's herdr plugin (junderdo/loopherd/herdr-plugin)? [y/N]"),
+        out.contains("Install loopherd's herdr plugin (junderdo/loopherd/herdr-plugin)? [Y/n]"),
         "{out}"
     );
     assert_eq!(sandbox.changes(), [INSTALL]);
@@ -392,10 +392,21 @@ fn the_plugin_question_comes_after_the_agent_types_and_skills() {
 }
 
 #[test]
+fn enter_on_a_terminal_installs_the_plugin() {
+    let sandbox = Sandbox::new();
+
+    let Some(_) = sandbox.on_terminal("") else {
+        return;
+    };
+
+    assert_eq!(sandbox.changes(), [INSTALL]);
+}
+
+#[test]
 fn no_on_a_terminal_installs_nothing() {
     let sandbox = Sandbox::new();
 
-    let Some(out) = sandbox.on_terminal("") else {
+    let Some(out) = sandbox.on_terminal("n") else {
         return;
     };
 
@@ -414,7 +425,7 @@ fn an_older_plugin_is_offered_an_update() {
 
     assert!(
         out.contains(
-            "Update loopherd's herdr plugin (installed 0.2.9, this checkout 0.3.0)? [y/N]"
+            "Update loopherd's herdr plugin (installed 0.2.9, this checkout 0.3.0)? [Y/n]"
         ),
         "{out}"
     );
