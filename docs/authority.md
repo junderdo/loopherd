@@ -340,6 +340,41 @@ loopherd authority pair --url https://192.168.1.20:7443
 Telling the shepherd, pausing a single member, and feeding a named card
 aren't on the page yet.
 
+## Host on a remote authority
+
+A host can publish its herds to an authority it doesn't run, such as a
+cloud one, instead of serving them itself
+([D279](decisions/D279.md), [D334](decisions/D334.md)). The herds, their
+members and every command stay on the host; the authority only stores.
+
+On the host, pair with `--host`. It pairs even while herds are live, and
+sets `[authority] url` in config.toml instead of joining:
+
+```sh
+loopherd authority join https://<authority>:<port> --host
+```
+
+Then keep the host loop running, as you would `serve`:
+
+```sh
+loopherd host
+```
+
+It publishes the herds' state and members' pane states, and runs the
+`tell`, `feed`, `pause`, `resume` and `mark_read` requests other machines
+send, each once, answering under this machine's device name. It keeps its
+place in the state dir, so a restart neither skips nor repeats a request.
+Stop it with Ctrl+C or SIGTERM: it finishes the request it is running,
+starts no other, and exits. Only a crash during a run may repeat it.
+Other machines `join` the same authority as in step 5.
+
+- Requests run as this host's own person, so an attended member takes a
+  `tell` from anyone the authority lets send one. The authority checks
+  each sender's role against the verb.
+- Pair the host as an owner's device: an operator's device can't answer
+  requests, and the host logs each answer the authority refuses.
+- The host must stay up, as with `serve` ([Keep the host up](#keep-the-host-up)).
+
 ## Keep the host up
 
 Joined machines reach the herd only through the host's `serve`. When the

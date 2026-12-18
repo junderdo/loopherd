@@ -143,7 +143,7 @@ impl Session<'_> {
             return self.reply(&frame);
         }
         let mut body = body.clone();
-        if body["kind"] == "request" {
+        if matches!(body["kind"].as_str(), Some("request" | "request.done")) {
             let holder = match self.current_holder() {
                 Ok(holder) => holder,
                 Err(end) => return Some(end),

@@ -13,6 +13,7 @@ use crate::authority::Authority;
 use crate::herd_log::{HerdLog, LogError};
 use crate::herd_state;
 use crate::herdr::{Agent, AgentStatus, Herdr};
+use crate::serve::requests::{Publishers, Writer};
 use crate::tui::watcher::{Signal, Watch};
 
 /// Runs passes until `stop` is set: every `poll`, and at once when herdr
@@ -30,7 +31,7 @@ pub fn run(mirror: &Mirror, herdr: &dyn Herdr, watch: &Watch, poll: Duration, st
         }
         let pass = mirror.pass(agents.as_deref());
         for failure in &pass.failed {
-            eprintln!("loopherd authority serve: {failure}");
+            eprintln!("loopherd: {failure}");
         }
         // herdr refuses a whole subscribe that names one pane it no longer has.
         let mut panes = pass.panes;
@@ -45,9 +46,11 @@ pub fn run(mirror: &Mirror, herdr: &dyn Herdr, watch: &Watch, poll: Duration, st
 }
 
 pub struct Mirror<'a> {
-    pub authority: &'a dyn Authority,
-    pub log: &'a dyn HerdLog,
-    pub home: &'a Path,
+    authority: &'a dyn Authority,
+    log: &'a dyn HerdLog,
+    home: &'a Path,
+    writer: Writer,
+    publishers: Publishers,
 }
 
 /// What one [`Mirror::pass`] did.
@@ -59,10 +62,27 @@ pub struct Pass {
     pub failed: Vec<String>,
 }
 
-impl Mirror<'_> {
+impl<'a> Mirror<'a> {
+    pub fn new(
+        authority: &'a dyn Authority,
+        log: &'a dyn HerdLog,
+        home: &'a Path,
+        writer: Writer,
+    ) -> Self {
+        Mirror {
+            authority,
+            log,
+            home,
+            writer,
+            publishers: Publishers::default(),
+        }
+    }
+
     /// Appends each herd's differences from its log's fold: every defined
-    /// herd, and every herd that has a log. `agents` is herdr's latest
-    /// answer; with `None`, pane states stay as the log holds them.
+    /// herd, and every herd with a log, so a removal reaches it, except one
+    /// another writer publishes, which is that writer's to keep.
+    /// `agents` is herdr's latest answer; with `None`, pane states stay as
+    /// the log holds them.
     pub fn pass(&self, agents: Option<&[Agent]>) -> Pass {
         let mut pass = Pass::default();
         let mut herds = BTreeSet::new();
@@ -71,7 +91,19 @@ impl Mirror<'_> {
             Err(e) => pass.failed.push(format!("the herd definitions: {e:#}")),
         }
         match self.log.herds() {
-            Ok(names) => herds.extend(names),
+            Ok(names) => {
+                let logged: Vec<String> = names
+                    .into_iter()
+                    .filter(|herd| !herds.contains(herd))
+                    .collect();
+                for herd in logged {
+                    match self.publishers.others(&self.writer, self.log, &herd) {
+                        Ok(false) => drop(herds.insert(herd)),
+                        Ok(true) => {}
+                        Err(e) => pass.failed.push(format!("{herd}: {e:#}")),
+                    }
+                }
+            }
             Err(e) => pass.failed.push(format!("the logs: {e}")),
         }
         for herd in herds {
@@ -97,7 +129,7 @@ impl Mirror<'_> {
         for (n, mut body) in (head + 1..).zip(herd_state::diff(&folded, &observed)) {
             body["actor"] = Value::from("host");
             self.log
-                .append(herd, &format!("authority:{prefix}-{n}"), body)
+                .append(herd, &self.writer.id(&format!("{prefix}-{n}")), body)
                 .map_err(|e| anyhow!(e))?;
         }
         Ok(panes)
@@ -178,11 +210,12 @@ mod tests {
         }
 
         fn mirror(&self) -> Mirror<'_> {
-            Mirror {
-                authority: &self.authority,
-                log: &self.log,
-                home: self.dir.path(),
-            }
+            Mirror::new(
+                &self.authority,
+                &self.log,
+                self.dir.path(),
+                Writer::Authority,
+            )
         }
 
         fn events(&self) -> Vec<(String, Value)> {
@@ -274,6 +307,59 @@ mod tests {
         );
         let state = desk.log.snapshot("alpha").unwrap().state;
         assert_eq!(state["herd"]["definition"], DEFINITION);
+    }
+
+    #[test]
+    fn a_device_publishing_to_a_remote_authority_writes_under_its_own_name() {
+        let desk = Desk::new();
+        let publish = || {
+            let desktop = Writer::Device("desktop".into());
+            let mirror = Mirror::new(&desk.authority, &desk.log, desk.dir.path(), desktop);
+            assert!(mirror.pass(None).failed.is_empty());
+        };
+        publish();
+        desk.authority
+            .paused()
+            .write("alpha", "2026-12-17T10:00:00Z", None)
+            .unwrap();
+        publish();
+        let ids: Vec<String> = desk.events().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["desktop-adopt-1", "desktop-sync-2"]);
+    }
+
+    #[test]
+    fn a_herd_another_writer_adopted_is_left_to_it_and_one_adopted_here_is_published_removed() {
+        let desk = Desk::new();
+        let published = json!({"kind": "herd.defined", "actor": "host", "definition": DEFINITION, "prompts": {}});
+        desk.log
+            .append("gamma", "desktop-adopt-1", published)
+            .unwrap();
+        desk.pass();
+        std::fs::remove_file(desk.dir.path().join("herds/alpha.toml")).unwrap();
+        desk.pass();
+
+        let gamma = desk.log.read_after("gamma", 0).unwrap();
+        assert_eq!(gamma.len(), 1, "{gamma:?}");
+        let removed = desk.events().pop().unwrap();
+        assert_eq!(
+            removed,
+            (
+                "authority:sync-2".to_string(),
+                json!({"kind": "herd.removed", "actor": "host"})
+            )
+        );
+    }
+
+    #[test]
+    fn a_herd_a_client_wrote_to_first_is_still_published_removed_once_removed_here() {
+        let desk = Desk::new();
+        let resume = json!({"kind": "request", "verb": "resume"});
+        desk.log.append("alpha", "laptop-1", resume).unwrap();
+        desk.pass();
+        std::fs::remove_file(desk.dir.path().join("herds/alpha.toml")).unwrap();
+        desk.pass();
+        let (_, last) = desk.events().pop().unwrap();
+        assert_eq!(last, json!({"kind": "herd.removed", "actor": "host"}));
     }
 
     #[test]
@@ -486,12 +572,8 @@ mod tests {
         let desk = Desk::new().with_member("ann");
         let logs = desk.dir.path().join("authority/log");
         let mirror_into = |log: &dyn HerdLog| {
-            let pass = Mirror {
-                authority: &desk.authority,
-                log,
-                home: desk.dir.path(),
-            }
-            .pass(None);
+            let pass =
+                Mirror::new(&desk.authority, log, desk.dir.path(), Writer::Authority).pass(None);
             assert!(pass.failed.is_empty(), "{:?}", pass.failed);
         };
         let first = {

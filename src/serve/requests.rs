@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 
 use crate::authority::{Authority, EmbeddedAuthority};
@@ -34,6 +35,17 @@ pub struct Desk<'a> {
     pub spawn_waiter: SpawnWaiter,
     pub prs: &'a dyn crate::github::PullRequests,
     pub lfs: &'a dyn crate::lfs_lock::LockServers,
+    pub people: People,
+}
+
+/// Who a request's `actor` can name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum People {
+    /// The people in this host's `authority/devices.json`, as `serve` keeps them.
+    Local,
+    /// A remote authority's, which a host publishing to it can't read; every
+    /// request runs as this host's own person, as an owner.
+    Remote,
 }
 
 /// A request a client may send, as `docs/protocol.md` ("Requests") gives its body.
@@ -114,47 +126,174 @@ pub struct Done {
     pub message: String,
 }
 
-/// Finds each herd's requests that have no `request.done` yet and runs each once, in `seq` order.
+/// Who writes a host's events, as their write IDs show: `serve`, which is
+/// the authority, or a device publishing its herds to a remote authority.
+#[derive(Debug, Clone)]
+pub enum Writer {
+    Authority,
+    Device(String),
+}
+
+impl Writer {
+    /// The write ID of this writer's event `name`, such as `sync-4` or `done-12`.
+    pub fn id(&self, name: &str) -> String {
+        match self {
+            Writer::Authority => format!("authority:{name}"),
+            Writer::Device(device) => format!("{device}-{name}"),
+        }
+    }
+}
+
+/// Which herds another writer publishes, so a writer leaves them to it:
+/// those whose log holds another's `adopt-<n>` or `sync-<n>` events and
+/// none of its own. A herd no writer has published yet is read again.
 #[derive(Default)]
+pub struct Publishers(Mutex<BTreeMap<String, bool>>);
+
+impl Publishers {
+    /// Whether `herd`'s log is another writer's than `writer`.
+    pub fn others(&self, writer: &Writer, log: &dyn HerdLog, herd: &str) -> Result<bool> {
+        if let Some(&others) = self.0.lock().unwrap().get(herd) {
+            return Ok(others);
+        }
+        let events = match log.read_after(herd, 0) {
+            Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+            read => read,
+        }
+        .map_err(|e| anyhow!(e))?;
+        let mine = writer.id("");
+        let publishers: Vec<&str> = events
+            .iter()
+            .filter_map(|e| publisher(&e.write_id))
+            .collect();
+        let others = match publishers.contains(&mine.as_str()) {
+            true => Some(false),
+            false => publishers.first().map(|_| true),
+        };
+        if let Some(others) = others {
+            self.0.lock().unwrap().insert(herd.into(), others);
+        }
+        Ok(others == Some(true))
+    }
+}
+
+/// The writer's prefix of `write_id` when it names a published event, `<prefix>adopt-<n>` or `<prefix>sync-<n>`.
+fn publisher(write_id: &str) -> Option<&str> {
+    let numbered = write_id.trim_end_matches(|c: char| c.is_ascii_digit());
+    if numbered.len() == write_id.len() {
+        return None;
+    }
+    numbered
+        .strip_suffix("adopt-")
+        .or_else(|| numbered.strip_suffix("sync-"))
+}
+
+/// Finds the requests with no `request.done` yet of each herd defined here
+/// or no other writer publishes, and runs each once, in `seq` order.
 pub struct Requests {
+    writer: Writer,
+    publishers: Publishers,
+    /// Where each herd's place is kept between runs, `<herd>.json`; `None` rereads every log from its start.
+    store: Option<PathBuf>,
+    /// Once set, no request is started; the one running finishes and is answered.
+    stop: Arc<AtomicBool>,
     read: BTreeMap<String, u64>,
     waiting: BTreeMap<String, BTreeMap<u64, Value>>,
     /// Requests run whose `request.done` couldn't be appended yet, so they are never run again.
     unsent: BTreeMap<String, BTreeMap<u64, Value>>,
 }
 
+impl Default for Requests {
+    fn default() -> Self {
+        Requests {
+            writer: Writer::Authority,
+            publishers: Publishers::default(),
+            store: None,
+            stop: Arc::default(),
+            read: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            unsent: BTreeMap::new(),
+        }
+    }
+}
+
+/// A herd's place in its log as [`Requests::stored`] keeps it: every request
+/// up to `cursor` is answered or in `unsent`.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Place {
+    cursor: u64,
+    unsent: BTreeMap<u64, Value>,
+}
+
 impl Requests {
+    /// Answers as `writer`, keeping each herd's place under `dir`, so a restart neither skips nor repeats a request.
+    pub fn stored(writer: Writer, dir: PathBuf) -> Self {
+        Requests {
+            writer,
+            store: Some(dir),
+            ..Requests::default()
+        }
+    }
+
+    /// Stops starting requests once `stop` is set, so a stop never cuts one short.
+    pub fn stopping(self, stop: Arc<AtomicBool>) -> Self {
+        Requests { stop, ..self }
+    }
+
     /// Runs what is waiting; returns each herd that failed, and why.
     pub fn pass(&mut self, log: &dyn HerdLog, desk: &Desk) -> Vec<String> {
         let herds = match log.herds() {
             Ok(herds) => herds,
             Err(e) => return vec![format!("the logs: {e}")],
         };
-        herds
-            .iter()
-            .filter_map(|herd| self.herd(log, desk, herd).err())
-            .map(|(herd, e)| format!("{herd}: {e:#}"))
-            .collect()
+        let mut failed = vec![];
+        let defined = desk.authority.herds().names().unwrap_or_else(|e| {
+            failed.push(format!("the herd definitions: {e:#}"));
+            vec![]
+        });
+        let stop = self.stop.clone();
+        for herd in herds.iter().take_while(|_| !stop.load(Ordering::SeqCst)) {
+            let theirs = match defined.contains(herd) {
+                true => Ok(false),
+                false => self.publishers.others(&self.writer, log, herd),
+            };
+            let ran = theirs.and_then(|theirs| match theirs {
+                true => Ok(vec![]),
+                false => self.herd(log, desk, herd),
+            });
+            match ran {
+                Ok(dropped) => failed.extend(dropped.iter().map(|e| format!("{herd}: {e}"))),
+                Err(e) => failed.push(format!("{herd}: {e:#}")),
+            }
+        }
+        failed
     }
 
-    fn herd(
-        &mut self,
-        log: &dyn HerdLog,
-        desk: &Desk,
-        herd: &str,
-    ) -> Result<(), (String, anyhow::Error)> {
-        let failed = |e: anyhow::Error| (herd.to_string(), e);
-        self.read_new(log, herd).map_err(failed)?;
-        let unsent = std::mem::take(self.unsent.entry(herd.into()).or_default());
-        for (seq, done) in unsent {
-            self.answer(log, herd, seq, done).map_err(failed)?;
+    /// Runs `herd`'s waiting requests; returns why each answer refused for good was dropped.
+    fn herd(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
+        if !self.read.contains_key(herd) {
+            self.load(herd)?;
         }
-        let waiting = std::mem::take(self.waiting.entry(herd.into()).or_default());
-        for (seq, body) in waiting {
+        let caught_up = self.catch_up(log, desk, herd);
+        self.save(herd)?;
+        caught_up
+    }
+
+    fn catch_up(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
+        self.read_new(log, herd)?;
+        let mut dropped = self.send_unsent(log, herd)?;
+        while !self.stop.load(Ordering::SeqCst)
+            && let Some((seq, body)) = self.waiting.entry(herd.into()).or_default().pop_first()
+        {
             let done = done_body(seq, &body, &desk.run(herd, &body));
-            self.answer(log, herd, seq, done).map_err(failed)?;
+            self.unsent
+                .entry(herd.into())
+                .or_default()
+                .insert(seq, done);
+            self.save(herd)?;
+            dropped.extend(self.send_unsent(log, herd)?);
         }
-        Ok(())
+        Ok(dropped)
     }
 
     fn read_new(&mut self, log: &dyn HerdLog, herd: &str) -> Result<()> {
@@ -165,39 +304,65 @@ impl Requests {
         }
         .map_err(|e| anyhow!(e))?;
         let waiting = self.waiting.entry(herd.into()).or_default();
-        for Event {
-            seq,
-            write_id,
-            body,
-        } in events
-        {
-            match body["kind"].as_str() {
-                Some("request") => {
-                    waiting.insert(seq, body);
-                }
-                Some("request.done") if write_id.starts_with("authority:") => {
-                    if let Some(request) = body["request"].as_u64() {
-                        waiting.remove(&request);
-                    }
-                }
-                _ => {}
+        let unsent = self.unsent.entry(herd.into()).or_default();
+        for event in events {
+            if let Some(request) = answered(&event, &self.writer) {
+                waiting.remove(&request);
+            } else if event.body["kind"] == "request" && !unsent.contains_key(&event.seq) {
+                waiting.insert(event.seq, event.body);
             }
-            self.read.insert(herd.into(), seq);
+            self.read.insert(herd.into(), event.seq);
         }
         Ok(())
     }
 
-    fn answer(&mut self, log: &dyn HerdLog, herd: &str, seq: u64, done: Value) -> Result<()> {
-        match log.append(herd, &format!("authority:done-{seq}"), done.clone()) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                self.unsent
-                    .entry(herd.into())
-                    .or_default()
-                    .insert(seq, done);
-                Err(anyhow!(e).context(format!("answer request {seq}")))
+    /// Sends the answers not yet sent, stopping at one that may yet land; one
+    /// refused for good is dropped, so it can't hold up the rest, and returned.
+    fn send_unsent(&mut self, log: &dyn HerdLog, herd: &str) -> Result<Vec<String>> {
+        let unsent = self.unsent.entry(herd.into()).or_default();
+        let mut dropped = vec![];
+        while let Some((&seq, done)) = unsent.first_key_value() {
+            match log.append(herd, &self.writer.id(&format!("done-{seq}")), done.clone()) {
+                Ok(_) => {}
+                Err(e) if may_not_have_landed(&e) || matches!(e, LogError::RateLimited { .. }) => {
+                    return Err(anyhow!(e).context(format!("answer request {seq}")));
+                }
+                Err(e) => dropped.push(format!("answer request {seq}, dropped: {e}")),
             }
+            unsent.pop_first();
         }
+        Ok(dropped)
+    }
+
+    fn place_file(&self, herd: &str) -> Option<PathBuf> {
+        Some(self.store.as_ref()?.join(format!("{herd}.json")))
+    }
+
+    fn load(&mut self, herd: &str) -> Result<()> {
+        let place = match self.place_file(herd) {
+            Some(path) if path.exists() => {
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("read {}", path.display()))?;
+                serde_json::from_str(&text).with_context(|| format!("read {}", path.display()))?
+            }
+            _ => Place::default(),
+        };
+        self.read.insert(herd.into(), place.cursor);
+        self.unsent.insert(herd.into(), place.unsent);
+        Ok(())
+    }
+
+    fn save(&self, herd: &str) -> Result<()> {
+        let Some(path) = self.place_file(herd) else {
+            return Ok(());
+        };
+        let read = self.read.get(herd).copied().unwrap_or(0);
+        let first_waiting = self.waiting.get(herd).and_then(|w| w.keys().next());
+        let place = Place {
+            cursor: first_waiting.map_or(read, |seq| seq - 1),
+            unsent: self.unsent.get(herd).cloned().unwrap_or_default(),
+        };
+        crate::joined::write_replacing(&path, &serde_json::to_string(&place)?)
     }
 }
 
@@ -214,6 +379,8 @@ pub fn send(
     wait: Duration,
 ) -> Result<Done> {
     let seq = append_retrying(log, herd, write_id, request.body())?;
+    let host =
+        publisher_of(log, herd).map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?;
     let deadline = Instant::now() + wait;
     let not_yet = || {
         anyhow!(
@@ -223,12 +390,13 @@ pub fn send(
     };
     let (sent, received) = mpsc::channel();
     let mut follow = follow(herd, seq);
+    let answerer = host.clone();
     // Detached: a socket's follow blocks until its next event, which mustn't hold up giving up.
     std::thread::spawn(move || {
         loop {
             let next = follow.next();
             let last = next.is_err();
-            let answered = matches!(&next, Ok(Followed::Event(e)) if answers(e, seq));
+            let answered = matches!(&next, Ok(Followed::Event(e)) if answers(e, seq, &answerer));
             if sent.send(next).is_err() || last || answered {
                 return;
             }
@@ -237,7 +405,7 @@ pub fn send(
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match received.recv_timeout(left) {
-            Ok(Ok(Followed::Event(event))) if answers(&event, seq) => {
+            Ok(Ok(Followed::Event(event))) if answers(&event, seq, &host) => {
                 return Ok(Done {
                     code: event.body["code"].as_i64().unwrap_or(1) as i32,
                     message: event.body["message"].as_str().unwrap_or_default().into(),
@@ -273,10 +441,39 @@ impl WriteIds {
 }
 
 /// Whether `event` is the host's answer to request `seq`.
-pub(super) fn answers(event: &Event, seq: u64) -> bool {
-    event.body["kind"] == "request.done"
-        && event.body["request"] == seq
-        && event.write_id.starts_with("authority:")
+pub(super) fn answers(event: &Event, seq: u64, host: &Writer) -> bool {
+    answered(event, host) == Some(seq)
+}
+
+/// The request `event` answers, if it is a `request.done` from `host`, the
+/// writer that publishes the herd: one another device wrote answers nothing.
+fn answered(event: &Event, host: &Writer) -> Option<u64> {
+    let body = &event.body;
+    let by_host = match host {
+        Writer::Authority => event.write_id.starts_with("authority:"),
+        Writer::Device(device) => {
+            !event.write_id.starts_with("authority:") && body["actor"]["device"] == device.as_str()
+        }
+    };
+    match body["kind"] == "request.done" && by_host {
+        true => body["request"].as_u64(),
+        false => None,
+    }
+}
+
+/// The writer that publishes `herd`, whose answers alone count: the last whose
+/// `adopt-<n>` or `sync-<n>` events its log holds, else the authority itself.
+pub fn publisher_of(log: &dyn HerdLog, herd: &str) -> Result<Writer, LogError> {
+    let events = match log.read_after(herd, 0) {
+        Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+        Err(LogError::UnknownHerd(_)) => Ok(vec![]),
+        read => read,
+    }?;
+    let last = events.iter().rev().find_map(|e| publisher(&e.write_id));
+    Ok(match last.and_then(|prefix| prefix.strip_suffix('-')) {
+        Some(device) if last != Some("authority:") => Writer::Device(device.into()),
+        _ => Writer::Authority,
+    })
 }
 
 /// Retries of a write that may not have landed, and of one refused as `rate_limited`.
@@ -428,9 +625,11 @@ impl Desk<'_> {
     }
 
     /// Who sent `body`: the `actor` `serve` stamped on it from the token. A
-    /// request with none was written on the host, so it is the host's own person.
+    /// request with none was written on the host, and one through a remote
+    /// authority names people this host can't read: each is the host's own person.
     fn actor(&self, body: &Value) -> Result<Actor> {
-        let Some(id) = body["actor"]["person"].as_str() else {
+        let id = body["actor"]["person"].as_str();
+        let Some(id) = id.filter(|_| self.people == People::Local) else {
             return Ok(Actor {
                 requester: Requester::host(self.paths.config_dir()),
                 role: Role::Owner,
@@ -619,6 +818,7 @@ mod tests {
                 spawn_waiter: |_, _| Ok(()),
                 prs: &NO_PRS,
                 lfs: &crate::lfs_lock::GitLfs,
+                people: People::Local,
             }
         }
 
@@ -1142,6 +1342,346 @@ mod tests {
              with quota_exceeded: 20 herds per account"
         );
         assert_eq!(log.tried_ids(), ["laptop-1"]);
+    }
+
+    /// A remote authority as the host sees it: it stamps each `request` and
+    /// `request.done` with the writing device, and drops answers while `refusing`.
+    struct Remote {
+        log: Arc<InProcessLog>,
+        refusal: std::sync::Mutex<Option<String>>,
+    }
+
+    impl Remote {
+        fn over(host: &Host) -> Remote {
+            Remote {
+                log: host.log.clone(),
+                refusal: None.into(),
+            }
+        }
+
+        /// Refuses each answer with `refusal`, a transport failure's message, until given `None`.
+        fn refuse_answers(&self, refusal: Option<&str>) {
+            *self.refusal.lock().unwrap() = refusal.map(str::to_string);
+        }
+    }
+
+    impl HerdLog for Remote {
+        fn append(
+            &self,
+            herd: &str,
+            write_id: &str,
+            mut body: Value,
+        ) -> Result<Appended, LogError> {
+            let device = match body["kind"].as_str() {
+                Some("request") => write_id.split('-').next().unwrap_or_default(),
+                Some("request.done") if self.refusal.lock().unwrap().is_some() => {
+                    let refusal = self.refusal.lock().unwrap().clone().unwrap();
+                    return Err(LogError::Transport(refusal));
+                }
+                Some("request.done") => "desktop",
+                _ => return self.log.append(herd, write_id, body),
+            };
+            body["actor"] = json!({"person": "p-owner", "device": device});
+            self.log.append(herd, write_id, body)
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    fn hosting(host: &Host) -> Requests {
+        Requests::stored(
+            Writer::Device("desktop".into()),
+            host.state().join("authority/host"),
+        )
+    }
+
+    fn remote_desk(host: &Host) -> Desk<'_> {
+        Desk {
+            people: People::Remote,
+            ..host.desk()
+        }
+    }
+
+    fn tell(text: &str) -> Value {
+        json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": text})
+    }
+
+    #[test]
+    fn a_host_on_a_remote_authority_answers_under_its_own_write_id_once_across_a_restart() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        remote.append("alpha", "laptop-1", tell("rebase")).unwrap();
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+
+        assert_eq!(host.herdr.prompts().len(), 1);
+        assert_eq!(
+            host.dones("alpha"),
+            [(
+                "desktop-done-1".to_string(),
+                json!({
+                    "kind": "request.done", "request": 1, "verb": "tell",
+                    "code": 0, "message": "told lh-1; it's working",
+                    "actor": {"person": "p-owner", "device": "desktop"},
+                })
+            )]
+        );
+    }
+
+    #[test]
+    fn a_restart_sends_an_answer_that_never_landed_and_runs_what_waited_behind_it_once() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        remote.append("alpha", "laptop-1", tell("first")).unwrap();
+        remote.append("alpha", "laptop-2", tell("second")).unwrap();
+        remote.refuse_answers(Some("connection reset"));
+        assert_eq!(hosting(&host).pass(&remote, &remote_desk(&host)).len(), 1);
+
+        remote.refuse_answers(None);
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+
+        let prompts: Vec<String> = host.herdr.prompts().into_iter().map(|(_, p)| p).collect();
+        assert_eq!(prompts, ["first", "second"]);
+        let answered: Vec<(String, Value)> = host
+            .dones("alpha")
+            .into_iter()
+            .map(|(id, body)| (id, body["request"].clone()))
+            .collect();
+        assert_eq!(
+            answered,
+            [
+                ("desktop-done-1".to_string(), json!(1)),
+                ("desktop-done-2".to_string(), json!(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_refused_for_good_is_dropped_and_the_requests_behind_it_still_run() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        remote.append("alpha", "laptop-1", tell("first")).unwrap();
+        remote.append("alpha", "laptop-2", tell("second")).unwrap();
+        remote.refuse_answers(Some("forbidden: an operator may not answer a request"));
+        let failed = hosting(&host).pass(&remote, &remote_desk(&host));
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert!(failed[0].contains("forbidden"), "{failed:?}");
+
+        remote.refuse_answers(None);
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(host.herdr.prompts().len(), 2);
+        assert_eq!(host.dones("alpha"), []);
+    }
+
+    #[test]
+    fn a_stop_asked_for_mid_run_finishes_that_request_and_a_restart_runs_only_the_next() {
+        let host = Host::new();
+        let runs = host.state().join("runs");
+        let definition = format!(
+            "repo = {:?}\n[template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"p\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"echo run >> '{}'; sleep 1\"\nmax = 2\n",
+            host.state().join("repo").to_str().unwrap(),
+            runs.to_str().unwrap().replace('\\', "/"),
+        );
+        EmbeddedAuthority::at(host.state())
+            .herds()
+            .create("gamma", &definition, &[])
+            .unwrap();
+        let remote = Remote::over(&host);
+        let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
+        remote.append("gamma", "laptop-1", feed.clone()).unwrap();
+        remote.append("gamma", "laptop-2", feed).unwrap();
+        let ran = || {
+            std::fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let stopping = hosting(&host).stopping(stop.clone());
+            let runner = scope.spawn(|| {
+                let mut stopping = stopping;
+                stopping.pass(&remote, &remote_desk(&host))
+            });
+            let given_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while ran() == 0 {
+                assert!(std::time::Instant::now() < given_up, "the feed never ran");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(runner.join().unwrap(), Vec::<String>::new());
+        });
+        let answered = |host: &Host| -> Vec<Value> {
+            host.dones("gamma")
+                .into_iter()
+                .map(|(_, d)| d["request"].clone())
+                .collect()
+        };
+        assert_eq!((ran(), answered(&host)), (1, vec![json!(1)]));
+
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!((ran(), answered(&host)), (2, vec![json!(1), json!(2)]));
+    }
+
+    fn answered_by(device: &str, request: u64) -> Value {
+        json!({
+            "kind": "request.done", "request": request, "verb": "tell", "code": 0, "message": "not run",
+            "actor": {"person": "p-owner", "device": device},
+        })
+    }
+
+    #[test]
+    fn another_owner_devices_answer_cancels_nothing_on_a_served_herd() {
+        let host = Host::new();
+        host.send("alpha", "laptop-1", tell("rebase"));
+        host.send("alpha", "laptop-done-1", answered_by("laptop", 1));
+        host.pass(&mut Requests::default());
+        assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn only_the_publishers_answer_counts_on_a_hosted_herd() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        let published = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        remote
+            .append("alpha", "desktop-adopt-1", published)
+            .unwrap();
+        remote.append("alpha", "laptop-1", tell("rebase")).unwrap();
+        host.send("alpha", "phone-done-2", answered_by("phone", 2));
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(host.herdr.prompts().len(), 1);
+
+        let follow = host.follows();
+        let wait = std::time::Duration::from_secs(10);
+        let request = Request::Tell {
+            member: "lh-1".into(),
+            text: "rebase".into(),
+        };
+        let done = send(&remote, &follow, "alpha", "laptop-1", &request, wait).unwrap();
+        assert_eq!(done.message, "told lh-1; it's working");
+    }
+
+    #[test]
+    fn an_answer_a_device_wrote_that_its_authority_did_not_stamp_answers_nothing() {
+        let host = Host::new();
+        host.send("alpha", "laptop-1", tell("rebase"));
+        host.send(
+            "alpha",
+            "laptop-2",
+            json!({"kind": "request.done", "request": 1, "verb": "tell", "code": 0, "message": "forged"}),
+        );
+        host.pass(&mut Requests::default());
+        assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn requests_to_a_herd_another_writer_adopted_are_left_to_it() {
+        let host = Host::new();
+        let adopted = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        host.send("gamma", "desktop-adopt-1", adopted);
+        host.send(
+            "gamma",
+            "laptop-1",
+            json!({"kind": "request", "verb": "resume"}),
+        );
+        host.pass(&mut Requests::default());
+        assert_eq!(host.dones("gamma"), []);
+    }
+
+    #[test]
+    fn a_laptop_joined_to_the_remote_a_desktop_publishes_to_sees_its_herds_and_tells_its_member() {
+        use crate::authority::Authority;
+        use crate::serve::client::{Certificate, RemoteLog};
+        use crate::serve::mirror::Mirror;
+
+        let host = Host::new();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let authority = remote_dir.path().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        let devices = json!({"devices": [
+            {"name": "desktop", "token_sha256": crate::serve::trust::token_sha256("tok-desktop")},
+            {"name": "laptop", "token_sha256": crate::serve::trust::token_sha256("tok-laptop")},
+        ]});
+        std::fs::write(authority.join("devices.json"), devices.to_string()).unwrap();
+        let running = crate::serve::start(crate::serve::Config {
+            listen: vec!["127.0.0.1:0".parse().unwrap()],
+            dir: authority,
+            log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
+            head_timeout: crate::serve::HEAD_TIMEOUT,
+        })
+        .unwrap();
+        let device = |token: &str| {
+            let pin = Certificate::Pinned(running.fingerprint());
+            RemoteLog::new(running.addrs()[0].into(), pin, token).unwrap()
+        };
+        let desktop = device("tok-desktop");
+        let laptop = device("tok-laptop");
+
+        let stores = EmbeddedAuthority::at(host.state());
+        let desktop_writer = Writer::Device("desktop".into());
+        let mirror = Mirror::new(&stores, &desktop, host.state(), desktop_writer);
+        assert!(mirror.pass(None).failed.is_empty());
+
+        let laptop_state = tempfile::tempdir().unwrap();
+        let mut joined = crate::joined::JoinedAuthority::new(
+            Arc::new(laptop.clone()),
+            laptop_state.path(),
+            &[7; 32],
+        );
+        joined.sync().unwrap();
+        assert_eq!(joined.herds().names().unwrap(), ["alpha", "beta"]);
+        assert!(joined.ledger().entries().unwrap().contains_key("lh-1"));
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let done = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut requests = hosting(&host);
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let failed = requests.pass(&desktop, &remote_desk(&host));
+                    assert!(failed.is_empty(), "{failed:?}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            });
+            let follow =
+                |herd: &str, cursor: u64| Box::new(laptop.follow(herd, cursor)) as Box<dyn Follow>;
+            let tell = Request::Tell {
+                member: "lh-1".into(),
+                text: "rebase".into(),
+            };
+            let wait = std::time::Duration::from_secs(20);
+            let done = joined.send(&follow, "alpha", "laptop-1", &tell, wait);
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            done
+        });
+
+        assert_eq!(
+            done.unwrap(),
+            Done {
+                code: 0,
+                message: "told lh-1; it's working".into(),
+            }
+        );
+        assert_eq!(
+            host.herdr.prompts(),
+            [("lh-1".to_string(), "rebase".to_string())]
+        );
     }
 
     #[test]
