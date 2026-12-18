@@ -3224,8 +3224,9 @@ fn restart_broker_with(
 ) -> Result<()> {
     validate_name(lead)?;
     // Held until it returns: what makes its stop live, to brokers and to leads in any pid namespace.
+    // Records this process, as a lead holding the lock can't, so a lead's hold hides no restart owed.
     let restart = restart_file(paths, lead);
-    let Some(_restarting) = take_lock_at(&restart)? else {
+    let Some(_restarting) = take_lock_at(&restart, Lock::try_take)? else {
         bail!(
             "another loopherd broker-restart {lead} is running, or a process (a sandboxed lead's \
              loopherd, say) holds {} locked",
@@ -3652,10 +3653,13 @@ fn held(lock: &Path) -> bool {
 const LOCK_GRACE: Duration = Duration::from_secs(1);
 
 fn take_lock(paths: &Paths, lead: &str) -> Result<Option<Lock>> {
-    take_lock_at(&lock_file(paths, lead))
+    take_lock_at(&lock_file(paths, lead), Lock::try_take_keeping_contents)
 }
 
-fn take_lock_at(path: &Path) -> Result<Option<Lock>> {
+fn take_lock_at(
+    path: &Path,
+    take: fn(std::fs::File) -> std::io::Result<Option<Lock>>,
+) -> Result<Option<Lock>> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
@@ -3670,8 +3674,7 @@ fn take_lock_at(path: &Path) -> Result<Option<Lock>> {
         let attempt = file
             .try_clone()
             .with_context(|| format!("open {}", path.display()))?;
-        let lock = Lock::try_take_keeping_contents(attempt)
-            .with_context(|| format!("lock {}", path.display()))?;
+        let lock = take(attempt).with_context(|| format!("lock {}", path.display()))?;
         if lock.is_some() || Instant::now() >= given_up {
             return Ok(lock);
         }
@@ -4029,10 +4032,34 @@ fn owed_file(paths: &Paths, lead: &str) -> PathBuf {
 /// Whether a restart of `lead`'s broker failed, or never began, with no broker
 /// serving since; not while a restart is under way.
 pub fn restart_owed(paths: &Paths, lead: &str) -> bool {
-    let restart = restart_file(paths, lead);
     // Probed on both sides, so a restart that ends or begins around the read isn't counted owed.
-    !restarting(&restart) && owed_file(paths, lead).exists() && !restarting(&restart)
+    !restart_under_way(paths, lead)
+        && owed_file(paths, lead).exists()
+        && !restart_under_way(paths, lead)
 }
+
+/// Whether a `broker-restart` of `lead` runs: its lock is held by the live process recorded in
+/// it. A lead can lock the file but not write it, and in its own pid namespace sees no holder.
+pub fn restart_under_way(paths: &Paths, lead: &str) -> bool {
+    let restart = restart_file(paths, lead);
+    // A restart records itself a moment after it takes the lock.
+    let given_up = Instant::now() + RECORD_GRACE;
+    loop {
+        if !restarting(&restart) {
+            return false;
+        }
+        if crate::lock::live_holder(&restart).is_some() {
+            return true;
+        }
+        if Instant::now() >= given_up {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// How long a restart that just took its lock may take to record itself in it.
+const RECORD_GRACE: Duration = Duration::from_millis(50);
 
 /// Marks a restart of `lead`'s broker owed, as keeping a lead's changed `PATH` does.
 pub fn owe_restart(paths: &Paths, lead: &str) -> Result<()> {
@@ -4059,9 +4086,12 @@ pub mod testing {
 
     /// Holds `lead`'s restart lock, as a `broker-restart` under way does.
     pub fn hold_restart(paths: &crate::herd::Paths, lead: &str) -> crate::lock::Lock {
-        super::take_lock_at(&super::restart_file(paths, lead))
-            .unwrap()
-            .unwrap()
+        super::take_lock_at(
+            &super::restart_file(paths, lead),
+            crate::lock::Lock::try_take,
+        )
+        .unwrap()
+        .unwrap()
     }
 }
 
@@ -9428,6 +9458,35 @@ mod tests {
         assert!(restart_owed(&world.paths, "lead-h"));
     }
 
+    /// Locks `lead`'s restart file through a read-only fd, as a sandboxed lead's loopherd can.
+    fn hold_restart_read_only(paths: &Paths, lead: &str) -> Lock {
+        drop(testing::hold_restart(paths, lead));
+        let file = std::fs::File::open(restart_file(paths, lead)).unwrap();
+        Lock::try_take_keeping_contents(file).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_lead_holding_the_restart_lock_does_not_hide_a_restart_owed() {
+        let world = World::new();
+        testing::owe_restart(&world.paths, "lead-h");
+
+        let _held = hold_restart_read_only(&world.paths, "lead-h");
+
+        assert!(restart_owed(&world.paths, "lead-h"));
+    }
+
+    #[test]
+    fn a_killed_restarts_record_does_not_make_a_leads_hold_a_restart() {
+        let world = World::new();
+        testing::owe_restart(&world.paths, "lead-h");
+        let _held = hold_restart_read_only(&world.paths, "lead-h");
+        // This pid with another start: the killed restart's, since reused.
+        let record = format!("{} 1\n", std::process::id());
+        std::fs::write(restart_file(&world.paths, "lead-h"), record).unwrap();
+
+        assert!(restart_owed(&world.paths, "lead-h"));
+    }
+
     #[test]
     fn a_broker_that_starts_serving_pays_off_a_restart_owed() {
         let world = World::new();
@@ -9515,9 +9574,7 @@ mod tests {
     fn a_lead_waits_out_the_gap_while_a_restart_holds_its_lock_whatever_pids_it_sees() {
         let world = World::new();
         world.add(member("lh-1", Some("h")));
-        let restarting = take_lock_at(&restart_file(&world.paths, "lead-h"))
-            .unwrap()
-            .unwrap();
+        let restarting = testing::hold_restart(&world.paths, "lead-h");
         // The old broker's pid, which a lead in its own pid namespace can't see.
         std::fs::write(stop_file(&world.paths, "lead-h"), "999999").unwrap();
         std::fs::create_dir_all(requests_dir(&world.paths, "lead-h")).unwrap();
