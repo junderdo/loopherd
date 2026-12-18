@@ -321,26 +321,37 @@ fn sweep_leftovers(link: &Path) {
         return;
     };
     for entry in entries.filter_map(|e| e.ok()) {
-        let name = entry.file_name();
-        let Some(rest) = name
-            .to_str()
-            .and_then(|n| n.strip_prefix(&format!(".{NAME}.")))
-        else {
+        if !entry.file_name().to_str().is_some_and(is_swap_name) {
             continue;
-        };
+        }
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if (rest.ends_with(".tmp") || rest.ends_with(".old")) && meta.is_symlink() {
+        if meta.is_symlink() {
             let _ = crate::platform::remove_dir_link(&path);
-        } else if (rest.ends_with(".old") || rest.ends_with(".tmp")) && meta.is_dir() {
+        } else if meta.is_dir() {
             if holds_only_our_skill(&path) {
                 let _ = fs::remove_file(path.join("SKILL.md"));
             }
             let _ = fs::remove_dir(&path);
         }
     }
+}
+
+/// A `.loopherd.<pid>-<n>.tmp` or `.old` name, as `replace_old_copy` picks
+/// with `unique()`.
+fn is_swap_name(name: &str) -> bool {
+    let Some(middle) = name
+        .strip_prefix(&format!(".{NAME}."))
+        .and_then(|rest| rest.strip_suffix(".tmp").or(rest.strip_suffix(".old")))
+    else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    middle
+        .split_once('-')
+        .is_some_and(|(pid, n)| digits(pid) && digits(n))
 }
 
 pub fn uninstall(layout: &Layout) -> Result<Outcome> {
@@ -1672,6 +1683,35 @@ pub(crate) mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["loopherd"]);
+    }
+
+    #[test]
+    fn install_leaves_symlinks_at_names_loopherd_did_not_pick() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join(".claude/skills");
+        fs::create_dir_all(&link).unwrap();
+        let mine = [
+            ".loopherd.backup.old",
+            ".loopherd.backup.tmp",
+            ".loopherd.1-x.old",
+            ".loopherd.-1.old",
+            ".loopherd.1-.tmp",
+            ".loopherd.1-2-3.old",
+        ];
+        for name in mine {
+            std::os::unix::fs::symlink(dir.path(), link.join(name)).unwrap();
+        }
+
+        install(&linked(dir.path())).unwrap();
+
+        let mut names: Vec<_> = fs::read_dir(&link)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let mut expected: Vec<_> = mine.iter().chain(&["loopherd"]).copied().collect();
+        expected.sort();
+        assert_eq!(names, expected);
     }
 
     #[test]
