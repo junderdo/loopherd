@@ -20,7 +20,7 @@ write IDs. Clients act on the desktop through `request` events (below).
 
 - TLS only. There is no plain-text or unauthenticated mode. A client
   trusts an authority's certificate one of two ways, settled when it pairs
-  (D329):
+  (D330):
   - **Public.** The certificate chains to a root the client's machine
     trusts and names the URL's host. The client keeps no pin and accepts
     any certificate that does, so the authority can renew it. A cloud
@@ -420,7 +420,22 @@ and the log's last `seq` as `head`:
 A `cursor_compacted` error carries the refused `cursor` and the `seq` the
 log was compacted through as `compacted`:
 `{"type": "error", "code": "cursor_compacted", "message": "…", "cursor": 2, "compacted": 40}`.
+A `rate_limited` error carries how long to wait before sending the write
+again, as `retry_after_ms`:
+`{"type": "error", "code": "rate_limited", "message": "…", "write_id": "laptop-7f3c9a1e-0005", "retry_after_ms": 250}`.
 Clients act on `code` and these fields, never on `message`.
+
+**Caps.** Any authority may refuse a write over a cap it keeps, such as a
+hosted authority's limits on herds, devices, history, sockets, write rate
+or event size. `quota_exceeded` refuses it until the cap changes, so the
+client doesn't send it again; its `message` names the cap for the human.
+`rate_limited` refuses it for now: the client sends it again under the same
+write ID once `retry_after_ms` has passed, never sooner. A client that won't
+wait that long gives up on the write instead; `loopherd` gives up when
+`retry_after_ms` is over 30 s. Either may come as the HTTP
+answer to the upgrade of the socket a write was opened for, or as a frame
+naming the write's `write_id`, after which the socket stays open.
+`loopherd authority serve` keeps no caps and never sends either.
 
 | `code` | HTTP | On the socket | When |
 |---|---|---|---|
@@ -440,6 +455,8 @@ Clients act on `code` and these fields, never on `message`.
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
 | `forbidden` | | frame, socket stays open | A `request` whose verb the device's person's role doesn't allow |
+| `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write would go over a cap; not retried |
+| `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |
 
 A failed certificate check, against the pin or the roots, is the client's
@@ -467,7 +484,7 @@ served log directly, in the test that serves it.
 
 An authority whose certificate chains to a trusted root, and whose herds
 fold as the suite's fold does, runs every other check through the client
-(D329):
+(D330):
 
 ```bash
 LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<device token> \

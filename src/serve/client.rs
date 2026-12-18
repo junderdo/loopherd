@@ -109,6 +109,11 @@ impl RemoteLog {
     }
 
     pub(super) fn socket(&self, herd: &str) -> Result<Socket, LogError> {
+        self.open(herd, None)
+    }
+
+    /// Opens a socket to `herd`'s log; a refusal of the upgrade names `write_id`, the write it was opened for.
+    fn open(&self, herd: &str, write_id: Option<&str>) -> Result<Socket, LogError> {
         let mut request = format!("wss://{}{}", self.address.host_port, log_path(herd))
             .into_client_request()
             .map_err(transport)?;
@@ -120,7 +125,7 @@ impl RemoteLog {
         );
         let stream = self.tls_stream()?;
         let (socket, _) =
-            tungstenite::client(request, stream).map_err(|e| handshake_error(e, herd, None))?;
+            tungstenite::client(request, stream).map_err(|e| handshake_error(e, herd, write_id))?;
         Ok(socket)
     }
 }
@@ -227,7 +232,7 @@ impl Follow for Follower {
 
 impl HerdLog for RemoteLog {
     fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
-        let mut socket = self.socket(herd)?;
+        let mut socket = self.open(herd, Some(write_id))?;
         send(
             &mut socket,
             &json!({"type": "write", "write_id": write_id, "body": body}),
@@ -522,6 +527,11 @@ fn error_of(frame: &Value, herd: &str, write_id: Option<&str>) -> LogError {
         "unknown_herd" => LogError::UnknownHerd(herd.to_string()),
         "bad_write_id" => LogError::BadWriteId(write_id),
         "write_id_reused" => LogError::WriteIdReused(write_id),
+        "quota_exceeded" => LogError::QuotaExceeded { write_id, message },
+        "rate_limited" => LogError::RateLimited {
+            write_id,
+            retry_after_ms: frame["retry_after_ms"].as_u64().unwrap_or_default(),
+        },
         "cursor_ahead" => LogError::CursorAhead {
             cursor: frame["cursor"].as_u64().unwrap_or_default(),
             head: frame["head"].as_u64().unwrap_or_default(),

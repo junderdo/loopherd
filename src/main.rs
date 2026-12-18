@@ -1445,11 +1445,17 @@ fn host_only(command: &Command) -> Option<&'static str> {
 
 /// This machine's view of the authority it joined, caught up.
 fn joined_authority() -> Result<(joined::JoinedAuthority, serve::Joined)> {
+    let (mut authority, pairing) = joined_unsynced()?;
+    authority.sync()?;
+    Ok((authority, pairing))
+}
+
+/// This machine's view of the authority it joined, as last synced.
+fn joined_unsynced() -> Result<(joined::JoinedAuthority, serve::Joined)> {
     let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
     let pairing = serve::joined(&config)?;
     let log: std::sync::Arc<dyn herd_log::HerdLog> = std::sync::Arc::new(pairing.log.clone());
-    let mut authority = joined::JoinedAuthority::from_env(log, &pairing.key)?;
-    authority.sync()?;
+    let authority = joined::JoinedAuthority::from_env(log, &pairing.key)?;
     Ok((authority, pairing))
 }
 
@@ -1465,6 +1471,7 @@ fn run_joined_tell(name: &str, text: String) -> Result<i32> {
         .and_then(|record| record.herd.clone())
         .ok_or_else(|| anyhow!("{} has no herd member named {name}", pairing.url))?;
     send_requests(
+        &authority,
         &pairing,
         &[herd],
         &Request::Tell {
@@ -1484,11 +1491,16 @@ fn run_joined_request(herd: Option<&String>, request: &Request) -> Result<i32> {
         Some(herd) => vec![herd.clone()],
         None => authority.herds().names()?,
     };
-    send_requests(&pairing, &herds, request)
+    send_requests(&authority, &pairing, &herds, request)
 }
 
 /// Has the host run `request` once in each of `herds`, printing each answer; exits with the worst code.
-fn send_requests(pairing: &serve::Joined, herds: &[String], request: &Request) -> Result<i32> {
+fn send_requests(
+    authority: &joined::JoinedAuthority,
+    pairing: &serve::Joined,
+    herds: &[String],
+    request: &Request,
+) -> Result<i32> {
     let mut ids = serve::requests::WriteIds::new(&pairing.device);
     let remote = pairing.log.clone();
     let follow = move |herd: &str, cursor: u64| {
@@ -1497,7 +1509,7 @@ fn send_requests(pairing: &serve::Joined, herds: &[String], request: &Request) -
     let mut worst = 0;
     for herd in herds {
         let id = ids.next_id();
-        let done = serve::requests::send(&pairing.log, &follow, herd, &id, request, REQUEST_WAIT)?;
+        let done = authority.send(&follow, herd, &id, request, REQUEST_WAIT)?;
         for line in done.message.lines() {
             match done.code {
                 0 => println!("{line}"),
@@ -1530,14 +1542,14 @@ fn run_joined_herds(url: &str) -> Result<i32> {
 
 fn run_joined_status(options: Options, json: bool) -> Result<i32> {
     use std::io::IsTerminal;
-    let (authority, _) = joined_authority()?;
+    let (mut authority, _) = joined_unsynced()?;
     let format = match json {
         true => Format::Json,
         false => Format::Text {
             color: std::io::stdout().is_terminal(),
         },
     };
-    let out = joined::status(&authority, options, format)?;
+    let out = joined::status(&mut authority, options, format)?;
     print!("{}", out.stdout);
     for line in out.stderr.lines() {
         eprintln!("loopherd status: {line}");

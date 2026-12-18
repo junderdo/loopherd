@@ -29,6 +29,7 @@ use crate::ledger::{AgentRecord, Ledger, RemovedHerd};
 use crate::pause::{Pause, Reading};
 use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Marks, Pending, Read};
 use crate::report::{SinceHandoff, Skipped};
+use crate::serve::requests::{self, Done, Request};
 use crate::shepherd_resume::FileShepherd;
 use crate::status::{Format, Output};
 use crate::watch::WatchLocks;
@@ -71,6 +72,34 @@ pub struct Place {
     pub mailboxes: PathBuf,
     /// This machine's watch cursor per herd: the last `seq` it woke on or passed.
     pub watched: PathBuf,
+    /// The last write the authority refused with `quota_exceeded` or `rate_limited`.
+    refused: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Refused {
+    herd: String,
+    at: String,
+    write_id: String,
+    code: String,
+    /// What the authority said of the cap, or that the retries ran out.
+    detail: String,
+}
+
+impl Refused {
+    fn line(&self) -> String {
+        let Refused {
+            herd,
+            at,
+            write_id,
+            code,
+            detail,
+        } = self;
+        format!(
+            "herd {herd}, {at}: the authority refused write {write_id:?} with {code}{detail}; \
+             it isn't kept or sent again\n"
+        )
+    }
 }
 
 impl Place {
@@ -82,7 +111,36 @@ impl Place {
             cursors: authority.join("cursors").join(prefix),
             mailboxes: authority.join("mailboxes").join(prefix),
             watched: authority.join("watched").join(prefix),
+            refused: authority.join("refused").join(prefix),
         }
+    }
+
+    fn save_refused(&self, herd: &str, write_id: &str, refusal: &LogError) -> Result<()> {
+        let detail = match refusal {
+            LogError::QuotaExceeded { message, .. } => format!(": {message}"),
+            _ => ", retries used up".to_string(),
+        };
+        let refused = Refused {
+            herd: herd.to_string(),
+            at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
+            write_id: write_id.to_string(),
+            code: refusal.code().to_string(),
+            detail,
+        };
+        write_replacing(&self.refused, &serde_json::to_string(&refused)?)
+    }
+
+    fn clear_refused(&self) -> Result<()> {
+        match fs::remove_file(&self.refused) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", self.refused.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn load_refused(&self) -> Option<Refused> {
+        serde_json::from_str(&fs::read_to_string(&self.refused).ok()?).ok()
     }
 
     fn cursor(&self, herd: &str) -> PathBuf {
@@ -170,6 +228,42 @@ impl JoinedAuthority {
 
     pub fn place(&self) -> &Place {
         &self.place
+    }
+
+    /// Has the host run `request` in `herd`, as [`requests::send`] does. A
+    /// write the authority refuses over a cap is kept for `status` until a
+    /// later request is answered; it isn't kept to send again.
+    pub fn send(
+        &self,
+        follow: &dyn Fn(&str, u64) -> Box<dyn Follow>,
+        herd: &str,
+        write_id: &str,
+        request: &Request,
+        wait: Duration,
+    ) -> Result<Done> {
+        let sent = requests::send(&*self.log, follow, herd, write_id, request, wait);
+        let refusal = sent
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<LogError>());
+        match refusal {
+            Some(
+                refusal @ (LogError::QuotaExceeded {
+                    write_id: refused, ..
+                }
+                | LogError::RateLimited {
+                    write_id: refused, ..
+                }),
+            ) if refused == write_id => {
+                if let Err(e) = self.place.save_refused(herd, write_id, refusal) {
+                    return sent.with_context(|| format!("keep the refusal for status: {e:#}"));
+                }
+            }
+            // A stale line in `status` beats failing a request the host already ran.
+            _ if sent.is_ok() => drop(self.place.clear_refused()),
+            _ => {}
+        }
+        sent
     }
 
     /// Catches every herd on the authority up from its stored cursor, saves
@@ -830,10 +924,27 @@ impl Herdr for PaneStates<'_> {
     }
 }
 
+/// Syncs with the authority, then shows its herds. The last refused write
+/// is shown either way, since a cap that refused it may refuse the sync too.
+pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format) -> Result<Output> {
+    let mut out = match authority.sync() {
+        Ok(()) => herds_status(authority, options, format)?,
+        Err(e) => Output {
+            stdout: String::new(),
+            stderr: format!("{e:#}\n"),
+            code: 1,
+        },
+    };
+    if let Some(line) = authority.place.load_refused().map(|refused| refused.line()) {
+        out.stderr.push_str(&line);
+    }
+    Ok(out)
+}
+
 /// `loopherd status` from the fold: members as the desktop's herdr last
 /// showed them, the herds' pauses, and no task counts, whose sources run on
 /// the herd's host.
-pub fn status(authority: &JoinedAuthority, options: Options, format: Format) -> Result<Output> {
+fn herds_status(authority: &JoinedAuthority, options: Options, format: Format) -> Result<Output> {
     let pauses = crate::pause::Pauses {
         store: authority.paused(),
         herds: authority.herds(),
@@ -1388,6 +1499,153 @@ mod status_tests {
         })
     }
 
+    fn refused_lines(joined: &mut JoinedAuthority) -> Vec<String> {
+        let out = status(joined, Options::default(), Format::Text { color: false }).unwrap();
+        out.stderr
+            .lines()
+            .filter(|line| line.contains("refused"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn status_shows_the_last_write_the_authority_refused_until_a_later_one_is_answered() {
+        let log = Arc::new(crate::test_fakes::RefusingLog::new([
+            LogError::QuotaExceeded {
+                write_id: "laptop-1".into(),
+                message: "20 herds per account".into(),
+            },
+        ]));
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
+        let follow = crate::test_fakes::answered;
+        let wait = Duration::from_secs(10);
+        let resume = crate::serve::requests::Request::Resume;
+
+        let refused = joined.send(&follow, "alpha", "laptop-1", &resume, wait);
+        let shown = refused_lines(&mut joined);
+        let answered = joined.send(&follow, "alpha", "laptop-2", &resume, wait);
+
+        assert!(refused.is_err());
+        let [line] = &shown[..] else {
+            panic!("{shown:?}")
+        };
+        let at = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+        let (day, _) = at.split_once('T').unwrap();
+        assert!(line.starts_with(&format!("herd alpha, {day}T")), "{line}");
+        assert!(
+            line.ends_with(
+                "Z: the authority refused write \"laptop-1\" with quota_exceeded: \
+                 20 herds per account; it isn't kept or sent again"
+            ),
+            "{line}"
+        );
+        assert_eq!(answered.unwrap().code, 0);
+        assert_eq!(refused_lines(&mut joined), Vec::<String>::new());
+    }
+
+    /// An authority that refuses every read, as a write-rate or socket cap would.
+    struct ReadsRefused;
+
+    impl HerdLog for ReadsRefused {
+        fn append(
+            &self,
+            _: &str,
+            write_id: &str,
+            _: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            Err(too_fast(write_id))
+        }
+        fn read_after(&self, _: &str, _: u64) -> Result<Vec<Event>, LogError> {
+            Err(too_fast(""))
+        }
+        fn snapshot(&self, _: &str) -> Result<Snapshot, LogError> {
+            Err(too_fast(""))
+        }
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            Err(too_fast(""))
+        }
+        fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
+            Err(too_fast(""))
+        }
+    }
+
+    fn too_fast(write_id: &str) -> LogError {
+        LogError::RateLimited {
+            write_id: write_id.into(),
+            retry_after_ms: 60_000,
+        }
+    }
+
+    #[test]
+    fn status_shows_the_saved_refusal_when_the_authority_refuses_its_sync_too() {
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(Arc::new(ReadsRefused), state.path(), &[1; 32]);
+        let resume = crate::serve::requests::Request::Resume;
+        let wait = Duration::from_secs(10);
+        let refused = joined.send(
+            &crate::test_fakes::answered,
+            "alpha",
+            "laptop-1",
+            &resume,
+            wait,
+        );
+
+        let out = status(
+            &mut joined,
+            Options::default(),
+            Format::Text { color: false },
+        )
+        .unwrap();
+
+        assert!(refused.is_err());
+        assert_eq!(out.code, 1);
+        assert_eq!(out.stdout, "");
+        let lines: Vec<&str> = out.stderr.lines().collect();
+        let [sync, saved] = lines[..] else {
+            panic!("{lines:?}")
+        };
+        assert_eq!(
+            sync,
+            "list the authority's herds: the authority refused the connection with rate_limited; \
+             retry after 60000 ms"
+        );
+        assert!(
+            saved.ends_with(
+                "Z: the authority refused write \"laptop-1\" with rate_limited, retries used up; \
+                 it isn't kept or sent again"
+            ),
+            "{saved}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_of_the_follow_after_the_write_landed_is_not_shown_as_a_refused_write() {
+        fn refused_follow(_: &str, _: u64) -> Box<dyn Follow> {
+            struct Refused;
+            impl Follow for Refused {
+                fn next(&mut self) -> Result<Followed, LogError> {
+                    Err(LogError::QuotaExceeded {
+                        write_id: String::new(),
+                        message: "32 sockets per herd".into(),
+                    })
+                }
+            }
+            Box::new(Refused)
+        }
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
+        let resume = crate::serve::requests::Request::Resume;
+        let wait = Duration::from_secs(10);
+
+        let sent = joined.send(&refused_follow, "alpha", "laptop-1", &resume, wait);
+
+        assert!(sent.is_err());
+        assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
+        assert_eq!(refused_lines(&mut joined), Vec::<String>::new());
+    }
+
     #[test]
     fn status_shows_each_member_as_the_desktops_herdr_last_did_and_the_herds_pause() {
         let log = Arc::new(InProcessLog::new(herd_state::fold));
@@ -1406,9 +1664,8 @@ mod status_tests {
         append(json!({"kind": "paused.set", "since": "2026-12-17T10:00:00Z", "reason": "lunch"}));
         let state = TempDir::new().unwrap();
         let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
-        joined.sync().unwrap();
 
-        let out = status(&joined, Options::default(), Format::Json).unwrap();
+        let out = status(&mut joined, Options::default(), Format::Json).unwrap();
 
         assert_eq!(out.code, 0, "{}", out.stderr);
         let json: Value = serde_json::from_str(&out.stdout).unwrap();
