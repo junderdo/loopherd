@@ -456,8 +456,8 @@ const MEMBER_PUSHBACK: [&str; 12] = [
     "any `pushback-<round - 1>.md`, and `review-<round - 1>-blocking.md`, which holds the ids",
     "A finding sent back with its ruling keeps its original id",
     "number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)",
-    "fix each, or reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the finding is wrong: the code doesn't fail as its scenario says, or (b) it isn't blocking under the bar above. Cost is never a ground",
-    "save that comment as `<scratch>/pr<n>/pushback-<round>.md`",
+    "the `loopherd tell` says, in these words: \"Fix each finding in the blocking comment, or reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the finding is wrong: the code doesn't fail as its scenario says, or (b) it isn't blocking: it's neither inside the acceptance criteria nor a correctness or safety bug the PR introduces. Cost is never a ground. Post one such line per finding you push back on, all in one PR comment, before your next `done`, and say in that `done` how many you fixed and how many you pushed back on.\"",
+    "Save the member's comment as `<scratch>/pr<n>/pushback-<round>.md`",
     "A `done` with an unchanged head still starts a round",
     "a `## Pushback` section ruling each pushback `accepted` or `rejected`, with a reason",
     "Accepted on (a), the finding is dropped; accepted on (b), it becomes a minor in that round's file, gathered as above",
@@ -478,6 +478,10 @@ fn review_rounds_let_a_member_push_back_with_wont_fix_and_the_next_round_rules()
         for rule in MEMBER_PUSHBACK {
             assert!(text.contains(rule), "{section} misses {rule:?}");
         }
+        assert!(
+            !text.contains("under the bar above"),
+            "{section} points the member at a bar it can't see"
+        );
     }
     assert!(
         brief.contains(
