@@ -2639,8 +2639,13 @@ fn run_more(p: &Paths) {
     ];
 
     /// Modules that may name herd paths: the embedded herd definitions, and the
-    /// authority's wire, whose `/v1/herds` routes are URLs rather than files.
-    const HERD_PATH_MODULES: &[&str] = &["herd/files.rs", "serve.rs"];
+    /// authority's wire, whose `/v1/herds` routes and `"herds"` keys aren't files.
+    const HERD_PATH_MODULES: &[&str] = &[
+        "herd/files.rs",
+        "serve.rs",
+        "serve/phone.rs",
+        "serve/phone/tests.rs",
+    ];
 
     #[test]
     fn only_the_herd_definitions_name_herd_paths() {
