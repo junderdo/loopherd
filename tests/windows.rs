@@ -1035,12 +1035,18 @@ fn install_ps1_counts_an_older_release_held_open_by_a_process_outside_it_as_stuc
         String::from_utf8_lossy(&first.stderr)
     );
     let root = programs(profile.path());
+    std::fs::create_dir(root.join("v0.0.6")).unwrap();
+    std::fs::copy(
+        root.join("v0.0.7/loopherd.exe"),
+        root.join("v0.0.6/loopherd.exe"),
+    )
+    .unwrap();
     // As a scanner might: opened sharing nothing, by a process whose image is elsewhere.
     let mut holder = hidden_powershell("powershell.exe")
         .args(["-NoProfile", "-Command"])
         .arg(format!(
             "$f = [IO.File]::Open('{}', 'Open', 'Read', 'None'); 'held'; [Console]::In.ReadLine() | Out-Null; $f.Dispose()",
-            root.join("v0.0.7/loopherd.exe").display()
+            root.join("v0.0.6/loopherd.exe").display()
         ))
         .env_remove("PSModulePath")
         .stdin(Stdio::piped())
@@ -1052,6 +1058,20 @@ fn install_ps1_counts_an_older_release_held_open_by_a_process_outside_it_as_stuc
         .read_line(&mut said)
         .unwrap();
     assert_eq!(said.trim(), "held");
+    // Through bin, as an update's own loopherd and a herd's hooks run while it installs.
+    let mut running = Command::new(root.join("bin/loopherd.exe"))
+        .arg("stop-hook")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        running.try_wait().unwrap().is_none(),
+        "stop-hook exited early"
+    );
 
     let out = install_ps1(
         profile.path(),
@@ -1062,13 +1082,17 @@ fn install_ps1_counts_an_older_release_held_open_by_a_process_outside_it_as_stuc
 
     drop(holder.stdin.take());
     holder.wait().unwrap();
+    drop(running.stdin.take());
+    running.wait().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!succeeded(&out), "{stdout}\n{stderr}");
     assert!(
-        stderr.contains("could not move") && stderr.contains("v0.0.7"),
+        stderr.contains("could not move") && stderr.contains("v0.0.6"),
         "{stderr}"
     );
+    assert!(!stderr.contains("v0.0.7"), "{stderr}");
+    assert!(root.join("v0.0.7/loopherd.exe").is_file());
     assert_eq!(
         std::fs::canonicalize(root.join("bin")).unwrap(),
         std::fs::canonicalize(root.join("v0.0.8")).unwrap()
