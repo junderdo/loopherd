@@ -619,7 +619,7 @@ enum Command {
     /// Print one of loopherd's user docs, the references `install-hook` writes
     /// beside the skill. Without a topic, list the topics.
     Docs {
-        /// tour, setup, install, glossary, herd-file, runbook or authority.
+        /// getting-started, tour, setup, install, glossary, herd-file, runbook or authority.
         topic: Option<String>,
     },
     /// Serve herd logs over TLS to paired devices (docs/protocol.md).
