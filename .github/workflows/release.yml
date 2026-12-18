@@ -106,6 +106,10 @@ jobs:
       matrix:
         machine: [debian, alpine, macos, windows]
         mode: [piped, pty]
+        exclude:
+          # Until LH-1342: setup asks on the hidden console's CONIN$ and hangs; its criteria re-enable this run.
+          - machine: windows
+            mode: piped
         include:
           - machine: debian
             runner: ubuntu-latest

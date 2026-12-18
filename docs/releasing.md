@@ -59,6 +59,11 @@ supported with migrations.
      through `pywinpty` on Windows) pressing Enter every second: the herdr
      plugin and mattpocock-skills offers take yes, the others no.
 
+   Windows runs only the pty run for now: on the hidden console of a piped
+   run, `loopherd setup` opens `CONIN$`, asks, and waits for an answer that
+   never comes. LH-1342 makes setup treat stdin that isn't a console as no
+   terminal, and turns the piped run back on.
+
    Each run checks the installer exits 0, `loopherd --version` names the
    tag, the Stop and SessionStart hooks are in Claude's `settings.json`, and
    the summary is printed with the extras' answers. `herdr` and `claude` are
