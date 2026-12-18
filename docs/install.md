@@ -298,9 +298,12 @@ is on; with it off, the terminal handles them.
 
 On Linux and macOS the plugin runs the `loopherd` on `PATH`, else
 `~/.local/bin/loopherd`; without one, its commands fail with a pointer to
-the README's install section. On Windows it needs `loopherd` on `PATH`, with
-no fallback and no message: a missing `loopherd.exe` shows only as a spawn
-failure in herdr's plugin log (D281). Either way the plugin never installs
+the README's install section. On Windows it needs `loopherd` on herdr's
+server's `PATH`, with no fallback and no message: a missing `loopherd.exe`
+shows only as a spawn failure in herdr's plugin log (D281). A running server
+keeps the `PATH` it started with, so restart herdr after `install.ps1` adds
+loopherd's `bin`; `where loopherd` in a new shell finding it proves nothing
+about the server (D286). Either way the plugin never installs
 loopherd or its hooks. herdr shows no action output on screen: read it,
 errors included, with `herdr plugin log list --plugin loopherd`.
 

@@ -363,8 +363,9 @@ refuses.
   member going `blocked` or `gone` in its mailbox for the next watch, and
   following a member's pane moved to another tab or workspace in the
   ledger. On Linux and macOS the plugin needs the `loopherd` on PATH or
-  in `~/.local/bin`; on Windows it needs `loopherd` on PATH, with no
-  fallback (D281). It never installs loopherd or its hooks; installing
+  in `~/.local/bin`; on Windows it needs `loopherd` on herdr's server's
+  PATH (restart herdr after install.ps1 adds it; a new shell finding it
+  says nothing about the server), with no fallback (D281, D286). It never installs loopherd or its hooks; installing
   stays as above. It needs herdr 0.7.5+.
   Its startup hook runs `loopherd revive --startup` each time herdr
   restores a session or a new server takes over. It touches only
