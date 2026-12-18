@@ -276,8 +276,14 @@ exec "$@"
     /// Runs the installer with no terminal: stdin isn't one, and in a new
     /// session there's no /dev/tty either.
     fn run(&self, args: &[&str]) -> Output {
-        let mut cmd = self.command(&self.root.join("scripts/install"), &self.path());
-        cmd.args(args).stdin(Stdio::null());
+        self.run_on(&self.path(), args, &[])
+    }
+
+    fn run_on(&self, path: &str, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+        let mut cmd = self.command(&self.root.join("scripts/install"), path);
+        cmd.args(args)
+            .envs(envs.iter().copied())
+            .stdin(Stdio::null());
         // SAFETY: setsid is async-signal-safe and touches no memory.
         unsafe {
             cmd.pre_exec(|| {
@@ -478,6 +484,62 @@ fn a_plugin_from_another_github_source_is_left_without_asking() {
             sandbox.changes()
         );
     }
+}
+
+/// Whether the installer, run under `path`, leaves the file
+/// `LOOPHERD_EXTRAS_PLUGIN_MARK` names, as install.ps1 asks it to.
+fn marks_the_plugin(sandbox: &Sandbox, path: &str, args: &[&str]) -> bool {
+    let mark = sandbox.dir.path().join("plugin-mark");
+    let out = sandbox.run_on(path, args, &[("LOOPHERD_EXTRAS_PLUGIN_MARK", &mark)]);
+    assert!(out.status.success(), "{out:?}");
+    mark.exists()
+}
+
+#[test]
+fn an_installed_plugin_is_marked() {
+    let sandbox = Sandbox::new();
+
+    assert!(marks_the_plugin(
+        &sandbox,
+        &sandbox.path(),
+        &["--with-herdr-plugin"]
+    ));
+    assert_eq!(sandbox.changes(), [format!("{INSTALL} --yes")]);
+}
+
+#[test]
+fn a_plugin_already_installed_and_left_as_is_is_marked() {
+    let sandbox = Sandbox::new();
+    sandbox.installed("0.3.0", "github");
+
+    assert!(marks_the_plugin(
+        &sandbox,
+        &sandbox.path(),
+        &["--with-herdr-plugin"]
+    ));
+    assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+}
+
+#[test]
+fn a_failed_plugin_install_is_not_marked() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.stub.join("fails"), "").unwrap();
+
+    assert!(!marks_the_plugin(
+        &sandbox,
+        &sandbox.path(),
+        &["--with-herdr-plugin"]
+    ));
+}
+
+#[test]
+fn without_herdr_on_path_the_plugin_is_not_marked() {
+    let sandbox = Sandbox::new();
+    let bare = path_without_herdr(&sandbox.dir.path().join("bare-bin"));
+    fs::remove_file(sandbox.fake_bin.join("herdr")).unwrap();
+    let path = format!("{}:{bare}", sandbox.fake_bin.display());
+
+    assert!(!marks_the_plugin(&sandbox, &path, &["--with-herdr-plugin"]));
 }
 
 #[test]

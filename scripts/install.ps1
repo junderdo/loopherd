@@ -219,8 +219,8 @@ function Find-GitBash {
         Select-Object -First 1
 }
 
-# $PluginOffered turns true once the offers run with the herdr plugin among them.
-function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$Loopherd, [ref]$PluginOffered) {
+# $PluginInstalled turns true when loopherd's herdr plugin is installed once the offers end.
+function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$Loopherd, [ref]$PluginInstalled) {
     $updating = $env:LOOPHERD_UPDATE -eq "1"
     if ($What -eq "splash" -and ($env:LOOPHERD_NO_SPLASH -eq "1" -or $updating)) { return }
     $extras = Join-Path $Release "scripts\install-extras"
@@ -243,12 +243,15 @@ function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$L
         } else {
             $env:LOOPHERD_EXTRAS_NO_TERMINAL = "run this installer again in a terminal to be asked"
             $env:LOOPHERD_EXTRAS_RELEASE = $Tag
-            $PluginOffered.Value = $true
+            $mark = Join-Path ([IO.Path]::GetTempPath()) "loopherd-plugin-$([Guid]::NewGuid().ToString('N'))"
+            $env:LOOPHERD_EXTRAS_PLUGIN_MARK = & $slashed $mark
             try {
                 & $bash (& $slashed $extras) offers ask ask ask ask ask (& $slashed $Loopherd)
                 if ($LASTEXITCODE -ne 0) { Say "an extra failed to install (said above); the rest of the install is unaffected" }
+                $PluginInstalled.Value = Test-Path -LiteralPath $mark
             } finally {
-                Remove-Item Env:LOOPHERD_EXTRAS_NO_TERMINAL, Env:LOOPHERD_EXTRAS_RELEASE -ErrorAction SilentlyContinue
+                Remove-Item Env:LOOPHERD_EXTRAS_NO_TERMINAL, Env:LOOPHERD_EXTRAS_RELEASE, Env:LOOPHERD_EXTRAS_PLUGIN_MARK -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $mark -Force -ErrorAction SilentlyContinue
             }
         }
     } finally {
@@ -321,9 +324,9 @@ function Install-Loopherd {
         Get-ChildItem -LiteralPath $root -Directory -Force |
             Where-Object { $_.Name -notin @($tag, "bin") -and -not $_.Name.StartsWith(".") } |
             ForEach-Object { Remove-Unused $_.FullName }
-        $pluginOffered = $false
-        Invoke-Extras $release "offers" $tag $loopherd ([ref]$pluginOffered)
-        if ($pathAdded -and $pluginOffered) {
+        $pluginInstalled = $false
+        Invoke-Extras $release "offers" $tag $loopherd ([ref]$pluginInstalled)
+        if ($pathAdded -and $pluginInstalled) {
             Say "restart herdr's server: one already running keeps its old Path, so loopherd's herdr plugin can't run loopherd until it restarts"
         }
         # Only once the hooks are in, so a failed install leaves the old record and update retries it.
