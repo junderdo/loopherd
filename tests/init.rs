@@ -60,6 +60,10 @@ esac
 status=$(cat "$dir/jq-status.$$"); rm -f "$dir/jq-status.$$"; exit "$status"
 "#;
 
+const ALL_LEAD_DEFAULTS_OFF: &str = "[lead_defaults]\nmerge = false\ninstall = false\n\
+    rebase = false\nnew_cards = false\ndesign_escalation = false\nblocked_dialogs = false\n\
+    follow_ups_ready = false\n";
+
 struct Fixture {
     root: TempDir,
     dir: String,
@@ -100,6 +104,8 @@ impl Fixture {
         fixture.gh_json("labels.json", "[]");
         fixture.gh_json("issues.json", "[]");
         fs::create_dir_all(fixture.config()).unwrap();
+        // Every lead switch set, so a lead on a terminal asks none of them.
+        fs::write(fixture.config().join("config.toml"), ALL_LEAD_DEFAULTS_OFF).unwrap();
         fs::create_dir_all(fixture.state()).unwrap();
         fixture
     }
@@ -3401,7 +3407,7 @@ fn on_a_terminal_the_limit_question_and_summary_show_config_tomls_default() {
     let fixture = Fixture::new(&["acme"]);
     fs::write(
         fixture.config().join("config.toml"),
-        "default_context_limit = 90000\n",
+        format!("default_context_limit = 90000\n{ALL_LEAD_DEFAULTS_OFF}"),
     )
     .unwrap();
 
@@ -3764,7 +3770,7 @@ fn on_a_terminal_a_configured_window_alone_leaves_the_default_limit() {
     let fixture = Fixture::new(&["acme"]);
     fs::write(
         fixture.config().join("config.toml"),
-        "context_window = 1000000\n",
+        format!("context_window = 1000000\n{ALL_LEAD_DEFAULTS_OFF}"),
     )
     .unwrap();
 
@@ -3784,7 +3790,7 @@ fn on_a_terminal_a_configured_limit_over_the_cap_names_the_cap() {
     let fixture = Fixture::new(&["acme"]);
     fs::write(
         fixture.config().join("config.toml"),
-        "default_context_limit = 900000\n",
+        format!("default_context_limit = 900000\n{ALL_LEAD_DEFAULTS_OFF}"),
     )
     .unwrap();
 
@@ -3807,7 +3813,7 @@ fn on_a_terminal_a_default_limit_over_a_configured_windows_cap_names_that_window
     let fixture = Fixture::new(&["acme"]);
     fs::write(
         fixture.config().join("config.toml"),
-        "context_window = 100000\n",
+        format!("context_window = 100000\n{ALL_LEAD_DEFAULTS_OFF}"),
     )
     .unwrap();
 
@@ -7116,10 +7122,12 @@ fn an_unknown_with_is_refused_before_anything_is_written() {
 
     assert!(!out.status.success());
     assert!(text(&out.stderr).contains("bogus"), "{}", text(&out.stderr));
-    assert!(
-        fixture.config_listing().is_empty(),
-        "{:?}",
-        fixture.config_listing()
+    assert_eq!(
+        fixture.config_listing(),
+        vec![(
+            fixture.config().join("config.toml"),
+            ALL_LEAD_DEFAULTS_OFF.to_string()
+        )]
     );
     assert!(!fixture.repo().join("docs").exists());
 }
@@ -11158,4 +11166,184 @@ fn a_second_herd_waits_for_a_herd_written_before_herd_labels_to_take_the_rule() 
         text(&diff.stdout)
     );
     assert_ok(&fixture.init(&["--herd", "gizmos"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_a_yes_to_a_lead_asks_each_lead_default_and_writes_the_answers() {
+    let fixture = Fixture::new(&["acme"]);
+    fs::remove_file(fixture.config().join("config.toml")).unwrap();
+
+    // Tracker, GitHub repo, max and lead by default; then merge and rebase yes,
+    // the other switches off by default, and Enter for the rest.
+    let out = fixture.init_on_terminal(&[], "\n\n\n\ny\n\ny\n");
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("What a lead may do on its own wherever its herd file's [lead] doesn't say"),
+        "{shown}"
+    );
+    for question in [
+        "  merge: merge a PR its reviewer verified (off means you do it)? [y/N]: ",
+        "  follow_ups_ready: file a qualifying review follow-up ready to claim \
+         (off means you do it)? [y/N]: ",
+    ] {
+        assert!(shown.contains(question), "missing {question:?} in\n{shown}");
+    }
+    assert!(!shown.contains("How is it kept from merging?"), "{shown}");
+    assert!(
+        shown.contains(
+            "sets the lead defaults in config.toml: merge = true, \
+             install = false, rebase = true, new_cards = false"
+        ),
+        "{shown}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.config().join("config.toml")).unwrap(),
+        "[lead_defaults]\nmerge = true\ninstall = false\nrebase = true\nnew_cards = false\n\
+         design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
+    );
+    let herds = text(&fixture.loopherd(&["herds"]).stdout);
+    assert!(
+        herds.contains("merge on (herd file), install off (herd file), rebase on (herd file)"),
+        "{herds}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_a_lead_asks_only_the_lead_defaults_config_toml_leaves_unset() {
+    let fixture = Fixture::new(&["acme"]);
+    let config = fixture.config().join("config.toml");
+    fs::write(
+        &config,
+        "# mine\n[lead_defaults]\nmerge = false\nrebase = true\n",
+    )
+    .unwrap();
+
+    // Tracker, GitHub repo, max and lead by default; then install yes, the
+    // other unset switches off, and Enter for the rest.
+    let out = fixture.init_on_terminal(&[], "\n\n\n\ny\n\n\n\n\n");
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(!shown.contains("  merge: "), "{shown}");
+    assert!(!shown.contains("  rebase: "), "{shown}");
+    assert!(
+        shown.contains("  install: run scripts/install and loopherd install-hook (off means you do it)? [y/N]: "),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("The lead has merge off. How is it kept from merging?"),
+        "{shown}"
+    );
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "# mine\n[lead_defaults]\nmerge = false\nrebase = true\ninstall = true\nnew_cards = false\n\
+         design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_set_lead_defaults_or_a_no_to_a_lead_ask_none() {
+    let fixture = Fixture::new(&["acme"]);
+
+    let out = fixture.init_on_terminal(&[], "\n\n\n");
+    assert_ok(&out);
+    assert!(!text(&out.stdout).contains("off means you do it"));
+
+    let fixture = Fixture::new(&["acme"]);
+    fs::remove_file(fixture.config().join("config.toml")).unwrap();
+
+    let out = fixture.init_on_terminal(&[], "\n\n\nn\n");
+
+    assert_ok(&out);
+    assert!(!text(&out.stdout).contains("off means you do it"));
+    assert!(!fixture.config().join("config.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_declining_the_summary_leaves_the_lead_defaults_unset() {
+    let fixture = Fixture::new(&["acme"]);
+    fs::remove_file(fixture.config().join("config.toml")).unwrap();
+
+    let out = fixture.on_terminal(
+        &["--check", "cargo test"],
+        &format!("{}n\n", "\n".repeat(20)),
+    );
+
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(text(&out.stdout).contains("off means you do it"));
+    assert!(text(&out.stdout).contains("nothing written"));
+    assert!(!fixture.config().join("config.toml").exists());
+}
+
+#[test]
+fn off_a_terminal_a_lead_asks_no_lead_defaults_and_leaves_them_unset() {
+    let fixture = Fixture::new(&["acme"]);
+    fs::remove_file(fixture.config().join("config.toml")).unwrap();
+
+    let out = fixture.init(&[]);
+
+    assert_ok(&out);
+    assert!(!text(&out.stderr).contains("off means you do it"));
+    assert!(fixture.herds().join("widgets-lead.md").exists());
+    assert!(!fixture.config().join("config.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_a_rerun_adding_a_lead_asks_the_unset_lead_defaults_and_writes_them() {
+    let fixture = Fixture::new(&["acme"]);
+    let config = fixture.config().join("config.toml");
+    fs::write(&config, "[lead_defaults]\nrebase = false\n").unwrap();
+    assert_ok(&fixture.init(&["--no-lead"]));
+    fill_in_the_source(&fixture);
+    let typed = [
+        "",  // repo
+        "",  // checks
+        "",  // max
+        "y", // lead
+        "y", // merge
+        "", "", "", "", "",  // the other unset switches
+        "y", // apply
+    ];
+    // Enter for the rest, the template upgrades included.
+    let input = typed.join("\n") + &"\n".repeat(12);
+
+    let out = fixture.on_terminal(&[], &input);
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(!shown.contains("  rebase: "), "{shown}");
+    assert!(!shown.contains("How is it kept from merging?"), "{shown}");
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "[lead_defaults]\nrebase = false\nmerge = true\ninstall = false\nnew_cards = false\n\
+         design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
+    );
+    assert_eq!(herd_toml(&fixture)["lead"]["merge"].as_bool(), Some(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_a_merge_guard_with_merge_answered_on_is_refused() {
+    let fixture = Fixture::new(&["acme"]);
+    fs::remove_file(fixture.config().join("config.toml")).unwrap();
+
+    let out = fixture.init_on_terminal(&["--merge-guard", "hook"], "\n\n\n\ny\n");
+
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(
+        text(&out.stdout).contains(
+            "--merge-guard is for a lead with merge off, and [lead_defaults] turns merge on"
+        ),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(!fixture.config().join("config.toml").exists());
+    assert!(!fixture.herds().exists());
 }

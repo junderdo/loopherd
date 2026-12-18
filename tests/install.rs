@@ -156,7 +156,7 @@ fn install_copies_the_build_into_place_then_runs_install_hook() {
     );
     assert_eq!(
         fs::read_to_string(&sandbox.log).unwrap(),
-        "new install-hook --settings /tmp/s.json\nnew setup\nnew doctor --settings /tmp/s.json\n"
+        "new install-hook --settings /tmp/s.json\nnew setup --skip-lead-defaults\nnew doctor --settings /tmp/s.json\n"
     );
     assert_eq!(sandbox.bin_dir_entries(), ["loopherd"]);
 }
@@ -1226,7 +1226,7 @@ fn no_splash_is_consumed_and_not_passed_to_install_hook() {
     );
     assert_eq!(
         fs::read_to_string(&sandbox.log).unwrap(),
-        "new install-hook --settings /tmp/s.json\nnew setup\nnew doctor --settings /tmp/s.json\n"
+        "new install-hook --settings /tmp/s.json\nnew setup --skip-lead-defaults\nnew doctor --settings /tmp/s.json\n"
     );
 }
 
@@ -1394,7 +1394,7 @@ fn install_without_the_splash_file_still_installs() {
     );
     assert_eq!(
         fs::read_to_string(&sandbox.log).unwrap(),
-        "new install-hook --settings /tmp/s.json\nnew setup\nnew doctor --settings /tmp/s.json\n"
+        "new install-hook --settings /tmp/s.json\nnew setup --skip-lead-defaults\nnew doctor --settings /tmp/s.json\n"
     );
 }
 
@@ -1983,7 +1983,7 @@ fn update_runs_plain_setup_then_doctor_and_installs_no_agent_types_without_a_led
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         fs::read_to_string(&sandbox.log).unwrap(),
-        "new install-hook\nnew install-allows --update\nnew setup\nnew doctor\n"
+        "new install-hook\nnew install-allows --update\nnew setup --skip-lead-defaults\nnew doctor\n"
     );
     assert!(!sandbox.home.join(".claude/agents").exists());
     assert!(sandbox.record().is_some());

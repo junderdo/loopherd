@@ -19,10 +19,10 @@ researcher, scout), the mattpocock-skills plugin, loopherd's herdr
 plugin, herdr key bindings for that plugin's actions, and allow rules
 for the shepherd's routine loopherd commands, each default no,
 then runs `loopherd setup`, which asks, while
-config.toml leaves them unset, which lead switches are on wherever a herd
-file's [lead] doesn't set them, the context window and handoff limits, and
+config.toml leaves them unset, the context window and handoff limits and
 whether herdr's startup hook also resumes members (alive leads' brokers
-start either way). Last, unless --remove, it runs
+start either way). It asks no lead switches: `loopherd init` asks those
+once a herd gets a lead. Last, unless --remove, it runs
 `loopherd doctor` (against --settings when given), whose failures don't
 fail the install.
 Other arguments go to `loopherd install-hook`. --remove takes out the
@@ -52,8 +52,8 @@ the binary, so it still records the source install for `loopherd update`.
   scripts/install --update             reinstall after a git pull: no splash, and offers none of a fresh
                                        install's extras; refreshes loopherd's agent types and allow rules only
                                        where it installed them, prints the update command for an installed mattpocock-skills
-                                       plugin, then runs plain loopherd setup, which asks only about settings
-                                       still unset
+                                       plugin, then runs loopherd setup, which asks only about settings
+                                       still unset, lead switches aside
   scripts/install -h, --help           print this and exit
 
 Values given with --lead-defaults, --context or --revive-on-startup are set right after the
@@ -275,6 +275,6 @@ if [[ -n "$record" ]]; then
   write_record "${commit:+commit = \"$commit\"}"
 fi
 
-[[ "$setup" != ask ]] || "$bin_dir/loopherd" setup || echo "install: setup failed; run loopherd setup once config.toml is fixed" >&2
+[[ "$setup" != ask ]] || "$bin_dir/loopherd" setup --skip-lead-defaults || echo "install: setup failed; run loopherd setup once config.toml is fixed" >&2
 # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
 [[ -n "$removing" ]] || "$bin_dir/loopherd" doctor ${settings:+--settings "$settings"} || true

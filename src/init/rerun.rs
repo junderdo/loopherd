@@ -10,9 +10,10 @@ use anyhow::{Result, bail};
 use toml_edit::{DocumentMut, Item, value};
 
 use super::{
-    GitHub, Herd, Limit, MergeGuard, MergeMethod, Paths, Recorded, Request, account, ask,
-    ask_context_limit, ask_max, checks, explain, gh_output, herd, lead_defaults, lead_file,
-    merge_guard, merge_method, parse_branch, prompt_file, rendered, switch_lines, tracker,
+    GitHub, Herd, Limit, MERGE_ON_GUARDED, MergeGuard, MergeMethod, Paths, Recorded, Request,
+    account, ask, ask_context_limit, ask_max, asked_lead_defaults, checks, explain, gh_output,
+    herd, lead_default_list, lead_defaults, lead_file, merge_guard, merge_method, parse_branch,
+    prompt_file, rendered, switch_lines, tracker,
 };
 use crate::line_ending::LineEnding;
 
@@ -198,6 +199,7 @@ fn settled(
         max: recorded.max.unwrap_or(3),
         lead: recorded.lead,
         switches: switch_lines(&defaults),
+        new_lead_defaults: vec![],
         merge_guard: herd::merge_guard(paths, name).ok().flatten(),
         merge_method: written_merge_method(paths, &lead_file(paths, name)),
         context_limit: recorded.context_limit,
@@ -360,11 +362,9 @@ impl Rerun<'_> {
             );
             return Ok(());
         }
-        let defaults = lead_defaults(self.paths)?;
+        let (new_lead_defaults, defaults) = asked_lead_defaults(self.paths, self.ask)?;
         let guard = match defaults.merge {
-            true if guard.is_some() => bail!(
-                "--merge-guard is for a lead with merge off, and [lead_defaults] turns merge on"
-            ),
+            true if guard.is_some() => bail!("{MERGE_ON_GUARDED}"),
             true => None,
             false => Some(merge_guard(self.ask, guard, None)?),
         };
@@ -392,6 +392,7 @@ impl Rerun<'_> {
         // credentials is then its own change.
         let led = Herd {
             lead: true,
+            switches: switch_lines(&defaults),
             merge_guard: guard.map(|_| MergeGuard::Hook),
             merge_method,
             ..base.clone()
@@ -452,6 +453,15 @@ impl Rerun<'_> {
         ];
         if !self.offer(edits)? {
             return Ok(());
+        }
+        if !new_lead_defaults.is_empty() {
+            let config = herd::config_file(self.paths);
+            crate::config::set_lead_switches(&config, &new_lead_defaults)?;
+            eprintln!(
+                "set the lead defaults in {}: {}",
+                config.display(),
+                lead_default_list(&new_lead_defaults)
+            );
         }
         self.base = Some(led);
         self.steps.push(format!("loopherd lead {}", self.name));
