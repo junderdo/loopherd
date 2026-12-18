@@ -521,7 +521,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
             "the diff since that round's head, not the whole PR",
             "After round 3, start no other round",
             "merge as-is, narrow the scope, or change approach",
-            "the open blocking findings",
+            "the open forwarded blocking findings",
         ])
     {
         assert!(verify.contains(rule), "Verify misses {rule:?}");
@@ -615,7 +615,7 @@ const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 11] = [
     "sort it into blocking, follow-up, nit or drop against the bar above, before forwarding a failing round's blocking findings, and at the gathering for minors and nits",
     "A drop is a finding that is wrong, a duplicate, already fixed on the head, or already covered by an open card",
     "Every re-sort and every drop carries a one-line reason",
-    "In rounds after the first, a raise must be an unfixed earlier blocker or a new correctness or safety bug in the fix diff",
+    "In rounds after the first, a raise must be an unfixed earlier finding the reviewer labelled blocking, whether you forwarded, downgraded or dropped it, or a new correctness or safety bug in the fix diff",
     "A round whose blocking findings are all downgraded or dropped passes",
     "There is no fix-now bucket",
     "The blocking comment lists what goes back, then each downgraded or dropped finding with its reason",
@@ -635,6 +635,46 @@ fn triage_sorts_each_finding_before_it_leaves_the_review_file_in_verify_and_revi
         for rule in TRIAGE_BEFORE_LEAVING_THE_FILE {
             assert!(text.contains(rule), "{section} misses {rule:?}");
         }
+    }
+}
+
+const TRIAGE_CARRIES_INTO_LATER_ROUNDS: [&str; 8] = [
+    "is each previous forwarded blocking finding fixed, or its pushback accepted on ground (a) or (b)",
+    "A previous blocking finding is one forwarded with a `<round>.<k>` id, not one the review file labels blocking: the reviewer skips each finding you downgraded or dropped",
+    "Raising one back is a re-sort whose reason says why the downgrade or drop was wrong",
+    "the open forwarded blocking findings",
+    "The merge question reuses that triage: it lists only the follow-ups, nits and drops the gathering sorted, never a review file's own labels",
+    "Triage a passing round's minors and nits before deciding it passes: a finding raised to blocking fails the round, so forward it numbered as a failing round's and start the next round; gather only once nothing is raised",
+    "That raise never applies to a finding a `## Pushback` ruling froze",
+    "Raising one back is a re-sort whose reason says why the downgrade or drop was wrong, and never applies to a finding a `## Pushback` ruling froze",
+];
+
+const UNNUMBERED: &str = "each downgraded or dropped finding with its reason, unnumbered";
+
+#[test]
+fn later_rounds_the_round_limit_and_merge_questions_follow_the_triage() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let verify = flat_section(&printed, "4. **Verify** a finished", "5. **After merge**");
+    let brief = flat_section(&printed, "\n## Verify\n", "\n## Review rounds\n");
+    let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
+    for (section, text) in [("Verify", &verify), ("Review rounds", &rounds)] {
+        for rule in TRIAGE_CARRIES_INTO_LATER_ROUNDS {
+            assert!(text.contains(rule), "{section} misses {rule:?}");
+        }
+        for gone in [
+            "is each previous blocking finding fixed",
+            "a raise must be an unfixed earlier blocker",
+        ] {
+            assert!(!text.contains(gone), "{section} still says {gone:?}");
+        }
+    }
+    for (section, text) in [
+        ("Verify", &verify),
+        ("Lead Verify", &brief),
+        ("Review rounds", &rounds),
+    ] {
+        assert!(text.contains(UNNUMBERED), "{section} misses {UNNUMBERED:?}");
     }
 }
 
