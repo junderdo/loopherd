@@ -611,7 +611,7 @@ const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 9] = [
     "sort it into blocking, follow-up, nit or drop against the bar above, before forwarding a failing round's blocking findings, and at the gathering for minors and nits",
     "A drop is a finding that is wrong, a duplicate, already fixed on the head, or already covered by an open card",
     "Every re-sort and every drop carries a one-line reason",
-    "In rounds after the first, a raise must be an unfixed earlier blocker or a new correctness or safety bug in the fix diff",
+    "In rounds after the first, a raise must be an unfixed earlier finding the reviewer labelled blocking, whether you forwarded, downgraded or dropped it, or a new correctness or safety bug in the fix diff",
     "A round whose blocking findings are all downgraded or dropped passes",
     "There is no fix-now bucket",
     "The blocking comment lists what goes back, then each downgraded or dropped finding with its reason",
@@ -654,10 +654,12 @@ fn later_rounds_the_round_limit_and_merge_questions_follow_the_triage() {
         for rule in TRIAGE_CARRIES_INTO_LATER_ROUNDS {
             assert!(text.contains(rule), "{section} misses {rule:?}");
         }
-        assert!(
-            !text.contains("is each previous blocking finding fixed"),
-            "{section}: {text}"
-        );
+        for gone in [
+            "is each previous blocking finding fixed",
+            "a raise must be an unfixed earlier blocker",
+        ] {
+            assert!(!text.contains(gone), "{section} still says {gone:?}");
+        }
     }
     for (section, text) in [
         ("Verify", &verify),

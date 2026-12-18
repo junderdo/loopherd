@@ -211,8 +211,9 @@ shepherd`.
    already fixed on the head, or already covered by an open card, and its
    reason names that ground, plus the card if covered. Every re-sort and
    every drop carries a one-line reason. In rounds after the first, a raise
-   must be an unfixed earlier blocker or a new correctness or safety bug in
-   the fix diff. A round whose blocking findings are all downgraded or
+   must be an unfixed earlier finding the reviewer labelled blocking,
+   whether you forwarded, downgraded or dropped it, or a new correctness or
+   safety bug in the fix diff. A round whose blocking findings are all downgraded or
    dropped passes. There is no fix-now bucket: minors go to the follow-up as
    above. The blocking comment lists what goes back, then each downgraded or
    dropped finding with its reason, unnumbered. The one gathered nit comment
