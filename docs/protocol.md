@@ -276,6 +276,9 @@ client's cursor then belongs to some other history, for example after a
 server's state was reset, and the client must start again from a snapshot.
 A cursor below the log's compaction is refused with `cursor_compacted`
 (below), and the client likewise starts again from a snapshot.
+loopherd's own follower does this itself (D326): it takes the snapshot,
+hands it to its caller in place of the dropped events, and follows on
+after the snapshot's cursor.
 
 ### Snapshots
 

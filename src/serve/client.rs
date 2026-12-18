@@ -79,7 +79,8 @@ impl RemoteLog {
 
 /// One herd's log followed over the socket. When the socket drops it opens
 /// another from the last event it handed out, so it neither misses nor
-/// repeats one.
+/// repeats one. When compaction drops the events it still owes, it hands out
+/// the herd's snapshot and follows on after that.
 pub struct Follower {
     log: RemoteLog,
     herd: String,
@@ -147,6 +148,12 @@ impl Follow for Follower {
                     self.socket = None;
                     tries += 1;
                     std::thread::sleep(RECONNECT_BACKOFF * tries);
+                }
+                Err(LogError::CursorCompacted { .. }) => {
+                    self.socket = None;
+                    let snapshot = self.log.snapshot(&self.herd)?;
+                    self.cursor = snapshot.cursor;
+                    return Ok(Followed::Restarted(snapshot));
                 }
                 Err(e) => {
                     self.socket = None;

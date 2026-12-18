@@ -944,6 +944,9 @@ pub fn watch(
             Ok(Followed::CaughtUp(_)) => {
                 caught_up.insert(herd);
             }
+            Ok(Followed::Restarted(snapshot)) => {
+                read.insert(herd, snapshot.cursor);
+            }
             Err(LogError::CursorAhead { .. } | LogError::CursorCompacted { .. }) => {
                 let head = heads[&herd];
                 read.insert(herd.clone(), head);
