@@ -11,11 +11,13 @@ const REPO: &str = env!("CARGO_MANIFEST_DIR");
 const STAMP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/stamp-release");
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+/// The tag reaches the script from bash, as release.yml's `"$TAG"` does: on a
+/// Windows command line, Git Bash would read a quote in it as its own.
 fn stamp(dist: &Path, tag: &str) -> Output {
     fakes::bash()
-        .arg(STAMP)
+        .args(["-c", r#"exec "$BASH" "$1" "$2" "$STAMP_TAG""#, "bash", STAMP])
         .arg(dist)
-        .arg(tag)
+        .env("STAMP_TAG", tag)
         .output()
         .unwrap()
 }
