@@ -260,8 +260,8 @@ mod tests {
     use crate::report::Mailboxes;
     use crate::worktree::ensure_worktree;
     use crate::worktree::testing::{
-        commit, commit_file, git_in, has_branch, head, head_of, land_on_origin, linked_worktree,
-        push_head, repo_with_origin,
+        commit, commit_file, git_in, git_processes, has_branch, head, head_of, land_on_origin,
+        linked_worktree, push_head, repo_with_origin,
     };
 
     fn record(name: &str, repo: PathBuf, retired: bool) -> AgentRecord {
@@ -995,6 +995,172 @@ mod tests {
         );
     }
 
+    /// Tags a blob no commit holds in `wt`, as `blobtag`.
+    fn tag_a_blob(wt: &Path) {
+        std::fs::write(wt.join("secret"), "unique\n").unwrap();
+        let blob = crate::worktree::git(wt, &["hash-object", "-w", "secret"]).unwrap();
+        std::fs::remove_file(wt.join("secret")).unwrap();
+        git_in(wt, &["tag", "blobtag", blob.trim()]);
+    }
+
+    fn holds_blobtag(wt: &Path) -> String {
+        format!(
+            "refused: {} also holds refs/tags/blobtag, on no commit; delete them, then rerun",
+            wt.display()
+        )
+    }
+
+    #[test]
+    fn drop_branch_refuses_a_clone_tagging_a_blob_while_its_branch_is_ahead() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        commit_file(&wt, "f", "the member's own");
+        tag_a_blob(&wt);
+
+        let err = s.release("zpr-1", Fate::Drop).unwrap_err();
+
+        assert_eq!(format!("{err:#}"), holds_blobtag(&wt));
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn drop_branch_refuses_a_clone_whose_only_extra_ref_tags_a_blob() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        tag_a_blob(&wt);
+
+        let err = s.release("zpr-1", Fate::Drop).unwrap_err();
+
+        assert_eq!(format!("{err:#}"), holds_blobtag(&wt));
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn clear_refuses_a_clone_whose_only_extra_ref_tags_a_blob() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        tag_a_blob(&wt);
+
+        let err = s.release("zpr-1", Fate::Clear).unwrap_err();
+
+        assert_eq!(format!("{err:#}"), holds_blobtag(&wt));
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn drop_branch_removes_a_clone_detached_at_its_branchs_unpushed_tip() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        commit_file(&wt, "f", "the member's own");
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
+
+        let out = s.release("zpr-1", Fate::Drop).unwrap();
+
+        assert_eq!(
+            out[1..],
+            [
+                "dropped 1 commit not on origin/main or another origin branch".to_string(),
+                "released zpr-1: feed may spawn it again".into(),
+            ]
+        );
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn drop_branch_removes_a_clone_whose_backup_branch_is_behind_its_own() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        commit_file(&wt, "f", "the member's first");
+        git_in(&wt, &["branch", "backup"]);
+        commit_file(&wt, "g", "the member's second");
+
+        let out = s.release("zpr-1", Fate::Drop).unwrap();
+
+        assert_eq!(
+            out[1..],
+            [
+                "dropped 2 commits not on origin/main or another origin branch".to_string(),
+                "released zpr-1: feed may spawn it again".into(),
+            ]
+        );
+        assert!(!wt.exists());
+    }
+
+    /// Pushes `n` tags on origin's main and `n` on a commit only a deleted
+    /// branch of origin's had, which a clone made after carries.
+    fn tag_origin(s: &Setup, n: usize) {
+        let tagger = s.root.path().join("tagger");
+        let origin = s.root.path().join("origin.git");
+        git_in(
+            s.root.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().unwrap(),
+                tagger.to_str().unwrap(),
+            ],
+        );
+        let main = head(&tagger);
+        git_in(&tagger, &["checkout", "--quiet", "-b", "rel"]);
+        commit_file(&tagger, "r", "release fix");
+        let rel = head(&tagger);
+        for i in 0..n {
+            git_in(&tagger, &["tag", &format!("m{i}"), &main]);
+            git_in(&tagger, &["tag", &format!("r{i}"), &rel]);
+        }
+        git_in(&tagger, &["push", "--quiet", "origin", "--tags"]);
+    }
+
+    /// The gits a `fate` release of `zpr-1` runs once its clone carries
+    /// `tags` of origin's tags of each kind and `work` ran in it.
+    fn gits_releasing(tags: usize, fate: Fate, work: impl Fn(&Setup, &Path)) -> usize {
+        let mut s = Setup::new();
+        tag_origin(&s, tags);
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        work(&s, &wt);
+        let before = git_processes();
+        s.release("zpr-1", fate).unwrap();
+        assert!(!wt.exists());
+        git_processes() - before
+    }
+
+    #[test]
+    fn clear_of_a_squash_merged_branch_runs_as_many_gits_with_30_tags_as_with_1() {
+        let landed = |s: &Setup, wt: &Path| {
+            commit_file(wt, "f", "the member's own");
+            push_head(wt, "feat/zpr-1");
+            land_on_origin(s.root.path(), "feat/zpr-1", "--squash");
+        };
+
+        assert_eq!(
+            gits_releasing(30, Fate::Clear, landed),
+            gits_releasing(1, Fate::Clear, landed)
+        );
+    }
+
+    #[test]
+    fn drop_of_a_pushed_branch_runs_as_many_gits_with_30_tags_as_with_1() {
+        let pushed = |_: &Setup, wt: &Path| {
+            commit_file(wt, "f", "the member's own");
+            push_head(wt, "feat/zpr-1");
+        };
+
+        assert_eq!(
+            gits_releasing(30, Fate::Drop, pushed),
+            gits_releasing(1, Fate::Drop, pushed)
+        );
+    }
+
+    #[test]
+    fn drop_of_an_unpushed_branch_runs_as_many_gits_with_30_tags_as_with_1() {
+        let unpushed = |_: &Setup, wt: &Path| commit_file(wt, "f", "the member's own");
+
+        assert_eq!(
+            gits_releasing(30, Fate::Drop, unpushed),
+            gits_releasing(1, Fate::Drop, unpushed)
+        );
+    }
+
     #[test]
     fn drop_branch_removes_a_clone_holding_origins_tag_from_a_deleted_branch() {
         let mut s = Setup::new();
@@ -1264,12 +1430,39 @@ mod tests {
         let err = s.release("zpr-1", Fate::Drop).unwrap_err();
 
         assert!(
-            format!("{err:#}").contains("a submodule, which loopherd won't look inside"),
+            format!("{err:#}").contains(
+                "a submodule, which loopherd won't look inside; \
+                 once its work is pushed, delete it by hand"
+            ),
             "{err:#}"
         );
         assert!(wt.is_dir());
         assert!(has_branch(&origin(&s), "feat/zpr-1"));
         assert_eq!(s.ledger.0["zpr-1"].released_at, None);
+    }
+
+    #[test]
+    fn a_linked_worktree_holding_a_submodule_is_refused_saying_how_to_remove_it() {
+        let mut s = Setup::new();
+        let wt = s.retired_on_linked("zpr-1", "feat/zpr-1");
+        let sub = wt.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        git_in(&sub, &["init", "--quiet"]);
+        commit(&sub, "only in here");
+        git_in(&wt, &["add", "sub"]);
+        commit(&wt, "add a gitlink");
+        push_head(&wt, "feat/zpr-1");
+
+        let err = s.release("zpr-1", Fate::Drop).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains(
+                "a submodule, which loopherd won't look inside; \
+                 once its work is pushed, run git worktree remove --force on it"
+            ),
+            "{err:#}"
+        );
+        assert!(sub.join(".git").is_dir());
     }
 
     #[test]

@@ -111,9 +111,10 @@ refuses.
   To judge a template or prompt change, run it once per window, before and
   after, and compare the template's lines (D92).
 - `loopherd retire <name>` marks a member finished in the ledger only;
-  `--close` also closes its tab and removes its clone (or, for a member from
-  before clones, its worktree and branch) if they're clean and merged, with
-  Claude's trust in that clone. Feed's `done` check does this for you. Retire
+  `--close` also closes its tab and removes its clone if it's clean and each
+  of its refs is merged or held by the main checkout or origin (for a member
+  from before clones, its worktree and branch if they're clean and merged),
+  with Claude's trust in that clone. Feed's `done` check does this for you. Retire
   refuses an entry not yet retired that herdr shows `working` or
   `blocked`, whatever it reported, or shows idle (or done, or unknown)
   with no `done`, `question` or `handoff` report since its last start, so a
