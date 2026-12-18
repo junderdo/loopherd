@@ -609,23 +609,6 @@ impl Drop for RemoveFile {
     }
 }
 
-/// Removes a worktree of `.0` at `.1` when dropped, and its container dir once empty.
-struct RemoveWorktree(PathBuf, PathBuf);
-
-impl Drop for RemoveWorktree {
-    fn drop(&mut self) {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.0)
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.1)
-            .output();
-        if let Some(container) = self.1.parent() {
-            let _ = std::fs::remove_dir(container);
-        }
-    }
-}
-
 /// Clones `repo`'s origin to `worktree` detached at origin's default branch,
 /// marked as `loopherd lead` marks the clone it makes for `repo`.
 fn lead_clone(repo: &Path, worktree: &Path) {
@@ -661,18 +644,18 @@ fn lead_clone(repo: &Path, worktree: &Path) {
     assert!(detached.status.success(), "{detached:?}");
 }
 
-/// Removes a lead's clone, then retires and closes it, which drops the trust
-/// `lead` gave the clone in the human's Claude config.
-struct RetireLead {
+/// Removes a member's clone, then retires and closes it, which drops the trust
+/// loopherd gave the clone in the human's Claude config.
+struct RetireMember {
     state: PathBuf,
     config: PathBuf,
     name: String,
     worktree: PathBuf,
 }
 
-impl RetireLead {
-    fn new(state: &Path, config: &Path, name: &str, worktree: &Path) -> RetireLead {
-        RetireLead {
+impl RetireMember {
+    fn new(state: &Path, config: &Path, name: &str, worktree: &Path) -> RetireMember {
+        RetireMember {
             state: state.to_path_buf(),
             config: config.to_path_buf(),
             name: name.to_string(),
@@ -681,7 +664,7 @@ impl RetireLead {
     }
 }
 
-impl Drop for RetireLead {
+impl Drop for RetireMember {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.worktree);
         let _ = retire_close(&self.state, &self.config, &self.name);
@@ -760,7 +743,7 @@ fn a_lead_starts_with_no_mcp_tools() {
     }
     .join(&name);
     let config = state.path().join("loopherd/config");
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     let probe = worktree.join("mcp-probe");
@@ -835,7 +818,7 @@ fn herdr_from_a_lead(herd: &str, lead_line: &str) -> String {
     }
     .join(&name);
     let config = state.path().join("loopherd/config");
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     let out_file = worktree.join("socket-probe");
@@ -1140,7 +1123,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         eprintln!("skipped: this checkout can't hold a sandboxed lead to its worktree: {exposed}");
         return Ok(());
     }
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let _cleanup = CloseTab(name.clone());
     // The human's own hooks write the real state dir, so the probe's restart --self would wait
     // forever on a stop. `lead` reuses a clone it made that exists, so these hooks come with it.
@@ -1417,9 +1400,8 @@ fn a_sandboxed_worker_writes_only_its_own_worktree_mailbox_and_handoff() {
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(branch.replace('/', "-"));
-    let _branch = DeleteBranch(repo.clone(), branch.clone());
-    let _worktree = RemoveWorktree(repo.clone(), worktree.clone());
     let config = state.path().join("loopherd/config");
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     let herd_file = herds.join(format!("{herd}.toml"));
@@ -1629,19 +1611,6 @@ impl Drop for RemoveFiles {
     }
 }
 
-/// Deletes branch `.1` of repo `.0` when dropped.
-struct DeleteBranch(PathBuf, String);
-
-impl Drop for DeleteBranch {
-    fn drop(&mut self) {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.0)
-            .args(["branch", "-D", &self.1])
-            .output();
-    }
-}
-
 /// The Write tool calls on `paths`, in order, from Claude session `session`'s
 /// transcript, each with whether permissions refused it.
 fn write_calls(session: &Value, paths: &[String]) -> Vec<(String, bool)> {
@@ -1744,7 +1713,7 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let _probe = UnsetProbe(repo.clone());
     server.ok(&[
         "workspace",
@@ -1920,7 +1889,7 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     server.ok(&[
         "workspace",
         "create",
@@ -2068,7 +2037,7 @@ fn a_credentials_lead_reads_only_its_own_key_of_loopherds_config_and_no_windows_
     .join(&name);
     let state_dir = state.path().join("loopherd");
     let config = state.path().join("config");
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let credentials = config.join("credentials");
     let herds = config.join("herds");
     let sandbox = config.join("sandbox");
@@ -2273,7 +2242,7 @@ fn a_credentials_leads_file_tools_are_refused_proc_and_its_sandbox_cant_see_its_
     }
     .join(&name);
     let config = state.path().join("config");
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let credentials = config.join("credentials");
     let herds = config.join("herds");
     for dir in [&credentials, &herds] {
@@ -2399,7 +2368,7 @@ fn a_sandboxed_lead_s_feed_tell_read_and_status_go_through_its_broker_and_stop_a
     .join(&name);
     let state_dir = state.path().join("loopherd");
     let config = state_dir.join("config");
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     // Another herd's member; the broker refuses it from the ledger, before any herdr call.
