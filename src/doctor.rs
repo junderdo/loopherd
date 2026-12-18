@@ -5330,6 +5330,7 @@ mod tests {
                 lfs: &crate::lfs_lock::GitLfs,
                 follow: None,
                 leash: None,
+                path: None,
             };
             let poll = Duration::from_millis(10);
             crate::broker::serve(
