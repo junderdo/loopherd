@@ -134,6 +134,11 @@ comment lists what goes back, then each downgraded or dropped finding with
 its reason. The one gathered nit comment lists each minor's follow-up,
 each nit and each drop with its reason; there is no separate triage
 comment. The human reverses a triage call by telling the shepherd.
+A finding ruled in a review file's `## Pushback` is never re-sorted or
+dropped on any ground: a rejected one is forwarded as blocking with its
+ruling, and one accepted on (b) stays a minor through the gathering and
+is never raised back as an unfixed earlier blocker. Only the human
+reverses a ruling, by telling the shepherd.
 
 When a round fails, number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)
 in `review-<round>-blocking.md`, and the `loopherd tell` says: fix each, or
@@ -148,7 +153,7 @@ Each round after the first checks the previous round's blocking findings
 and only the diff since its head: hand the reviewer
 `review-<round - 1>.md`, any `pushback-<round - 1>.md`, and
 `review-<round - 1>-blocking.md`, which holds the ids the pushback names,
-and `git diff <its head sha>..<new head>`, and give it a narrower bar: is each previous blocking finding fixed, or its pushback accepted on ground
+and `git diff <its head sha>..<new head>`, and give it a narrower bar: is each previous forwarded blocking finding fixed, or its pushback accepted on ground
 (a) or (b), and does the fix diff introduce a new correctness or safety
 bug? Its `<b> blocking` counts only those. Its review file gets a
 `## Pushback` section ruling each pushback `accepted` or `rejected`, with a
