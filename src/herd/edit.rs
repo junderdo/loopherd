@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Key, Table, TableLike, Value};
 
 use super::{Fix, Paths, check, one_default};
-use crate::line_ending::LineEnding;
+use crate::line_ending;
 
 /// The value at dotted `key` in `herd`'s file, as TOML; an error when unset.
 pub fn get(paths: &Paths, herd: &str, key: &str) -> Result<String> {
@@ -119,7 +119,7 @@ pub(super) fn edit(
 /// `text` in the line ending of `original`, which `file` held, once it
 /// passes the checks `loopherd herds` makes.
 fn checked(paths: &Paths, herd: &str, file: &Path, original: &str, text: &str) -> Result<String> {
-    let text = LineEnding::of(original).apply(text);
+    let text = line_ending::restore(original, text);
     // A file that was already invalid needs its own fix, whatever the edit.
     let fix = match check(herd, original, paths, Fix::Commands) {
         Ok(_) => Fix::Edit,
@@ -485,14 +485,14 @@ sandbox = "require"
     }
 
     #[test]
-    fn a_mixed_file_takes_its_first_lines_ending() {
+    fn a_mixed_file_keeps_each_untouched_lines_ending_and_ends_new_ones_as_most_do() {
         let (_dir, paths) = herds("repo = \"/r\"\r\n\nworkspace = \"a\"\n");
         set(&paths, "h", "workspace", "\"b\"").unwrap();
-        assert_eq!(text(&paths), "repo = \"/r\"\r\n\r\nworkspace = \"b\"\r\n");
+        assert_eq!(text(&paths), "repo = \"/r\"\r\n\nworkspace = \"b\"\n");
 
         let (_dir, paths) = herds("repo = \"/r\"\n\r\nworkspace = \"a\"\r\n");
         set(&paths, "h", "workspace", "\"b\"").unwrap();
-        assert_eq!(text(&paths), "repo = \"/r\"\n\nworkspace = \"b\"\n");
+        assert_eq!(text(&paths), "repo = \"/r\"\n\r\nworkspace = \"b\"\r\n");
     }
 
     #[test]

@@ -3377,22 +3377,103 @@ fn off_a_terminal_a_rerun_places_checks_in_a_crlf_copy_of_inits_herd_file() {
 }
 
 #[test]
-fn off_a_terminal_a_rerun_still_refuses_checks_in_a_hand_edited_crlf_herd_file() {
+fn off_a_terminal_a_rerun_still_refuses_a_hand_edit_inside_what_it_changes_in_a_crlf_herd_file() {
+    let reworded = |herd: String| herd.replace("   - `cargo test`", "   - run `cargo test` twice");
+    let unplaceable = |herd: String| herd.replacen("--user acme", "--user someone", 1);
+    for (flag, value, edit, why) in [
+        (
+            "--check",
+            "cargo build",
+            &reworded as &dyn Fn(String) -> String,
+            "checks: not changed, as the herd's text isn't init's own",
+        ),
+        (
+            "--gh-account",
+            "other",
+            &unplaceable,
+            "gh account: not changed, as the herd's text isn't init's own",
+        ),
+    ] {
+        let fixture = Fixture::new(&["acme", "other"]);
+        assert_ok(&fixture.init(&[]));
+        let file = fixture.herds().join("widgets.toml");
+        let herd = fs::read_to_string(&file).unwrap();
+        let edited = edit(herd.clone());
+        assert_ne!(edited, herd, "{flag}");
+        fs::write(&file, edited.replace('\n', "\r\n")).unwrap();
+        let before = fixture.config_listing();
+
+        let out = fixture.loopherd(&["init", flag, value]);
+
+        assert_eq!(out.status.code(), Some(1), "{flag}");
+        assert!(
+            text(&out.stderr).contains(why),
+            "{flag}: {}",
+            text(&out.stderr)
+        );
+        assert_eq!(fixture.config_listing(), before, "{flag}");
+    }
+}
+
+/// `text`'s lines, each ended as `ending` says or else with CRLF.
+fn re_ended(text: &str, ending: impl Fn(usize, &str) -> Option<&'static str>) -> String {
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| format!("{line}{}", ending(i, line).unwrap_or("\r\n")))
+        .collect()
+}
+
+#[test]
+fn a_rerun_keeps_the_ending_of_every_line_it_doesnt_change_in_a_mixed_ending_file() {
+    let fixture = Fixture::new(&["acme", "other"]);
+    assert_ok(&fixture.init(&[]));
+    let herd_file = fixture.herds().join("widgets.toml");
+    let lead_file = fixture.herds().join("widgets-lead.md");
+    let herd = re_ended(&fs::read_to_string(&herd_file).unwrap(), |i, line| {
+        (i == 0 || line == "[lead]").then_some("\n")
+    });
+    let lead = fs::read_to_string(&lead_file).unwrap();
+    let last = lead.lines().count() - 1;
+    let lead = re_ended(&lead, |i, _| match i {
+        0 => Some("\n"),
+        1 => Some("\r\r\n"),
+        i if i == last => Some("\n"),
+        _ => None,
+    });
+    fs::write(&herd_file, &herd).unwrap();
+    fs::write(&lead_file, &lead).unwrap();
+
+    assert_ok(&fixture.loopherd(&["init", "--gh-account", "other"]));
+
+    let swapped = |text: &str| {
+        text.replace("acme/", "@OWNER@/")
+            .replace("acme", "other")
+            .replace("@OWNER@/", "acme/")
+    };
+    assert_eq!(fs::read_to_string(&herd_file).unwrap(), swapped(&herd));
+    assert_eq!(fs::read_to_string(&lead_file).unwrap(), swapped(&lead));
+}
+
+#[test]
+fn a_rerun_places_checks_in_a_crlf_ending_herd_file_whose_first_line_is_lf() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
     let file = fixture.herds().join("widgets.toml");
-    let herd = fs::read_to_string(&file).unwrap();
-    let edited = herd.replace("Before calling it done", "Before you call it done");
-    assert_ne!(edited, herd);
-    fs::write(&file, edited.replace('\n', "\r\n")).unwrap();
+    let before = re_ended(&fs::read_to_string(&file).unwrap(), |i, _| {
+        (i == 0).then_some("\n")
+    });
+    fs::write(&file, &before).unwrap();
 
-    let out = fixture.loopherd(&["init", "--check", "cargo build"]);
+    assert_ok(&fixture.loopherd(&["init", "--check", "cargo build"]));
 
-    assert!(!out.status.success());
-    assert!(
-        text(&out.stderr).contains("checks: not changed, as the herd's text isn't init's own"),
-        "{}",
-        text(&out.stderr)
+    let now = fs::read_to_string(&file).unwrap();
+    assert!(now.contains("   - `cargo build`\r\n"), "{now}");
+    assert_eq!(
+        now.replace("   - `cargo build`\r\n", ""),
+        before
+            .replace("   - `cargo test`\r\n", "")
+            .replace("   - `cargo fmt --check`\r\n", "")
+            .replace("   - `cargo clippy --all-targets -- -D warnings`\r\n", "")
     );
 }
 
