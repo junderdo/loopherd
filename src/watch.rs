@@ -1966,7 +1966,10 @@ impl Fired {
                 return;
             }
         };
-        self.unread = None;
+        // A link or FIFO refuses writes too, so the read that sees it gone ends both.
+        if self.unread.take().is_some() {
+            self.unwritten = None;
+        }
         match keys_under(&text, &self.header) {
             Some(keys) => self.keys = keys,
             None => {
@@ -7005,6 +7008,37 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].contains("watch-lead-cards.fired"),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_again_after_a_plain_mark_with_its_header_replaced_it_warns_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("watch-lead-cards.fired");
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, "lead t0\n").unwrap();
+        let plant = || std::os::unix::fs::symlink(&target, &mark).unwrap();
+        plant();
+        let mut fired = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
+        let mut warnings = vec![];
+        fired.add(vec!["lh-1 merged".into()]);
+        fired.warn(&mut |w| warnings.push(w.to_string()));
+
+        fs::remove_file(&mark).unwrap();
+        fs::write(&mark, "lead t0\n").unwrap();
+        fired.reload();
+        fired.warn(&mut |w| warnings.push(w.to_string()));
+        fs::remove_file(&mark).unwrap();
+        plant();
+        fired.reload();
+        fired.warn(&mut |w| warnings.push(w.to_string()));
+
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings[0], warnings[1]);
+        assert!(
+            warnings[1].contains("watch-lead-cards.fired"),
             "{warnings:?}"
         );
     }
