@@ -36,13 +36,16 @@ pub struct ConfigFile {
     _notify: Option<toml::Value>,
 }
 
-/// `authority`: `"embedded"`, the `https://` URL of an authority this machine joined, or the `[authority]` table of one it serves.
+/// `authority`: `"embedded"`, the `https://` URL of an authority this
+/// machine joined, or an `[authority]` table: one that `listen`s serves an
+/// authority, and one naming a `url` hosts its herds on that remote authority.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "toml::Value")]
 pub enum AuthoritySetting {
     Embedded,
     Joined(String),
     Serves(AuthorityConfig),
+    Hosts(String),
 }
 
 impl TryFrom<toml::Value> for AuthoritySetting {
@@ -52,10 +55,20 @@ impl TryFrom<toml::Value> for AuthoritySetting {
         match value {
             toml::Value::String(s) if s == "embedded" => Ok(AuthoritySetting::Embedded),
             toml::Value::String(s) if s.starts_with("https://") => Ok(AuthoritySetting::Joined(s)),
-            table @ toml::Value::Table(_) => table
-                .try_into()
-                .map(AuthoritySetting::Serves)
-                .map_err(|e: toml::de::Error| e.message().to_string()),
+            table @ toml::Value::Table(_) => {
+                let table: AuthorityConfig = table
+                    .try_into()
+                    .map_err(|e: toml::de::Error| e.message().to_string())?;
+                match table.url {
+                    None => Ok(AuthoritySetting::Serves(table)),
+                    Some(_) if !table.listen.is_empty() => Err(
+                        "[authority] either listens, serving one, or names the url of a remote one, not both"
+                            .into(),
+                    ),
+                    Some(url) if url.starts_with("https://") => Ok(AuthoritySetting::Hosts(url)),
+                    Some(url) => Err(format!("[authority] url must be an https:// URL, got {url:?}")),
+                }
+            }
             other => Err(format!(
                 "authority must be \"embedded\", an https:// URL or an [authority] table, got {other}"
             )),
@@ -68,6 +81,7 @@ impl TryFrom<toml::Value> for AuthoritySetting {
 pub struct AuthorityConfig {
     #[serde(default)]
     pub listen: Vec<SocketAddr>,
+    url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -123,12 +137,41 @@ pub fn joined_authority(config: &Path) -> Result<Option<String>> {
     }
 }
 
+/// The URL of the remote authority this machine hosts its herds on, from `[authority] url`.
+pub fn hosted_authority(config: &Path) -> Result<Option<String>> {
+    match read(config)?.authority {
+        Some(AuthoritySetting::Hosts(url)) => Ok(Some(url)),
+        _ => Ok(None),
+    }
+}
+
+/// Writes `[authority] url = "<url>"`, replacing an earlier join or host; refuses on a machine that serves.
+pub fn set_hosted_authority(config: &Path, url: &str) -> Result<()> {
+    edit(config, |doc| {
+        if doc
+            .get("authority")
+            .and_then(Item::as_table_like)
+            .is_some_and(|table| table.contains_key("listen"))
+        {
+            bail!(
+                "this machine serves an authority ([authority] in {}), so it doesn't host on one",
+                config.display()
+            );
+        }
+        doc.remove("authority");
+        let mut table = Table::new();
+        table.insert("url", toml_edit::value(url));
+        doc.insert("authority", Item::Table(table));
+        Ok(())
+    })
+}
+
 /// Writes `authority = "<url>"`, replacing an earlier join; refuses on a machine whose `[authority]` table serves.
 pub fn set_joined_authority(config: &Path, url: &str) -> Result<()> {
     edit(config, |doc| {
         match doc.get("authority") {
             Some(item) if item.is_table_like() => bail!(
-                "this machine serves an authority ([authority] in {}), so it doesn't join one",
+                "this machine serves an authority or hosts its herds on one ([authority] in {}), so it doesn't join one",
                 config.display()
             ),
             Some(_) => {}
@@ -1570,6 +1613,50 @@ mod authority_tests {
             joined_authority(&config).unwrap().as_deref(),
             Some("https://other.lan:7443")
         );
+    }
+
+    #[test]
+    fn a_hosting_machine_names_its_remote_authority_and_is_joined_to_nothing() {
+        let (_dir, config) = file("[authority]\nurl = \"https://cloud.example:443\"\n");
+        assert_eq!(
+            hosted_authority(&config).unwrap().as_deref(),
+            Some("https://cloud.example:443")
+        );
+        assert_eq!(joined_authority(&config).unwrap(), None);
+        assert_eq!(authority_listen(&config).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn an_authority_table_that_both_listens_and_names_a_url_or_names_one_not_https_is_refused() {
+        for text in [
+            "[authority]\nurl = \"https://cloud.example:443\"\nlisten = [\"0.0.0.0:7443\"]\n",
+            "[authority]\nurl = \"http://cloud.example:443\"\n",
+        ] {
+            let (_dir, config) = file(text);
+            assert!(read(&config).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn hosting_replaces_a_join_with_the_table_and_is_refused_on_a_machine_that_serves() {
+        let (_dir, config) =
+            file("authority = \"https://desktop.lan:7443\"\n\n[view]\ntheme = \"dark\"\n");
+        set_hosted_authority(&config, "https://cloud.example:443").unwrap();
+        assert_eq!(
+            hosted_authority(&config).unwrap().as_deref(),
+            Some("https://cloud.example:443")
+        );
+        assert_eq!(joined_authority(&config).unwrap(), None);
+        assert!(
+            fs::read_to_string(&config)
+                .unwrap()
+                .contains("theme = \"dark\"")
+        );
+
+        let text = "[authority]\nlisten = [\"0.0.0.0:7443\"]\n";
+        let (_dir, serving) = file(text);
+        assert!(set_hosted_authority(&serving, "https://cloud.example:443").is_err());
+        assert_eq!(fs::read_to_string(&serving).unwrap(), text);
     }
 
     #[test]

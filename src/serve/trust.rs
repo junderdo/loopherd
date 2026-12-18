@@ -61,14 +61,22 @@ pub struct Holder {
 }
 
 impl Holder {
-    /// Stamps a `request` body with this holder's `actor`, refusing a verb their role doesn't allow; any other body is left as sent.
+    /// Stamps a `request` or `request.done` body with this holder's `actor`,
+    /// refusing a verb their role doesn't allow and an operator's answer; any
+    /// other body is left as sent.
     pub fn stamp(&self, body: &mut serde_json::Value) -> Result<(), String> {
-        if body["kind"] != "request" {
-            return Ok(());
-        }
-        let verb = body["verb"].as_str().unwrap_or_default();
-        if !self.role.may(verb) {
-            return Err(format!("an operator may not send a {verb:?} request"));
+        match body["kind"].as_str() {
+            Some("request") => {
+                let verb = body["verb"].as_str().unwrap_or_default();
+                if !self.role.may(verb) {
+                    return Err(format!("an operator may not send a {verb:?} request"));
+                }
+            }
+            Some("request.done") if self.role != Role::Owner => {
+                return Err("an operator may not answer a request".into());
+            }
+            Some("request.done") => {}
+            _ => return Ok(()),
         }
         body["actor"] = serde_json::json!({"person": self.person, "device": self.device});
         Ok(())
