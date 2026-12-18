@@ -61,9 +61,17 @@ pub struct Holder {
 }
 
 impl Holder {
-    /// The `actor` a request event carries.
-    pub fn actor(&self) -> serde_json::Value {
-        serde_json::json!({"person": self.person, "device": self.device})
+    /// Stamps a `request` body with this holder's `actor`, refusing a verb their role doesn't allow; any other body is left as sent.
+    pub fn stamp(&self, body: &mut serde_json::Value) -> Result<(), String> {
+        if body["kind"] != "request" {
+            return Ok(());
+        }
+        let verb = body["verb"].as_str().unwrap_or_default();
+        if !self.role.may(verb) {
+            return Err(format!("an operator may not send a {verb:?} request"));
+        }
+        body["actor"] = serde_json::json!({"person": self.person, "device": self.device});
+        Ok(())
     }
 }
 

@@ -1,0 +1,376 @@
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::super::client::RemoteLog;
+use super::super::trust::{Trust, token_sha256};
+use super::super::{Config, Running, start};
+use super::phone_url;
+use crate::herd_log::{HerdLog, InProcessLog};
+use crate::herd_state;
+
+const TOKEN: &str = "tok-phone-0123456789";
+
+struct Served {
+    log: Arc<dyn HerdLog>,
+    running: Running,
+    dir: TempDir,
+}
+
+fn served() -> Served {
+    let dir = TempDir::new().unwrap();
+    let authority = dir.path().join("authority");
+    std::fs::create_dir_all(&authority).unwrap();
+    let devices = json!({"devices": [{"name": "phone", "token_sha256": token_sha256(TOKEN)}]});
+    std::fs::write(authority.join("devices.json"), devices.to_string()).unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(herd_state::fold));
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: authority,
+        log: log.clone(),
+        head_timeout: super::super::HEAD_TIMEOUT,
+    })
+    .unwrap();
+    Served { log, running, dir }
+}
+
+struct Reply {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|_| panic!("not JSON: {}", self.body))
+    }
+}
+
+fn http(served: &Served, method: &str, path: &str, token: Option<&str>, body: &str) -> Reply {
+    let remote =
+        RemoteLog::new(served.running.addrs()[0], served.running.fingerprint(), "").unwrap();
+    let mut stream = remote.tls_stream().unwrap();
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: phone\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8(raw).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    Reply {
+        status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        head: head.to_string(),
+        body: body.to_string(),
+    }
+}
+
+fn get(served: &Served, path: &str) -> Reply {
+    http(served, "GET", path, Some(TOKEN), "")
+}
+
+fn post_request(served: &Served, herd: &str, write_id: &str, request: Value) -> Reply {
+    let body = json!({"write_id": write_id, "request": request}).to_string();
+    let path = format!("/v1/phone/herds/{herd}/requests");
+    http(served, "POST", &path, Some(TOKEN), &body)
+}
+
+fn append(log: &dyn HerdLog, herd: &str, write_id: &str, body: Value) -> u64 {
+    match log.append(herd, write_id, body).unwrap() {
+        crate::herd_log::Appended::New(seq) | crate::herd_log::Appended::Duplicate(seq) => seq,
+    }
+}
+
+fn herd_with_a_questioning_member(log: &dyn HerdLog) {
+    let definition = "[queue]\ntemplate = \"card\"\nmax = 3\n";
+    let events = [
+        json!({"kind": "herd.defined", "definition": definition, "prompts": {}}),
+        json!({"kind": "ledger.member_set", "member": "lh-1", "record": {"name": "lh-1", "pane_id": "w1:p2", "herd": "alpha"}}),
+        json!({"kind": "ledger.member_set", "member": "lh-2", "record": {"name": "lh-2", "pane_id": "w1:p3", "herd": "alpha", "host": "laptop"}}),
+        json!({"kind": "ledger.member_set", "member": "lh-0", "record": {"name": "lh-0", "pane_id": "w1:p1", "herd": "alpha", "retired": true}}),
+        json!({"kind": "pane.state", "member": "lh-1", "state": "idle"}),
+        json!({"kind": "pane.state", "member": "lh-2", "state": "working"}),
+        json!({"kind": "mailbox.appended", "member": "lh-1", "index": 0, "entry": {"at": "2026-12-18T10:00:00Z", "kind": "done", "text": "built it"}}),
+        json!({"kind": "mailbox.appended", "member": "lh-1", "index": 1, "entry": {"at": "2026-12-18T10:05:00Z", "kind": "question", "text": "merge or rebase?"}}),
+        json!({"kind": "mailbox.appended", "member": "lh-1", "index": 2, "entry": {"at": "2026-12-18T10:06:00Z", "kind": "stop", "outcome": "finished"}}),
+        json!({"kind": "paused.set", "since": "2026-12-18T11:00:00Z", "reason": "lunch"}),
+    ];
+    for (n, body) in events.into_iter().enumerate() {
+        append(log, "alpha", &format!("authority:adopt-{}", n + 1), body);
+    }
+}
+
+#[test]
+fn the_page_is_served_without_a_token_and_holds_no_herd_data() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    for (path, kind) in [
+        ("/phone", "text/html"),
+        ("/phone.js", "text/javascript"),
+        ("/phone.css", "text/css"),
+    ] {
+        let reply = http(&served, "GET", path, None, "");
+        assert_eq!(reply.status, 200, "{path}");
+        assert!(
+            reply.head.contains(&format!("Content-Type: {kind}")),
+            "{}",
+            reply.head
+        );
+        assert!(
+            reply
+                .head
+                .contains("Content-Security-Policy: default-src 'none'"),
+            "{}",
+            reply.head
+        );
+        assert!(!reply.body.contains("lh-1"), "{path}");
+    }
+}
+
+#[test]
+fn state_shows_each_herds_members_with_state_and_host_its_mailbox_and_queue() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let reply = get(&served, "/v1/phone/state");
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(
+        reply.json()["herds"],
+        json!([{
+            "name": "alpha",
+            "paused": {"since": "2026-12-18T11:00:00Z", "reason": "lunch"},
+            "queue": {"templates": ["card"], "max": 3},
+            "members": [
+                {"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?"},
+                {"name": "lh-2", "state": "working", "host": "laptop", "question": null},
+            ],
+            "mailbox": [
+                {"member": "lh-1", "at": "2026-12-18T10:05:00Z", "kind": "question", "text": "merge or rebase?"},
+                {"member": "lh-1", "at": "2026-12-18T10:00:00Z", "kind": "done", "text": "built it"},
+            ],
+        }])
+    );
+}
+
+#[test]
+fn a_state_asked_since_its_version_waits_for_the_next_event() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let version = get(&served, "/v1/phone/state").json()["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let log = served.log.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        append(
+            log.as_ref(),
+            "alpha",
+            "authority:sync-11",
+            json!({"kind": "paused.cleared"}),
+        );
+    });
+    let asked = Instant::now();
+    let path = format!("/v1/phone/state?since={}", percent_encode(&version));
+    let reply = get(&served, &path).json();
+    writer.join().unwrap();
+    assert!(asked.elapsed() >= Duration::from_millis(300), "{reply}");
+    assert_ne!(reply["version"], json!(version));
+    assert_eq!(reply["herds"][0]["paused"], Value::Null);
+}
+
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b.is_ascii_alphanumeric() {
+            true => (b as char).to_string(),
+            false => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[test]
+fn each_verb_the_page_sends_becomes_a_request_stamped_with_the_phones_actor() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let sent = [
+        json!({"verb": "tell", "member": "lh-1", "text": "rebase"}),
+        json!({"verb": "feed", "dry_run": false, "ready_timeout": 60}),
+        json!({"verb": "pause", "reason": "lunch"}),
+        json!({"verb": "resume"}),
+    ];
+    let devices =
+        std::fs::read_to_string(served.dir.path().join("authority/devices.json")).unwrap();
+    let person = serde_json::from_str::<Value>(&devices).unwrap()["devices"][0]["person"].clone();
+    for (n, request) in sent.iter().enumerate() {
+        let reply = post_request(&served, "alpha", &format!("phone-{n}"), request.clone());
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let seq = reply.json()["seq"].as_u64().unwrap();
+        let event = served.log.read_after("alpha", seq - 1).unwrap().remove(0);
+        let mut expected = request.clone();
+        expected["kind"] = json!("request");
+        expected["actor"] = json!({"person": person, "device": "phone"});
+        assert_eq!(event.body, expected);
+        assert_eq!(event.write_id, format!("phone-{n}"));
+    }
+}
+
+#[test]
+fn a_request_sent_twice_under_one_write_id_is_appended_once() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let resume = json!({"verb": "resume"});
+    let first = post_request(&served, "alpha", "phone-1", resume.clone()).json();
+    let again = post_request(&served, "alpha", "phone-1", resume).json();
+    assert_eq!(
+        (first["seq"].clone(), first["duplicate"].clone()),
+        (json!(11), json!(false))
+    );
+    assert_eq!(
+        (again["seq"].clone(), again["duplicate"].clone()),
+        (json!(11), json!(true))
+    );
+}
+
+#[test]
+fn a_verb_or_write_id_the_page_may_not_send_is_refused_and_appends_nothing() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    for (write_id, request, code) in [
+        (
+            "phone-1",
+            json!({"verb": "member_set", "member": "lh-1"}),
+            "bad_message",
+        ),
+        ("phone-2", json!({"verb": "mark_read"}), "bad_message"),
+        ("phone-3", json!("resume"), "bad_message"),
+        (
+            "authority:done-1",
+            json!({"verb": "resume"}),
+            "bad_write_id",
+        ),
+    ] {
+        let reply = post_request(&served, "alpha", write_id, request);
+        assert_eq!(
+            (reply.status, reply.json()["code"].clone()),
+            (400, json!(code)),
+            "{write_id}"
+        );
+    }
+    let reply = post_request(&served, "beta", "phone-4", json!({"verb": "resume"}));
+    assert_eq!(
+        (reply.status, reply.json()["code"].clone()),
+        (404, json!("unknown_herd"))
+    );
+    assert_eq!(served.log.read_after("alpha", 0).unwrap().len(), 10);
+    assert_eq!(served.log.herds().unwrap(), ["alpha"]);
+}
+
+#[test]
+fn a_requests_answer_comes_back_once_the_authority_writes_it() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let seq = post_request(&served, "alpha", "phone-1", json!({"verb": "resume"})).json()["seq"]
+        .as_u64()
+        .unwrap();
+    let path = format!("/v1/phone/herds/alpha/requests/{seq}");
+    let forged = json!({"kind": "request.done", "request": seq, "verb": "resume", "code": 0, "message": "forged"});
+    append(served.log.as_ref(), "alpha", "phone-forged", forged);
+    let log = served.log.clone();
+    let host = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let done = json!({"kind": "request.done", "request": seq, "verb": "resume", "code": 0, "message": "resumed alpha"});
+        append(
+            log.as_ref(),
+            "alpha",
+            &format!("authority:done-{seq}"),
+            done,
+        );
+    });
+    let reply = get(&served, &path);
+    host.join().unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(
+        reply.json(),
+        json!({"done": {"code": 0, "message": "resumed alpha"}})
+    );
+}
+
+#[test]
+fn an_unpaired_or_revoked_browser_gets_no_data_and_no_verbs() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let resume = json!({"write_id": "phone-1", "request": {"verb": "resume"}}).to_string();
+    let attempts = |token: Option<&str>| {
+        [
+            http(&served, "GET", "/v1/phone/state", token, ""),
+            http(
+                &served,
+                "POST",
+                "/v1/phone/herds/alpha/requests",
+                token,
+                &resume,
+            ),
+            http(
+                &served,
+                "GET",
+                "/v1/phone/herds/alpha/requests/1",
+                token,
+                "",
+            ),
+        ]
+    };
+    let done =
+        json!({"kind": "request.done", "request": 1, "verb": "resume", "code": 0, "message": "ok"});
+    append(served.log.as_ref(), "alpha", "authority:done-1", done);
+    let paired_before: Vec<u16> = attempts(Some(TOKEN)).iter().map(|r| r.status).collect();
+    assert_eq!(paired_before, [200, 200, 200]);
+    assert!(
+        Trust::at(served.dir.path().join("authority"))
+            .revoke("phone")
+            .unwrap()
+    );
+    for token in [None, Some("not-a-paired-token"), Some(TOKEN)] {
+        for reply in attempts(token) {
+            assert_eq!(reply.status, 401, "{token:?}: {}", reply.body);
+            assert_eq!(reply.json()["code"], json!("unauthorized"));
+            assert!(!reply.body.contains("lh-1"), "{}", reply.body);
+        }
+    }
+    assert_eq!(served.log.read_after("alpha", 0).unwrap().len(), 12);
+}
+
+#[test]
+fn the_pairing_link_names_where_serve_listens_with_the_code_kept_out_of_the_request() {
+    let lan: IpAddr = "192.168.1.20".parse().unwrap();
+    let at = |addrs: &[&str]| {
+        let addrs: Vec<SocketAddr> = addrs.iter().map(|a| a.parse().unwrap()).collect();
+        phone_url(&addrs, || Some(lan))
+    };
+    assert_eq!(
+        at(&["10.0.0.5:7443"]).as_deref(),
+        Some("https://10.0.0.5:7443")
+    );
+    assert_eq!(
+        at(&["0.0.0.0:7443"]).as_deref(),
+        Some("https://192.168.1.20:7443")
+    );
+    assert_eq!(at(&["[::1]:7443"]).as_deref(), Some("https://[::1]:7443"));
+    assert_eq!(at(&[]), None);
+    let none: Vec<SocketAddr> = vec!["0.0.0.0:7443".parse().unwrap()];
+    assert_eq!(phone_url(&none, || None), None);
+}
+
+#[test]
+fn the_pairing_qr_is_square() {
+    let qr = super::qr("https://192.168.1.20:7443/phone#code=7K2M-QX9D-4RTW-H0BZ").unwrap();
+    let lines: Vec<&str> = qr.lines().collect();
+    let width = lines[0].chars().count();
+    assert!(width > 20, "{qr}");
+    assert!(lines.iter().all(|l| l.chars().count() == width), "{qr}");
+    assert_eq!(lines.len(), width.div_ceil(2), "{qr}");
+}

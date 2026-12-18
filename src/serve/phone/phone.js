@@ -1,0 +1,210 @@
+"use strict";
+
+const TOKEN = "loopherd-token";
+const DEVICE = "loopherd-device";
+const ANSWER_WAIT_MS = 10 * 60 * 1000;
+const main = document.getElementById("main");
+const drafts = {};
+let writes = 0;
+const writer = Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, "0")).join("");
+
+function el(tag, props, ...children) {
+  const node = document.createElement(tag);
+  Object.assign(node, props || {});
+  for (const child of children.flat()) {
+    if (child !== null && child !== undefined) node.append(child);
+  }
+  return node;
+}
+
+function sleep(ms) {
+  return new Promise((done) => setTimeout(done, ms));
+}
+
+function toast(text, failed) {
+  const box = document.getElementById("toast");
+  box.textContent = text;
+  box.className = failed ? "failed" : "";
+  box.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (box.hidden = true), failed ? 12000 : 6000);
+}
+
+class Unauthorized extends Error {}
+
+async function api(method, path, body) {
+  const headers = { Authorization: "Bearer " + localStorage.getItem(TOKEN) };
+  const init = { method, headers, cache: "no-store" };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const reply = await fetch(path, init);
+  const json = await reply.json().catch(() => ({}));
+  if (reply.status === 401) {
+    localStorage.removeItem(TOKEN);
+    throw new Unauthorized(json.message || "unauthorized");
+  }
+  if (!reply.ok) throw new Error(json.message || "HTTP " + reply.status);
+  return json;
+}
+
+function unpaired(why) {
+  main.replaceChildren(
+    el("p", { textContent: why || "This browser isn't paired with the authority." }),
+    el("p", { className: "muted", textContent: "On the host, run `loopherd authority pair` and scan the QR it prints." }),
+  );
+}
+
+function pairing(code) {
+  const device = el("input", { value: "phone", autocapitalize: "off", spellcheck: false });
+  const form = el("form", {}, el("label", { textContent: "Name this phone" }), device, el("button", { className: "primary", textContent: "Pair" }));
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const reply = await fetch("/v1/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, device: device.value.trim() }),
+    });
+    const json = await reply.json().catch(() => ({}));
+    if (!reply.ok) return toast(json.message || "pairing failed", true);
+    localStorage.setItem(TOKEN, json.token);
+    localStorage.setItem(DEVICE, json.device);
+    history.replaceState(null, "", "/phone");
+    follow();
+  };
+  main.replaceChildren(
+    el("p", { textContent: "Check that the certificate your browser warned about has the fingerprint `pair` printed." }),
+    form,
+  );
+}
+
+async function send(herd, request, what) {
+  const device = localStorage.getItem(DEVICE) || "phone";
+  const write_id = `${device}-${writer}-${++writes}`;
+  try {
+    toast(`${what}: sent, waiting for the host…`);
+    const { seq } = await api("POST", `/v1/phone/herds/${encodeURIComponent(herd)}/requests`, { write_id, request });
+    const until = Date.now() + ANSWER_WAIT_MS;
+    while (Date.now() < until) {
+      const { done } = await api("GET", `/v1/phone/herds/${encodeURIComponent(herd)}/requests/${seq}`);
+      if (done) return toast(`${what}: ${done.message || "done"}`, done.code !== 0);
+    }
+    toast(`${what}: no answer in 10 minutes; it still runs once`, true);
+  } catch (error) {
+    if (error instanceof Unauthorized) return unpaired(error.message);
+    toast(`${what}: ${error.message}`, true);
+  }
+}
+
+function textForm(key, placeholder, label, submit) {
+  const text = el("textarea", { rows: 2, placeholder, value: drafts[key] || "" });
+  text.dataset.key = key;
+  text.oninput = () => (drafts[key] = text.value);
+  const form = el("form", {}, text, el("button", { className: "primary", textContent: label }));
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    if (!text.value.trim()) return;
+    submit(text.value);
+    delete drafts[key];
+    text.value = "";
+  };
+  return form;
+}
+
+function memberView(herd, member) {
+  const tell = (what) => (text) => send(herd, { verb: "tell", member: member.name, text }, `${what} ${member.name}`);
+  return el(
+    "div",
+    { className: "member" },
+    el(
+      "div",
+      { className: "row spread" },
+      el("strong", { textContent: member.name }),
+      el("span", { className: "row" },
+        el("span", { className: "badge " + (member.state || ""), textContent: member.state || "unknown" }),
+        el("span", { className: "muted", textContent: member.host ? `on ${member.host}` : "on the host" })),
+    ),
+    member.question
+      ? [
+          el("div", { className: "question", textContent: member.question }),
+          textForm(`answer:${herd}:${member.name}`, "Your answer", "Answer", tell("answer")),
+        ]
+      : el("details", {}, el("summary", { className: "muted", textContent: "Tell" }),
+          textForm(`tell:${herd}:${member.name}`, `Message for ${member.name}`, "Tell", tell("tell"))),
+  );
+}
+
+function herdView(herd) {
+  const paused = herd.paused;
+  const queue = herd.queue;
+  const toggle = paused
+    ? el("button", { textContent: "Resume", onclick: () => send(herd.name, { verb: "resume" }, `resume ${herd.name}`) })
+    : el("button", {
+        textContent: "Pause",
+        onclick: () => {
+          const reason = prompt(`Pause ${herd.name}: why? (optional)`);
+          if (reason === null) return;
+          send(herd.name, { verb: "pause", reason: reason.trim() || null }, `pause ${herd.name}`);
+        },
+      });
+  const feed = el("button", {
+    className: "primary",
+    textContent: "Feed",
+    disabled: !!paused,
+    onclick: () => send(herd.name, { verb: "feed", dry_run: false, ready_timeout: 60 }, `feed ${herd.name}`),
+  });
+  const slots = queue.max === null ? "" : `${herd.members.length} of ${queue.max} slots`;
+  const templates = queue.templates.length ? `queue: ${queue.templates.join(", ")}` : "no queue";
+  return el(
+    "section",
+    { className: "herd" },
+    el("div", { className: "row spread" }, el("h2", { textContent: herd.name }),
+      paused ? el("span", { className: "badge paused", textContent: "paused" + (paused.reason ? `: ${paused.reason}` : "") }) : null),
+    el("div", { className: "muted", textContent: [templates, slots].filter(Boolean).join(" · ") }),
+    el("div", { className: "row" }, feed, toggle),
+    el("h3", { textContent: "Members" }),
+    herd.members.length ? herd.members.map((m) => memberView(herd.name, m)) : el("div", { className: "muted", textContent: "none" }),
+    el("h3", { textContent: "Mailbox" }),
+    herd.mailbox.length
+      ? herd.mailbox.map((entry) =>
+          el("div", { className: "entry" },
+            el("span", { className: "muted", textContent: `${entry.at.slice(5, 16).replace("T", " ")} ${entry.member} ${entry.kind} ` }),
+            entry.text))
+      : el("div", { className: "muted", textContent: "empty" }),
+  );
+}
+
+function render(herds) {
+  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
+  const open = new Set(Array.from(main.querySelectorAll("details[open] textarea"), (t) => t.dataset.key));
+  main.replaceChildren(...(herds.length ? herds.map(herdView) : [el("p", { textContent: "No herds on this authority." })]));
+  for (const text of main.querySelectorAll("textarea")) {
+    if (open.has(text.dataset.key)) text.closest("details").open = true;
+    if (text.dataset.key === focused) text.focus();
+  }
+}
+
+async function follow() {
+  const live = document.getElementById("live");
+  let since = null;
+  while (localStorage.getItem(TOKEN)) {
+    try {
+      const query = since === null ? "" : "?since=" + encodeURIComponent(since);
+      const state = await api("GET", "/v1/phone/state" + query);
+      since = state.version;
+      render(state.herds);
+      live.textContent = "live";
+    } catch (error) {
+      if (error instanceof Unauthorized) return unpaired("This browser's pairing was revoked.");
+      live.textContent = "reconnecting…";
+      await sleep(2000);
+    }
+  }
+  unpaired();
+}
+
+const code = new URLSearchParams(location.hash.slice(1)).get("code");
+if (code) pairing(code);
+else if (localStorage.getItem(TOKEN)) follow();
+else unpaired();

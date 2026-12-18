@@ -1,0 +1,227 @@
+//! The phone page: a static page anyone may load, and the `/v1/phone/` endpoints it reads and steers herds through with a paired device's token (`docs/protocol.md`, "The phone page").
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::http::Failure;
+use super::requests::answers;
+use super::trust::Holder;
+use crate::herd_log::{Appended, HerdLog, LogError, Snapshot};
+
+/// How long a state or answer asked to wait may hold its connection before answering as it stands.
+const LONG_POLL: Duration = Duration::from_secs(25);
+const POLL: Duration = Duration::from_millis(100);
+/// The verbs a phone steers with; it never writes a host's stores.
+const VERBS: [&str; 4] = ["tell", "feed", "pause", "resume"];
+const MAILBOX_SHOWN: usize = 30;
+const REPORT_KINDS: [&str; 6] = ["done", "question", "note", "handoff", "gate", "land"];
+
+pub struct Asset {
+    pub content_type: &'static str,
+    pub body: &'static str,
+}
+
+pub fn asset(path: &str) -> Option<Asset> {
+    let (content_type, body) = match path {
+        "/phone" => ("text/html; charset=utf-8", include_str!("phone/index.html")),
+        "/phone.js" => (
+            "text/javascript; charset=utf-8",
+            include_str!("phone/phone.js"),
+        ),
+        "/phone.css" => ("text/css; charset=utf-8", include_str!("phone/phone.css")),
+        _ => return None,
+    };
+    Some(Asset { content_type, body })
+}
+
+/// Every herd's view and their version; with `since` equal to the version now, waits up to [`LONG_POLL`] for it to change.
+pub fn state(log: &dyn HerdLog, since: Option<&str>) -> Result<Value, Failure> {
+    let deadline = Instant::now() + LONG_POLL;
+    loop {
+        let mut cursors = BTreeMap::new();
+        let mut herds = vec![];
+        for herd in log.herds().map_err(log_failure)? {
+            let Snapshot { cursor, state } = log.snapshot(&herd).map_err(log_failure)?;
+            cursors.insert(herd.clone(), cursor);
+            if state.is_object() {
+                herds.push(herd_view(&herd, &state));
+            }
+        }
+        let version = serde_json::to_string(&cursors).unwrap_or_default();
+        if since != Some(version.as_str()) || Instant::now() >= deadline {
+            return Ok(json!({"version": version, "herds": herds}));
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// What the page shows of one herd's fold: no herd file, prompt, mark or gate run, and nothing of a pane but its state.
+/// A member's `host` is null when its record names none: it runs on the authority's own machine.
+fn herd_view(name: &str, state: &Value) -> Value {
+    let definition: toml::Table = state["herd"]["definition"]
+        .as_str()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_default();
+    let queue = definition.get("queue").and_then(toml::Value::as_table);
+    let templates: Vec<&str> = match queue.and_then(|q| q.get("templates")) {
+        Some(toml::Value::Array(names)) => names.iter().filter_map(toml::Value::as_str).collect(),
+        _ => queue
+            .and_then(|q| q.get("template"))
+            .and_then(toml::Value::as_str)
+            .into_iter()
+            .collect(),
+    };
+    let max = queue
+        .and_then(|q| q.get("max"))
+        .and_then(toml::Value::as_integer);
+
+    let ledger = state["ledger"].as_object().cloned().unwrap_or_default();
+    let mut members = vec![];
+    let mut mailbox = vec![];
+    for (member, record) in &ledger {
+        let entries = state["mailboxes"][member]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let reports: Vec<&Value> = entries
+            .iter()
+            .filter(|e| REPORT_KINDS.contains(&e["kind"].as_str().unwrap_or_default()))
+            .collect();
+        mailbox.extend(reports.iter().map(
+            |e| json!({"member": member, "at": e["at"], "kind": e["kind"], "text": e["text"]}),
+        ));
+        if record["retired"] == true {
+            continue;
+        }
+        let question = reports
+            .last()
+            .filter(|e| e["kind"] == "question")
+            .map(|e| e["text"].clone());
+        members.push(json!({
+            "name": member,
+            "state": state["panes"][member],
+            "host": record["host"],
+            "question": question,
+        }));
+    }
+    mailbox.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+    mailbox.truncate(MAILBOX_SHOWN);
+    json!({
+        "name": name,
+        "paused": state["paused"],
+        "queue": {"templates": templates, "max": max},
+        "members": members,
+        "mailbox": mailbox,
+    })
+}
+
+/// Appends the page's `{"write_id", "request"}` to `herd`'s log as a request from `holder`, as a socket write would be.
+pub fn request(
+    log: &dyn HerdLog,
+    herd: &str,
+    holder: &Holder,
+    sent: &[u8],
+) -> Result<Value, Failure> {
+    let bad = |why: &str| Failure::new(400, "bad_message", why.to_string());
+    let sent: Value = serde_json::from_slice(sent)
+        .map_err(|_| bad("send {\"write_id\": …, \"request\": {\"verb\": …}}"))?;
+    let (Some(write_id), Some(request)) = (sent["write_id"].as_str(), sent["request"].as_object())
+    else {
+        return Err(bad("send {\"write_id\": …, \"request\": {\"verb\": …}}"));
+    };
+    let verb = request
+        .get("verb")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !VERBS.contains(&verb) {
+        return Err(bad(&format!("the phone sends {}", VERBS.join(", "))));
+    }
+    if write_id.starts_with("authority:") {
+        return Err(Failure::new(
+            400,
+            "bad_write_id",
+            "write IDs starting authority: belong to the authority",
+        ));
+    }
+    if !log.herds().map_err(log_failure)?.iter().any(|h| h == herd) {
+        return Err(Failure::new(
+            404,
+            "unknown_herd",
+            format!("no herd {herd} on this authority"),
+        ));
+    }
+    let mut body = Value::Object(request.clone());
+    body["kind"] = json!("request");
+    holder
+        .stamp(&mut body)
+        .map_err(|why| Failure::new(403, "forbidden", why))?;
+    let (seq, duplicate) = match log.append(herd, write_id, body).map_err(log_failure)? {
+        Appended::New(seq) => (seq, false),
+        Appended::Duplicate(seq) => (seq, true),
+    };
+    Ok(json!({"seq": seq, "duplicate": duplicate}))
+}
+
+/// The authority's answer to request `seq`, waiting up to [`LONG_POLL`] for it; `{"done": null}` if none came.
+pub fn answer(log: &dyn HerdLog, herd: &str, seq: u64) -> Result<Value, Failure> {
+    let deadline = Instant::now() + LONG_POLL;
+    loop {
+        let events = log.read_after(herd, seq).map_err(log_failure)?;
+        if let Some(done) = events.iter().find(|e| answers(e, seq)) {
+            return Ok(
+                json!({"done": {"code": done.body["code"], "message": done.body["message"]}}),
+            );
+        }
+        if Instant::now() >= deadline {
+            return Ok(json!({"done": null}));
+        }
+        thread::sleep(POLL);
+    }
+}
+
+fn log_failure(error: LogError) -> Failure {
+    let status = match &error {
+        LogError::UnknownHerd(_) => 404,
+        LogError::BadHerdName(_) | LogError::BadWriteId(_) => 400,
+        LogError::CursorAhead { .. }
+        | LogError::CursorCompacted { .. }
+        | LogError::WriteIdReused(_) => 409,
+        _ => 500,
+    };
+    Failure::new(status, error.code(), error.to_string())
+}
+
+/// The `https://<host>:<port>` a phone on the LAN reaches `serve` at, from the first address it listens on; an unspecified one is named by `lan_ip`.
+pub fn phone_url(listen: &[SocketAddr], lan_ip: impl FnOnce() -> Option<IpAddr>) -> Option<String> {
+    let first = *listen.first()?;
+    let addr = match first.ip().is_unspecified() {
+        true => SocketAddr::new(lan_ip()?, first.port()),
+        false => first,
+    };
+    Some(format!("https://{addr}"))
+}
+
+/// The address this machine's default route leaves from. Connecting a UDP socket sends nothing.
+pub fn lan_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// `text` as a terminal QR code, two modules per character row, light on dark.
+pub fn qr(text: &str) -> anyhow::Result<String> {
+    use qrcode::render::unicode::Dense1x2;
+    let code = qrcode::QrCode::new(text.as_bytes())?;
+    Ok(code
+        .render::<Dense1x2>()
+        .dark_color(Dense1x2::Light)
+        .light_color(Dense1x2::Dark)
+        .build())
+}
+
+#[cfg(test)]
+mod tests;

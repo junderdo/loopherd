@@ -273,7 +273,7 @@ impl WriteIds {
 }
 
 /// Whether `event` is the host's answer to request `seq`.
-fn answers(event: &Event, seq: u64) -> bool {
+pub(super) fn answers(event: &Event, seq: u64) -> bool {
     event.body["kind"] == "request.done"
         && event.body["request"] == seq
         && event.write_id.starts_with("authority:")
