@@ -1199,3 +1199,120 @@ fn serve_stamps_each_request_with_its_tokens_person_and_device_over_any_actor_in
         ]
     );
 }
+
+fn over_quota(write_id: &str) -> LogError {
+    LogError::QuotaExceeded {
+        write_id: write_id.into(),
+        message: "20 herds per account".into(),
+    }
+}
+
+fn too_fast(write_id: &str, retry_after_ms: u64) -> LogError {
+    LogError::RateLimited {
+        write_id: write_id.into(),
+        retry_after_ms,
+    }
+}
+
+fn frame_after(socket: &mut super::client::Socket, sent: Value) -> Value {
+    socket
+        .send(tungstenite::Message::text(sent.to_string()))
+        .unwrap();
+    serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+}
+
+#[test]
+fn quota_exceeded_and_rate_limited_are_frames_naming_the_write_and_the_socket_stays_open() {
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(crate::test_fakes::RefusingLog::new([
+        over_quota("w1"),
+        too_fast("w1", 250),
+    ]));
+    let running = serve_with_token(dir.path(), log, TOKEN);
+    let mut socket = client(&running, TOKEN).socket("alpha").unwrap();
+    let write = json!({"type": "write", "write_id": "w1", "body": 1});
+
+    let frames = [
+        frame_after(&mut socket, write.clone()),
+        frame_after(&mut socket, write.clone()),
+        frame_after(&mut socket, write),
+    ];
+
+    assert_eq!(
+        frames,
+        [
+            json!({"type": "error", "code": "quota_exceeded", "write_id": "w1", "message": "20 herds per account"}),
+            json!({"type": "error", "code": "rate_limited", "write_id": "w1", "retry_after_ms": 250,
+                   "message": "the authority refused write \"w1\" with rate_limited; retry after 250 ms"}),
+            json!({"type": "ack", "write_id": "w1", "seq": 1, "duplicate": false}),
+        ]
+    );
+}
+
+#[test]
+fn the_client_reads_quota_exceeded_and_rate_limited_as_refusals_of_its_write() {
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(crate::test_fakes::RefusingLog::new([
+        over_quota("w1"),
+        too_fast("w2", 250),
+    ]));
+    let running = serve_with_token(dir.path(), log, TOKEN);
+    let remote = client(&running, TOKEN);
+
+    let refusals = [
+        remote.append("alpha", "w1", json!(1)),
+        remote.append("alpha", "w2", json!(2)),
+    ];
+
+    assert_eq!(refusals, [Err(over_quota("w1")), Err(too_fast("w2", 250))]);
+}
+
+/// A fake authority that answers its one connection's upgrade with `status` and the error `body`.
+fn refusing_upgrades(dir: &Path, status: &'static str, body: Value) -> RemoteLog {
+    let identity = super::Identity::load_or_create(dir).unwrap();
+    let config = identity.server_config().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(config).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && tls.read(&mut byte).unwrap() == 1 {
+            head.push(byte[0]);
+        }
+        let body = body.to_string();
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::io::Write::write_all(&mut tls, reply.as_bytes()).unwrap();
+        tls.conn.send_close_notify();
+        let _ = std::io::Write::flush(&mut tls);
+    });
+    RemoteLog::new(addr, identity.fingerprint, TOKEN).unwrap()
+}
+
+#[test]
+fn an_upgrade_refused_with_403_quota_exceeded_or_429_rate_limited_refuses_the_write_it_was_for() {
+    let quota_dir = TempDir::new().unwrap();
+    let rate_dir = TempDir::new().unwrap();
+    let over_quota_authority = refusing_upgrades(
+        quota_dir.path(),
+        "403 Forbidden",
+        json!({"code": "quota_exceeded", "message": "20 herds per account"}),
+    );
+    let too_fast_authority = refusing_upgrades(
+        rate_dir.path(),
+        "429 Too Many Requests",
+        json!({"code": "rate_limited", "message": "slow down", "retry_after_ms": 250}),
+    );
+
+    let refusals = [
+        over_quota_authority.append("alpha", "w1", json!(1)),
+        too_fast_authority.append("alpha", "w2", json!(2)),
+    ];
+
+    assert_eq!(refusals, [Err(over_quota("w1")), Err(too_fast("w2", 250))]);
+}
