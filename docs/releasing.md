@@ -41,9 +41,35 @@ supported with migrations.
      place of `herdr-plugin/`, for `install.ps1`, packed by
      `scripts/package-windows.ps1`, which PR CI's Windows tests also run,
    - `SHA256SUMS`,
-   - `install.sh`, stamped with the tag so it installs that release.
+   - `install.sh` and `install.ps1`, stamped with the tag so each installs
+     that release.
 
-4. Its last job, `site`, sends junderdo.dev a `loopherd-release`
+   `scripts/stamp-release` writes `SHA256SUMS` and stamps the installers,
+   for `publish` and `install-test` alike.
+
+4. Before `publish`, `install-test` (D275) installs those exact files on
+   machines with nothing installed. Each job serves `dist/` over local HTTP
+   and runs `scripts/install-test`, which runs the stamped installer with
+   `LOOPHERD_RELEASE_BASE` pointing there: `install.sh` (`curl | sh`) in fresh
+   `debian:stable-slim` and `alpine` containers and on a macOS runner,
+   `install.ps1` (`irm | iex`) on a Windows runner. Each machine runs it
+   twice, in jobs of their own:
+   - **piped**, with no terminal: every offer is skipped;
+   - **pty**, on a terminal (`script` on Unix, a ConPTY pseudoconsole
+     through `pywinpty` on Windows) pressing Enter every second: the herdr
+     plugin and mattpocock-skills offers take yes, the others no.
+
+   Each run checks the installer exits 0, `loopherd --version` names the
+   tag, the Stop and SessionStart hooks are in Claude's `settings.json`, and
+   the summary is printed with the extras' answers. `herdr` and `claude` are
+   stubs that log their calls, so the offers that need them run, and the pty
+   run checks they were asked to install the plugins. Doctor's herdr and
+   Claude failures are expected and fail nothing. A failure in any job stops
+   the release: nothing is published. The containers get only what the
+   installer and its offers need (`curl`, `jq`, `bash`, and `script` on
+   alpine).
+
+5. Its last job, `site`, sends junderdo.dev a `loopherd-release`
    repository_dispatch, and the site redeploys against the new release. It
    authenticates with the `SITE_DISPATCH_TOKEN` Actions secret. If it fails,
    the Release is already published and stays; fix the cause (usually an
@@ -56,6 +82,16 @@ above GitHub's generated list of PR titles, which `scripts/release-notes-args`
 passes to `gh release create`. A tag without that file publishes with the
 generated list alone. There is no `CHANGELOG.md`. A tag that fails the workflow publishes nothing; fix
 on main, delete the tag, and tag again.
+
+## A dry run
+
+Running `release` by hand (**Run workflow** on the Actions tab, or
+`gh workflow run release.yml --ref <branch>`) runs the gate, the builds and
+`install-test` for `Cargo.toml`'s version, from any branch, and publishes
+nothing: `publish` and `site` run only for a pushed tag. Its builds tag their
+own checkout with `v<version>`, so they print the bare version as the tag's
+would. Use it to try a change to the workflow, the packaging or the
+installers before tagging.
 
 ## Versions in builds
 
