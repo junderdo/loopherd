@@ -565,9 +565,9 @@ pub enum Removal {
 
 /// Removes the clone or linked worktree at `path` when it's clean, with no
 /// ignored files outside build directories, no rebase, merge or bisect in
-/// progress, and either detached or merged into origin's default branch (a
-/// clone: or each of its refs held by the main checkout or origin), then
-/// deletes a linked worktree's branch. Never forces.
+/// progress, and either detached or merged into origin's default branch, then
+/// deletes a linked worktree's branch. Never forces. A clone instead needs
+/// each ref merged into the base or held by the main checkout or origin.
 pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
     if is_clone(repo, path)? {
         let clone = Borrowed::new(repo, path)?;
@@ -800,7 +800,7 @@ fn lease_refused(err: &anyhow::Error) -> bool {
 /// plans removing a worktree with changes, mid-operation or locked, nor
 /// touching the main checkout, one in use, another worktree on the branch,
 /// or origin's default branch, whatever the fate, nor a clone holding another
-/// ref with commits on no origin branch, nor a clone made for `repo` whose
+/// ref on no commit, or with commits only it holds, nor a clone made for `repo` whose
 /// origin is another repo's. [`Fate::Keep`] never asks origin.
 pub fn plan_clear(
     repo: &Path,
@@ -936,9 +936,15 @@ pub fn plan_clear(
     }
     let clones: Vec<&Borrowed> = worktrees.iter().filter_map(|w| w.clone.as_ref()).collect();
     let mut clone_heads = vec![];
+    let mut on_no_commit = false;
     for clone in &clones {
         clone_heads.extend(clone.branch_heads()?.into_iter().map(|(_, head)| head));
-        clone_heads.extend(clone.other_refs()?.into_iter().map(|(_, commit)| commit));
+        for (_, commit) in clone.peeled(repo, clone.other_refs()?)? {
+            match commit {
+                Some(commit) => clone_heads.push(commit),
+                None => on_no_commit = true,
+            }
+        }
     }
     let objects: Vec<PathBuf> = clones
         .iter()
@@ -989,20 +995,26 @@ pub fn plan_clear(
     if ahead > 0 && fate == Fate::Clear {
         return Ok(Plan::Ahead { count: ahead, base });
     }
-    if ahead > 0 {
+    if ahead > 0 || on_no_commit {
         for clone in &clones {
-            let lost = clone.lost_refs(repo, branch, &base)?;
-            if !lost.is_empty() {
+            let (on_commits, on_none) = clone.lost_refs(repo, branch, &base)?;
+            let shown = clone.clone.display();
+            if !on_commits.is_empty() {
                 return Ok(Plan::Taken(format!(
-                    "{} also holds {}, with commits nothing else on origin holds; \
+                    "{shown} also holds {}, with commits nothing else on origin holds; \
                      push or delete them, then rerun",
-                    clone.clone.display(),
-                    crate::init::and_list(&lost)
+                    crate::init::and_list(&on_commits)
+                )));
+            }
+            if !on_none.is_empty() {
+                return Ok(Plan::Taken(format!(
+                    "{shown} also holds {}, on no commit; delete them, then rerun",
+                    crate::init::and_list(&on_none)
                 )));
             }
         }
     }
-    // Past the refusal above, every other ref a clone holds is safe elsewhere.
+    // Past the refusal above, every other ref a clone holds is safe elsewhere or on the member's own branch.
     let mut own_heads: Vec<String> = worktrees
         .iter()
         .filter(|w| {
@@ -1583,81 +1595,85 @@ impl Borrowed {
                 true => vec![],
                 false => vec![self.objects()?],
             };
-            match all_in(repo, &objects, &[&head], &base)? {
-                InBase::All => {}
-                InBase::Not if self.held_elsewhere(repo, &head, None, &mut origin_tips)? => {}
-                InBase::Not => {
-                    return Ok(Some(format!("{branch} has commits {NOT_HELD}")));
-                }
-                InBase::Unknown(_)
-                    if self.held_elsewhere(repo, &head, None, &mut origin_tips)? => {}
+            let in_base = all_in(repo, &objects, &[&head], &base)?;
+            if in_base == InBase::All {
+                continue;
+            }
+            let held = self
+                .unheld(repo, vec![(branch.clone(), head)], &[], &mut origin_tips)?
+                .is_empty();
+            match in_base {
+                _ if held => {}
                 InBase::Unknown(why) => {
                     return Ok(Some(format!(
                         "can't tell whether {branch}'s changes are all in {base}: {why}"
                     )));
                 }
+                _ => return Ok(Some(format!("{branch} has commits {NOT_HELD}"))),
             }
         }
-        for (name, commit) in self.other_refs()? {
-            if !self.held_elsewhere(repo, &commit, None, &mut origin_tips)? {
-                return Ok(Some(format!("{name} is on commits {NOT_HELD}")));
-            }
-        }
-        Ok(None)
+        let unheld = self.unheld(repo, self.other_refs()?, &[], &mut origin_tips)?;
+        Ok(unheld
+            .first()
+            .map(|(name, _)| format!("{name} is on commits {NOT_HELD}")))
     }
 
     fn objects(&self) -> Result<PathBuf> {
         Ok(std::path::absolute(self.clone.join(".git/objects"))?)
     }
 
-    /// Whether a ref of the main checkout, or a branch or tag origin lists, holds
-    /// commit `sha`, counting neither the main checkout's nor origin's `except`
-    /// branch. Asks origin once, filling `origin_tips`, and only when needed.
-    fn held_elsewhere(
+    /// Those of `refs`, each named with its object, that no ref of the main
+    /// checkout, commit in `holders` or branch or tag origin lists holds, with
+    /// the commit each is on. A ref on no commit, or on one git can't find, is
+    /// never held. A fixed number of gits checks any number of refs; origin is
+    /// asked once, filling `origin_tips`, and only when needed.
+    fn unheld(
         &self,
         repo: &Path,
-        sha: &str,
-        except: Option<&str>,
+        refs: Vec<(String, String)>,
+        holders: &[String],
         origin_tips: &mut Option<Vec<(String, String)>>,
-    ) -> Result<bool> {
-        let objects = [self.objects()?];
-        let commit = format!("{sha}^{{commit}}");
-        if git_seeing(repo, &objects, &["cat-file", "-e", &commit]).is_err() {
-            return Ok(false);
+    ) -> Result<Vec<(String, Option<String>)>> {
+        let refs = self.peeled(repo, refs)?;
+        let on_commits = |refs: &[(String, Option<String>)]| refs.iter().any(|(_, c)| c.is_some());
+        if !on_commits(&refs) {
+            return Ok(refs);
         }
-        let excepted = except
-            .map(|b| {
-                [
-                    format!("refs/heads/{b}"),
-                    format!("refs/remotes/origin/{b}"),
-                ]
-            })
-            .unwrap_or_default();
-        if has_commit(repo, sha) {
-            let containing = git(
-                repo,
-                &["for-each-ref", "--format=%(refname)", "--contains", sha],
-            )?;
-            if containing.lines().any(|r| !excepted.iter().any(|e| e == r)) {
-                return Ok(true);
-            }
+        let main_tips = git(repo, &["for-each-ref", "--format=%(objectname)"])?;
+        let tips: Vec<&str> = main_tips
+            .lines()
+            .chain(holders.iter().map(String::as_str))
+            .collect();
+        let refs = self.unreached(repo, refs, &tips)?;
+        if !on_commits(&refs) {
+            return Ok(refs);
         }
         let tips = match origin_tips {
             Some(tips) => tips,
             None => origin_tips.insert(origin_refs(repo)?),
         };
-        let input: String = tips
-            .iter()
-            .filter(|(_, name)| Some(name.as_str()) != except)
-            .map(|(tip, _)| format!("^{tip}\n"))
-            .collect();
-        if input.is_empty() {
-            return Ok(false);
+        let tips: Vec<&str> = tips.iter().map(|(tip, _)| tip.as_str()).collect();
+        self.unreached(repo, refs, &tips)
+    }
+
+    /// Those of `refs` on no commit, or on one none of `tips` reaches, walking
+    /// the clone's objects too. A tip neither repo has is skipped, and so would
+    /// be a commit, so each must be one [`Borrowed::peeled`] found.
+    fn unreached(
+        &self,
+        repo: &Path,
+        refs: Vec<(String, Option<String>)>,
+        tips: &[&str],
+    ) -> Result<Vec<(String, Option<String>)>> {
+        // Tips go on stdin, past Windows' command-line limit.
+        let mut input: String = tips.iter().map(|tip| format!("^{tip}\n")).collect();
+        for commit in refs.iter().filter_map(|(_, c)| c.as_ref()) {
+            input.push_str(commit);
+            input.push('\n');
         }
-        // Tips go on stdin, past Windows' command-line limit; one neither repo has is skipped.
-        let args = ["rev-list", "--count", "--ignore-missing", "--stdin", sha];
+        let args = ["rev-list", "--ignore-missing", "--stdin"];
         let out = fed(
-            git_seeing_command(repo, &objects)?,
+            git_seeing_command(repo, &[self.objects()?])?,
             &args,
             input.into_bytes(),
         )?;
@@ -1667,33 +1683,45 @@ impl Borrowed {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim() == "0")
+        let listed = String::from_utf8_lossy(&out.stdout);
+        let reached_by_none: std::collections::HashSet<&str> = listed.lines().collect();
+        Ok(refs
+            .into_iter()
+            .filter(|(_, c)| c.as_deref().is_none_or(|c| reached_by_none.contains(c)))
+            .collect())
     }
 
-    /// The refs besides `branch`, the member's, that hold changes no other
-    /// branch of the main checkout or origin holds and that aren't in `base`:
-    /// other branches, tags, notes, and a HEAD detached while `branch` is named.
-    fn lost_refs(&self, repo: &Path, branch: Option<&str>, base: &str) -> Result<Vec<String>> {
-        let mut side: Vec<(String, String)> = self
+    /// The refs besides `branch`, the member's, that removing the clone would
+    /// lose: other branches, tags, notes, and a HEAD detached while `branch`
+    /// is named, with changes neither the main checkout, origin nor the
+    /// member's own branch holds and that aren't in `base`; then those on no commit.
+    fn lost_refs(
+        &self,
+        repo: &Path,
+        branch: Option<&str>,
+        base: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let (own, mut side): (Vec<_>, Vec<_>) = self
             .branch_heads()?
             .into_iter()
-            .filter(|(name, _)| Some(name.as_str()) != branch)
-            .collect();
+            .partition(|(name, _)| Some(name.as_str()) == branch);
         if branch.is_some() && self.branch.is_none() {
             side.push(("its detached HEAD".into(), self.head.clone()));
         }
         side.extend(self.other_refs()?);
+        let own: Vec<String> = own.into_iter().map(|(_, head)| head).collect();
         let objects = [self.objects()?];
-        let mut origin_tips = None;
-        let mut lost = vec![];
-        for (name, sha) in side {
-            let held = self.held_elsewhere(repo, &sha, branch, &mut origin_tips)?
-                || all_in(repo, &objects, &[&sha], base)? == InBase::All;
-            if !held {
-                lost.push(name);
+        let (mut on_commits, mut on_none) = (vec![], vec![]);
+        for (name, commit) in self.unheld(repo, side, &own, &mut None)? {
+            match commit {
+                None => on_none.push(name),
+                Some(c) if all_in(repo, &objects, &[&c], base)? != InBase::All => {
+                    on_commits.push(name)
+                }
+                Some(_) => {}
             }
         }
-        Ok(lost)
+        Ok((on_commits, on_none))
     }
 
     fn has_ref(&self, name: &str) -> Result<bool> {
@@ -1704,24 +1732,53 @@ impl Borrowed {
     }
 
     /// Each ref besides branches, origin's and the stash, such as a tag or
-    /// notes, with the commit it peels to.
+    /// notes, with the object it's on.
     fn other_refs(&self) -> Result<Vec<(String, String)>> {
-        let listed = self.git(&[
-            "for-each-ref",
-            "--format=%(refname) %(objectname) %(*objectname)",
-        ])?;
+        let listed = self.git(&["for-each-ref", "--format=%(refname) %(objectname)"])?;
         let skipped = ["refs/heads/", "refs/remotes/", "refs/stash"];
         Ok(listed
             .lines()
-            .filter_map(|line| {
-                let mut fields = line.split(' ');
-                let name = fields.next()?;
-                let object = fields.next()?;
-                let peeled = fields.next().filter(|p| !p.is_empty());
-                Some((name, peeled.unwrap_or(object)))
-            })
+            .filter_map(|line| line.split_once(' '))
             .filter(|(name, _)| !skipped.iter().any(|s| name.starts_with(s)))
-            .map(|(name, commit)| (name.to_string(), commit.to_string()))
+            .map(|(name, object)| (name.to_string(), object.to_string()))
+            .collect())
+    }
+
+    /// `refs`, each named with its object, with the commit it peels to, if
+    /// it's on one git finds in the main checkout or the clone.
+    fn peeled(
+        &self,
+        repo: &Path,
+        refs: Vec<(String, String)>,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        if refs.is_empty() {
+            return Ok(vec![]);
+        }
+        let input: String = refs
+            .iter()
+            .map(|(_, object)| format!("{object}^{{commit}}\n"))
+            .collect();
+        let args = ["cat-file", "--batch-check=%(objectname)"];
+        let command = git_seeing_command(repo, &[self.objects()?])?;
+        let out = fed(command, &args, input.into_bytes())?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let answers: Vec<&str> = stdout.lines().collect();
+        if !out.status.success() || answers.len() != refs.len() {
+            bail!(
+                "git cat-file answered {} of {} refs: {}",
+                answers.len(),
+                refs.len(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        // An object that isn't, or doesn't peel to, a commit is "<line> missing".
+        Ok(refs
+            .into_iter()
+            .zip(answers)
+            .map(|((name, _), answer)| {
+                let commit = (!answer.ends_with(" missing")).then(|| answer.to_string());
+                (name, commit)
+            })
             .collect())
     }
 
@@ -2238,7 +2295,9 @@ fn move_detached_clone(
     let held = clone.head == sha
         || (has_commit(repo, &clone.head) && is_ancestor(repo, &clone.head, sha)?)
         // A PR reviewer's clone, left at the PR's head.
-        || clone.held_elsewhere(repo, &clone.head, None, &mut None)?;
+        || clone
+            .unheld(repo, vec![("HEAD".into(), clone.head.clone())], &[], &mut None)?
+            .is_empty();
     if !clean {
         bail!(
             "{path} has commits or changes not on {base}; save or drop them, \
