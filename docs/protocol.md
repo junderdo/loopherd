@@ -405,7 +405,7 @@ with `unknown_herd`, and the socket closes.
 
 A browser can't set `Authorization` on a WebSocket, so the phone page
 reads and writes over plain HTTPS requests that carry the bearer token,
-and never opens the log socket (D330).
+and never opens the log socket (D332).
 
 - **The page** (`/phone` and its script and style) holds no herd data and
   needs no token. It is served with a `Content-Security-Policy` that loads
