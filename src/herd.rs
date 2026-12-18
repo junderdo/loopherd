@@ -194,6 +194,30 @@ impl SwitchValues {
         self.values().iter().any(Option::is_some)
     }
 
+    /// The switches this layer leaves unset, in [`Self::NAMES`] order.
+    pub fn unset(&self) -> Vec<&'static str> {
+        Self::NAMES
+            .into_iter()
+            .zip(self.values())
+            .filter_map(|(name, value)| value.is_none().then_some(name))
+            .collect()
+    }
+
+    /// Sets the switch `name`, one of [`Self::NAMES`].
+    pub fn set(&mut self, name: &str, on: bool) {
+        let value = match name {
+            "merge" => &mut self.merge,
+            "install" => &mut self.install,
+            "rebase" => &mut self.rebase,
+            "new_cards" => &mut self.new_cards,
+            "design_escalation" => &mut self.design_escalation,
+            "blocked_dialogs" => &mut self.blocked_dialogs,
+            "follow_ups_ready" => &mut self.follow_ups_ready,
+            other => unreachable!("no lead switch {other:?}"),
+        };
+        *value = Some(on);
+    }
+
     fn values(&self) -> [Option<bool>; 7] {
         [
             self.merge,

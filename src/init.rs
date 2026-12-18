@@ -432,6 +432,8 @@ struct Herd {
     lead: bool,
     /// The lead's switch lines, from `[lead_defaults]`.
     switches: String,
+    /// The `[lead_defaults]` switches answered here, which init writes to config.toml.
+    new_lead_defaults: Vec<(&'static str, bool)>,
     /// How a lead with merge off is kept from merging; `None` with merge on.
     merge_guard: Option<MergeGuard>,
     /// How the lead's merge line merges a PR.
@@ -712,9 +714,8 @@ fn settle(
     for check in req.checks {
         prompt_text(check)?;
     }
-    let defaults = lead_defaults(paths)?;
-    if defaults.merge && req.merge_guard.is_some() {
-        bail!("--merge-guard is for a lead with merge off, and [lead_defaults] turns merge on");
+    if lead_defaults(paths)?.merge && req.merge_guard.is_some() {
+        bail!("{MERGE_ON_GUARDED}");
     }
 
     let recorded_checks = recorded.as_ref().map(|r| r.checks.as_slice());
@@ -753,6 +754,13 @@ fn settle(
             false => bail!("{refusal}; pass --no-lead to write the herd without a lead"),
         }
     };
+    let (new_lead_defaults, defaults) = match lead {
+        true => asked_lead_defaults(paths, ask)?,
+        false => (vec![], lead_defaults(paths)?),
+    };
+    if defaults.merge && req.merge_guard.is_some() {
+        bail!("{MERGE_ON_GUARDED}");
+    }
     let merge_guard = match lead && !defaults.merge {
         true => Some(merge_guard(
             ask,
@@ -1024,6 +1032,7 @@ fn settle(
         max,
         lead,
         switches: switch_lines(&defaults),
+        new_lead_defaults,
         merge_guard,
         merge_method,
         context_limit,
@@ -1129,10 +1138,39 @@ fn ask_max(ask: &ask::Asker, given: Option<u64>, default: &str) -> Result<u64> {
 
 /// `[lead_defaults]` from config.toml, over loopherd's own defaults.
 fn lead_defaults(paths: &Paths) -> Result<herd::Switches> {
-    let config = paths.config_dir().join("config.toml");
-    Ok(crate::config::lead_defaults(&config)?
-        .unwrap_or_default()
-        .over(&Default::default()))
+    Ok(config_lead_defaults(paths)?.over(&Default::default()))
+}
+
+fn config_lead_defaults(paths: &Paths) -> Result<herd::SwitchValues> {
+    Ok(crate::config::lead_defaults(&herd::config_file(paths))?.unwrap_or_default())
+}
+
+const MERGE_ON_GUARDED: &str =
+    "--merge-guard is for a lead with merge off, and [lead_defaults] turns merge on";
+
+/// On a terminal, the answers to each lead switch `[lead_defaults]` leaves
+/// unset, off by default, for the caller to write; and the switches with them.
+fn asked_lead_defaults(
+    paths: &Paths,
+    ask: &ask::Asker,
+) -> Result<(Vec<(&'static str, bool)>, herd::Switches)> {
+    let mut layer = config_lead_defaults(paths)?;
+    let mut answers = vec![];
+    if ask.terminal {
+        let unset = layer.unset();
+        let mut explanation = explain::LEAD_DEFAULTS;
+        for (name, help) in crate::setup::SWITCH_HELP {
+            if unset.contains(&name) {
+                let question = format!("  {name}: {help} (off means you do it)?");
+                answers.push((name, ask.yes(&question, explanation, None, false)?));
+                explanation = "";
+            }
+        }
+    }
+    for &(name, on) in &answers {
+        layer.set(name, on);
+    }
+    Ok((answers, layer.over(&Default::default())))
 }
 
 /// One `<switch> = <on>` line per switch, as the lead table holds them.
@@ -1328,6 +1366,12 @@ fn summary(herd: &Herd) -> String {
             and_list(&docs)
         ));
     }
+    if !herd.new_lead_defaults.is_empty() {
+        also.push(format!(
+            "sets the lead defaults in config.toml: {}",
+            lead_default_list(&herd.new_lead_defaults)
+        ));
+    }
     let also = match also.is_empty() {
         true => String::new(),
         false => format!("Writing it also {}.\n", also.join(", and ")),
@@ -1365,6 +1409,14 @@ fn summary(herd: &Herd) -> String {
         wayfinding = if herd.wayfinding { "yes" } else { "no" },
         grill_batch = if herd.grill_batch { "yes" } else { "no" },
     )
+}
+
+fn lead_default_list(switches: &[(&str, bool)]) -> String {
+    switches
+        .iter()
+        .map(|(name, on)| format!("{name} = {on}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The lead prompt, when the herd has a lead, the grill prompt, then the herd file, each with its text.
@@ -2508,6 +2560,19 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
             created.undo();
             return Err(e);
         }
+    }
+    if !herd.new_lead_defaults.is_empty() {
+        let config = herd::config_file(paths);
+        if let Err(e) = crate::config::set_lead_switches(&config, &herd.new_lead_defaults) {
+            written.undo();
+            created.undo();
+            return Err(e);
+        }
+        lines.push(format!(
+            "set the lead defaults in {}: {}",
+            config.display(),
+            lead_default_list(&herd.new_lead_defaults)
+        ));
     }
     lines.push(format!("wrote {}", herd_file.display()));
     if herd.lead {
