@@ -178,6 +178,7 @@ fn reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         409 => "Conflict",
+        429 => "Too Many Requests",
         404 => "Not Found",
         426 => "Upgrade Required",
         500 => "Internal Server Error",

@@ -213,6 +213,8 @@ fn log_failure(error: LogError) -> Failure {
     let status = match &error {
         LogError::UnknownHerd(_) => 404,
         LogError::BadHerdName(_) | LogError::BadWriteId(_) => 400,
+        LogError::QuotaExceeded { .. } => 403,
+        LogError::RateLimited { .. } => 429,
         LogError::CursorAhead { .. }
         | LogError::CursorCompacted { .. }
         | LogError::WriteIdReused(_) => 409,
