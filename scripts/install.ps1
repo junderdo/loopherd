@@ -75,7 +75,7 @@ function New-Aside([string]$Dir, [string]$Kind) {
 }
 
 # A running exe can't be opened for writing, though its folder can still be moved.
-# Only a sharing violation means running: a read-only file refuses too.
+# A scanner refuses too, so a refusal counts only while a process's image is in $Dir.
 function Test-Running([string]$Dir) {
     $exe = Join-Path $Dir "loopherd.exe"
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $false }
@@ -86,24 +86,74 @@ function Test-Running([string]$Dir) {
         $e = $_.Exception
         while ($e.InnerException) { $e = $e.InnerException }
         $ERROR_SHARING_VIOLATION = 32
-        return ($e.HResult -band 0xffff) -eq $ERROR_SHARING_VIOLATION
+        if (($e.HResult -band 0xffff) -ne $ERROR_SHARING_VIOLATION) { return $false }
     }
+    $prefix = (Get-LongPath $Dir).TrimEnd('\') + '\'
+    $running = [Diagnostics.Process]::GetProcesses() | Where-Object {
+        $image = Get-ImagePath $_.Id
+        $image -and (Get-LongPath $image).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+    }
+    return [bool]$running
+}
+
+function Initialize-Native {
+    if ("Loopherd.Native" -as [type]) { return }
+    Add-Type -Namespace Loopherd -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+public static extern System.IntPtr OpenProcess(uint access, bool inherit, int pid);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+public static extern bool CloseHandle(System.IntPtr handle);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern bool QueryFullProcessImageName(System.IntPtr process, uint flags, System.Text.StringBuilder name, ref uint size);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern uint GetLongPathName(string shortPath, System.Text.StringBuilder longPath, uint size);
+'@
+}
+
+# The image a process runs, with the bin junction it may have started through resolved
+# (Get-Process's Path keeps bin); $null for one this user can't query.
+function Get-ImagePath([int]$Id) {
+    Initialize-Native
+    $PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    $process = [Loopherd.Native]::OpenProcess($PROCESS_QUERY_LIMITED_INFORMATION, $false, $Id)
+    if ($process -eq [IntPtr]::Zero) { return $null }
+    try {
+        $name = New-Object System.Text.StringBuilder 32768
+        $size = [uint32]$name.Capacity
+        if (-not [Loopherd.Native]::QueryFullProcessImageName($process, 0, $name, [ref]$size)) { return $null }
+        return $name.ToString()
+    } finally {
+        [Loopherd.Native]::CloseHandle($process) | Out-Null
+    }
+}
+
+# A path spelled in full, so one with 8.3 short names, as %TEMP% may hold, compares equal.
+function Get-LongPath([string]$Path) {
+    Initialize-Native
+    $long = New-Object System.Text.StringBuilder 32768
+    if ([Loopherd.Native]::GetLongPathName($Path, $long, [uint32]$long.Capacity) -eq 0) { return $Path }
+    return $long.ToString()
+}
+
+function Format-Stuck([string]$Dir, $Why) {
+    return "could not move $Dir aside, so it stays: $Why; close what holds it open, such as a shell whose working folder is in it, and run this installer again"
 }
 
 # $null, leaving $Dir as it is, while its loopherd.exe runs.
 function Move-Aside([string]$Dir) {
     if (Test-Running $Dir) { return $null }
     $aside = New-Aside $Dir "old"
-    try {
-        Move-Item -LiteralPath $Dir -Destination $aside
-    } catch {
-        Fail "could not move $Dir aside, so it stays: $_; close what holds it open, such as a shell whose working folder is in it, and run this installer again"
-    }
+    Move-Item -LiteralPath $Dir -Destination $aside
     return $aside
 }
 
+# Why $Dir stays, or nothing once it is gone or runs.
 function Remove-Unused([string]$Dir) {
-    $aside = Move-Aside $Dir
+    try {
+        $aside = Move-Aside $Dir
+    } catch {
+        return Format-Stuck $Dir $_
+    }
     if ($aside) { Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -113,7 +163,11 @@ function Set-Release([string]$Fresh, [string]$Release) {
         Move-Item -LiteralPath $Fresh -Destination $Release
         return $true
     }
-    $aside = Move-Aside $Release
+    try {
+        $aside = Move-Aside $Release
+    } catch {
+        Fail (Format-Stuck $Release $_)
+    }
     if (-not $aside) { return $false }
     try {
         Move-Item -LiteralPath $Fresh -Destination $Release
@@ -321,9 +375,10 @@ function Install-Loopherd {
         $pathAdded = Add-UserPath $bin
         if ($pathAdded) { Say "added $bin to your Path; open a new terminal to run loopherd by name" }
         if (-not (($env:Path -split ';') -contains $bin)) { $env:Path = "$bin;$env:Path" }
-        Get-ChildItem -LiteralPath $root -Directory -Force |
+        # A release that stays fails the install only once the rest of it is done.
+        $stuck = @(Get-ChildItem -LiteralPath $root -Directory -Force |
             Where-Object { $_.Name -notin @($tag, "bin") -and -not $_.Name.StartsWith(".") } |
-            ForEach-Object { Remove-Unused $_.FullName }
+            ForEach-Object { Remove-Unused $_.FullName })
         $pluginInstalled = $false
         Invoke-Extras $release "offers" $tag $loopherd ([ref]$pluginInstalled)
         if ($pathAdded -and $pluginInstalled) {
@@ -345,6 +400,7 @@ function Install-Loopherd {
         # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
         & $loopherd doctor
         $global:LASTEXITCODE = 0
+        if ($stuck) { Fail "installed $tag, but $($stuck -join '; ')" }
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
         if ((Test-Path variable:fresh) -and $fresh -and (Test-Path -LiteralPath $fresh)) {

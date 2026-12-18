@@ -11,6 +11,28 @@ use anyhow::{Context, Result, bail};
 
 use crate::shell::run_within;
 
+/// `path` without Windows' `\\?\` verbatim prefix, since Git for Windows
+/// can't read its config under a verbatim `GIT_COMMON_DIR`. A path past 260
+/// characters (255 for a share), or naming a reserved or untypable file,
+/// stays verbatim.
+pub(crate) fn plain_path(path: &Path) -> PathBuf {
+    let simple = dunce::simplified(path);
+    let Some(share) = simple.to_str().and_then(|s| s.strip_prefix(r"\\?\UNC\")) else {
+        return simple.to_path_buf();
+    };
+    // dunce only strips drive paths, so it checks a share's names as a drive's.
+    let as_drive = PathBuf::from(format!(r"\\?\C:\{share}"));
+    if dunce::simplified(&as_drive) == as_drive {
+        return simple.to_path_buf();
+    }
+    PathBuf::from(format!(r"\\{share}"))
+}
+
+/// [`std::fs::canonicalize`], spelled by [`plain_path`].
+pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    Ok(plain_path(&std::fs::canonicalize(path)?))
+}
+
 /// Where the worktree for `branch` lives: `<parent>/worktrees/<slug>` when the
 /// repo sits at `<project>/<project>/`, otherwise `<repo>-worktrees/<slug>`.
 pub fn worktree_path(repo: &Path, branch: &str) -> PathBuf {
@@ -58,8 +80,7 @@ fn git_common_dir(dir: &Path) -> Result<PathBuf> {
             String::from_utf8_lossy(&asked.stderr).trim()
         );
     }
-    let dir = dunce::canonicalize(dir)
-        .with_context(|| format!("{} is not a directory", dir.display()))?;
+    let dir = canonical(dir).with_context(|| format!("{} is not a directory", dir.display()))?;
     let checkout = dir
         .ancestors()
         .find(|d| d.join(".git").exists())
@@ -71,7 +92,7 @@ fn checkout_above(common: &Path) -> Result<PathBuf> {
     let root = common
         .parent()
         .with_context(|| format!("no checkout above {}", common.display()))?;
-    dunce::canonicalize(root).with_context(|| format!("repo: {}", root.display()))
+    canonical(root).with_context(|| format!("repo: {}", root.display()))
 }
 
 /// Returns a tree checked out on `branch`, reusing an existing one: a clone
@@ -141,7 +162,7 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
         bail!("{} is {why}", path.display());
     }
     let url = origin_url(repo)?;
-    let marker = format!("{CLONE_MARKER}={}", dunce::canonicalize(repo)?.display());
+    let marker = format!("{CLONE_MARKER}={}", canonical(repo)?.display());
     let path_str = path.to_str().context("worktree path is not UTF-8")?;
     // git refuses a linked worktree as a reference; its common dir works.
     let reference = common_dir(repo)?;
@@ -3045,9 +3066,8 @@ impl PinnedGit {
     pub(crate) fn new(repo: &Path) -> Result<Self> {
         let repo =
             std::path::absolute(repo).with_context(|| format!("repo: {}", repo.display()))?;
-        // Git for Windows can't read its config under a \\?\ GIT_COMMON_DIR.
-        let repo = dunce::simplified(&repo);
-        let common = common_dir(repo)?;
+        let repo = plain_path(&repo);
+        let common = common_dir(&repo)?;
         let on = config_values(
             &common.join("config"),
             &["--bool", "--get", "extensions.worktreeConfig"],
@@ -3099,7 +3119,7 @@ impl PinnedGit {
         let mut command = Command::new("git");
         command
             .arg("-C")
-            .arg(dunce::simplified(dir))
+            .arg(plain_path(dir))
             .env("GIT_COMMON_DIR", &self.common)
             .args(NO_SUBMODULES);
         Ok(command)
@@ -3108,7 +3128,7 @@ impl PinnedGit {
     /// [`refuse_config_worktree`] for the git dir `dir`'s `.git` names, which
     /// [`Self::new`] didn't check when it lies outside the common dir.
     fn refuse_own_config(&self, dir: &Path) -> Result<()> {
-        let own = dir.canonicalize().ok().and_then(|dir| {
+        let own = canonical(dir).ok().and_then(|dir| {
             dir.ancestors()
                 .find(|d| d.join(".git").exists())
                 .map(Path::to_path_buf)
@@ -7375,25 +7395,6 @@ mod tests {
         assert!(!wt.exists());
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn git_runs_in_a_repo_spelled_with_the_verbatim_prefix() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = repo_with_origin(root.path());
-        let verbatim = repo.canonicalize().unwrap();
-        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
-
-        let url = git(&verbatim, &["remote", "get-url", "origin"]);
-
-        assert!(url.is_ok(), "{:#}", url.unwrap_err());
-        assert!(
-            !repo_root(&verbatim)
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(r"\\?\")
-        );
-    }
-
     #[test]
     fn a_checkout_whose_git_dir_lies_outside_the_common_dir_has_its_own_config_checked() {
         let root = tempfile::tempdir().unwrap();
@@ -8083,6 +8084,68 @@ mod windows_tests {
         assert!(!ran.exists(), "a hook ran with hooks off");
         assert!(git(repo, &commit).is_err(), "the hook runs with hooks on");
         assert!(ran.exists());
+    }
+
+    #[test]
+    fn git_runs_in_a_repo_spelled_with_the_verbatim_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let verbatim = repo.canonicalize().unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+
+        let url = super::git(&verbatim, &["remote", "get-url", "origin"]);
+
+        assert!(url.is_ok(), "{:#}", url.unwrap_err());
+        assert!(
+            !repo_root(&verbatim)
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(r"\\?\")
+        );
+    }
+
+    #[test]
+    fn a_share_path_loses_its_verbatim_prefix_where_the_plain_one_names_the_same_file() {
+        let plain = |p: &str| plain_path(Path::new(p)).to_str().unwrap().to_owned();
+        let long = format!(r"\\?\UNC\server\share\{}", "d".repeat(250));
+
+        assert_eq!(plain(r"\\?\UNC\server\share\proj"), r"\\server\share\proj");
+        assert_eq!(plain(r"\\?\C:\work\proj"), r"C:\work\proj");
+        assert_eq!(
+            plain(r"\\?\UNC\server\share\CON"),
+            r"\\?\UNC\server\share\CON"
+        );
+        assert_eq!(
+            plain(r"\\?\UNC\server\share\proj."),
+            r"\\?\UNC\server\share\proj."
+        );
+        assert_eq!(plain(&long), long);
+    }
+
+    // Git refuses a share it doesn't list in safe.directory; the runner image lists `*`.
+    #[test]
+    fn git_runs_in_a_repo_reached_through_a_share() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(repo_with_origin(root.path())).unwrap();
+        let on_drive = repo.to_str().unwrap();
+        let (drive, rest) = on_drive.split_once(":").unwrap();
+        let shared = PathBuf::from(format!(r"\\localhost\{drive}${rest}"));
+        let verbatim = shared.canonicalize().unwrap();
+        assert!(
+            verbatim.to_string_lossy().starts_with(r"\\?\UNC\"),
+            "{}",
+            verbatim.display()
+        );
+
+        let url = super::git(&verbatim, &["remote", "get-url", "origin"]);
+
+        assert!(url.is_ok(), "{:#}", url.unwrap_err());
+        let root = repo_root(&shared).unwrap();
+        assert!(
+            root.to_string_lossy().starts_with(r"\\localhost\"),
+            "{}",
+            root.display()
+        );
     }
 
     fn s(p: &Path) -> &str {
