@@ -56,6 +56,9 @@ pub struct Restart {
     /// When a self-restart last sent `/clear`; carried into later records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_self_restart: Option<String>,
+    /// When the human was told no handoff followed this record's handoff line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_handoff_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,6 +88,8 @@ pub enum AttemptState {
 
 /// The record at a place, as [`update`] hands it over.
 pub struct Recorded {
+    /// When the handoff line was recorded.
+    pub at: Option<SystemTime>,
     pub used: bool,
     /// `handoffs/shepherd.md` was written after the record, so a `/clear` resumes from it.
     pub handoff_written: bool,
@@ -155,6 +160,7 @@ fn update<T>(
         return Ok(None);
     };
     let mut recorded = Recorded {
+        at: humantime::parse_rfc3339(&record.at).ok(),
         used: record.used,
         handoff_written: handoff_written_after(state, handoffs, &record.at)?.is_some(),
         handoff_skipped: handoffs.skipped(context::SHEPHERD),

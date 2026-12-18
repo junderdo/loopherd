@@ -248,7 +248,11 @@ fn installs_the_latest_release_then_its_hooks_and_setup() {
         release.log(),
         "v0.2.0 install-hook\nv0.2.0 setup --skip-lead-defaults\nv0.2.0 doctor\n"
     );
-    assert!(text(&out).contains("loopherd herds"), "{}", text(&out));
+    assert!(
+        text(&out).contains("next: loopherd start"),
+        "{}",
+        text(&out)
+    );
     assert!(
         !release.record().exists(),
         "a fake release base writes no install record"

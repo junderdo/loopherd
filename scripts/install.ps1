@@ -396,7 +396,7 @@ function Install-Loopherd {
                 Say "warning: $tool isn't on PATH; loopherd needs it to run a herd"
             }
         }
-        Say "next: loopherd herds"
+        Say "next: loopherd start"
         # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
         & $loopherd doctor
         $global:LASTEXITCODE = 0

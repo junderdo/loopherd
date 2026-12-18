@@ -139,19 +139,25 @@ triage comment. The merge question reuses that triage: it lists only the
 follow-ups, nits and drops the gathering sorted, never a review file's own
 labels. Triage a passing round's minors and nits before deciding it
 passes: a finding raised to blocking fails the round, so forward it
-numbered as a failing round's and start the next round; gather only once
-nothing is raised. The human reverses a triage call by telling the
+numbered as a failing round's and start the next round; gather only once nothing is raised. That raise never applies to a finding a `## Pushback` ruling froze. The human reverses a triage call by telling the
 shepherd.
+A finding ruled in a review file's `## Pushback` is never re-sorted or
+dropped on any ground: a rejected one is forwarded as blocking with its
+ruling, and one accepted on (b) stays a minor through the gathering and
+is never raised back as an unfixed earlier blocker. Only the human
+reverses a ruling, by telling the shepherd.
 
-When a round fails, number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)
-in `review-<round>-blocking.md`, and the `loopherd tell` says: fix each, or
-reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the
-finding is wrong: the code doesn't fail as its scenario says, or (b) it
-isn't blocking under the bar above. Cost is never a ground. The member
-posts one such line per finding in a PR comment before its next `done`,
-which says how many it fixed and how many it pushed back on; save that
-comment as `<scratch>/pr<n>/pushback-<round>.md`. A `done` with an
-unchanged head still starts a round, with an empty fix diff.
+When a round fails, number each blocking finding you forward `<round>.<k>`
+(`1.1`, `1.2`, …) in `review-<round>-blocking.md`, and the `loopherd tell`
+says, in these words: "Fix each finding in the blocking comment, or reply on
+the PR `won't fix <id>: <reason>`; a reason counts only if (a) the finding
+is wrong: the code doesn't fail as its scenario says, or (b) it isn't
+blocking: it's neither inside the acceptance criteria nor a correctness or
+safety bug the PR introduces. Cost is never a ground. Post one such line per
+finding you push back on, all in one PR comment, before your next `done`,
+and say in that `done` how many you fixed and how many you pushed back on."
+Save the member's comment as `<scratch>/pr<n>/pushback-<round>.md`. A `done`
+with an unchanged head still starts a round, with an empty fix diff.
 Each round after the first checks the previous round's blocking findings
 and only the diff since its head: hand the reviewer
 `review-<round - 1>.md`, any `pushback-<round - 1>.md`, and
@@ -161,8 +167,7 @@ pushback accepted on ground (a) or (b), and does the fix diff introduce a
 new correctness or safety bug? Its `<b> blocking` counts only those. A
 previous blocking finding is one forwarded with a `<round>.<k>` id, not
 one the review file labels blocking: the reviewer skips each finding you
-downgraded or dropped. Raising one back is a re-sort whose reason says why
-the downgrade or drop was wrong. Its review file gets a
+downgraded or dropped. Raising one back is a re-sort whose reason says why the downgrade or drop was wrong, and never applies to a finding a `## Pushback` ruling froze. Its review file gets a
 `## Pushback` section ruling each pushback `accepted` or `rejected`, with a
 reason. Accepted on (a), the finding is dropped; accepted on (b), it
 becomes a minor in that round's file, gathered as above. Rejected, it

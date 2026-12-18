@@ -456,8 +456,8 @@ const MEMBER_PUSHBACK: [&str; 12] = [
     "any `pushback-<round - 1>.md`, and `review-<round - 1>-blocking.md`, which holds the ids",
     "A finding sent back with its ruling keeps its original id",
     "number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)",
-    "fix each, or reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the finding is wrong: the code doesn't fail as its scenario says, or (b) it isn't blocking under the bar above. Cost is never a ground",
-    "save that comment as `<scratch>/pr<n>/pushback-<round>.md`",
+    "the `loopherd tell` says, in these words: \"Fix each finding in the blocking comment, or reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the finding is wrong: the code doesn't fail as its scenario says, or (b) it isn't blocking: it's neither inside the acceptance criteria nor a correctness or safety bug the PR introduces. Cost is never a ground. Post one such line per finding you push back on, all in one PR comment, before your next `done`, and say in that `done` how many you fixed and how many you pushed back on.\"",
+    "Save the member's comment as `<scratch>/pr<n>/pushback-<round>.md`",
     "A `done` with an unchanged head still starts a round",
     "a `## Pushback` section ruling each pushback `accepted` or `rejected`, with a reason",
     "Accepted on (a), the finding is dropped; accepted on (b), it becomes a minor in that round's file, gathered as above",
@@ -478,6 +478,10 @@ fn review_rounds_let_a_member_push_back_with_wont_fix_and_the_next_round_rules()
         for rule in MEMBER_PUSHBACK {
             assert!(text.contains(rule), "{section} misses {rule:?}");
         }
+        assert!(
+            !text.contains("under the bar above"),
+            "{section} points the member at a bar it can't see"
+        );
     }
     assert!(
         brief.contains(
@@ -607,7 +611,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
     }
 }
 
-const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 9] = [
+const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 11] = [
     "sort it into blocking, follow-up, nit or drop against the bar above, before forwarding a failing round's blocking findings, and at the gathering for minors and nits",
     "A drop is a finding that is wrong, a duplicate, already fixed on the head, or already covered by an open card",
     "Every re-sort and every drop carries a one-line reason",
@@ -617,6 +621,8 @@ const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 9] = [
     "The blocking comment lists what goes back, then each downgraded or dropped finding with its reason",
     "The one gathered nit comment lists each minor's follow-up, each nit and each drop with its reason; there is no separate triage comment",
     "The human reverses a triage call by telling the shepherd",
+    "A finding ruled in a review file's `## Pushback` is never re-sorted or dropped on any ground: a rejected one is forwarded as blocking with its ruling, and one accepted on (b) stays a minor through the gathering and is never raised back as an unfixed earlier blocker",
+    "Only the human reverses a ruling, by telling the shepherd",
 ];
 
 #[test]
@@ -632,13 +638,15 @@ fn triage_sorts_each_finding_before_it_leaves_the_review_file_in_verify_and_revi
     }
 }
 
-const TRIAGE_CARRIES_INTO_LATER_ROUNDS: [&str; 6] = [
+const TRIAGE_CARRIES_INTO_LATER_ROUNDS: [&str; 8] = [
     "is each previous forwarded blocking finding fixed, or its pushback accepted on ground (a) or (b)",
     "A previous blocking finding is one forwarded with a `<round>.<k>` id, not one the review file labels blocking: the reviewer skips each finding you downgraded or dropped",
     "Raising one back is a re-sort whose reason says why the downgrade or drop was wrong",
     "the open forwarded blocking findings",
     "The merge question reuses that triage: it lists only the follow-ups, nits and drops the gathering sorted, never a review file's own labels",
     "Triage a passing round's minors and nits before deciding it passes: a finding raised to blocking fails the round, so forward it numbered as a failing round's and start the next round; gather only once nothing is raised",
+    "That raise never applies to a finding a `## Pushback` ruling froze",
+    "Raising one back is a re-sort whose reason says why the downgrade or drop was wrong, and never applies to a finding a `## Pushback` ruling froze",
 ];
 
 const UNNUMBERED: &str = "each downgraded or dropped finding with its reason, unnumbered";

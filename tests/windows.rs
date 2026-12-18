@@ -562,7 +562,7 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         "{settings}"
     );
     assert!(
-        stdout.contains("install: next: loopherd herds") && !stdout.contains("setup failed"),
+        stdout.contains("install: next: loopherd start") && !stdout.contains("setup failed"),
         "{stdout}"
     );
     assert!(!stdout.contains(RESTART_HERDR), "{stdout}");
@@ -1126,7 +1126,7 @@ fn install_ps1_finishes_then_fails_naming_an_older_release_it_cant_move() {
         "{stderr}"
     );
     assert!(!stdout.contains("is running"), "{stdout}");
-    assert!(stdout.contains("next: loopherd herds"), "{stdout}");
+    assert!(stdout.contains("next: loopherd start"), "{stdout}");
     assert_eq!(
         std::fs::canonicalize(root.join("bin")).unwrap(),
         std::fs::canonicalize(root.join("v0.0.8")).unwrap()

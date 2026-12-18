@@ -107,7 +107,38 @@ impl Fixture {
         // Every lead switch set, so a lead on a terminal asks none of them.
         fs::write(fixture.config().join("config.toml"), ALL_LEAD_DEFAULTS_OFF).unwrap();
         fs::create_dir_all(fixture.state()).unwrap();
+        fixture.set_up_machine();
         fixture
+    }
+
+    /// A herdr that answers on a stub socket with loopherd's plugin, and
+    /// loopherd's hooks installed, so init's setup checks pass.
+    fn set_up_machine(&self) {
+        let plugins = serde_json::json!({
+            "id": "cli:plugin",
+            "result": {"type": "plugin_list", "plugins": [{
+                "plugin_id": "loopherd", "name": "loopherd", "enabled": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "plugin_root": "/src/loopherd/herdr-plugin", "source": {"kind": "github"},
+            }]},
+        });
+        fs::write(self.gh_dir().join("plugins.json"), plugins.to_string()).unwrap();
+        executable(
+            &self.gh_dir().join("herdr"),
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 'status server --json') echo '{{\"running\":true,\"version\":\"9.9.9\",\"socket\":\"/run/stub/herdr.sock\"}}' ;;\n\
+                 'plugin list --plugin loopherd --json') cat '{}' ;;\n\
+                 *) exit 64 ;;\nesac\n",
+                fakes::sh_path(&self.gh_dir().join("plugins.json"))
+            ),
+        );
+        fs::create_dir_all(self.home()).unwrap();
+        assert_ok(&self.loopherd(&["install-hook"]));
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.path().join("home")
     }
 
     fn repo(&self) -> PathBuf {
@@ -213,12 +244,18 @@ impl Fixture {
         if command.get_current_dir().is_none() {
             command.current_dir(self.repo());
         }
-        let path = fakes::path_before([self.gh_dir()]);
+        // A test that sets or removes HOME keeps its own.
+        if !command.get_envs().any(|(key, _)| key == HOME) {
+            command.env(HOME, self.home());
+        }
+        let built = Path::new(env!("CARGO_BIN_EXE_loopherd")).parent().unwrap();
+        let path = fakes::path_before([self.gh_dir().as_path(), built]);
         isolate_git_config(command)
             .env("PATH", path)
             .env("LOOPHERD_CONFIG_DIR", self.config())
             .env("XDG_STATE_HOME", self.state())
             .env("CLAUDE_CONFIG_DIR", self.config().join("claude"))
+            .env_remove("HERDR_SOCKET_PATH")
             .env_remove("HERDR_PANE_ID")
             .env_remove("LOOPHERD_BROKER_OF")
             .env_remove("HERDR_WORKSPACE_ID")
@@ -237,12 +274,16 @@ impl Fixture {
     }
 
     /// Everything under the config dir, so a refusal can be shown to change nothing.
+    /// Claude's own dir, where the fixture installed loopherd's hooks, is left out.
     fn config_listing(&self) -> Vec<(PathBuf, String)> {
         let mut out = vec![];
         let mut dirs = vec![self.config()];
         while let Some(dir) = dirs.pop() {
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
+                if path == self.config().join("claude") {
+                    continue;
+                }
                 match path.is_dir() {
                     true => dirs.push(path),
                     false => out.push((path.clone(), fs::read_to_string(&path).unwrap())),
@@ -11348,4 +11389,24 @@ fn on_a_terminal_a_merge_guard_with_merge_answered_on_is_refused() {
     );
     assert!(!fixture.config().join("config.toml").exists());
     assert!(!fixture.herds().exists());
+}
+
+#[test]
+fn a_failed_setup_check_is_warned_of_naming_loopherd_start_and_init_goes_on() {
+    let fixture = Fixture::new(&["acme"]);
+    executable(
+        &fixture.gh_dir().join("herdr"),
+        "#!/bin/sh\necho '{\"running\":false,\"version\":null,\"socket\":\"/run/stub/herdr.sock\"}'\n",
+    );
+
+    let out = fixture.init(&[]);
+
+    assert_ok(&out);
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("loopherd init: warning: herdr: ")
+            && stderr.contains("(`loopherd start` walks you through setup)"),
+        "{stderr}"
+    );
+    assert!(fixture.herds().join("widgets.toml").exists());
 }

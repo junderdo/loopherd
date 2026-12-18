@@ -146,6 +146,25 @@ fn start_beside(
     }
 }
 
+/// Starts the shepherd in a new tab of `workspace`, closing the tab when the
+/// start fails; gives its pane, and why it got no prompt, if it didn't.
+pub fn start_in_tab(
+    herdr: &dyn Herdr,
+    shepherd: &dyn ShepherdRecord,
+    workspace: &str,
+    cwd: &std::path::Path,
+    env: &[(&str, &str)],
+) -> Result<(String, Option<String>)> {
+    let tab = herdr.create_tab(workspace, cwd, SHEPHERD, env)?;
+    match start_in(herdr, shepherd, &tab.pane_id) {
+        Ok(unprompted) => Ok((tab.pane_id, unprompted)),
+        Err(e) => {
+            let _ = herdr.close_tab(&tab.tab_id);
+            Err(e)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Switch {
     Switched(Layout),
