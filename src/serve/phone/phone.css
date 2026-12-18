@@ -1,0 +1,78 @@
+:root {
+  color-scheme: light dark;
+  --muted: #888;
+  --line: rgba(128, 128, 128, 0.3);
+  --accent: #2f7de1;
+  --warn: #d9822b;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font: 16px/1.4 system-ui, -apple-system, sans-serif;
+}
+header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+h1 { font-size: 1.2em; margin: 0; }
+h2 { font-size: 1.1em; margin: 0; }
+h3 { font-size: 0.9em; margin: 12px 0 4px; color: var(--muted); text-transform: uppercase; }
+#live { font-size: 0.8em; color: var(--muted); }
+main { padding: 8px 16px 64px; }
+section.herd {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  margin: 12px 0;
+}
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.spread { justify-content: space-between; }
+.muted { color: var(--muted); font-size: 0.9em; }
+.badge {
+  font-size: 0.8em;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+}
+.badge.working { border-color: var(--accent); color: var(--accent); }
+.badge.blocked, .badge.paused { border-color: var(--warn); color: var(--warn); }
+.member { padding: 8px 0; border-top: 1px solid var(--line); }
+.question { margin: 6px 0; padding: 8px; border-left: 3px solid var(--warn); }
+.entry { padding: 4px 0; border-top: 1px solid var(--line); font-size: 0.9em; overflow-wrap: anywhere; }
+button {
+  font: inherit;
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: inherit;
+}
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+textarea, input {
+  font: inherit;
+  width: 100%;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: inherit;
+}
+form { display: grid; gap: 8px; margin: 8px 0; }
+#toast {
+  position: fixed;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  background: #222;
+  color: #eee;
+  white-space: pre-wrap;
+  max-height: 40vh;
+  overflow: auto;
+}
+#toast.failed { background: #7a2a14; }
+button:disabled { opacity: 0.45; }

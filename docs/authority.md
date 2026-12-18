@@ -9,10 +9,8 @@ runs the herd, such as a desktop
 
 This page covers what ships today: starting the server on the host, pairing
 another machine with it, listing and removing paired machines, the people
-they belong to, and reading the host's herds from the joined machine
-(`herds`, `status`, `reports`, `watch`). Steering them from there (`tell`,
-`feed`, `pause`, `resume`) comes in a later release; until then those act
-on the joined machine's own herds.
+they belong to, reading and steering the host's herds from the joined
+machine, and a phone page for the same from a phone on the LAN.
 
 Commands run on the host unless a step says otherwise. Every command here
 also answers `--help`.
@@ -72,7 +70,12 @@ loopherd authority pair
 ```text
 pairing code A7YV-MRK9-JZXP-TFS6 for dana (owner), good once for 10 minutes
 certificate sha256 fd730dea…f631bd
+on a phone, open https://192.168.1.20:7443/phone#code=A7YV-MRK9-JZXP-TFS6, or scan:
+<a QR code of that link>
 ```
+
+A laptop types the code into `join` (below); a phone scans the QR
+([Steer from a phone](#9-steer-from-a-phone)).
 
 The code is a one-time password for one machine. It is good for one
 pairing and for 10 minutes, and a new `pair` replaces it. A running
@@ -302,6 +305,40 @@ They are `spawn`, `add`, `retire`, `release`, `revive`, `lead`, `restart`,
 `view`, `init` and `herd set`, `unset`, `upgrade` and `remove`. `read`
 refuses too: it shows a member's screen, which never leaves the host. No
 members run on a joined machine, so its Claude hooks do nothing.
+
+## 9. Steer from a phone
+
+`serve` also serves a phone page at `https://<host>:<port>/phone`, on the
+same addresses and certificate ([D332](decisions/D332.md)). It shows each
+herd's members with their state and host, the latest reports, the queue's
+template and slots, and whether the herd is paused, updating as they
+change. From it you can tell a member, answer a member's question, feed a
+herd, and pause or resume one. Each runs on the host as the joined
+machine's commands do. It never shows a member's screen.
+
+1. On the host, run `loopherd authority pair` (with `--person <name>` for
+   someone else's phone) and scan the QR with the phone's camera.
+2. The browser warns that the certificate isn't trusted, since it is
+   self-signed. Open its details and check the SHA-256 fingerprint matches
+   what `pair` printed, then go on.
+3. Name the phone (letters, digits, `-`, `_` and `.`) and tap **Pair**.
+
+The phone keeps its token in the browser's storage for that page. List it
+with `loopherd authority devices` and remove it with `loopherd authority
+revoke <name>`; the page stops getting data at once and asks to pair again.
+
+`pair` builds the link from the first `[authority] listen` address that
+isn't loopback, naming
+a `0.0.0.0` one by the address this machine's network traffic leaves from.
+When that isn't the one the phone reaches, such as on WSL2 without mirrored
+networking, or when `serve` was started with `--listen` alone, give it:
+
+```bash
+loopherd authority pair --url https://192.168.1.20:7443
+```
+
+Telling the shepherd, pausing a single member, and feeding a named card
+aren't on the page yet.
 
 ## Host on a remote authority
 

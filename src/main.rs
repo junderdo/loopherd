@@ -732,12 +732,18 @@ enum AuthorityAction {
     /// Print a one-time pairing code, good for 10 minutes, and the certificate
     /// fingerprint a joining machine should see. A new code replaces the last;
     /// only its hash is kept, in authority/pairing.json, which a running
-    /// `serve` reads. The device it pairs belongs to the person named.
+    /// `serve` reads. The device it pairs belongs to the person named. Also
+    /// prints a QR of the phone page's link with the code, for a phone to scan.
     Pair {
         /// Whose device it is: a person, made an operator when no one has
         /// that name yet; defaults to the owner person.
         #[arg(long)]
         person: Option<String>,
+        /// Where a phone reaches `serve`, as https://<host>:<port>; defaults to
+        /// the first `[authority] listen` address that isn't loopback, a
+        /// 0.0.0.0 one named by this machine's LAN address.
+        #[arg(long)]
+        url: Option<String>,
     },
     /// Pair this machine with the authority at <url> (https://<host>:<port>):
     /// show its certificate's fingerprint, ask for the code `pair` printed
@@ -4016,7 +4022,7 @@ fn run_authority(
     };
     match action {
         AuthorityAction::Serve { listen } => run_authority_serve(listen),
-        AuthorityAction::Pair { person } => {
+        AuthorityAction::Pair { person, url } => {
             let dir = dir()?;
             let issued = trust()?.issue(std::time::SystemTime::now(), person.as_deref())?;
             println!(
@@ -4029,6 +4035,21 @@ fn run_authority(
                 "certificate sha256 {}",
                 serve::hex(&serve::fingerprint(&dir)?)
             );
+            let config = Paths::from_env()?.config_dir().join("config.toml");
+            let base = match url {
+                Some(url) => Some(url.trim_end_matches('/').to_string()),
+                None => serve::phone_url(&config::authority_listen(&config)?, serve::lan_ip),
+            };
+            match base {
+                Some(base) => {
+                    let link = format!("{base}/phone#code={}", issued.code);
+                    println!("on a phone, open {link}, or scan:\n{}", serve::qr(&link)?);
+                }
+                None => println!(
+                    "no phone link: set [authority] listen in {}, or pass --url",
+                    config.display()
+                ),
+            }
             Ok(0)
         }
         AuthorityAction::Join { url, device, host } => {

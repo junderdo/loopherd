@@ -44,6 +44,10 @@ write IDs. Clients act on the desktop through `request` events (below).
 | `/v1/pair` | `POST` | Trade a pairing code for a device token (no bearer token) |
 | `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted |
 | `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
+| `/v1/phone/state` | `GET` | Every herd as the phone page shows it ([The phone page](#the-phone-page)) |
+| `/v1/phone/herds/<herd>/requests` | `POST` | Write a request from the phone page |
+| `/v1/phone/herds/<herd>/requests/<seq>` | `GET` | The answer to a request |
+| `/phone`, `/phone.js`, `/phone.css` | `GET` | The phone page itself (no bearer token) |
 
 ## Devices and tokens
 
@@ -52,8 +56,9 @@ write IDs. Clients act on the desktop through `request` events (below).
   after 10 minutes; a new `pair` replaces it. Only its SHA-256 and expiry
   are kept, in the config dir's `authority/pairing.json`, which `serve`
   reads. A wrong code, or a pairing refused with `device_exists`, leaves it
-  good. A terminal QR of it
-  comes with the phone page (LH-731, D277).
+  good. `pair` also prints the phone page's link with the code in its
+  fragment, `https://<host>:<port>/phone#code=<code>`, and a terminal QR of
+  it ([The phone page](#the-phone-page)).
 - The code is 16 random characters of Crockford base32 (80 bits), printed
   in groups of four, such as `7K2M-QX9D-4RTW-H0BZ`. The server reads it as
   Crockford decoding does: case and hyphens are ignored, `I` and `L` read as
@@ -429,6 +434,58 @@ Opening a socket to a herd with no log succeeds; its first write creates
 the herd's log. A `snapshot` or `follow` of a herd with no log is refused
 with `unknown_herd`, and the socket closes.
 
+## The phone page
+
+A browser can't set `Authorization` on a WebSocket, so the phone page
+reads and writes over plain HTTPS requests that carry the bearer token,
+and never opens the log socket (D332).
+
+- **The page** (`/phone` and its script and style) holds no herd data and
+  needs no token. It is served with a `Content-Security-Policy` that loads
+  only its own files. Opened with `#code=<code>`, it asks for a device name
+  and sends `POST /v1/pair`; the fragment never reaches the server. It
+  keeps the token in the browser's local storage for the page, and drops
+  it on any `401`.
+- **`GET /v1/phone/state`** answers `{"version": …, "herds": [herd, …]}`,
+  one entry per herd with a log, built from its snapshot:
+
+  ```json
+  {
+    "name": "alpha",
+    "paused": {"since": "…", "reason": "lunch"},
+    "queue": {"templates": ["card"], "max": 3},
+    "members": [{"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?"}],
+    "mailbox": [{"member": "lh-1", "at": "…", "kind": "question", "text": "merge or rebase?"}]
+  }
+  ```
+
+  `members` are the unretired ones; `state` is the fold's `panes` entry
+  and `host` the record's (`null`: the authority's own machine);
+  `question` is the text of a member's last question, until a later report,
+  `answered` or `start` entry closes it. `mailbox` holds the latest 30 reports (`done`, `question`,
+  `note`, `handoff`, `gate`, `land`) of every member, newest first. The
+  herd file, prompts, marks, gate runs, handoffs and pane contents are
+  left out. With `?since=<version>` equal to the current version, the
+  server holds the reply until a herd's log moves or 25 seconds pass.
+- **`POST /v1/phone/herds/<herd>/requests`** takes
+  `{"write_id": …, "request": {"verb": …, …}}` and appends the request
+  with `"kind": "request"`, checked against the role and stamped with the
+  `actor` as a socket write is. Only `tell`, `feed`, `pause` and `resume`
+  are taken (`bad_message`, 400, otherwise), and only to a herd with a log
+  (`unknown_herd`, 404). It answers `{"seq": …, "duplicate": …}`; write
+  IDs work as on the socket.
+- **`GET /v1/phone/herds/<herd>/requests/<seq>`** answers
+  `{"done": {"code": …, "message": …}}` once the authority's
+  `request.done` for that `seq` is in the log, holding the reply up to 25
+  seconds for it, else `{"done": null}`.
+- **Every `/v1/phone/` endpoint above** needs a paired device's bearer
+  token, checked before a body is read and again before a held reply is
+  sent; without one it is `unauthorized` (401) and nothing is read or
+  written. Errors are the JSON objects below, with HTTP statuses:
+  `bad_message`, `bad_write_id` and `bad_herd_name` 400, `forbidden` 403,
+  `unknown_herd` 404, `write_id_reused` and `cursor_ahead` (an answer asked
+  for a `seq` past the log's last) 409.
+
 ## Errors
 
 An error is one JSON object with a stable `code` and a human `message`.
@@ -465,8 +522,8 @@ naming the write's `write_id`, after which the socket stays open.
 | `device_exists` | 409 | | Pairing with a device name already in use |
 | `bad_herd_name` | 400 | | The path's herd isn't a herd name |
 | `not_found` | 404 | | No such path |
-| `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` |
-| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}` |
+| `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` and `POST /v1/phone/herds/<herd>/requests` |
+| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}`, or a phone request that isn't `{"write_id": …, "request": {"verb": …}}` with one of the phone's verbs |
 | `bad_message` | 426 | | A log path requested without a WebSocket upgrade |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
