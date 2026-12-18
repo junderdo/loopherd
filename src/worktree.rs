@@ -359,6 +359,8 @@ fn catch_up_clone(
     if let Some(why) = occupied(occupant)? {
         return Ok(Some(why));
     }
+    // Into FETCH_HEAD only: the clone's own tracking refs are its member's,
+    // and one in the way of origin/<branch> would fail the fetch.
     let tracking = format!("refs/remotes/origin/{branch}");
     let merge = ["merge", "--quiet", "--ff-only", &theirs];
     clone.update(repo, &tracking, &merge)?;
@@ -1378,6 +1380,16 @@ struct Borrowed {
 impl Borrowed {
     /// Borrows `clone`, a clone of `repo`, whose objects it can also read.
     fn new(repo: &Path, clone: &Path) -> Result<Borrowed> {
+        let main_config = common_dir(repo)?.join("config");
+        if !config_values(&main_config, &["--get", CLONE_MARKER])?
+            .trim()
+            .is_empty()
+        {
+            bail!(
+                "{} is a member's clone, not a main checkout",
+                repo.display()
+            );
+        }
         let dir = tempfile::tempdir().context("make a git dir to read a clone through")?;
         let own = clone.join(".git");
         for file in ["HEAD", "packed-refs", "index", "info/exclude"] {
@@ -1395,15 +1407,8 @@ impl Borrowed {
             alternates.join("\n") + "\n",
         )?;
         let mut config = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n".to_string();
-        // How git reads this filesystem, as the main checkout's git found it;
-        // the clone's own answer is its member's to change.
-        let main_config = common_dir(repo)?.join("config");
-        for key in ["filemode", "symlinks", "ignorecase", "precomposeunicode"] {
-            let name = format!("core.{key}");
-            let value = config_values(&main_config, &["--bool", "--get", &name])?;
-            if !value.trim().is_empty() {
-                config.push_str(&format!("\t{key} = {}\n", value.trim()));
-            }
+        for (key, value) in filesystem_settings(&own)? {
+            config.push_str(&format!("\t{key} = {value}\n"));
         }
         let file = dir.path().join("config");
         std::fs::write(&file, config)?;
@@ -1456,22 +1461,19 @@ impl Borrowed {
         Ok(command)
     }
 
-    /// Fetches the main checkout's `tracking` ref into the clone's, then runs
+    /// Fetches `refspec` from the main checkout into the clone, then runs
     /// `step` on its work tree, and writes the index, HEAD and refs that moved
     /// back into the clone, holding git's locks on them from before the step.
     /// A lock already there is named, since one a killed loopherd left stays.
-    fn update(&self, repo: &Path, tracking: &str, step: &[&str]) -> Result<()> {
+    fn update(&self, repo: &Path, refspec: &str, step: &[&str]) -> Result<()> {
         let own = self.clone.join(".git");
         for dir in [own.clone(), own.join("objects")] {
             if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                 bail!("{} isn't a directory", dir.display());
             }
         }
-        let mut files = vec![
-            "index".to_string(),
-            "HEAD".to_string(),
-            tracking.to_string(),
-        ];
+        let mut files = vec!["index".to_string(), "HEAD".to_string()];
+        files.extend(refspec.split_once(':').map(|(_, into)| into.to_string()));
         files.extend(self.branch.as_ref().map(|b| format!("refs/heads/{b}")));
         let locked = Lock::held(&own, &files);
         if !locked.is_empty() {
@@ -1491,7 +1493,6 @@ impl Borrowed {
             output(command, args)
         };
         let main = repo.to_str().context("repo path is not UTF-8")?;
-        let refspec = format!("+{tracking}:{tracking}");
         // The main checkout's carried protocol.*.allow is for origin; this
         // fetch reads the main checkout itself, by path.
         in_clone(&[
@@ -1501,7 +1502,7 @@ impl Borrowed {
             "--quiet",
             "--no-recurse-submodules",
             main,
-            &refspec,
+            refspec,
         ])?;
         let locks = files
             .iter()
@@ -1811,6 +1812,34 @@ impl Drop for Lock {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+/// How git reads the filesystem `git_dir` is on, as `git init` probes it
+/// there. A clone's own answer is its member's to change, and the main
+/// checkout's is for the main checkout's filesystem.
+fn filesystem_settings(git_dir: &Path) -> Result<Vec<(String, String)>> {
+    if !git_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        bail!("{} isn't a directory", git_dir.display());
+    }
+    let probe = tempfile::tempdir_in(git_dir)
+        .with_context(|| format!("make a dir to probe {}'s filesystem", git_dir.display()))?;
+    let args = ["init", "--quiet", "--template=", "."];
+    let mut command = plain_git(probe.path());
+    command.args(args);
+    output(command, &args)?;
+    let probed = config_values(
+        &probe.path().join(".git/config"),
+        &[
+            "--bool",
+            "--get-regexp",
+            r"^core\.(filemode|symlinks|ignorecase|precomposeunicode)$",
+        ],
+    )?;
+    Ok(probed
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(key, value)| (key["core.".len()..].to_string(), value.to_string()))
+        .collect())
 }
 
 /// Copies `from` to `to` when it's a regular file; skips a symlink or a missing one.
@@ -2223,8 +2252,8 @@ fn move_detached_clone(
              save or remove it, or remove the clone, so it can start at {base}"
         );
     }
-    let tracking = format!("refs/remotes/{base}");
-    clone.update(repo, &tracking, &["checkout", "--quiet", "--detach", sha])
+    let refspec = format!("+refs/remotes/{base}:refs/remotes/{base}");
+    clone.update(repo, &refspec, &["checkout", "--quiet", "--detach", sha])
 }
 
 /// The first untracked file in the worktree at `path` that checking out
@@ -4223,7 +4252,38 @@ mod tests {
         assert!(!ran.exists());
         git_in(&kept, &["config", "--unset", "include.path"]);
         assert_eq!(git(&kept, &["status", "--porcelain"]).unwrap(), "");
-        assert_eq!(head_of(&kept, "origin/feat/x"), answer);
+    }
+
+    #[test]
+    fn a_kept_clone_whose_tracking_ref_name_clashes_still_catches_up_leaving_its_tracking_refs() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, answer) = kept_behind_origin(root.path(), &repo);
+        let start = head(&kept);
+        git_in(&kept, &["update-ref", "-d", "refs/remotes/origin/feat/x"]);
+        git_in(&kept, &["update-ref", "refs/remotes/origin/feat", &start]);
+
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+
+        assert_eq!(head(&wt), answer);
+        let refs = git(&kept, &["for-each-ref", "refs/remotes/origin/feat*"]).unwrap();
+        assert!(refs.contains(&format!("{start} commit\trefs/remotes/origin/feat\n")));
+        assert!(!refs.contains("origin/feat/x"), "{refs}");
+    }
+
+    #[test]
+    fn a_borrowed_clone_refuses_a_member_clone_as_its_main_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let member = ensure_worktree(&repo, "feat/x", None).unwrap();
+        let other = ensure_worktree(&repo, "feat/y", None).unwrap();
+
+        let err = Borrowed::new(&member, &other).err().unwrap();
+
+        assert!(
+            format!("{err:#}").contains("is a member's clone, not a main checkout"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -4310,13 +4370,8 @@ mod tests {
         let repo = repo_with_origin(root.path());
         let (kept, _) = kept_behind_origin(root.path(), &repo);
         let ours = head(&kept);
-        let left = [
-            "index.lock",
-            "HEAD.lock",
-            "refs/remotes/origin/feat/x.lock",
-            "refs/heads/feat/x.lock",
-        ]
-        .map(|lock| kept.join(".git").join(lock));
+        let left = ["index.lock", "HEAD.lock", "refs/heads/feat/x.lock"]
+            .map(|lock| kept.join(".git").join(lock));
         for lock in &left {
             std::fs::write(lock, "").unwrap();
         }
@@ -4400,8 +4455,8 @@ mod tests {
         let (kept, _) = kept_behind_origin(root.path(), &repo);
         let ours = head(&kept);
         let elsewhere = root.path().join("elsewhere");
-        std::fs::rename(kept.join(".git/refs/remotes/origin"), &elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, kept.join(".git/refs/remotes/origin")).unwrap();
+        std::fs::rename(kept.join(".git/refs/heads"), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, kept.join(".git/refs/heads")).unwrap();
         let before = std::fs::read_dir(elsewhere.join("feat")).unwrap().count();
 
         let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
@@ -5433,8 +5488,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_reused_detached_worker_clone_reads_tracked_files_by_the_main_checkouts_file_mode_setting()
-    {
+    fn a_reused_detached_worker_clone_reads_tracked_files_by_its_own_filesystem_not_the_main_checkouts()
+     {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -5444,11 +5499,44 @@ mod tests {
         let script = wt.join("run.sh");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let start = head(&wt);
+        let next = ensure_worktree(&repo, "feat/next", None).unwrap();
+        commit(&next, "merged since");
+        push_head(&next, "main");
 
-        let reused = ensure_detached_clone(&repo, "groom-h").unwrap();
+        let err = ensure_detached_clone(&repo, "groom-h").unwrap_err();
 
-        assert_eq!(reused, wt);
+        assert!(
+            format!("{err:#}").contains("has commits or changes not on origin/main"),
+            "{err:#}"
+        );
         assert_eq!(head(&wt), start);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clone_whose_change_the_main_checkouts_filesystem_settings_would_hide_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = |repo: &Path, wt: &Path| {
+            git_in(repo, &["config", "core.filemode", "false"]);
+            let file = wt.join("README");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let case_twin = |repo: &Path, wt: &Path| {
+            git_in(repo, &["config", "core.ignorecase", "true"]);
+            std::fs::write(wt.join("readme"), "mine").unwrap();
+        };
+        for change in [&executable as &dyn Fn(&Path, &Path), &case_twin] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            land_tracked_file(root.path(), &repo, "README");
+            let wt = ensure_detached_clone(&repo, "groom-h").unwrap();
+            change(&repo, &wt);
+
+            let removal = remove_if_merged(&repo, &wt).unwrap();
+
+            assert!(matches!(removal, Removal::Kept(_)), "{removal:?}");
+            assert!(wt.exists());
+        }
     }
 
     #[cfg(unix)]
