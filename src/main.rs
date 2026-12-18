@@ -26,6 +26,7 @@ mod herdr_keys;
 mod init;
 mod install_allows;
 mod install_hook;
+mod install_summary;
 mod joined;
 mod keeper;
 mod land;
@@ -687,6 +688,10 @@ enum Command {
     /// Print the oldest herdr loopherd supports, for the installer's herdr offers.
     #[command(hide = true)]
     MinHerdr,
+    /// Print the installers' end-of-install summary: each choice and the
+    /// command that changes it.
+    #[command(hide = true)]
+    InstallSummary(InstallSummaryArgs),
     /// Block until a member needs the shepherd, print what happened, and exit:
     /// an unread report (marked read), a stop from the Stop hook that leaves a
     /// member paused, finished or failed, or one going blocked or gone in
@@ -846,6 +851,21 @@ struct InstallAllowsArgs {
     /// Print the commands the rules allow, for the installer's offer.
     #[arg(long, hide = true, conflicts_with_all = ["remove", "update", "settings"])]
     commands: bool,
+}
+
+#[derive(Args)]
+struct InstallSummaryArgs {
+    /// The installed loopherd.
+    #[arg(long)]
+    binary: PathBuf,
+    /// The release tag a release installer installed.
+    #[arg(long)]
+    release: Option<String>,
+    /// The file the extras' offers wrote their outcomes to.
+    #[arg(long)]
+    extras: Option<PathBuf>,
+    #[arg(long)]
+    settings: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -1267,6 +1287,7 @@ fn main() -> ExitCode {
             println!("{}", doctor::MIN_HERDR);
             ("min-herdr", Ok(0))
         }
+        Command::InstallSummary(args) => ("install-summary", run_install_summary(args)),
     };
     finish(command, result)
 }
@@ -1762,6 +1783,31 @@ fn run_config(action: ConfigAction) -> Result<i32> {
             false => println!("{key} was not set"),
         },
     }
+    Ok(0)
+}
+
+fn run_install_summary(args: InstallSummaryArgs) -> Result<i32> {
+    let hooks_file = match &args.settings {
+        Some(settings) => settings.clone(),
+        None => install_hook::default_settings()?,
+    };
+    // A missing file means no offers ran, as from an installer without bash.
+    let extras = match &args.extras {
+        Some(file) => std::fs::read_to_string(file).unwrap_or_default(),
+        None => String::new(),
+    };
+    let install = install_summary::Install {
+        binary: &args.binary,
+        settings: args.settings.as_deref(),
+        hooks_file: &hooks_file,
+        hooks: install_hook::installed(&hooks_file)?,
+        release: args.release.as_deref(),
+        extras: &extras,
+        allows: install_allows::present(&hooks_file),
+    };
+    install_summary::lines(&install, &config_path()?)
+        .iter()
+        .for_each(|line| println!("{line}"));
     Ok(0)
 }
 

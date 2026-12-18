@@ -5,7 +5,8 @@
 # Claude hooks and skill, then, like scripts/install, offers the agent types,
 # the mattpocock-skills plugin, the herdr plugin and its key bindings, and
 # allow rules for the shepherd's loopherd commands, asking
-# on /dev/tty, runs `loopherd setup` and, last, `loopherd doctor`.
+# on /dev/tty, runs `loopherd setup`, prints a summary of what it chose and,
+# last, runs `loopherd doctor`.
 # LOOPHERD_NO_SPLASH=1 skips the splash. LOOPHERD_UPDATE=1, set by `loopherd
 # update`, also asks none of the offers, saying so: it refreshes only the agent
 # types and allow rules loopherd installed and names the skills plugin's update, as
@@ -153,7 +154,7 @@ run_extras() {
       say "an extra failed to update (said above); the rest of the install is unaffected"
   else
     LOOPHERD_EXTRAS_NO_TERMINAL="run this installer again in a terminal to be asked" \
-      LOOPHERD_EXTRAS_RELEASE=$tag bash "$extras" offers ask ask ask ask ask "$bin_dir/loopherd" <"$tty" ||
+      LOOPHERD_EXTRAS_RELEASE=$tag LOOPHERD_EXTRAS_SUMMARY="$work/extras-summary" bash "$extras" offers ask ask ask ask ask "$bin_dir/loopherd" <"$tty" ||
       say "an extra failed to install (said above); the rest of the install is unaffected"
   fi
 }
@@ -207,6 +208,9 @@ main() {
   run_setup || say "setup failed; run loopherd setup once config.toml is fixed"
 
   warn_missing
+  # An update offers no extras, so the summary says none were offered.
+  "$bin_dir/loopherd" install-summary --binary "$bin_dir/loopherd" --release "$tag" \
+    --extras "$work/extras-summary" </dev/null || say "couldn't print the summary"
   say "next: loopherd start"
   # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
   "$bin_dir/loopherd" doctor </dev/null || true

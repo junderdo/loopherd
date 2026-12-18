@@ -43,7 +43,7 @@ offer_herdr_plugin() {
   fi
   # Not tab: read collapses runs of whitespace separators, shifting an empty field.
   IFS=$'\x1f' read -r version kind root github <<<"$listed"
-  [[ -z "$listed" ]] || herdr_plugin_installed=1
+  [[ -z "$listed" ]] || { herdr_plugin_installed=1; record_extra herdr-plugin yes; }
   if [[ "$version" == "$ours" ]]; then
     echo "loopherd's herdr plugin $version is already installed; left as is"
     return 0
@@ -105,7 +105,11 @@ offer_herdr_plugin() {
   fi
   if [[ "$want" == ask ]]; then
     read -r -p "$question [Y/n] " answer || answer=
-    [[ "$answer" != [nN]* ]] || { echo "skipped loopherd's herdr plugin"; return 0; }
+    [[ "$answer" != [nN]* ]] || {
+      echo "skipped loopherd's herdr plugin"
+      [[ -n "${herdr_plugin_installed:-}" ]] || record_extra herdr-plugin no
+      return 0
+    }
   else
     # Asked nothing, so herdr mustn't stop to confirm its own preview either.
     run+=(--yes)
@@ -124,6 +128,7 @@ offer_herdr_plugin() {
   else
     "${run[@]}" </dev/null || status=$?
   fi
+  ((status == 0)) || [[ -n "${herdr_plugin_installed:-}" ]] || record_extra herdr-plugin failed
   if [[ -n "$timed" ]] && ((status == 124)); then
     echo "install: herdr plugin $verb timed out after ${herdr_plugin_timeout}s; the rest of the install is unaffected" >&2
   elif ((status != 0)); then
@@ -131,7 +136,14 @@ offer_herdr_plugin() {
   else
     case $verb in
       # herdr exits 0 when its own install preview is declined, so only a listing proves it.
-      install) [[ -z "$(list_herdr_plugin)" ]] || herdr_plugin_installed=1 ;;
+      install)
+        if [[ -n "$(list_herdr_plugin)" ]]; then
+          herdr_plugin_installed=1
+          record_extra herdr-plugin yes
+        else
+          record_extra herdr-plugin no
+        fi
+        ;;
       update) say_updated_herdr_plugin "$version" "$ours" "$from" ;;
       reinstall) say_reinstalled_herdr_plugin "$version" "$release" ;;
     esac

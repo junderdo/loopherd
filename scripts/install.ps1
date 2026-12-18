@@ -4,7 +4,7 @@
 # %LOCALAPPDATA%\Programs\loopherd\<tag>, points the bin junction beside it
 # at that folder, puts bin on the user Path, then, like install.sh, installs
 # the Claude hooks and skill, offers the extras through Git Bash, runs
-# `loopherd setup` and, last, `loopherd doctor`. Each release has its own
+# `loopherd setup`, prints a summary of what it chose and, last, `loopherd doctor`. Each release has its own
 # folder, so a running loopherd.exe is never overwritten.
 # LOOPHERD_NO_SPLASH=1 skips the splash. LOOPHERD_UPDATE=1, set by `loopherd
 # update`, asks none of the offers. LOOPHERD_VERSION=vX.Y.Z pins a release;
@@ -274,7 +274,8 @@ function Find-GitBash {
 }
 
 # $PluginInstalled turns true when loopherd's herdr plugin is installed once the offers end.
-function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$Loopherd, [ref]$PluginInstalled) {
+# The offers write each extra's outcome to $Summary, for loopherd install-summary.
+function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$Loopherd, [ref]$PluginInstalled, [string]$Summary) {
     $updating = $env:LOOPHERD_UPDATE -eq "1"
     if ($What -eq "splash" -and ($env:LOOPHERD_NO_SPLASH -eq "1" -or $updating)) { return }
     $extras = Join-Path $Release "scripts\install-extras"
@@ -299,12 +300,13 @@ function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$L
             $env:LOOPHERD_EXTRAS_RELEASE = $Tag
             $mark = Join-Path ([IO.Path]::GetTempPath()) "loopherd-plugin-$([Guid]::NewGuid().ToString('N'))"
             $env:LOOPHERD_EXTRAS_PLUGIN_MARK = & $slashed $mark
+            $env:LOOPHERD_EXTRAS_SUMMARY = & $slashed $Summary
             try {
                 & $bash (& $slashed $extras) offers ask ask ask ask ask (& $slashed $Loopherd)
                 if ($LASTEXITCODE -ne 0) { Say "an extra failed to install (said above); the rest of the install is unaffected" }
                 $PluginInstalled.Value = Test-Path -LiteralPath $mark
             } finally {
-                Remove-Item Env:LOOPHERD_EXTRAS_NO_TERMINAL, Env:LOOPHERD_EXTRAS_RELEASE, Env:LOOPHERD_EXTRAS_PLUGIN_MARK -ErrorAction SilentlyContinue
+                Remove-Item Env:LOOPHERD_EXTRAS_NO_TERMINAL, Env:LOOPHERD_EXTRAS_RELEASE, Env:LOOPHERD_EXTRAS_PLUGIN_MARK, Env:LOOPHERD_EXTRAS_SUMMARY -ErrorAction SilentlyContinue
                 Remove-Item -LiteralPath $mark -Force -ErrorAction SilentlyContinue
             }
         }
@@ -380,7 +382,8 @@ function Install-Loopherd {
             Where-Object { $_.Name -notin @($tag, "bin") -and -not $_.Name.StartsWith(".") } |
             ForEach-Object { Remove-Unused $_.FullName })
         $pluginInstalled = $false
-        Invoke-Extras $release "offers" $tag $loopherd ([ref]$pluginInstalled)
+        $summary = Join-Path $work "extras-summary"
+        Invoke-Extras $release "offers" $tag $loopherd ([ref]$pluginInstalled) $summary
         if ($pathAdded -and $pluginInstalled) {
             Say "restart herdr's server: one already running keeps its old Path, so loopherd's herdr plugin can't run loopherd until it restarts"
         }
@@ -396,6 +399,9 @@ function Install-Loopherd {
                 Say "warning: $tool isn't on PATH; loopherd needs it to run a herd"
             }
         }
+        # Without Git Bash or under an update no offer ran, so the summary says none were offered.
+        & $loopherd install-summary --binary $loopherd --release $tag --extras $summary
+        if ($LASTEXITCODE -ne 0) { Say "couldn't print the summary" }
         Say "next: loopherd start"
         # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
         & $loopherd doctor
