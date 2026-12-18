@@ -205,6 +205,31 @@ fn install_prints_a_failing_doctor_last_and_still_succeeds() {
 }
 
 #[test]
+fn install_names_loopherd_start_next_before_doctor() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--no-extras", "--settings", "/tmp/s.json"]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("install: next: loopherd start\n{DOCTOR_FAILS}")),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn install_remove_names_no_next_step() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--remove", "--settings", "/tmp/s.json"]);
+
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("next:"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn install_succeeds_when_doctor_cannot_run() {
     let sandbox = Sandbox::new(false);
     sandbox.exits("doctor", 2);

@@ -1,0 +1,980 @@
+//! `loopherd start`: finds the first setup step not yet done and offers it,
+//! so each run answers "what next?".
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::Result;
+
+use crate::authority::ShepherdRecord;
+use crate::doctor::{Check, Status};
+use crate::herd::Paths;
+use crate::herdr::Herdr;
+use crate::ledger::{Ledger, Role};
+use crate::process::Procs;
+use crate::shepherd_pane::Live;
+use crate::view_pane::Layout;
+
+/// What `start` reads to find the next step.
+pub struct Ground<'a> {
+    pub paths: &'a Paths,
+    /// The main checkout of the repo `start` runs in.
+    pub repo: &'a Path,
+    pub herdr: &'a dyn Herdr,
+    pub procs: &'a dyn Procs,
+    pub shepherd: &'a dyn ShepherdRecord,
+    pub ledger: &'a dyn Ledger,
+    /// Where a shepherd's tab opens; `None` outside herdr.
+    pub tab: Option<TabAt>,
+    pub layout: Layout,
+}
+
+/// The herdr workspace a new tab opens in, and the environment its shell
+/// needs to find loopherd's state and config.
+pub struct TabAt {
+    pub workspace: String,
+    pub env: Vec<(String, String)>,
+}
+
+/// Runs another `loopherd` command for an accepted step.
+pub trait Act {
+    fn loopherd(&self, args: &[&str]) -> Result<i32>;
+}
+
+/// Asks a yes-or-no question; `None` off a terminal, where steps are only printed.
+pub type Ask<'a> = Option<&'a mut dyn FnMut(&str) -> Result<bool>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Term {
+    Herd,
+    Member,
+    Shepherd,
+    Lead,
+}
+
+impl Term {
+    fn gloss(self) -> &'static str {
+        match self {
+            Term::Herd => {
+                "herd: a group of Claude agents working one repo's tasks, set by its herd file"
+            }
+            Term::Member => {
+                "member (worker): one Claude agent of a herd, working one task in its own clone"
+            }
+            Term::Shepherd => {
+                "shepherd: the Claude session you talk to, which feeds the herds, watches them and \
+                 checks their work"
+            }
+            Term::Lead => {
+                "lead: a Claude that runs one herd's routine loop for you, feeding and verifying \
+                 its members"
+            }
+        }
+    }
+}
+
+/// Writes lines, glossing each term the first time a line brings it up.
+struct Say<'a> {
+    out: &'a mut dyn Write,
+    glossed: BTreeSet<Term>,
+}
+
+impl Say<'_> {
+    fn line(&mut self, text: &str, terms: &[Term]) -> Result<()> {
+        writeln!(self.out, "{text}")?;
+        for &term in terms {
+            if self.glossed.insert(term) {
+                writeln!(self.out, "  {}", term.gloss())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Prints doctor's failures, each with its fix; `Some` exit code when there are any.
+pub fn failures(checks: &[Check], out: &mut dyn Write) -> Result<Option<i32>> {
+    let failed: Vec<&Check> = (checks.iter())
+        .filter(|c| c.status == Status::Failure)
+        .collect();
+    if failed.is_empty() {
+        return Ok(None);
+    }
+    writeln!(
+        out,
+        "loopherd isn't ready yet; fix these, then run `loopherd start` again:"
+    )?;
+    for check in failed {
+        writeln!(out, "  {}: {}", check.name, check.detail)?;
+        if let Some(fix) = &check.fix {
+            writeln!(out, "    fix: {fix}")?;
+        }
+    }
+    Ok(Some(1))
+}
+
+/// Prints doctor's failures and stops, else finds the first step not done
+/// and offers it: asked through `ask` and run on a yes, printed without one.
+pub fn run(
+    ground: &Ground,
+    checks: &[Check],
+    ask: Ask,
+    act: &dyn Act,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    if let Some(code) = failures(checks, out)? {
+        return Ok(code);
+    }
+    let mut say = Say {
+        out,
+        glossed: BTreeSet::new(),
+    };
+    let herds = match crate::init::herds_running(ground.paths, ground.repo) {
+        Ok(herds) => herds,
+        Err(unread) => return unreadable(&mut say, ground.paths, unread),
+    };
+    let Some(herd) = herds.first() else {
+        say.line(
+            &format!("No herd runs {} yet.", ground.repo.display()),
+            &[Term::Herd],
+        )?;
+        return offer(
+            &mut say,
+            ask,
+            act,
+            &["init"],
+            "writes its herd file, asking as it goes",
+        );
+    };
+    let repo = ground.repo.display();
+    let trusted = match crate::trust::Trust::of(ground.paths).trusts(ground.repo) {
+        Ok(trusted) => trusted,
+        Err(e) => {
+            say.line(
+                &format!("Can't tell whether Claude trusts {repo}: {e:#}"),
+                &[],
+            )?;
+            say.line("Fix the file the error names (it must be valid JSON), then run `loopherd start` again.", &[])?;
+            return Ok(1);
+        }
+    };
+    if !trusted {
+        say.line(
+            &format!("Claude doesn't trust {repo} yet, so a member started there would stop at its trust dialog."),
+            &[Term::Member],
+        )?;
+        say.line(
+            &format!(
+                "next: run `claude` in {repo} once and accept, then run `loopherd start` again"
+            ),
+            &[],
+        )?;
+        return Ok(0);
+    }
+    if let Err(finding) = crate::herd::checked_repo(ground.paths, herd) {
+        say.line(
+            &format!("Herd {herd}'s file needs fixing first:"),
+            &[Term::Herd],
+        )?;
+        say.line(&format!("  {finding}"), &[])?;
+        say.line("Fix it, then run `loopherd start` again.", &[])?;
+        return Ok(1);
+    }
+    if live_shepherd(ground)? == Live::Gone {
+        return offer_shepherd(&mut say, ground, ask);
+    }
+    let entries = ground.ledger.entries()?;
+    let open: Vec<_> = (entries.values())
+        .filter(|r| !r.retired && r.herd.as_deref() == Some(herd.as_str()))
+        .collect();
+    let led = open.iter().any(|r| r.role == Some(Role::Lead));
+    if !led && wants_lead(ground.paths, herd) {
+        say.line(
+            &format!("Herd {herd} has a [lead] table, but no lead runs."),
+            &[Term::Herd, Term::Lead],
+        )?;
+        return offer_in_herdr(
+            &mut say,
+            ground,
+            ask,
+            act,
+            &["lead", herd],
+            "starts the herd's lead in a new tab",
+        );
+    }
+    let members = open.iter().any(|r| r.role != Some(Role::Lead));
+    let Some(queue) = crate::herd::lead_checks(ground.paths, herd)?.1 else {
+        if members {
+            return done(&mut say, herd);
+        }
+        say.line(
+            &format!("Herd {herd} has no [queue] to feed members from."),
+            &[Term::Herd, Term::Member],
+        )?;
+        say.line(
+            &format!("next: inside herdr, start one with `loopherd add {herd} <template> <params>`, or add a [queue] (`loopherd docs herd-file`)"),
+            &[],
+        )?;
+        return Ok(0);
+    };
+    let tasks = match crate::feed::run_source(&queue, SOURCE_TIMEOUT) {
+        Ok((tasks, _)) => tasks,
+        Err(e) => {
+            say.line(
+                &format!("Herd {herd}'s [queue] source failed: {e:#}"),
+                &[Term::Herd],
+            )?;
+            say.line(
+                &format!("Fix it (`loopherd doctor --trackers {herd}` runs it), then run `loopherd start` again."),
+                &[],
+            )?;
+            return Ok(1);
+        }
+    };
+    let ready = crate::feed::claimable(ground.ledger, ground.paths, &queue, herd, 0, &tasks)?;
+    if !ready.is_empty() {
+        say.line(
+            &format!(
+                "Herd {herd} has work ready for a member: {}.",
+                ready.join(", ")
+            ),
+            &[Term::Herd, Term::Member],
+        )?;
+        return offer_in_herdr(
+            &mut say,
+            ground,
+            ask,
+            act,
+            &["feed", herd],
+            "starts a member per ready task",
+        );
+    }
+    if members {
+        return done(&mut say, herd);
+    }
+    say.line(
+        &format!("Herd {herd} has no task ready for a member."),
+        &[Term::Herd, Term::Member],
+    )?;
+    say.line(
+        &format!(
+            "next: {}, then run `loopherd start` again",
+            crate::init::making_ready(&queue.repo)?
+        ),
+        &[],
+    )?;
+    Ok(0)
+}
+
+const SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A `[lead]` table on a platform that can run its lead.
+fn wants_lead(paths: &Paths, herd: &str) -> bool {
+    crate::herd::lead_sandbox(paths, herd).is_ok()
+        && crate::sandbox::refuse_on_windows(paths, &format!("lead-{herd}"), herd).is_ok()
+}
+
+fn done(say: &mut Say, herd: &str) -> Result<i32> {
+    say.line(
+        &format!("Herd {herd} is set up and working, its members fed and watched by the shepherd."),
+        &[Term::Herd, Term::Member, Term::Shepherd],
+    )?;
+    say.line("From here on, three commands:", &[])?;
+    say.line(
+        "  loopherd view        watch the herds and their members, and bring up the shepherd",
+        &[Term::Herd, Term::Member, Term::Shepherd],
+    )?;
+    say.line(
+        "  loopherd start       check the setup again and say what's next",
+        &[],
+    )?;
+    say.line(
+        "  loopherd docs tour   a walk through loopherd's ideas and commands",
+        &[],
+    )?;
+    Ok(0)
+}
+
+fn live_shepherd(ground: &Ground) -> Result<Live> {
+    crate::shepherd_pane::live_shepherd(ground.herdr, ground.procs, ground.shepherd)
+}
+
+fn offer_shepherd(say: &mut Say, ground: &Ground, ask: Ask) -> Result<i32> {
+    say.line("No shepherd runs yet.", &[Term::Shepherd])?;
+    let Some(tab) = &ground.tab else {
+        say.line(
+            "next: inside herdr, run `loopherd view` and press `s` to bring up the shepherd \
+             beside the herd view",
+            &[Term::Herd],
+        )?;
+        return Ok(0);
+    };
+    let Some(ask) = ask else {
+        say.line(
+            "next: run `loopherd start` on a terminal to open `loopherd view` in a new herdr tab \
+             with the shepherd beside it, or run `loopherd view` and press `s`",
+            &[Term::Herd],
+        )?;
+        return Ok(0);
+    };
+    if !ask("Open `loopherd view` in a new herdr tab with the shepherd beside it?")? {
+        say.line(
+            "Not now; run `loopherd view` and press `s` when you're ready.",
+            &[],
+        )?;
+        return Ok(0);
+    }
+    let env: Vec<(&str, &str)> = (tab.env.iter())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let (pane, unprompted) = crate::shepherd_pane::start_in_tab(
+        ground.herdr,
+        ground.shepherd,
+        &tab.workspace,
+        ground.repo,
+        &env,
+    )?;
+    say.line(&format!("Started the shepherd in pane {pane}."), &[])?;
+    if let Some(why) = unprompted {
+        say.line(&format!("warning: {why}"), &[])?;
+    }
+    let shepherd = ground.shepherd;
+    let opened = crate::view_pane::open(
+        ground.herdr,
+        ground.procs,
+        shepherd,
+        Some(&pane),
+        ground.layout,
+        &env,
+    )?;
+    if let crate::view_pane::Opened::Popup { why } = opened {
+        say.line(
+            &format!("Opened the herd view in the popup: {why}"),
+            &[Term::Herd],
+        )?;
+    }
+    say.line("Then run `loopherd start` again for the next step.", &[])?;
+    Ok(0)
+}
+
+/// A warning per failed check, for a command that goes on regardless.
+pub fn warnings(checks: &[Check]) -> Vec<String> {
+    (checks.iter())
+        .filter(|c| c.status == Status::Failure)
+        .map(|c| {
+            let fix = c
+                .fix
+                .as_ref()
+                .map_or(String::new(), |fix| format!("; fix: {fix}"));
+            format!(
+                "warning: {}: {}{fix} (`loopherd start` walks you through setup)",
+                c.name, c.detail
+            )
+        })
+        .collect()
+}
+
+/// A herd file too broken to tell which repo it runs, as `herds` reports it.
+fn unreadable(say: &mut Say, paths: &Paths, unread: anyhow::Error) -> Result<i32> {
+    let finding = (paths.definitions.names()?.iter())
+        .find_map(|herd| crate::herd::checked_repo(paths, herd).err())
+        .unwrap_or_else(|| format!("{unread:#}"));
+    say.line("A herd file needs fixing first:", &[Term::Herd])?;
+    say.line(&format!("  {finding}"), &[])?;
+    say.line("Fix it, then run `loopherd start` again.", &[])?;
+    Ok(1)
+}
+
+/// [`offer`] for a command that opens herdr tabs, so only runs inside herdr.
+fn offer_in_herdr(
+    say: &mut Say,
+    ground: &Ground,
+    ask: Ask,
+    act: &dyn Act,
+    args: &[&str],
+    does: &str,
+) -> Result<i32> {
+    if ground.tab.is_none() {
+        let command = format!("loopherd {}", args.join(" "));
+        say.line(&format!("next: inside herdr, run {command} ({does})"), &[])?;
+        return Ok(0);
+    }
+    offer(say, ask, act, args, does)
+}
+
+/// Offers `loopherd <args>`, which `does` what it says.
+fn offer(say: &mut Say, ask: Ask, act: &dyn Act, args: &[&str], does: &str) -> Result<i32> {
+    let command = format!("loopherd {}", args.join(" "));
+    let Some(ask) = ask else {
+        say.line(&format!("next: {command} ({does})"), &[])?;
+        return Ok(0);
+    };
+    if !ask(&format!("Run `{command}` now? It {does}."))? {
+        say.line(&format!("Not now; run `{command}` when you're ready."), &[])?;
+        return Ok(0);
+    }
+    let code = act.loopherd(args)?;
+    if code == 0 {
+        say.line("Then run `loopherd start` again for the next step.", &[])?;
+    }
+    Ok(code)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::herdr::fake::FakeHerdr;
+    use crate::ledger::{AgentRecord, MemLedger};
+    use crate::process::FakeProcs;
+    use crate::worktree::testing::repo_with_origin;
+
+    struct Machine {
+        _dir: tempfile::TempDir,
+        in_herdr: std::cell::Cell<bool>,
+        repo: PathBuf,
+        paths: Paths,
+        authority: EmbeddedAuthority,
+    }
+
+    fn machine() -> Machine {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let repo = repo_with_origin(&root);
+        let paths = Paths::configured(&root.join("config"), &root.join("state"));
+        fs::create_dir_all(paths.herds_dir()).unwrap();
+        Machine {
+            authority: EmbeddedAuthority::at(&root.join("state")),
+            _dir: dir,
+            in_herdr: std::cell::Cell::new(true),
+            repo,
+            paths,
+        }
+    }
+
+    #[derive(Default)]
+    struct Acts(RefCell<Vec<Vec<String>>>);
+
+    impl Act for Acts {
+        fn loopherd(&self, args: &[&str]) -> Result<i32> {
+            self.0
+                .borrow_mut()
+                .push(args.iter().map(|a| a.to_string()).collect());
+            Ok(0)
+        }
+    }
+
+    struct Run {
+        out: String,
+        code: i32,
+        asked: Vec<String>,
+        acts: Vec<Vec<String>>,
+    }
+
+    /// `start` on `m` answering `answer` to every question; `None` is off a terminal.
+    fn start(m: &Machine, herdr: &FakeHerdr, checks: &[Check], answer: Option<bool>) -> Run {
+        start_with(m, herdr, &MemLedger::default(), checks, answer)
+    }
+
+    fn start_with(
+        m: &Machine,
+        herdr: &FakeHerdr,
+        ledger: &MemLedger,
+        checks: &[Check],
+        answer: Option<bool>,
+    ) -> Run {
+        let procs = FakeProcs::default();
+        let ground = Ground {
+            paths: &m.paths,
+            repo: &m.repo,
+            herdr,
+            procs: &procs,
+            shepherd: m.authority.shepherd(),
+            ledger,
+            tab: m.in_herdr.get().then(|| TabAt {
+                workspace: "w1".into(),
+                env: vec![("XDG_STATE_HOME".into(), "/state".into())],
+            }),
+            layout: Layout::Stacked,
+        };
+        let acts = Acts::default();
+        let mut asked = vec![];
+        let mut reply = |question: &str| {
+            asked.push(question.to_string());
+            Ok(answer.unwrap())
+        };
+        let ask: Ask = match answer {
+            Some(_) => Some(&mut reply),
+            None => None,
+        };
+        let mut out = vec![];
+        let code = run(&ground, checks, ask, &acts, &mut out).unwrap();
+        Run {
+            out: String::from_utf8(out).unwrap(),
+            code,
+            asked,
+            acts: acts.0.into_inner(),
+        }
+    }
+
+    fn herdr() -> FakeHerdr {
+        FakeHerdr::new(&[("w1", "main")])
+    }
+
+    #[test]
+    fn with_no_herd_for_the_repo_it_offers_init_and_runs_it_on_a_yes() {
+        let m = machine();
+
+        let run = start(&m, &herdr(), &[], Some(true));
+
+        assert_eq!(run.code, 0);
+        assert!(run.out.contains("No herd runs"), "{}", run.out);
+        assert_eq!(run.asked.len(), 1, "{:?}", run.asked);
+        assert!(run.asked[0].starts_with("Run `loopherd init` now?"));
+        assert_eq!(run.acts, vec![vec!["init".to_string()]]);
+    }
+
+    fn check(name: &str, status: Status, fix: Option<&str>) -> Check {
+        Check {
+            name: name.into(),
+            status,
+            detail: format!("{name} detail"),
+            fix: fix.map(String::from),
+        }
+    }
+
+    #[test]
+    fn a_doctor_failure_is_printed_with_its_fix_and_stops_with_exit_1() {
+        let m = machine();
+        let checks = [
+            check(
+                "claude login",
+                Status::Failure,
+                Some("run `claude`, then /login"),
+            ),
+            check("herdr", Status::Warning, Some("upgrade herdr")),
+        ];
+
+        let run = start(&m, &herdr(), &checks, Some(true));
+
+        assert_eq!(run.code, 1);
+        assert!(
+            run.out.contains(
+                "  claude login: claude login detail\n    fix: run `claude`, then /login\n"
+            ),
+            "{}",
+            run.out
+        );
+        assert!(!run.out.contains("herdr"), "{}", run.out);
+        assert!(run.asked.is_empty() && run.acts.is_empty());
+    }
+
+    #[test]
+    fn a_failed_check_becomes_a_warning_naming_its_fix_and_loopherd_start() {
+        let checks = [
+            check("herdr", Status::Failure, Some("start herdr")),
+            check("hook", Status::Ok, None),
+            check("skill", Status::Warning, Some("install-hook")),
+        ];
+
+        assert_eq!(
+            warnings(&checks),
+            [
+                "warning: herdr: herdr detail; fix: start herdr (`loopherd start` walks you through setup)"
+            ]
+        );
+    }
+
+    #[test]
+    fn off_a_terminal_a_step_is_printed_and_nothing_runs() {
+        let m = machine();
+
+        let run = start(&m, &herdr(), &[], None);
+
+        assert_eq!(run.code, 0);
+        assert!(run.out.contains("next: loopherd init"), "{}", run.out);
+        assert!(run.acts.is_empty());
+    }
+
+    #[test]
+    fn a_no_leaves_the_step_undone_and_runs_nothing() {
+        let m = machine();
+
+        let run = start(&m, &herdr(), &[], Some(false));
+
+        assert!(
+            run.out.contains("run `loopherd init` when you're ready"),
+            "{}",
+            run.out
+        );
+        assert!(run.acts.is_empty());
+    }
+
+    /// Herd `h` running `m`'s repo, its file `extra` added.
+    fn herd(m: &Machine, extra: &str) {
+        let file = format!(
+            "repo = {:?}\n[template.t]\nparams = [\"n\"]\nprompt = \"go\"\n{extra}",
+            m.repo.display().to_string()
+        );
+        fs::write(m.paths.herds_dir().join("h.toml"), file).unwrap();
+    }
+
+    #[test]
+    fn an_untrusted_main_checkout_says_to_run_claude_there_and_accept() {
+        let m = machine();
+        herd(&m, "");
+
+        let run = start(&m, &herdr(), &[], Some(true));
+
+        assert!(
+            run.out.contains(&format!(
+                "run `claude` in {} once and accept",
+                m.repo.display()
+            )),
+            "{}",
+            run.out
+        );
+        assert!(run.asked.is_empty() && run.acts.is_empty());
+    }
+
+    fn trust(m: &Machine) {
+        crate::trust::Trust::of(&m.paths).grant(&m.repo).unwrap();
+    }
+
+    /// Herd `h`, valid, on a trusted repo.
+    fn trusted_herd(m: &Machine, extra: &str) {
+        herd(m, extra);
+        trust(m);
+    }
+
+    #[test]
+    fn with_no_shepherd_it_opens_the_view_in_a_new_tab_with_the_shepherd_beside_it() {
+        let m = machine();
+        trusted_herd(&m, "");
+        let herdr = herdr();
+
+        let run = start(&m, &herdr, &[], Some(true));
+
+        assert_eq!(run.code, 0, "{}", run.out);
+        let [tab] = herdr.tabs().try_into().unwrap();
+        assert_eq!(
+            (tab.label.as_str(), tab.cwd.as_path()),
+            ("shepherd", m.repo.as_path())
+        );
+        let [started] = herdr.started().try_into().unwrap();
+        assert_eq!(started.name, "shepherd");
+        let [(entrypoint, placement, env)] = herdr.plugin_panes().try_into().unwrap();
+        assert_eq!(entrypoint, "view");
+        assert!(
+            env.contains(&("XDG_STATE_HOME".into(), "/state".into())),
+            "{env:?}"
+        );
+        assert!(
+            matches!(placement, crate::herdr::Placement::Split { pane, .. } if pane == started.pane_id)
+        );
+        assert!(
+            run.out.contains("shepherd: the Claude session"),
+            "{}",
+            run.out
+        );
+    }
+
+    #[test]
+    fn a_no_to_the_shepherd_opens_nothing_in_herdr() {
+        let m = machine();
+        trusted_herd(&m, "");
+        let herdr = herdr();
+
+        let run = start(&m, &herdr, &[], Some(false));
+
+        assert!(run.out.contains("Not now"), "{}", run.out);
+        assert_eq!(herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn with_a_live_shepherd_the_shepherd_step_is_done() {
+        let m = machine();
+        trusted_herd(&m, "");
+        let herdr = herdr().with_agent("shepherd");
+
+        let run = start(&m, &herdr, &[], Some(true));
+
+        assert!(!run.out.contains("No shepherd"), "{}", run.out);
+        assert!(herdr.tabs().is_empty());
+    }
+
+    fn record(name: &str, role: Option<Role>) -> AgentRecord {
+        let mut record: AgentRecord = serde_json::from_value(serde_json::json!({
+            "name": name, "pane_id": "w1:p5", "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+            "created": "2026-11-01T00:00:00Z", "herd": "h",
+        }))
+        .unwrap();
+        record.role = role;
+        record
+    }
+
+    fn ledger(records: &[AgentRecord]) -> MemLedger {
+        let mut ledger = MemLedger::default();
+        for record in records {
+            ledger.record(record.clone()).unwrap();
+        }
+        ledger
+    }
+
+    const LEAD: &str = "[lead]\nprompt = \"go\"\n";
+
+    #[test]
+    fn a_lead_table_with_no_lead_offers_loopherd_lead() {
+        let m = machine();
+        trusted_herd(&m, LEAD);
+
+        let run = start(&m, &herdr().with_agent("shepherd"), &[], Some(true));
+
+        assert!(
+            run.asked[0].starts_with("Run `loopherd lead h` now?"),
+            "{:?}",
+            run.asked
+        );
+        assert_eq!(run.acts, vec![vec!["lead".to_string(), "h".into()]]);
+        assert!(run.out.contains("lead: a Claude that runs"), "{}", run.out);
+    }
+
+    #[test]
+    fn a_running_lead_is_the_lead_step_done() {
+        let m = machine();
+        trusted_herd(&m, LEAD);
+        let ledger = ledger(&[record("lead-h", Some(Role::Lead))]);
+
+        let run = start_with(
+            &m,
+            &herdr().with_agent("shepherd"),
+            &ledger,
+            &[],
+            Some(true),
+        );
+
+        assert!(!run.out.contains("no lead runs"), "{}", run.out);
+        assert!(run.out.contains("Herd h has no [queue]"), "{}", run.out);
+    }
+
+    fn queue(source: &str) -> String {
+        format!("[queue]\ntemplate = \"t\"\nsource = {source:?}\nmax = 2\n")
+    }
+
+    #[test]
+    fn with_no_task_ready_it_says_how_to_make_one_for_a_github_tracker_and_stops() {
+        let m = machine();
+        trusted_herd(&m, &queue("true"));
+        fs::create_dir_all(m.repo.join("docs/agents")).unwrap();
+        fs::write(
+            m.repo.join("docs/agents/issue-tracker.md"),
+            "# Issue tracker: GitHub\n",
+        )
+        .unwrap();
+
+        let run = start(&m, &herdr().with_agent("shepherd"), &[], Some(true));
+
+        assert_eq!(run.code, 0);
+        assert!(
+            run.out.contains("no task ready for a member"),
+            "{}",
+            run.out
+        );
+        assert!(
+            run.out
+                .contains("add the `ready-for-agent` label to an open GitHub issue"),
+            "{}",
+            run.out
+        );
+        assert!(run.asked.is_empty() && run.acts.is_empty());
+    }
+
+    #[test]
+    fn a_local_tracker_says_to_mark_an_issue_file_ready() {
+        let m = machine();
+        trusted_herd(&m, &queue("true"));
+        fs::create_dir_all(m.repo.join("docs/agents")).unwrap();
+        fs::write(
+            m.repo.join("docs/agents/issue-tracker.md"),
+            "# Issue tracker: Local Markdown\n",
+        )
+        .unwrap();
+
+        let run = start(&m, &herdr().with_agent("shepherd"), &[], Some(true));
+
+        assert!(
+            run.out.contains("write an issue file under .scratch/"),
+            "{}",
+            run.out
+        );
+    }
+
+    #[test]
+    fn another_tracker_says_to_follow_its_doc() {
+        let m = machine();
+        trusted_herd(&m, &queue("true"));
+
+        let run = start(&m, &herdr().with_agent("shepherd"), &[], Some(true));
+
+        assert!(
+            run.out.contains("as docs/agents/issue-tracker.md says"),
+            "{}",
+            run.out
+        );
+    }
+
+    #[test]
+    fn claimable_work_offers_loopherd_feed() {
+        let m = machine();
+        trusted_herd(&m, &queue("echo 7"));
+
+        let run = start(&m, &herdr().with_agent("shepherd"), &[], Some(true));
+
+        assert!(
+            run.out.contains("Herd h has work ready for a member: "),
+            "{}",
+            run.out
+        );
+        assert!(run.out.contains("\n  member (worker): "), "{}", run.out);
+        assert_eq!(run.acts, vec![vec!["feed".to_string(), "h".into()]]);
+    }
+
+    #[test]
+    fn outside_herdr_feed_and_lead_are_printed_to_run_inside_it() {
+        let m = machine();
+        m.in_herdr.set(false);
+        trusted_herd(&m, &format!("{LEAD}{}", queue("echo 7")));
+        let herdr = herdr().with_agent("shepherd");
+
+        let led = start(&m, &herdr, &[], Some(true));
+        let ledger = ledger(&[record("lead-h", Some(Role::Lead))]);
+        let fed = start_with(&m, &herdr, &ledger, &[], Some(true));
+
+        assert!(
+            led.out.contains("next: inside herdr, run loopherd lead h"),
+            "{}",
+            led.out
+        );
+        assert!(
+            fed.out.contains("next: inside herdr, run loopherd feed h"),
+            "{}",
+            fed.out
+        );
+        assert!(led.acts.is_empty() && fed.acts.is_empty());
+    }
+
+    #[test]
+    fn a_failing_source_is_reported_naming_doctor_trackers_and_exits_1() {
+        let m = machine();
+        trusted_herd(&m, &queue("exit 3"));
+
+        let run = start(&m, &herdr().with_agent("shepherd"), &[], Some(true));
+
+        assert_eq!(run.code, 1, "{}", run.out);
+        assert!(
+            run.out.contains("Herd h's [queue] source failed: "),
+            "{}",
+            run.out
+        );
+        assert!(
+            run.out.contains("loopherd doctor --trackers h"),
+            "{}",
+            run.out
+        );
+    }
+
+    #[test]
+    fn a_herd_with_no_queue_and_no_members_says_how_to_add_one() {
+        let m = machine();
+        trusted_herd(&m, "");
+
+        let run = start(&m, &herdr().with_agent("shepherd"), &[], Some(true));
+
+        assert!(
+            run.out
+                .contains("Herd h has no [queue] to feed members from."),
+            "{}",
+            run.out
+        );
+        assert!(
+            run.out.contains("loopherd add h <template> <params>"),
+            "{}",
+            run.out
+        );
+        assert!(!run.out.contains("set up and working"), "{}", run.out);
+    }
+
+    #[test]
+    fn with_every_step_done_it_prints_the_three_commands() {
+        let m = machine();
+        trusted_herd(&m, &queue("true"));
+        let ledger = ledger(&[record("h-7", None)]);
+
+        let run = start_with(
+            &m,
+            &herdr().with_agent("shepherd"),
+            &ledger,
+            &[],
+            Some(true),
+        );
+
+        assert_eq!(run.code, 0);
+        let ending: Vec<&str> = run.out.lines().rev().take(3).collect();
+        assert!(ending[2].starts_with("  loopherd view "), "{}", run.out);
+        assert!(ending[1].starts_with("  loopherd start "), "{}", run.out);
+        assert!(
+            ending[0].starts_with("  loopherd docs tour "),
+            "{}",
+            run.out
+        );
+        assert!(run.asked.is_empty() && run.acts.is_empty());
+    }
+
+    #[test]
+    fn a_term_is_glossed_once_in_a_run_however_often_it_comes_up() {
+        let m = machine();
+        trusted_herd(&m, &queue("true"));
+        let ledger = ledger(&[record("h-7", None)]);
+
+        let run = start_with(&m, &herdr().with_agent("shepherd"), &ledger, &[], None);
+
+        assert!(run.out.contains("Herd h is set up") && run.out.contains("watch the herds"));
+        assert_eq!(run.out.matches("\n  herd: ").count(), 1, "{}", run.out);
+        assert_eq!(
+            run.out.matches("\n  member (worker): ").count(),
+            1,
+            "{}",
+            run.out
+        );
+    }
+
+    #[test]
+    fn a_herd_file_that_does_not_parse_prints_the_herds_finding_and_exits_1() {
+        let m = machine();
+        herd(&m, "[queue]\nsource = 1\n");
+
+        let run = start(&m, &herdr(), &[], Some(true));
+
+        assert_eq!(run.code, 1);
+        assert!(run.out.contains("invalid h.toml:"), "{}", run.out);
+        assert!(run.asked.is_empty() && run.acts.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_herd_file_for_the_repo_prints_the_herds_finding_and_exits_1() {
+        let m = machine();
+        herd(&m, "[queue]\nsource = \"\"\ntemplate = \"t\"\n");
+        trust(&m);
+
+        let run = start(&m, &herdr(), &[], Some(true));
+
+        assert_eq!(run.code, 1);
+        assert!(run.out.contains("invalid h.toml:"), "{}", run.out);
+        assert!(run.asked.is_empty() && run.acts.is_empty());
+    }
+}
