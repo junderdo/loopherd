@@ -697,6 +697,15 @@ fn plain_file(path: &Path, options: &mut OpenOptions, create: Create) -> std::io
         {
             return Err(not_plain());
         }
+        // A FIFO with no reader refuses a nonblocking write open.
+        #[cfg(unix)]
+        Err(e)
+            if e.raw_os_error() == Some(libc::ENXIO)
+                && (path.symlink_metadata())
+                    .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_fifo(&m.file_type())) =>
+        {
+            return Err(not_plain());
+        }
         // Windows refuses to open a directory before its type can be checked.
         #[cfg(windows)]
         Err(e)
@@ -738,13 +747,18 @@ impl std::fmt::Display for NotPlain {
 
 impl std::error::Error for NotPlain {}
 
+/// Whether `e` refused a link, FIFO, hard link or directory at the path,
+/// which no change of mode lets through.
+pub fn refused_as_not_plain(e: &anyhow::Error) -> bool {
+    (e.chain())
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>()?.get_ref())
+        .any(|inner| inner.is::<NotPlain>())
+}
+
 /// How to fix a mailbox file at `path` that `e` couldn't read. A link, FIFO,
 /// hard link or directory there is refused whatever its mode, so it has to go.
 pub fn unreadable_fix(path: impl std::fmt::Display, e: &anyhow::Error) -> String {
-    let not_plain = (e.chain())
-        .filter_map(|cause| cause.downcast_ref::<std::io::Error>()?.get_ref())
-        .any(|inner| inner.is::<NotPlain>());
-    if not_plain {
+    if refused_as_not_plain(e) {
         format!("remove or replace {path} with a plain file")
     } else {
         format!("make {path} readable")
