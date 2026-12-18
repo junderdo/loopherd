@@ -81,6 +81,41 @@ fn succeeded(out: &Output) -> bool {
 }
 
 #[test]
+fn herdr_off_path_is_reached_through_herdr_bin_path() {
+    let profile = tempfile::tempdir().unwrap();
+    let stub = profile.path().join("stub");
+    std::fs::create_dir_all(&stub).unwrap();
+    let log = stub.join("log");
+    std::fs::write(
+        stub.join("herdr.cmd"),
+        format!(
+            "@echo off\r\necho herdr %*>>\"{}\"\r\nexit /b 1\r\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    let without_herdr = std::env::split_paths(&path_with_loopherd())
+        .filter(|dir| !dir.join("herdr.exe").is_file())
+        .collect::<Vec<_>>();
+
+    let out = windows_command(profile.path())
+        .arg("install-herdr-keys")
+        .env("PATH", std::env::join_paths(without_herdr).unwrap())
+        .env("HERDR_BIN_PATH", stub.join("herdr.cmd"))
+        .env_remove("HERDR_CONFIG_PATH")
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("herdr --default-config failed"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().trim(),
+        "herdr --default-config",
+        "{stderr}"
+    );
+}
+
+#[test]
 fn install_hook_writes_bash_hooks_and_the_skill_junction_in_the_profile() {
     let profile = tempfile::tempdir().unwrap();
 
@@ -716,7 +751,85 @@ fn install_ps1_runs_the_bash_offers_under_git_bash() {
             .is_file()
     );
     assert!(installed.join("agents/builder.md").is_file());
+}
+
+/// PATH led by a Git Bash `herdr` at 0.9.5 that lists `plugins` as its
+/// plugin list's JSON array, so the offers never ask the machine's herdr.
+fn path_with_herdr_listing(dir: &Path, plugins: &str) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("herdr"),
+        format!(
+            "#!/bin/sh
+case \"$*\" in
+  --version) echo 'herdr 0.9.5' ;;
+  \"plugin list --plugin loopherd --json\") \
+             echo '{{\"id\":\"cli:plugin\",\"result\":{{\"plugins\":{plugins},\"type\":\"plugin_list\"}}}}' ;;
+esac
+"
+        ),
+    )
+    .unwrap();
+    format!("{};{}", dir.display(), std::env::var("PATH").unwrap())
+}
+
+#[test]
+fn install_ps1_says_to_restart_herdr_s_server_once_the_plugin_is_installed() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", true);
+    let key = PathKey::new();
+    let path = path_with_herdr_listing(
+        &profile.path().join("stub"),
+        r#"[{"plugin_id":"loopherd","version":"0.0.1","plugin_root":"C:/plugins/loopherd","source":{"kind":"local"}}]"#,
+    );
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7"), ("PATH", &path)],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        succeeded(&out),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("loopherd's herdr plugin is linked from C:/plugins/loopherd; left as is"),
+        "{stdout}"
+    );
     assert!(stdout.contains(RESTART_HERDR), "{stdout}");
+}
+
+#[test]
+fn install_ps1_says_nothing_of_herdr_s_server_when_the_plugin_was_skipped() {
+    let profile = tempfile::tempdir().unwrap();
+    let releases = profile.path().join("releases");
+    release(&releases, "v0.0.7", true);
+    let key = PathKey::new();
+    let path = path_with_herdr_listing(&profile.path().join("stub"), "[]");
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7"), ("PATH", &path)],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        succeeded(&out),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("skipped loopherd's herdr plugin (no terminal)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(RESTART_HERDR), "{stdout}");
 }
 
 #[test]
@@ -725,7 +838,11 @@ fn install_ps1_says_nothing_of_herdr_s_server_when_bin_was_already_on_the_path()
     let releases = profile.path().join("releases");
     release(&releases, "v0.0.7", Some("powershell.exe"));
     let key = PathKey::new();
-    let envs = [("LOOPHERD_VERSION", "v0.0.7")];
+    let path = path_with_herdr_listing(
+        &profile.path().join("stub"),
+        r#"[{"plugin_id":"loopherd","version":"0.0.1","plugin_root":"C:/plugins/loopherd","source":{"kind":"local"}}]"#,
+    );
+    let envs = [("LOOPHERD_VERSION", "v0.0.7"), ("PATH", path.as_str())];
     install_ps1(profile.path(), &releases, &key, &envs);
 
     let out = install_ps1(profile.path(), &releases, &key, &envs);

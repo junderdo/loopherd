@@ -10,6 +10,8 @@
 # printing the text of LOOPHERD_EXTRAS_NO_TERMINAL when it's set. Agents, skills and allows
 # also take update, which refreshes only what is already installed.
 # LOOPHERD_EXTRAS_RELEASE, set by install.sh, names the release tag whose herdr plugin to install.
+# LOOPHERD_EXTRAS_PLUGIN_MARK, set by install.ps1, names a file the offers
+# create when loopherd's herdr plugin is installed once they end.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -88,6 +90,8 @@ run_offers() {
     return "$status"
   fi
   offer_herdr_plugin "$herdr_plugin" "$root/$herdr_plugin_dir/herdr-plugin.toml" "$settings"
+  [[ -z "${herdr_plugin_installed:-}" || -z "${LOOPHERD_EXTRAS_PLUGIN_MARK:-}" ]] ||
+    : >"$LOOPHERD_EXTRAS_PLUGIN_MARK"
   offer_herdr_keys "$herdr_keys" "$loopherd" "$settings"
   offer_allows "$allows" "$loopherd" "$settings" || status=1
   return "$status"

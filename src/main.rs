@@ -2165,7 +2165,7 @@ fn workspace_cwd() -> Result<PathBuf> {
     }
 }
 
-fn run_view_beside_shepherd(authority: &dyn Authority) -> Result<i32> {
+fn run_view_beside_shepherd(authority: &EmbeddedAuthority) -> Result<i32> {
     let current = std::env::var("HERDR_PANE_ID")
         .ok()
         .filter(|p| !p.is_empty());
@@ -4571,19 +4571,38 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn the_host_only_commands_d277_lists_are_the_ones_taking_an_embedded_authority() {
+    /// The `run_*` commands whose signature, up to its body, passes `keep`.
+    fn commands_whose_signature(keep: impl Fn(&str) -> bool) -> BTreeSet<String> {
         let (code, _) = include_str!("main.rs").split_once("mod tests {").unwrap();
-        let taking_embedded = run_names(code, "fn run_", |rest| {
+        run_names(code, "fn run_", |rest| {
             rest.split_once('{')
-                .is_some_and(|(signature, _)| signature.contains("EmbeddedAuthority"))
-        });
+                .is_some_and(|(signature, _)| keep(signature))
+        })
+    }
+
+    /// D277's host-only section, split into its intro and its bullets.
+    fn d277_host_only() -> (&'static str, &'static str) {
         let decision = include_str!("../docs/decisions/D277.md");
         let (_, section) = decision.split_once("## Host-only commands").unwrap();
         let section = section.split("\n## ").next().unwrap();
-        let (_, section) = section.split_once("\n- ").unwrap();
-        let listed = run_names(section, "`run_", |_| true);
+        section.split_once("\n- ").unwrap()
+    }
+
+    #[test]
+    fn the_host_only_commands_d277_lists_are_the_ones_taking_an_embedded_authority() {
+        let taking_embedded = commands_whose_signature(|s| s.contains("EmbeddedAuthority"));
+        let listed = run_names(d277_host_only().1, "`run_", |_| true);
         assert_eq!(listed, taking_embedded);
+    }
+
+    #[test]
+    fn the_commands_d277_names_as_taking_an_authority_are_the_ones_whose_signature_does() {
+        let taking_authority = commands_whose_signature(|s| {
+            s.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|word| word == "Authority")
+        });
+        let named = run_names(d277_host_only().0, "`run_", |_| true);
+        assert_eq!(named, taking_authority);
     }
 
     #[test]
