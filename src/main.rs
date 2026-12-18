@@ -71,6 +71,7 @@ mod start;
 mod stats;
 mod status;
 mod stop_hook;
+mod stop_signal;
 mod subagent_hook;
 mod subagent_view;
 mod subagents;
@@ -97,6 +98,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -4172,12 +4174,15 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
     std::thread::spawn(move || {
         let requests = serve::requests::Requests::default();
         let people = serve::requests::People::Local;
-        run_requests(&*requests_log, requests, people, REQUEST_POLL);
+        let never = AtomicBool::new(false);
+        run_requests(&*requests_log, requests, people, REQUEST_POLL, &never);
     });
     let authority = EmbeddedAuthority::from_env()?;
     let home = paths.home.clone();
     std::thread::spawn(move || {
-        mirror_forever(&authority, &*log, &home, serve::requests::Writer::Authority)
+        let never = AtomicBool::new(false);
+        let writer = serve::requests::Writer::Authority;
+        mirror_until(&authority, &*log, &home, writer, &never)
     });
     let certificate = serve::hex(&running.fingerprint());
     for addr in running.addrs() {
@@ -4214,30 +4219,37 @@ fn run_host() -> Result<i32> {
         .join("authority")
         .join("host")
         .join(&serve::hex(&pairing.key)[..16]);
-    let requests = serve::requests::Requests::stored(writer.clone(), places);
-    std::thread::spawn(move || {
-        run_requests(&log, requests, serve::requests::People::Remote, HOST_POLL)
+    let stop = Arc::new(AtomicBool::new(false));
+    stop_signal::catch(stop.clone())?;
+    let requests = serve::requests::Requests::stored(writer.clone(), places).stopping(stop.clone());
+    let runner_stop = stop.clone();
+    let runner = std::thread::spawn(move || {
+        let people = serve::requests::People::Remote;
+        run_requests(&log, requests, people, HOST_POLL, &runner_stop)
     });
     let authority = EmbeddedAuthority::from_env()?;
     eprintln!(
         "hosting this machine's herds on {url} as {}",
         pairing.device
     );
-    mirror_forever(&authority, &pairing.log, &paths.home, writer);
+    mirror_until(&authority, &pairing.log, &paths.home, writer, &stop);
+    // A request running when the stop came finishes and is answered first.
+    let _ = runner.join();
+    eprintln!("stopped hosting on {url}");
     Ok(0)
 }
 
-/// Keeps `log` in step with this machine's state files and herdr panes, forever.
-fn mirror_forever(
+/// Keeps `log` in step with this machine's state files and herdr panes until `stop` is set.
+fn mirror_until(
     authority: &EmbeddedAuthority,
     log: &dyn herd_log::HerdLog,
     home: &Path,
     writer: serve::requests::Writer,
+    stop: &AtomicBool,
 ) {
     let mirror = serve::Mirror::new(authority, log, home, writer);
     let watch = tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket()));
-    let forever = std::sync::atomic::AtomicBool::new(false);
-    serve::mirror(&mirror, &CliHerdr, &watch, serve::MIRROR_POLL, &forever);
+    serve::mirror(&mirror, &CliHerdr, &watch, serve::MIRROR_POLL, stop);
 }
 
 /// How often `serve` looks for requests to run.
@@ -4245,12 +4257,13 @@ const REQUEST_POLL: Duration = Duration::from_millis(100);
 /// How often `host` does, each look a connection to the remote authority.
 const HOST_POLL: Duration = Duration::from_secs(1);
 
-/// Runs the requests clients send, once each, on this host, for as long as it runs.
+/// Runs the requests clients send, once each, on this host, until `stop` is set.
 fn run_requests(
     log: &dyn herd_log::HerdLog,
     mut requests: serve::requests::Requests,
     people: serve::requests::People,
     poll: Duration,
+    stop: &AtomicBool,
 ) {
     let desk = || -> Result<(EmbeddedAuthority, Paths, Process)> {
         let authority = EmbeddedAuthority::from_env()?;
@@ -4277,7 +4290,7 @@ fn run_requests(
         lfs: &crate::lfs_lock::GitLfs,
         people,
     };
-    loop {
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
         for failure in requests.pass(log, &desk) {
             eprintln!("loopherd: {failure}");
         }

@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
@@ -194,6 +195,8 @@ pub struct Requests {
     publishers: Publishers,
     /// Where each herd's place is kept between runs, `<herd>.json`; `None` rereads every log from its start.
     store: Option<PathBuf>,
+    /// Once set, no request is started; the one running finishes and is answered.
+    stop: Arc<AtomicBool>,
     read: BTreeMap<String, u64>,
     waiting: BTreeMap<String, BTreeMap<u64, Value>>,
     /// Requests run whose `request.done` couldn't be appended yet, so they are never run again.
@@ -206,6 +209,7 @@ impl Default for Requests {
             writer: Writer::Authority,
             publishers: Publishers::default(),
             store: None,
+            stop: Arc::default(),
             read: BTreeMap::new(),
             waiting: BTreeMap::new(),
             unsent: BTreeMap::new(),
@@ -231,6 +235,11 @@ impl Requests {
         }
     }
 
+    /// Stops starting requests once `stop` is set, so a stop never cuts one short.
+    pub fn stopping(self, stop: Arc<AtomicBool>) -> Self {
+        Requests { stop, ..self }
+    }
+
     /// Runs what is waiting; returns each herd that failed, and why.
     pub fn pass(&mut self, log: &dyn HerdLog, desk: &Desk) -> Vec<String> {
         let herds = match log.herds() {
@@ -242,7 +251,8 @@ impl Requests {
             failed.push(format!("the herd definitions: {e:#}"));
             vec![]
         });
-        for herd in &herds {
+        let stop = self.stop.clone();
+        for herd in herds.iter().take_while(|_| !stop.load(Ordering::SeqCst)) {
             let theirs = match defined.contains(herd) {
                 true => Ok(false),
                 false => self.publishers.others(&self.writer, log, herd),
@@ -272,7 +282,9 @@ impl Requests {
     fn catch_up(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
         self.read_new(log, herd)?;
         let mut dropped = self.send_unsent(log, herd)?;
-        while let Some((seq, body)) = self.waiting.entry(herd.into()).or_default().pop_first() {
+        while !self.stop.load(Ordering::SeqCst)
+            && let Some((seq, body)) = self.waiting.entry(herd.into()).or_default().pop_first()
+        {
             let done = done_body(seq, &body, &desk.run(herd, &body));
             self.unsent
                 .entry(herd.into())
@@ -294,7 +306,7 @@ impl Requests {
         let waiting = self.waiting.entry(herd.into()).or_default();
         let unsent = self.unsent.entry(herd.into()).or_default();
         for event in events {
-            if let Some(request) = answered(&event) {
+            if let Some(request) = answered(&event, &self.writer) {
                 waiting.remove(&request);
             } else if event.body["kind"] == "request" && !unsent.contains_key(&event.seq) {
                 waiting.insert(event.seq, event.body);
@@ -367,6 +379,8 @@ pub fn send(
     wait: Duration,
 ) -> Result<Done> {
     let seq = append_retrying(log, herd, write_id, request.body())?;
+    let host =
+        publisher_of(log, herd).map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?;
     let deadline = Instant::now() + wait;
     let not_yet = || {
         anyhow!(
@@ -376,12 +390,13 @@ pub fn send(
     };
     let (sent, received) = mpsc::channel();
     let mut follow = follow(herd, seq);
+    let answerer = host.clone();
     // Detached: a socket's follow blocks until its next event, which mustn't hold up giving up.
     std::thread::spawn(move || {
         loop {
             let next = follow.next();
             let last = next.is_err();
-            let answered = matches!(&next, Ok(Followed::Event(e)) if answers(e, seq));
+            let answered = matches!(&next, Ok(Followed::Event(e)) if answers(e, seq, &answerer));
             if sent.send(next).is_err() || last || answered {
                 return;
             }
@@ -390,7 +405,7 @@ pub fn send(
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match received.recv_timeout(left) {
-            Ok(Ok(Followed::Event(event))) if answers(&event, seq) => {
+            Ok(Ok(Followed::Event(event))) if answers(&event, seq, &host) => {
                 return Ok(Done {
                     code: event.body["code"].as_i64().unwrap_or(1) as i32,
                     message: event.body["message"].as_str().unwrap_or_default().into(),
@@ -426,20 +441,39 @@ impl WriteIds {
 }
 
 /// Whether `event` is the host's answer to request `seq`.
-pub(super) fn answers(event: &Event, seq: u64) -> bool {
-    answered(event) == Some(seq)
+pub(super) fn answers(event: &Event, seq: u64, host: &Writer) -> bool {
+    answered(event, host) == Some(seq)
 }
 
-/// The request `event` answers, if it is a `request.done` from the
-/// authority, or from a device its authority stamped with an actor; a client
-/// can't answer a request by writing the body alone.
-fn answered(event: &Event) -> Option<u64> {
+/// The request `event` answers, if it is a `request.done` from `host`, the
+/// writer that publishes the herd: one another device wrote answers nothing.
+fn answered(event: &Event, host: &Writer) -> Option<u64> {
     let body = &event.body;
-    let vouched = event.write_id.starts_with("authority:") || body["actor"]["device"].is_string();
-    match body["kind"] == "request.done" && vouched {
+    let by_host = match host {
+        Writer::Authority => event.write_id.starts_with("authority:"),
+        Writer::Device(device) => {
+            !event.write_id.starts_with("authority:") && body["actor"]["device"] == device.as_str()
+        }
+    };
+    match body["kind"] == "request.done" && by_host {
         true => body["request"].as_u64(),
         false => None,
     }
+}
+
+/// The writer that publishes `herd`, whose answers alone count: the last whose
+/// `adopt-<n>` or `sync-<n>` events its log holds, else the authority itself.
+pub fn publisher_of(log: &dyn HerdLog, herd: &str) -> Result<Writer, LogError> {
+    let events = match log.read_after(herd, 0) {
+        Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+        Err(LogError::UnknownHerd(_)) => Ok(vec![]),
+        read => read,
+    }?;
+    let last = events.iter().rev().find_map(|e| publisher(&e.write_id));
+    Ok(match last.and_then(|prefix| prefix.strip_suffix('-')) {
+        Some(device) if last != Some("authority:") => Writer::Device(device.into()),
+        _ => Writer::Authority,
+    })
 }
 
 /// Retries of a write that may not have landed, and of one refused as `rate_limited`.
@@ -1451,6 +1485,97 @@ mod tests {
         assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
         assert_eq!(host.herdr.prompts().len(), 2);
         assert_eq!(host.dones("alpha"), []);
+    }
+
+    #[test]
+    fn a_stop_asked_for_mid_run_finishes_that_request_and_a_restart_runs_only_the_next() {
+        let host = Host::new();
+        let runs = host.state().join("runs");
+        let definition = format!(
+            "repo = {:?}\n[template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"p\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"echo run >> '{}'; sleep 1\"\nmax = 2\n",
+            host.state().join("repo").to_str().unwrap(),
+            runs.to_str().unwrap().replace('\\', "/"),
+        );
+        EmbeddedAuthority::at(host.state())
+            .herds()
+            .create("gamma", &definition, &[])
+            .unwrap();
+        let remote = Remote::over(&host);
+        let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
+        remote.append("gamma", "laptop-1", feed.clone()).unwrap();
+        remote.append("gamma", "laptop-2", feed).unwrap();
+        let ran = || {
+            std::fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let stopping = hosting(&host).stopping(stop.clone());
+            let runner = scope.spawn(|| {
+                let mut stopping = stopping;
+                stopping.pass(&remote, &remote_desk(&host))
+            });
+            let given_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while ran() == 0 {
+                assert!(std::time::Instant::now() < given_up, "the feed never ran");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(runner.join().unwrap(), Vec::<String>::new());
+        });
+        let answered = |host: &Host| -> Vec<Value> {
+            host.dones("gamma")
+                .into_iter()
+                .map(|(_, d)| d["request"].clone())
+                .collect()
+        };
+        assert_eq!((ran(), answered(&host)), (1, vec![json!(1)]));
+
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!((ran(), answered(&host)), (2, vec![json!(1), json!(2)]));
+    }
+
+    fn answered_by(device: &str, request: u64) -> Value {
+        json!({
+            "kind": "request.done", "request": request, "verb": "tell", "code": 0, "message": "not run",
+            "actor": {"person": "p-owner", "device": device},
+        })
+    }
+
+    #[test]
+    fn another_owner_devices_answer_cancels_nothing_on_a_served_herd() {
+        let host = Host::new();
+        host.send("alpha", "laptop-1", tell("rebase"));
+        host.send("alpha", "laptop-done-1", answered_by("laptop", 1));
+        host.pass(&mut Requests::default());
+        assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn only_the_publishers_answer_counts_on_a_hosted_herd() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        let published = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        remote
+            .append("alpha", "desktop-adopt-1", published)
+            .unwrap();
+        remote.append("alpha", "laptop-1", tell("rebase")).unwrap();
+        host.send("alpha", "phone-done-2", answered_by("phone", 2));
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(host.herdr.prompts().len(), 1);
+
+        let follow = host.follows();
+        let wait = std::time::Duration::from_secs(10);
+        let request = Request::Tell {
+            member: "lh-1".into(),
+            text: "rebase".into(),
+        };
+        let done = send(&remote, &follow, "alpha", "laptop-1", &request, wait).unwrap();
+        assert_eq!(done.message, "told lh-1; it's working");
     }
 
     #[test]

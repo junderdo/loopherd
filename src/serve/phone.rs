@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::http::Failure;
-use super::requests::answers;
+use super::requests::{answers, publisher_of};
 use super::trust::Holder;
 use crate::herd_log::{Appended, HerdLog, LogError, Snapshot};
 
@@ -195,9 +195,10 @@ pub fn request(
 /// The authority's answer to request `seq`, waiting up to [`LONG_POLL`] for it; `{"done": null}` if none came.
 pub fn answer(log: &dyn HerdLog, herd: &str, seq: u64) -> Result<Value, Failure> {
     let deadline = Instant::now() + LONG_POLL;
+    let host = publisher_of(log, herd).map_err(log_failure)?;
     loop {
         let events = log.read_after(herd, seq).map_err(log_failure)?;
-        if let Some(done) = events.iter().find(|e| answers(e, seq)) {
+        if let Some(done) = events.iter().find(|e| answers(e, seq, &host)) {
             return Ok(
                 json!({"done": {"code": done.body["code"], "message": done.body["message"]}}),
             );

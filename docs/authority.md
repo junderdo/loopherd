@@ -363,8 +363,9 @@ loopherd host
 It publishes the herds' state and members' pane states, and runs the
 `tell`, `feed`, `pause`, `resume` and `mark_read` requests other machines
 send, each once, answering under this machine's device name. It keeps its
-place in the state dir, so a restart neither skips nor repeats a request,
-unless it stopped in the middle of running one.
+place in the state dir, so a restart neither skips nor repeats a request.
+Stop it with Ctrl+C or SIGTERM: it finishes the request it is running,
+starts no other, and exits. Only a crash during a run may repeat it.
 Other machines `join` the same authority as in step 5.
 
 - Requests run as this host's own person, so an attended member takes a

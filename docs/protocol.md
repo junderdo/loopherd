@@ -286,14 +286,18 @@ line per line. Its write ID is `authority:done-<seq>`, or
   person as `started_by`, `{"person": <id>, "name": <name>}`, and its
   prompt's `{requested_by}` names them. A request with no `actor` was
   written on the desktop and runs as its owner person.
-- **Only the host answers.** A `request.done` counts with an `authority:`
-  write ID, or with the `actor.device` its authority stamped on it (above),
-  so a client can't answer a request by writing the body alone (D334).
+- **Only the host answers.** A `request.done` counts only from the herd's
+  publisher, the writer whose `adopt-<n>` or `sync-<n>` events its log
+  holds last: with an `authority:` write ID for a herd the authority
+  publishes, or with the publisher's device as the `actor.device` its
+  authority stamped on it (above). Another device's answer, an owner's
+  included, answers nothing and cancels nothing (D334).
 - **A host on a remote authority** runs the requests of its herds as
   `serve` does, keeping its place per herd (a cursor below every
   unanswered request, and the answers not yet sent), so a restart neither
-  skips nor repeats one; only a run cut off before its answer is kept may
-  run again. An answer the authority refuses for good, such as
+  skips nor repeats one. A stop (SIGINT, SIGTERM, or Ctrl+C on Windows)
+  starts no new request and lets the running one finish and be answered;
+  only a crash during a run may run it again. An answer the authority refuses for good, such as
   `forbidden`, is logged and dropped, so it can't hold up the requests
   behind it. The host can't read the authority's people, so each request
   runs as the host's own person, as an owner.
