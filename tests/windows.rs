@@ -1122,7 +1122,7 @@ fn install_ps1_finishes_then_fails_naming_an_older_release_it_cant_move() {
         "{stderr}"
     );
     assert!(!stdout.contains("is running"), "{stdout}");
-    assert!(stdout.contains("next: loopherd herds"), "{stdout}");
+    assert!(stdout.contains("next: loopherd start"), "{stdout}");
     assert_eq!(
         std::fs::canonicalize(root.join("bin")).unwrap(),
         std::fs::canonicalize(root.join("v0.0.8")).unwrap()
