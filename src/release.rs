@@ -1264,12 +1264,39 @@ mod tests {
         let err = s.release("zpr-1", Fate::Drop).unwrap_err();
 
         assert!(
-            format!("{err:#}").contains("a submodule, which loopherd won't look inside"),
+            format!("{err:#}").contains(
+                "a submodule, which loopherd won't look inside; \
+                 once its work is pushed, delete it by hand"
+            ),
             "{err:#}"
         );
         assert!(wt.is_dir());
         assert!(has_branch(&origin(&s), "feat/zpr-1"));
         assert_eq!(s.ledger.0["zpr-1"].released_at, None);
+    }
+
+    #[test]
+    fn a_linked_worktree_holding_a_submodule_is_refused_saying_how_to_remove_it() {
+        let mut s = Setup::new();
+        let wt = s.retired_on_linked("zpr-1", "feat/zpr-1");
+        let sub = wt.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        git_in(&sub, &["init", "--quiet"]);
+        commit(&sub, "only in here");
+        git_in(&wt, &["add", "sub"]);
+        commit(&wt, "add a gitlink");
+        push_head(&wt, "feat/zpr-1");
+
+        let err = s.release("zpr-1", Fate::Drop).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains(
+                "a submodule, which loopherd won't look inside; \
+                 once its work is pushed, run git worktree remove --force on it"
+            ),
+            "{err:#}"
+        );
+        assert!(sub.join(".git").is_dir());
     }
 
     #[test]
