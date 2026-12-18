@@ -272,9 +272,13 @@ check`.
 
 - herdr reads `$HERDR_CONFIG_PATH`, else `herdr/config.toml` in
   `$XDG_CONFIG_HOME`, else `~/.config/herdr/config.toml` (a debug build
-  uses `herdr-dev`). On Windows the last step is `%APPDATA%\herdr\config.toml`
-  (`platform_config_dir` in `src/config/io.rs`, LH-1196), the dir its socket
-  lives in. `herdr --default-config` prints the defaults, each
+  uses `herdr-dev`). On Windows the step after `$XDG_CONFIG_HOME` is
+  `%APPDATA%\herdr`, else `%USERPROFILE%\AppData\Roaming\herdr`, else
+  `$HOME/.config/herdr`, else `herdr` in the temp dir
+  (`platform_config_dir` in `src/config/io.rs` L45-58, LH-1196, LH-1210);
+  its socket lives in the same dir. loopherd's `install-herdr-keys` stops at
+  `%APPDATA%`: with it unset, it fails with "APPDATA is not set" rather
+  than following herdr's later fallbacks. `herdr --default-config` prints the defaults, each
   `[keys]` binding as a commented `# field = "key"` line.
 - `[[keys.command]]` takes `key`, `type` (`shell`, `pane`, `popup`,
   `plugin_action`), `command` and an optional `description`.
