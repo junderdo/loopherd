@@ -2751,6 +2751,10 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
             .with_context(|| format!("{lead} has no launch record, so its broker has no herd"))?;
         return Ok(0);
     }
+    let path = env
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| value.clone());
     env.push((broker::BROKER_ENV.into(), lead.into()));
     // A move hands on this, not its herd's credentials, which the new image sets afresh.
     let outer_env: Vec<_> = env
@@ -2783,6 +2787,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
             moved_onto: origin.as_ref().and_then(|o| o.moved_onto),
         }),
         leash: broker::leash(),
+        path,
     };
     let served = broker::serve(
         &host,

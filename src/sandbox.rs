@@ -1092,8 +1092,11 @@ fn start(
             Err(_) => true,
         };
         // Owed before the new PATH is kept, so a caller killed before restarting the broker still owes it.
+        let kept_path = set(&kept.path);
         if changed {
-            crate::broker::owe_restart(paths, name)?;
+            crate::broker::owe_restart(paths, name, kept_path.as_deref())?;
+        } else {
+            crate::broker::owe_restart_for_kept(paths, name, kept_path.as_deref())?;
         }
         let file = lead_file(paths, name);
         std::fs::write(&file, serde_json::to_string_pretty(&kept)? + "\n")
