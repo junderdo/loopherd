@@ -1424,11 +1424,17 @@ fn host_only(command: &Command) -> Option<&'static str> {
 
 /// This machine's view of the authority it joined, caught up.
 fn joined_authority() -> Result<(joined::JoinedAuthority, serve::Joined)> {
+    let (mut authority, pairing) = joined_unsynced()?;
+    authority.sync()?;
+    Ok((authority, pairing))
+}
+
+/// This machine's view of the authority it joined, as last synced.
+fn joined_unsynced() -> Result<(joined::JoinedAuthority, serve::Joined)> {
     let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
     let pairing = serve::joined(&config)?;
     let log: std::sync::Arc<dyn herd_log::HerdLog> = std::sync::Arc::new(pairing.log.clone());
-    let mut authority = joined::JoinedAuthority::from_env(log, &pairing.pin)?;
-    authority.sync()?;
+    let authority = joined::JoinedAuthority::from_env(log, &pairing.pin)?;
     Ok((authority, pairing))
 }
 
@@ -1515,14 +1521,14 @@ fn run_joined_herds(url: &str) -> Result<i32> {
 
 fn run_joined_status(options: Options, json: bool) -> Result<i32> {
     use std::io::IsTerminal;
-    let (authority, _) = joined_authority()?;
+    let (mut authority, _) = joined_unsynced()?;
     let format = match json {
         true => Format::Json,
         false => Format::Text {
             color: std::io::stdout().is_terminal(),
         },
     };
-    let out = joined::status(&authority, options, format)?;
+    let out = joined::status(&mut authority, options, format)?;
     print!("{}", out.stdout);
     for line in out.stderr.lines() {
         eprintln!("loopherd status: {line}");

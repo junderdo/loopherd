@@ -86,6 +86,22 @@ struct Refused {
     detail: String,
 }
 
+impl Refused {
+    fn line(&self) -> String {
+        let Refused {
+            herd,
+            at,
+            write_id,
+            code,
+            detail,
+        } = self;
+        format!(
+            "herd {herd}, {at}: the authority refused write {write_id:?} with {code}{detail}; \
+             it isn't kept or sent again\n"
+        )
+    }
+}
+
 impl Place {
     pub fn new(state: &Path, pin: &[u8; 32]) -> Self {
         let prefix = &crate::serve::hex(pin)[..16];
@@ -907,10 +923,27 @@ impl Herdr for PaneStates<'_> {
     }
 }
 
+/// Syncs with the authority, then shows its herds. The last refused write
+/// is shown either way, since a cap that refused it may refuse the sync too.
+pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format) -> Result<Output> {
+    let mut out = match authority.sync() {
+        Ok(()) => herds_status(authority, options, format)?,
+        Err(e) => Output {
+            stdout: String::new(),
+            stderr: format!("{e:#}\n"),
+            code: 1,
+        },
+    };
+    if let Some(line) = authority.place.load_refused().map(|refused| refused.line()) {
+        out.stderr.push_str(&line);
+    }
+    Ok(out)
+}
+
 /// `loopherd status` from the fold: members as the desktop's herdr last
 /// showed them, the herds' pauses, and no task counts, whose sources run on
 /// the herd's host.
-pub fn status(authority: &JoinedAuthority, options: Options, format: Format) -> Result<Output> {
+fn herds_status(authority: &JoinedAuthority, options: Options, format: Format) -> Result<Output> {
     let pauses = crate::pause::Pauses {
         store: authority.paused(),
         herds: authority.herds(),
@@ -919,7 +952,7 @@ pub fn status(authority: &JoinedAuthority, options: Options, format: Format) -> 
         mailboxes: authority.mailboxes(),
         now: SystemTime::now(),
     };
-    let mut out = crate::status::status(
+    crate::status::status(
         &PaneStates::of(authority),
         authority.ledger(),
         &pauses,
@@ -928,21 +961,7 @@ pub fn status(authority: &JoinedAuthority, options: Options, format: Format) -> 
         format,
         Some(&subagents),
         &WatchLocks::in_dir(&authority.place.mailboxes),
-    )?;
-    if let Some(refused) = authority.place.load_refused() {
-        let Refused {
-            herd,
-            at,
-            write_id,
-            code,
-            detail,
-        } = refused;
-        out.stderr.push_str(&format!(
-            "herd {herd}, {at}: the authority refused write {write_id:?} with {code}{detail}; \
-             it isn't kept or sent again\n"
-        ));
-    }
-    Ok(out)
+    )
 }
 
 /// Opens a follow of a herd's log after a cursor.
@@ -1479,7 +1498,7 @@ mod status_tests {
         })
     }
 
-    fn refused_lines(joined: &JoinedAuthority) -> Vec<String> {
+    fn refused_lines(joined: &mut JoinedAuthority) -> Vec<String> {
         let out = status(joined, Options::default(), Format::Text { color: false }).unwrap();
         out.stderr
             .lines()
@@ -1497,13 +1516,13 @@ mod status_tests {
             },
         ]));
         let state = TempDir::new().unwrap();
-        let joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
+        let mut joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
         let follow = crate::test_fakes::answered;
         let wait = Duration::from_secs(10);
         let resume = crate::serve::requests::Request::Resume;
 
         let refused = joined.send(&follow, "alpha", "laptop-1", &resume, wait);
-        let shown = refused_lines(&joined);
+        let shown = refused_lines(&mut joined);
         let answered = joined.send(&follow, "alpha", "laptop-2", &resume, wait);
 
         assert!(refused.is_err());
@@ -1521,7 +1540,82 @@ mod status_tests {
             "{line}"
         );
         assert_eq!(answered.unwrap().code, 0);
-        assert_eq!(refused_lines(&joined), Vec::<String>::new());
+        assert_eq!(refused_lines(&mut joined), Vec::<String>::new());
+    }
+
+    /// An authority that refuses every read, as a write-rate or socket cap would.
+    struct ReadsRefused;
+
+    impl HerdLog for ReadsRefused {
+        fn append(
+            &self,
+            _: &str,
+            write_id: &str,
+            _: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            Err(too_fast(write_id))
+        }
+        fn read_after(&self, _: &str, _: u64) -> Result<Vec<Event>, LogError> {
+            Err(too_fast(""))
+        }
+        fn snapshot(&self, _: &str) -> Result<Snapshot, LogError> {
+            Err(too_fast(""))
+        }
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            Err(too_fast(""))
+        }
+        fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
+            Err(too_fast(""))
+        }
+    }
+
+    fn too_fast(write_id: &str) -> LogError {
+        LogError::RateLimited {
+            write_id: write_id.into(),
+            retry_after_ms: 60_000,
+        }
+    }
+
+    #[test]
+    fn status_shows_the_saved_refusal_when_the_authority_refuses_its_sync_too() {
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(Arc::new(ReadsRefused), state.path(), &[1; 32]);
+        let resume = crate::serve::requests::Request::Resume;
+        let wait = Duration::from_secs(10);
+        let refused = joined.send(
+            &crate::test_fakes::answered,
+            "alpha",
+            "laptop-1",
+            &resume,
+            wait,
+        );
+
+        let out = status(
+            &mut joined,
+            Options::default(),
+            Format::Text { color: false },
+        )
+        .unwrap();
+
+        assert!(refused.is_err());
+        assert_eq!(out.code, 1);
+        assert_eq!(out.stdout, "");
+        let lines: Vec<&str> = out.stderr.lines().collect();
+        let [sync, saved] = lines[..] else {
+            panic!("{lines:?}")
+        };
+        assert_eq!(
+            sync,
+            "list the authority's herds: the authority refused the connection with rate_limited; \
+             retry after 60000 ms"
+        );
+        assert!(
+            saved.ends_with(
+                "Z: the authority refused write \"laptop-1\" with rate_limited, retries used up; \
+                 it isn't kept or sent again"
+            ),
+            "{saved}"
+        );
     }
 
     #[test]
@@ -1540,7 +1634,7 @@ mod status_tests {
         }
         let log = Arc::new(InProcessLog::new(herd_state::fold));
         let state = TempDir::new().unwrap();
-        let joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
+        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
         let resume = crate::serve::requests::Request::Resume;
         let wait = Duration::from_secs(10);
 
@@ -1548,7 +1642,7 @@ mod status_tests {
 
         assert!(sent.is_err());
         assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
-        assert_eq!(refused_lines(&joined), Vec::<String>::new());
+        assert_eq!(refused_lines(&mut joined), Vec::<String>::new());
     }
 
     #[test]
@@ -1569,9 +1663,8 @@ mod status_tests {
         append(json!({"kind": "paused.set", "since": "2026-12-17T10:00:00Z", "reason": "lunch"}));
         let state = TempDir::new().unwrap();
         let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
-        joined.sync().unwrap();
 
-        let out = status(&joined, Options::default(), Format::Json).unwrap();
+        let out = status(&mut joined, Options::default(), Format::Json).unwrap();
 
         assert_eq!(out.code, 0, "{}", out.stderr);
         let json: Value = serde_json::from_str(&out.stdout).unwrap();

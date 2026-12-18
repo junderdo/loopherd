@@ -417,7 +417,9 @@ hosted authority's limits on herds, devices, history, sockets, write rate
 or event size. `quota_exceeded` refuses it until the cap changes, so the
 client doesn't send it again; its `message` names the cap for the human.
 `rate_limited` refuses it for now: the client sends it again under the same
-write ID once `retry_after_ms` has passed. Either may come as the HTTP
+write ID once `retry_after_ms` has passed, never sooner. A client that won't
+wait that long gives up on the write instead; `loopherd` gives up when
+`retry_after_ms` is over 30 s. Either may come as the HTTP
 answer to the upgrade of the socket a write was opened for, or as a frame
 naming the write's `write_id`, after which the socket stays open.
 `loopherd authority serve` keeps no caps and never sends either.
