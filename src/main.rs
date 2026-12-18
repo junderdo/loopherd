@@ -835,8 +835,8 @@ enum HerdAction {
 }
 
 /// A struct rather than inline fields: clap builds an inline variant's args in
-/// `Command`'s own augment_subcommands, whose debug frame nears Windows's 1 MB
-/// main-thread stack.
+/// `Command`'s own augment_subcommands, whose debug frame outgrew Windows's
+/// default 1 MB main-thread stack (build.rs raises it to 8 MB).
 #[derive(Args)]
 struct InstallAllowsArgs {
     /// Take out only the recorded rules still in the settings.
