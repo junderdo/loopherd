@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::super::client::RemoteLog;
+use super::super::client::{Certificate, RemoteLog};
 use super::super::trust::{Trust, token_sha256};
 use super::super::{Config, Running, start};
 use super::phone_url;
@@ -51,8 +51,12 @@ impl Reply {
 }
 
 fn http(served: &Served, method: &str, path: &str, token: Option<&str>, body: &str) -> Reply {
-    let remote =
-        RemoteLog::new(served.running.addrs()[0], served.running.fingerprint(), "").unwrap();
+    let remote = RemoteLog::new(
+        served.running.addrs()[0].into(),
+        Certificate::Pinned(served.running.fingerprint()),
+        "",
+    )
+    .unwrap();
     let mut stream = remote.tls_stream().unwrap();
     let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
     let request = format!(

@@ -128,6 +128,16 @@ later connection to the host refuses any other certificate. A later `join`
 doesn't use the kept one: it trusts no earlier fingerprint, so compare the
 fingerprints again on every `join`, re-pairing included.
 
+An authority whose certificate chains to a root this machine trusts, such
+as a cloud one, has no fingerprint to compare. `join` says so instead and
+keeps no pin; later connections accept any certificate for that host that
+chains to a trusted root, so the authority can renew it:
+
+```text
+https://<host>:<port>'s certificate chains to a root this machine trusts
+pairing code:
+```
+
 - **The device name** is how the host lists this machine. It defaults to
   the hostname; pass `--device <name>` to pick another (letters, digits,
   `-`, `_` and `.`, up to 64).

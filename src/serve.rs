@@ -11,6 +11,7 @@ pub mod requests;
 mod socket;
 #[cfg(test)]
 mod tests;
+mod tls;
 mod trust;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
