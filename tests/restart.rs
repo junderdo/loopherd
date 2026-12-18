@@ -327,3 +327,56 @@ fn a_lead_whose_claude_pid_places_it_as_the_shepherd_is_not_armed_as_the_shepher
     let saved = fs::read_to_string(state.path().join("loopherd/shepherd.json")).unwrap();
     assert!(!saved.contains(r#""state": "pending""#), "{saved}");
 }
+
+fn cancel_and_wait_out_the_shepherds_waiter(state: &Path) {
+    let prompt = r#"{"hook_event_name":"UserPromptSubmit","prompt":"stop"}"#;
+    let out = as_shepherd(state, &["prompt-hook"], prompt);
+    assert!(out.status.success(), "{out:?}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shepherd_waiter_holds_its_claim(state) {
+        assert!(Instant::now() < deadline, "the waiter never exited");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_second_restart_self_while_one_is_pending_names_it_and_changes_nothing() {
+    let state = tempfile::tempdir().unwrap();
+    write_shepherd(state.path());
+    let out = as_shepherd(state.path(), &["restart", "--self"], "");
+    assert!(out.status.success(), "{out:?}");
+    let record = state.path().join("loopherd/shepherd.json");
+    let armed = fs::read_to_string(&record).unwrap();
+
+    let again = as_shepherd(state.path(), &["restart", "--self"], "");
+
+    assert!(again.status.success(), "{again:?}");
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(said.starts_with("already armed at "), "{said}");
+    // Not even a failed relabel of the pane: nothing was armed.
+    assert_eq!(String::from_utf8_lossy(&again.stderr), "");
+    assert_eq!(fs::read_to_string(&record).unwrap(), armed);
+    assert!(shepherd_waiter_holds_its_claim(state.path()));
+    cancel_and_wait_out_the_shepherds_waiter(state.path());
+}
+
+#[test]
+fn two_concurrent_restart_selfs_arm_one_waiter_and_both_succeed() {
+    let state = tempfile::tempdir().unwrap();
+    write_shepherd(state.path());
+
+    let arm = || as_shepherd(state.path(), &["restart", "--self"], "");
+    let (first, second) = std::thread::scope(|s| {
+        let first = s.spawn(arm);
+        let second = s.spawn(arm);
+        (first.join().unwrap(), second.join().unwrap())
+    });
+
+    assert!(first.status.success(), "{first:?}");
+    assert!(second.status.success(), "{second:?}");
+    let mut said = [&first, &second].map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+    said.sort();
+    assert!(said[0].starts_with("Armed: "), "{said:?}");
+    assert!(said[1].starts_with("already armed at "), "{said:?}");
+    cancel_and_wait_out_the_shepherds_waiter(state.path());
+}
