@@ -646,6 +646,9 @@ mod tests {
             _ => None,
         };
 
+        // A rootless path is relative on Windows, where it takes the current drive.
+        let claude = std::path::absolute("/elsewhere/claude").unwrap();
+
         let found = human_credentials(home, &env, "");
 
         assert_eq!(
@@ -655,8 +658,8 @@ mod tests {
                 (PathBuf::from("/home/me/.xdg/git/credentials"), false),
                 (PathBuf::from("/home/me/.xdg/github-copilot"), true),
                 (PathBuf::from("/elsewhere/gh"), true),
-                (PathBuf::from("/elsewhere/claude/.claude.json"), false),
-                (PathBuf::from("/elsewhere/claude/backups"), true),
+                (claude.join(".claude.json"), false),
+                (claude.join("backups"), true),
                 (PathBuf::from("/elsewhere/docker/config.json"), false),
                 (PathBuf::from("/elsewhere/npmrc"), false),
                 (PathBuf::from("/elsewhere/lower-npmrc"), false),
