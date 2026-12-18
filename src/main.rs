@@ -1427,7 +1427,7 @@ fn joined_authority() -> Result<(joined::JoinedAuthority, serve::Joined)> {
     let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
     let pairing = serve::joined(&config)?;
     let log: std::sync::Arc<dyn herd_log::HerdLog> = std::sync::Arc::new(pairing.log.clone());
-    let mut authority = joined::JoinedAuthority::from_env(log, &pairing.pin)?;
+    let mut authority = joined::JoinedAuthority::from_env(log, &pairing.key)?;
     authority.sync()?;
     Ok((authority, pairing))
 }

@@ -18,10 +18,21 @@ write IDs. Clients act on the desktop through `request` events (below).
 
 ## Transport and addressing
 
-- TLS only, with the server's self-signed certificate. A client pins the
-  SHA-256 fingerprint of the leaf certificate's DER bytes when it pairs, and
-  refuses any other certificate. There is no plain-text or unauthenticated
-  mode.
+- TLS only. There is no plain-text or unauthenticated mode. A client
+  trusts an authority's certificate one of two ways, settled when it pairs
+  (D329):
+  - **Public.** The certificate chains to a root the client's machine
+    trusts and names the URL's host. The client keeps no pin and accepts
+    any certificate that does, so the authority can renew it. A cloud
+    authority is reached this way. The roots are the system's, or those in
+    `SSL_CERT_FILE` and `SSL_CERT_DIR` when either is set.
+  - **Pinned.** Any other certificate, such as `serve`'s self-signed one.
+    The client pins the SHA-256 fingerprint of the leaf certificate's DER
+    bytes and refuses any other certificate, even one that chains to a
+    trusted root.
+- The client checks a public certificate against the URL's host, sends a
+  host name (not an IP address) as the TLS server name, and sends the URL's
+  `<host>:<port>` as `Host`. An IPv6 host is bracketed: `https://[::1]:7443`.
 - A server listens only on the interfaces given in its config or flags.
 - Every path starts with `/v1`. A breaking change takes a new prefix.
 - A herd is addressed by its name, the same name as its herd file
@@ -56,12 +67,14 @@ write IDs. Clients act on the desktop through `request` events (below).
   `authority/devices.json`.
 - A device name is 1 to 64 ASCII letters, digits, `-`, `_` or `.`,
   starting with a letter or digit.
-- `loopherd authority join https://<host>:<port>` connects, prints the
-  certificate's fingerprint for the human to compare with `pair`'s, then
-  asks for the code and sends it on a new connection pinned to that
-  certificate. It keeps the token, the pin and the device name in the config
-  dir's `authority/client.json`, owner-only, and sets `authority = "<url>"`
-  in `config.toml` (D312).
+- `loopherd authority join https://<host>:<port>` connects. A public
+  certificate it names as one that chains to a trusted root; for any other
+  it prints the fingerprint for the human to compare with `pair`'s. It then
+  asks for the code and sends it on a new connection checked the same way:
+  against the roots, or pinned to that certificate. It keeps the token, the
+  device name and, for a pinned certificate, the pin in the config dir's
+  `authority/client.json`, owner-only, and sets `authority = "<url>"` in
+  `config.toml` (D312).
 - Every other request carries `Authorization: Bearer <token>`. That includes
   the WebSocket upgrade, so tokens never appear in URLs.
 - Revoking a device (`loopherd authority revoke <device>`) invalidates its
@@ -429,8 +442,8 @@ Clients act on `code` and these fields, never on `message`.
 | `forbidden` | | frame, socket stays open | A `request` whose verb the device's person's role doesn't allow |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |
 
-A failed certificate pin is the client's own refusal: it drops the
-connection before sending its token.
+A failed certificate check, against the pin or the roots, is the client's
+own refusal: it drops the connection before sending its token.
 
 ## Conformance
 
@@ -451,6 +464,20 @@ writers.
 The compaction checks call `HerdLog::compact`, which the socket doesn't
 carry. A placement reached through the client runs them by compacting the
 served log directly, in the test that serves it.
+
+An authority whose certificate chains to a trusted root, and whose herds
+fold as the suite's fold does, runs every other check through the client
+(D329):
+
+```bash
+LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<device token> \
+  cargo test --test cloud_conformance
+```
+
+The test is skipped unless both are set, and fails if only one is. The
+suite's fold collects every body in order. Each check gives its herd names a random suffix, so
+checks and runs share one authority without meeting. `serve`'s tests run
+the same checks the same way against one in-process `serve`.
 
 The suite doesn't check an open follow overtaken by compaction: whether a
 follow still owes the compacted events depends on when the authority sends

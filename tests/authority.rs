@@ -32,6 +32,11 @@ impl Machine {
         self.0.path().join("bin")
     }
 
+    /// The only roots the machine trusts: none until a test writes some.
+    fn roots(&self) -> PathBuf {
+        self.0.path().join("roots.pem")
+    }
+
     fn loopherd(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_loopherd"));
         command
@@ -40,6 +45,8 @@ impl Machine {
             .env("XDG_STATE_HOME", self.0.path().join("state"))
             .env("PATH", fakes::path_with([self.bin()]))
             .env("HERDR_SOCKET_PATH", self.0.path().join("no-herdr.sock"))
+            .env("SSL_CERT_FILE", self.roots())
+            .env_remove("SSL_CERT_DIR")
             .env_remove("HERDR_BIN_PATH")
             .env_remove("HERDR_PANE_ID")
             .env("USER", "dana")
@@ -88,8 +95,12 @@ impl Drop for Served {
 }
 
 fn serve(desktop: &Machine) -> (Served, String) {
+    serve_on(desktop, "127.0.0.1:0")
+}
+
+fn serve_on(desktop: &Machine, listen: &str) -> (Served, String) {
     let mut child = desktop
-        .command(&["serve", "--listen", "127.0.0.1:0"])
+        .command(&["serve", "--listen", listen])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -489,4 +500,111 @@ fn a_joined_laptops_pause_and_resume_run_on_the_desktop_through_serve() {
     let (out, err, code) = laptop.run_loopherd(&["feed", "gamma"], "");
     assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
     assert!(err.contains(&format!("{url} has no herd gamma")), "{err}");
+}
+
+/// A certificate authority that a test's machines can trust, standing in for the public roots.
+struct TestRoot(rcgen::CertifiedIssuer<'static, rcgen::KeyPair>);
+
+impl TestRoot {
+    fn new() -> Self {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        TestRoot(rcgen::CertifiedIssuer::self_signed(params, key).unwrap())
+    }
+
+    fn trusted_by(&self, machine: &Machine) {
+        std::fs::write(machine.roots(), self.0.pem()).unwrap();
+    }
+
+    /// Gives `desktop`'s `serve` a fresh certificate for 127.0.0.1 signed by this root.
+    fn certify(&self, desktop: &Machine) {
+        let names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+        let params = rcgen::CertificateParams::new(names).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.0).unwrap();
+        let authority = desktop.config().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(authority.join("cert.pem"), cert.pem()).unwrap();
+        std::fs::write(authority.join("key.pem"), key.serialize_pem()).unwrap();
+    }
+}
+
+fn paired_with(desktop: &Machine, laptop: &Machine, url: &str) -> String {
+    let (said, err, code) = desktop.run(&["pair"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let (said, err, code) = laptop.run(
+        &["join", url, "--device", "laptop"],
+        &format!("{}\n", code_in(&said)),
+    );
+    assert_eq!(code, Some(0), "{said}{err}");
+    said
+}
+
+fn listen_address(url: &str) -> &str {
+    url.strip_prefix("https://").unwrap()
+}
+
+#[test]
+fn an_authority_whose_certificate_chains_to_a_trusted_root_is_joined_without_a_pin() {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    root.trusted_by(&laptop);
+    root.certify(&desktop);
+    let (served, url) = serve(&desktop);
+
+    let said = paired_with(&desktop, &laptop, &url);
+    assert!(
+        said.contains("chains to a root this machine trusts"),
+        "{said}"
+    );
+    assert!(!said.contains("sha256"), "{said}");
+    let client = read_json(&laptop.config().join("authority/client.json"));
+    assert_eq!(client.get("pin"), None, "{client}");
+
+    drop(served);
+    root.certify(&desktop);
+    let (served, _) = serve_on(&desktop, listen_address(&url));
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_eq!(
+        code,
+        Some(0),
+        "a renewed certificate from the same root: {out}{err}"
+    );
+
+    drop(served);
+    let authority = desktop.config().join("authority");
+    std::fs::remove_file(authority.join("cert.pem")).unwrap();
+    std::fs::remove_file(authority.join("key.pem")).unwrap();
+    let (_served, _) = serve_on(&desktop, listen_address(&url));
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_ne!(code, Some(0), "a self-signed certificate: {out}{err}");
+    assert!(err.contains("invalid peer certificate"), "{err}");
+}
+
+#[test]
+fn a_self_signed_authority_is_pinned_and_refused_once_it_shows_another_certificate_even_a_trusted_one()
+ {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    root.trusted_by(&laptop);
+    let (served, url) = serve(&desktop);
+
+    let said = paired_with(&desktop, &laptop, &url);
+    assert!(
+        said.contains("certificate doesn't chain to a root this machine trusts"),
+        "{said}"
+    );
+    assert!(said.contains("shows certificate sha256 "), "{said}");
+    let client = read_json(&laptop.config().join("authority/client.json"));
+    assert_eq!(client["pin"].as_str().map(str::len), Some(64), "{client}");
+
+    drop(served);
+    root.certify(&desktop);
+    let (_served, _) = serve_on(&desktop, listen_address(&url));
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_ne!(code, Some(0), "{out}{err}");
+    assert!(err.contains("isn't the paired one"), "{err}");
 }

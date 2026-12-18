@@ -7,10 +7,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::ServerConfig;
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use sha2::{Digest, Sha256};
 
+use super::tls::{fingerprint_of, provider};
 use crate::platform::{self, Create};
 
 const CERT: &str = "cert.pem";
@@ -20,16 +19,6 @@ pub struct Identity {
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
     pub fingerprint: [u8; 32],
-}
-
-/// The ring provider as the default, but without rustls' post-quantum hybrid groups, which this pin doesn't need.
-#[allow(deprecated)]
-pub fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
-pub fn fingerprint_of(der: &[u8]) -> [u8; 32] {
-    Sha256::digest(der).into()
 }
 
 pub fn hex(bytes: &[u8]) -> String {
