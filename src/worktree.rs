@@ -1816,7 +1816,8 @@ impl Drop for Lock {
 
 /// How git reads the filesystem `git_dir` is on, as `git init` probes it
 /// there. A clone's own answer is its member's to change, and the main
-/// checkout's is for the main checkout's filesystem.
+/// checkout's is for the main checkout's filesystem. A key init leaves out
+/// gets git's default, so no global or system config stands in for the probe.
 fn filesystem_settings(git_dir: &Path) -> Result<Vec<(String, String)>> {
     if !git_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         bail!("{} isn't a directory", git_dir.display());
@@ -1835,10 +1836,26 @@ fn filesystem_settings(git_dir: &Path) -> Result<Vec<(String, String)>> {
             r"^core\.(filemode|symlinks|ignorecase|precomposeunicode)$",
         ],
     )?;
-    Ok(probed
+    let probed: Vec<(&str, &str)> = probed
         .lines()
         .filter_map(|line| line.split_once(' '))
-        .map(|(key, value)| (key["core.".len()..].to_string(), value.to_string()))
+        .map(|(key, value)| (&key["core.".len()..], value))
+        .collect();
+    let defaults = [
+        ("filemode", "true"),
+        ("symlinks", "true"),
+        ("ignorecase", "false"),
+        ("precomposeunicode", "false"),
+    ];
+    Ok(defaults
+        .into_iter()
+        .map(|(key, default)| {
+            let value = probed
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map_or(default, |(_, v)| v);
+            (key.to_string(), value.to_string())
+        })
         .collect())
 }
 
@@ -6728,6 +6745,43 @@ mod tests {
                 Err(e) => eprintln!("default branch failed: {e:#}"),
             }
         }
+    }
+
+    const CHILD_CLONE: &str = "LOOPHERD_TEST_CHILD_CLONE";
+
+    /// Runs only as the child of [`in_child`], which sets its repo and clone.
+    #[test]
+    fn removes_a_clone_if_merged() {
+        if let (Some(repo), Some(clone)) =
+            (std::env::var_os(CHILD_REPO), std::env::var_os(CHILD_CLONE))
+        {
+            let removal = remove_if_merged(Path::new(&repo), Path::new(&clone));
+            eprintln!("removal: {removal:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clone_whose_case_twin_a_global_ignorecase_would_hide_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        land_tracked_file(root.path(), &repo, "README");
+        let wt = ensure_detached_clone(&repo, "groom-h").unwrap();
+        std::fs::write(wt.join("readme"), "mine").unwrap();
+        let global = root.path().join("gitconfig");
+        std::fs::write(&global, "[core]\n\tignorecase = true\n").unwrap();
+
+        let stderr = in_child(
+            "removes_a_clone_if_merged",
+            &repo,
+            &[
+                (CHILD_CLONE, path_str(&wt)),
+                ("GIT_CONFIG_GLOBAL", path_str(&global)),
+            ],
+        );
+
+        assert!(stderr.contains("removal: Ok(Kept("), "{stderr}");
+        assert!(wt.join("readme").exists());
     }
 
     fn fetch_in_child(repo: &Path, env: &[(&str, &str)]) -> String {
