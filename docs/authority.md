@@ -344,7 +344,7 @@ aren't on the page yet.
 
 A host can publish its herds to an authority it doesn't run, such as a
 cloud one, instead of serving them itself
-([D279](decisions/D279.md), [D331](decisions/D331.md)). The herds, their
+([D279](decisions/D279.md), [D334](decisions/D334.md)). The herds, their
 members and every command stay on the host; the authority only stores.
 
 On the host, pair with `--host`. It pairs even while herds are live, and

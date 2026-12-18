@@ -134,10 +134,10 @@ beside the devices:
   person's role before it is appended; one the role doesn't allow is
   refused with `forbidden` and never reaches the log, so nothing runs it.
   An operator's `request.done` is refused the same way: only an owner's
-  device answers a request (D331).
+  device answers a request (D334).
 - **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
   `{"person": <person id>, "device": <device name>}` from the sending
-  token, replacing any `actor` the body carried (D278, D325, D331). The events
+  token, replacing any `actor` the body carried (D278, D325, D334). The events
   `serve` writes from the desktop's files carry `"actor": "host"`, since a
   file change can't say who made it.
 
@@ -220,7 +220,7 @@ and only those with something to hold.
   is never used twice. A restart diffs against the log's snapshot, so it
   adopts nothing twice, appends nothing when nothing changed, and brings any
   change made while `serve` was down.
-- **A host on a remote authority** (D331): `loopherd host` does the same as
+- **A host on a remote authority** (D334): `loopherd host` does the same as
   a client, under `<device>-adopt-<n>` and `<device>-sync-<n>`, with the
   device name it paired as.
 - **Whose herds.** A writer publishes the herds defined on its machine, and
@@ -288,7 +288,7 @@ line per line. Its write ID is `authority:done-<seq>`, or
   written on the desktop and runs as its owner person.
 - **Only the host answers.** A `request.done` counts with an `authority:`
   write ID, or with the `actor.device` its authority stamped on it (above),
-  so a client can't answer a request by writing the body alone (D331).
+  so a client can't answer a request by writing the body alone (D334).
 - **A host on a remote authority** runs the requests of its herds as
   `serve` does, keeping its place per herd (a cursor below every
   unanswered request, and the answers not yet sent), so a restart neither
