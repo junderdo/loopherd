@@ -12,7 +12,13 @@ pub struct Reference {
     raw: &'static str,
 }
 
-pub const ALL: [Reference; 16] = [
+pub const ALL: [Reference; 17] = [
+    Reference {
+        topic: "getting-started",
+        summary: "new here: install, `loopherd start` and its steps, the four terms",
+        source: "docs/getting-started.md",
+        raw: include_str!("../docs/getting-started.md"),
+    },
     Reference {
         topic: "tour",
         summary: "every command and its flags",
