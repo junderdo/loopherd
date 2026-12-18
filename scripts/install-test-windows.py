@@ -4,13 +4,15 @@ Usage: install-test-windows.py <piped|pty> <install.ps1 url> <log> <exit code fi
 
 piped starts Windows PowerShell on a console of its own that no window shows,
 with stdin from NUL, so nobody answers; pty starts it on a pseudoconsole (pywinpty's ConPTY) and presses Enter
-every second, so each question takes its default.
+every second, so each question takes its default. Either way the output is
+printed once install.ps1 ends: echoing ConPTY's repaints live slows the reader.
 """
 
 import subprocess
 import sys
 import threading
 import time
+import traceback
 
 LIMIT = 15 * 60
 
@@ -39,22 +41,23 @@ def piped(url, log):
 def pty(url, log):
     from winpty import PtyProcess
 
-    # Wide, so the console wraps none of the lines the checks look for.
-    child = PtyProcess.spawn(powershell(url), dimensions=(500, 400))
+    # Wide, so the console wraps none of the lines the checks look for, but short: the
+    # splash repaints every cell each frame, and a tall screen leaves the reader far behind.
+    child = PtyProcess.spawn(powershell(url), dimensions=(50, 400))
+    failed = []
     with open(log, "w", encoding="utf-8") as out:
 
         def copy_out():
-            while True:
-                try:
-                    said = child.read(4096)
-                except EOFError:
-                    return
-                if not said:
-                    time.sleep(0.05)
-                    continue
-                out.write(said)
-                sys.stdout.write(said)
-                sys.stdout.flush()
+            try:
+                while True:
+                    try:
+                        said = child.read(65536)
+                    except EOFError:
+                        return
+                    # pywinpty sends this filler on an empty read, and it can land mid-line.
+                    out.write(said.replace("0011Ignore", ""))
+            except Exception:
+                failed.append(traceback.format_exc())
 
         reader = threading.Thread(target=copy_out, daemon=True)
         reader.start()
@@ -69,7 +72,14 @@ def pty(url, log):
             except Exception:
                 break
             time.sleep(1)
-        reader.join(timeout=10)
+        # The output can trail the exit by a long way, so read it to the end before closing the log.
+        reader.join(timeout=max(LIMIT - (time.monotonic() - start), 60))
+        if reader.is_alive():
+            print("install-test: the pty's output never ended", file=sys.stderr)
+            return 124
+    if failed:
+        print(f"install-test: reading the pty failed:\n{failed[0]}", file=sys.stderr)
+        return 125
     child.wait()
     return child.exitstatus
 
@@ -79,9 +89,8 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     mode, url, log, code_file = sys.argv[1:]
     code = piped(url, log) if mode == "piped" else pty(url, log)
-    if mode == "piped":
-        with open(log, encoding="utf-8", errors="replace") as said:
-            sys.stdout.write(said.read())
+    with open(log, encoding="utf-8", errors="replace") as said:
+        sys.stdout.write(said.read())
     with open(code_file, "w") as out:
         out.write(f"{code}\n")
 
