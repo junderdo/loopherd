@@ -15,7 +15,12 @@ const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 /// Windows command line, Git Bash would read a quote in it as its own.
 fn stamp(dist: &Path, tag: &str) -> Output {
     fakes::bash()
-        .args(["-c", r#"exec "$BASH" "$1" "$2" "$STAMP_TAG""#, "bash", STAMP])
+        .args([
+            "-c",
+            r#"exec "$BASH" "$1" "$2" "$STAMP_TAG""#,
+            "bash",
+            STAMP,
+        ])
         .arg(dist)
         .env("STAMP_TAG", tag)
         .output()
