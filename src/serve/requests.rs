@@ -279,16 +279,30 @@ fn answers(event: &Event, seq: u64) -> bool {
         && event.write_id.starts_with("authority:")
 }
 
-const WRITE_TRIES: u32 = 3;
+/// Retries of a write that may not have landed, and of one refused as `rate_limited`.
+const UNSURE_RETRIES: u32 = 2;
+const RATE_LIMITED_RETRIES: u32 = 4;
+/// Bounds on an authority's `retry_after_ms`, so a missing one doesn't retry at once and a huge one doesn't hang the command.
+const RATE_LIMITED_MIN_WAIT: Duration = Duration::from_millis(100);
+const RATE_LIMITED_MAX_WAIT: Duration = Duration::from_secs(30);
 
+/// Sends the write again under `write_id` while it may not have landed, and
+/// after each `rate_limited` once its `retry_after_ms` has passed.
 fn append_retrying(log: &dyn HerdLog, herd: &str, write_id: &str, body: Value) -> Result<u64> {
-    let mut tries = 0;
+    let (mut unsure, mut rate_limited) = (0, 0);
     loop {
-        tries += 1;
         match log.append(herd, write_id, body.clone()) {
             Ok(Appended::New(seq) | Appended::Duplicate(seq)) => return Ok(seq),
-            Err(e) if tries < WRITE_TRIES && may_not_have_landed(&e) => {
-                std::thread::sleep(Duration::from_millis(200) * tries);
+            Err(LogError::RateLimited { retry_after_ms, .. })
+                if rate_limited < RATE_LIMITED_RETRIES =>
+            {
+                rate_limited += 1;
+                let wait = Duration::from_millis(retry_after_ms);
+                std::thread::sleep(wait.clamp(RATE_LIMITED_MIN_WAIT, RATE_LIMITED_MAX_WAIT));
+            }
+            Err(e) if unsure < UNSURE_RETRIES && may_not_have_landed(&e) => {
+                unsure += 1;
+                std::thread::sleep(Duration::from_millis(200) * unsure);
             }
             Err(e) => return Err(anyhow!(e).context(format!("send the request to herd {herd}"))),
         }
@@ -1005,6 +1019,99 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("request 1"), "{error}");
+    }
+
+    #[test]
+    fn a_rate_limited_request_is_sent_again_under_its_write_id_after_retry_after_ms() {
+        let too_fast = || LogError::RateLimited {
+            write_id: "laptop-1".into(),
+            retry_after_ms: 100,
+        };
+        let log = crate::test_fakes::RefusingLog::new([too_fast(), too_fast()]);
+        let wait = std::time::Duration::from_secs(10);
+
+        let done = send(
+            &log,
+            &crate::test_fakes::answered,
+            "alpha",
+            "laptop-1",
+            &Request::Resume,
+            wait,
+        )
+        .unwrap();
+
+        assert_eq!(done.code, 0);
+        assert_eq!(log.tried_ids(), ["laptop-1", "laptop-1", "laptop-1"]);
+        let tries = log.tries.lock().unwrap();
+        for pair in tries.windows(2) {
+            let waited = pair[1].1 - pair[0].1;
+            assert!(
+                waited >= std::time::Duration::from_millis(100),
+                "{waited:?}"
+            );
+        }
+        assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_request_still_rate_limited_after_four_retries_fails_naming_its_write_id() {
+        let too_fast = || LogError::RateLimited {
+            write_id: "laptop-1".into(),
+            retry_after_ms: 0,
+        };
+        let log = crate::test_fakes::RefusingLog::new(std::iter::repeat_with(too_fast).take(5));
+        let wait = std::time::Duration::from_secs(10);
+
+        let error = send(
+            &log,
+            &crate::test_fakes::answered,
+            "alpha",
+            "laptop-1",
+            &Request::Resume,
+            wait,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            format!("{error:#}"),
+            "send the request to herd alpha: the authority refused write \"laptop-1\" \
+             with rate_limited; retry after 0 ms"
+        );
+        assert_eq!(log.tried_ids(), ["laptop-1"; 5]);
+        let tries = log.tries.lock().unwrap();
+        for pair in tries.windows(2) {
+            let waited = pair[1].1 - pair[0].1;
+            assert!(
+                waited >= std::time::Duration::from_millis(100),
+                "{waited:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_over_a_quota_fails_at_once_naming_its_write_id_and_is_not_sent_again() {
+        let log = crate::test_fakes::RefusingLog::new([LogError::QuotaExceeded {
+            write_id: "laptop-1".into(),
+            message: "20 herds per account".into(),
+        }]);
+        let wait = std::time::Duration::from_secs(10);
+
+        let error = send(
+            &log,
+            &crate::test_fakes::answered,
+            "alpha",
+            "laptop-1",
+            &Request::Resume,
+            wait,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            format!("{error:#}"),
+            "send the request to herd alpha: the authority refused write \"laptop-1\" \
+             with quota_exceeded: 20 herds per account"
+        );
+        assert_eq!(log.tried_ids(), ["laptop-1"]);
     }
 
     #[test]

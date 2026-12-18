@@ -1444,6 +1444,7 @@ fn run_joined_tell(name: &str, text: String) -> Result<i32> {
         .and_then(|record| record.herd.clone())
         .ok_or_else(|| anyhow!("{} has no herd member named {name}", pairing.url))?;
     send_requests(
+        &authority,
         &pairing,
         &[herd],
         &Request::Tell {
@@ -1463,11 +1464,16 @@ fn run_joined_request(herd: Option<&String>, request: &Request) -> Result<i32> {
         Some(herd) => vec![herd.clone()],
         None => authority.herds().names()?,
     };
-    send_requests(&pairing, &herds, request)
+    send_requests(&authority, &pairing, &herds, request)
 }
 
 /// Has the host run `request` once in each of `herds`, printing each answer; exits with the worst code.
-fn send_requests(pairing: &serve::Joined, herds: &[String], request: &Request) -> Result<i32> {
+fn send_requests(
+    authority: &joined::JoinedAuthority,
+    pairing: &serve::Joined,
+    herds: &[String],
+    request: &Request,
+) -> Result<i32> {
     let mut ids = serve::requests::WriteIds::new(&pairing.device);
     let remote = pairing.log.clone();
     let follow = move |herd: &str, cursor: u64| {
@@ -1476,7 +1482,7 @@ fn send_requests(pairing: &serve::Joined, herds: &[String], request: &Request) -
     let mut worst = 0;
     for herd in herds {
         let id = ids.next_id();
-        let done = serve::requests::send(&pairing.log, &follow, herd, &id, request, REQUEST_WAIT)?;
+        let done = authority.send(&follow, herd, &id, request, REQUEST_WAIT)?;
         for line in done.message.lines() {
             match done.code {
                 0 => println!("{line}"),

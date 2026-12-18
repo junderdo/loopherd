@@ -29,6 +29,7 @@ use crate::ledger::{AgentRecord, Ledger, RemovedHerd};
 use crate::pause::{Pause, Reading};
 use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Marks, Pending, Read};
 use crate::report::{SinceHandoff, Skipped};
+use crate::serve::requests::{self, Done, Request};
 use crate::shepherd_resume::FileShepherd;
 use crate::status::{Format, Output};
 use crate::watch::WatchLocks;
@@ -71,6 +72,18 @@ pub struct Place {
     pub mailboxes: PathBuf,
     /// This machine's watch cursor per herd: the last `seq` it woke on or passed.
     pub watched: PathBuf,
+    /// The last write the authority refused with `quota_exceeded` or `rate_limited`.
+    refused: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Refused {
+    herd: String,
+    at: String,
+    write_id: String,
+    code: String,
+    /// What the authority said of the cap, or that the retries ran out.
+    detail: String,
 }
 
 impl Place {
@@ -81,7 +94,36 @@ impl Place {
             cursors: authority.join("cursors").join(prefix),
             mailboxes: authority.join("mailboxes").join(prefix),
             watched: authority.join("watched").join(prefix),
+            refused: authority.join("refused").join(prefix),
         }
+    }
+
+    fn save_refused(&self, herd: &str, write_id: &str, refusal: &LogError) -> Result<()> {
+        let detail = match refusal {
+            LogError::QuotaExceeded { message, .. } => format!(": {message}"),
+            _ => ", retries used up".to_string(),
+        };
+        let refused = Refused {
+            herd: herd.to_string(),
+            at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
+            write_id: write_id.to_string(),
+            code: refusal.code().to_string(),
+            detail,
+        };
+        write_replacing(&self.refused, &serde_json::to_string(&refused)?)
+    }
+
+    fn clear_refused(&self) -> Result<()> {
+        match fs::remove_file(&self.refused) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", self.refused.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn load_refused(&self) -> Option<Refused> {
+        serde_json::from_str(&fs::read_to_string(&self.refused).ok()?).ok()
     }
 
     fn cursor(&self, herd: &str) -> PathBuf {
@@ -169,6 +211,42 @@ impl JoinedAuthority {
 
     pub fn place(&self) -> &Place {
         &self.place
+    }
+
+    /// Has the host run `request` in `herd`, as [`requests::send`] does. A
+    /// write the authority refuses over a cap is kept for `status` until a
+    /// later request is answered; it isn't kept to send again.
+    pub fn send(
+        &self,
+        follow: &dyn Fn(&str, u64) -> Box<dyn Follow>,
+        herd: &str,
+        write_id: &str,
+        request: &Request,
+        wait: Duration,
+    ) -> Result<Done> {
+        let sent = requests::send(&*self.log, follow, herd, write_id, request, wait);
+        let refusal = sent
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<LogError>());
+        match refusal {
+            Some(
+                refusal @ (LogError::QuotaExceeded {
+                    write_id: refused, ..
+                }
+                | LogError::RateLimited {
+                    write_id: refused, ..
+                }),
+            ) if refused == write_id => {
+                if let Err(e) = self.place.save_refused(herd, write_id, refusal) {
+                    return sent.with_context(|| format!("keep the refusal for status: {e:#}"));
+                }
+            }
+            // A stale line in `status` beats failing a request the host already ran.
+            _ if sent.is_ok() => drop(self.place.clear_refused()),
+            _ => {}
+        }
+        sent
     }
 
     /// Catches every herd on the authority up from its stored cursor, saves
@@ -841,7 +919,7 @@ pub fn status(authority: &JoinedAuthority, options: Options, format: Format) -> 
         mailboxes: authority.mailboxes(),
         now: SystemTime::now(),
     };
-    crate::status::status(
+    let mut out = crate::status::status(
         &PaneStates::of(authority),
         authority.ledger(),
         &pauses,
@@ -850,7 +928,21 @@ pub fn status(authority: &JoinedAuthority, options: Options, format: Format) -> 
         format,
         Some(&subagents),
         &WatchLocks::in_dir(&authority.place.mailboxes),
-    )
+    )?;
+    if let Some(refused) = authority.place.load_refused() {
+        let Refused {
+            herd,
+            at,
+            write_id,
+            code,
+            detail,
+        } = refused;
+        out.stderr.push_str(&format!(
+            "herd {herd}, {at}: the authority refused write {write_id:?} with {code}{detail}; \
+             it isn't kept or sent again\n"
+        ));
+    }
+    Ok(out)
 }
 
 /// Opens a follow of a herd's log after a cursor.
@@ -1385,6 +1477,78 @@ mod status_tests {
             "prompt_sent": true, "created": "2026-12-17T00:00:00Z", "retired": false,
             "herd": "alpha",
         })
+    }
+
+    fn refused_lines(joined: &JoinedAuthority) -> Vec<String> {
+        let out = status(joined, Options::default(), Format::Text { color: false }).unwrap();
+        out.stderr
+            .lines()
+            .filter(|line| line.contains("refused"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn status_shows_the_last_write_the_authority_refused_until_a_later_one_is_answered() {
+        let log = Arc::new(crate::test_fakes::RefusingLog::new([
+            LogError::QuotaExceeded {
+                write_id: "laptop-1".into(),
+                message: "20 herds per account".into(),
+            },
+        ]));
+        let state = TempDir::new().unwrap();
+        let joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
+        let follow = crate::test_fakes::answered;
+        let wait = Duration::from_secs(10);
+        let resume = crate::serve::requests::Request::Resume;
+
+        let refused = joined.send(&follow, "alpha", "laptop-1", &resume, wait);
+        let shown = refused_lines(&joined);
+        let answered = joined.send(&follow, "alpha", "laptop-2", &resume, wait);
+
+        assert!(refused.is_err());
+        let [line] = &shown[..] else {
+            panic!("{shown:?}")
+        };
+        let at = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+        let (day, _) = at.split_once('T').unwrap();
+        assert!(line.starts_with(&format!("herd alpha, {day}T")), "{line}");
+        assert!(
+            line.ends_with(
+                "Z: the authority refused write \"laptop-1\" with quota_exceeded: \
+                 20 herds per account; it isn't kept or sent again"
+            ),
+            "{line}"
+        );
+        assert_eq!(answered.unwrap().code, 0);
+        assert_eq!(refused_lines(&joined), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_refusal_of_the_follow_after_the_write_landed_is_not_shown_as_a_refused_write() {
+        fn refused_follow(_: &str, _: u64) -> Box<dyn Follow> {
+            struct Refused;
+            impl Follow for Refused {
+                fn next(&mut self) -> Result<Followed, LogError> {
+                    Err(LogError::QuotaExceeded {
+                        write_id: String::new(),
+                        message: "32 sockets per herd".into(),
+                    })
+                }
+            }
+            Box::new(Refused)
+        }
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let state = TempDir::new().unwrap();
+        let joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
+        let resume = crate::serve::requests::Request::Resume;
+        let wait = Duration::from_secs(10);
+
+        let sent = joined.send(&refused_follow, "alpha", "laptop-1", &resume, wait);
+
+        assert!(sent.is_err());
+        assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
+        assert_eq!(refused_lines(&joined), Vec::<String>::new());
     }
 
     #[test]
