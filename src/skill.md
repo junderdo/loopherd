@@ -40,6 +40,8 @@ loopherd's user docs sit beside this file in `references/`; read one when
 its topic comes up. Without the files (this guide read from `loopherd
 --skill`), `loopherd docs <topic>` prints the same text.
 
+- New to loopherd: install, `loopherd start` and the four terms:
+  `references/getting-started.md`.
 - Every command and its flags: `references/tour.md`.
 - Setting up a project and a first herd with `loopherd init`:
   `references/setup.md`.

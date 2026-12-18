@@ -144,7 +144,11 @@ plugin and its key bindings, and the rest are in
 
 ## A first herd
 
-With herdr running, in a repo's main checkout:
+New here? Run `loopherd start`: each run offers the next setup step.
+[docs/getting-started.md](docs/getting-started.md) (also `loopherd docs
+getting-started`) says what each step does and defines the terms.
+
+By hand, with herdr running, in a repo's main checkout:
 
 ```bash
 cd ~/code/my-app && claude        # accept the trust dialog once, then exit
