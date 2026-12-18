@@ -777,7 +777,7 @@ esac
 fn install_ps1_says_to_restart_herdr_s_server_once_the_plugin_is_installed() {
     let profile = tempfile::tempdir().unwrap();
     let releases = profile.path().join("releases");
-    release(&releases, "v0.0.7", true);
+    release(&releases, "v0.0.7", Some("powershell.exe"));
     let key = PathKey::new();
     let path = path_with_herdr_listing(
         &profile.path().join("stub"),
@@ -808,7 +808,7 @@ fn install_ps1_says_to_restart_herdr_s_server_once_the_plugin_is_installed() {
 fn install_ps1_says_nothing_of_herdr_s_server_when_the_plugin_was_skipped() {
     let profile = tempfile::tempdir().unwrap();
     let releases = profile.path().join("releases");
-    release(&releases, "v0.0.7", true);
+    release(&releases, "v0.0.7", Some("powershell.exe"));
     let key = PathKey::new();
     let path = path_with_herdr_listing(&profile.path().join("stub"), "[]");
 
