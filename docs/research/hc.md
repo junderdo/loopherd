@@ -38,9 +38,12 @@ What was examined, and how:
 
 ## Answer
 
-**Feasible only with named loss of features, and only if one thing the
-sources do not settle turns out to be yes: that Claude Code reports its status
-to hc.** hc has terminals with names, labels, status, `keep`, `send`, `wait`
+**Feasible only with named loss of features.** Claude Code emits the status
+hc reads: 2.1.295 (2026-10-08) "Added Program Status Protocol (OSC 7501)
+support", and 2.1.326 (2026-11-16) fixed it reporting "waiting on you while the
+folder trust prompt is open" (Claude Code changelog, https://code.claude.com/docs/en/changelog, fetched 2026-12-18). What stays open is
+whether it does so inside hc's terminal and on the human's Windows install
+(open question 1). hc has terminals with names, labels, status, `keep`, `send`, `wait`
 and a global `events.subscribe`, which covers the core of `agents`, `agent`,
 `prompt`, `submit`, `wait`, `visible_text`, `recent_text` and the close calls.
 It has no workspaces, tabs, panes, splits, focus or plugins. herdr-app has
@@ -130,9 +133,11 @@ for hc, with one correction: terminals do have **names** (below), so
 **Transport.** JSON-RPC 2.0, one message per line; `hello {framed:true}`
 switches to framed mode, needed for `terminal.attach` and the `put_*` calls
 (`hc schema`, `info` and method `hello`). On Unix a Unix socket, on Windows a
-named pipe, `HC_SOCKET` and `HC_SESSION` override them (`hc --skill`, "Status,
-recovery, and cleanup", the line naming "HOME, XDG, HC_SESSION, HC_SOCKET";
-`docs/security.md`, HEAD). `server.status` returns core identity, version,
+named pipe. That `HC_SOCKET` and `HC_SESSION` override them comes from
+herdr-core `docs/security.md` (HEAD); the 0.1.23 manual only names them as
+"Session paths (HOME, XDG, HC_SESSION, HC_SOCKET)" that stay with a restarted
+core, and says tests "need their own `HC_SESSION`" (`hc --skill`, "Status,
+recovery, and cleanup"). `server.status` returns core identity, version,
 pid, uptime, holders and counts; it does **not** return a socket path
 (`hc schema`, `StatusResult`).
 
@@ -324,7 +329,7 @@ with no window open. Line refs: trait declaration, then the CLI impl.
 | 17 | `close_pane` (201 / 973) | `terminal.kill` (+ `rm`), or `herdr-app do pane.close` | approximate | In the app "closing a pane … ends its terminal" (`defaults/AGENTS.md`). |
 | 18 | `move_pane` (204 / 977) | `herdr-app do terminal.park` then `terminal.keep {terminal, place}` | approximate | `park` "Take[s] a terminal's pane away and disable[s] core keep"; `keep` gives it a pane again and re-enables keep (app `docs/commands.md`). The process is untouched, but the pane id may not survive and it is two window calls with a window needed. Only `dock` uses it (`src/view_pane/restore.rs:701`). |
 | 19 | `swap_into` (207 / 1012) | `herdr-app do pane.swap {pane, target}` | approximate | Same-tab only ("another pane of the same tab", app `src/SKILL.md`). Reached only through `dock` and `split` (`src/herdr.rs:342-390`). |
-| 20 | `start_claude` (209 / 1016) | `terminal.run {argv:["claude", …args], name, cwd, env, labels, keep:true, no_parent:true, wait:false}`, or `terminal.send` of `claude …` into a shell terminal | approximate | herdr's `agent start --kind claude --pane` types Claude into an existing shell pane and waits for it to be ready, returning `Blocked` on a dialog (`src/herdr.rs:1016-1046`). hc has no "start an agent in this terminal". Started directly, Claude is the terminal's first process and the terminal finishes when Claude exits with a code (`terminal.keep`: "Exit with a code … close it"); started from a shell it returns to the shell. Readiness is "the agent's first status report" for a template, 30 s by default, else "it leaves the screen alone"; a trust dialog is not detected (herdr-core `docs/templates.md`, HEAD, "Readiness and input"). **Depends on Claude reporting status; see open question 1.** |
+| 20 | `start_claude` (209 / 1016) | `terminal.run {argv:["claude", …args], name, cwd, env, labels, keep:true, no_parent:true, wait:false}`, or `terminal.send` of `claude …` into a shell terminal | approximate | herdr's `agent start --kind claude --pane` types Claude into an existing shell pane and waits for it to be ready, returning `Blocked` on a dialog (`src/herdr.rs:1016-1046`). hc has no "start an agent in this terminal". Started directly, Claude is the terminal's first process and the terminal finishes when Claude exits with a code (`terminal.keep`: "Exit with a code … close it"); started from a shell it returns to the shell. Template launches "allow up to 60 seconds for readiness"; a task that did not go through leaves `first_message: {sent: false, reason}` on the terminal, and the manual's recovery names "a trust dialog" (`hc --skill`, "Delegate a task"; HEAD's `docs/templates.md` says 30 s, newer than 0.1.23). Claude 2.1.326+ reports the folder trust prompt as waiting on you over OSC 7501 (Claude Code changelog), so a dialog at spawn shows as `blocked` status; which `kind` it carries is open question 1. |
 | 21 | `wait` (216 / 1048) | `terminal.wait {terminal, timeout}`; for `Working`, `terminal.send {wait:true}` and its `started` | approximate | hc waits only for "not working". loopherd waits for `Idle` at spawn (`src/spawn.rs:610`) and `Working` after `tell` (`src/tell.rs:33`). `Idle`: wait, then check `status` is `idle` (a `done`/`blocked`/`error` also ends it). `Working`: `started` and the `not_started` reason say whether it began. A program with no status "is working until it exits" (`terminal.wait`), so `Idle` never arrives. |
 | 22 | `prompt` (220 / 1061) | `terminal.send {terminal, text}` | approximate | `AgentBlocked` maps to error kind `blocked` (exit 9) (`terminal.send`; `hc --skill`). `AgentNotReady` has no documented hc error: the manual mentions "startup settle failures" and "its startup age limit" without naming a kind. `send` also waits out the human's unsent draft, up to 60 s, which loopherd's typed-in messages need (`CONTEXT.md`, Mailbox). |
 | 23 | `submit` (222 / 1072) | `terminal.keys {keys:"enter"}` | exact | Used by `ensure_submitted` (`src/prompt.rs:49`). |
@@ -457,19 +462,25 @@ resume (that note's "Recommendation for revive"). The code is `matching::live_ag
 - **Blocked.** hc reports `blocked` (with `kind` `permission`, `question` or
   `auth`, and `msg`) only if the program emits OSC 7501. "hc never infers
   status from the screen. Programs that don't speak 7501 have no status"
-  (herdr-core `schema/README.md`, HEAD, "Status"; `hc --skill`). **Nothing in
-  the attachments says Claude Code emits OSC 7501.** The manual's own examples
-  start `claude` with `hc run --bg --name fix … claude "…"` and then rely on
-  `hc wait`/`hc send` reports from the child (`hc --skill`, "Delegate a task"),
-  which works if status is reported and degrades to "working until it exits"
-  if not. herdr-app names Claude from the program it runs, but that is a
-  display name, not a status ("An agent's own report wins; else the program the
-  terminal runs", app `defaults/AGENTS.md`, "Programs"). If Claude does not
-  report, loopherd would have to build the blocked signal itself: its
-  PermissionRequest hook already notes "the block herdr then sees" with the
-  tool and command (`src/permission_hook.rs:1-4`), and that hook could record
-  the block directly, but a block with no hook (a trust dialog, a question
-  dialog) would go unseen. That is a named loss in the worst case.
+  (herdr-core `schema/README.md`, HEAD, "Status"; `hc --skill`). **Claude Code
+  emits OSC 7501.** Its changelog: 2.1.295 "Added Program Status Protocol (OSC
+  7501) support: terminals that implement it can show whether Claude Code is
+  working, waiting on you, or done"; 2.1.326 "Fixed terminals that support the
+  Program Status Protocol (OSC 7501) not seeing Claude Code as waiting on you
+  while the folder trust prompt is open", fixed "a finished turn after idle
+  compaction, or no status for background sessions opened with `claude
+  agents`, `claude attach` or `--resume`", and counts background commands,
+  monitors and MCP tasks as working (Claude Code changelog, https://code.claude.com/docs/en/changelog, fetched 2026-12-18). So
+  permission prompts, questions and the trust dialog all reach hc as status,
+  and from there `events.subscribe` and `terminal.wait`. The manual's own
+  examples start `claude` under `hc run` and rely on `hc wait`/`hc send`
+  (`hc --skill`, "Delegate a task"). Still open (question 1): whether Claude
+  emits it in hc's terminal, which identifies as `TERM_PROGRAM=ghostty`
+  (`hc --skill`, "Status, recovery, and cleanup"); whether the human's Windows
+  Claude is 2.1.326 or later; and whether "waiting on you" arrives as
+  `blocked` with a `kind` (`permission`, `question`, `auth`, `hc schema`,
+  `Status`). The PermissionRequest hook (`src/permission_hook.rs:1-4`) stays a
+  fallback that records the tool and command either way.
 - **Gone.** hc `finished` (with `reason`, `exit_code`) and `removed`, or
   `lost` for a kept terminal (`events.subscribe`). Not the same as herdr's
   `pane.closed`; see above. No `tab.closed`/`workspace.closed`/`pane.moved`
@@ -545,9 +556,10 @@ app cannot give is a stable layout API for a script with no window: every
 **Feasible only with named loss of features.** A second `Herdr` implementation
 over hc could run members, find them across restarts, prompt them and learn
 their stops; it could not reproduce herdr's layout, plugin and automatic
-state. If Claude Code does not report status to hc (open question 1), the
-verdict drops to **not feasible** for unattended herds, because `watch`,
-`feed` readiness and the blocked signal all lean on status.
+state. `watch`, `feed` readiness and the blocked signal lean on status, and
+Claude Code supplies it over OSC 7501 from 2.1.295, with the trust prompt
+covered from 2.1.326 (Claude Code changelog). The residual risk is narrower:
+that it does not reach hc's terminal on the human's machine (open question 1).
 
 Named losses:
 
@@ -557,18 +569,22 @@ Named losses:
 2. **The popup view and its layout.** Popup placement, split share and focus
    control, `view.layout`, dock and swap (rows 16-19, 25-28); the view survives
    as a plain terminal.
-3. **The plugin's startup revive and its event hooks.** No startup trigger;
-   blocked and gone reach loopherd only through a new subscriber or the watch's
-   poll.
+3. **The plugin's startup revive and per-event hook dispatch.** No startup
+   trigger. Blocked and gone still reach loopherd, as hc status and `finished`
+   events, but hc runs no program per event, so they arrive through a new
+   subscriber or the watch's poll.
 4. **The GitHub PR link handler** unless an app mod is written.
 5. **Herdr key bindings written by `install-herdr-keys`.**
 6. **herdr's agent session and automatic resume.** No `agent_session` field,
    and resume only if Claude sets OSC 7577.
 7. **Sidebar labels for the human's relay marks** (`label_pane`), except as
    app pane names.
-8. **Blocked detection at spawn** ("the trust dialog"): `StartOutcome::Blocked`
-   comes from herdr's own detection (`src/herdr.rs:1043`); hc leaves the screen
-   alone after 30 s with no status.
+8. **herdr's own dialog detection at spawn** (`StartOutcome::Blocked`,
+   `src/herdr.rs:1043`) goes, but its replacement exists: Claude 2.1.326+
+   reports the trust prompt as waiting on you (Claude Code changelog), and a
+   template launch leaves `first_message: {sent: false, reason}` when the task
+   did not go through (`hc --skill`, "Delegate a task"). Not a loss of the
+   signal, only of herdr's heuristics.
 9. **`read`'s recent history while a member works or is blocked** (it returns the
    screen only).
 10. **Move-following (D69, D73, D74, D76)** is not lost, it is unneeded: hc
@@ -589,13 +605,14 @@ to.
 For a later grilling card. Each is "undocumented" in the captured sources,
 not known to be no.
 
-1. **Does Claude Code report OSC 7501 status to hc, and how?** Neither
-   attachment says; templates "do not install agents or configure their status
-   reporting" (herdr-core `docs/templates.md`, HEAD). Does herdr-app install a
-   Claude hook, or does Claude emit it natively? Does it give `blocked` with
-   `kind`, and `done` at a stop? Could a loopherd hook emit it, given that
-   Windows has no `/dev/tty` for hooks (`docs/research/windows.md`, Claude Code
-   table)? Everything in (b) hangs on this.
+1. **Does Claude Code's OSC 7501 reach hc on the human's machine?** Claude
+   emits it natively from 2.1.295, trust prompt included from 2.1.326 (Claude
+   Code changelog), so the question is narrower: does it emit it inside hc's
+   terminal, which sets `TERM_PROGRAM=ghostty` (`hc --skill`), or only for
+   terminals it recognises; which Claude version the human runs on Windows;
+   and does "waiting on you" arrive as `blocked` with a `kind`, and a finished
+   turn as `done`? A quick `hc run --bg claude` then `hc get` on that machine
+   would settle it.
 2. **Does Claude set an OSC 7577 resume command**, and what does hc replay
    (arguments, session) after loss? If not, `revive` types `claude --resume`
    itself.
@@ -639,6 +656,9 @@ not known to be no.
   (as captured).
 - `hc --skill` (hc 0.1.23), attached to LH-1193: `hc-skill.md`.
 - Card LH-1193 and comments of 2026-12-16 (provenance, install commands).
+- Claude Code changelog, https://code.claude.com/docs/en/changelog, fetched
+  2026-12-18: 2.1.295 (OSC 7501 added) and 2.1.326 (trust prompt, compaction,
+  background sessions).
 - herdr-core repo (HEAD, 2026-12-18): `schema/README.md`, `docs/commands.md`,
   `docs/security.md`, `docs/templates.md`, `CHANGELOG.md`.
 - herdr-app repo (HEAD, 2026-12-18): `README.md`, `docs/commands.md`,
