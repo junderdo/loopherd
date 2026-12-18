@@ -731,11 +731,11 @@ fn hidden_check(name: &str, file: &Path) -> Check {
 /// trust in it remains; removes nothing, as the next feed does.
 fn trust_checks(paths: &Paths) -> Vec<Check> {
     let trust = crate::trust::Trust::of(paths);
-    let file = paths.claude_json.display();
     match trust.left_behind() {
         Ok(left) => left
             .into_iter()
-            .map(|dir| {
+            .map(|grant| {
+                let (dir, file) = (grant.dir, grant.config.display());
                 warning(
                     "trusted clone",
                     format!("{dir} is gone, but Claude's trust in it remains in {file}"),
