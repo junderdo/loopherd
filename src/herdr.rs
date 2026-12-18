@@ -1459,7 +1459,8 @@ mod tests {
         assert_eq!(
             std::env::var_os("HERDR_BIN_PATH").as_deref(),
             Some(std::ffi::OsStr::new("")),
-            ".cargo/config.toml must blank HERDR_BIN_PATH for tests"
+            ".cargo/config.toml must blank HERDR_BIN_PATH for tests; cargo reads it from the \
+             cwd, so run cargo from inside the checkout, not with --manifest-path from elsewhere"
         );
     }
 
