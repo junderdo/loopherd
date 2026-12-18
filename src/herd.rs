@@ -301,6 +301,9 @@ struct TemplateFile {
     /// `false`: its members hold no `max` slot and aren't workers to the watch (D116).
     #[serde(default = "yes")]
     slot: bool,
+    /// Its members' released lives fold into one `stats` run (D273).
+    #[serde(default)]
+    fold: bool,
 }
 
 fn yes() -> bool {
@@ -953,6 +956,7 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
                 .collect(),
             role: None,
             no_slot: !template.slot || attended.is_some(),
+            fold: template.fold,
             attended,
             started_by: requester.started_by(),
         }),
@@ -2863,6 +2867,33 @@ args = ["--model", "opus"]
         assert!(entries["groom-prs"].no_slot);
         assert!(!entries["zpr-1"].no_slot, "slot defaults to true");
         assert_eq!(members(&ledger, "prs").unwrap(), 2);
+    }
+
+    #[test]
+    fn a_fold_true_template_marks_its_members_record_fold() {
+        let herd = format!(
+            "{}\n[template.grill]\nparams = []\nname = \"grill-{{herd}}\"\nprompt = \"grill\"\nfold = true\n",
+            queue_herd(2)
+        );
+        let config = Config::with(&[("prs", &herd)]);
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        for (template, params) in [("grill", &[][..]), ("pr", &["1"][..])] {
+            add(
+                &herdr,
+                &mut ledger,
+                &config.paths().locks(),
+                &crate::report::FileMailboxes::in_state(config.paths().state_dir()),
+                &config.paths(),
+                &request("prs", template, params),
+                Some("w1"),
+            )
+            .unwrap();
+        }
+
+        let entries = ledger.entries().unwrap();
+        assert!(entries["grill-prs"].fold);
+        assert!(!entries["zpr-1"].fold, "fold defaults to false");
     }
 
     #[test]
@@ -5543,6 +5574,7 @@ args = ["--model", "opus"]
             role: lead.then_some(crate::ledger::Role::Lead),
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,

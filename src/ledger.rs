@@ -89,6 +89,10 @@ pub struct AgentRecord {
     /// Set on a member of a `slot = false` template, which holds no `max` slot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_slot: bool,
+    /// Set on a member of a `fold = true` template: `stats` folds its
+    /// released lives into the name's next life (D273).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fold: bool,
     /// Why this lead runs without its sandbox, guarded by its tool hook
     /// alone; `None` when sandboxed, and for a worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -691,6 +695,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
