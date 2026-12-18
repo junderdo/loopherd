@@ -299,7 +299,7 @@ members run on a joined machine, so its Claude hooks do nothing.
 ## 9. Steer from a phone
 
 `serve` also serves a phone page at `https://<host>:<port>/phone`, on the
-same addresses and certificate ([D329](decisions/D329.md)). It shows each
+same addresses and certificate ([D330](decisions/D330.md)). It shows each
 herd's members with their state and host, the latest reports, the queue's
 template and slots, and whether the herd is paused, updating as they
 change. From it you can tell a member, answer a member's question, feed a

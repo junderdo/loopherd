@@ -26,6 +26,7 @@ mod herdr_keys;
 mod init;
 mod install_allows;
 mod install_hook;
+mod install_summary;
 mod joined;
 mod keeper;
 mod land;
@@ -687,6 +688,10 @@ enum Command {
     /// Print the oldest herdr loopherd supports, for the installer's herdr offers.
     #[command(hide = true)]
     MinHerdr,
+    /// Print the installers' end-of-install summary: each choice and the
+    /// command that changes it.
+    #[command(hide = true)]
+    InstallSummary(InstallSummaryArgs),
     /// Block until a member needs the shepherd, print what happened, and exit:
     /// an unread report (marked read), a stop from the Stop hook that leaves a
     /// member paused, finished or failed, or one going blocked or gone in
@@ -836,8 +841,8 @@ enum HerdAction {
 }
 
 /// A struct rather than inline fields: clap builds an inline variant's args in
-/// `Command`'s own augment_subcommands, whose debug frame nears Windows's 1 MB
-/// main-thread stack.
+/// `Command`'s own augment_subcommands, whose debug frame outgrew Windows's
+/// default 1 MB main-thread stack (build.rs raises it to 8 MB).
 #[derive(Args)]
 struct InstallAllowsArgs {
     /// Take out only the recorded rules still in the settings.
@@ -852,6 +857,21 @@ struct InstallAllowsArgs {
     /// Print the commands the rules allow, for the installer's offer.
     #[arg(long, hide = true, conflicts_with_all = ["remove", "update", "settings"])]
     commands: bool,
+}
+
+#[derive(Args)]
+struct InstallSummaryArgs {
+    /// The installed loopherd.
+    #[arg(long)]
+    binary: PathBuf,
+    /// The release tag a release installer installed.
+    #[arg(long)]
+    release: Option<String>,
+    /// The file the extras' offers wrote their outcomes to.
+    #[arg(long)]
+    extras: Option<PathBuf>,
+    #[arg(long)]
+    settings: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -1273,6 +1293,7 @@ fn main() -> ExitCode {
             println!("{}", doctor::MIN_HERDR);
             ("min-herdr", Ok(0))
         }
+        Command::InstallSummary(args) => ("install-summary", run_install_summary(args)),
     };
     finish(command, result)
 }
@@ -1430,11 +1451,17 @@ fn host_only(command: &Command) -> Option<&'static str> {
 
 /// This machine's view of the authority it joined, caught up.
 fn joined_authority() -> Result<(joined::JoinedAuthority, serve::Joined)> {
+    let (mut authority, pairing) = joined_unsynced()?;
+    authority.sync()?;
+    Ok((authority, pairing))
+}
+
+/// This machine's view of the authority it joined, as last synced.
+fn joined_unsynced() -> Result<(joined::JoinedAuthority, serve::Joined)> {
     let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
     let pairing = serve::joined(&config)?;
     let log: std::sync::Arc<dyn herd_log::HerdLog> = std::sync::Arc::new(pairing.log.clone());
-    let mut authority = joined::JoinedAuthority::from_env(log, &pairing.pin)?;
-    authority.sync()?;
+    let authority = joined::JoinedAuthority::from_env(log, &pairing.pin)?;
     Ok((authority, pairing))
 }
 
@@ -1450,6 +1477,7 @@ fn run_joined_tell(name: &str, text: String) -> Result<i32> {
         .and_then(|record| record.herd.clone())
         .ok_or_else(|| anyhow!("{} has no herd member named {name}", pairing.url))?;
     send_requests(
+        &authority,
         &pairing,
         &[herd],
         &Request::Tell {
@@ -1469,11 +1497,16 @@ fn run_joined_request(herd: Option<&String>, request: &Request) -> Result<i32> {
         Some(herd) => vec![herd.clone()],
         None => authority.herds().names()?,
     };
-    send_requests(&pairing, &herds, request)
+    send_requests(&authority, &pairing, &herds, request)
 }
 
 /// Has the host run `request` once in each of `herds`, printing each answer; exits with the worst code.
-fn send_requests(pairing: &serve::Joined, herds: &[String], request: &Request) -> Result<i32> {
+fn send_requests(
+    authority: &joined::JoinedAuthority,
+    pairing: &serve::Joined,
+    herds: &[String],
+    request: &Request,
+) -> Result<i32> {
     let mut ids = serve::requests::WriteIds::new(&pairing.device);
     let remote = pairing.log.clone();
     let follow = move |herd: &str, cursor: u64| {
@@ -1482,7 +1515,7 @@ fn send_requests(pairing: &serve::Joined, herds: &[String], request: &Request) -
     let mut worst = 0;
     for herd in herds {
         let id = ids.next_id();
-        let done = serve::requests::send(&pairing.log, &follow, herd, &id, request, REQUEST_WAIT)?;
+        let done = authority.send(&follow, herd, &id, request, REQUEST_WAIT)?;
         for line in done.message.lines() {
             match done.code {
                 0 => println!("{line}"),
@@ -1515,14 +1548,14 @@ fn run_joined_herds(url: &str) -> Result<i32> {
 
 fn run_joined_status(options: Options, json: bool) -> Result<i32> {
     use std::io::IsTerminal;
-    let (authority, _) = joined_authority()?;
+    let (mut authority, _) = joined_unsynced()?;
     let format = match json {
         true => Format::Json,
         false => Format::Text {
             color: std::io::stdout().is_terminal(),
         },
     };
-    let out = joined::status(&authority, options, format)?;
+    let out = joined::status(&mut authority, options, format)?;
     print!("{}", out.stdout);
     for line in out.stderr.lines() {
         eprintln!("loopherd status: {line}");
@@ -1768,6 +1801,31 @@ fn run_config(action: ConfigAction) -> Result<i32> {
             false => println!("{key} was not set"),
         },
     }
+    Ok(0)
+}
+
+fn run_install_summary(args: InstallSummaryArgs) -> Result<i32> {
+    let hooks_file = match &args.settings {
+        Some(settings) => settings.clone(),
+        None => install_hook::default_settings()?,
+    };
+    // A missing file means no offers ran, as from an installer without bash.
+    let extras = match &args.extras {
+        Some(file) => std::fs::read_to_string(file).unwrap_or_default(),
+        None => String::new(),
+    };
+    let install = install_summary::Install {
+        binary: &args.binary,
+        settings: args.settings.as_deref(),
+        hooks_file: &hooks_file,
+        hooks: install_hook::installed(&hooks_file)?,
+        release: args.release.as_deref(),
+        extras: &extras,
+        allows: install_allows::present(&hooks_file),
+    };
+    install_summary::lines(&install, &config_path()?)
+        .iter()
+        .for_each(|line| println!("{line}"));
     Ok(0)
 }
 

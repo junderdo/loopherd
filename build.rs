@@ -20,6 +20,20 @@ fn main() {
         "cargo:rustc-env=LOOPHERD_VERSION={}",
         version::describe(version, git)
     );
+    windows_main_stack();
+}
+
+/// clap builds every subcommand in one debug frame, which outgrows the 1 MB
+/// main-thread stack Windows gives by default; 8 MB matches Linux's.
+fn windows_main_stack() {
+    const STACK: u32 = 8 * 1024 * 1024;
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:{STACK}"),
+        _ => println!("cargo:rustc-link-arg-bins=-Wl,--stack,{STACK}"),
+    }
 }
 
 // --no-optional-locks: status otherwise refreshes the index, taking its lock
