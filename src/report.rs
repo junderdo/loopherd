@@ -697,6 +697,14 @@ fn plain_file(path: &Path, options: &mut OpenOptions, create: Create) -> std::io
         {
             return Err(not_plain());
         }
+        // Windows refuses to open a directory before its type can be checked.
+        #[cfg(windows)]
+        Err(e)
+            if e.kind() == ErrorKind::PermissionDenied
+                && path.symlink_metadata().is_ok_and(|m| m.is_dir()) =>
+        {
+            return Err(not_plain());
+        }
         file => file?,
     };
     if !file.metadata()?.is_file() || links(&file)? != 1 {
@@ -1683,6 +1691,19 @@ mod portable_tests {
         assert_eq!(again, first);
         assert_ne!(rewritten, first);
         assert_eq!(removed, None);
+    }
+
+    #[test]
+    fn a_directory_at_a_mailbox_path_is_fixed_by_removing_or_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(mailbox_path(dir.path(), "lh-1")).unwrap();
+
+        let e = FileMailboxes::at(dir.path()).history("lh-1").unwrap_err();
+
+        assert_eq!(
+            unreadable_fix("the mailbox", &e),
+            "remove or replace the mailbox with a plain file"
+        );
     }
 }
 
