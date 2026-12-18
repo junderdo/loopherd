@@ -71,6 +71,7 @@ mod start;
 mod stats;
 mod status;
 mod stop_hook;
+mod stop_signal;
 mod subagent_hook;
 mod subagent_view;
 mod subagents;
@@ -97,6 +98,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -623,6 +625,10 @@ enum Command {
         /// getting-started, tour, setup, install, glossary, herd-file, runbook or authority.
         topic: Option<String>,
     },
+    /// Publish this machine's herds to the remote authority `[authority] url`
+    /// names in config.toml, and run the requests other devices write there,
+    /// once each. Runs until stopped; `authority join <url> --host` sets it up.
+    Host,
     /// Serve herd logs over TLS to paired devices (docs/protocol.md).
     Authority {
         #[command(subcommand)]
@@ -728,12 +734,18 @@ enum AuthorityAction {
     /// Print a one-time pairing code, good for 10 minutes, and the certificate
     /// fingerprint a joining machine should see. A new code replaces the last;
     /// only its hash is kept, in authority/pairing.json, which a running
-    /// `serve` reads. The device it pairs belongs to the person named.
+    /// `serve` reads. The device it pairs belongs to the person named. Also
+    /// prints a QR of the phone page's link with the code, for a phone to scan.
     Pair {
         /// Whose device it is: a person, made an operator when no one has
         /// that name yet; defaults to the owner person.
         #[arg(long)]
         person: Option<String>,
+        /// Where a phone reaches `serve`, as https://<host>:<port>; defaults to
+        /// the first `[authority] listen` address that isn't loopback, a
+        /// 0.0.0.0 one named by this machine's LAN address.
+        #[arg(long)]
+        url: Option<String>,
     },
     /// Pair this machine with the authority at <url> (https://<host>:<port>):
     /// show its certificate's fingerprint, ask for the code `pair` printed
@@ -745,6 +757,10 @@ enum AuthorityAction {
         /// The name the authority lists this machine under; defaults to its hostname.
         #[arg(long)]
         device: Option<String>,
+        /// Host this machine's herds on the authority instead: keep them here,
+        /// set `[authority] url = "<url>"`, and publish them with `loopherd host`.
+        #[arg(long)]
+        host: bool,
     },
     /// List the paired devices, whose each is, and when each paired.
     Devices,
@@ -1274,6 +1290,7 @@ fn main() -> ExitCode {
             run_install_hook(remove, settings, skills_dir),
         ),
         Command::Docs { topic } => ("docs", run_docs(topic)),
+        Command::Host => ("host", run_host()),
         Command::Authority { action } => {
             let live_herds = || Ok(serve::live_herds(&state()?.ledger().entries()?));
             ("authority", run_authority(action, live_herds))
@@ -2745,6 +2762,10 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
             .with_context(|| format!("{lead} has no launch record, so its broker has no herd"))?;
         return Ok(0);
     }
+    let path = env
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| value.clone());
     env.push((broker::BROKER_ENV.into(), lead.into()));
     // A move hands on this, not its herd's credentials, which the new image sets afresh.
     let outer_env: Vec<_> = env
@@ -2777,6 +2798,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
             moved_onto: origin.as_ref().and_then(|o| o.moved_onto),
         }),
         leash: broker::leash(),
+        path,
     };
     let served = broker::serve(
         &host,
@@ -4007,7 +4029,7 @@ fn run_authority(
     };
     match action {
         AuthorityAction::Serve { listen } => run_authority_serve(listen),
-        AuthorityAction::Pair { person } => {
+        AuthorityAction::Pair { person, url } => {
             let dir = dir()?;
             let issued = trust()?.issue(std::time::SystemTime::now(), person.as_deref())?;
             println!(
@@ -4020,9 +4042,24 @@ fn run_authority(
                 "certificate sha256 {}",
                 serve::hex(&serve::fingerprint(&dir)?)
             );
+            let config = Paths::from_env()?.config_dir().join("config.toml");
+            let base = match url {
+                Some(url) => Some(url.trim_end_matches('/').to_string()),
+                None => serve::phone_url(&config::authority_listen(&config)?, serve::lan_ip),
+            };
+            match base {
+                Some(base) => {
+                    let link = format!("{base}/phone#code={}", issued.code);
+                    println!("on a phone, open {link}, or scan:\n{}", serve::qr(&link)?);
+                }
+                None => println!(
+                    "no phone link: set [authority] listen in {}, or pass --url",
+                    config.display()
+                ),
+            }
             Ok(0)
         }
-        AuthorityAction::Join { url, device } => {
+        AuthorityAction::Join { url, device, host } => {
             let device = match device {
                 Some(device) => device,
                 None => serve::default_device_name()?,
@@ -4034,6 +4071,7 @@ fn run_authority(
                 device: &device,
                 config_dir: &config_dir,
                 live_herds: &live_herds,
+                host,
             };
             serve::join(&join, &mut std::io::stdin().lock(), &mut std::io::stdout())?;
             Ok(0)
@@ -4138,18 +4176,18 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
         log: log.clone(),
     })?;
     let requests_log = log.clone();
-    std::thread::spawn(move || run_requests(&*requests_log));
+    std::thread::spawn(move || {
+        let requests = serve::requests::Requests::default();
+        let people = serve::requests::People::Local;
+        let never = AtomicBool::new(false);
+        run_requests(&*requests_log, requests, people, REQUEST_POLL, &never);
+    });
     let authority = EmbeddedAuthority::from_env()?;
     let home = paths.home.clone();
     std::thread::spawn(move || {
-        let mirror = serve::Mirror {
-            authority: &authority,
-            log: &*log,
-            home: &home,
-        };
-        let watch = tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket()));
-        let forever = std::sync::atomic::AtomicBool::new(false);
-        serve::mirror(&mirror, &CliHerdr, &watch, serve::MIRROR_POLL, &forever);
+        let never = AtomicBool::new(false);
+        let writer = serve::requests::Writer::Authority;
+        mirror_until(&authority, &*log, &home, writer, &never)
     });
     let certificate = serve::hex(&running.fingerprint());
     for addr in running.addrs() {
@@ -4159,11 +4197,79 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
     Ok(0)
 }
 
+/// Publishes this machine's herds to the remote authority it hosts them on,
+/// as `serve` does its own log, and runs the requests written there.
+fn run_host() -> Result<i32> {
+    let paths = Paths::from_env()?;
+    let config = paths.config_dir().join("config.toml");
+    let Some(url) = config::hosted_authority(&config)? else {
+        bail!(
+            "this machine hosts its herds on no remote authority: \
+             `loopherd authority join <url> --host` sets [authority] url in {}",
+            config.display()
+        );
+    };
+    let pairing = serve::joined(paths.config_dir())?;
+    if pairing.url != url {
+        bail!(
+            "[authority] url is {url}, but this machine is paired with {}; \
+             run `loopherd authority join {url} --host`",
+            pairing.url
+        );
+    }
+    let log = pairing.log.clone();
+    let writer = serve::requests::Writer::Device(pairing.device.clone());
+    let places = paths
+        .state
+        .join("authority")
+        .join("host")
+        .join(&serve::hex(&pairing.key)[..16]);
+    let stop = Arc::new(AtomicBool::new(false));
+    stop_signal::catch(stop.clone())?;
+    let requests = serve::requests::Requests::stored(writer.clone(), places).stopping(stop.clone());
+    let runner_stop = stop.clone();
+    let runner = std::thread::spawn(move || {
+        let people = serve::requests::People::Remote;
+        run_requests(&log, requests, people, HOST_POLL, &runner_stop)
+    });
+    let authority = EmbeddedAuthority::from_env()?;
+    eprintln!(
+        "hosting this machine's herds on {url} as {}",
+        pairing.device
+    );
+    mirror_until(&authority, &pairing.log, &paths.home, writer, &stop);
+    // A request running when the stop came finishes and is answered first.
+    let _ = runner.join();
+    eprintln!("stopped hosting on {url}");
+    Ok(0)
+}
+
+/// Keeps `log` in step with this machine's state files and herdr panes until `stop` is set.
+fn mirror_until(
+    authority: &EmbeddedAuthority,
+    log: &dyn herd_log::HerdLog,
+    home: &Path,
+    writer: serve::requests::Writer,
+    stop: &AtomicBool,
+) {
+    let mirror = serve::Mirror::new(authority, log, home, writer);
+    let watch = tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket()));
+    serve::mirror(&mirror, &CliHerdr, &watch, serve::MIRROR_POLL, stop);
+}
+
 /// How often `serve` looks for requests to run.
 const REQUEST_POLL: Duration = Duration::from_millis(100);
+/// How often `host` does, each look a connection to the remote authority.
+const HOST_POLL: Duration = Duration::from_secs(1);
 
-/// Runs the requests clients send, once each, on this host, for as long as `serve` runs.
-fn run_requests(log: &dyn herd_log::HerdLog) {
+/// Runs the requests clients send, once each, on this host, until `stop` is set.
+fn run_requests(
+    log: &dyn herd_log::HerdLog,
+    mut requests: serve::requests::Requests,
+    people: serve::requests::People,
+    poll: Duration,
+    stop: &AtomicBool,
+) {
     let desk = || -> Result<(EmbeddedAuthority, Paths, Process)> {
         let authority = EmbeddedAuthority::from_env()?;
         let paths = Paths::of(&authority)?;
@@ -4172,7 +4278,7 @@ fn run_requests(log: &dyn herd_log::HerdLog) {
     let (authority, paths, process) = match desk() {
         Ok(desk) => desk,
         Err(e) => {
-            eprintln!("loopherd authority serve: no request will run: {e:#}");
+            eprintln!("loopherd: no request will run: {e:#}");
             return;
         }
     };
@@ -4187,13 +4293,13 @@ fn run_requests(log: &dyn herd_log::HerdLog) {
         spawn_waiter,
         prs: &github::GhCli::default(),
         lfs: &crate::lfs_lock::GitLfs,
+        people,
     };
-    let mut requests = serve::requests::Requests::default();
-    loop {
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
         for failure in requests.pass(log, &desk) {
-            eprintln!("loopherd authority serve: {failure}");
+            eprintln!("loopherd: {failure}");
         }
-        std::thread::sleep(REQUEST_POLL);
+        std::thread::sleep(poll);
     }
 }
 

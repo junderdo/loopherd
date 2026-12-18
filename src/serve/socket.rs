@@ -143,17 +143,14 @@ impl Session<'_> {
             return self.reply(&frame);
         }
         let mut body = body.clone();
-        if body["kind"] == "request" {
-            let verb = body["verb"].as_str().unwrap_or_default();
+        if matches!(body["kind"].as_str(), Some("request" | "request.done")) {
             let holder = match self.current_holder() {
                 Ok(holder) => holder,
                 Err(end) => return Some(end),
             };
-            if !holder.role.may(verb) {
-                let message = format!("an operator may not send a {verb:?} request");
+            if let Err(message) = holder.stamp(&mut body) {
                 return self.reply(&error_frame("forbidden", &message, Some(write_id)));
             }
-            body["actor"] = holder.actor();
         }
         match self.log.append(self.herd, write_id, body) {
             Ok(outcome) => {

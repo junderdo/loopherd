@@ -44,6 +44,10 @@ write IDs. Clients act on the desktop through `request` events (below).
 | `/v1/pair` | `POST` | Trade a pairing code for a device token (no bearer token) |
 | `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted |
 | `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
+| `/v1/phone/state` | `GET` | Every herd as the phone page shows it ([The phone page](#the-phone-page)) |
+| `/v1/phone/herds/<herd>/requests` | `POST` | Write a request from the phone page |
+| `/v1/phone/herds/<herd>/requests/<seq>` | `GET` | The answer to a request |
+| `/phone`, `/phone.js`, `/phone.css` | `GET` | The phone page itself (no bearer token) |
 
 ## Devices and tokens
 
@@ -52,8 +56,9 @@ write IDs. Clients act on the desktop through `request` events (below).
   after 10 minutes; a new `pair` replaces it. Only its SHA-256 and expiry
   are kept, in the config dir's `authority/pairing.json`, which `serve`
   reads. A wrong code, or a pairing refused with `device_exists`, leaves it
-  good. A terminal QR of it
-  comes with the phone page (LH-731, D277).
+  good. `pair` also prints the phone page's link with the code in its
+  fragment, `https://<host>:<port>/phone#code=<code>`, and a terminal QR of
+  it ([The phone page](#the-phone-page)).
 - The code is 16 random characters of Crockford base32 (80 bits), printed
   in groups of four, such as `7K2M-QX9D-4RTW-H0BZ`. The server reads it as
   Crockford decoding does: case and hyphens are ignored, `I` and `L` read as
@@ -128,9 +133,11 @@ beside the devices:
   `{"kind": "request", "verb": …}` is checked against the sending device's
   person's role before it is appended; one the role doesn't allow is
   refused with `forbidden` and never reaches the log, so nothing runs it.
-- **Actor.** `serve` sets each `request` body's `actor` to
+  An operator's `request.done` is refused the same way: only an owner's
+  device answers a request (D334).
+- **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
   `{"person": <person id>, "device": <device name>}` from the sending
-  token, replacing any `actor` the body carried (D278, D325). The events
+  token, replacing any `actor` the body carried (D278, D325, D334). The events
   `serve` writes from the desktop's files carry `"actor": "host"`, since a
   file change can't say who made it.
 
@@ -163,7 +170,7 @@ An event is one JSON object:
 desktop's files (D277, D318). Every second, and at once when herdr pushes
 an event, it reads each herd's stores, diffs them against the log's
 snapshot, and appends one event per difference. It serves every defined
-herd, and every herd that has a log. `src/herd_state.rs` is this section
+herd, and every herd that has a log but another writer's (below). `src/herd_state.rs` is this section
 in code: the fold, the reading and the diff.
 
 **The fold.** A herd's state is one JSON object keyed by sub-store. A
@@ -213,6 +220,14 @@ and only those with something to hold.
   is never used twice. A restart diffs against the log's snapshot, so it
   adopts nothing twice, appends nothing when nothing changed, and brings any
   change made while `serve` was down.
+- **A host on a remote authority** (D334): `loopherd host` does the same as
+  a client, under `<device>-adopt-<n>` and `<device>-sync-<n>`, with the
+  device name it paired as.
+- **Whose herds.** A writer publishes the herds defined on its machine, and
+  every other herd with a log, so a herd removed there is published as
+  removed, except another writer's: one whose log holds another writer's
+  `adopt-<n>` or `sync-<n>` events and none of its own. `serve` neither
+  mirrors such a herd nor runs its requests.
 - **Mailboxes** only grow. A rewritten one is sent from its first changed
   entry, at that `index`; one that only shrank has no event and stays as
   folded.
@@ -256,7 +271,8 @@ token, a credential or a file of the desktop's.
 
 `request.done` has `request`, the request's `seq`; `verb`, as the request
 gave it; `code`, the exit code; and `message`, what the run printed, one
-line per line. Its write ID is `authority:done-<seq>`.
+line per line. Its write ID is `authority:done-<seq>`, or
+`<device>-done-<seq>` from a host on a remote authority.
 
 - **Once.** A retry under the same write ID is a duplicate, so it adds no
   request and runs nothing again. `serve` answers each request it finds
@@ -270,8 +286,21 @@ line per line. Its write ID is `authority:done-<seq>`.
   person as `started_by`, `{"person": <id>, "name": <name>}`, and its
   prompt's `{requested_by}` names them. A request with no `actor` was
   written on the desktop and runs as its owner person.
-- **Only the authority answers.** A `request.done` counts only with an
-  `authority:` write ID, so a client can't answer a request itself.
+- **Only the host answers.** A `request.done` counts only from the herd's
+  publisher, the writer whose `adopt-<n>` or `sync-<n>` events its log
+  holds last: with an `authority:` write ID for a herd the authority
+  publishes, or with the publisher's device as the `actor.device` its
+  authority stamped on it (above). Another device's answer, an owner's
+  included, answers nothing and cancels nothing (D334).
+- **A host on a remote authority** runs the requests of its herds as
+  `serve` does, keeping its place per herd (a cursor below every
+  unanswered request, and the answers not yet sent), so a restart neither
+  skips nor repeats one. A stop (SIGINT, SIGTERM, or Ctrl+C on Windows)
+  starts no new request and lets the running one finish and be answered;
+  only a crash during a run may run it again. An answer the authority refuses for good, such as
+  `forbidden`, is logged and dropped, so it can't hold up the requests
+  behind it. The host can't read the authority's people, so each request
+  runs as the host's own person, as an owner.
 - **A client** writes the request, retrying a write that may not have
   landed under the same ID, then follows the log after the request's `seq`
   until its `request.done` comes, and exits with its `code`. With no
@@ -409,6 +438,58 @@ Opening a socket to a herd with no log succeeds; its first write creates
 the herd's log. A `snapshot` or `follow` of a herd with no log is refused
 with `unknown_herd`, and the socket closes.
 
+## The phone page
+
+A browser can't set `Authorization` on a WebSocket, so the phone page
+reads and writes over plain HTTPS requests that carry the bearer token,
+and never opens the log socket (D332).
+
+- **The page** (`/phone` and its script and style) holds no herd data and
+  needs no token. It is served with a `Content-Security-Policy` that loads
+  only its own files. Opened with `#code=<code>`, it asks for a device name
+  and sends `POST /v1/pair`; the fragment never reaches the server. It
+  keeps the token in the browser's local storage for the page, and drops
+  it on any `401`.
+- **`GET /v1/phone/state`** answers `{"version": …, "herds": [herd, …]}`,
+  one entry per herd with a log, built from its snapshot:
+
+  ```json
+  {
+    "name": "alpha",
+    "paused": {"since": "…", "reason": "lunch"},
+    "queue": {"templates": ["card"], "max": 3},
+    "members": [{"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?"}],
+    "mailbox": [{"member": "lh-1", "at": "…", "kind": "question", "text": "merge or rebase?"}]
+  }
+  ```
+
+  `members` are the unretired ones; `state` is the fold's `panes` entry
+  and `host` the record's (`null`: the authority's own machine);
+  `question` is the text of a member's last question, until a later report,
+  `answered` or `start` entry closes it. `mailbox` holds the latest 30 reports (`done`, `question`,
+  `note`, `handoff`, `gate`, `land`) of every member, newest first. The
+  herd file, prompts, marks, gate runs, handoffs and pane contents are
+  left out. With `?since=<version>` equal to the current version, the
+  server holds the reply until a herd's log moves or 25 seconds pass.
+- **`POST /v1/phone/herds/<herd>/requests`** takes
+  `{"write_id": …, "request": {"verb": …, …}}` and appends the request
+  with `"kind": "request"`, checked against the role and stamped with the
+  `actor` as a socket write is. Only `tell`, `feed`, `pause` and `resume`
+  are taken (`bad_message`, 400, otherwise), and only to a herd with a log
+  (`unknown_herd`, 404). It answers `{"seq": …, "duplicate": …}`; write
+  IDs work as on the socket.
+- **`GET /v1/phone/herds/<herd>/requests/<seq>`** answers
+  `{"done": {"code": …, "message": …}}` once the authority's
+  `request.done` for that `seq` is in the log, holding the reply up to 25
+  seconds for it, else `{"done": null}`.
+- **Every `/v1/phone/` endpoint above** needs a paired device's bearer
+  token, checked before a body is read and again before a held reply is
+  sent; without one it is `unauthorized` (401) and nothing is read or
+  written. Errors are the JSON objects below, with HTTP statuses:
+  `bad_message`, `bad_write_id` and `bad_herd_name` 400, `forbidden` 403,
+  `unknown_herd` 404, `write_id_reused` and `cursor_ahead` (an answer asked
+  for a `seq` past the log's last) 409.
+
 ## Errors
 
 An error is one JSON object with a stable `code` and a human `message`.
@@ -445,8 +526,8 @@ naming the write's `write_id`, after which the socket stays open.
 | `device_exists` | 409 | | Pairing with a device name already in use |
 | `bad_herd_name` | 400 | | The path's herd isn't a herd name |
 | `not_found` | 404 | | No such path |
-| `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` |
-| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}` |
+| `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` and `POST /v1/phone/herds/<herd>/requests` |
+| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}`, or a phone request that isn't `{"write_id": …, "request": {"verb": …}}` with one of the phone's verbs |
 | `bad_message` | 426 | | A log path requested without a WebSocket upgrade |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |

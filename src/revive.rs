@@ -303,10 +303,14 @@ pub fn revive(
             }
         }
         warnings.extend(handoff_warnings);
-        let restart = kept_path() != path_before || broker::restart_owed(&req.paths, &record.name);
+        let path_changed = kept_path() != path_before;
+        let restart = path_changed || broker::restart_owed(&req.paths, &record.name);
+        // A running restart refuses a second, and leaves this one owed if it fails.
+        let restarting = path_changed && broker::restart_under_way(&req.paths, &record.name);
         if record.is_lead()
             && !record.retired
             && !req.dry_run
+            && !restarting
             && !elsewhere(here.as_deref(), &record)
             && (!req.brokers_only || matches!(outcome, Outcome::Alive { .. }))
             && let Err(e) = match restart {
@@ -4686,7 +4690,7 @@ mod tests {
             },
             ..windows_request("sandbox = \"prefer\"")
         };
-        broker::owe_restart(&req.paths, "lead-h").unwrap();
+        broker::testing::owe_restart(&req.paths, "lead-h");
 
         let (out, code) = run(&herdr, &mut ledger, &req);
 
@@ -5172,6 +5176,35 @@ mod tests {
         let (out, code) = run(&herdr, &mut ledger, &req);
 
         assert_eq!(code, 1, "{out}");
+        assert!(broker::restart_owed(&own_paths(), "lead-old"));
+    }
+
+    #[test]
+    fn a_changed_path_during_a_running_restart_neither_retries_nor_fails() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-old", cwd.path())]);
+        let old = sandbox::Lead {
+            herd: "h".into(),
+            args: vec![],
+            path: None,
+        };
+        std::fs::write(
+            own_paths().config_dir().join("sandbox/lead-old.lead.json"),
+            serde_json::to_string(&old).unwrap(),
+        )
+        .unwrap();
+        let restarting = broker::testing::hold_restart(&own_paths(), "lead-old");
+        let req = ReviveRequest {
+            restart_broker: |_, _, _| panic!("a running restart refuses a second"),
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("warning"), "{out}");
+        drop(restarting);
         assert!(broker::restart_owed(&own_paths(), "lead-old"));
     }
 

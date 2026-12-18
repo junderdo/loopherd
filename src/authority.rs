@@ -2374,6 +2374,8 @@ fn c() {}
         ("install_allows.rs", "record_path"),
         // The authority's herd logs, journaled under this host's state dir.
         ("main.rs", "run_authority_serve"),
+        // The host loop's place in each remote herd log, kept under this host's state dir.
+        ("main.rs", "run_host"),
         // The LFS lock ledger, shared by every herd on this host (D299).
         ("feed.rs", "take_locks"),
         ("feed.rs", "release_unstarted"),
@@ -2639,8 +2641,13 @@ fn run_more(p: &Paths) {
     ];
 
     /// Modules that may name herd paths: the embedded herd definitions, and the
-    /// authority's wire, whose `/v1/herds` routes are URLs rather than files.
-    const HERD_PATH_MODULES: &[&str] = &["herd/files.rs", "serve.rs"];
+    /// authority's wire, whose `/v1/herds` routes and `"herds"` keys aren't files.
+    const HERD_PATH_MODULES: &[&str] = &[
+        "herd/files.rs",
+        "serve.rs",
+        "serve/phone.rs",
+        "serve/phone/tests.rs",
+    ];
 
     #[test]
     fn only_the_herd_definitions_name_herd_paths() {

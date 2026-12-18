@@ -19,11 +19,13 @@ pub struct Join<'a> {
     pub config_dir: &'a Path,
     /// What [`live_herds`] found in this machine's ledger.
     pub live_herds: &'a [String],
+    /// This machine hosts its herds on the authority, publishing them, rather than leaving them for another host.
+    pub host: bool,
 }
 
 /// Pairs with the authority at `join.url`: shows a self-signed certificate's fingerprint, reads the code from `input`, then writes the token, any pin and the device name to `authority/client.json` and the URL to `config.toml`.
 pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
-    if !join.live_herds.is_empty() {
+    if !join.host && !join.live_herds.is_empty() {
         bail!(
             "this machine has live embedded herds: {}; retire their members before joining an authority (D211)",
             join.live_herds.join(", ")
@@ -39,7 +41,11 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
             config.display()
         );
     }
-    if let Some(old) = crate::config::joined_authority(&config)?
+    let earlier = match crate::config::hosted_authority(&config)? {
+        Some(url) => Some(url),
+        None => crate::config::joined_authority(&config)?,
+    };
+    if let Some(old) = earlier
         && old != url
     {
         writeln!(
@@ -90,8 +96,20 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         &join.config_dir.join("authority").join("client.json"),
         &serde_json::to_string_pretty(&client)?,
     )?;
-    crate::config::set_joined_authority(&config, &url)?;
-    writeln!(out, "joined {url} as {}", join.device)?;
+    match join.host {
+        true => {
+            crate::config::set_hosted_authority(&config, &url)?;
+            writeln!(
+                out,
+                "joined {url} as {}, the host of this machine's herds; `loopherd host` publishes them",
+                join.device
+            )?;
+        }
+        false => {
+            crate::config::set_joined_authority(&config, &url)?;
+            writeln!(out, "joined {url} as {}", join.device)?;
+        }
+    }
     Ok(())
 }
 
