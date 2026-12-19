@@ -268,11 +268,23 @@ write_record() {
   fi
   record= # so the commit's write after the hooks doesn't warn again
 }
+# The checkout a source record $1 names, resolved, so its spellings through a symlink match.
+recorded_checkout() {
+  local line
+  [[ "$(sed -n 1p "$1" 2>/dev/null)" == 'kind = "source"' ]] || return 1
+  line=$(sed -n 2p "$1")
+  [[ "$line" == 'checkout = "'*'"' ]] || return 1
+  line=${line#'checkout = "'}
+  line=${line%'"'}
+  line=${line//'\"'/'"'}
+  line=${line//'\\'/'\'}
+  cd "$line" 2>/dev/null && pwd -P
+}
 # The binary is now this checkout's build, so a failure below mustn't leave update on another path.
 # A commit recorded for this checkout stays, so update retries the install.
 if [[ -n "$record" ]]; then
   kept=
-  [[ "$(head -n 2 "$config/install.toml" 2>/dev/null)" != "$record" ]] ||
+  [[ "$(recorded_checkout "$config/install.toml")" != "$(cd "$checkout" && pwd -P)" ]] ||
     kept=$(grep -m 1 '^commit = ' "$config/install.toml") || kept=
   write_record "$kept"
   [[ -z "$record" || "$checkout" == "$root" ]] ||

@@ -1143,6 +1143,59 @@ fn a_main_checkout_reached_through_a_symlink_records_that_path_without_a_note() 
     );
 }
 
+/// The record a main checkout install made through `link`, then an install-hook that fails.
+fn failing_after_a_symlinked_install(sandbox: &Sandbox, link: &Path) {
+    let record = format!("{}commit = \"0123abc\"\n", record_for(link));
+    fs::create_dir_all(sandbox.config()).unwrap();
+    fs::write(sandbox.config().join("install.toml"), record).unwrap();
+    sandbox.exits("install-hook", 1);
+}
+
+#[test]
+fn a_failed_worktree_install_keeps_the_commit_a_symlinked_main_checkout_recorded() {
+    let sandbox = Sandbox::new(false);
+    let link = symlinked_checkout(&sandbox);
+    let main = fs::canonicalize(&link).unwrap();
+    let worktree = sandbox.dir.path().join("worktrees/feat");
+    git(
+        &link,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "feat",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    failing_after_a_symlinked_install(&sandbox, &link);
+
+    let out = run_script_in(&sandbox, &worktree, &["--no-extras"]);
+
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        sandbox.record().unwrap(),
+        format!("{}commit = \"0123abc\"\n", record_for(&main))
+    );
+}
+
+#[test]
+fn a_failed_clone_install_keeps_the_commit_a_symlinked_main_checkout_recorded() {
+    let sandbox = Sandbox::new(false);
+    let link = symlinked_checkout(&sandbox);
+    let main = fs::canonicalize(&link).unwrap();
+    let clone = clone_fixture(&sandbox, &main);
+    failing_after_a_symlinked_install(&sandbox, &link);
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        sandbox.record().unwrap(),
+        format!("{}commit = \"0123abc\"\n", record_for(&main))
+    );
+}
+
 #[test]
 fn a_failed_install_through_a_symlink_keeps_the_recorded_commit() {
     let sandbox = Sandbox::new(false);
