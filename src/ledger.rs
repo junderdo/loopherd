@@ -440,8 +440,11 @@ impl FileLedger {
         }
     }
 
+    /// Fails while another host's unretired member holds `name`.
     fn refuse_others(&self, name: &str) -> Result<()> {
-        let elsewhere = self.others.as_ref().and_then(|others| others.get(name));
+        let elsewhere = (self.others.as_ref())
+            .and_then(|others| others.get(name))
+            .filter(|r| !r.retired);
         match elsewhere.and_then(|r| r.host.as_deref()) {
             Some(host) => anyhow::bail!("{name} runs on {host}; run it there"),
             None => Ok(()),
@@ -826,6 +829,28 @@ mod tests {
         assert_eq!(entries["a"].host.as_deref(), Some("laptop"));
         let own = FileLedger::new(path).entries().unwrap();
         assert_eq!(own.keys().collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn a_name_another_host_retired_is_free_to_record_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let retired = AgentRecord {
+            host: Some("desk".into()),
+            retired: true,
+            ..record("d", true)
+        };
+        let others = BTreeMap::from([("d".to_string(), retired)]);
+        let mut ledger =
+            FileLedger::beside(dir.path().join("ledger.json"), "laptop".into(), others);
+
+        ledger.record(record("d", false)).unwrap();
+        ledger
+            .update("d", &mut |r| Ok(r.prompt_sent = true))
+            .unwrap();
+
+        let entries = ledger.entries().unwrap();
+        assert_eq!(entries["d"].host.as_deref(), Some("laptop"));
+        assert!(entries["d"].prompt_sent);
     }
 
     #[test]

@@ -560,11 +560,13 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuses `name` while another host's member holds it, before anything is started.
+/// Refuses `name` while another host's unretired member holds it, before
+/// anything is started.
 pub fn ensure_name_here(ledger: &dyn Ledger, name: &str) -> Result<()> {
     let entries = ledger.entries().context("ledger")?;
     match entries
         .get(name)
+        .filter(|r| !r.retired)
         .and_then(|r| r.hosted_elsewhere(ledger.host()))
     {
         Some(host) => bail!("{name} runs on {host}; pick another name, or start it there"),
@@ -970,6 +972,24 @@ mod tests {
         assert!(herdr.tabs().is_empty());
         assert!(!root.path().join("proj/worktrees").exists());
         assert!(ledger.0.is_empty());
+    }
+
+    #[test]
+    fn a_name_another_host_holds_is_refused_until_that_member_retires() {
+        let mut ledger = MemLedger::default();
+        run(&herdr(), &mut ledger, &request("a")).unwrap();
+        ledger.0.get_mut("a").unwrap().host = Some("laptop".into());
+
+        let err = run(&herdr(), &mut ledger, &request("a")).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "name: a runs on laptop; pick another name, or start it there"
+        );
+
+        ledger.0.get_mut("a").unwrap().retired = true;
+        run(&herdr(), &mut ledger, &request("a")).unwrap();
+        assert_eq!(ledger.0["a"].host, None);
+        assert!(!ledger.0["a"].retired);
     }
 
     #[test]
