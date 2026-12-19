@@ -258,10 +258,13 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
             herd: req.herd.clone(),
             template: None,
             params: vec![],
-            values: vec![
+            values: [
                 ("switches".into(), config.switches.lines()),
                 ("review_rounds".into(), config.review_rounds.to_string()),
-            ],
+            ]
+            .into_iter()
+            .chain(config.gh_account)
+            .collect(),
             role: Some(Role::Lead),
             attended: None,
             no_slot: false,
@@ -293,8 +296,10 @@ pub fn rendered(paths: &Paths, herd: &str, name: &str, worktree: &Path) -> Resul
         ("switches", switches.as_str()),
         ("review_rounds", review_rounds.as_str()),
     ];
+    let gh_account = config.gh_account.as_ref();
+    let gh_account = gh_account.map(|(key, account)| (key.as_str(), account.as_str()));
     let text = Template::parse(&prompt.text)?
-        .render(&values.into_iter().collect())
+        .render(&values.into_iter().chain(gh_account).collect())
         .with_context(|| prompt.source.clone())?;
     Ok(LeadPrompt {
         text: text.trim_end().to_string(),

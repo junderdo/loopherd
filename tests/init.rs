@@ -430,14 +430,14 @@ fn the_worker_prompt_claims_builds_checks_opens_a_closing_pr_and_reports() {
 
     for expected in [
         r#"branch = "{type}/{number}-{slug}""#,
-        "GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets \
+        "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets \
          --comments",
-        "GH_TOKEN=$(gh auth token --user acme) gh issue comment {number} --repo acme/widgets \
+        "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue comment {number} --repo acme/widgets \
          --body \"claimed by {name}\"",
-        "GH_TOKEN=$(gh auth token --user acme) gh issue edit {number} --repo acme/widgets \
-         --add-assignee acme",
-        "GH_TOKEN=$(gh auth token --user acme) gh pr create --repo acme/widgets",
-        "GH_TOKEN=$(gh auth token --user acme) gh issue edit {number} --repo acme/widgets \
+        "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue edit {number} --repo acme/widgets \
+         --add-assignee {gh_account}",
+        "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets",
+        "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue edit {number} --repo acme/widgets \
          --add-label needs-info",
         "the {skill} skill",
         "cargo test",
@@ -5016,7 +5016,7 @@ fn the_local_worker_prompt_claims_and_resolves_by_editing_the_issue_file() {
         "`Status:` line to `needs-info`",
         "the {skill} skill",
         "cargo test",
-        "GH_TOKEN=$(gh auth token --user acme) gh pr create --repo acme/widgets --base main",
+        "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets --base main",
         "loopherd report --kind done",
     ] {
         assert!(
@@ -6613,8 +6613,8 @@ fn an_other_tracker_names_the_gh_account_for_pr_commands_only_with_a_github_orig
 
         let prompt = fixture.herd_get("template.issue.prompt");
         let lead = fs::read_to_string(fixture.herds().join("widgets-lead.md")).unwrap();
-        let note = "Run every gh command as acme, prefixed with\n\
-                    `GH_TOKEN=$(gh auth token --user acme)`";
+        let note = "Run every gh command as {gh_account}, prefixed with\n\
+                    `GH_TOKEN=$(gh auth token --user {gh_account})`";
         let fill_in = "Link it on task {number}, so the task closes when the PR merges. \
                        (fill in)\n6. Finish";
         for (what, text, expected) in [
@@ -6622,14 +6622,14 @@ fn an_other_tracker_names_the_gh_account_for_pr_commands_only_with_a_github_orig
             (
                 "prompt",
                 &prompt,
-                "`GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= \
+                "`GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= \
                  -c credential.helper='!gh auth git-credential' push -u origin HEAD`",
             ),
             (
                 "prompt",
                 &prompt,
-                "`GH_TOKEN=$(gh auth token --user acme) gh pr create --repo acme/widgets \
-                 --base main --head {branch} --assignee acme",
+                "`GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets \
+                 --base main --head {branch} --assignee {gh_account}",
             ),
             (
                 "prompt",
@@ -6640,13 +6640,13 @@ fn an_other_tracker_names_the_gh_account_for_pr_commands_only_with_a_github_orig
             (
                 "prompt",
                 &prompt,
-                "5. Push the branch as acme:\n   `GH_TOKEN",
+                "5. Push the branch as {gh_account}:\n   `GH_TOKEN",
             ),
             ("lead", &lead, note),
             (
                 "lead",
                 &lead,
-                "`! GH_TOKEN=$(gh auth token --user acme) gh pr merge <n> --repo acme/widgets",
+                "`! GH_TOKEN=$(gh auth token --user {gh_account}) gh pr merge <n> --repo acme/widgets",
             ),
         ] {
             assert_eq!(
@@ -7020,12 +7020,12 @@ fn a_credentials_herds_workers_push_and_run_gh_on_the_herds_token_when_their_san
         for (fixture, token, not) in [
             (
                 &hook,
-                "GH_TOKEN=$(gh auth token --user acme)",
+                "GH_TOKEN=$(gh auth token --user {gh_account})",
                 "${GH_TOKEN:-",
             ),
             (
                 &credentials,
-                "GH_TOKEN=${GH_TOKEN:-$(gh auth token --user acme)}",
+                "GH_TOKEN=${GH_TOKEN:-$(gh auth token --user {gh_account})}",
                 "GH_TOKEN=$(gh auth token",
             ),
         ] {
@@ -7159,7 +7159,7 @@ fn the_github_groom_prompt_defers_to_the_skill_and_writes_batch_lines_as_gh_comm
     assert_ok(&fixture.init(&["--with", "groom"]));
 
     let prompt = groom(&fixture)["prompt"].as_str().unwrap().to_string();
-    let gh = "GH_TOKEN=$(gh auth token --user acme) gh";
+    let gh = "GH_TOKEN=$(gh auth token --user {gh_account}) gh";
     for expected in [
         "Run `loopherd --skill --section groom` and follow it".to_string(),
         "Read docs/agents/issue-tracker.md and AGENTS.md first.".into(),
@@ -8088,7 +8088,7 @@ fn the_github_wayfinding_template_resolves_the_issue_with_its_skill_on_a_docs_br
     assert_eq!(template["merged"], issue["merged"]);
     assert_eq!(template["context_limit"], issue["context_limit"]);
     let prompt = template["prompt"].as_str().unwrap();
-    let gh = "GH_TOKEN=$(gh auth token --user acme) gh";
+    let gh = "GH_TOKEN=$(gh auth token --user {gh_account}) gh";
     for expected in [
         format!("`{gh} issue view {{number}} --repo acme/widgets --comments`"),
         format!(
@@ -8098,7 +8098,7 @@ fn the_github_wayfinding_template_resolves_the_issue_with_its_skill_on_a_docs_br
         "4. Commit its output (a research note, a decision record or a prototype) on {branch}."
             .into(),
         format!(
-            "`{gh} pr create --repo acme/widgets --base main --head {{branch}} --assignee acme"
+            "`{gh} pr create --repo acme/widgets --base main --head {{branch}} --assignee {{gh_account}}"
         ),
         "a three-line summary of the outcome".into(),
         "`Closes #{number}`".into(),
@@ -8722,11 +8722,11 @@ fn the_grill_prompt_claims_waits_grills_records_hands_in_and_focuses_the_shepher
         &[
             "You're {name}, grilling GitHub issue #{number} of acme/widgets\n\
              live with the human in this pane, on branch {branch} in {worktree}.",
-            "`GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --comments`",
+            "`GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --comments`",
             "Claim it first",
-            "`GH_TOKEN=$(gh auth token --user acme) gh issue comment {number} --repo acme/widgets \
+            "`GH_TOKEN=$(gh auth token --user {gh_account}) gh issue comment {number} --repo acme/widgets \
              --body \"claimed by {name}\"`",
-            "--add-assignee acme`",
+            "--add-assignee {gh_account}`",
             "Once claimed, end your turn without asking anything: the shepherd sends\n\
              background next with `loopherd tell`",
             "invoke the `grilling` skill",
@@ -8738,7 +8738,7 @@ fn the_grill_prompt_claims_waits_grills_records_hands_in_and_focuses_the_shepher
             "Show the human each implementation issue you'd file, in full, before\n  filing it",
             "suggest `/wayfinder`\n(mattpocock-skills)",
             "push -u origin HEAD`",
-            "gh pr create --repo acme/widgets --base main --head {branch} --assignee acme",
+            "gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account}",
             "the body ending with the line `Closes #{number}`.",
             "`herdr agent focus {shepherd_pane}`",
             "Do no close-out after the merge",
@@ -8789,7 +8789,7 @@ fn a_local_grill_resolves_its_issue_on_the_branch_and_hands_it_in_as_the_herd_do
     for (no_github, hand_in) in [
         (
             false,
-            "gh pr create --repo acme/widgets --base main --head {branch} --assignee acme",
+            "gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account}",
         ),
         (
             true,
@@ -9207,7 +9207,7 @@ fn the_github_grill_batch_prompt_posts_a_batch_waits_then_writes_the_accepted_de
 
     let prompt = grill_batch_prompt(&fixture);
 
-    let gh = "GH_TOKEN=$(gh auth token --user acme) gh";
+    let gh = "GH_TOKEN=$(gh auth token --user {gh_account}) gh";
     assert_has(
         &prompt,
         &[
@@ -9332,7 +9332,9 @@ fn a_failed_grill_batch_prompt_or_herd_file_write_leaves_no_file() {
     for file in ["widgets-grill-batch.md", "widgets.toml"] {
         let fixture = Fixture::new(&["acme"]);
 
-        let out = fixture.init_failing_to_write_with(file, &["--with", "grill-batch"]);
+        // A local herd's batch prompt is a block longer than its grill prompt, written before it.
+        let out = fixture
+            .init_failing_to_write_with(file, &["--tracker", "local", "--with", "grill-batch"]);
 
         assert_eq!(out.status.code(), Some(1), "{file}");
         assert!(!fixture.herds().exists(), "{file}");
@@ -9641,9 +9643,9 @@ fn the_local_grill_batch_prompt_posts_its_batch_as_a_commit_on_its_own_branch() 
             "`Batch grill {id}, round <k>`",
             "append it under {path}'s `## Comments` (adding the heading if it's missing) and commit. Push nothing yet.",
             "\"{id}: batch posted in {path} on {branch}, waiting on your answer\"",
-            "then set {path}'s `Status:` line to `needs-info grilling grill:batch`, commit, and push the branch as acme: `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper=",
+            "then set {path}'s `Status:` line to `needs-info grilling grill:batch`, commit, and push the branch as {gh_account}: `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper=",
             "opening no pull request (if it fails, report that instead). That lets the herd reap you",
-            "relays that answer checks out `origin/{branch}` detached in its own worktree, appends the answer under your batch in {path}, sets its `Status:` line back to `grilling grill:batch`, commits, pushes as acme with `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:{branch}` and switches back, then runs",
+            "relays that answer checks out `origin/{branch}` detached in its own worktree, appends the answer under your batch in {path}, sets its `Status:` line back to `grilling grill:batch`, commits, pushes as {gh_account} with `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:{branch}` and switches back, then runs",
             "The next feed fast-forwards {branch} to origin's",
             "`loopherd release --keep-branch {name}`",
         ],
@@ -9868,10 +9870,11 @@ fn with_grill_batch_a_local_herds_docs_and_lead_say_who_records_the_answer_and_r
         .expect("a ## Batch grills section")..];
     let lead = fs::read_to_string(fixture.herds().join("widgets-lead.md")).unwrap();
     let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for text in [
-        section,
-        &repo_file(&fixture, "docs/agents/loopherd.md"),
-        &lead,
+    // The docs are read wherever the relayer runs; the lead's prompt is filled on its host.
+    for (text, account) in [
+        (section, "acme"),
+        (&repo_file(&fixture, "docs/agents/loopherd.md"), "acme"),
+        (&lead, "{gh_account}"),
     ] {
         assert_has(
             &one_line(text),
@@ -9882,7 +9885,9 @@ fn with_grill_batch_a_local_herds_docs_and_lead_say_who_records_the_answer_and_r
                 "checks out `origin/<branch>` detached",
                 "appends the answer under the batch",
                 "back to `grilling grill:batch`",
-                "pushes as acme with `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:<branch>` and switches back",
+                &format!(
+                    "pushes as {account} with `GH_TOKEN=$(gh auth token --user {account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:<branch>` and switches back"
+                ),
                 "`loopherd release --keep-branch <member>`",
                 "fast-forwards the kept branch to origin's",
             ],
@@ -11100,7 +11105,8 @@ impl Fixture {
             })
             .unwrap_or_else(|| panic!("no claim check in\n{prompt}"))
             .replace("{number}", "4")
-            .replace("{name}", &format!("{herd}-4"));
+            .replace("{name}", &format!("{herd}-4"))
+            .replace("{gh_account}", "acme");
         self.gh_json("issue.json", issue);
         let out = self.run(
             fakes::snippet_sh()
@@ -11549,4 +11555,207 @@ fn a_failed_setup_check_is_warned_of_naming_loopherd_start_and_init_goes_on() {
         "{stderr}"
     );
     assert!(fixture.herds().join("widgets.toml").exists());
+}
+
+const WITH_EVERY_TEMPLATE: [&str; 6] = [
+    "--with",
+    "wayfinding",
+    "--with",
+    "grill-batch",
+    "--with",
+    "groom",
+];
+
+impl Fixture {
+    /// Replaces the herd init just wrote with the one in `golden`, a fixture
+    /// of `== <file>` sections.
+    fn write_herd_fixture(&self, golden: &str) {
+        let golden = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/init")
+                .join(golden),
+        )
+        .unwrap();
+        let repo = toml::Value::from(self.shown_repo().display().to_string());
+        let golden = golden
+            .replace("repo = \"<root>/widgets\"", &format!("repo = {repo}"))
+            .replace("<root>", &self.root.path().display().to_string());
+        for section in format!("\n{golden}").split("\n== ").skip(1) {
+            let (name, body) = section.split_once('\n').unwrap();
+            if name.starts_with("widgets") {
+                fs::write(self.herds().join(name), format!("{}\n", body.trim_end())).unwrap();
+            }
+        }
+    }
+
+    /// Every file in the herds directory, each under a `== <name>` line, with
+    /// the temp dir shown as `<root>`.
+    fn herd_files(&self) -> String {
+        let mut names: Vec<String> = fs::read_dir(self.herds())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let repo = toml::Value::from(self.shown_repo().display().to_string());
+        names
+            .iter()
+            .map(|name| {
+                let body = fs::read_to_string(self.herds().join(name)).unwrap();
+                format!("== {name}\n{body}")
+            })
+            .collect::<String>()
+            .replace(&format!("repo = {repo}"), "repo = \"<root>/widgets\"")
+            .replace(&self.root.path().display().to_string(), "<root>")
+    }
+
+    /// Every prompt of the herd: each template's and the lead's, inline or in a file.
+    fn herd_prompts(&self) -> Vec<(String, String)> {
+        let herd = herd_toml(self);
+        let prompt = |table: &toml::Table| match (table.get("prompt"), table.get("prompt_file")) {
+            (Some(prompt), _) => prompt.as_str().unwrap().to_string(),
+            (None, Some(file)) => {
+                fs::read_to_string(self.herds().join(file.as_str().unwrap())).unwrap()
+            }
+            (None, None) => String::new(),
+        };
+        let templates = herd["template"].as_table().unwrap();
+        let mut prompts: Vec<(String, String)> = templates
+            .iter()
+            .map(|(name, t)| (name.clone(), prompt(t.as_table().unwrap())))
+            .collect();
+        prompts.push(("lead".into(), prompt(herd["lead"].as_table().unwrap())));
+        prompts
+    }
+}
+
+#[test]
+fn with_every_template_init_writes_the_herd_byte_for_byte() {
+    let fixture = Fixture::new(&["acme"]);
+
+    assert_ok(&fixture.init(&WITH_EVERY_TEMPLATE));
+
+    let golden =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/init/github-every-template.txt");
+    assert_eq!(fixture.herd_files(), fs::read_to_string(&golden).unwrap());
+}
+
+#[test]
+fn init_names_the_gh_account_in_prompts_as_a_placeholder_and_in_checks_and_sources_literally() {
+    let fixture = Fixture::new(&["acme"]);
+
+    assert_ok(&fixture.init(&WITH_EVERY_TEMPLATE));
+
+    for (name, prompt) in fixture.herd_prompts() {
+        for literal in ["--user acme", "--assignee acme", " as acme", "\"acme\""] {
+            assert!(
+                !prompt.contains(literal),
+                "{name} has {literal:?}:\n{prompt}"
+            );
+        }
+        if name != "groom" {
+            assert!(prompt.contains("--user {gh_account})"), "{name}:\n{prompt}");
+        }
+    }
+    let herd = herd_toml(&fixture);
+    for (name, template) in herd["template"].as_table().unwrap() {
+        for check in ["done", "merged"] {
+            if let Some(check) = template.get(check) {
+                let check = check.as_str().unwrap();
+                assert!(check.contains("--user acme)"), "{name}: {check}");
+            }
+        }
+    }
+    for key in ["source", "backlog"] {
+        let source = herd["queue"][key].as_str().unwrap();
+        assert!(source.contains("--user acme)"), "{key}: {source}");
+        assert!(!source.contains("gh_account"), "{key}: {source}");
+    }
+}
+
+#[test]
+fn herd_upgrade_rewrites_a_pre_gh_account_herds_prompts_to_what_init_writes_now() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&WITH_EVERY_TEMPLATE));
+    let herd_file = fixture.herds().join("widgets.toml");
+    let files = [
+        "widgets.toml",
+        "widgets-lead.md",
+        "widgets-grill.md",
+        "widgets-grill-batch.md",
+    ];
+    let read = || -> Vec<String> {
+        files
+            .iter()
+            .map(|f| fs::read_to_string(fixture.herds().join(f)).unwrap())
+            .collect()
+    };
+    let today = read();
+    fixture.write_herd_fixture("github-before-gh-account.txt");
+    let checks_before = fs::read_to_string(&herd_file).unwrap();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n\n\n\n")
+    else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(shown.contains("gh-account — "), "{shown}");
+    assert_eq!(read(), today, "{shown}");
+    let upgraded = herd_toml(&fixture);
+    let before: toml::Table = checks_before.parse().unwrap();
+    assert_eq!(upgraded["queue"], before["queue"]);
+    for (name, template) in upgraded["template"].as_table().unwrap() {
+        for check in ["done", "merged"] {
+            assert_eq!(
+                template.get(check),
+                before["template"][name].get(check),
+                "{name} {check}"
+            );
+        }
+    }
+    assert_eq!(
+        text(
+            &fixture
+                .loopherd_on_terminal(&["herd", "upgrade", "widgets"], "")
+                .unwrap()
+                .stdout
+        ),
+        "herd widgets is up to date\r\n"
+    );
+}
+
+#[test]
+fn a_herd_whose_prompts_name_the_account_itself_still_diffs_clean() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&WITH_EVERY_TEMPLATE));
+    fixture.write_herd_fixture("github-before-gh-account.txt");
+
+    let out = fixture.init(&["--diff"]);
+
+    assert_ok(&out);
+    assert_eq!(text(&out.stdout), "");
+}
+
+#[test]
+fn a_rerun_moves_the_account_named_in_prompts_written_before_gh_account() {
+    let fixture = Fixture::new(&["acme", "bob"]);
+    assert_ok(&fixture.init(&WITH_EVERY_TEMPLATE));
+    fixture.write_herd_fixture("github-before-gh-account.txt");
+
+    assert_ok(&fixture.init(&["--gh-account", "bob"]));
+
+    for (name, prompt) in fixture.herd_prompts() {
+        for literal in ["--user acme", "--assignee acme", " as acme", "\"acme\""] {
+            assert!(
+                !prompt.contains(literal),
+                "{name} has {literal:?}:\n{prompt}"
+            );
+        }
+        if name != "groom" {
+            assert!(prompt.contains("--user bob)"), "{name}:\n{prompt}");
+        }
+    }
+    let merged = &herd_toml(&fixture)["template"]["issue"]["merged"];
+    assert!(merged.as_str().unwrap().contains("--user bob)"), "{merged}");
 }

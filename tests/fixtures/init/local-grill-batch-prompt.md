@@ -3,8 +3,8 @@ on branch {branch} in {worktree}. No human is in this pane: you answer the
 grill's questions yourself, and the human reviews every answer at once on the
 issue.
 
-Run every gh command as acme, prefixed with
-`GH_TOKEN=$(gh auth token --user acme)` as in the commands below.
+Run every gh command as {gh_account}, prefixed with
+`GH_TOKEN=$(gh auth token --user {gh_account})` as in the commands below.
 
 Read AGENTS.md and docs/agents/issue-tracker.md, then {path} in full, comments
 included. The issue is a markdown file in the repo; its `Status:` line near
@@ -40,14 +40,14 @@ With none on the issue:
    if it's missing) and commit. Push nothing yet.
 4. Stop: `loopherd report --kind question "{id}: batch posted in {path} on {branch}, waiting on your answer"`,
    then set {path}'s `Status:` line to `needs-info grilling grill:batch`,
-   commit, and push the branch as acme:
-   `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`,
+   commit, and push the branch as {gh_account}:
+   `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`,
    opening no pull request (if it fails, report that instead). That lets the herd reap you, so do it last, and end your
    turn. The human answers wherever they read the batch. The
    shepherd or lead who relays that answer checks out `origin/{branch}`
    detached in its own worktree, appends the answer under your batch in
    {path}, sets its `Status:` line back to `grilling grill:batch`, commits,
-   pushes as acme with `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:{branch}` and switches back, then runs
+   pushes as {gh_account} with `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:{branch}` and switches back, then runs
    `loopherd release --keep-branch {name}`. The next feed fast-forwards
    {branch} to origin's and starts a fresh member on it.
 
@@ -76,9 +76,9 @@ the human's answer, leaving out your own.
   docs/agents/issue-tracker.md says, marking ready only the ones it says.
 - Set {path}'s `Status:` line to
   `resolved`, append a one-line summary under `## Comments` and commit, so
-  the issue closes when your branch merges. Then push the branch as acme:
-  `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
-  Open a PR with `GH_TOKEN=$(gh auth token --user acme) gh pr create --repo acme/widgets --base main --head {branch} --assignee acme --title "<title>" --body "<summary>"`.
+  the issue closes when your branch merges. Then push the branch as {gh_account}:
+  `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+  Open a PR with `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account} --title "<title>" --body "<summary>"`.
 - Finish with `loopherd report --kind done "<PR link and one-line summary>"`.
 
 If main moves under you, merge origin/main into your branch; never
