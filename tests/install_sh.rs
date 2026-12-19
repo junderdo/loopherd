@@ -1346,6 +1346,7 @@ fn a_release_install_on_a_too_old_herdr_warns_skips_the_herdr_offers_and_install
         said.contains("skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then run this installer again"),
         "{said}"
     );
+    assert!(!said.contains(HERDR_OFFERS_SKIPPED_NO_TERMINAL), "{said}");
     assert!(!said.contains("herdr plugin at"), "{said}");
     assert!(!said.contains("Add herdr key bindings"), "{said}");
     assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
@@ -1356,6 +1357,39 @@ fn a_release_install_on_a_too_old_herdr_warns_skips_the_herdr_offers_and_install
         );
     }
     assert!(said.contains(DOCTOR_FAILS), "{said}");
+}
+
+const HERDR_OFFERS_SKIPPED_NO_TERMINAL: &str = "skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then run this installer again in a terminal to be asked";
+
+#[test]
+fn a_release_install_with_no_terminal_on_a_too_old_herdr_says_to_rerun_in_a_terminal() {
+    let release = Release::new("Linux", "x86_64");
+    release.herdr_lists_plugin("0.1.1", "github");
+    release.herdr_version("0.8.2");
+
+    let out = release.install(&[]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains(HERDR_TOO_OLD), "{said}");
+    assert!(said.contains(HERDR_OFFERS_SKIPPED_NO_TERMINAL), "{said}");
+    assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
+}
+
+#[test]
+fn without_jq_a_fresh_install_on_a_too_old_herdr_names_the_herdr_upgrade() {
+    let release = Release::new("Linux", "x86_64");
+    release.herdr_lists_plugin("0.1.1", "github");
+    release.herdr_version("0.8.2");
+
+    let out = release.run(INSTALL_SH, &release.path_without_jq(), &[]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains(HERDR_TOO_OLD), "{said}");
+    assert!(said.contains(HERDR_OFFERS_SKIPPED_NO_TERMINAL), "{said}");
+    assert!(said.contains(NEEDS_JQ), "{said}");
+    assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
 }
 
 #[test]

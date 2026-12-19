@@ -1240,9 +1240,12 @@ prompt = "work {key}"
         let err = format!("{:#}", apply(&paths, edits).unwrap_err());
 
         unlock(&locked);
+        let lead = locked.canonicalize().unwrap().join("h-lead.md");
         let grill = paths.herds_dir().join("h-grill.md").display().to_string();
         let (failed, left) = err.split_once("; left changed: ").expect(&err);
-        assert!(failed.ends_with("Permission denied (os error 13)"), "{err}");
+        let write = format!("write {}: ", lead.display());
+        assert!(failed.starts_with(&write), "{err}");
+        assert!(failed.contains("Permission denied"), "{err}");
         assert_eq!(left, grill);
         assert!(!err.contains("h.toml"), "{err}");
         assert_eq!(read(&paths, "h.toml"), HERD);
