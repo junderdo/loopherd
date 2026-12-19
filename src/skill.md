@@ -461,10 +461,10 @@ What differs from the shepherd:
   runs `loopherd revive`, which prompts you
   to re-arm whenever nothing holds `watch-<your name>.lock`, whether herdr
   resumed you or revive did, unless your handoff is waiting: then nothing
-  prompts you, and a restart puts you on it. A watch holding it that outlived your Claude
-  is ended first (`ended stale watch pid <n>`). Re-read `loopherd status` and `loopherd reports
-  --all --tail 40` (for a fuller history, `--since <time>` or plain
-  `--all`) and the skill's Lead section (`loopherd --skill --section
+  prompts you, and a restart puts you on it once revive's line for you
+  leads with no watch-lock fault (which exits 1: `loopherd docs revive`). A watch holding it that outlived your Claude
+  is ended first. Re-read `loopherd status` and `loopherd reports
+  --all --tail 40` (as on each wake) and the skill's Lead section (`loopherd --skill --section
   lead`, not the whole skill), then arm your watch again.
 - **On each wake** re-read `loopherd status` and `loopherd reports --all
   --tail 40` (for a fuller history, `--since <time>` or plain `--all`)
