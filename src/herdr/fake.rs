@@ -128,6 +128,8 @@ struct State {
     refuse_popup: bool,
     /// Sidebar labels by pane.
     labels: Vec<(String, String)>,
+    /// What `pane process-info` reports by pane, in place of its default.
+    foregrounds: Vec<(String, ForegroundProcess)>,
     label_calls: u32,
     /// Visible text by pane; a pane without one reads as empty.
     screens: Vec<(String, String)>,
@@ -330,6 +332,8 @@ pub struct FakeHerdr {
     /// `pane process-info` leaves out each process's argv, as herdr does
     /// for one in state D, Z or X.
     pub omit_argv: bool,
+    /// `pane process-info` fails for this one pane without saying it's missing, as a timeout does.
+    pub fail_process_info_of: Option<String>,
     /// `pane get` fails as [`Self::fail_pane_get`] does once any pane has moved.
     pub fail_pane_get_after_move: bool,
     /// `agents()` fails as herdr answering in a shape loopherd can't parse.
@@ -377,6 +381,7 @@ impl FakeHerdr {
             fail_swap: false,
             fail_panes_in: false,
             omit_argv: false,
+            fail_process_info_of: None,
             unnamed_plugin_panes: false,
             fail_wait: false,
             fail_visible_text: false,
@@ -611,6 +616,17 @@ impl FakeHerdr {
         let mut state = self.state.lock().unwrap();
         let pane = state.panes.iter_mut().find(|p| p.id == pane_id);
         pane.expect("fake pane").label = Some(label.to_string());
+    }
+
+    /// `pane process-info` reports `name` running `argv` in `pane_id`.
+    pub fn set_foreground(&self, pane_id: &str, name: &str, argv: &[&str]) {
+        let process = ForegroundProcess {
+            name: name.into(),
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+        };
+        let mut state = self.state.lock().unwrap();
+        state.foregrounds.retain(|(p, _)| p != pane_id);
+        state.foregrounds.push((pane_id.into(), process));
     }
 
     /// The human's client shows `pane_id`'s tab.
@@ -955,7 +971,13 @@ impl Herdr for FakeHerdr {
                 anyhow::Error::new(PaneNotFound).context(format!("pane {pane_id} not found"))
             );
         }
+        if self.fail_process_info_of.as_deref() == Some(pane_id) {
+            bail!("herdr pane process-info timed out");
+        }
         state.read_runtime(pane_id)?;
+        if let Some((_, process)) = state.foregrounds.iter().find(|(p, _)| p == pane_id) {
+            return Ok(vec![process.clone()]);
+        }
         let (name, argv) = match state.plugin_pane_ids.iter().any(|p| p == pane_id) {
             true => ("loopherd", vec!["/bin/loopherd".into(), "view".into()]),
             false => ("bash", vec!["/bin/bash".into()]),
