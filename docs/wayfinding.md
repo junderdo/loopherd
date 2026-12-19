@@ -349,6 +349,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D340](decisions/D340.md) | From LH-1155, amends D176: an edit keeps each untouched line's own ending byte for byte, `\r\r\n` included, and ends the lines it writes as most of the file's lines are (LF on a tie), not as its first line is. |
 | [D342](decisions/D342.md) | From LH-1364, for loopherd-cloud: a write body holding a number the cloud wouldn't store exactly (non-finite, or above 2^53 with its value lost, however spelled) is refused `bad_message` with its `write_id`, and `-0` is stored as `0`, so every stored body equals the one written; serve differs only in taking integers above 2^53 that fit a u64/i64; the refusal stands over LH-1369's storing bodies as written. |
 | [D343](decisions/D343.md) | From LH-1056, amends D243: the shepherd's watch checks a led herd's lead locks again once its round's checks, unled herds' included, have run, and drops that herd's attended events if one is held. Every watch keys an attended member's merged-check `failing`/`recovered` `… <name> merged since <created>`. Each watch keeps its own streak, so the shepherd repeats an open lead's `failing` once. |
+| [D345](decisions/D345.md) | From LH-1057, amends D243, D140: the shepherd counts a led herd's two unwatched rounds per run of its watch, not across runs, so a run that wakes before its second round every time never covers that herd's attended `merged`; the grill's close-out prompt announces it, and nothing does for a grill that can't prompt. |
 
 ## Emerging model
 
