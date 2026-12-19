@@ -31,6 +31,15 @@ pub struct ConfigFile {
     pub view: Option<ViewConfig>,
     pub doctor: Option<DoctorConfig>,
     pub authority: Option<AuthoritySetting>,
+    /// This machine's host label, which its members' ledger records carry;
+    /// unset, its hostname.
+    pub host: Option<String>,
+    /// A herd's repo on this machine, by herd, where it isn't the herd's `repo`.
+    #[serde(default)]
+    pub repos: BTreeMap<String, String>,
+    /// The `gh` login a herd's members use on this machine, by herd.
+    #[serde(default)]
+    pub gh_accounts: BTreeMap<String, String>,
     /// Read and checked by `notify`, so a broken table can't cost the rest.
     #[serde(rename = "notify")]
     _notify: Option<toml::Value>,
@@ -178,6 +187,17 @@ pub fn set_joined_authority(config: &Path, url: &str) -> Result<()> {
             None => lift_header(doc),
         }
         replace_value(doc.as_table_mut(), "authority", Value::from(url));
+        Ok(())
+    })
+}
+
+/// Writes `host = "<label>"`, replacing an earlier one.
+pub fn set_host(config: &Path, label: &str) -> Result<()> {
+    edit(config, |doc| {
+        if doc.get("host").is_none() {
+            lift_header(doc);
+        }
+        replace_value(doc.as_table_mut(), "host", Value::from(label));
         Ok(())
     })
 }
@@ -1658,6 +1678,28 @@ mod authority_tests {
         let (_dir, serving) = file(text);
         assert!(set_hosted_authority(&serving, "https://cloud.example:443").is_err());
         assert_eq!(fs::read_to_string(&serving).unwrap(), text);
+    }
+
+    #[test]
+    fn setting_the_host_writes_it_and_keeps_the_rest() {
+        let (_dir, config) = file("# mine\n\n[view]\ntheme = \"dark\"\n");
+        set_host(&config, "laptop-2").unwrap();
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "# mine\nhost = \"laptop-2\"\n\n[view]\ntheme = \"dark\"\n"
+        );
+        set_host(&config, "laptop-3").unwrap();
+        assert_eq!(read(&config).unwrap().host.as_deref(), Some("laptop-3"));
+    }
+
+    #[test]
+    fn a_host_names_each_herds_repo_and_gh_account_there() {
+        let (_dir, config) = file(
+            "host = \"laptop-2\"\n\n[repos]\nalpha = \"~/src/alpha\"\n\n[gh_accounts]\nalpha = \"me-work\"\n",
+        );
+        let file = read(&config).unwrap();
+        assert_eq!(file.repos["alpha"], "~/src/alpha");
+        assert_eq!(file.gh_accounts["alpha"], "me-work");
     }
 
     #[test]

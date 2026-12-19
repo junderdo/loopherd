@@ -129,8 +129,10 @@ pub fn revive(
         let only = entries
             .remove(name)
             .ok_or_else(|| anyhow!("{name} is not in the ledger"))?;
+        crate::retire::refuse_hosted_elsewhere(&only, ledger.host())?;
         entries = BTreeMap::from([(name.clone(), only)]);
     }
+    entries.retain(|_, r| r.hosted_elsewhere(ledger.host()).is_none());
     if let Some(here) = &req.startup {
         entries.retain(|_, r| r.socket.as_ref() == Some(here));
     }
@@ -1582,6 +1584,7 @@ mod tests {
     fn record(name: &str, cwd: &Path) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,
@@ -2282,6 +2285,33 @@ mod tests {
             vec!["--resume", "live", "--model", "opus"]
         );
         assert_eq!(ledger.0["a"].session_id.as_deref(), Some("live"));
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_is_left_alone_and_refused_by_name() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let away = AgentRecord {
+            host: Some("laptop".into()),
+            ..record("a", cwd.path())
+        };
+        let mut ledger = ledger([away]);
+
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        let named = ReviveRequest {
+            name: Some("a".into()),
+            ..request()
+        };
+        let refused = revive(&herdr, &herdr_server(), &mut ledger, &named, &|s| {
+            s.to_string()
+        });
+
+        assert_eq!((out.as_str(), code), ("", 0));
+        assert_eq!(
+            format!("{:#}", refused.unwrap_err()),
+            "refused: a runs on laptop; run it there"
+        );
+        assert!(herdr.started().is_empty());
     }
 
     #[test]

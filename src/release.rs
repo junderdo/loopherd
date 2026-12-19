@@ -40,6 +40,7 @@ pub fn release(
     let Some(record) = others.remove(name) else {
         bail!("{name} is not in the ledger");
     };
+    crate::retire::refuse_hosted_elsewhere(&record, ledger.host())?;
     if !record.retired {
         bail!("refused: {name} is not retired; only a retired member's task can be fed again");
     }
@@ -267,6 +268,7 @@ mod tests {
     fn record(name: &str, repo: PathBuf, retired: bool) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,
@@ -733,6 +735,23 @@ mod tests {
         assert!(
             msg.contains(&format!("herdr agent rename {pane} <label>")),
             "{msg}"
+        );
+        assert_eq!(s.ledger.0["zpr-1"].released_at, None);
+    }
+
+    #[test]
+    fn refuses_a_member_hosted_elsewhere_before_asking_herdr_of_its_session() {
+        let mut s = Setup::new();
+        let mut r = record("zpr-1", s.repo.clone(), true);
+        r.host = Some("laptop".into());
+        r.socket = Some("/run/other/herdr.sock".into());
+        s.add(r);
+
+        let err = s.release("zpr-1", Fate::Clear).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "refused: zpr-1 runs on laptop; run it there"
         );
         assert_eq!(s.ledger.0["zpr-1"].released_at, None);
     }

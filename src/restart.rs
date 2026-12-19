@@ -520,7 +520,13 @@ pub fn schedule_self(
         )
     })?;
     let entries = ledger.entries()?;
-    let member = member_of_own_pane(&entries, pane, own_lineage, herdr.socket().as_deref())
+    let member = member_of_own_pane(
+        &entries,
+        pane,
+        own_lineage,
+        herdr.socket().as_deref(),
+        ledger.host(),
+    )
         .ok_or_else(|| {
             anyhow!(
                 "no member runs in pane {pane} of this herdr, and no shepherd handoff is recorded for this pane and Claude"
@@ -740,6 +746,7 @@ mod tests {
     fn record(name: &str) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,

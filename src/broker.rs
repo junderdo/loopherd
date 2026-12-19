@@ -830,6 +830,9 @@ fn retire(
 ) -> Result<i32> {
     use crate::ledger::Outcome;
     use crate::retire::{refuse_own_lead, refuse_unfinished, retire_and_close};
+    if let Some(record) = ctx.ledger.entries()?.get(name) {
+        crate::retire::refuse_hosted_elsewhere(record, ctx.ledger.host())?;
+    }
     let caller = &ctx.caller;
     let pane = caller.pane.as_deref().map(|id| tool_hook::Pane {
         id,
@@ -979,6 +982,7 @@ impl Ctx<'_> {
             caller.pane.as_deref(),
             &caller.lineage,
             caller.socket.as_deref(),
+            self.ledger.host(),
             caller.workspace.clone(),
         ))
     }
@@ -5148,6 +5152,59 @@ mod tests {
         let why = "refused: lh-9 isn't a member of lead-h's herd, and lead-h runs this loopherd";
         assert_eq!(format!("{:#}", close.unwrap_err()), why);
         assert_eq!(format!("{:#}", release.unwrap_err()), why);
+    }
+
+    #[test]
+    fn a_retire_of_a_member_hosted_elsewhere_is_refused_before_asking_herdr_of_its_session() {
+        let world = World::new();
+        let mut away = member("lh-9", Some("h"));
+        away.host = Some("laptop".into());
+        away.socket = Some("/run/other/herdr.sock".into());
+        world.add(away);
+        let herdr = FakeHerdr::new(&[]);
+        let mut ledger = world.ledger();
+        let mut ctx = Ctx {
+            shepherd: &crate::authority::MemShepherd::default(),
+            herdr: &herdr,
+            ledger: &mut ledger,
+            paths: &world.paths,
+            mailboxes: &FileMailboxes::in_state(world.paths.state_dir()),
+            handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
+            paused: &crate::pause::FilePaused::new(&world.paths.paused),
+            locks: &world.paths.locks(),
+            gates: &crate::gate_runs::FileGates::new(world.paths.state_dir()),
+            procs: &crate::process::ProcFs,
+            claude_dir: None,
+            caller: Caller {
+                requested: None,
+                pane: None,
+                socket: None,
+                lineage: vec![],
+                workspace: None,
+                process: me(),
+                lead: None,
+                requester: None,
+            },
+            live: same_session,
+            spawn_waiter: no_waiter,
+            prs: &NO_PRS,
+            lfs: &crate::lfs_lock::GitLfs,
+        };
+        let mut kept = Kept::default();
+
+        for op in [
+            retire_op("lh-9", false, false),
+            retire_op("lh-9", true, false),
+            retire_op("lh-9", true, true),
+        ] {
+            let err = op.carry_out(&mut ctx, &mut kept).unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                "refused: lh-9 runs on laptop; run it there"
+            );
+        }
+        assert!(!world.ledger().entries().unwrap()["lh-9"].retired);
+        assert_eq!(herdr.calls(), 0);
     }
 
     #[test]
