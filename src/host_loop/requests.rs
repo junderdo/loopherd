@@ -393,6 +393,19 @@ impl Request {
 pub struct Done {
     pub code: i32,
     pub message: String,
+    /// The authority refused the request at once, as its host wasn't connected, so nothing ran.
+    pub unreached: bool,
+}
+
+impl Done {
+    /// The answer to a request the authority refused because `host` isn't connected.
+    pub fn not_connected(host: &str) -> Done {
+        Done {
+            code: REFUSED,
+            message: format!("refused: {}", LogError::HostNotConnected(host.into())),
+            unreached: true,
+        }
+    }
 }
 
 /// Who writes a host's events, as their write IDs show: `serve`, which is
@@ -587,6 +600,7 @@ impl Requests {
                             "refused: a member's host runs only {} of the requests addressed to it, not {verb}",
                             MEMBER_HOST_VERBS.join(", ")
                         ),
+                        unreached: false,
                     };
                     (refused, None)
                 }
@@ -597,6 +611,7 @@ impl Requests {
                     done = Done {
                         code: 1,
                         message: format!("append {id}: {e}"),
+                        unreached: false,
                     };
                 }
             }
@@ -706,13 +721,11 @@ pub fn send(
         body["host"] = json!(to);
     }
     let seq = match append_retrying(log, herd, write_id, body) {
-        Err(e) if matches!(e.downcast_ref(), Some(LogError::HostNotConnected(_))) => {
-            return Ok(Done {
-                code: REFUSED,
-                message: format!("refused: {}", e.root_cause()),
-            });
-        }
-        sent => sent?,
+        Err(e) => match e.downcast_ref() {
+            Some(LogError::HostNotConnected(host)) => return Ok(Done::not_connected(host)),
+            _ => return Err(e),
+        },
+        Ok(seq) => seq,
     };
     let host = match to {
         Some(to) => Answerer::Host(to.into()),
@@ -748,6 +761,7 @@ pub fn send(
                 return Ok(Done {
                     code: event.body["code"].as_i64().unwrap_or(1) as i32,
                     message: event.body["message"].as_str().unwrap_or_default().into(),
+                    unreached: false,
                 });
             }
             Ok(Ok(_)) => {}
@@ -961,6 +975,7 @@ impl Desk<'_> {
                 let done = Done {
                     code: REFUSED,
                     message: why,
+                    unreached: false,
                 };
                 return (done, None);
             }
@@ -972,6 +987,7 @@ impl Desk<'_> {
                 let done = Done {
                     code: 1,
                     message: format!("{e:#}"),
+                    unreached: false,
                 };
                 return (done, None);
             }
@@ -1019,6 +1035,7 @@ impl Desk<'_> {
         let done = Done {
             code,
             message: kept.0.join("\n"),
+            unreached: false,
         };
         (done, logged)
     }
@@ -1046,7 +1063,9 @@ impl Desk<'_> {
                 match entries.contains_key(&member) {
                     true => drop(ledger.update(&member, &mut |r| {
                         // Feed records after_merge here, which the member's host never reads.
-                        let after_merge = record.after_merge.clone().or(r.after_merge.take());
+                        let same_run = r.created == record.created;
+                        let kept = r.after_merge.take().filter(|_| same_run);
+                        let after_merge = record.after_merge.clone().or(kept);
                         *r = (*record).clone();
                         r.after_merge = after_merge;
                         Ok(())
@@ -1986,6 +2005,7 @@ mod tests {
         let told = Done {
             code: 0,
             message: "told lh-1; it's working".into(),
+            unreached: false,
         };
         assert_eq!(answers, [told.clone(), told]);
         assert_eq!(host.herdr.prompts().len(), 1);
@@ -2893,6 +2913,7 @@ mod tests {
             Done {
                 code: 0,
                 message: "told lh-1; it's working".into(),
+                unreached: false,
             }
         );
         assert_eq!(
@@ -3003,6 +3024,37 @@ mod tests {
         let stored = &authority.ledger().entries().unwrap()["lt-1"];
         assert!(stored.retired);
         assert_eq!(stored.after_merge, Some(crate::ledger::AfterMerge::Noted));
+    }
+
+    #[test]
+    fn a_laptops_member_set_for_a_new_run_under_the_name_drops_the_old_runs_after_merge() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let mut authority = EmbeddedAuthority::at(host.state());
+        authority
+            .ledger_mut()
+            .update("lt-1", &mut |r| {
+                r.retired = true;
+                r.after_merge = Some(crate::ledger::AfterMerge::Noted);
+                Ok(())
+            })
+            .unwrap();
+        let readded = AgentRecord {
+            created: "2026-12-18T00:00:00Z".into(),
+            ..laptops("lt-1")
+        };
+        let record = json!({"record": serde_json::to_value(&readded).unwrap()});
+        host.send(
+            "alpha",
+            "laptop-1",
+            laptop(host_verb("member_set", "lt-1", record)),
+        );
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(answers(&host, "alpha"), [(0, String::new())]);
+        assert_eq!(authority.ledger().entries().unwrap()["lt-1"], readded);
     }
 
     #[test]

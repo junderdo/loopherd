@@ -894,6 +894,7 @@ fn feed(
         let mut fed =
             crate::feed::feed(ctx.herdr, ctx.ledger, ctx.paths, &req, inherited.as_deref())?;
         drop(lock);
+        crate::feed::send_elsewhere(&req, &mut fed);
         for line in &fed.lines {
             sink.out(line);
         }
@@ -4725,6 +4726,7 @@ mod tests {
                 done: requests::Done {
                     code,
                     message: message.into(),
+                    unreached: false,
                 },
                 sent: Mutex::default(),
                 waits: Mutex::default(),

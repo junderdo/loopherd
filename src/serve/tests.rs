@@ -1613,6 +1613,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
         Done {
             code: 0,
             message: "told lh-1; it's working".into(),
+            unreached: false,
         }
     );
     assert_eq!(
