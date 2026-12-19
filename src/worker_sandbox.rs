@@ -200,6 +200,14 @@ pub fn prepare(
 ) -> Result<Launch> {
     let worker = herd_worker(paths, name, &member.herd)?;
     if worker.sandbox == WorkerSandbox::Off {
+        // A credentials lead started before its herd's sandbox was turned off still feeds.
+        if herd::guards_by_credentials(paths, &member.herd)? {
+            let why = herd::credentials_with_workers_unrequired(&member.herd, worker.sandbox);
+            return Err(NotStarted(format!(
+                "{name} can't start with merge_guard = \"credentials\": {why}"
+            ))
+            .into());
+        }
         return Ok(Launch::Off);
     }
     let Judged {
@@ -2299,6 +2307,33 @@ mod tests {
                 "{mode}"
             );
             assert!(!h.paths.config_dir().join("sandbox").exists(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_credentials_herds_worker_with_its_sandbox_off_or_unset_isnt_started() {
+        for worker in ["sandbox = \"off\"", ""] {
+            let h = credentials_herd(worker);
+
+            let err = prepare(
+                &h.paths,
+                "w1",
+                &member(Some(&worktree_of(&h))),
+                ArgsFrom::Fresh,
+                &blocked,
+            )
+            .unwrap_err();
+
+            assert!(err.downcast_ref::<NotStarted>().is_some(), "{worker}");
+            assert_eq!(
+                format!("{err:#}"),
+                "w1 can't start with merge_guard = \"credentials\": its workers must run \
+                 sandboxed, or it could have one merge or force-push as you, and [worker] \
+                 sandbox is \"off\", not \"require\"; run loopherd herd set h worker.sandbox \
+                 '\"require\"', or loopherd herd set h lead.merge_guard '\"hook\"'",
+                "{worker}"
+            );
+            assert!(!h.paths.config_dir().join("sandbox").exists(), "{worker}");
         }
     }
 

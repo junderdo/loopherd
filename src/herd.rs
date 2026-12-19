@@ -1789,6 +1789,16 @@ pub fn credentials_with_workers_unrequired(herd: &str, sandbox: WorkerSandbox) -
     )
 }
 
+/// The `herd set` commands that switch herd `herd`'s lead to `merge_guard =
+/// "credentials"`, requiring its workers' sandbox first where it doesn't yet.
+pub fn set_credentials_guard(paths: &Paths, herd: &str) -> String {
+    let set_guard = format!("loopherd herd set {herd} lead.merge_guard '\"credentials\"'");
+    match worker(paths, herd).map(|w| w.sandbox) {
+        Ok(WorkerSandbox::Require) => set_guard,
+        _ => format!("loopherd herd set {herd} worker.sandbox '\"require\"', then {set_guard}"),
+    }
+}
+
 fn workers_unrequired(sandbox: WorkerSandbox) -> String {
     format!(
         "its workers must run sandboxed, or it could have one merge or force-push as you, and \
