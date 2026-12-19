@@ -5863,6 +5863,32 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_reused_detached_worker_clone_names_every_lock_an_interrupted_move_left() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "groom-h").unwrap();
+        let ours = head(&wt);
+        land_tracked_file(root.path(), &repo, "new.txt");
+        let left = ["index.lock", "HEAD.lock", "refs/remotes/origin/main.lock"]
+            .map(|lock| wt.join(".git").join(lock));
+        for lock in &left {
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(lock, "").unwrap();
+        }
+
+        let err = ensure_detached_clone(&repo, "groom-h").unwrap_err();
+
+        let err = format!("{err:#}");
+        for lock in &left {
+            assert!(err.contains(&lock.display().to_string()), "{err}");
+            assert!(lock.exists());
+        }
+        assert!(err.contains("interrupted"), "{err}");
+        assert_eq!(head(&wt), ours);
+        assert!(!wt.join("new.txt").exists());
+    }
+
+    #[test]
     fn a_reused_detached_worker_clone_with_its_own_commits_or_tracked_changes_is_refused_and_left_alone()
      {
         let own_commit = |wt: &Path| commit(wt, "left behind");
