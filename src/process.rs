@@ -353,16 +353,21 @@ mod os {
         let mine = session(std::process::id());
         let mut working = WorkingIn::default();
         for (pid, _, image) in snapshot() {
-            if mine.is_none() || session(pid) != mine {
-                continue;
+            match super::classify(mine, session(pid)) {
+                super::Scan::Skip => {}
+                super::Scan::Unread => working.unread += 1,
+                super::Scan::Walk => match cwd(pid) {
+                    Some(cwd) if within(&cwd, &dir) => {
+                        working.named.push(format!("{image} (pid {pid})"))
+                    }
+                    Some(_) => {}
+                    None => working.unread += 1,
+                },
             }
-            match cwd(pid) {
-                Some(cwd) if within(&cwd, &dir) => {
-                    working.named.push(format!("{image} (pid {pid})"))
-                }
-                Some(_) => {}
-                None => working.unread += 1,
-            }
+        }
+        if !matches!(mine, Some(1..)) {
+            // An empty snapshot must still not read as nothing working there.
+            working.unread = working.unread.max(1);
         }
         working
     }
@@ -730,6 +735,28 @@ pub struct WorkingIn {
 
 #[cfg(windows)]
 pub use os::{alive, working_in};
+
+/// What the clone-holder scan does with one process, given loopherd's
+/// session and the process's (`None` where it can't be read).
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq)]
+enum Scan {
+    Skip,
+    Walk,
+    Unread,
+}
+
+/// Unreadable sessions count as unread, never as nothing working there. In
+/// session 0 (a service, an SSH login, a CI runner) no process is walked,
+/// since every service shares it.
+#[cfg(any(windows, test))]
+fn classify(mine: Option<u32>, theirs: Option<u32>) -> Scan {
+    match (mine, theirs) {
+        (None | Some(0), _) | (_, None) => Scan::Unread,
+        (Some(mine), Some(theirs)) if mine != theirs => Scan::Skip,
+        _ => Scan::Walk,
+    }
+}
 
 /// `pid` and every process started under it, each with its start, so
 /// [`stop_tree`] later ends none whose pid was reused.
@@ -1252,6 +1279,34 @@ mod tests {
         let started = |pid| Some(if pid == 20 { 100 } else { u64::from(pid) });
 
         assert_eq!(pids(&tree_of(10, &LISTED, started, 100)), [10, 30]);
+    }
+
+    #[test]
+    fn when_loopherds_own_session_is_unreadable_every_process_is_unread() {
+        assert_eq!(classify(None, Some(1)), Scan::Unread);
+        assert_eq!(classify(None, None), Scan::Unread);
+    }
+
+    #[test]
+    fn when_loopherd_runs_in_session_0_every_process_is_unread() {
+        assert_eq!(classify(Some(0), Some(0)), Scan::Unread);
+        assert_eq!(classify(Some(0), Some(1)), Scan::Unread);
+    }
+
+    #[test]
+    fn a_process_whose_session_is_unreadable_is_counted_as_unread() {
+        assert_eq!(classify(Some(1), None), Scan::Unread);
+    }
+
+    #[test]
+    fn a_process_in_another_session_is_skipped() {
+        assert_eq!(classify(Some(1), Some(0)), Scan::Skip);
+        assert_eq!(classify(Some(1), Some(2)), Scan::Skip);
+    }
+
+    #[test]
+    fn a_process_in_loopherds_own_session_is_walked() {
+        assert_eq!(classify(Some(1), Some(1)), Scan::Walk);
     }
 
     #[test]
