@@ -159,6 +159,8 @@ case "$*" in
     ! (: </dev/tty) 2>/dev/null || echo "listed with a terminal" >> '{stub_dir}/list-tty'
     [ ! -e '{stub_dir}/list-fails' ] || exit 1
     cat '{stub_dir}/list.json' 2>/dev/null || echo '{{"id":"cli:plugin","result":{{"plugins":[],"type":"plugin_list"}}}}' ;;
+  "plugin install --help")
+    cat '{stub_dir}/install-help' 2>/dev/null || echo 'Usage: herdr plugin install <source>' ;;
   "plugin install"* | "plugin update"*)
     [ ! -e '{stub_dir}/fails' ] || {{ echo "herdr: no network" >&2; exit 1; }}
     [ ! -e '{stub_dir}/updated.json' ] || mv '{stub_dir}/updated.json' '{stub_dir}/list.json'
@@ -220,6 +222,15 @@ exec "$@"
     /// supports; without it, loopherd is a release too old to say.
     fn supports_herdr_from(&self, min: &str) {
         fs::write(self.stub.join("min-herdr"), format!("{min}\n")).unwrap();
+    }
+
+    /// Makes the stub's `plugin install --help` name `--ref`, as herdr 0.9.4 and later do.
+    fn installs_at_a_ref(&self) {
+        fs::write(
+            self.stub.join("install-help"),
+            "Usage: herdr plugin install <source> [--ref <REF>]\n",
+        )
+        .unwrap();
     }
 
     fn herdr_version(&self, version: &str) {
@@ -1480,6 +1491,46 @@ fn on_a_terminal_herdr_runs_that_ask_nothing_get_no_terminal_for_stdin() {
             fs::read_to_string(sandbox.stub.join("read-the-terminal")).unwrap_or_default(),
             "",
             "{run}"
+        );
+    }
+}
+
+#[test]
+fn a_release_installs_herdr_calls_that_ask_nothing_get_no_terminal_for_stdin() {
+    let fresh_at_a_ref = Sandbox::new();
+    fresh_at_a_ref.installs_at_a_ref();
+    let fresh_without_a_ref = Sandbox::new();
+    let older_without_plugin_update = Sandbox::new();
+    older_without_plugin_update.installed("0.2.9", "github");
+    older_without_plugin_update.herdr_version("0.9.3");
+    for (sandbox, versions_read) in [
+        (fresh_at_a_ref, 0),
+        (fresh_without_a_ref, 1),
+        (older_without_plugin_update, 2),
+    ] {
+        let shell = format!(
+            "LOOPHERD_EXTRAS_RELEASE=v0.3.0 exec '{}' --with-herdr-plugin",
+            sandbox.root.join("scripts/install").display()
+        );
+
+        let Some(said) = sandbox.shell_on_terminal(&sandbox.path(), &shell, "") else {
+            return;
+        };
+
+        let calls = sandbox.herdr_calls();
+        assert!(
+            calls.contains(&"herdr plugin install --help".to_string()),
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls.iter().filter(|c| *c == "herdr --version").count(),
+            versions_read,
+            "{calls:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(sandbox.stub.join("read-the-terminal")).unwrap_or_default(),
+            "",
+            "{said}"
         );
     }
 }
