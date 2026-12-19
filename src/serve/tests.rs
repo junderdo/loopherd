@@ -545,20 +545,58 @@ fn join_refuses_with_a_live_embedded_herd_naming_it_before_asking_for_a_code() {
 #[test]
 fn a_rejoin_under_another_device_refuses_naming_the_members_that_carry_the_old_one() {
     let dir = TempDir::new().unwrap();
-    let laptop = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
     let carried = live_in(&["alpha", "beta"], Some("laptop"));
-    for host in [false, true] {
+    let labelled = |laptop: &Path| {
+        std::fs::write(laptop.join("config.toml"), "host = \"laptop\"\n").unwrap();
+    };
+    let paired = |laptop: &Path| {
+        std::fs::create_dir_all(laptop.join("authority")).unwrap();
+        let client = r#"{"url": "https://desk.lan:7443", "device": "laptop", "token": "t"}"#;
+        std::fs::write(laptop.join("authority/client.json"), client).unwrap();
+    };
+    type Setup<'a> = &'a dyn Fn(&Path);
+    let cases: [(Setup, bool); 2] = [(&labelled, false), (&paired, true)];
+    for (setup, host) in cases {
+        let laptop = TempDir::new().unwrap();
+        setup(laptop.path());
+        let before = std::fs::read_dir(laptop.path()).unwrap().count();
+
         let (joined, said) = joining_as(&running, laptop.path(), &carried, "", host);
+
         let refusal = format!("{:#}", joined.unwrap_err());
-        assert!(
-            refusal.contains("joining as laptop-2")
-                && refusal.contains("alpha-1 on laptop, beta-1 on laptop"),
-            "{refusal}"
+        assert_eq!(
+            refusal,
+            "joining as laptop-2 would leave this machine's unretired members on laptop \
+             looking hosted elsewhere: alpha-1, beta-1; retire them, or join with --device laptop",
+            "host {host}"
         );
         assert_eq!(said, "");
-        assert!(!laptop.path().join("authority").exists());
+        assert_eq!(std::fs::read_dir(laptop.path()).unwrap().count(), before);
     }
+}
+
+#[test]
+fn rejoining_as_the_herds_host_leaves_its_laptops_members_alone() {
+    let dir = TempDir::new().unwrap();
+    let desktop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    std::fs::write(desktop.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+    let laptops = live_in(&["alpha"], Some("laptop"));
+
+    let (joined, _) = joining_as(
+        &running,
+        desktop.path(),
+        &laptops,
+        &format!("{code}\n"),
+        true,
+    );
+
+    joined.unwrap();
 }
 
 #[test]

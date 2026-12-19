@@ -31,21 +31,17 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         true => file.host.as_deref().unwrap_or(join.device),
         false => join.device,
     };
-    let relabelled: Vec<String> = (join.members.values())
-        .filter(|r| !r.retired)
-        .filter_map(|r| {
-            Some(format!(
-                "{} on {}",
-                r.name,
-                r.hosted_elsewhere(Some(label))?
-            ))
-        })
-        .collect();
-    if !relabelled.is_empty() {
-        bail!(
-            "joining as {label} would leave this machine's unretired members looking hosted elsewhere: {}; retire them, or join with the --device they carry",
-            relabelled.join(", ")
-        );
+    if let Some(current) = host_label(Some(join.config_dir)).filter(|current| current != label) {
+        let relabelled: Vec<&str> = (join.members.values())
+            .filter(|r| !r.retired && r.host.as_deref() == Some(current.as_str()))
+            .map(|r| r.name.as_str())
+            .collect();
+        if !relabelled.is_empty() {
+            bail!(
+                "joining as {label} would leave this machine's unretired members on {current} looking hosted elsewhere: {}; retire them, or join with --device {current}",
+                relabelled.join(", ")
+            );
+        }
     }
     let live_herds = live_herds(join.members);
     if !join.host && !live_herds.is_empty() {
