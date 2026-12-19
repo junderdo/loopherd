@@ -53,7 +53,7 @@ pub fn member(
             .iter()
             .map(|w| Line::raw(format!("worktree {}", w.display()))),
     );
-    if let Some(pr) = mail.pr(&member.name) {
+    if let Some(pr) = mail.pr(member) {
         lines.push(Line::from(vec![
             Span::raw("pr "),
             Span::styled(pr.url, Modifier::UNDERLINED),
