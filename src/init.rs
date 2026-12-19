@@ -61,7 +61,8 @@ const GITHUB_ROUTING_NOTE: &str = "
 # A wayfinding:research, wayfinding:domain or wayfinding:prototype label
 # routes the issue to the wayfinding template, as type docs with the research,
 # domain-modeling or prototype skill; any other issue goes to issue.";
-const GITHUB_ROUTE: &str = r#"  | ([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0]) as $wayfinding
+/// A list, not an object: the first label in it wins, and gh's jq sorts object keys.
+const GITHUB_ROUTE: &str = r#"  | ([[["wayfinding:research", "research"], ["wayfinding:domain", "domain-modeling"], ["wayfinding:prototype", "prototype"]][] | select(.[0] as $label | any($labels[]; . == $label)) | .[1]][0]) as $wayfinding
 "#;
 const GITHUB_TASK_HEAD: &str = r"\(.number) \($type) \($skill)";
 const GITHUB_ROUTED_TASK: &str = r#""issue \(.number) \($type) \($skill)""#;

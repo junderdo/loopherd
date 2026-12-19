@@ -8046,6 +8046,62 @@ fn with_wayfinding_the_github_queue_routes_each_wayfinding_label_to_its_template
 }
 
 #[test]
+fn an_issue_with_several_wayfinding_labels_takes_research_then_domain_then_prototype_on_github() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.gh_json(
+        "issues.json",
+        r#"[
+  {"number": 1, "title": "a", "labels": [{"name": "ready-for-agent"}, {"name": "wayfinding:prototype"}, {"name": "wayfinding:domain"}]},
+  {"number": 2, "title": "b", "labels": [{"name": "wayfinding:prototype"}, {"name": "ready-for-agent"}, {"name": "wayfinding:research"}]},
+  {"number": 3, "title": "c", "labels": [{"name": "Wayfinding:Domain"}, {"name": "wayfinding:research"}, {"name": "ready-for-agent"}]}
+]"#,
+    );
+
+    assert_ok(&fixture.init(&["--with", "wayfinding"]));
+
+    assert_eq!(
+        fixture.github_tasks(),
+        "wayfinding 1 docs domain-modeling a\n\
+         wayfinding 2 docs research b\n\
+         wayfinding 3 docs research c\n"
+    );
+}
+
+#[test]
+fn an_issue_with_several_wayfinding_words_takes_research_then_domain_then_prototype_locally() {
+    let fixture = Fixture::new(&["acme"]);
+    let env = fixture.push_local_issues(&[
+        (
+            ".scratch/f/issues/01-a.md",
+            "Status: ready-for-agent wayfinding:prototype wayfinding:domain\n",
+        ),
+        (
+            ".scratch/f/issues/02-b.md",
+            "Status: wayfinding:prototype ready-for-agent wayfinding:research\n",
+        ),
+        (
+            ".scratch/f/issues/03-c.md",
+            "Status: Wayfinding:Domain wayfinding:research ready-for-agent\n",
+        ),
+    ]);
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "wayfinding"]));
+
+    let tasks = fixture.run(
+        fakes::snippet_sh()
+            .args(["-c", &fixture.herd_get("queue.source")])
+            .envs(env.iter().map(|(k, v)| (k, v))),
+    );
+
+    assert_ok(&tasks);
+    assert_eq!(
+        text(&tasks.stdout),
+        "wayfinding f-01 docs domain-modeling a .scratch/f/issues/01-a.md\n\
+         wayfinding f-02 docs research b .scratch/f/issues/02-b.md\n\
+         wayfinding f-03 docs research c .scratch/f/issues/03-c.md\n"
+    );
+}
+
+#[test]
 fn routing_leaves_the_backlog_as_it_was() {
     let plain = Fixture::new(&["acme"]);
     assert_ok(&plain.init(&[]));
