@@ -2563,42 +2563,26 @@ fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
     if matches!(caller, Ok(None))
         && let Some(place) = shepherd_here(authority.shepherd(), own_pane().as_deref())
     {
-        match arm_shepherd(authority, &place)? {
-            shepherd_restart::Arm::Armed(armed) => {
-                spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), armed.waiter)?;
-                println!("{}", armed.message);
-            }
-            shepherd_restart::Arm::AlreadyArmed(message) => println!("{message}"),
-        }
+        println!("{}", arm_shepherd(authority, &place)?);
         return Ok(0);
     }
     run_routed(authority, &broker::Op::RestartSelf)
 }
 
-fn arm_shepherd(
-    authority: &EmbeddedAuthority,
-    place: &shepherd_resume::Place,
-) -> Result<shepherd_restart::Arm> {
+fn arm_shepherd(authority: &EmbeddedAuthority, place: &shepherd_resume::Place) -> Result<String> {
     let config = Paths::of(authority)?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
     let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
-    let arm = shepherd_restart::arm(
-        authority.local_paths().state,
-        authority.shepherd(),
-        place,
-        &switches,
+    shepherd_restart::arm(
+        &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
         &mut notify,
-    )?;
-    if let shepherd_restart::Arm::Armed(_) = arm {
-        label_shepherd(authority, place, &armed_label(&switches));
-    }
-    Ok(arm)
+        |waiter| spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), waiter),
+    )
 }
 
-/// Arms the shepherd's self-restart on its first stop after its handoff, and
-/// labels its pane with the outcome. Starts the waiter when it arms.
+/// Arms the shepherd's self-restart on its first stop after its handoff.
 fn arm_shepherd_at_stop(
     authority: &EmbeddedAuthority,
     place: &shepherd_resume::Place,
@@ -2607,59 +2591,27 @@ fn arm_shepherd_at_stop(
     let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
     let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
-    let outcome = shepherd_restart::arm_at_stop(
-        authority.local_paths().state,
-        authority.shepherd(),
-        place,
-        &switches,
+    shepherd_restart::arm_at_stop(
+        &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
         &mut notify,
-    )?;
-    match outcome {
-        shepherd_restart::AtStop::Nothing => {}
-        shepherd_restart::AtStop::NoHandoff(since) => label_shepherd(
-            authority,
-            place,
-            &format!("shepherd: no handoff since {since}"),
-        ),
-        shepherd_restart::AtStop::Off => label_shepherd(
-            authority,
-            place,
-            "shepherd: handoff written; /clear and send go to resume",
-        ),
-        shepherd_restart::AtStop::Refused(why) => label_shepherd(
-            authority,
-            place,
-            &format!("shepherd: self-restart refused: {why}; /clear and send go"),
-        ),
-        shepherd_restart::AtStop::Armed(armed) => {
-            let spawned = shepherd_restart::spawn_armed(
-                authority.shepherd(),
-                place,
-                SystemTime::now(),
-                armed,
-                |waiter| spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), waiter),
-            )?;
-            match spawned {
-                shepherd_restart::Spawned::Started => {
-                    label_shepherd(authority, place, &armed_label(&switches));
-                }
-                shepherd_restart::Spawned::Failed(why) => {
-                    notify_self_restart(
-                        &format!("self-restart gave up: {why}"),
-                        &config,
-                        mailboxes,
-                    );
-                    label_shepherd(
-                        authority,
-                        place,
-                        &format!("shepherd: self-restart gave up: {why}"),
-                    );
-                }
-            }
-        }
+        |waiter| spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), waiter),
+    )
+}
+
+fn shepherd_arming<'a>(
+    authority: &'a EmbeddedAuthority,
+    place: &'a shepherd_resume::Place,
+    switches: &'a shepherd_restart::Switches,
+) -> shepherd_restart::Arming<'a> {
+    shepherd_restart::Arming {
+        state: authority.local_paths().state,
+        shepherd: authority.shepherd(),
+        place,
+        switches,
+        herdr: &CliHerdr,
+        mailboxes: authority.mailboxes(),
     }
-    Ok(())
 }
 
 fn shepherd_switches(config: &Path) -> Result<shepherd_restart::Switches> {
@@ -2668,22 +2620,6 @@ fn shepherd_switches(config: &Path) -> Result<shepherd_restart::Switches> {
         prompt_hook: install_hook::prompt_hook_installed(&install_hook::default_settings()?)?,
         quiet: Duration::from_secs(config::self_restart_quiet(config)? * 60),
     })
-}
-
-fn armed_label(switches: &shepherd_restart::Switches) -> String {
-    format!(
-        "shepherd: self-restart in {} min; any prompt here stops it",
-        switches.quiet.as_secs() / 60
-    )
-}
-
-/// A failed label only warns: the restart is armed either way.
-fn label_shepherd(authority: &dyn Authority, place: &shepherd_resume::Place, label: &str) {
-    if let Err(e) =
-        pane_label::label_until_prompted(&CliHerdr, authority.mailboxes(), &place.pane, label)
-    {
-        eprintln!("loopherd: warning: label the shepherd's pane: {e:#}");
-    }
 }
 
 /// Starts `restart-wait <name>` detached, handing it `waiter`, and lets go of

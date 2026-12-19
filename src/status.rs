@@ -2151,7 +2151,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         herdr.set_status("zpr-1", AgentStatus::Blocked);
         herdr.set_screen(
             "w1:pzpr-1",
-            " Accessing workspace:\n\n /w/pr-1\n\n \u{276f} No, exit\n   Yes, I trust this folder\n",
+            " Trust this folder?\n\n /w/pr-1\n\n \u{276f} No, exit\n   Yes, I trust this folder\n",
         );
         herdr.set_screen(
             "w1:pzpr-2",

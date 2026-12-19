@@ -377,17 +377,71 @@ fn lock_file(file: &Path) -> Result<Lock> {
     Lock::wait(opened, BRIEF).with_context(|| format!("lock {}", file.display()))
 }
 
+/// The trust dialog's yes option in each wording Claude Code 2.1 has shown
+/// it; a longer one such as `… this folder and its repository` starts with one.
+const TRUST_OPTIONS: [&str; 3] = [
+    "Yes, I trust this folder",
+    "Yes, I trust this repository",
+    "Yes, trust every listed worktree",
+];
+
+/// The yes option of Claude Code 1.0.x's trust dialog, matched only whole:
+/// a question or prompt may offer a longer one.
+const OLD_TRUST_OPTION: &str = "Yes, proceed";
+
+/// How the trust dialog's no option starts, besides a whole `No, exit`.
+const NO_CONTINUING: &str = "No, continue without";
+
+/// What the trust dialog shows in place of yes in a pane too short for it.
+const TOO_SHORT: &str = "To trust this folder, first make the window taller";
+
 /// Whether `screen` shows Claude's dialog asking to trust its folder: its
-/// own option lines, below the screen's last horizontal rule, so the phrase
+/// own lines, below the screen's last horizontal rule, so the phrase
 /// quoted in a transcript or another prompt's content doesn't count.
 pub fn dialog_showing(screen: &str) -> bool {
     let lines: Vec<&str> = screen.lines().collect();
     let below_rule = lines.iter().rposition(|l| is_rule(l)).map_or(0, |i| i + 1);
-    let options: Vec<&str> = lines[below_rule..].iter().map(|l| option(l)).collect();
-    let trusts = options
-        .iter()
-        .any(|o| o.starts_with("Yes, I trust this folder") || *o == "Yes, proceed");
-    trusts && options.contains(&"No, exit")
+    let mut options: Vec<&str> = lines[below_rule..].iter().map(|l| option(l)).collect();
+    while options.last() == Some(&"") {
+        options.pop();
+    }
+    let shown =
+        |labels: &[&str]| (0..options.len()).any(|i| starts_with_one(&options[i..], labels));
+    // A pane too short for the whole dialog scrolls it, its path last.
+    let scrolled = (options.iter().rposition(|o| o.starts_with("Trusting: ")))
+        .is_some_and(|i| options[i..].iter().all(|o| !o.is_empty()));
+    let trusts = shown(&TRUST_OPTIONS) || options.contains(&OLD_TRUST_OPTION);
+    let declines = options.contains(&"No, exit") || shown(&[NO_CONTINUING]);
+    let options_shown = trusts && declines;
+    options_shown || scrolled || shown(&[TOO_SHORT])
+}
+
+/// Whether `lines` start with one of `labels`, wrapped onto as many lines as
+/// a narrow pane needs.
+fn starts_with_one(lines: &[&str], labels: &[&str]) -> bool {
+    let mut text = String::new();
+    for line in lines.iter().take_while(|l| !l.is_empty()) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(line);
+        let shows = |label: &&str| {
+            text.strip_prefix(*label)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        };
+        if labels.iter().any(shows) {
+            return true;
+        }
+        let wraps = |label: &&str| {
+            label
+                .strip_prefix(text.as_str())
+                .is_some_and(|rest| rest.starts_with(' '))
+        };
+        if !labels.iter().any(wraps) {
+            return false;
+        }
+    }
+    false
 }
 
 fn is_rule(line: &str) -> bool {
@@ -1072,14 +1126,66 @@ mod tests {
     #[test]
     fn the_trust_dialog_is_recognized_by_its_own_options_in_each_wording() {
         let rule = "\u{2500}".repeat(40);
+        let box_rule = "\u{2500}".repeat(44);
+        let learn = " Files here can run code without asking. Learn more: \
+                     https://code.claude.com/docs/en/permissions";
         for screen in [
             format!(
-                "\u{276f} earlier work\n{rule}\n Accessing workspace:\n\n /w/a\n\n \
-                 \u{276f} No, exit\n   Yes, I trust this folder\n\n enter to confirm\n"
+                "$ claude\n\n{rule}\n Trust this folder?\n\n /w/a\n\n{learn}\n\n \
+                 \u{276f} No, exit\n   Yes, I trust this folder\n\n enter to confirm \u{b7} esc to cancel\n"
             ),
-            "Trust this folder?\n\u{276f} 1. Yes, proceed\n  2. No, exit\n".to_string(),
-            "\u{2502} \u{276f} 1. Yes, proceed \u{2502}\n\u{2502}   2. No, exit \u{2502}\n"
-                .to_string(),
+            format!(
+                "$ claude\n\n{rule}\n Trust this repository?\n\n /w/main\n Opened from /w/worktrees/a\n\n\
+                 {learn}\n\n \u{276f} No, exit\n   Yes, I trust this repository\n\n \
+                 enter to confirm \u{b7} esc to cancel\n"
+            ),
+            format!(
+                "{rule}\n Trust every worktree listed in this folder, now or later?\n\n /w\n\n \
+                 \u{276f} No, exit\n   Yes, trust every listed worktree\n"
+            ),
+            format!(
+                "{rule}\n Trust this repository?\n\n /w/main\n\n \u{276f} No, continue without \
+                 trusting the repository\n   Yes, I trust this repository\n"
+            ),
+            format!(
+                "{rule}\n Accessing workspace:\n\n /w/a\n\n \u{276f} No, exit\n   \
+                 Yes, I trust this folder\n\n enter to confirm\n"
+            ),
+            format!(
+                "\u{256d}{box_rule}\u{256e}\n\u{2502} Do you trust the files in this folder? \u{2502}\n\
+                 \u{2502} /w/a \u{2502}\n\u{2502} \u{276f} 1. Yes, proceed \u{2502}\n\
+                 \u{2502}   2. No, exit \u{2502}\n\u{2570}{box_rule}\u{256f}\n"
+            ),
+        ] {
+            assert!(dialog_showing(&screen), "{screen}");
+        }
+    }
+
+    #[test]
+    fn the_trust_dialog_is_recognized_wrapped_in_a_narrow_pane() {
+        let rule = "\u{2500}".repeat(21);
+        for (yes, folder) in [
+            ("Yes, I trust this", "folder"),
+            ("Yes, I trust", "this folder"),
+        ] {
+            let screen = format!(
+                "{rule}\n Trust this folder?\n\n \u{2502} /w/a\n\n Files here can run\n code without\n \
+                 asking.\n Learn more\n\n \u{276f} No, exit\n   {yes}\n   {folder}\n\n \
+                 enter to confirm \u{b7}\n esc to cancel\n"
+            );
+            assert!(dialog_showing(&screen), "{screen}");
+        }
+    }
+
+    #[test]
+    fn the_trust_dialog_is_recognized_in_a_pane_too_short_for_its_options() {
+        let footer = " enter to confirm \u{b7} esc to cancel\n Trusting: /w/a\n";
+        for screen in [
+            format!(" \u{276f} No, exit\n{footer}"),
+            format!(" \u{276f} Yes, I trust this folder\n{footer}"),
+            " Trusting: /w/a\n".to_string(),
+            " Trusting: /w/proj/work\n trees/a\n\n".to_string(),
+            " To trust this folder, first make the window taller\n".to_string(),
         ] {
             assert!(dialog_showing(&screen), "{screen}");
         }
@@ -1104,6 +1210,26 @@ mod tests {
             ),
             format!(
                 " \u{276f} No, exit\n   Yes, I trust this folder\n{rule}\n \u{276f} 1. Yes\n  2. No\n"
+            ),
+            format!(" Trusting: /w/a\n{rule}\n \u{276f} 1. Yes\n  2. No\n"),
+            format!(
+                "{rule}\n Managed settings require approval\n \u{276f} 1. Yes, I trust these settings\n  \
+                 2. No, exit Claude Code\n"
+            ),
+            format!("{rule}\n \u{276f} 1. No, exit\n  2. Yes, I accept\n"),
+            format!(
+                "{rule}\n Ship it?\n \u{276f} 1. Yes, proceed\n   2. No, cancel\n   3. Type something.\n"
+            ),
+            format!("{rule}\n \u{276f} 1. Yes, proceed with the release\n   2. No, wait\n"),
+            format!(
+                "{rule}\n Bash command\n  cat <<'EOF'\n  Yes, proceed\n  EOF\n Do you want to proceed?\n\
+                 \u{276f} 1. Yes\n  2. Yes, and don't ask again\n  \
+                 3. No, and tell Claude what to do differently (esc)\n"
+            ),
+            format!("{rule}\n \u{276f} 1. Yes,\n    proceed\n   2. No, thanks\n"),
+            format!(
+                "{rule}\n \u{276f} 1. Yes, I trust this folder\n   2. No, and tell Claude what to do \
+                 differently (esc)\n"
             ),
         ] {
             assert!(!dialog_showing(&screen), "{screen}");
