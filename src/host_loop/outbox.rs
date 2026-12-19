@@ -369,12 +369,25 @@ impl Outbox {
             .write(true)
             .open(&path)
             .with_context(|| format!("open {}", path.display()))?;
-        let mut held = vec![];
-        let whole = file.read_to_end(&mut held).map(|_| {
+        // The whole file is read only after a crash left a part line.
+        let whole_lines = |file: &mut fs::File| -> std::io::Result<u64> {
+            let len = file.seek(SeekFrom::End(0))?;
+            let mut last = [0u8];
+            if len == 0 {
+                return Ok(0);
+            }
+            file.seek(SeekFrom::Start(len - 1))?;
+            file.read_exact(&mut last)?;
+            if last == *b"\n" {
+                return Ok(len);
+            }
+            let mut held = vec![];
+            file.seek(SeekFrom::Start(0))?;
+            file.read_to_end(&mut held)?;
             let end = held.iter().rposition(|&b| b == b'\n');
-            end.map_or(0, |at| at + 1) as u64
-        });
-        whole
+            Ok(end.map_or(0, |at| at + 1) as u64)
+        };
+        whole_lines(&mut file)
             .and_then(|whole| {
                 file.set_len(whole)?;
                 file.seek(SeekFrom::Start(whole))?;
