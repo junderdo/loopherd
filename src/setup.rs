@@ -355,21 +355,21 @@ fn grouped(n: u64) -> String {
     out
 }
 
-/// What an unset limit comes to, shown as the whole percentage of `window`
-/// nearest under it.
-fn percent_shown(limit: Option<Limit>, fallback: u64, window: u64) -> (Limit, u64) {
-    let kept = limit.map_or(fallback, |l| l.of(window)).min(cap(window));
+/// How a limit shows at `window` and what it comes to: one over the cap as
+/// the cap, an unset one as the tokens of [`DEFAULT_LIMIT`].
+fn shown_at(limit: Option<Limit>, window: u64) -> (Limit, u64) {
+    let kept = limit
+        .map_or(DEFAULT_LIMIT, |l| l.of(window))
+        .min(cap(window));
     let shown = match limit {
-        Some(Limit::Tokens(tokens)) if tokens > cap(window) => Limit::Tokens(kept),
-        Some(Limit::Percent(percent)) if percent > 80 => Limit::Percent(80),
-        Some(limit) => limit,
-        None => Limit::Percent((kept * 100 / window).clamp(1, 100) as u8),
+        Some(Limit::Percent(percent)) => Limit::Percent(percent.min(80)),
+        Some(Limit::Tokens(_)) | None => Limit::Tokens(kept),
     };
     (shown, kept)
 }
 
 fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> {
-    term.say("Handoffs: past its handoff limit, a member, lead or the shepherd writes a handoff and starts a fresh session. Give tokens as 250000, 250k or 1.5M, and a limit also as a percentage of the window like 65%. Enter keeps the value shown, saving a limit not yet set.")?;
+    term.say("Handoffs: past its handoff limit, a member, lead or the shepherd writes a handoff and starts a fresh session. Give tokens as 250000, 250k or 1.5M, and a limit also as a percentage of the window like 65%. Enter keeps the value shown, saving default_context_limit while unset; the shepherd's, left unset, follows it.")?;
     // Unset, the window comes from each session's model.
     let window = match file.context_window {
         Some(current) => ask(
@@ -391,20 +391,7 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
         }
     };
     let effective_window = window.or(file.context_window).unwrap_or(LARGEST_WINDOW);
-    let shown_for = |limit: Option<Limit>| {
-        let (shown, kept) = percent_shown(limit, DEFAULT_LIMIT, effective_window);
-        match (limit, file.context_window.or(window)) {
-            (None, None) => (Limit::Tokens(kept), kept),
-            _ => (shown, kept),
-        }
-    };
-    // Enter on an unset limit saves what it echoed: a percentage rounded down
-    // to show would resolve under `kept`.
-    let saved = |shown: Limit, kept: u64| match shown.of(effective_window) == kept {
-        true => shown,
-        false => Limit::Tokens(kept),
-    };
-    let (shown, kept) = shown_for(file.default_context_limit);
+    let (shown, kept) = shown_at(file.default_context_limit, effective_window);
     let limit = ask(
         term,
         Question {
@@ -417,12 +404,9 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
             parse: context::limit,
         },
     )?
-    .or(file
-        .default_context_limit
-        .is_none()
-        .then(|| saved(shown, kept)));
+    .or(file.default_context_limit.is_none().then_some(shown));
     let effective_limit = limit.or(file.default_context_limit);
-    let (shown, kept) = shown_for(shepherd(file).or(effective_limit));
+    let (shown, kept) = shown_at(shepherd(file).or(effective_limit), effective_window);
     let shepherd = ask(
         term,
         Question {
@@ -434,8 +418,7 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
             capped: true,
             parse: context::limit,
         },
-    )?
-    .or(shepherd(file).is_none().then(|| saved(shown, kept)));
+    )?;
     Ok(Limits {
         window,
         limit,

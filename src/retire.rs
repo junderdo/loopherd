@@ -1679,11 +1679,7 @@ mod tests {
 
         let out = close(&herdr, &mut ledger);
 
-        kept_line(
-            &out,
-            &wt,
-            "feat/new has commits neither the main checkout nor origin holds",
-        );
+        kept_line(&out, &wt, "feat/new's changes aren't all in origin/main");
         assert!(has_branch(&wt, "feat/new"));
         assert!(herdr.tabs().is_empty());
     }
@@ -1740,11 +1736,7 @@ mod tests {
 
         let out = close(&herdr, &mut ledger);
 
-        kept_line(
-            &out,
-            &wt,
-            "feat/new has commits neither the main checkout nor origin holds",
-        );
+        kept_line(&out, &wt, "feat/new's changes aren't all in origin/main");
     }
 
     #[test]
@@ -1760,7 +1752,7 @@ mod tests {
         kept_line(
             &out,
             &wt,
-            "its detached HEAD has commits neither the main checkout nor origin holds",
+            "its detached HEAD's changes aren't all in origin/main",
         );
     }
 
