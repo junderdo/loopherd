@@ -2876,6 +2876,15 @@ pub fn members_host_check(
     })
 }
 
+/// On a joined machine: a warning for each queued write the authority
+/// refused for good, which `loopherd host` dropped (`Outbox::refused`).
+pub fn refused_writes_checks(refused: Vec<String>) -> Vec<Check> {
+    let fix = "restart loopherd host, which queues again what the authority lacks; \
+               remove the outbox's .refused files to clear this list";
+    let check = |line| warning("outbox", line, fix.into());
+    refused.into_iter().map(check).collect()
+}
+
 /// 0 when clean or only warnings, 1 on any failure.
 pub fn exit_code(checks: &[Check]) -> i32 {
     match count(checks, Status::Failure) {
@@ -4275,6 +4284,21 @@ mod tests {
         assert_eq!(stopped.status, Status::Failure, "{}", stopped.detail);
         assert_eq!(stopped.fix.as_deref(), Some("loopherd host"));
         assert_eq!(running.status, Status::Ok, "{}", running.detail);
+    }
+
+    #[test]
+    fn each_write_the_authority_refused_from_the_outbox_is_its_own_warning() {
+        let refused = vec![
+            "herd alpha, 2026-12-19T00:00:00Z: write \"laptop-x-1\" refused".to_string(),
+            "herd beta, 2026-12-19T00:00:01Z: write \"laptop-x-2\" refused".to_string(),
+        ];
+
+        let checks = refused_writes_checks(refused.clone());
+
+        let details: Vec<&str> = checks.iter().map(|c| c.detail.as_str()).collect();
+        assert_eq!(details, refused);
+        assert!(checks.iter().all(|c| c.status == Status::Warning));
+        assert!(checks[0].fix.as_deref().unwrap().contains("loopherd host"));
     }
 
     #[test]

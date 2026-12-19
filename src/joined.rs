@@ -25,6 +25,7 @@ use crate::herd_log::{Event, Follow, Followed, HerdLog, LogError, Snapshot};
 use crate::herd_state;
 use crate::herd_view::Options;
 use crate::herdr::{self, Agent, AgentStatus, Herdr};
+use crate::host_loop::outbox::Outbox;
 use crate::host_loop::requests::{self, Done, Request};
 use crate::ledger::{AgentRecord, Ledger, RemovedHerd};
 use crate::pause::{Pause, Reading};
@@ -190,6 +191,8 @@ pub fn catch_up(log: &dyn HerdLog, herd: &str, synced: Option<Synced>) -> Result
 /// authority's log, its reads served from the fold.
 pub struct JoinedAuthority {
     log: Arc<dyn HerdLog>,
+    /// This machine's state dir, which holds its outbox.
+    state: PathBuf,
     place: Place,
     herds: BTreeMap<String, Synced>,
     ledger: FoldLedger,
@@ -207,6 +210,7 @@ impl JoinedAuthority {
         let place = Place::new(state, key);
         JoinedAuthority {
             log,
+            state: state.to_path_buf(),
             mailboxes: CopiedMailboxes(FileMailboxes::at(&place.mailboxes)),
             definitions: FoldHerds::default(),
             place,
@@ -1060,8 +1064,9 @@ impl Herdr for PaneStates<'_> {
     }
 }
 
-/// Syncs with the authority, then shows its herds. The last refused write
-/// is shown either way, since a cap that refused it may refuse the sync too.
+/// Syncs with the authority, then shows its herds. The last refused write,
+/// and each outbox write held by a refusal, are shown either way, since a
+/// cap that refused it may refuse the sync too.
 pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format) -> Result<Output> {
     let mut out = match authority.sync() {
         Ok(()) => herds_status(authority, options, format)?,
@@ -1073,6 +1078,9 @@ pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format)
     };
     if let Some(line) = authority.place.load_refused().map(|refused| refused.line()) {
         out.stderr.push_str(&line);
+    }
+    for held in Outbox::in_state(&authority.state).held() {
+        out.stderr.push_str(&format!("{held}\n"));
     }
     Ok(out)
 }
@@ -1735,6 +1743,47 @@ mod status_tests {
         fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
             Err(too_fast(""))
         }
+    }
+
+    #[test]
+    fn status_shows_an_outbox_write_held_over_a_quota() {
+        let state = TempDir::new().unwrap();
+        let root = state.path();
+        fs::write(root.join("config.toml"), "host = \"laptop\"\n").unwrap();
+        let fold = Place::new(root, &[1; 32]).fold("desk", root).unwrap();
+        let mut hosting = EmbeddedAuthority::hosting(root, root, fold);
+        let mut member = record("pr-7");
+        member["host"] = json!("laptop");
+        let member = serde_json::from_value(member).unwrap();
+        hosting.ledger_mut().record(member).unwrap();
+        let outbox = crate::host_loop::outbox::Outbox::in_state(root);
+        outbox.queue(&hosting, root, None).unwrap();
+        let over = LogError::QuotaExceeded {
+            write_id: "laptop-x-1".into(),
+            message: "the herd holds 50 members, its most".into(),
+        };
+        let refusing = crate::test_fakes::RefusingLog::new([over]);
+        outbox.send(&refusing, SystemTime::now());
+        let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
+        let mut joined = JoinedAuthority::new(log, root, &[1; 32]);
+
+        let out = status(
+            &mut joined,
+            Options::default(),
+            Format::Text { color: false },
+        )
+        .unwrap();
+
+        let held: Vec<&str> = out
+            .stderr
+            .lines()
+            .filter(|l| l.contains("outbox"))
+            .collect();
+        assert_eq!(held.len(), 1, "{}", out.stderr);
+        assert!(
+            held[0].contains("the herd holds 50 members, its most"),
+            "{held:?}"
+        );
     }
 
     fn too_fast(write_id: &str) -> LogError {
