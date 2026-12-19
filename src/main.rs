@@ -62,6 +62,7 @@ mod serve;
 mod session_hook;
 mod setup;
 mod shell;
+mod shepherd_claim;
 mod shepherd_pane;
 mod shepherd_restart;
 mod shepherd_resume;
@@ -183,6 +184,11 @@ enum Command {
     Herd {
         #[command(subcommand)]
         action: HerdAction,
+    },
+    /// A shepherd session's own steps.
+    Shepherd {
+        #[command(subcommand)]
+        action: ShepherdAction,
     },
     /// Show config.toml's [lead_defaults], each lead's switches wherever its herd
     /// file's [lead] leaves one unset, as one `<switch> on|off` line each.
@@ -812,12 +818,35 @@ impl From<RoleArg> for serve::Role {
 }
 
 #[derive(Subcommand)]
+enum ShepherdAction {
+    /// Run at a shepherd session's start, in its herdr pane: resolve the
+    /// session's name (loopherd's record of this pane, the pane's herdr name
+    /// `shepherd` or `shepherd-<name>`, then the herds whose repo holds the
+    /// cwd), and name the pane that unless a live shepherd holds it. Prints
+    /// the name and its herds; herdr unread or refusing the rename warns and
+    /// exits 0. Exits 3 when the name can't be told, printing the choices; 4
+    /// when a live shepherd holds it, printing its pane and herds; 5 when
+    /// herdr gives the name to another agent meanwhile.
+    Claim {
+        /// Give these herds a new shepherd, `shepherd-<name>`, through `herd
+        /// set`, then claim it.
+        #[arg(long, num_args = 1.., value_name = "HERD")]
+        split: Vec<String>,
+        /// Claim this name, `shepherd`, `shepherd-<name>` or `<name>`, rather
+        /// than resolve one; with --split, the new shepherd's (default: the
+        /// one herd's).
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum HerdAction {
     /// Print the key's value as TOML; exits 1 if it isn't set.
     Get { herd: String, key: String },
     /// Set the key to a TOML value (`true`, `3`, `"x"`, `["a", "b"]`), creating
-    /// missing tables. Refuses, changing nothing, a file `loopherd herds` would
-    /// call invalid.
+    /// missing tables; `shepherd` takes its name unquoted. Refuses, changing
+    /// nothing, a file `loopherd herds` would call invalid.
     Set {
         herd: String,
         key: String,
@@ -1118,6 +1147,12 @@ fn main() -> ExitCode {
         Command::MergeGuard { herd } => ("merge-guard", run_merge_guard(&herd, state())),
         Command::Herds { settings } => ("herds", state().and_then(|a| run_herds(&a, settings))),
         Command::Herd { action } => ("herd", run_herd(action, state())),
+        Command::Shepherd {
+            action: ShepherdAction::Claim { split, name },
+        } => (
+            "shepherd claim",
+            state().and_then(|a| run_shepherd_claim(&a, &split, name.as_deref())),
+        ),
         Command::LeadDefaults { set } => ("lead-defaults", run_lead_defaults(set)),
         Command::Config { action } => ("config", run_config(action)),
         Command::Setup(args) => ("setup", run_setup(args)),
@@ -1422,6 +1457,15 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
             "resume",
             run_joined_request(herds.herd.as_ref(), &Request::Resume),
         ),
+        Command::Shepherd {
+            action: ShepherdAction::Claim { split, .. },
+        } if !split.is_empty() => (
+            "shepherd claim",
+            Err(anyhow!(
+                "`shepherd claim --split` writes herd files, which stay on the herd's host; \
+                 this machine is joined to {url} (D277)"
+            )),
+        ),
         Command::Read { .. } => (
             "read",
             Err(anyhow!(
@@ -1627,6 +1671,7 @@ fn refused_to_leads(command: &Command) -> Option<(&'static str, &'static str)> {
             action: HerdAction::Remove { .. },
         } => ("herd remove", HERD_FILE),
         Command::Init(_) => ("init", HERD_FILE),
+        Command::Shepherd { .. } => ("shepherd claim", "naming a shepherd is the shepherd's"),
         Command::Start => ("start", "a first run's setup is the human's"),
         Command::LeadDefaults { set: Some(_) } => ("lead-defaults", CONFIG),
         Command::Config {
@@ -4754,13 +4799,41 @@ fn running_leads(authority: &dyn Authority) -> Result<std::collections::BTreeSet
         .collect())
 }
 
+fn run_shepherd_claim(
+    authority: &EmbeddedAuthority,
+    split: &[String],
+    name: Option<&str>,
+) -> Result<i32> {
+    let pane =
+        own_pane().context("run it in the shepherd's herdr pane: $HERDR_PANE_ID is unset")?;
+    let cwd = std::env::current_dir().context("the current directory")?;
+    let paths = Paths::of(authority).context("herd")?;
+    let ground = shepherd_claim::Ground {
+        paths: &paths,
+        herdr: &CliHerdr,
+        procs: &process::ProcFs,
+        shepherd: authority.shepherd(),
+        pane: &pane,
+        cwd: &cwd,
+        sleep: &std::thread::sleep,
+    };
+    let request = shepherd_claim::Request { split, name };
+    let (text, code) = shepherd_claim::claim(&ground, &request)?;
+    println!("{text}");
+    Ok(code)
+}
+
 fn run_herds(authority: &EmbeddedAuthority, settings: Option<PathBuf>) -> Result<i32> {
     let settings = match settings {
         Some(settings) => settings,
         None => install_hook::default_settings()?,
     };
     let paths = Paths::of(authority).context("herd")?;
-    let (report, code) = herds(&paths, authority.paused(), &settings)?;
+    let holder = |name: &str| {
+        let record = authority.shepherd();
+        shepherd_claim::holder(&CliHerdr, &process::ProcFs, record, name, None)
+    };
+    let (report, code) = herds(&paths, authority.paused(), &settings, &holder)?;
     println!("{report}");
     Ok(code)
 }

@@ -391,7 +391,11 @@ refuses.
   Off, it resumes, prompts and notes nothing. herdr shows you nothing of the hook's run, so it
   copies each lead's line, unless that lead's watch is running, into the
   lead's mailbox as a `note` starting `herdr's startup revive:`; your
-  next watch surfaces them. A second revive waits for a running one,
+  next watch surfaces them. herdr starts a restored pane only once a
+  client attaches, so after a headless restart a lead's note can read
+  `re-arm failed: herdr hasn't started pane <pane> … it does once a
+  client attaches`: nothing retries it, so once a client is attached run
+  `loopherd revive --name <lead>`. A second revive waits for a running one,
   saying so on stderr, and gives up after 10 minutes and says so; run it
   again then. A live handoff runs it too, where nothing was lost: it
   tells one from a restart by the panes' shells outliving the server, and

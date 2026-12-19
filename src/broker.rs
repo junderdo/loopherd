@@ -1908,6 +1908,9 @@ impl Broker<'_> {
         if target == SHEPHERD {
             return Ok(Some(format!("{target} is the shepherd; {reach}")));
         }
+        if crate::context::is_shepherd(target) {
+            return Ok(Some(format!("{target} is a shepherd; {reach}")));
+        }
         if target == lead {
             let hint = match op {
                 Op::Restart { .. } => "; it restarts itself with loopherd restart --self",
@@ -4522,6 +4525,10 @@ mod tests {
 
         for (target, why) in [
             ("shepherd", format!("shepherd is the shepherd; {reach}")),
+            (
+                "shepherd-caelum",
+                format!("shepherd-caelum is a shepherd; {reach}"),
+            ),
             ("lh-9", format!("lh-9 is in herd g; {reach}")),
             ("lh-8", format!("lh-8 is in no herd; {reach}")),
             (
@@ -4911,6 +4918,10 @@ mod tests {
         let reach = "lead-h reaches only herd h's workers";
         for (target, why) in [
             ("shepherd", format!("shepherd is the shepherd; {reach}")),
+            (
+                "shepherd-caelum",
+                format!("shepherd-caelum is a shepherd; {reach}"),
+            ),
             ("lh-9", format!("lh-9 is in herd g; {reach}")),
             ("lh-8", format!("lh-8 is in no herd; {reach}")),
             ("lead-x", format!("lead-x is a lead; {reach}")),
