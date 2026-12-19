@@ -899,6 +899,10 @@ impl Herdr for PaneStates<'_> {
         Err(no_herdr_here())
     }
 
+    fn rename_agent(&self, _: &str, _: &str) -> Result<herdr::Renamed> {
+        Err(no_herdr_here())
+    }
+
     fn open_plugin_pane(
         &self,
         _: &str,
