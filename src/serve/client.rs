@@ -1,4 +1,4 @@
-//! A `HerdLog` reached over the authority's TLS socket. It accepts only the certificate whose fingerprint it was paired with, or, for an authority whose certificate chains to a root this machine trusts, any certificate that does.
+//! A `HerdLog` reached over the authority's TLS socket. It accepts only the certificate whose fingerprint it was pinned to, or, for an authority paired through this machine's roots, any certificate that chains to one.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -312,58 +312,55 @@ impl HerdLog for RemoteLog {
     }
 }
 
-/// An authority seen once, before any pin: how its certificate is to be
-/// known from now on. A self-signed one is pinned, for the human to check
-/// before the code is sent on a connection pinned to it.
+/// An authority seen once, before any pairing, its certificate checked as
+/// `join` requires before the code is asked for (D370).
 pub struct Pairing {
     address: Address,
     certificate: Certificate,
-    /// Why the certificate is pinned rather than trusted through the roots.
-    unchained: Option<String>,
 }
 
 impl Pairing {
-    pub fn connect(address: Address) -> Result<Self> {
+    /// Connects and checks the certificate against `pin`, or without one
+    /// through this machine's roots. A refusal never names the fingerprint
+    /// the server presented, so it can't be pasted back as a pin.
+    pub fn connect(address: Address, pin: Option<[u8; 32]>) -> Result<Self> {
         let mut stream = tls_stream(&address, &client_config(None)?)?;
         stream.conn.complete_io(&mut stream.sock)?;
-        let (certificate, unchained) = match stream.conn.peer_certificates() {
-            Some([leaf, intermediates @ ..]) => {
-                let chains = match trusted_roots() {
-                    Some(roots) => roots
-                        .verify_server_cert(
-                            leaf,
-                            intermediates,
-                            &address.name,
-                            &[],
-                            UnixTime::now(),
-                        )
-                        .map(|_| ())
-                        .map_err(|e| e.to_string()),
-                    None => Err("this machine trusts no root certificates".to_string()),
-                };
-                match chains {
-                    Ok(()) => (Certificate::Public, None),
-                    Err(why) => (Certificate::Pinned(fingerprint_of(leaf)), Some(why)),
-                }
+        let Some([leaf, intermediates @ ..]) = stream.conn.peer_certificates() else {
+            anyhow::bail!("the authority showed no certificate");
+        };
+        let certificate = match pin {
+            Some(pin) if fingerprint_of(leaf) == pin => Ok(Certificate::Pinned(pin)),
+            Some(_) => Err(
+                "its certificate isn't the one --pin names, so the code wasn't sent; \
+                 check the pin against what `loopherd authority pair` printed on the authority's machine"
+                    .to_string(),
+            ),
+            None => match trusted_roots() {
+                Some(roots) => roots
+                    .verify_server_cert(leaf, intermediates, &address.name, &[], UnixTime::now())
+                    .map(|_| Certificate::Public)
+                    .map_err(|e| e.to_string()),
+                None => Err("this machine trusts no root certificates".to_string()),
             }
-            _ => anyhow::bail!("the authority showed no certificate"),
+            .map_err(|why| {
+                format!(
+                    "its certificate doesn't chain to a root this machine trusts ({why}); \
+                     run `loopherd authority pair` on the authority's machine, \
+                     then the `loopherd authority join … --pin …` command it prints"
+                )
+            }),
         };
         stream.conn.send_close_notify();
         let _ = stream.conn.complete_io(&mut stream.sock);
         Ok(Pairing {
             address,
-            certificate,
-            unchained,
+            certificate: certificate.map_err(anyhow::Error::msg)?,
         })
     }
 
     pub fn certificate(&self) -> Certificate {
         self.certificate
-    }
-
-    /// Why a pinned certificate didn't chain to a trusted root.
-    pub fn unchained(&self) -> Option<&str> {
-        self.unchained.as_deref()
     }
 
     /// Trades `code` for a token paired as `device`, per `docs/protocol.md`'s `POST /v1/pair`.

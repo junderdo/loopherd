@@ -1,4 +1,4 @@
-//! `loopherd authority join`: pair this machine with an authority, pin its certificate unless it chains to a trusted root, and point `config.toml` at it (D277).
+//! `loopherd authority join`: pair this machine with an authority, trusting its certificate through this machine's roots or pinning it to `--pin`, and point `config.toml` at it (D277, D370).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
@@ -21,9 +21,11 @@ pub struct Join<'a> {
     pub members: &'a BTreeMap<String, AgentRecord>,
     /// This machine hosts its herds on the authority, publishing them, rather than leaving them for another host.
     pub host: bool,
+    /// `--pin`: the SHA-256 the authority's certificate must have, as 64 hex digits; without it the certificate must chain to a trusted root.
+    pub pin: Option<&'a str>,
 }
 
-/// Pairs with the authority at `join.url`: shows a self-signed certificate's fingerprint, reads the code from `input`, then writes the token, any pin and the device name to `authority/client.json` and the URL to `config.toml`.
+/// Pairs with the authority at `join.url`: checks its certificate against `join.pin`, or without one through this machine's roots, before reading the code from `input`, then writes the token, any pin and the device name to `authority/client.json` and the URL to `config.toml`.
 pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
     let config = join.config_dir.join("config.toml");
     let file = crate::config::read(&config)?;
@@ -51,6 +53,10 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         );
     }
     let url = authority_url(join.url)?;
+    let pin = join
+        .pin
+        .map(|pin| unhex(pin).context("--pin takes the certificate's sha256"))
+        .transpose()?;
     if let Some(crate::config::AuthoritySetting::Serves(_)) = file.authority {
         bail!(
             "this machine serves an authority ([authority] in {}), so it doesn't join one",
@@ -69,32 +75,32 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
             "this machine is joined to {old}; joining {url} replaces it"
         )?;
     }
-    let pairing = Pairing::connect(Address::of_url(&url)?)
-        .with_context(|| format!("reach the authority at {url}"))?;
-    let pin = match pairing.certificate() {
-        Certificate::Public => {
-            writeln!(
-                out,
-                "{url}'s certificate chains to a root this machine trusts"
-            )?;
-            None
-        }
-        Certificate::Pinned(fingerprint) => {
-            let pin = hex(&fingerprint);
-            if let Some(why) = pairing.unchained() {
-                writeln!(
-                    out,
-                    "{url}'s certificate doesn't chain to a root this machine trusts ({why}), so it is pinned"
-                )?;
-            }
-            writeln!(out, "{url} shows certificate sha256 {pin}")?;
-            writeln!(
-                out,
-                "check it matches what `loopherd authority pair` printed there before typing the code"
-            )?;
-            Some(pin)
-        }
-    };
+    let kept = client(join.config_dir)
+        .ok()
+        .filter(|(client, _, _)| client.url == url)
+        .map(|(_, certificate, _)| certificate);
+    let pairing = Pairing::connect(Address::of_url(&url)?, pin)
+        .with_context(|| format!("pair with the authority at {url}"))?;
+    match pairing.certificate() {
+        Certificate::Public => writeln!(
+            out,
+            "{url}'s certificate chains to a root this machine trusts"
+        )?,
+        Certificate::Pinned(_) => writeln!(out, "{url}'s certificate matches --pin")?,
+    }
+    match (kept, pairing.certificate()) {
+        (Some(Certificate::Pinned(old)), Certificate::Public) => writeln!(
+            out,
+            "{url} was pinned to {}; now trusted through this machine's roots",
+            hex(&old)
+        )?,
+        (Some(Certificate::Public), Certificate::Pinned(new)) => writeln!(
+            out,
+            "{url} was trusted through the roots; now pinned to {}",
+            hex(&new)
+        )?,
+        _ => {}
+    }
     write!(out, "pairing code: ")?;
     out.flush()?;
     let mut code = String::new();
@@ -106,7 +112,7 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         .context("pair with the authority")?;
     let mut client = json!({ "url": url, "device": join.device, "token": token });
     if let Some(pin) = pin {
-        client["pin"] = json!(pin);
+        client["pin"] = json!(hex(&pin));
     }
     write_private(
         &join.config_dir.join("authority").join("client.json"),
@@ -210,18 +216,14 @@ pub fn paired_device(config_dir: &Path) -> Option<String> {
     client["device"].as_str().map(str::to_string)
 }
 
+/// A SHA-256 from exactly 64 hex digits, either case.
 fn unhex(text: &str) -> Result<[u8; 32]> {
-    let bytes: Option<Vec<u8>> = (0..text.len())
-        .step_by(2)
-        .map(|i| {
-            text.get(i..i + 2)
-                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-        })
-        .collect();
-    match bytes.map(<[u8; 32]>::try_from) {
-        Some(Ok(pin)) => Ok(pin),
-        _ => bail!("the pin {text:?} isn't 64 hex digits"),
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("the pin {text:?} isn't 64 hex digits");
     }
+    Ok(std::array::from_fn(|i| {
+        u8::from_str_radix(&text[2 * i..2 * i + 2], 16).expect("checked hex digits")
+    }))
 }
 
 /// This machine's hostname as a device name, its other characters turned to `-`.

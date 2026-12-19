@@ -21,15 +21,15 @@ write IDs. Clients act on the desktop through `request` events (below).
 - TLS only. There is no plain-text or unauthenticated mode. A client
   trusts an authority's certificate one of two ways, settled when it pairs
   (D330):
-  - **Public.** The certificate chains to a root the client's machine
-    trusts and names the URL's host. The client keeps no pin and accepts
+  - **Public.** Joined without `--pin`: the certificate chains to a root
+    the client's machine trusts and names the URL's host. The client keeps no pin and accepts
     any certificate that does, so the authority can renew it. A cloud
     authority is reached this way. The roots are the system's, or those in
     `SSL_CERT_FILE` and `SSL_CERT_DIR` when either is set.
-  - **Pinned.** Any other certificate, such as `serve`'s self-signed one.
-    The client pins the SHA-256 fingerprint of the leaf certificate's DER
-    bytes and refuses any other certificate, even one that chains to a
-    trusted root.
+  - **Pinned.** Joined with `--pin`, as a self-signed `serve` must be
+    (D370). The client pins the SHA-256 fingerprint of the leaf
+    certificate's DER bytes and refuses any other certificate, even one
+    that chains to a trusted root.
 - The client checks a public certificate against the URL's host, sends a
   host name (not an IP address) as the TLS server name, and sends the URL's
   `<host>:<port>` as `Host`. An IPv6 host is bracketed: `https://[::1]:7443`.
@@ -52,7 +52,9 @@ write IDs. Clients act on the desktop through `request` events (below).
 ## Devices and tokens
 
 - `loopherd authority pair` on the server prints a one-time code and the
-  certificate's fingerprint. The code is good for one pairing and expires
+  command a laptop runs, `loopherd authority join <base> --pin <sha256>`,
+  its pin the certificate's fingerprint (`https://<host>:<port>` stands for
+  the base when `pair` knows none). The code is good for one pairing and expires
   after 10 minutes; a new `pair` replaces it. Only its SHA-256 and expiry
   are kept, in the config dir's `authority/pairing.json`, which `serve`
   reads. A wrong code, or a pairing refused with `device_exists`, leaves it
@@ -72,14 +74,18 @@ write IDs. Clients act on the desktop through `request` events (below).
   `authority/devices.json`.
 - A device name is 1 to 64 ASCII letters, digits, `-`, `_` or `.`,
   starting with a letter or digit.
-- `loopherd authority join https://<host>:<port>` connects. A public
-  certificate it names as one that chains to a trusted root; for any other
-  it prints the fingerprint for the human to compare with `pair`'s. It then
-  asks for the code and sends it on a new connection checked the same way:
-  against the roots, or pinned to that certificate. It keeps the token, the
-  device name and, for a pinned certificate, the pin in the config dir's
+- `loopherd authority join https://<host>:<port> [--pin <sha256>]`
+  connects and checks the certificate before asking for the code (D370).
+  With `--pin`, 64 hex digits in either case, the leaf's fingerprint must
+  match it, chained or not; a mismatch is refused without sending the code.
+  Without `--pin`, the certificate must be public; any other is refused,
+  pointing at `pair`'s command. Neither refusal shows the presented
+  fingerprint. `join` then sends the code on a new connection checked the
+  same way: against the roots, or pinned. It keeps the token, the device
+  name and, when pinned, the pin in the config dir's
   `authority/client.json`, owner-only, and sets `authority = "<url>"` in
-  `config.toml` (D312).
+  `config.toml` (D312). A re-join whose kept pairing for the URL had the
+  other mode prints the switch and goes on.
 - Every other request carries `Authorization: Bearer <token>`. That includes
   the WebSocket upgrade, so tokens never appear in URLs.
 - Revoking a device (`loopherd authority revoke <device>`) invalidates its
