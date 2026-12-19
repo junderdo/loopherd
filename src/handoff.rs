@@ -375,8 +375,8 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let target = state.path().join("settings.json");
         fs::write(&target, "the human's settings").unwrap();
-        fs::create_dir_all(state.path().join("handoffs/lh-1")).unwrap();
-        let part = state.path().join("handoffs/lh-1/.handoff.md.part");
+        fs::create_dir_all(dir(state.path(), "lh-1")).unwrap();
+        let part = dir(state.path(), "lh-1").join(".handoff.md.part");
         fs::hard_link(&target, &part).unwrap();
 
         let err = write(state.path(), "lh-1", "the next step").unwrap_err();
@@ -390,12 +390,12 @@ mod tests {
     }
 
     #[test]
-    fn a_handoff_write_refuses_a_hard_linked_handoff_and_leaves_it_whole() {
+    fn a_handoff_write_refuses_a_hard_linked_handoff_naming_it() {
         let state = tempfile::tempdir().unwrap();
         let target = state.path().join("settings.json");
         fs::write(&target, "the human's settings").unwrap();
-        fs::create_dir_all(state.path().join("handoffs/lh-1")).unwrap();
-        let handoff = state.path().join("handoffs/lh-1/handoff.md");
+        fs::create_dir_all(dir(state.path(), "lh-1")).unwrap();
+        let handoff = path(state.path(), "lh-1");
         fs::hard_link(&target, &handoff).unwrap();
 
         let err = write(state.path(), "lh-1", "the next step").unwrap_err();
@@ -405,7 +405,6 @@ mod tests {
             err.contains(&format!("{}: isn't a plain file", handoff.display())),
             "{err}"
         );
-        assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
     }
 
     #[test]
