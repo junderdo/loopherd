@@ -860,6 +860,29 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn run_within_returns_soon_after_the_command_exits_when_a_process_it_started_holds_the_pipes() {
+        let mut command = Command::new("cmd");
+        command.args(["/c", "echo hi & start /b ping -n 6 127.0.0.1 >nul"]);
+        let started = Instant::now();
+
+        let out = run_within(&mut command, Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("hi"),
+            "{out:?}"
+        );
+    }
+
     /// A pid the test process can check, which on Windows is the Windows pid
     /// behind the MSYS one `$!` gives.
     const LAST_BACKGROUND_PID: &str = if cfg!(windows) {
