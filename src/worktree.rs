@@ -1167,6 +1167,21 @@ fn all_in(repo: &Path, objects: &[PathBuf], heads: &[&str], base: &str) -> Resul
     Ok(InBase::All)
 }
 
+/// Whether `git cherry` finds each of `head`'s commits in `base`, as after a squash
+/// whose hunk `base` edited again. Cherry skips merges, so a head with one never is.
+fn patches_in(repo: &Path, objects: &[PathBuf], base: &str, head: &str) -> Result<bool> {
+    let range = format!("{base}..{head}");
+    if !git_seeing(repo, objects, &["rev-list", "--min-parents=2", &range])?
+        .trim()
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    let cherry = git_seeing(repo, objects, &["cherry", base, head])?;
+    let mut lines = cherry.lines().peekable();
+    Ok(lines.peek().is_some() && lines.all(|line| line.starts_with('-')))
+}
+
 /// Why `merge-tree` failed: before git 2.38 it parsed `--write-tree` as a rev.
 fn merge_tree_failure(version: &str, stderr: &str) -> String {
     match stderr.contains("--write-tree") {
@@ -1636,11 +1651,7 @@ impl Borrowed {
                         "can't tell whether {branch}'s changes are all in {base}: {why}"
                     )));
                 }
-                // A squashed commit whose hunk the base edited again conflicts
-                // in merge-tree, but git cherry still finds its patch there.
-                _ if git_seeing(repo, &objects, &["cherry", &base, &head])?
-                    .lines()
-                    .all(|line| line.starts_with('-')) => {}
+                _ if patches_in(repo, &objects, &base, &head)? => {}
                 _ => return Ok(Some(format!("{branch}'s changes aren't all in {base}"))),
             }
         }
@@ -4076,6 +4087,71 @@ mod tests {
 
         assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
         assert!(!wt.exists());
+    }
+
+    /// Pushes a commit writing `file` to origin's `main` from a clone of its own.
+    fn move_origin_main(root: &Path, file: &str) {
+        let mover = root.join("main-mover");
+        if !mover.exists() {
+            let origin = root.join("origin.git");
+            git_in(
+                root,
+                &[
+                    "clone",
+                    "--quiet",
+                    origin.to_str().unwrap(),
+                    mover.to_str().unwrap(),
+                ],
+            );
+        }
+        git_in(&mover, &["pull", "--quiet", "--ff-only"]);
+        commit_file(&mover, file, "on main\n");
+        push_head(&mover, "main");
+    }
+
+    /// Merges `rev` into `dir`'s branch as a merge commit that also writes `file`.
+    fn merge_writing(dir: &Path, rev: &str, file: &str) {
+        git_in(dir, &["merge", "--quiet", "--no-ff", "--no-commit", rev]);
+        commit_file(dir, file, "only in the merge\n");
+    }
+
+    #[test]
+    fn a_clone_whose_only_unpushed_commit_is_a_merge_with_its_own_change_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        move_origin_main(root.path(), "g");
+        git_in(&wt, &["fetch", "--quiet", "origin"]);
+        merge_writing(&wt, "origin/main", "h");
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
+        );
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_squash_merged_clone_also_holding_an_unpushed_merge_with_its_own_change_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        move_origin_main(root.path(), "g");
+        git_in(&wt, &["fetch", "--quiet", "origin"]);
+        commit_file(&wt, "f", "one\n");
+        push_head(&wt, "feat/x");
+        land_on_origin(root.path(), "feat/x", "--squash");
+        let landing = root.path().join("landing-clone");
+        commit_file(&landing, "f", "one, edited on main\n");
+        push_head(&landing, "main");
+        merge_writing(&wt, "origin/main", "h");
+        git_in(&wt, &["push", "--quiet", "origin", "--delete", "feat/x"]);
+
+        assert_eq!(
+            remove_if_merged(&repo, &wt).unwrap(),
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
+        );
+        assert!(wt.exists());
     }
 
     #[test]
