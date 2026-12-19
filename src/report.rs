@@ -288,6 +288,9 @@ pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     /// [`Mailboxes::reports`], leaving the cursor where it was until the
     /// caller saves `Pending`, once what was read is safely out.
     fn peek_reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<(Read, Pending)>;
+    /// The unread `done` reports of `names`, by time, on a cursor of their
+    /// own that never passes their other reports nor reads behind `reports`'.
+    fn peek_dones(&self, names: &[String]) -> Result<(Read, Pending)>;
     /// Each of `names` with an unread `stop`, `blocked` or `gone` entry,
     /// with its whole mailbox so a stop can be judged against what came
     /// before. Saving `Pending` marks everything read on the watch cursor,
@@ -355,6 +358,10 @@ impl Mailboxes for FileMailboxes {
 
     fn peek_reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<(Read, Pending)> {
         reports_with(ledger, &self.dir, filter, Locked::Take)
+    }
+
+    fn peek_dones(&self, names: &[String]) -> Result<(Read, Pending)> {
+        unread_dones(&self.dir, names)
     }
 
     fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
@@ -1047,14 +1054,6 @@ impl Read {
             )
             .collect()
     }
-
-    /// Keeps only the entries `keep` passes, and their lines.
-    pub fn retain(&mut self, keep: impl Fn(&str, &Entry) -> bool) {
-        self.entries.retain(|(name, entry)| keep(name, entry));
-        self.lines = (self.entries.iter())
-            .flat_map(|(name, entry)| render(name, entry))
-            .collect();
-    }
 }
 
 pub struct Filter<'a> {
@@ -1163,6 +1162,25 @@ fn reports_with(
     let read = Read {
         lines: found
             .iter()
+            .flat_map(|(name, entry)| render(name, entry))
+            .collect(),
+        warnings,
+        entries: found,
+    };
+    Ok((read, pending))
+}
+
+fn unread_dones(dir: &Path, names: &[String]) -> Result<(Read, Pending)> {
+    let names: Vec<String> = mailboxes(dir)?
+        .into_iter()
+        .filter(|n| names.contains(n))
+        .collect();
+    let ((mut found, warnings), pending) = Cursor::Done.read(dir, &names, Locked::Take, |e| {
+        matches!(e.body, Body::Done { .. })
+    })?;
+    found.sort_by(|(_, a), (_, b)| a.at.cmp(&b.at));
+    let read = Read {
+        lines: (found.iter())
             .flat_map(|(name, entry)| render(name, entry))
             .collect(),
         warnings,
@@ -1605,12 +1623,14 @@ fn counted(n: u32, what: &str) -> Option<String> {
     }
 }
 
-/// How far into each member's file a reader has read, in bytes. `reports`
-/// and `watch` each keep their own.
+/// How far into each member's file a reader has read, in bytes. `reports`,
+/// the watch's wakes and its attended members' dones each keep their own.
 #[derive(Clone, Copy)]
 enum Cursor {
     Reports,
     Watch,
+    /// `done` reports alone, starting no earlier than `Reports`, which has shown what it passed.
+    Done,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1621,6 +1641,7 @@ impl Cursor {
         match self {
             Cursor::Reports => ".cursor",
             Cursor::Watch => ".watch-cursor",
+            Cursor::Done => ".done-cursor",
         }
     }
 
@@ -1665,6 +1686,10 @@ impl Cursor {
                 self.load(dir)?
             }
         };
+        let floor = match self {
+            Cursor::Done => Cursor::Reports.load(dir)?,
+            Cursor::Reports | Cursor::Watch => Offsets::default(),
+        };
         for name in names {
             let segments = match segments(dir, name) {
                 Ok((segments, warning)) => {
@@ -1680,7 +1705,8 @@ impl Cursor {
             for Segment { key, bytes } in segments {
                 let from = offsets.read_to(&key);
                 // Past the end: the file was truncated or replaced, so all of it is new.
-                let start = if from > bytes.len() { 0 } else { from };
+                let in_file = |offset| if offset > bytes.len() { 0 } else { offset };
+                let start = in_file(from).max(in_file(floor.read_to(&key)));
                 read.extend_from_slice(&bytes[..start]);
                 unread.extend_from_slice(&bytes[start..]);
                 pending.moves.push((key, from, bytes.len()));
@@ -3280,6 +3306,39 @@ mod tests {
             reports(&ledger, dir.path(), &UNREAD).unwrap().lines,
             ["lh-1 note 2026-11-01 10:00 UTC new"]
         );
+    }
+
+    #[test]
+    fn a_replaced_file_shorter_than_the_reports_cursor_gives_its_done_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w1:p1", None, false)]);
+        send(
+            &ledger,
+            dir.path(),
+            "lh-1",
+            Kind::Note,
+            "a long first report, longer than the done after it",
+            "2026-11-01T09:00:00Z",
+        );
+        reports(&ledger, dir.path(), &UNREAD).unwrap();
+        std::fs::remove_file(mailbox_path(dir.path(), "lh-1")).unwrap();
+        send(
+            &ledger,
+            dir.path(),
+            "lh-1",
+            Kind::Done,
+            "x",
+            "2026-11-01T10:00:00Z",
+        );
+        let names = ["lh-1".to_string()];
+        let mut read = || {
+            let (read, pending) = unread_dones(dir.path(), &names).unwrap();
+            pending.save().unwrap();
+            read.lines
+        };
+
+        assert_eq!(read(), ["lh-1 done 2026-11-01 10:00 UTC x"]);
+        assert!(read().is_empty(), "gave the done twice");
     }
 
     #[test]
