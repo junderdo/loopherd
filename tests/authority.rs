@@ -447,14 +447,11 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
             "{verb}: {err}"
         );
     }
+    // A lead starts here from the herd file the fold holds (D369).
     let (out, err, code) = laptop.run_loopherd(&["lead", "alpha"], "");
     assert_eq!(
         (out.as_str(), err.as_str(), code),
-        (
-            "",
-            "loopherd lead: a lead runs on its herd's host (D211)\n",
-            Some(1)
-        )
+        ("", "loopherd lead: herd: alpha has no [lead]\n", Some(1))
     );
     assert!(desktop.config().join("herds/alpha.toml").is_file());
     let (out, err, code) = laptop.run_loopherd(&["shepherd", "claim", "--split", "alpha"], "");

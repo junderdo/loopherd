@@ -753,8 +753,9 @@ pub fn queue(paths: &Paths, herd: &str) -> Result<Queue> {
 /// queue if it has one.
 pub fn lead_checks(paths: &Paths, herd: &str) -> Result<(MemberChecks, Option<Queue>)> {
     let file = load(paths, herd).context("herd")?;
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
     let checks = MemberChecks {
-        repo: expand_home(&file.repo, &paths.home),
+        repo: local_repo(paths, &local, herd, &file.repo),
         done: checks_of(&file, "done", |t| t.done.as_deref())?,
         merged: checks_of(&file, "merged", |t| t.merged.as_deref())?,
     };
@@ -772,6 +773,7 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
     let Some(queue) = &file.queue else {
         return Ok(None);
     };
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
     let mut templates = BTreeMap::new();
     let mut attended = BTreeSet::new();
     let mut slotless = BTreeSet::new();
@@ -798,10 +800,10 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
         slotless,
         source: queue.source.clone(),
         backlog: queue.backlog.clone(),
-        max: host_max(paths, herd).unwrap_or(queue.max as usize),
+        max: host_max(&local, herd).unwrap_or(queue.max as usize),
         low_at: queue.low_at() as usize,
         max_waiting: queue.max_waiting.map(|w| w as usize),
-        repo: expand_home(&file.repo, &paths.home),
+        repo: local_repo(paths, &local, herd, &file.repo),
     }))
 }
 
@@ -1258,8 +1260,7 @@ fn local_repo(paths: &Paths, local: &ConfigFile, herd: &str, repo: &str) -> Path
 }
 
 /// `[max] <herd>` in this machine's `config.toml`, which overrides the herd's `max` here.
-fn host_max(paths: &Paths, herd: &str) -> Option<usize> {
-    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+fn host_max(local: &ConfigFile, herd: &str) -> Option<usize> {
     local.max.get(herd).map(|&max| max as usize)
 }
 
@@ -1657,10 +1658,9 @@ pub fn herds(
                 )));
                 lines.extend(usages);
                 lines.extend(gh_account_line(paths, &herd));
-                if parsed.queue.is_some() {
-                    lines.extend(
-                        host_max(paths, &herd).map(|max| format!("  max: {max} (this host)")),
-                    );
+                let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+                if let (Some(_), Some(max)) = (&parsed.queue, host_max(&local, &herd)) {
+                    lines.push(format!("  max: {max} (this host)"));
                 }
                 let installs = parsed.lead.as_ref().is_some_and(|lead| {
                     lead.switches()
@@ -4053,6 +4053,26 @@ args = ["--model", "opus"]
         assert_eq!(default.repo, PathBuf::from("/home/me/r"));
         assert_eq!(overridden.repo, PathBuf::from("/home/me/src/r"));
         assert_eq!(repo(&paths, "h").unwrap(), PathBuf::from("/home/me/src/r"));
+    }
+
+    #[test]
+    fn a_lead_runs_its_queue_and_its_members_checks_in_the_hosts_own_repo() {
+        let config = Config::with(&[(
+            "h",
+            "repo = \"~/r\"\n[template.a]\nparams = []\nprompt = \"go\"\ndone = \"true\"\n\
+             [queue]\ntemplate = \"a\"\nsource = \"true\"\nmax = 1\n",
+        )]);
+        let paths = config.paths();
+        fs::write(
+            config.path().join("config.toml"),
+            "[repos]\nh = \"~/src/r\"\n",
+        )
+        .unwrap();
+
+        let (checks, queue) = lead_checks(&paths, "h").unwrap();
+
+        assert_eq!(checks.repo, PathBuf::from("/home/me/src/r"));
+        assert_eq!(queue.unwrap().repo, PathBuf::from("/home/me/src/r"));
     }
 
     #[test]

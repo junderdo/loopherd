@@ -2771,11 +2771,13 @@ fn unpairing_the_serving_machines_cli_stops_its_token_and_frees_no_name() {
 }
 
 /// Runs a feed of herd `alpha` on the machine whose stores are `authority`,
-/// reserving through `reserve`, with what it printed.
+/// reserving through `reserve`, as `lead`'s broker runs it when one is
+/// named; with what it printed.
 fn feed_on(
     authority: &crate::authority::EmbeddedAuthority,
     herdr: &crate::herdr::fake::FakeHerdr,
     reserve: &dyn crate::feed::Reserve,
+    lead: Option<&str>,
 ) -> (i32, Vec<String>) {
     use crate::authority::Authority;
 
@@ -2805,7 +2807,10 @@ fn feed_on(
             lineage: vec![],
             workspace: None,
             process,
-            lead: None,
+            lead: lead.map(|name| crate::feed::ForLead {
+                name: name.into(),
+                herd: "alpha".into(),
+            }),
             requested: None,
             requester: None,
         },
@@ -2826,8 +2831,88 @@ fn feed_on(
     (code, printed.0)
 }
 
-#[test]
-fn two_feeds_from_two_devices_for_the_same_card_start_one_member() {
+/// A desk serving herd `alpha` and a laptop paired with it, each with its
+/// own herdr and copy of the herd file, reserving through the desk's runner.
+struct TwoDevices {
+    desk: crate::authority::EmbeddedAuthority,
+    laptop: crate::authority::EmbeddedAuthority,
+    desk_herdr: crate::herdr::fake::FakeHerdr,
+    laptop_herdr: crate::herdr::fake::FakeHerdr,
+    through_loopback: crate::addressed::Addressed,
+    through_pairing: crate::addressed::Addressed,
+}
+
+impl TwoDevices {
+    fn feed_desk(&self, lead: Option<&str>) -> (i32, Vec<String>) {
+        feed_on(&self.desk, &self.desk_herdr, &self.through_loopback, lead)
+    }
+
+    fn feed_laptop(&self, lead: Option<&str>) -> (i32, Vec<String>) {
+        feed_on(
+            &self.laptop,
+            &self.laptop_herdr,
+            &self.through_pairing,
+            lead,
+        )
+    }
+
+    /// Records `lead` of herd `alpha` on the machine whose stores are
+    /// `authority`, with its launch record, as `loopherd lead` starts one.
+    fn launch(authority: &crate::authority::EmbeddedAuthority, lead: &str) {
+        use crate::authority::Authority;
+
+        let paths = crate::herd::Paths::of(authority).unwrap();
+        let kept = crate::sandbox::Lead {
+            herd: "alpha".into(),
+            args: vec![],
+            path: None,
+        };
+        let no_sandbox = || {
+            Err(crate::sandbox::Unavailable {
+                why: "none here".into(),
+                fix: "none".into(),
+            })
+        };
+        crate::sandbox::prepare(&paths, lead, &kept, no_sandbox).unwrap();
+        let record: AgentRecord = serde_json::from_value(json!({
+            "name": lead, "pane_id": "w1:p-lead", "session_id": null, "repo": "/src/app",
+            "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-19T09:00:00Z", "herd": "alpha", "role": "lead",
+        }))
+        .unwrap();
+        authority.clone().ledger_mut().record(record).unwrap();
+    }
+
+    /// The members started in either herdr, sorted.
+    fn started(&self) -> Vec<String> {
+        let mut started: Vec<String> = [&self.laptop_herdr, &self.desk_herdr]
+            .into_iter()
+            .flat_map(|herdr| crate::herdr::Herdr::agents(herdr).unwrap())
+            .filter_map(|agent| agent.name)
+            .collect();
+        started.sort();
+        started
+    }
+}
+
+/// Herd `alpha`'s file, its queue printing `source` into template `pr`,
+/// which names each member `pr-<number>`.
+fn queue_herd(repo: &Path, source: &str, max: u32) -> String {
+    format!(
+        "repo = {repo:?}\nworkspace = \"app\"\n\
+         [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n\
+         [queue]\ntemplate = \"pr\"\nsource = {source:?}\nmax = {max}\n"
+    )
+}
+
+/// Runs `drive` on a desk serving herd `alpha`, defined by `definition`, and
+/// a laptop paired with it whose `config.toml` is `laptop_config`, while the
+/// desk's runner answers; with the host each reservation logged names.
+fn two_devices(
+    definition: &str,
+    laptop_config: &str,
+    drive: impl FnOnce(&TwoDevices),
+) -> Vec<Value> {
     use std::sync::atomic::AtomicBool;
 
     use crate::addressed::Addressed;
@@ -2836,24 +2921,14 @@ fn two_feeds_from_two_devices_for_the_same_card_start_one_member() {
     use crate::host_loop::HostLoop;
     use crate::host_loop::requests::{Desk, People, Writer};
 
-    let repo = TempDir::new().unwrap();
-    let definition = format!(
-        "repo = {:?}\nworkspace = \"app\"\n\
-         [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n\
-         [queue]\ntemplate = \"pr\"\nsource = \"echo 7\"\nmax = 2\n",
-        repo.path()
-    );
     let desk_dir = TempDir::new().unwrap();
     std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
     let desk = EmbeddedAuthority::at(desk_dir.path());
-    desk.herds().create("alpha", &definition, &[]).unwrap();
+    desk.herds().create("alpha", definition, &[]).unwrap();
     let laptop_dir = TempDir::new().unwrap();
+    std::fs::write(laptop_dir.path().join("config.toml"), laptop_config).unwrap();
     let laptop = EmbeddedAuthority::at(laptop_dir.path());
-    laptop.herds().create("alpha", &definition, &[]).unwrap();
-    let (desk_herdr, laptop_herdr) = (
-        FakeHerdr::new(&[("w1", "app")]),
-        FakeHerdr::new(&[("w1", "app")]),
-    );
+    laptop.herds().create("alpha", definition, &[]).unwrap();
     let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
     write_devices(desk_dir.path(), &[("laptop", "tok-laptop")]);
     let running = start(Config {
@@ -2863,16 +2938,34 @@ fn two_feeds_from_two_devices_for_the_same_card_start_one_member() {
         head_timeout: super::HEAD_TIMEOUT,
     })
     .unwrap();
+    let (address, key) = (running.addrs()[0], running.fingerprint());
+    let pairing = Box::new(move || {
+        Ok(super::Joined {
+            url: format!("https://{address}"),
+            device: "laptop".into(),
+            key,
+            log: RemoteLog::new(address.into(), Certificate::Pinned(key), "tok-laptop")?,
+        })
+    });
+    let devices = TwoDevices {
+        desk: desk.clone(),
+        laptop,
+        desk_herdr: FakeHerdr::new(&[("w1", "app")]),
+        laptop_herdr: FakeHerdr::new(&[("w1", "app")]),
+        through_loopback: Addressed::serving(desk_dir.path().to_path_buf(), "desk".into()),
+        through_pairing: Addressed::new("laptop".into(), pairing, "check the authority", false),
+    };
     let desk_paths = crate::herd::Paths::under(desk_dir.path());
     let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
     let pid = std::process::id();
+    let runner_herdr = FakeHerdr::new(&[("w1", "app")]);
     let runner = HostLoop {
         log: &*served,
         label: Writer::Authority,
         desk: Desk {
-            authority: desk.clone(),
+            authority: desk,
             paths: &desk_paths,
-            herdr: &desk_herdr,
+            herdr: &runner_herdr,
             procs: &crate::process::ProcFs,
             process: crate::ledger::Process {
                 pid,
@@ -2889,28 +2982,36 @@ fn two_feeds_from_two_devices_for_the_same_card_start_one_member() {
         places: None,
         request_poll: Duration::from_millis(10),
     };
-    let through_loopback = Addressed::serving(desk_dir.path().to_path_buf(), "desk".into());
-    let (address, key) = (running.addrs()[0], running.fingerprint());
-    let pairing = Box::new(move || {
-        Ok(super::Joined {
-            url: format!("https://{address}"),
-            device: "laptop".into(),
-            key,
-            log: RemoteLog::new(address.into(), Certificate::Pinned(key), "tok-laptop")?,
-        })
-    });
-    let through_pairing = Addressed::new("laptop".into(), pairing, "check the authority", false);
 
     let stop = Arc::new(AtomicBool::new(false));
-    let (on_laptop, on_desk) = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let stopping = stop.clone();
         scope.spawn(move || runner.run(stopping));
         let _stop = StopOnDrop(&stop);
-        let on_laptop = feed_on(&laptop, &laptop_herdr, &through_pairing);
-        let on_desk = feed_on(&desk, &desk_herdr, &through_loopback);
-        (on_laptop, on_desk)
+        drive(&devices);
+    });
+    served
+        .read_after("alpha", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.body["kind"] == "reservation")
+        .map(|e| e.body["host"].clone())
+        .collect()
+}
+
+#[test]
+fn two_feeds_from_two_devices_for_the_same_card_start_one_member() {
+    let repo = TempDir::new().unwrap();
+    let definition = queue_herd(repo.path(), "echo 7", 2);
+    let mut fed = vec![];
+
+    let reservations = two_devices(&definition, "", |devices| {
+        fed.push(devices.feed_laptop(None));
+        fed.push(devices.feed_desk(None));
+        assert_eq!(devices.started(), ["pr-7"]);
     });
 
+    let (on_laptop, on_desk) = (&fed[0], &fed[1]);
     assert_eq!(on_laptop.0, 0, "{on_laptop:?}");
     assert_eq!(on_laptop.1[0], "added pr-7", "{on_laptop:?}");
     assert_eq!(on_desk.0, 0, "{on_desk:?}");
@@ -2918,18 +3019,51 @@ fn two_feeds_from_two_devices_for_the_same_card_start_one_member() {
         on_desk.1[0], "skipped pr-7: reserved by laptop",
         "{on_desk:?}"
     );
-    let started: Vec<_> = [&laptop_herdr, &desk_herdr]
-        .into_iter()
-        .flat_map(|herdr| crate::herdr::Herdr::agents(herdr).unwrap())
-        .filter(|agent| agent.name.as_deref() == Some("pr-7"))
-        .collect();
-    assert_eq!(started.len(), 1, "{started:?}");
-    let reservations: Vec<Value> = served
-        .read_after("alpha", 0)
-        .unwrap()
-        .into_iter()
-        .filter(|e| e.body["kind"] == "reservation")
-        .map(|e| e.body["host"].clone())
-        .collect();
     assert_eq!(reservations, [json!("laptop")]);
+}
+
+#[test]
+fn a_desk_lead_and_a_laptop_lead_feeding_one_queue_of_three_cards_start_each_once() {
+    let repo = TempDir::new().unwrap();
+    let definition = queue_herd(repo.path(), "printf '1\\n2\\n3\\n'", 2)
+        + "[lead]\nprompt = \"lead\"\nsandbox = \"prefer\"\n";
+    let laptop_config = "host = \"laptop\"\n[max]\nalpha = 1\n";
+    let mut fed = vec![];
+
+    let reservations = two_devices(&definition, laptop_config, |devices| {
+        TwoDevices::launch(&devices.laptop, "lead-alpha-laptop");
+        TwoDevices::launch(&devices.desk, "lead-alpha");
+        fed.push(devices.feed_laptop(Some("lead-alpha-laptop")));
+        fed.push(devices.feed_desk(Some("lead-alpha")));
+        assert_eq!(devices.started(), ["pr-1", "pr-2", "pr-3"], "{fed:?}");
+    });
+
+    assert_eq!(
+        fed[0],
+        (
+            0,
+            vec![
+                "added pr-1".to_string(),
+                "skipped: no slot pr-2".into(),
+                "skipped: no slot pr-3".into(),
+                "alpha: 0 retired, 1 added, 2 skipped, 0 errors".into(),
+            ]
+        )
+    );
+    assert_eq!(
+        fed[1],
+        (
+            0,
+            vec![
+                "skipped pr-1: reserved by laptop".to_string(),
+                "added pr-2".into(),
+                "added pr-3".into(),
+                "alpha: 0 retired, 2 added, 1 skipped, 0 errors".into(),
+            ]
+        )
+    );
+    assert_eq!(
+        reservations,
+        [json!("laptop"), json!("desk"), json!("desk")]
+    );
 }

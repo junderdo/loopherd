@@ -1988,6 +1988,21 @@ mod tests {
     }
 
     #[test]
+    fn the_source_runs_in_the_hosts_own_repo_for_the_herd() {
+        let setup = Setup::new("cat tasks", 1);
+        let here = tempfile::tempdir().unwrap();
+        fs::write(here.path().join("tasks"), "5\n").unwrap();
+        let repos = format!("[repos]\nprs = {:?}\n", here.path().display().to_string());
+        fs::write(setup.config.path().join("config.toml"), repos).unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(fed.lines[0], "added zpr-5", "{:?}", fed.lines);
+    }
+
+    #[test]
     fn skips_names_already_in_the_ledger_retired_or_not_and_repeats_in_the_source() {
         let setup = Setup::new("printf '# open PRs\\n\\n7\\n  8  \\n1\\n7\\n'", 5);
         let herdr = herdr();
