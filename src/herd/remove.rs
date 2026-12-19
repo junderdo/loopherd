@@ -555,10 +555,11 @@ mod tests {
 
     #[test]
     fn removes_the_herd_s_gate_runs_unless_keeping_history() {
-        let gates = ["gates/old.1.jsonl", "gates/old.jsonl", "gates/old.lock"];
+        let gates = ["gates/old.jsonl.1", "gates/old.jsonl", "gates/old.lock"];
+        let others = ["gates/live.jsonl", "gates/old.1.jsonl", "gates/old.1.lock"];
         let mut s = Setup::new();
         s.write("herds/old.toml", "repo = \"/r\"\n");
-        for rel in gates.iter().chain(&["gates/live.jsonl"]) {
+        for rel in gates.iter().chain(&others) {
             s.write(rel, "{}\n");
         }
         let keep = Removal {
@@ -572,7 +573,7 @@ mod tests {
         let out = s.remove("old", Removal::default()).unwrap();
 
         assert_eq!(exists(&s, &gates), [false; 3], "{out}");
-        assert!(s.path("gates/live.jsonl").exists());
+        assert_eq!(exists(&s, &others), [true; 3], "{out}");
         let root = s.dir.path().display();
         assert!(
             out.contains(&format!("removed {root}/gates/old.jsonl\n")),

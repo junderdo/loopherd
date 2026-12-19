@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::authority::{Gates, Stored};
 use crate::lock::Lock;
 
-/// The live file moves aside to `<herd>.1.jsonl` past this, replacing the one
+/// The live file moves aside to `<herd>.jsonl.1` past this, replacing the one
 /// there, so a herd keeps at most two files' worth of runs.
 const ROTATE_AT: u64 = 1 << 20;
 
@@ -60,8 +60,9 @@ impl FileGates {
         self.dir.join(format!("{herd}.jsonl"))
     }
 
+    /// No herd's live file can be named this, as `<herd>.1.jsonl` would be herd `<herd>.1`'s.
     fn rotated(&self, herd: &str) -> PathBuf {
-        self.dir.join(format!("{herd}.1.jsonl"))
+        self.dir.join(format!("{herd}.jsonl.1"))
     }
 
     fn lock(&self, herd: &str) -> PathBuf {
@@ -219,6 +220,41 @@ mod tests {
         let heads: Vec<&str> = runs.iter().map(|r| r.head.as_str()).collect();
         assert_eq!(heads, ["a", "b"]);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    fn heads(runs: &[GateRun]) -> Vec<&str> {
+        runs.iter().map(|r| r.head.as_str()).collect()
+    }
+
+    /// Records runs into `herd` until its live file reaches [`ROTATE_AT`],
+    /// returning their heads.
+    fn fill(gates: &FileGates, herd: &str) -> Vec<String> {
+        let mut heads = vec![];
+        while fs::metadata(gates.live(herd)).map_or(0, |m| m.len()) < ROTATE_AT {
+            let head = format!("{herd}-{:06}", heads.len());
+            gates.record(herd, &run(&head)).unwrap();
+            heads.push(head);
+        }
+        heads
+    }
+
+    #[test]
+    fn a_herd_named_like_another_s_rotation_keeps_its_runs_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let gates = FileGates::new(dir.path());
+        let dotted = fill(&gates, "x.1");
+        fill(&gates, "x");
+        gates.record("x", &run("rotates-x")).unwrap();
+
+        let (runs, warnings) = gates.read("x.1");
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(heads(&runs), dotted);
+
+        for stored in gates.stored("x").unwrap() {
+            gates.delete(&stored).unwrap();
+        }
+        assert_eq!(gates.read("x"), (vec![], vec![]));
+        assert_eq!(heads(&gates.read("x.1").0), dotted);
     }
 
     #[test]
