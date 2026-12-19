@@ -146,7 +146,7 @@ beside the devices:
   can't be made an operator or removed, and a herd's `keeper` can't be
   removed.
 - **Roles.** An `owner` may do everything; an `operator` may send the
-  requests D277 names: `tell`, `feed`, `pause`, `resume` and `mark_read`,
+  requests D277 names (`tell`, `feed`, `pause`, `resume` and `mark_read`),
   `reserve`, as feeding is (D369 item 8), and the eight host verbs, which the runner limits to the sending device's
   own members (D369 item 8). Every other verb is an owner's. A write whose body is
   `{"kind": "request", "verb": …}` is checked against the sending device's
@@ -222,8 +222,9 @@ herd's members, each a ledger record as `ledger.json` stores it, retired
 ones included; a record's `host`, when set, is the label of the machine it
 runs on, and only that machine sets its `panes` entry. `reservations` holds
 each name's latest reservation until that name's `ledger.member_set`; one
-whose `at` is 30 minutes past is no longer live, which each reader checks
-against its own clock, as the fold never reads one (D378). The other per-member keys hold only members in `ledger`,
+whose `at` is 30 minutes or more from the reader's clock, either way, is no
+longer live, which each reader checks, as the fold never reads a clock
+(D378). The other per-member keys hold only members in `ledger`,
 and only those with something to hold.
 
 **Events.** Every body names its `kind`; `member` is a ledger name.
@@ -342,9 +343,10 @@ request's `actor.device`, so a device reserves only for itself.
   authority through its pairing. A refused name is `skipped <name>:
   reserved by <host>`, and its slot goes to the next task; a reserve that
   fails stops the feed with code 1. A dry run reserves nothing. A feed the
-  runner runs from a `feed` request checks the live reservations itself
-  against its own label and logs none, as no reserve can run before that
-  feed ends.
+  runner runs from a `feed` request checks the live reservations itself,
+  its own label's included, since another feed on that machine may be
+  starting the name, and logs none, as no reserve can run before that feed
+  ends.
 
 The last eight are **host verbs** (D328): a member's host sends them to
 write that member's stores on the desktop, one per event family, and the
