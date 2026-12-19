@@ -157,10 +157,12 @@ pub fn remove(
         true => records.gates.stored(herd)?,
         false => vec![],
     };
-    let own: Vec<Doomed> = pause
+    // The herd file goes last, so a run that fails partway still knows the herd.
+    let own: Vec<Doomed> = gates
         .into_iter()
+        .map(Doomed::Gate)
+        .chain(pause)
         .chain(own)
-        .chain(gates.into_iter().map(Doomed::Gate))
         .collect();
     delete_all(&own, records, verb, how, out)
 }
@@ -621,6 +623,82 @@ mod tests {
         assert_eq!(gates.read("old"), (vec![], vec![]), "{out:?}");
         assert_eq!(gates.read("live"), (vec![run], vec![]));
         assert!(out.contains(&"removed old".to_string()), "{out:?}");
+    }
+
+    /// Gate runs in files, whose first delete fails.
+    struct FailsOnce {
+        inner: crate::gate_runs::FileGates,
+        failed: std::sync::atomic::AtomicBool,
+    }
+
+    impl Gates for FailsOnce {
+        fn record(&self, herd: &str, run: &crate::gate_runs::GateRun) -> Result<()> {
+            self.inner.record(herd, run)
+        }
+        fn read(&self, herd: &str) -> (Vec<crate::gate_runs::GateRun>, Vec<String>) {
+            self.inner.read(herd)
+        }
+        fn stored(&self, herd: &str) -> Result<Vec<Stored>> {
+            self.inner.stored(herd)
+        }
+        fn delete(&self, stored: &Stored) -> Result<()> {
+            if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                bail!("remove {stored}: device busy");
+            }
+            self.inner.delete(stored)
+        }
+    }
+
+    #[test]
+    fn a_gate_file_that_fails_to_go_keeps_the_herd_file_for_a_rerun() {
+        let mut s = Setup::new();
+        s.write(
+            "herds/old.toml",
+            "repo = \"/r\"\n[lead]\nprompt_file = \"lead.md\"\n",
+        );
+        s.write("herds/lead.md", "lead\n");
+        s.write("paused/old", "{}");
+        s.write("gates/old.jsonl", "{}\n");
+        s.member("a", "old", true, false);
+        s.write("state/reports/a.jsonl", "{}\n");
+        let gates = FailsOnce {
+            inner: crate::gate_runs::FileGates::new(s.dir.path()),
+            failed: Default::default(),
+        };
+        let records = Records {
+            gates: &gates,
+            ..s.records()
+        };
+        let herd_file = s.path("herds/old.toml");
+        let mut remove_old = || {
+            let mut out = vec![];
+            let result = remove(
+                Path::new("/home/me"),
+                &s.herdr,
+                &mut s.ledger,
+                &records,
+                "old",
+                Removal::default(),
+                &mut out,
+            );
+            (out, result)
+        };
+
+        let (out, first) = remove_old();
+        assert!(first.is_err(), "{out:?}");
+        assert!(herd_file.exists(), "{out:?}");
+        let (out, rerun) = remove_old();
+
+        rerun.unwrap();
+        let rels = [
+            "herds/old.toml",
+            "herds/lead.md",
+            "paused/old",
+            "gates/old.jsonl",
+            "state/reports/a.jsonl",
+        ];
+        assert_eq!(exists(&s, &rels), [false; 5], "{out:?}");
+        assert_eq!(s.names(), Vec::<String>::new());
     }
 
     #[test]
