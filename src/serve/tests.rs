@@ -1545,14 +1545,12 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
     use crate::host_loop::{HostLoop, MembersHost};
     use crate::joined::{Dirs, JoinedAuthority, Members};
     use crate::process::Procs;
-    use crate::report::{Body, Entry, Kind};
+    use crate::report::{Kind, Mailboxes};
 
     let desk_dir = TempDir::new().unwrap();
     std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
     let desk = EmbeddedAuthority::at(desk_dir.path());
-    desk.herds()
-        .create("alpha", "repo = \"/src/app\"\n", &[])
-        .unwrap();
+    desk.herds().create("alpha", JOINED_HERD, &[]).unwrap();
     let desk_paths = crate::herd::Paths::under(desk_dir.path());
     let desk_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "desk")]);
     let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
@@ -1596,9 +1594,11 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
         laptop_dir.path().join("state"),
         laptop_dir.path().join("config"),
     );
+    let repo = laptop_dir.path().join("app");
     std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
     let url = format!("https://{}", running.addrs()[0]);
-    let joined = format!("authority = {url:?}\nhost = \"laptop\"\n");
+    let joined = format!("authority = {url:?}\nhost = \"laptop\"\n[repos]\nalpha = {repo:?}\n");
     std::fs::write(config.join("config.toml"), joined).unwrap();
     let key = running.fingerprint();
     let laptop_log: Arc<dyn HerdLog> = Arc::new(client(&running, "tok-laptop"));
@@ -1609,13 +1609,17 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
     };
     let laptop_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "lap")]);
     let outbox = Outbox::in_state(&state);
-    let worker = serde_json::from_value(json!({
-        "name": "pr-7", "pane_id": "w1:p1", "session_id": null, "repo": "/src/app",
-        "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
-        "created": "2026-12-19T00:00:00Z", "herd": "alpha",
-    }))
-    .unwrap();
-    let done = Entry::new(SystemTime::now(), Body::report(Kind::Done, "merged"));
+    let add = crate::herd::AddRequest {
+        herd: "alpha".into(),
+        template: "pr".into(),
+        params: vec!["7".into()],
+        claude_args: vec![],
+        ready_timeout: Duration::from_secs(60),
+        return_pane: None,
+        focus: false,
+        sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+        requester: None,
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     let laptop_stop = AtomicBool::new(false);
@@ -1623,6 +1627,7 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
     std::thread::scope(|scope| {
         let stopping = stop.clone();
         scope.spawn(move || desktop.run(stopping));
+        let _stop_on_panic = StopOnDrop(&stop);
         let mut fold = JoinedAuthority::new(laptop_log.clone(), &state, &key);
         while !fold.states().contains_key("alpha") && Instant::now() < deadline {
             let _ = fold.sync();
@@ -1630,10 +1635,42 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
         }
 
         let mut adding = crate::joined::hosting(dirs, &key, &url, Members::Every).unwrap();
-        adding.ledger_mut().record(worker).unwrap();
+        let laptop_paths = crate::herd::Paths {
+            home: laptop_dir.path().to_path_buf(),
+            ..crate::herd::Paths::of(&adding).unwrap()
+        };
+        let mailboxes = adding.mailboxes().shared();
+        let locks = laptop_paths.locks();
+        let added = crate::herd::add(
+            &laptop_herdr,
+            adding.ledger_mut(),
+            &locks,
+            &*mailboxes,
+            &laptop_paths,
+            &add,
+            Some("w1"),
+        )
+        .unwrap();
+        assert_eq!(added.name, "pr-7");
         outbox.queue(&adding, dirs.home, None).unwrap();
         let reporting = crate::joined::hosting(dirs, &key, &url, Members::Own).unwrap();
-        reporting.mailboxes().append("pr-7", &done).unwrap();
+        let reporter = crate::report::Reporter {
+            own_pane: None,
+            own_lineage: &[],
+            own_socket: None,
+            as_name: Some("pr-7"),
+        };
+        let now = SystemTime::now();
+        let ledger = reporting.ledger();
+        crate::report::report(
+            ledger,
+            reporting.mailboxes(),
+            &reporter,
+            Kind::Done,
+            "merged",
+            now,
+        )
+        .unwrap();
         outbox.queue(&reporting, dirs.home, None).unwrap();
 
         let laptop = MembersHost {
@@ -1648,6 +1685,7 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
         scope.spawn(|| {
             let reached = || {
                 let (history, _) = desk.mailboxes().history("pr-7").unwrap();
+                let reported = history.iter().any(|e| e.report().is_some());
                 let answers = answers(&*served);
                 let fold = served
                     .snapshot("alpha")
@@ -1655,11 +1693,8 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
                     .unwrap_or_default();
                 let published = fold["mailboxes"]["pr-7"]
                     .as_array()
-                    .is_some_and(|m| !m.is_empty());
-                !history.is_empty()
-                    && published
-                    && !answers.is_empty()
-                    && answers.iter().all(Option::is_some)
+                    .is_some_and(|m| m.len() == history.len());
+                reported && published && !answers.is_empty() && answers.iter().all(Option::is_some)
             };
             while !reached() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1680,8 +1715,12 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
     let ledger = desk.ledger().entries().unwrap();
     assert_eq!(ledger["pr-7"].host.as_deref(), Some("laptop"));
     let (history, _) = desk.mailboxes().history("pr-7").unwrap();
-    assert_eq!(history.len(), 1, "{history:?}");
-    assert_eq!(history[0].body, done.body);
+    let (on_laptop, _) = crate::report::FileMailboxes::in_state(&state)
+        .history("pr-7")
+        .unwrap();
+    assert_eq!(history, on_laptop);
+    let reports: Vec<_> = history.iter().filter_map(|e| e.report()).collect();
+    assert_eq!(reports, [(Kind::Done, "merged")]);
     let events = served.read_after("alpha", 0).unwrap();
     let published = |kind: &str| {
         let of_worker = events.iter().filter(|e| e.body["member"] == "pr-7");
@@ -1691,13 +1730,31 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
             .collect::<Vec<_>>()
     };
     assert_eq!(published("ledger.member_set"), [true]);
-    assert_eq!(published("mailbox.appended"), [true]);
+    assert_eq!(published("mailbox.appended"), vec![true; history.len()]);
     let answers = answers(&*served);
     assert!(
         !answers.is_empty() && answers.iter().all(|code| *code == Some(0)),
         "{answers:?}"
     );
 }
+
+/// Sets its flag when dropped, so a panic in a scope stops the loops it would wait for.
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+const JOINED_HERD: &str = r#"
+repo = "/src/app"
+
+[template.pr]
+params = ["number"]
+name = "pr-{number}"
+prompt = "You're {name} in {herd}. Review PR {number}."
+"#;
 
 /// alpha's requests, each with the code of its `request.done`, if answered.
 fn answers(log: &dyn HerdLog) -> Vec<Option<i64>> {
