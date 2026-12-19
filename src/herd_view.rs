@@ -84,7 +84,7 @@ impl Member {
     }
 
     fn waits_on_lead(&self) -> bool {
-        self.counts_toward_queue() && (self.status == AgentStatus::Done || self.in_review)
+        self.counts_toward_queue() && self.in_review
     }
 
     fn waited(&self, now: SystemTime) -> Duration {
@@ -100,6 +100,16 @@ pub struct LeadWait {
     pub waiting: usize,
     pub oldest: Duration,
     pub saturated: bool,
+}
+
+impl Serialize for LeadWait {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("waiting", &self.waiting)?;
+        map.serialize_entry("oldest_minutes", &(self.oldest.as_secs() / 60))?;
+        map.serialize_entry("saturated", &self.saturated)?;
+        map.end()
+    }
 }
 
 impl LeadWait {
@@ -136,6 +146,15 @@ pub fn lead_wait(members: &[Member], max_waiting: Option<usize>, now: SystemTime
     }
 }
 
+/// Whether every member [`lead_wait`] counts has a known status. An unknown
+/// one may be waiting, so its herd's saturation can't be told.
+pub fn lead_wait_known(members: &[Member]) -> bool {
+    members
+        .iter()
+        .filter(|m| m.counts_toward_queue())
+        .all(|m| m.status != AgentStatus::Unknown)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Waiting {
     pub kind: crate::report::Kind,
@@ -166,7 +185,7 @@ pub struct Herd {
     #[serde(skip)]
     pub slots: usize,
     /// Filled by the caller, since it needs the herd's file and the clock.
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lead_wait: Option<LeadWait>,
     /// Filled by the caller, since counting runs the queue's commands.
     #[serde(flatten)]
@@ -797,9 +816,9 @@ mod tests {
     }
 
     #[test]
-    fn a_done_member_waits_from_its_done_report() {
+    fn a_member_in_review_waits_from_its_done_report() {
         let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Working)]);
-        member_mut(&mut members, "a").done_at = Some(now() - Duration::from_secs(300));
+        reviewed_ago(&mut members, "a", 5);
         assert_eq!(
             lead_wait(&members, None, now()),
             LeadWait {
@@ -808,6 +827,14 @@ mod tests {
                 saturated: false,
             }
         );
+    }
+
+    #[test]
+    fn a_member_herdr_shows_done_without_a_done_report_does_not_wait() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Done)]);
+        reviewed_ago(&mut members, "a", 5);
+        let wait = lead_wait(&members, None, now());
+        assert_eq!((wait.waiting, wait.saturated), (1, false));
     }
 
     #[test]
@@ -850,6 +877,31 @@ mod tests {
         reviewed_ago(&mut members, "b", 1);
         member_mut(&mut members, "b").gone = true;
         assert_eq!(lead_wait(&members, None, now()).waiting, 1);
+    }
+
+    #[test]
+    fn a_gone_slot_holder_neither_waits_nor_keeps_the_rest_from_saturating() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Unknown)]);
+        reviewed_ago(&mut members, "a", 1);
+        member_mut(&mut members, "b").gone = true;
+        let wait = lead_wait(&members, None, now());
+        assert_eq!((wait.waiting, wait.saturated), (1, true));
+    }
+
+    #[test]
+    fn a_blocked_member_holds_a_slot_without_waiting() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Blocked)]);
+        reviewed_ago(&mut members, "a", 1);
+        let wait = lead_wait(&members, None, now());
+        assert_eq!((wait.waiting, wait.saturated), (1, false));
+    }
+
+    #[test]
+    fn an_unknown_member_holds_a_slot_without_waiting() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Unknown)]);
+        reviewed_ago(&mut members, "a", 1);
+        let wait = lead_wait(&members, None, now());
+        assert_eq!((wait.waiting, wait.saturated), (1, false));
     }
 
     #[test]

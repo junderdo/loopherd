@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::http::Failure;
-use super::requests::{answers, publisher_of};
 use super::trust::Holder;
 use crate::herd_log::{Appended, HerdLog, LogError, Snapshot};
+use crate::host_loop::requests::{answers, publisher_of};
 
 /// How long a state or answer asked to wait may hold its connection before answering as it stands.
 const LONG_POLL: Duration = Duration::from_secs(25);

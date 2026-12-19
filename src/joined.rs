@@ -25,11 +25,11 @@ use crate::herd_log::{Event, Follow, Followed, HerdLog, LogError, Snapshot};
 use crate::herd_state;
 use crate::herd_view::Options;
 use crate::herdr::{self, Agent, AgentStatus, Herdr};
+use crate::host_loop::requests::{self, Done, Request};
 use crate::ledger::{AgentRecord, Ledger, RemovedHerd};
 use crate::pause::{Pause, Reading};
 use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Marks, Pending, Read};
 use crate::report::{SinceHandoff, Skipped};
-use crate::serve::requests::{self, Done, Request};
 use crate::shepherd_resume::FileShepherd;
 use crate::status::{Format, Output};
 use crate::watch::WatchLocks;
@@ -1521,7 +1521,7 @@ mod status_tests {
         let mut joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
         let follow = crate::test_fakes::answered;
         let wait = Duration::from_secs(10);
-        let resume = crate::serve::requests::Request::Resume;
+        let resume = crate::host_loop::requests::Request::Resume;
 
         let refused = joined.send(&follow, "alpha", "laptop-1", &resume, wait);
         let shown = refused_lines(&mut joined);
@@ -1582,7 +1582,7 @@ mod status_tests {
     fn status_shows_the_saved_refusal_when_the_authority_refuses_its_sync_too() {
         let state = TempDir::new().unwrap();
         let mut joined = JoinedAuthority::new(Arc::new(ReadsRefused), state.path(), &[1; 32]);
-        let resume = crate::serve::requests::Request::Resume;
+        let resume = crate::host_loop::requests::Request::Resume;
         let wait = Duration::from_secs(10);
         let refused = joined.send(
             &crate::test_fakes::answered,
@@ -1637,7 +1637,7 @@ mod status_tests {
         let log = Arc::new(InProcessLog::new(herd_state::fold));
         let state = TempDir::new().unwrap();
         let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
-        let resume = crate::serve::requests::Request::Resume;
+        let resume = crate::host_loop::requests::Request::Resume;
         let wait = Duration::from_secs(10);
 
         let sent = joined.send(&refused_follow, "alpha", "laptop-1", &resume, wait);
