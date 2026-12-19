@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::authority::ShepherdRecord;
+use crate::away::{Away, Wait, waiting_line};
 use crate::broker::{ELSEWHERE_WAIT, Elsewhere};
 use crate::herd::{AddRequest, Paths, Queue, holds_slot, lead_switches, members, queue, resolve};
 use crate::herdr::Herdr;
@@ -104,6 +105,12 @@ enum Deferred {
         host: String,
         name: String,
         text: String,
+    },
+    /// Records in the herd's log that a step for `name` waits for its host, or with `None` that none does.
+    Wait {
+        herd: String,
+        name: String,
+        wait: Option<Wait>,
     },
 }
 
@@ -482,6 +489,14 @@ fn send_all(req: &FeedRequest, deferred: Vec<Deferred>, lines: &mut Vec<String>)
                     "warning: note to {name}'s mailbox on {host}: {why}"
                 ));
             }
+            Deferred::Wait { herd, name, wait } => {
+                let recorded = req
+                    .elsewhere
+                    .map_or(Ok(()), |e| e.set_waiting(&herd, &name, wait.as_ref()));
+                if let Err(e) = recorded {
+                    warnings.push(format!("warning: record what waits for {name}: {e:#}"));
+                }
+            }
         }
     }
     lines.extend(warnings);
@@ -767,6 +782,7 @@ fn reap(
         late_merge_candidates(ledger, req)?
     };
     let here = ledger.host().map(str::to_string);
+    let mut away = None;
     let members = ledger.entries().context("ledger")?.into_values();
     let workers = members.filter(|e| !e.retired && !e.is_lead());
     for member in workers.filter(|e| e.herd.as_deref() == Some(&req.herd)) {
@@ -782,6 +798,19 @@ fn reap(
                 continue;
             }
         };
+        if let Some(host) = reach {
+            let away = read_away(&mut away, req, lines);
+            if !req.dry_run
+                && away.disconnected_since(host).is_none()
+                && away.waiting(name).is_some()
+            {
+                reaped.deferred.push(Deferred::Wait {
+                    herd: req.herd.clone(),
+                    name: name.clone(),
+                    wait: None,
+                });
+            }
+        }
         if member.may_be_lead() {
             lines.push(format!(
                 "{name}: left alone, its role is from another loopherd version"
@@ -831,6 +860,13 @@ fn reap(
                     continue;
                 }
                 Ok(true) => {
+                    if let Some(host) = reach {
+                        let away = read_away(&mut away, req, lines);
+                        let later = &mut reaped.deferred;
+                        if waits(away, req, name, host, "after_merge", lines, later) {
+                            continue;
+                        }
+                    }
                     // A member's host records its locks, so its reap frees them there.
                     if !req.dry_run && reach.is_none() {
                         let merged = &Outcome::Merged;
@@ -887,6 +923,10 @@ fn reap(
                     continue;
                 }
                 if let Some(host) = reach {
+                    let away = read_away(&mut away, req, lines);
+                    if waits(away, req, name, host, "retire", lines, &mut reaped.deferred) {
+                        continue;
+                    }
                     reaped.deferred.push(Deferred::Reap {
                         line: lines.len(),
                         herd: req.herd.clone(),
@@ -937,6 +977,54 @@ fn reap(
     // Runs after live members may be Pending, so it must not fail the feed.
     late_merges(ledger, queue, req, late, lines, &mut reaped.deferred);
     Ok(reaped)
+}
+
+/// What the herd's log holds of its members' hosts, read the first time a
+/// member on another host needs it. One that can't be read holds no host
+/// disconnected, so each step is tried as before.
+fn read_away<'a>(
+    away: &'a mut Option<Away>,
+    req: &FeedRequest,
+    lines: &mut Vec<String>,
+) -> &'a Away {
+    away.get_or_insert_with(|| {
+        let read = req
+            .elsewhere
+            .map_or(Ok(Away::default()), |e| e.away(&req.herd));
+        read.unwrap_or_else(|e| {
+            lines.push(format!("warning: read which hosts are connected: {e:#}"));
+            Away::default()
+        })
+    })
+}
+
+/// Whether `step` for `name` waits for `host`, disconnected; if so, says so
+/// in `lines` and leaves the wait in `later` to record, unless the log holds it.
+fn waits(
+    away: &Away,
+    req: &FeedRequest,
+    name: &str,
+    host: &str,
+    step: &str,
+    lines: &mut Vec<String>,
+    later: &mut Vec<Deferred>,
+) -> bool {
+    let Some(since) = away.disconnected_since(host) else {
+        return false;
+    };
+    lines.push(waiting_line(step, name, host, since));
+    let wait = Wait {
+        step: step.into(),
+        host: host.into(),
+    };
+    if !req.dry_run && away.waiting(name) != Some(&wait) {
+        later.push(Deferred::Wait {
+            herd: req.herd.clone(),
+            name: name.into(),
+            wait: Some(wait),
+        });
+    }
+    true
 }
 
 /// Frees the LFS locks of `member`, leaving as `outcome`: all of them once
@@ -4337,6 +4425,8 @@ mod tests {
     struct Hosts {
         answer: Result<crate::host_loop::requests::Done, String>,
         sent: std::cell::RefCell<Vec<(String, String, Request, Duration)>>,
+        /// The herd's fold of `hosts` and `waiting`, which recorded waits change.
+        fold: std::cell::RefCell<serde_json::Value>,
     }
 
     impl Hosts {
@@ -4352,6 +4442,7 @@ mod tests {
             Hosts {
                 answer: Ok(done),
                 sent: Default::default(),
+                fold: Default::default(),
             }
         }
 
@@ -4359,6 +4450,7 @@ mod tests {
             Hosts {
                 answer: Err(why.into()),
                 sent: Default::default(),
+                fold: Default::default(),
             }
         }
 
@@ -4393,6 +4485,41 @@ mod tests {
             let sent = (herd.into(), host.into(), request.clone(), wait);
             self.sent.borrow_mut().push(sent);
             self.answer.clone().map_err(|e| anyhow!(e))
+        }
+
+        fn away(&self, herd: &str) -> Result<Away> {
+            assert_eq!(herd, "prs");
+            Ok(Away::of(&self.fold.borrow()))
+        }
+
+        fn set_waiting(&self, herd: &str, member: &str, wait: Option<&Wait>) -> Result<()> {
+            let event = crate::herd_log::Event {
+                seq: 0,
+                write_id: String::new(),
+                body: crate::away::wait_body(member, wait),
+            };
+            assert_eq!(herd, "prs");
+            crate::herd_state::fold(&mut self.fold.borrow_mut(), &event);
+            Ok(())
+        }
+    }
+
+    impl Hosts {
+        fn laptop(self, connected: bool) -> Hosts {
+            let event = crate::herd_log::Event {
+                seq: 0,
+                write_id: String::new(),
+                body: serde_json::json!({
+                    "kind": "host.state", "host": "laptop", "connected": connected,
+                    "since": "2026-12-19T10:00:00Z",
+                }),
+            };
+            crate::herd_state::fold(&mut self.fold.borrow_mut(), &event);
+            self
+        }
+
+        fn waiting(&self) -> serde_json::Value {
+            self.fold.borrow()["waiting"].clone()
         }
     }
 
@@ -4461,6 +4588,76 @@ mod tests {
         assert!(!ledger.0["zpr-1"].retired);
         assert_eq!(ledger.0["zpr-1"].after_merge, Some(AfterMerge::Noted));
         assert_eq!(herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn a_remote_members_after_merge_waits_while_its_host_is_disconnected_and_runs_once_back() {
+        let setup = Setup::after_merge(r#"["echo ran >> log"]"#, "");
+        let herdr = herdr();
+        let mut ledger = ledger(&[on_laptop("zpr-1")]);
+        setup.tasks("");
+        setup.touch("merged-1");
+        let hosts = Hosts::answering(0, "noted").laptop(false);
+
+        let away = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+        let wait_while_away = hosts.waiting();
+        let hosts = hosts.laptop(true);
+        let back = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+        let again = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+
+        assert_eq!(
+            away.lines,
+            [
+                "waiting: after_merge for zpr-1, laptop disconnected since 2026-12-19T10:00:00Z",
+                "prs: 0 retired, 0 added, 0 skipped, 0 errors",
+            ]
+        );
+        assert_eq!(away.code, 0);
+        assert_eq!(
+            wait_while_away,
+            serde_json::json!({"zpr-1": {"step": "after_merge", "host": "laptop"}})
+        );
+        assert_eq!(back.lines.last().unwrap(), "after_merge zpr-1: ok");
+        assert_eq!(
+            again.lines,
+            [
+                "still open zpr-1",
+                "prs: 0 retired, 0 added, 0 skipped, 0 errors"
+            ]
+        );
+        assert_eq!(setup.read("log").unwrap(), "ran\n");
+        let note = Request::Note {
+            member: "zpr-1".into(),
+            text: "after_merge ok".into(),
+        };
+        assert_eq!(hosts.requests(), [sent(note)]);
+        assert_eq!(hosts.waiting(), serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_remote_members_retire_waits_while_its_host_is_disconnected_and_keeps_its_slot() {
+        let setup = Setup::with_done("printf '2\\n'", 1, "test -f done-{number}");
+        setup.touch("done-1");
+        let herdr = herdr();
+        let mut ledger = ledger(&[on_laptop("zpr-1")]);
+        let hosts = Hosts::answering(0, "retired zpr-1; tab closed").laptop(false);
+
+        let fed = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "waiting: retire for zpr-1, laptop disconnected since 2026-12-19T10:00:00Z",
+                "skipped: no slot zpr-2",
+                "prs: 0 retired, 0 added, 1 skipped, 0 errors",
+            ]
+        );
+        assert_eq!(hosts.requests(), []);
+        assert_eq!(
+            hosts.waiting(),
+            serde_json::json!({"zpr-1": {"step": "retire", "host": "laptop"}})
+        );
+        assert!(!ledger.0["zpr-1"].retired);
     }
 
     #[test]

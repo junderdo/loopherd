@@ -22,6 +22,8 @@ pub fn empty() -> Value {
         "gates": [],
         "handoffs": {},
         "panes": {},
+        "hosts": {},
+        "waiting": {},
     })
 }
 
@@ -39,7 +41,14 @@ pub fn fold(state: &mut Value, event: &Event) {
         "herd.removed" => state["herd"] = Value::Null,
         "ledger.member_set" => state["ledger"][member] = body["record"].clone(),
         "ledger.member_removed" => {
-            for store in ["ledger", "mailboxes", "marks", "handoffs", "panes"] {
+            for store in [
+                "ledger",
+                "mailboxes",
+                "marks",
+                "handoffs",
+                "panes",
+                "waiting",
+            ] {
                 remove(&mut state[store], member);
             }
         }
@@ -70,6 +79,14 @@ pub fn fold(state: &mut Value, event: &Event) {
         "handoff.written" => state["handoffs"][member] = json!({"written_at": body["written_at"]}),
         "handoff.set_aside" => remove(&mut state["handoffs"], member),
         "pane.state" => state["panes"][member] = body["state"].clone(),
+        "host.state" => {
+            let host = body["host"].as_str().unwrap_or_default();
+            state["hosts"][host] = json!({"connected": body["connected"], "since": body["since"]})
+        }
+        "wait.set" => {
+            state["waiting"][member] = json!({"step": body["step"], "host": body["host"]})
+        }
+        "wait.cleared" => remove(&mut state["waiting"], member),
         _ => {}
     }
 }
@@ -313,6 +330,46 @@ mod tests {
         };
         fold(&mut state, &next);
         assert_eq!(state, after);
+    }
+
+    #[test]
+    fn a_hosts_latest_state_is_kept_by_its_label() {
+        let state = folded(vec![
+            json!({"kind": "host.state", "host": "laptop", "connected": true, "since": "T1"}),
+            json!({"kind": "host.state", "host": "laptop", "connected": false, "since": "T2"}),
+            json!({"kind": "host.state", "host": "cloud", "connected": true, "since": "T3"}),
+        ]);
+        assert_eq!(
+            state["hosts"],
+            json!({
+                "laptop": {"connected": false, "since": "T2"},
+                "cloud": {"connected": true, "since": "T3"},
+            })
+        );
+    }
+
+    #[test]
+    fn a_wait_is_set_cleared_and_leaves_with_its_member() {
+        let set = |member: &str| json!({"kind": "wait.set", "member": member, "step": "after_merge", "host": "laptop"});
+        let state = folded(vec![
+            json!({"kind": "ledger.member_set", "member": "ann", "record": {"name": "ann"}}),
+            json!({"kind": "ledger.member_set", "member": "bob", "record": {"name": "bob"}}),
+            set("ann"),
+            set("bob"),
+            json!({"kind": "wait.cleared", "member": "ann"}),
+        ]);
+        assert_eq!(
+            state["waiting"],
+            json!({"bob": {"step": "after_merge", "host": "laptop"}})
+        );
+        let mut state = state;
+        let removed = Event {
+            seq: 9,
+            write_id: "w-9".into(),
+            body: json!({"kind": "ledger.member_removed", "member": "bob"}),
+        };
+        fold(&mut state, &removed);
+        assert_eq!(state["waiting"], json!({}));
     }
 
     #[test]

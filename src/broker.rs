@@ -27,6 +27,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{Authority, Gates, Handoffs, Locks, Paused, ShepherdRecord};
+use crate::away::{Away, Wait};
 use crate::context::SHEPHERD;
 use crate::feed::{FeedRequest, ForLead, run_after_merge};
 use crate::github::PullRequests;
@@ -162,6 +163,37 @@ pub struct Ctx<'a> {
     pub elsewhere: Option<&'a dyn Elsewhere>,
 }
 
+/// A lead's step on a member whose host is disconnected waits for it (D328 item 8).
+pub const WAITING_EXIT: i32 = 6;
+
+/// While `host` is disconnected, records in `herd`'s log that `step` for
+/// `member` waits for it and returns the line saying so; once it's back,
+/// clears any such wait and returns `None`, so the step goes ahead.
+fn wait_for_host(
+    elsewhere: &dyn Elsewhere,
+    herd: &str,
+    member: &str,
+    host: &str,
+    step: &str,
+) -> Result<Option<String>> {
+    let away = elsewhere.away(herd)?;
+    let Some(since) = away.disconnected_since(host) else {
+        if away.waiting(member).is_some() {
+            elsewhere.set_waiting(herd, member, None)?;
+        }
+        return Ok(None);
+    };
+    let wait = Wait {
+        step: step.into(),
+        host: host.into(),
+    };
+    if away.waiting(member) != Some(&wait) {
+        elsewhere.set_waiting(herd, member, Some(&wait))?;
+    }
+    let line = crate::away::waiting_line(step, member, host, since);
+    Ok(Some(format!("{line}; try it again on a later pass")))
+}
+
 /// Has the machine that hosts a member run a request for it, through the
 /// authority this machine serves or joined.
 pub trait Elsewhere {
@@ -182,6 +214,14 @@ pub trait Elsewhere {
         request: &requests::Request,
         wait: Duration,
     ) -> Result<Done>;
+    /// What `herd`'s log holds of its members' hosts and the steps waiting for them.
+    fn away(&self, _herd: &str) -> Result<Away> {
+        Ok(Away::default())
+    }
+    /// Records in `herd`'s log that `wait` holds a step for `member`; `None` clears it.
+    fn set_waiting(&self, _herd: &str, _member: &str, _wait: Option<&Wait>) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The session a Claude session lives on in, after any continuations.
@@ -449,6 +489,16 @@ impl Op {
                      checks their worktrees; the shepherd may add one on {host}"
                 );
             }
+            if ctx.caller.lead.is_some()
+                && let Op::Tell { name, .. }
+                | Op::Retire { name, .. }
+                | Op::Release { name, .. }
+                | Op::Restart { name, .. } = self
+                && let Some(line) = wait_for_host(elsewhere, &herd, name, &host, self.command())?
+            {
+                sink.err(&line);
+                return Ok(WAITING_EXIT);
+            }
             let done = elsewhere.send(&herd, &host, &request, self.elsewhere_wait(ctx))?;
             match done.code {
                 0 => sink.out(&done.message),
@@ -593,6 +643,7 @@ fn status(ctx: &mut Ctx, all: bool, json: bool, color: bool, sink: &mut dyn Sink
             now: SystemTime::now(),
         }),
         &crate::watch::WatchLocks::in_state(&ctx.paths.state),
+        &crate::away::read(ctx.elsewhere, &*ctx.ledger, Some(herd)),
     )?;
     if !out.stdout.is_empty() {
         sink.out(out.stdout.trim_end_matches('\n'));
@@ -4797,6 +4848,8 @@ mod tests {
         sent: Mutex<Vec<(String, String, requests::Request)>>,
         waits: Mutex<Vec<Duration>>,
         joined: bool,
+        /// Herd h's fold of `hosts` and `waiting`, which recorded waits change.
+        fold: Mutex<serde_json::Value>,
     }
 
     impl Sends {
@@ -4810,7 +4863,30 @@ mod tests {
                 sent: Mutex::default(),
                 waits: Mutex::default(),
                 joined: false,
+                fold: Mutex::default(),
             }
+        }
+
+        /// Folds in that laptop is `connected`, as `serve` publishes it.
+        fn laptop(&self, connected: bool) {
+            let body = serde_json::json!({
+                "kind": "host.state", "host": "laptop", "connected": connected,
+                "since": "2026-12-19T10:00:00Z",
+            });
+            self.fold_in(body);
+        }
+
+        fn fold_in(&self, body: serde_json::Value) {
+            let event = crate::herd_log::Event {
+                seq: 0,
+                write_id: String::new(),
+                body,
+            };
+            crate::herd_state::fold(&mut self.fold.lock().unwrap(), &event);
+        }
+
+        fn waiting(&self) -> serde_json::Value {
+            self.fold.lock().unwrap()["waiting"].clone()
         }
 
         fn waits(&self) -> Vec<Duration> {
@@ -4846,6 +4922,17 @@ mod tests {
             let sent = (herd.into(), host.into(), request.clone());
             self.sent.lock().unwrap().push(sent);
             Ok(self.done.clone())
+        }
+
+        fn away(&self, herd: &str) -> Result<Away> {
+            assert_eq!(herd, "h");
+            Ok(Away::of(&self.fold.lock().unwrap()))
+        }
+
+        fn set_waiting(&self, herd: &str, member: &str, wait: Option<&Wait>) -> Result<()> {
+            assert_eq!(herd, "h");
+            self.fold_in(crate::away::wait_body(member, wait));
+            Ok(())
         }
     }
 
@@ -4986,6 +5073,56 @@ mod tests {
         world.retire("lead-h");
         let (served, _) = serving.join().unwrap();
         served.unwrap();
+    }
+
+    #[test]
+    fn a_leads_step_on_a_member_whose_host_is_disconnected_waits_and_runs_on_a_later_try() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let laptop = Arc::new(Sends::answering(0, "told lh-1; it's working"));
+        laptop.laptop(false);
+        let serving = world.serve_reaching(FakeHerdr::new(&[]), laptop.clone());
+
+        let away = world.client().call(&tell("lh-1", "rebase")).unwrap();
+        let wait_while_away = laptop.waiting();
+        laptop.laptop(true);
+        let back = world.client().call(&tell("lh-1", "rebase")).unwrap();
+
+        assert_eq!(
+            away,
+            (
+                String::new(),
+                "waiting: tell for lh-1, laptop disconnected since 2026-12-19T10:00:00Z; \
+                 try it again on a later pass"
+                    .to_string(),
+                WAITING_EXIT
+            )
+        );
+        assert_eq!(
+            wait_while_away,
+            serde_json::json!({"lh-1": {"step": "tell", "host": "laptop"}})
+        );
+        assert_eq!(back.0, "told lh-1; it's working");
+        assert_eq!(laptop.sent().len(), 1);
+        assert_eq!(laptop.waiting(), serde_json::json!({}));
+        world.retire("lead-h");
+        let (served, _) = serving.join().unwrap();
+        served.unwrap();
+    }
+
+    #[test]
+    fn a_persons_step_on_a_member_whose_host_is_disconnected_is_sent_and_refused_at_once() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let laptop = Sends::answering(2, "refused: host laptop is not connected");
+        laptop.laptop(false);
+
+        let (code, kept) = reaching(&world, &laptop, &tell("lh-1", "rebase")).unwrap();
+
+        assert_eq!(code, 2);
+        assert_eq!(kept.err, ["refused: host laptop is not connected"]);
+        assert_eq!(laptop.sent().len(), 1);
+        assert_eq!(laptop.waiting(), serde_json::json!({}));
     }
 
     #[test]
@@ -6486,6 +6623,7 @@ mod tests {
             "h",
             None,
             &crate::watch::WatchLocks::in_state(&world.paths.state),
+            &crate::away::Away::default(),
         )
         .unwrap();
         assert_eq!((code, status.out.join("\n") + "\n"), (0, direct.stdout));

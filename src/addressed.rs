@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
+use crate::away::{Away, Wait, wait_body};
 use crate::broker::Elsewhere;
 use crate::herd_log::{Follow, HerdLog};
 use crate::host_loop::requests::{self, Done, Request, WriteIds};
@@ -83,5 +84,22 @@ impl Elsewhere for Addressed {
             |herd: &str, cursor: u64| Box::new(log.follow(herd, cursor)) as Box<dyn Follow>;
         let id = WriteIds::new(&pairing.device).next_id();
         requests::send(log, &follow, herd, &id, request, Some(host), wait)
+    }
+
+    fn away(&self, herd: &str) -> Result<Away> {
+        let pairing = (self.pairing)()?;
+        match pairing.log.snapshot(herd) {
+            Ok(snapshot) => Ok(Away::of(&snapshot.state)),
+            Err(e) => bail!("read {herd} from {}: {e}; {}", pairing.url, self.unreached),
+        }
+    }
+
+    fn set_waiting(&self, herd: &str, member: &str, wait: Option<&Wait>) -> Result<()> {
+        let pairing = (self.pairing)()?;
+        let id = WriteIds::new(&pairing.device).next_id();
+        if let Err(e) = pairing.log.append(herd, &id, wait_body(member, wait)) {
+            bail!("write {herd} to {}: {e}", pairing.url);
+        }
+        Ok(())
     }
 }

@@ -19,6 +19,7 @@ use crate::authority::{
     Authority, Backed, Backups, Change, Created, EmbeddedAuthority, Emptied, Gates, Handoffs, Held,
     HerdPrompt, Herds, Locks, Paused, ShepherdRecord, Stored,
 };
+use crate::away::Away;
 use crate::gate_runs::GateRun;
 use crate::handoff::SetAside;
 use crate::herd_log::{Event, Follow, Followed, HerdLog, LogError, Snapshot};
@@ -75,6 +76,8 @@ pub struct Place {
     pub watched: PathBuf,
     /// The last write the authority refused with `quota_exceeded` or `rate_limited`.
     refused: PathBuf,
+    /// When every herd was last synced.
+    synced: PathBuf,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -113,7 +116,20 @@ impl Place {
             mailboxes: authority.join("mailboxes").join(prefix),
             watched: authority.join("watched").join(prefix),
             refused: authority.join("refused").join(prefix),
+            synced: authority.join("synced").join(prefix),
         }
+    }
+
+    fn save_synced(&self, at: SystemTime) -> Result<()> {
+        write_replacing(
+            &self.synced,
+            &humantime::format_rfc3339_seconds(at).to_string(),
+        )
+    }
+
+    /// When every herd was last synced; `None` when they never were.
+    fn load_synced(&self) -> Option<String> {
+        Some(fs::read_to_string(&self.synced).ok()?.trim().to_string())
     }
 
     fn save_refused(&self, herd: &str, write_id: &str, refusal: &LogError) -> Result<()> {
@@ -284,12 +300,33 @@ impl JoinedAuthority {
             herds.insert(herd, synced);
         }
         self.herds = herds;
+        self.place.save_synced(SystemTime::now())?;
         self.rebuild()
+    }
+
+    /// Reads every herd's fold as last saved, for when the authority can't
+    /// be reached; returns when they were synced, `None` when they never were.
+    fn read_saved(&mut self) -> Result<Option<String>> {
+        let Some(synced) = self.place.load_synced() else {
+            return Ok(None);
+        };
+        self.herds = self.place.saved()?;
+        self.rebuild()?;
+        Ok(Some(synced))
     }
 
     /// Each herd's state as last synced.
     pub fn states(&self) -> &BTreeMap<String, Synced> {
         &self.herds
+    }
+
+    /// What every herd's fold holds of its members' hosts.
+    fn away(&self) -> Away {
+        let mut away = Away::default();
+        for synced in self.herds.values() {
+            away.extend(Away::of(&synced.state));
+        }
+        away
     }
 
     fn rebuild(&mut self) -> Result<()> {
@@ -384,9 +421,8 @@ pub struct Fold {
 }
 
 impl Place {
-    /// Each herd's fold as this machine last saved it, read without the
-    /// network. A record naming no host is the herd's host's, `herd_host`.
-    pub fn fold(&self, herd_host: &str, home: &Path) -> Result<Fold> {
+    /// Each herd's fold as this machine last saved it.
+    fn saved(&self) -> Result<BTreeMap<String, Synced>> {
         let mut herds = BTreeMap::new();
         let listed = match fs::read_dir(&self.cursors) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
@@ -403,6 +439,13 @@ impl Place {
                 herds.insert(herd, synced);
             }
         }
+        Ok(herds)
+    }
+
+    /// Each herd's fold as this machine last saved it, read without the
+    /// network. A record naming no host is the herd's host's, `herd_host`.
+    pub fn fold(&self, herd_host: &str, home: &Path) -> Result<Fold> {
+        let herds = self.saved()?;
         let folded = Folded::of(&herds, Some(home))?;
         let mut members = folded.ledger;
         for record in members.values_mut() {
@@ -1074,12 +1117,26 @@ impl Herdr for PaneStates<'_> {
 /// cap that refused it may refuse the sync too.
 pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format) -> Result<Output> {
     let mut out = match authority.sync() {
-        Ok(()) => herds_status(authority, options, format)?,
-        Err(e) => Output {
-            stdout: String::new(),
-            stderr: format!("{e:#}\n"),
-            code: 1,
-        },
+        Ok(()) => herds_status(authority, options, format, authority.away())?,
+        Err(e) => {
+            let failed = format!("{e:#}\n");
+            match authority.read_saved()? {
+                Some(since) => {
+                    let away = authority.away().stale(since);
+                    let out = herds_status(authority, options, format, away)?;
+                    Output {
+                        stderr: failed + &out.stderr,
+                        code: 1,
+                        ..out
+                    }
+                }
+                None => Output {
+                    stdout: String::new(),
+                    stderr: failed,
+                    code: 1,
+                },
+            }
+        }
     };
     if let Some(line) = authority.place.load_refused().map(|refused| refused.line()) {
         out.stderr.push_str(&line);
@@ -1093,7 +1150,12 @@ pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format)
 /// `loopherd status` from the fold: members as the desktop's herdr last
 /// showed them, the herds' pauses, and no task counts, whose sources run on
 /// the herd's host.
-fn herds_status(authority: &JoinedAuthority, options: Options, format: Format) -> Result<Output> {
+fn herds_status(
+    authority: &JoinedAuthority,
+    options: Options,
+    format: Format,
+    away: Away,
+) -> Result<Output> {
     let pauses = crate::pause::Pauses {
         store: authority.paused(),
         herds: authority.herds(),
@@ -1111,6 +1173,7 @@ fn herds_status(authority: &JoinedAuthority, options: Options, format: Format) -
         format,
         Some(&subagents),
         &WatchLocks::beside(&authority.mailboxes.0),
+        &away,
     )
 }
 
@@ -2047,6 +2110,50 @@ mod status_tests {
         assert!(sent.is_err());
         assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
         assert_eq!(refused_lines(&mut joined), Vec::<String>::new());
+    }
+
+    #[test]
+    fn status_offline_shows_the_fold_last_synced_marked_stale_since_that_sync() {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let member =
+            json!({"kind": "ledger.member_set", "member": "lh-1", "record": record("lh-1")});
+        log.append("alpha", "authority:sync-1", member).unwrap();
+        let state = TempDir::new().unwrap();
+        let before = SystemTime::now() - Duration::from_secs(1);
+        JoinedAuthority::new(log, state.path(), &[1; 32])
+            .sync()
+            .unwrap();
+        let after = SystemTime::now() + Duration::from_secs(1);
+        let mut offline = JoinedAuthority::new(Arc::new(ReadsRefused), state.path(), &[1; 32]);
+
+        let text = status(
+            &mut offline,
+            Options::default(),
+            Format::Text { color: false },
+        )
+        .unwrap();
+        let json = status(&mut offline, Options::default(), Format::Json).unwrap();
+
+        assert_eq!(text.code, 1);
+        assert!(
+            text.stderr.starts_with("list the authority's herds: "),
+            "{}",
+            text.stderr
+        );
+        let header = text.stdout.lines().next().unwrap();
+        let since = header.strip_prefix("alpha  stale since ").unwrap();
+        let since = humantime::parse_rfc3339(since).unwrap();
+        assert!(before <= since && since <= after, "{header}");
+        assert!(
+            text.stdout.lines().any(|l| l.contains("lh-1")),
+            "{}",
+            text.stdout
+        );
+        let json: Value = serde_json::from_str(&json.stdout).unwrap();
+        assert_eq!(
+            json["herds"][0]["stale_since"].as_str(),
+            header.strip_prefix("alpha  stale since ")
+        );
     }
 
     #[test]

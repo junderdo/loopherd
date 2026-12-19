@@ -1966,13 +1966,13 @@ fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_
         laptop_stop.store(true, Ordering::SeqCst);
         hosting_laptop.join().unwrap().unwrap();
         on_laptop = reporting.mailboxes().history("pr-7").unwrap().0;
-        let head = served.read_after("alpha", 0).unwrap().len();
+        let head = written(&*served, "alpha");
         std::fs::remove_file(state.join("authority/outbox/alpha.sent")).unwrap();
         assert_eq!(
             outbox.send(&*laptop_log, SystemTime::now()),
             Vec::<String>::new()
         );
-        assert_eq!(served.read_after("alpha", 0).unwrap().len(), head);
+        assert_eq!(written(&*served, "alpha"), head);
         // Past a mirror pass, so the desktop runs and publishes anything sent twice.
         std::thread::sleep(Duration::from_millis(1500));
         stop.store(true, Ordering::SeqCst);
@@ -2478,6 +2478,11 @@ struct Pair<'a> {
     on_desk: &'a dyn Fn(&crate::broker::Op) -> (i32, Vec<String>),
     /// pr-7's record in the laptop's own ledger.
     on_laptop: &'a dyn Fn() -> Option<AgentRecord>,
+    /// With `true`, cuts the laptop's follows of the herds as their host, as
+    /// a network drop would, and keeps them cut until called with `false`.
+    cut_laptop: &'a dyn Fn(bool),
+    /// `loopherd status` on the desktop, as text.
+    status_on_desk: &'a dyn Fn() -> String,
 }
 
 impl Pair<'_> {
@@ -2625,12 +2630,20 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
         home: laptop_dir.path(),
     };
     let laptop_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "lap")]);
-    let hosting_log = client(&running, "tok-laptop");
+    let hosting_log = Arc::new(client(&running, "tok-laptop"));
+    let cut = Arc::new(AtomicBool::new(false));
+    let cutting = cut.clone();
     let laptop_paths = crate::herd::Paths::under(laptop_dir.path());
     let laptop = MembersHost {
         log: Arc::new(client(&running, "tok-laptop")),
         hosting: Arc::new(move |herd: &str, cursor: u64| {
-            Box::new(hosting_log.follow_as_host(herd, cursor)) as Box<dyn Follow>
+            Box::new(CutFollow {
+                log: hosting_log.clone(),
+                herd: herd.into(),
+                cursor,
+                cut: cutting.clone(),
+                follow: None,
+            }) as Box<dyn Follow>
         }),
         key,
         url: &url,
@@ -2652,6 +2665,37 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
             .remove("pr-7")
     };
 
+    let cut_laptop = |on: bool| {
+        cut.store(on, std::sync::atomic::Ordering::SeqCst);
+        // Wakes each follow blocked on its next frame, so it sees the cut.
+        let nudge = format!(
+            "test-nudge-{}",
+            served.read_after("alpha", 0).unwrap().len()
+        );
+        served
+            .append("alpha", &nudge, json!({"kind": "nudge"}))
+            .unwrap();
+    };
+    let status_on_desk = || {
+        let pauses = crate::pause::Pauses {
+            store: desk.paused(),
+            herds: desk.herds(),
+        };
+        let ledger = desk.ledger();
+        let away = crate::away::read(Some(&elsewhere), ledger, None);
+        let out = crate::status::status(
+            &desk_herdr,
+            ledger,
+            &pauses,
+            None,
+            crate::herd_view::Options::default(),
+            crate::status::Format::Text { color: false },
+            None,
+            &desk.watch_locks(),
+            &away,
+        );
+        out.unwrap().stdout
+    };
     let (desk_stop, laptop_stopped) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
     let laptop_stop = &laptop_stopped;
     std::thread::scope(|scope| {
@@ -2667,8 +2711,41 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
             served: &*served,
             on_desk: &on_desk,
             on_laptop: &on_laptop,
+            cut_laptop: &cut_laptop,
+            status_on_desk: &status_on_desk,
         });
     });
+}
+
+/// A follow of a herd's log as its host that, while `cut` is set, drops its
+/// socket and fails each read, then follows on from where it stopped.
+struct CutFollow {
+    log: Arc<RemoteLog>,
+    herd: String,
+    cursor: u64,
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    follow: Option<Follower>,
+}
+
+impl Follow for CutFollow {
+    fn next(&mut self) -> Result<Followed, LogError> {
+        if self.cut.load(std::sync::atomic::Ordering::SeqCst) {
+            self.follow = None;
+            return Err(LogError::Transport("cut".into()));
+        }
+        let (log, herd, cursor) = (&self.log, &self.herd, self.cursor);
+        let follow = self
+            .follow
+            .get_or_insert_with(|| log.follow_as_host(herd, cursor));
+        let next = follow.next();
+        match &next {
+            Ok(Followed::Event(event)) => self.cursor = event.seq,
+            Ok(Followed::CaughtUp(cursor)) => self.cursor = *cursor,
+            Ok(Followed::Restarted(snapshot)) => self.cursor = snapshot.cursor,
+            Err(_) => {}
+        }
+        next
+    }
 }
 
 #[test]
@@ -2752,6 +2829,57 @@ fn feed_on_the_desktop_reaps_a_merged_member_on_the_laptop_there() {
     });
 }
 
+#[test]
+fn feed_on_the_desktop_waits_while_the_laptop_is_disconnected_then_runs_after_merge_once() {
+    let repo = TempDir::new().unwrap();
+    let definition = "after_merge = [\"echo ran >> after-merge.log\"]\n".to_string()
+        + &ADDRESSED_HERD.replace("\"/src/app\"", &format!("{:?}", repo.path()))
+        + "done = \"test -f merged\"\nmerged = \"test -f merged\"\n\
+           [queue]\ntemplate = \"pr\"\nsource = \"true\"\nmax = 2\n";
+    let ran = || std::fs::read_to_string(repo.path().join("after-merge.log")).ok();
+
+    desk_and_laptop(&definition, |pair| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let added = pair.add_on_laptop(deadline);
+        assert_eq!(added.0, 0, "{added:?}");
+        let feed = crate::broker::Op::Feed {
+            herd: "alpha".into(),
+            dry_run: false,
+            ready_timeout_secs: 5,
+        };
+        (pair.cut_laptop)(true);
+        host_state(pair.served, "alpha", "laptop", false);
+        std::fs::write(repo.path().join("merged"), "").unwrap();
+
+        let (code, away) = (pair.on_desk)(&feed);
+        let status = (pair.status_on_desk)();
+        let ran_while_away = ran();
+        (pair.cut_laptop)(false);
+        host_state(pair.served, "alpha", "laptop", true);
+        let (_, back) = (pair.on_desk)(&feed);
+        let (_, reaped) = (pair.on_desk)(&feed);
+        while !member_retired(pair.on_desk_record()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(code, 0, "{away:?}");
+        let waiting = |line: &str| {
+            line.starts_with("waiting: after_merge for pr-7, laptop disconnected since ")
+        };
+        assert!(away.iter().any(|l| waiting(l)), "{away:?}");
+        assert_eq!(ran_while_away, None);
+        assert!(status.lines().any(|l| waiting(l.trim())), "{status}");
+        let row = status.lines().find(|l| l.contains("pr-7")).unwrap();
+        assert!(row.contains("on laptop, unreachable since "), "{row}");
+        assert!(back.iter().any(|l| l == "after_merge pr-7: ok"), "{back:?}");
+        assert!(reaped[0].starts_with("retired pr-7"), "{reaped:?}");
+        assert_eq!(ran().as_deref(), Some("ran\n"));
+        assert!(member_retired(pair.on_desk_record()));
+        let waits = &pair.served.snapshot("alpha").unwrap().state["waiting"];
+        assert_eq!(*waits, json!({}));
+    });
+}
+
 fn member_retired(record: Option<AgentRecord>) -> bool {
     record.is_some_and(|r| r.retired)
 }
@@ -2767,4 +2895,117 @@ fn unpairing_the_serving_machines_cli_stops_its_token_and_frees_no_name() {
     assert!(!revoked);
     assert!(trust.authorize(&token).unwrap().is_none());
     assert!(trust.devices().unwrap().iter().all(|d| !d.local));
+}
+
+/// How many events `herd`'s log holds, leaving out the host states `serve`
+/// publishes on its own, at times a test doesn't set.
+pub(super) fn written(log: &dyn HerdLog, herd: &str) -> usize {
+    let events = log.read_after(herd, 0).unwrap();
+    events
+        .iter()
+        .filter(|e| e.body["kind"] != "host.state")
+        .count()
+}
+
+/// `herd`'s `hosts` once it has `host`'s entry with `connected`, waiting up to 10s.
+fn host_state(log: &dyn HerdLog, herd: &str, host: &str, connected: bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = log.snapshot(herd).unwrap().state;
+        if state["hosts"][host]["connected"] == connected || Instant::now() > deadline {
+            return state["hosts"].clone();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn host_states(log: &dyn HerdLog, herd: &str) -> Vec<Value> {
+    let events = log.read_after(herd, 0).unwrap();
+    let states = events
+        .into_iter()
+        .filter(|e| e.body["kind"] == "host.state");
+    states.map(|e| e.body).collect()
+}
+
+fn member_on(herd: &str, name: &str, host: &str, retired: bool) -> Value {
+    let mut record = hosted_member(name, Some(host));
+    record["herd"] = json!(herd);
+    record["retired"] = json!(retired);
+    json!({"kind": "ledger.member_set", "member": name, "record": record})
+}
+
+#[test]
+fn a_hosts_connection_is_published_to_each_herd_with_an_unretired_member_on_it() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    log.append(
+        "alpha",
+        "authority:adopt-1",
+        member_on("alpha", "lh-1", "laptop", false),
+    )
+    .unwrap();
+    log.append(
+        "beta",
+        "authority:adopt-1",
+        member_on("beta", "lh-2", "laptop", true),
+    )
+    .unwrap();
+    log.append(
+        "gamma",
+        "authority:adopt-1",
+        member_on("gamma", "lh-3", "desk", false),
+    )
+    .unwrap();
+    let running = serve_with_token(dir.path(), log.clone(), TOKEN);
+    let laptop = client(&running, TOKEN);
+
+    let before = SystemTime::now();
+    let mut hosting = laptop.follow_as_host("alpha", 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+    let connected = host_state(&*log, "alpha", "laptop", true);
+    hosting.drop_connection();
+    drop(hosting);
+    let gone = host_state(&*log, "alpha", "laptop", false);
+
+    assert_eq!(connected["laptop"]["connected"], true, "{connected}");
+    assert_eq!(gone["laptop"]["connected"], false, "{gone}");
+    let since = |hosts: &Value| {
+        let text = hosts["laptop"]["since"].as_str().unwrap().to_string();
+        humantime::parse_rfc3339(&text).unwrap()
+    };
+    assert!(since(&connected) >= before - Duration::from_secs(1));
+    assert!(since(&gone) >= since(&connected));
+    let published: Vec<Value> = host_states(&*log, "alpha")
+        .iter()
+        .map(|body| body["connected"].clone())
+        .collect();
+    assert_eq!(
+        published,
+        [false, true, false],
+        "unseen since serve started, then each change"
+    );
+    assert_eq!(host_states(&*log, "beta"), Vec::<Value>::new());
+    assert_eq!(host_states(&*log, "gamma"), Vec::<Value>::new());
+}
+
+#[test]
+fn a_host_the_log_says_is_connected_but_isnt_since_serve_started_is_published_disconnected() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    log.append(
+        "alpha",
+        "authority:adopt-1",
+        member_on("alpha", "lh-1", "laptop", false),
+    )
+    .unwrap();
+    let was = json!({"kind": "host.state", "host": "laptop", "connected": true, "since": "2026-12-01T00:00:00Z"});
+    log.append("alpha", "authority:host-2", was).unwrap();
+
+    let _running = serve_with_token(dir.path(), log.clone(), TOKEN);
+    let hosts = host_state(&*log, "alpha", "laptop", false);
+
+    assert_eq!(hosts["laptop"]["connected"], false, "{hosts}");
+    assert_ne!(hosts["laptop"]["since"], "2026-12-01T00:00:00Z");
 }

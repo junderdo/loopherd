@@ -384,6 +384,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D375](decisions/D375.md) | From LH-1233: `lead-defaults --set` refuses, changing nothing, defaults under which a herd valid now would fail its checks, naming each with `loopherd herd set <herd> lead.merge true`; a herd already invalid is neither blamed nor named; refuse, not warn. |
 | [D376](decisions/D376.md) | From LH-1242. The herd view draws the grazing sheep over `the herd is paused` when every shown herd is paused and every shown row is an idle lead (herdr idle or done); an unpaused herd, an open worker or a listed stray keeps the space blank, and an empty view still says `the herd is quiet`. |
 | [D377](decisions/D377.md) | From LH-1246, amends D17: the lead switch `new_cards` is `new_tasks`, chip `tasks`; `new_cards` stays an alias in `[lead]`, `[lead_defaults]` and `herd set`, and setting both is refused. `herd upgrade`'s `lead-new-tasks` renames it in herd files, and `setup` renames it in `config.toml`. |
+| [D378](decisions/D378.md) | From LH-1322, D328 item 8: `serve` publishes each host's link to each herd with unretired members on it as `host.state` (fold `hosts`); feed's `after_merge` and `retire` and a lead's `tell`, `retire`, `release` and `restart` on a member whose host is disconnected wait (the broker exits 6), recorded as `wait.set` in the log; `status` shows `on <host>, unreachable since <T>` and `waiting: <step> for <member>, <host> disconnected since <T>`, and a joined machine offline shows its last fold `stale since <T>`. |
 
 ## Emerging model
 

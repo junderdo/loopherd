@@ -7,10 +7,11 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 
+use crate::away::Away;
 use crate::feed::{claimable_count, run_in_repo, run_source};
 use crate::herd::{self, Paths};
 use crate::herd_view::{
-    Herd, LeadWait, Member, Options, QueueTasks, Tasks, View, Waiting, lead_wait, view,
+    Herd, HostWait, LeadWait, Member, Options, QueueTasks, Tasks, View, Waiting, lead_wait, view,
 };
 use crate::herdr::{AgentStatus, Herdr, MalformedReply};
 use crate::ledger::{AgentRecord, Ledger};
@@ -155,6 +156,8 @@ fn add_pauses(herds: &mut Vec<Herd>, pauses: Vec<(String, pause::Reading)>) -> V
                     slots: 0,
                     lead_wait: None,
                     tasks: QueueTasks::default(),
+                    waiting: vec![],
+                    stale_since: None,
                 },
             ),
         }
@@ -217,6 +220,8 @@ fn add_tasks(herds: &mut Vec<Herd>, queues: &Queues, ledger: &dyn Ledger, only: 
                     slots: 0,
                     lead_wait: None,
                     tasks,
+                    waiting: vec![],
+                    stale_since: None,
                 },
             ),
         }
@@ -237,6 +242,7 @@ pub fn status(
     format: Format,
     subagents: Option<&Subagents>,
     watch_locks: &WatchLocks,
+    away: &Away,
 ) -> Result<Output> {
     status_of(
         herdr,
@@ -248,6 +254,7 @@ pub fn status(
         None,
         subagents,
         watch_locks,
+        away,
     )
 }
 
@@ -264,6 +271,7 @@ pub fn herd_status(
     herd: &str,
     subagents: Option<&Subagents>,
     watch_locks: &WatchLocks,
+    away: &Away,
 ) -> Result<Output> {
     let options = Options { all, strays: false };
     status_of(
@@ -276,6 +284,7 @@ pub fn herd_status(
         Some(herd),
         subagents,
         watch_locks,
+        away,
     )
 }
 
@@ -290,6 +299,7 @@ fn status_of(
     only: Option<&str>,
     subagents: Option<&Subagents>,
     watch_locks: &WatchLocks,
+    away: &Away,
 ) -> Result<Output> {
     let mailboxes = subagents.map(|s| (s, format == Format::Json));
     let Read {
@@ -298,6 +308,7 @@ fn status_of(
         code,
     } = read_with(herdr, ledger, Some(pauses), options, only, true, mailboxes)?;
     mark_trust_dialogs(&mut view, herdr);
+    mark_away(&mut view, away);
     if let Some(mailboxes) = subagents {
         let watching = |lead: &str| watch_locks.running(lead).unwrap_or(false);
         let fallbacks = mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths), &watching);
@@ -472,6 +483,31 @@ pub fn mark_reviews_in(
     }
 }
 
+/// Marks each herd stale when `away` was read offline, each member whose
+/// host it holds disconnected, and lists under its herd each step waiting for one.
+fn mark_away(view: &mut View, away: &Away) {
+    for herd in &mut view.herds {
+        herd.stale_since = away.stale_since().map(str::to_string);
+        for member in &mut herd.members {
+            let Some(host) = &member.host else {
+                continue;
+            };
+            let Some(since) = away.disconnected_since(host) else {
+                continue;
+            };
+            member.unreachable_since = Some(since.to_string());
+            if let Some(wait) = away.waiting(&member.name).filter(|w| w.host == *host) {
+                herd.waiting.push(HostWait {
+                    member: member.name.clone(),
+                    step: wait.step.clone(),
+                    host: host.clone(),
+                    since: since.to_string(),
+                });
+            }
+        }
+    }
+}
+
 /// Marks each open lead waiting on a question or gate request with its age.
 fn mark_waits(view: &mut View, mailboxes: &Subagents) {
     let leads = view.herds.iter_mut().flat_map(|h| h.members.iter_mut());
@@ -559,6 +595,9 @@ pub fn sections(view: &View) -> Vec<(String, &[Member])> {
             if h.members.is_empty() && h.paused.is_none() && h.tasks.0.is_none() {
                 header += " (retired only)";
             }
+            if let Some(since) = &h.stale_since {
+                header += &format!("  stale since {since}");
+            }
             if let Some(pause) = &h.paused {
                 header += &format!("  {pause}");
             }
@@ -602,6 +641,8 @@ fn text(view: &View, color: bool, strays: bool) -> String {
             .map(|(_, row)| row),
     );
     let all_widths = widths(rows.iter().flatten());
+    // Sections start with the herds', in order; ungrouped and retired have no waits.
+    let mut waits = view.herds.iter().map(|h| h.waiting.as_slice());
     let mut out = String::new();
     for ((name, members), rows) in sections.iter().zip(&rows) {
         out += &format!("{name}\n");
@@ -615,6 +656,9 @@ fn text(view: &View, color: bool, strays: bool) -> String {
                 true => format!("  \x1b[2m{line}\x1b[0m\n"),
                 false => format!("  {line}\n"),
             };
+        }
+        for wait in waits.next().unwrap_or_default() {
+            out += &format!("  {}\n", wait.text());
         }
     }
     if strays {
@@ -647,7 +691,10 @@ fn label_aged(member: &Member, aged: bool) -> String {
         (Some("unknown"), _) => "retired".into(),
         (Some(at), _) => format!("retired {at}"),
         (None, true) => "gone".into(),
-        (None, false) if let Some(host) = &member.host => format!("on {host}"),
+        (None, false) if let Some(host) = &member.host => match &member.unreachable_since {
+            Some(since) => crate::away::unreachable(host, since),
+            None => format!("on {host}"),
+        },
         (None, false) => {
             let status = match member.stalled {
                 _ if member.trust_dialog => TRUST_DIALOG.into(),
@@ -880,6 +927,7 @@ mod tests {
                 PLAIN,
                 None,
                 &no_watches(),
+                &Away::default(),
             )
             .unwrap();
             assert!(out.stdout.starts_with(header), "{}", out.stdout);
@@ -908,6 +956,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -929,6 +978,7 @@ mod tests {
             Format::Json,
             None,
             &no_watches(),
+            &Away::default(),
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
         assert_eq!(json["herds"][1]["name"], "prs");
@@ -951,6 +1001,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -973,6 +1024,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -997,6 +1049,7 @@ mod tests {
             Format::Json,
             None,
             &no_watches(),
+            &Away::default(),
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
         assert_eq!(
@@ -1020,6 +1073,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         );
         std::fs::set_permissions(&paused, std::fs::Permissions::from_mode(0o755)).ok();
         out.unwrap()
@@ -1091,6 +1145,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         );
         std::fs::set_permissions(&herds, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1122,6 +1177,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -1148,6 +1204,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -1174,6 +1231,7 @@ mod tests {
                 Format::Json,
                 None,
                 &no_watches(),
+                &Away::default(),
             )
             .unwrap();
             serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap()["herds"][0]["paused"]
@@ -1200,6 +1258,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1247,6 +1306,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             "prs",
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         let json = herd_status(
@@ -1259,6 +1319,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             "prs",
             None,
             &no_watches(),
+            &Away::default(),
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
 
@@ -1296,6 +1357,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -1328,6 +1390,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -1361,6 +1424,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -1393,6 +1457,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -1431,6 +1496,7 @@ prs
                 format,
                 None,
                 &no_watches(),
+                &Away::default(),
             );
             out.unwrap().stdout
         };
@@ -1471,6 +1537,7 @@ prs
                 format,
                 None,
                 &no_watches(),
+                &Away::default(),
             );
             out.unwrap().stdout
         };
@@ -1492,6 +1559,77 @@ prs
     }
 
     #[test]
+    fn a_member_on_a_disconnected_host_reads_unreachable_and_its_waiting_step_is_shown() {
+        let herdr = herdr();
+        let mut ledger = ledger();
+        for name in ["lap-1", "lap-2"] {
+            let mut away = entry(name, Some("prs"), name);
+            away.host = Some("laptop".into());
+            ledger.0.insert(away.name.clone(), away);
+        }
+        let mut gone_home = entry("cloud-1", Some("prs"), "cloud-1");
+        gone_home.host = Some("cloud".into());
+        ledger.0.insert(gone_home.name.clone(), gone_home);
+        let away = Away::of(&serde_json::json!({
+            "hosts": {
+                "laptop": {"connected": false, "since": "2026-12-19T10:00:00Z"},
+                "cloud": {"connected": true, "since": "2026-12-19T09:00:00Z"},
+            },
+            "waiting": {
+                "lap-1": {"step": "after_merge", "host": "laptop"},
+                "cloud-1": {"step": "tell", "host": "cloud"},
+            },
+        }));
+        let run = |format| {
+            let out = status(
+                &herdr,
+                &ledger,
+                &not_paused(),
+                None,
+                Options::default(),
+                format,
+                None,
+                &no_watches(),
+                &away,
+            );
+            out.unwrap().stdout
+        };
+
+        let text = run(PLAIN);
+        let json: serde_json::Value = serde_json::from_str(&run(Format::Json)).unwrap();
+
+        let status_of = |name: &str| {
+            let row = text.lines().find(|l| l.contains(name)).unwrap();
+            row.split("  ")
+                .filter(|c| !c.trim().is_empty())
+                .nth(1)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        assert_eq!(
+            status_of("lap-1"),
+            "on laptop, unreachable since 2026-12-19T10:00:00Z"
+        );
+        assert_eq!(status_of("cloud-1"), "on cloud");
+        let waiting: Vec<&str> = text.lines().filter(|l| l.contains("waiting:")).collect();
+        assert_eq!(
+            waiting,
+            ["  waiting: after_merge for lap-1, laptop disconnected since 2026-12-19T10:00:00Z"]
+        );
+        let members = json["herds"][0]["members"].as_array().unwrap();
+        let lap_1 = members.iter().find(|m| m["name"] == "lap-1").unwrap();
+        assert_eq!(lap_1["unreachable_since"], "2026-12-19T10:00:00Z");
+        assert_eq!(
+            json["herds"][0]["waiting"],
+            serde_json::json!([{
+                "member": "lap-1", "step": "after_merge", "host": "laptop",
+                "since": "2026-12-19T10:00:00Z",
+            }])
+        );
+    }
+
+    #[test]
     fn an_attended_member_is_marked_attended_in_text_and_json() {
         let herdr =
             herdr().with_raw_agent(agent(Some("grill-1"), "w1:pgrill-1", AgentStatus::Idle));
@@ -1509,6 +1647,7 @@ prs
                 format,
                 None,
                 &no_watches(),
+                &Away::default(),
             );
             out.unwrap().stdout
         };
@@ -1539,6 +1678,7 @@ prs
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1576,6 +1716,7 @@ strays unknown (herdr unreachable)
             Format::Text { color: true },
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1615,6 +1756,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Text { color: false },
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         let json = status(
@@ -1626,6 +1768,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -1659,6 +1802,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         let json = status(
@@ -1670,6 +1814,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -1703,6 +1848,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -1729,6 +1875,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         assert!(
@@ -1851,6 +1998,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             Some(&subagents),
             &WatchLocks::in_dir(m),
+            &crate::away::Away::default(),
         )
         .unwrap();
 
@@ -1907,6 +2055,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 PLAIN,
                 Some(&at(now)),
                 &WatchLocks::in_dir(m),
+                &crate::away::Away::default(),
             )
             .unwrap();
             let line = out.stdout.lines().find(|l| l.contains("lead-prs (lead)"));
@@ -1988,6 +2137,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 format,
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
+                &crate::away::Away::default(),
             )
             .unwrap()
             .stdout
@@ -2011,6 +2161,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
+            &crate::away::Away::default(),
         );
         assert!(!out.unwrap().stdout.contains("stalled"));
         let json = status_at("2026-11-21T09:40:00Z", Format::Json);
@@ -2055,6 +2206,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
+            &crate::away::Away::default(),
         )
         .unwrap();
 
@@ -2106,6 +2258,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
+            &crate::away::Away::default(),
         )
         .unwrap();
 
@@ -2132,6 +2285,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             format,
             Some(&mailboxes),
             &WatchLocks::in_dir(dir),
+            &crate::away::Away::default(),
         );
         out.unwrap().stdout
     }
@@ -2197,6 +2351,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
@@ -2352,6 +2507,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 format,
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
+                &crate::away::Away::default(),
             );
             out.unwrap().stdout
         };
@@ -2394,6 +2550,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 PLAIN,
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
+                &crate::away::Away::default(),
             );
             let out = out.unwrap().stdout;
             let line = out.lines().find(|l| l.contains("lead-prs (lead)"));
@@ -2468,6 +2625,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
@@ -2511,6 +2669,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&default.stdout).unwrap();
@@ -2536,6 +2695,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                         format,
                         None,
                         &no_watches(),
+                        &Away::default(),
                     )
                     .unwrap();
                     assert_eq!(herdr.mutations(), 0);
@@ -2633,6 +2793,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
 
@@ -2785,6 +2946,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         assert_eq!(
@@ -2800,6 +2962,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &Away::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
@@ -2886,6 +3049,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(dir),
+            &crate::away::Away::default(),
         )
         .unwrap()
     }

@@ -1,6 +1,7 @@
 //! `loopherd authority serve`: herd logs over TLS, on the wire `docs/protocol.md` describes.
 
 mod client;
+mod host_states;
 mod http;
 mod identity;
 mod join;
@@ -57,6 +58,7 @@ pub struct Running {
     fingerprint: [u8; 32],
     stop: Arc<AtomicBool>,
     accepting: Vec<JoinHandle<()>>,
+    shared: Arc<Shared>,
 }
 
 pub fn start(config: Config) -> Result<Running> {
@@ -92,6 +94,11 @@ pub fn start(config: Config) -> Result<Running> {
     }
     .context("pair this machine's own CLI")?;
     let stop = Arc::new(AtomicBool::new(false));
+    let (publishing, stopping, started) = (shared.clone(), stop.clone(), SystemTime::now());
+    thread::spawn(move || {
+        let Shared { log, hosts, .. } = &*publishing;
+        host_states::run(log.as_ref(), hosts, started, &stopping)
+    });
     let accepting = listeners
         .into_iter()
         .map(|listener| {
@@ -104,6 +111,7 @@ pub fn start(config: Config) -> Result<Running> {
         fingerprint: identity.fingerprint,
         stop,
         accepting,
+        shared,
     })
 }
 
@@ -132,6 +140,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.shared.hosts.wake();
         for addr in &self.addrs {
             let _ = TcpStream::connect(wake_address(*addr));
         }

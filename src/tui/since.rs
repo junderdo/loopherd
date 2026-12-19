@@ -89,6 +89,7 @@ mod tests {
             attended: false,
             started_by: None,
             host: None,
+            unreachable_since: None,
             unsandboxed: None,
             sockets_unblocked: None,
             template: None,
@@ -268,6 +269,8 @@ mod tests {
                 slots: 1,
                 lead_wait: None,
                 tasks: Default::default(),
+                waiting: vec![],
+                stale_since: None,
             }],
             retired: Some(vec![member("r", status, false)]),
             ..snapshot(vec![])

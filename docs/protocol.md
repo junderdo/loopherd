@@ -212,7 +212,9 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
   "paused": {"since": "2026-12-17T10:00:00Z", "reason": "…"},
   "gates": [{"member": "…", "head": "…", "outcome": "pass", "…": "…"}],
   "handoffs": {"<member>": {"written_at": "2026-12-17T10:00:00.000000000Z"}},
-  "panes": {"<member>": "working"}
+  "panes": {"<member>": "working"},
+  "hosts": {"<host>": {"connected": false, "since": "2026-12-19T10:00:00Z"}},
+  "waiting": {"<member>": {"step": "after_merge", "host": "<host>"}}
 }
 ```
 
@@ -220,7 +222,8 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
 herd's members, each a ledger record as `ledger.json` stores it, retired
 ones included; a record's `host`, when set, is the label of the machine it
 runs on, and only that machine sets its `panes` entry. The other per-member keys hold only members in `ledger`,
-and only those with something to hold.
+and only those with something to hold. `hosts` and `waiting` are
+described under [Host states](#host-states).
 
 **Events.** Every body names its `kind`; `member` is a ledger name.
 
@@ -229,7 +232,7 @@ and only those with something to hold.
 | `herd.defined` | `definition`, the herd file's text; `prompts`, each prompt file its lead and templates name, keyed by its `prompt_file` as written, holding its text | `herd` becomes `{definition, prompts}` |
 | `herd.removed` | | `herd` becomes `null` |
 | `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record` |
-| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `marks`, `handoffs` and `panes` |
+| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `marks`, `handoffs`, `panes` and `waiting` |
 | `mailbox.appended` | `member`, `index`, `entry`, one mailbox line | `mailboxes[member]` is cut to `index` entries, then `entry` is added |
 | `marks.set` | `member`, `mark`, `text` | `marks[member][mark]` becomes `text` |
 | `marks.removed` | `member`, `mark` | `mark` leaves `marks[member]`, and `member` leaves `marks` with its last |
@@ -240,6 +243,9 @@ and only those with something to hold.
 | `handoff.written` | `member`, `written_at` | `handoffs[member]` becomes `{written_at}` |
 | `handoff.set_aside` | `member` | `member` leaves `handoffs` |
 | `pane.state` | `member`, `state`: `working`, `idle`, `blocked` or `gone` | `panes[member]` becomes `state` |
+| `host.state` | `host`, a host label; `connected`, a boolean; `since`, an RFC 3339 time | `hosts[host]` becomes `{connected, since}` |
+| `wait.set` | `member`; `step`, the step's name; `host` | `waiting[member]` becomes `{step, host}` |
+| `wait.cleared` | `member` | `member` leaves `waiting` |
 
 - **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
   events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each
@@ -276,6 +282,35 @@ and only those with something to hold.
   and unknown. A retired member's last state stays.
 - **Never served**: locks (the host's) and the shepherd record (each
   device's shepherd keeps its own).
+
+### Host states
+
+`serve` keeps each host's connection to each herd and publishes it there
+(D328 item 8, D378), so every device reads the same answer.
+
+- **Connected** means a socket of that device follows the herd's log as its
+  host ([The log socket](#the-log-socket)); the label is the one requests
+  are addressed to. The serving machine's own label is never published.
+- **When.** A herd gets a `host.state` for each host its unretired members'
+  records name, once when `serve` first sees the herd and again each time
+  the connection changes, and only when its fold's `hosts` entry differs.
+  `since` is when the connection last changed; a host not seen since
+  `serve` started is disconnected since then. `serve` appends them under
+  `authority:host-<n>`, numbered from the last `seq` its snapshot held.
+- **Waits.** A step the herd's host leaves for a member until its host
+  comes back is a `wait.set`, which the herd's host writes through its own
+  device as it finds the host gone, and a `wait.cleared` once the host is
+  back. The steps are feed's `after_merge` and `retire`, and a lead's
+  `tell`, `retire`, `release` and `restart`. A wait whose host is connected
+  means nothing; readers show only those whose host is disconnected.
+- **Readers.** `status`, on the serving machine from its own `serve` and on
+  a joined machine from its fold, shows a member on a disconnected host as
+  `on <host>, unreachable since <T>`, and each wait under its herd as
+  `waiting: <step> for <member>, <host> disconnected since <T>`; `--json`
+  gives `unreachable_since` on the member and `waiting` on the herd. A
+  joined machine that can't reach the authority shows the fold it last
+  synced, each herd marked `stale since <T>` (`stale_since` in JSON), the
+  time of that sync, and exits 1.
 
 ### Requests
 
@@ -416,6 +451,13 @@ line per line. Its write ID is `authority:done-<seq>`, or
   request, or on a machine hosting its herds on a remote authority, leaves
   members on other hosts, printing `left <member>: it runs on <host>, which
   this feed doesn't reach`.
+- **Waiting for a host.** Feed and a lead's broker don't send a step for a
+  member whose host the herd's fold holds disconnected: feed prints
+  `waiting: <step> for <member>, <host> disconnected since <T>` in its place
+  and tries it again on its next run, and the broker exits 6 with that
+  line and `; try it again on a later pass`, running nothing. A command a
+  person runs is sent and refused at once, as above. The member keeps its
+  slot and its last pane state meanwhile ([Host states](#host-states)).
 
 ### Cursors
 
@@ -502,7 +544,8 @@ number as the first try did.
 authority, for events no client wrote, such as the state a served herd
 adopts from its files (`authority:adopt-1`, `authority:adopt-2`, …). A
 client write whose ID starts with `authority:` is refused with
-`bad_write_id`, so a client's ID never meets one of the authority's. The
+`bad_write_id`, so a client's ID never meets one of the authority's.
+`serve`'s host states use `authority:host-<n>` ([Host states](#host-states)). The
 server's socket write path refuses it before the write reaches the log;
 `HerdLog::append` takes any valid ID, because the authority's own events go
 through it too.
