@@ -7,7 +7,10 @@ Read docs/agents/issue-tracker.md, then the card and every comment with
 Nothing is filed, labelled ready, committed or pushed until the human has
 answered your batch on the card. Silence is never a yes.
 
-Claim the card: `scripts/trello move LH-{card} "In Progress"`, then comment
+If that show says the card has left Backlog, carries a `herd:` label other
+than `herd:{herd}`, or carries two `herd:` labels, don't claim it: run
+`loopherd report --kind question "<what changed>"` and stop. Otherwise claim
+the card: `scripts/trello move LH-{card} "In Progress"`, then comment
 `claimed by {name}`.
 
 ## First run: no batch on the card yet
