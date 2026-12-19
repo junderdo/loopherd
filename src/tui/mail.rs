@@ -107,15 +107,21 @@ impl Mail {
         )
     }
 
-    /// The PR its newest `done` report links to last (`…/pull/<n>`), if any:
-    /// an earlier link is more often a PR it built on than one it opened.
-    pub fn pr(&self, name: &str) -> Option<Pr> {
-        let entries = self.boxes.get(name)?;
-        let text = entries.iter().rev().find_map(|e| match &e.body {
-            Body::Done { text } => Some(text),
-            _ => None,
-        })?;
-        crate::github::last_pr_link(text)
+    /// The PR first linked (`…/pull/<n>`) in its newest `done` report that
+    /// links one: a re-review's `done` often links none. A lead holds none,
+    /// since its `done` quotes its workers' PRs.
+    pub fn pr(&self, member: &Member) -> Option<Pr> {
+        if member.lead {
+            return None;
+        }
+        self.boxes
+            .get(&member.name)?
+            .iter()
+            .rev()
+            .find_map(|e| match &e.body {
+                Body::Done { text } => crate::github::first_pr_link(text),
+                _ => None,
+            })
     }
 
     /// The context use and limit its newest stop recorded, unless a
