@@ -3148,10 +3148,13 @@ fn run_handoff(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let authority = authority?;
     let state = authority.local_paths().state;
     let own_pane = own_pane();
-    let entries = authority.ledger().entries()?;
+    let ledger = authority.ledger();
+    let entries = ledger.entries()?;
     let socket = socket_from_env();
     let member = own_pane.as_deref().and_then(|pane| {
-        let found = report::member_of_own_pane(&entries, pane, &own_lineage(), socket.as_deref());
+        let lineage = own_lineage();
+        let found =
+            report::member_of_own_pane(&entries, pane, &lineage, socket.as_deref(), ledger.host());
         found.map(|e| e.name.clone())
     });
     let of = handoff_of(
