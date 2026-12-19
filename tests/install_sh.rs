@@ -7,7 +7,7 @@ mod fakes;
 
 use fakes::executable;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -443,6 +443,68 @@ fn rerunning_installs_again() {
     assert_eq!(release.log().lines().count(), 6);
 }
 
+fn dev_ino(path: &Path) -> (u64, u64) {
+    let meta = fs::metadata(path).unwrap();
+    (meta.dev(), meta.ino())
+}
+
+#[test]
+fn rerunning_the_installed_release_leaves_the_binary_untouched() {
+    let release = Release::new("Linux", "x86_64");
+    assert!(release.install(&[]).status.success());
+    let before = dev_ino(&release.installed());
+
+    let out = release.install(&[]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert_eq!(dev_ino(&release.installed()), before);
+    assert!(said.contains("loopherd is unchanged"), "{said}");
+    assert!(!said.contains("installed /"), "{said}");
+    let once = "v0.2.0 install-hook\nv0.2.0 setup --skip-lead-defaults\nv0.2.0 doctor\n";
+    assert_eq!(release.log(), once.repeat(2));
+}
+
+#[test]
+fn rerunning_with_a_different_release_replaces_the_binary() {
+    let release = Release::new("Linux", "x86_64");
+    assert!(
+        release
+            .install(&[("LOOPHERD_VERSION", "v0.1.0")])
+            .status
+            .success()
+    );
+    let before = dev_ino(&release.installed());
+
+    let out = release.install(&[]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert_ne!(dev_ino(&release.installed()), before);
+    assert!(
+        fs::read_to_string(release.installed())
+            .unwrap()
+            .contains("v0.2.0"),
+        "{said}"
+    );
+    assert!(said.contains("installed /"), "{said}");
+}
+
+#[test]
+fn without_cmp_rerunning_installs_again() {
+    let release = Release::new("Linux", "x86_64");
+    let path = release.path_without("cmp");
+    assert!(release.run(INSTALL_SH, &path, &[]).status.success());
+    let before = dev_ino(&release.installed());
+
+    let out = release.run(INSTALL_SH, &path, &[]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert_ne!(dev_ino(&release.installed()), before);
+    assert!(said.contains("installed /"), "{said}");
+}
+
 #[test]
 fn a_checksum_mismatch_refuses_and_leaves_the_old_binary() {
     let release = Release::new("Linux", "x86_64");
@@ -772,14 +834,14 @@ fn shipped_plugin_version() -> String {
 }
 
 impl Release {
-    /// The fake bin, then links to everything in the system dirs but jq.
-    fn path_without_jq(&self) -> String {
-        let bin = self.dir.path().join("no-jq-bin");
+    /// The fake bin, then links to everything in the system dirs but `tool`.
+    fn path_without(&self, tool: &str) -> String {
+        let bin = self.dir.path().join(format!("no-{tool}-bin"));
         fs::create_dir_all(&bin).unwrap();
         for dir in ["/usr/bin", "/bin"] {
             for entry in fs::read_dir(dir).unwrap().flatten() {
                 let link = bin.join(entry.file_name());
-                if entry.file_name() != "jq" && fs::symlink_metadata(&link).is_err() {
+                if entry.file_name() != tool && fs::symlink_metadata(&link).is_err() {
                     symlink(entry.path(), link).unwrap();
                 }
             }
@@ -794,7 +856,7 @@ const NEEDS_JQ: &str = "skipped the mattpocock-skills plugin and the herdr offer
 fn without_jq_the_agent_types_are_still_offered_and_the_rest_skipped_naming_it() {
     let release = Release::new("Linux", "x86_64");
 
-    let out = release.run(INSTALL_SH, &release.path_without_jq(), &[]);
+    let out = release.run(INSTALL_SH, &release.path_without("jq"), &[]);
 
     let said = text(&out);
     assert!(out.status.success(), "{said}");
@@ -810,7 +872,7 @@ fn without_jq_the_agent_types_are_still_offered_and_the_rest_skipped_naming_it()
 fn without_jq_on_a_terminal_yes_installs_the_agent_types() {
     let release = Release::new("Linux", "x86_64");
     let Some(said) =
-        release.install_on_terminal_with_path(&release.path_without_jq(), &[NO_SPLASH], "y\n")
+        release.install_on_terminal_with_path(&release.path_without("jq"), &[NO_SPLASH], "y\n")
     else {
         eprintln!("skipped: needs util-linux script");
         return;
@@ -1382,7 +1444,7 @@ fn without_jq_a_fresh_install_on_a_too_old_herdr_names_the_herdr_upgrade() {
     release.herdr_lists_plugin("0.1.1", "github");
     release.herdr_version("0.8.2");
 
-    let out = release.run(INSTALL_SH, &release.path_without_jq(), &[]);
+    let out = release.run(INSTALL_SH, &release.path_without("jq"), &[]);
 
     let said = text(&out);
     assert!(out.status.success(), "{said}");
@@ -1413,7 +1475,7 @@ fn without_jq_an_update_on_a_too_old_herdr_still_warns() {
     release.herdr_lists_plugin("0.1.1", "github");
     release.herdr_version("0.8.2");
 
-    let out = release.run(INSTALL_SH, &release.path_without_jq(), &[UPDATING]);
+    let out = release.run(INSTALL_SH, &release.path_without("jq"), &[UPDATING]);
 
     let said = text(&out);
     assert!(out.status.success(), "{said}");
