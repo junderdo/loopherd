@@ -381,19 +381,22 @@ pub fn watch(
                 seen_live.insert(member.name.clone());
             }
             let was = last.get(&member.name).copied();
-            // On change, or with a dialog noted at any age: one blocked at
-            // start would re-wake every re-armed watch.
+            // On change, at the trust dialog, or with a dialog noted at any age:
+            // any other block at start would re-wake every re-armed watch.
             let now = SystemTime::now();
+            // Claude holds its hooks back at this dialog, so no hook gives the reason.
+            let at_trust = || at_trust_dialog(herdr, &member.pane);
+            let record_at_trust =
+                || record_blocked_with(mailboxes, &member.name, status::TRUST_DIALOG, now);
             let recorded = match was {
                 _ if member.status != AgentStatus::Blocked => Ok(false),
                 Some(w) => match w != AgentStatus::Blocked {
-                    // Claude holds its hooks back at this dialog, so no hook gives the reason.
-                    true if at_trust_dialog(herdr, &member.pane) => {
-                        record_blocked_with(mailboxes, &member.name, status::TRUST_DIALOG, now)
-                    }
+                    true if at_trust() => record_at_trust(),
                     true => record_blocked(mailboxes, &member.name, now),
                     false => Ok(false),
                 },
+                // A block the plugin recorded bare before the watch gets its reason too.
+                None if at_trust() => record_at_trust(),
                 None if block_noted(mailboxes, &member.name) => {
                     record_blocked_at_start(mailboxes, &member.name, now)
                 }
@@ -3078,6 +3081,84 @@ mod tests {
         });
         assert_eq!(
             run(&herdr, &ledger, dir.path(), &EVERY, &mut clock).unwrap(),
+            ["lh-1 blocked  stopped at trust dialog"]
+        );
+    }
+
+    #[test]
+    fn a_member_already_at_the_trust_dialog_when_first_seen_wakes_it_saying_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        herdr.set_screen("w9:p1", " \u{276f} No, exit\n   Yes, I trust this folder\n");
+
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &EVERY, &mut steps(|_| {})).unwrap(),
+            ["lh-1 blocked  stopped at trust dialog"]
+        );
+    }
+
+    #[test]
+    fn a_member_at_the_trust_dialog_wakes_only_the_first_watch_to_see_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        herdr.set_screen("w9:p1", " \u{276f} No, exit\n   Yes, I trust this folder\n");
+        let quiet = Request {
+            timeout: Some(Duration::ZERO),
+            ..EVERY
+        };
+        assert!(run(&herdr, &ledger, dir.path(), &quiet, &mut steps(|_| {})).is_some());
+
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &quiet, &mut steps(|_| {})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_trust_dialog_block_recorded_bare_before_the_watch_wakes_it_once_saying_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        herdr.set_screen("w9:p1", " \u{276f} No, exit\n   Yes, I trust this folder\n");
+        record_blocked(&FileMailboxes::at(dir.path()), "lh-1", SystemTime::now()).unwrap();
+        let quiet = Request {
+            timeout: Some(Duration::ZERO),
+            ..EVERY
+        };
+
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &EVERY, &mut steps(|_| {})).unwrap(),
+            ["lh-1 blocked  stopped at trust dialog"]
+        );
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &quiet, &mut steps(|_| {})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stale_noted_reason_gives_way_to_the_trust_dialog_at_first_sight() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        herdr.set_screen("w9:p1", " \u{276f} No, exit\n   Yes, I trust this folder\n");
+        let days_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
+        crate::pane_event::note_block_reason(
+            &FileMailboxes::at(dir.path()),
+            "lh-1",
+            "permission: Bash ls",
+            days_ago,
+        )
+        .unwrap();
+
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &EVERY, &mut steps(|_| {})).unwrap(),
             ["lh-1 blocked  stopped at trust dialog"]
         );
     }
