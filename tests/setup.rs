@@ -496,6 +496,51 @@ fn a_smaller_window_is_refused_when_a_limit_already_set_goes_over_its_cap() {
 }
 
 #[test]
+fn a_stored_percentage_over_80_does_not_block_a_new_window() {
+    let text = "default_context_limit = \"90%\"\n[shepherd]\ncontext_limit = \"100%\"\n";
+    let config = Config::new(Some(text));
+
+    succeeded(&config.setup(&["--context", "window=2M"]));
+
+    let values = config.values();
+    assert_eq!(int(&values, "context_window"), Some(2_000_000));
+    assert_eq!(values["default_context_limit"].as_str(), Some("90%"));
+    assert_eq!(int(&values, "shepherd.context_limit"), None);
+    assert_eq!(values["shepherd"]["context_limit"].as_str(), Some("100%"));
+}
+
+#[test]
+fn at_a_window_whose_cap_is_under_the_floor_a_percentage_is_over_it_only_past_80() {
+    let config = Config::new(None);
+
+    succeeded(&config.setup(&["--context", "window=10000,limit=50%"]));
+    assert_eq!(
+        config.values()["default_context_limit"].as_str(),
+        Some("50%")
+    );
+
+    let out = config.setup(&["--context", "window=12499,limit=81%"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("81% is over the cap of 9996"), "{err}");
+}
+
+#[test]
+fn a_percentage_answer_floored_over_the_cap_echoes_the_cap() {
+    let config = Config::new(Some("context_window = 10000\n"));
+
+    let Some(out) = config.setup_on_terminal(&["--context"], "\n50%\n\n") else {
+        return;
+    };
+
+    assert!(out.contains("= 8,000 tokens (50% of 10,000)"), "{out}");
+    assert_eq!(
+        config.values()["default_context_limit"].as_str(),
+        Some("50%")
+    );
+}
+
+#[test]
 fn an_invalid_config_fails_setup() {
     let text = "[lead_defaults]\nmerge = tru\n";
     let config = Config::new(Some(text));
