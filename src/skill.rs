@@ -729,8 +729,8 @@ pub(crate) mod tests {
             "`<herd> failing source",
             "`<herd> recovered <what>`",
             "`<herd> lead saturated waiting on lead: <n>, oldest <m>m`",
-            "`done` or `in review` (slot-holding, not attended)",
-            "verify the `done` ones, and merge or chase the `in review` ones",
+            "`in review` (slot-holding, not attended)",
+            "verify the ones you haven't, and merge or chase the rest",
         ] {
             assert!(watch.contains(line), "lead-watch misses {line:?}");
         }
