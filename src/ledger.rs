@@ -845,7 +845,10 @@ mod tests {
 
         ledger.record(record("d", false)).unwrap();
         ledger
-            .update("d", &mut |r| Ok(r.prompt_sent = true))
+            .update("d", &mut |r| {
+                r.prompt_sent = true;
+                Ok(())
+            })
             .unwrap();
 
         let entries = ledger.entries().unwrap();
