@@ -42,7 +42,7 @@ fn merge_flags(line: &str) -> Vec<usize> {
 
 /// A `gh pr merge` in a code span the line leaves open, with no method flag yet.
 fn opens_wrapped_command(line: &str) -> bool {
-    let Some(at) = line.find("gh pr merge") else {
+    let Some(at) = line.rfind("gh pr merge") else {
         return false;
     };
     let command = &line[at..];
@@ -236,6 +236,21 @@ mod tests {
             Placed::Edited(format!(
                 "{}\n",
                 with_step("run `gh pr merge <n>\n--squash --match-head-commit <sha>`.")
+            ))
+        );
+    }
+
+    #[test]
+    fn a_wrapped_command_after_a_closed_one_on_its_line_is_swapped() {
+        assert_eq!(
+            SquashMerge.place(
+                "Use `gh pr merge` only via `gh pr merge <n>\n--merge --match-head-commit <sha>`.\n"
+            ),
+            Placed::Edited(format!(
+                "{}\n",
+                with_step(
+                    "Use `gh pr merge` only via `gh pr merge <n>\n--squash --match-head-commit <sha>`."
+                )
             ))
         );
     }
