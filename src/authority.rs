@@ -1774,6 +1774,7 @@ mod tests {
         "mailbox.jsonl",
         "\".cursor",
         ".watch-cursor",
+        ".done-cursor",
         ".awaiting-",
         ".pane-label-",
         ".fired\"",

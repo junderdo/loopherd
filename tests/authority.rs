@@ -374,7 +374,11 @@ fn a_joined_laptop_reads_the_desktops_herds_live() {
     let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
     assert_eq!(code, Some(2), "{out}{err}");
 
-    let desktops_cursors = ["reports/.cursor", "reports/.watch-cursor"];
+    let desktops_cursors = [
+        "reports/.cursor",
+        "reports/.watch-cursor",
+        "reports/.done-cursor",
+    ];
     for cursor in desktops_cursors {
         assert!(!desktop.state().join(cursor).exists(), "{cursor}");
     }

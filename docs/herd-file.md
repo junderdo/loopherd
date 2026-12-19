@@ -143,6 +143,10 @@ blocked_dialogs = false    # answer a member's blocking dialog
 follow_ups_ready = false   # file a qualifying follow-up ready to claim; needs new_cards
 # Review rounds on one PR before it asks the human; default 3.
 review_rounds = 3
+# How many times `loopherd land` gates a PR again when its base moved while
+# its gate ran, before waking the lead; default 2, and 0 merges without
+# checking the base's tip.
+regate_rounds = 2
 # The checks `loopherd gate <sha>` runs on a PR's head merged with its base,
 # outside the lead's sandbox.
 gate = ["npm run lint", "npm test"]
