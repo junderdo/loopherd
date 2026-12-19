@@ -261,14 +261,11 @@ fn retire_release_and_revive_of_a_desktop_member_refuse_naming_its_host() {
 }
 
 #[test]
-fn a_desktop_member_from_the_fold_holds_its_slot_and_its_name() {
+fn a_desktop_member_from_the_fold_holds_its_name_but_no_slot_here() {
     let laptop = Laptop::new(desktop_member("pr-1"));
 
     let err = succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
-    assert!(
-        err.contains("alpha now has 2 members, past its queue max of 1"),
-        "{err}"
-    );
+    assert!(!err.contains("past its queue max"), "{err}");
     assert!(laptop.ledger()["pr-1"].is_null());
 
     let out = laptop.run(&["add", "alpha", "pr", "1"], "");

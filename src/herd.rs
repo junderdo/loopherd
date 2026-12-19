@@ -639,13 +639,15 @@ pub fn add(
     })
 }
 
-/// How many unretired ledger entries belong to `herd`, not counting its
-/// lead or members that hold no slot.
+/// How many unretired ledger entries of this host's belong to `herd`, not
+/// counting its lead or members that hold no slot: `max` is each host's.
 pub fn members(ledger: &dyn Ledger, herd: &str) -> Result<usize> {
     let entries = ledger.entries().context("ledger")?;
+    let here = ledger.host();
     Ok(entries
         .values()
         .filter(|e| holds_slot(e) && e.herd.as_deref() == Some(herd))
+        .filter(|e| e.hosted_elsewhere(here).is_none())
         .count())
 }
 
@@ -796,7 +798,7 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
         slotless,
         source: queue.source.clone(),
         backlog: queue.backlog.clone(),
-        max: queue.max as usize,
+        max: host_max(paths, herd).unwrap_or(queue.max as usize),
         low_at: queue.low_at() as usize,
         max_waiting: queue.max_waiting.map(|w| w as usize),
         repo: expand_home(&file.repo, &paths.home),
@@ -1255,6 +1257,12 @@ fn local_repo(paths: &Paths, local: &ConfigFile, herd: &str, repo: &str) -> Path
     expand_home(repo, &paths.home)
 }
 
+/// `[max] <herd>` in this machine's `config.toml`, which overrides the herd's `max` here.
+fn host_max(paths: &Paths, herd: &str) -> Option<usize> {
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    local.max.get(herd).map(|&max| max as usize)
+}
+
 /// A herd's file parsed without checking its values.
 fn load_unchecked(paths: &Paths, herd: &str) -> Result<HerdFile> {
     let herds = &*paths.definitions;
@@ -1649,6 +1657,11 @@ pub fn herds(
                 )));
                 lines.extend(usages);
                 lines.extend(gh_account_line(paths, &herd));
+                if parsed.queue.is_some() {
+                    lines.extend(
+                        host_max(paths, &herd).map(|max| format!("  max: {max} (this host)")),
+                    );
+                }
                 let installs = parsed.lead.as_ref().is_some_and(|lead| {
                     lead.switches()
                         .over(defaults.as_ref().unwrap_or(&SwitchValues::default()))

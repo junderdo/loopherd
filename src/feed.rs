@@ -1967,6 +1967,27 @@ mod tests {
     }
 
     #[test]
+    fn a_hosts_max_in_config_toml_overrides_the_herds() {
+        let setup = Setup::new("printf '1\\n2\\n3\\n'", 1);
+        let config = setup.config.path().join("config.toml");
+        fs::write(config, "[max]\nprs = 2\nother = 9\n").unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "added zpr-1",
+                "added zpr-2",
+                "skipped: no slot zpr-3",
+                "prs: 0 retired, 2 added, 1 skipped, 0 errors",
+            ]
+        );
+    }
+
+    #[test]
     fn skips_names_already_in_the_ledger_retired_or_not_and_repeats_in_the_source() {
         let setup = Setup::new("printf '# open PRs\\n\\n7\\n  8  \\n1\\n7\\n'", 5);
         let herdr = herdr();
@@ -4343,7 +4364,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_hosted_elsewhere_holds_its_slot_and_is_never_checked_or_retired() {
+    fn a_member_hosted_elsewhere_holds_no_slot_here_and_is_never_checked_or_retired() {
         let setup = Setup::with_done("printf '2\\n'", 1, "touch checked; true");
         let herdr = herdr();
         let mut ledger = ledger(&[on_laptop("zpr-1")]);
@@ -4354,13 +4375,12 @@ mod tests {
             fed.lines,
             [
                 "left zpr-1: it runs on laptop, which this feed doesn't reach",
-                "skipped: no slot zpr-2",
-                "prs: 0 retired, 0 added, 1 skipped, 0 errors"
+                "added zpr-2",
+                "prs: 0 retired, 1 added, 0 skipped, 0 errors"
             ]
         );
         assert!(!ledger.0["zpr-1"].retired);
         assert!(!setup.repo.path().join("checked").exists());
-        assert_eq!(herdr.mutations(), 0);
     }
 
     fn on_laptop(name: &str) -> AgentRecord {
