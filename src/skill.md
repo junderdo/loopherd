@@ -326,9 +326,11 @@ own herd's workers. Its prompt file carries the project's facts.
    lead-review`, read before each review.
 5. **After merge** (`gh pr view <n> --json state`): close out the task in
    the tracker, unblock dependents, run `loopherd feed <herd>` (it runs
-   `after_merge`; do by hand what its note says didn't run), gather the
-   PR's minors and nits if not yet gathered, once any post-merge
-   verification finishes, then stop (TaskStop) every background shell or Monitor still running for that PR's
+   `after_merge`; do by hand what its note says didn't run). If it merged
+   mid-review, the post-merge verification reruns the verifier on the
+   merge commit in a detached worktree under the PR's directory, since
+   feed reaps the member's. Then gather the PR's minors and nits if not
+   yet gathered, once any post-merge verification finishes, then stop (TaskStop) every background shell or Monitor still running for that PR's
    review, `git worktree remove --force` each verify worktree under
    `<scratch>/pr<n>/`, and delete that directory.
 6. **Handoff:** write your handoff with `loopherd handoff <<'EOF'`, which
@@ -473,10 +475,8 @@ What differs from the shepherd:
   re-read the Lead section too (`loopherd --skill --section lead`, not the
   whole skill).
 - **Your own handoff.** Past your limit, your Stop hook asks you for a
-  handoff like any member's: stop every background shell
-  and Monitor you started (TaskStop each), your watch among them, write it, report `--kind handoff`, run `loopherd restart
-  --self`, and end your turn; you restart in this pane once that turn
-  stops. Restart a worker when it hands off: wait for its `finished`
+  handoff like any member's: do step 6, every background shell and
+  Monitor included. Restart a worker when it hands off: wait for its `finished`
   line, then `loopherd restart <name>`, which refuses unless it reported a
   handoff since its last start, its last stop since is `finished` with
   nothing in flight, and herdr shows it idle or done. Never with
