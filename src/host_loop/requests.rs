@@ -758,7 +758,11 @@ impl Desk<'_> {
         let logged = match request {
             Request::MemberSet { member, record } => {
                 let ledger = authority.ledger_mut();
-                match entries.contains_key(&member) {
+                // A retired run of another host's is kept as an earlier run.
+                let taken_over = entries
+                    .get(&member)
+                    .is_some_and(|r| r.retired && r.host != record.host);
+                match entries.contains_key(&member) && !taken_over {
                     true => drop(ledger.update(&member, &mut |r| {
                         *r = (*record).clone();
                         Ok(())
@@ -859,7 +863,9 @@ impl Desk<'_> {
                 return Some(format!("{member}'s record runs on {host}, not {device}"));
             }
         }
-        let Some(stored) = entries.get(member) else {
+        // A retired member's name is free for another host's new member.
+        let free = |r: &&AgentRecord| r.retired && matches!(request, Request::MemberSet { .. });
+        let Some(stored) = entries.get(member).filter(|r| !free(r)) else {
             return match request {
                 Request::MemberSet { .. } | Request::MemberRemoved { .. } => None,
                 _ => Some(format!("{member} isn't in the ledger")),
@@ -2246,6 +2252,46 @@ mod tests {
             serde_json::to_value(entries).unwrap(),
             json!([reported("first")])
         );
+    }
+
+    #[test]
+    fn a_laptop_may_take_the_name_of_a_retired_desktop_member_but_not_a_live_one() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        let mut authority = EmbeddedAuthority::at(host.state());
+        let retired = AgentRecord {
+            retired: true,
+            created: "2026-11-01T00:00:00Z".into(),
+            ..member("lh-1", "alpha")
+        };
+        authority.ledger_mut().record(retired).unwrap();
+        authority
+            .ledger_mut()
+            .record(member("lh-2", "alpha"))
+            .unwrap();
+        let set = |name: &str| {
+            let record = AgentRecord {
+                created: "2026-12-19T00:00:00Z".into(),
+                ..laptops(name)
+            };
+            let record = serde_json::to_value(record).unwrap();
+            laptop(host_verb("member_set", name, json!({"record": record})))
+        };
+        host.send("alpha", "laptop-1", set("lh-1"));
+        host.send("alpha", "laptop-2", set("lh-2"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let codes: Vec<i64> = answers(&host, "alpha").iter().map(|(c, _)| *c).collect();
+        assert_eq!(codes, [0, 2]);
+        let entries = authority.ledger().entries().unwrap();
+        assert_eq!(
+            (entries["lh-1"].host.as_deref(), entries["lh-1"].retired),
+            (Some("laptop"), false)
+        );
+        assert_eq!(entries["lh-1"].earlier.len(), 1);
+        assert_eq!(entries["lh-2"].host, None);
     }
 
     #[test]
