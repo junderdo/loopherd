@@ -956,11 +956,15 @@ fn an_install_landing_while_the_new_image_starts_still_ends_with_the_newest_serv
     world.install_from(&starting);
     assert_eq!(world.read_as_lead(), "served\n");
 
-    let given_up = Instant::now() + Duration::from_secs(10);
-    while world.recorded_file() != Some(file_id(&installed)) {
+    // Ends on the broker's move or its note, either way; the minute only catches a hang,
+    // as under load each of its two startup checks may take the 10s it allows.
+    let given_up = Instant::now() + Duration::from_secs(60);
+    while world.recorded_file() != Some(file_id(&installed)) && notes(&world).is_empty() {
         assert!(Instant::now() < given_up, "the newest install never served");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert_eq!(notes(&world), Vec::<String>::new());
+    assert_eq!(world.recorded_file(), Some(file_id(&installed)));
     assert_ne!(file_id(&installed), file_id(&starting));
     assert_eq!(world.read_as_lead(), "served\n");
 }

@@ -271,6 +271,10 @@ stores and credentials, and appends a `request.done` answering it.
 | `pause` | `reason`, a string or `null` | `loopherd pause <herd> --reason <reason>` |
 | `resume` | | `loopherd resume <herd>` |
 | `mark_read` | | nothing: each device keeps its own read place, so the desktop's is untouched |
+| `add` | `template`; `params`, strings; `dry_run`, a boolean; `ready_timeout`, seconds | `loopherd add <herd> <template> <params>`, leaving focus where it is |
+| `retire` | `member`; `close`, `force`, booleans | `loopherd retire <member>`, with `--close` and `--force` as given |
+| `release` | `member`; `keep_branch`, `drop_branch`, booleans | `loopherd release <member>`, with `--keep-branch` and `--drop-branch` as given |
+| `restart` | `member`; `force`, a boolean | `loopherd restart <member>`, with `--force` as given |
 | `member_set` | `member`; `record`, its whole ledger record | sets `member`'s ledger record to `record` |
 | `member_removed` | `member` | removes `member`'s ledger record |
 | `mailbox_append` | `member`; `index`, the entry's place from 0; `entry`, a mailbox line | appends `entry` to `member`'s mailbox |
@@ -279,6 +283,9 @@ stores and credentials, and appends a `request.done` answering it.
 | `handoff_written` | `member`; `written_at`, an RFC 3339 time | appends `handoff.written`; the handoff stays on its host |
 | `handoff_set_aside` | `member` | appends `handoff.set_aside` |
 | `pane_state` | `member`; `state`, as `pane.state` gives it | appends `pane.state` |
+
+`add`, `retire`, `release` and `restart` are **member verbs** (D367), an
+owner's alone, which a member's host runs as its own CLI would.
 
 The last eight are **host verbs** (D328): a member's host sends them to
 write that member's stores on the desktop, one per event family, and the
@@ -304,9 +311,11 @@ line per line. Its write ID is `authority:done-<seq>`, or
   without a `request.done`, in `seq` order, one at a time; on a restart it
   reads the log again and runs only the requests still unanswered.
 - **Refused.** A `verb` not in the table, a request missing a field, a
-  `tell` naming no member of the herd, or a `tell` to an attended member
-  from an operator who didn't start it is answered with `code` 2 and a
-  `message` starting `refused:`, and nothing runs.
+  `tell`, `retire`, `release` or `restart` naming no member of the herd,
+  a `tell` to an attended member from an operator who didn't start it,
+  or an `add`, `retire`, `release` or `restart` not stamped an owner's
+  is answered with `code` 2 and a `message` starting `refused:`, and
+  nothing runs.
 - **Host verbs, refused.** Each is refused the same way when it has no
   `actor.device`, comes from an operator, or comes from the desktop's own
   label; when its member's record has a `host` other than `actor.device`,
@@ -347,9 +356,9 @@ line per line. Its write ID is `authority:done-<seq>`, or
   under its own write ID, `authority:done-<seq>` from `serve` and
   `<device>-done-<seq>` from a joined machine, and the answer's `actor` has
   that machine's label as `device`: the authority stamps a device's, and
-  `serve` writes its own. A joined machine runs only `tell` of the verbs
-  addressed to it, refusing the rest with code 2; the herd's host runs
-  every verb. A request naming a member whose record has another `host`
+  `serve` writes its own. A joined machine runs `tell`, `add`, `retire`,
+  `release` and `restart` of the verbs addressed to it, refusing the rest
+  with code 2; the herd's host runs every verb. A request naming a member whose record has another `host`
   is refused `<member> runs on <host>, not <label>`.
 - **Addressed, refused at once.** An authority takes a `request` with a
   `host` only while that host is connected: the label is the serving
@@ -364,9 +373,10 @@ line per line. Its write ID is `authority:done-<seq>`, or
 - **Counted answers.** A reader, the client waiting on its request or a
   `watch`, counts a `request.done` for an addressed request only when its
   `actor.device` is the request's `host`, and for any other only from the
-  herd's publisher (above). A `watch` reads the answered request to tell
-  which; an answer whose request it can't read, compacted or never written,
-  wakes nothing.
+  herd's publisher (above). A `watch` tells which from the request, as it
+  followed it or, for one from before the watch began, read from the log.
+  An answer whose request it can't read (compacted, never written, or the
+  read failed) wakes nothing, and the `watch` goes on.
 - **A client** writes the request, retrying a write that may not have
   landed under the same ID, then follows the log after the request's `seq`
   until its `request.done` comes, and exits with its `code`. With no
