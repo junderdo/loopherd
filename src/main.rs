@@ -748,8 +748,9 @@ enum AuthorityAction {
         #[arg(long = "listen", value_name = "ADDR")]
         listen: Vec<SocketAddr>,
     },
-    /// Print a one-time pairing code, good for 10 minutes, and the certificate
-    /// fingerprint a joining machine should see. A new code replaces the last;
+    /// Print a one-time pairing code, good for 10 minutes, and the `join
+    /// … --pin …` command a laptop runs, its pin this authority's certificate
+    /// fingerprint. A new code replaces the last;
     /// only its hash is kept, in authority/pairing.json, which a running
     /// `serve` reads. The device it pairs belongs to the person named. Also
     /// prints a QR of the phone page's link with the code, for a phone to scan.
@@ -765,12 +766,18 @@ enum AuthorityAction {
         url: Option<String>,
     },
     /// Pair this machine with the authority at <url> (https://<host>:<port>):
-    /// show its certificate's fingerprint, ask for the code `pair` printed
-    /// there, pin the certificate, keep the token in the config dir's
-    /// authority/client.json and set `authority = "<url>"` in config.toml.
+    /// check its certificate, ask for the code `pair` printed there, keep the
+    /// token in the config dir's authority/client.json and set
+    /// `authority = "<url>"` in config.toml. Without --pin the certificate
+    /// must chain to a root this machine trusts; a self-signed one is refused.
     /// Refuses while this machine has live embedded herds.
     Join {
         url: String,
+        /// Pin the authority's certificate to this SHA-256, 64 hex digits, as
+        /// the `join` command `loopherd authority pair` prints; the code is
+        /// asked for only once the certificate matches.
+        #[arg(long, value_name = "SHA256")]
+        pin: Option<String>,
         /// The name the authority lists this machine under; defaults to its hostname.
         #[arg(long)]
         device: Option<String>,
@@ -4044,7 +4051,8 @@ fn authority_check(url: &str) -> doctor::Check {
             format!("{url}: {e:#}"),
             Some(
                 "start `loopherd authority serve` on the herd's host, \
-                 or pair again with `loopherd authority join`"
+                 or pair again with the `loopherd authority join` command \
+                 the host's `loopherd authority pair` prints"
                     .to_string(),
             ),
         ),
@@ -4242,28 +4250,37 @@ fn run_authority(
                 issued.person.name,
                 role_name(issued.person.role)
             );
-            println!(
-                "certificate sha256 {}",
-                serve::hex(&serve::fingerprint(&dir)?)
-            );
+            let pin = serve::hex(&serve::fingerprint(&dir)?);
             let config = Paths::from_env()?.config_dir().join("config.toml");
             let base = match url {
                 Some(url) => Some(url.trim_end_matches('/').to_string()),
                 None => serve::phone_url(&config::authority_listen(&config)?, serve::lan_ip),
             };
+            let laptop = |base: &str| {
+                println!("on a laptop, run: loopherd authority join {base} --pin {pin}");
+            };
             match base {
                 Some(base) => {
+                    laptop(&base);
                     let link = format!("{base}/phone#code={}", issued.code);
                     println!("on a phone, open {link}, or scan:\n{}", serve::qr(&link)?);
                 }
-                None => println!(
-                    "no phone link: set [authority] listen in {}, or pass --url",
-                    config.display()
-                ),
+                None => {
+                    laptop("https://<host>:<port>");
+                    println!(
+                        "no phone link: set [authority] listen in {}, or pass --url",
+                        config.display()
+                    );
+                }
             }
             Ok(0)
         }
-        AuthorityAction::Join { url, device, host } => {
+        AuthorityAction::Join {
+            url,
+            device,
+            host,
+            pin,
+        } => {
             let device = match device {
                 Some(device) => device,
                 None => serve::default_device_name()?,
@@ -4276,6 +4293,7 @@ fn run_authority(
                 config_dir: &config_dir,
                 members: &members,
                 host,
+                pin: pin.as_deref(),
             };
             serve::join(&join, &mut std::io::stdin().lock(), &mut std::io::stdout())?;
             Ok(0)
@@ -4414,7 +4432,8 @@ fn run_host() -> Result<i32> {
     if pairing.url != url {
         bail!(
             "[authority] url is {url}, but this machine is paired with {}; \
-             run `loopherd authority join {url} --host`",
+             run `loopherd authority join {url} --host`, adding the `--pin` \
+             that `loopherd authority pair` prints there for a self-signed authority",
             pairing.url
         );
     }
@@ -4452,7 +4471,8 @@ fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
     if let Some(paired) = serve::paired_url(config).filter(|paired| paired != url) {
         bail!(
             "config.toml joins {url}, but this machine is paired with {paired}; \
-             run `loopherd authority join {url}`"
+             run the `loopherd authority join {url} …` command \
+             that `loopherd authority pair` prints there"
         );
     }
     let label = serve::host_label(Some(config)).unwrap_or_default();
