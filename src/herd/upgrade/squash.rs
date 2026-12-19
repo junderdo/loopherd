@@ -17,6 +17,12 @@ the child's gate and merge.";
 /// A fragment only the stack step holds, so a prompt with it isn't given it twice.
 const HAS_STACK_STEP: &str = "into the child and push, never force-push";
 
+/// Whether `prompt` holds the stack step, however its lines are wrapped.
+fn has_stack_step(prompt: &str) -> bool {
+    let words: Vec<&str> = prompt.split_whitespace().collect();
+    words.join(" ").contains(HAS_STACK_STEP)
+}
+
 /// Where `flag` stands as a word of `line`, punctuation such as a closing
 /// backtick ending it.
 fn flags(line: &str, flag: &str) -> Vec<usize> {
@@ -40,7 +46,8 @@ fn opens_wrapped_command(line: &str) -> bool {
         return false;
     };
     let command = &line[at..];
-    line.matches('`').count() % 2 == 1
+    line[..at].matches('`').count() % 2 == 1
+        && !command.contains('`')
         && ["--merge", "--squash", "--rebase"]
             .iter()
             .all(|flag| flags(command, flag).is_empty())
@@ -105,7 +112,7 @@ impl PromptEdit for SquashMerge {
             .take_while(|&i| !lines[i].trim().is_empty())
             .last()
             .unwrap_or(first);
-        let step = (!prompt.contains(HAS_STACK_STEP))
+        let step = (!has_stack_step(prompt))
             .then(|| LineEnding::of(prompt).apply(&format!("\n\n{STACK_STEP}")));
         let mut changed: BTreeSet<usize> = merge_lines.keys().copied().collect();
         if step.is_some() {
@@ -115,12 +122,9 @@ impl PromptEdit for SquashMerge {
         let mut windows: Vec<(usize, usize)> = vec![];
         for i in changed {
             let (mut a, mut b) = (i, i);
+            // Ends by the whole prompt at the latest: only line breaks follow
+            // it, so it can't occur again.
             while occurrences(prompt, fragment((a, b))) != 1 {
-                if a == 0 && b == lines.len() - 1 {
-                    return Placed::Unplaced {
-                        matches: occurrences(prompt, fragment((a, b))),
-                    };
-                }
                 (a, b) = (a.saturating_sub(1), (b + 1).min(lines.len() - 1));
             }
             match windows.last_mut() {
@@ -152,8 +156,8 @@ impl PromptEdit for SquashMerge {
         Placed::Edited(replacements)
     }
 
-    fn unplaced(&self, matches: usize) -> String {
-        format!("its lines, and every line around them, appear {matches} times")
+    fn unplaced(&self, _matches: usize) -> String {
+        unreachable!("the squash-merge edit always places: its widest fragment is the whole prompt")
     }
 
     fn place_name(&self) -> String {
@@ -166,7 +170,7 @@ impl PromptEdit for SquashMerge {
             .into_iter()
             .map(|(i, end)| squashed(lines[i], end))
             .collect();
-        match prompt.contains(HAS_STACK_STEP) {
+        match has_stack_step(prompt) {
             true => lines.join("\n"),
             false => format!("{}\n\n{STACK_STEP}", lines.join("\n")),
         }
@@ -243,6 +247,7 @@ mod tests {
             "Merge with `gh pr merge <n> --rebase`.\nNever pass --merge.\n",
             "Land it with `gh pr merge`.\nUpdate with `git rebase --merge origin/main`.\n",
             "Run `gh pr merge <n> --squash\n--merge`.\n",
+            "Merge with `gh pr merge <n>` then `git rebase\n--merge`.\n",
         ] {
             assert_eq!(SquashMerge.place(prompt), Placed::Has, "{prompt}");
         }
@@ -269,6 +274,29 @@ mod tests {
         assert_eq!(
             SquashMerge.place(&format!("gh pr merge 7 --squash\n\n{STACK_STEP}\n")),
             Placed::Has
+        );
+    }
+
+    #[test]
+    fn a_rewrapped_stack_step_is_not_added_again() {
+        let rewrapped = "Merge `origin/<default>` into the child\nand  push, never\nforce-push.";
+        let prompt = format!("gh pr merge 7 --merge\n\n{rewrapped}\n");
+        assert_eq!(
+            SquashMerge.place(&prompt),
+            Placed::Edited(format!("gh pr merge 7 --squash\n\n{rewrapped}\n"))
+        );
+        assert_eq!(SquashMerge.snippet(&prompt), "gh pr merge 7 --squash");
+    }
+
+    #[test]
+    fn a_prompt_of_repeated_lines_is_still_placed() {
+        let line = "gh pr merge 7 --merge";
+        assert_eq!(
+            SquashMerge.place(&format!("{line}\n{line}\n")),
+            Placed::Edited(format!(
+                "{}\n",
+                with_step("gh pr merge 7 --squash\ngh pr merge 7 --squash")
+            ))
         );
     }
 
