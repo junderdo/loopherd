@@ -503,10 +503,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("herdr.sock");
         let listener = listen(&socket);
+        let (accepted, saw_accept) = mpsc::channel();
         let (gave_up, given_up) = mpsc::channel::<()>();
         let (closed, saw_close) = mpsc::channel();
         std::thread::spawn(move || {
             let mut stream = listener.accept().unwrap();
+            let _ = accepted.send(());
             let _ = given_up.recv();
             // Never reads the request, so only a client that closes without
             // waiting for it to be read makes a write fail.
@@ -522,6 +524,12 @@ mod tests {
             .unwrap();
         assert!(e.to_string().contains("didn't answer"), "{e:#}");
         assert!(started.elapsed() < Duration::from_secs(3));
+        // A pipe the client closed before the server's accept ran is never
+        // accepted: interprocess drops it and waits for another client.
+        saw_accept.recv_timeout(Duration::from_secs(2)).expect(
+            "the server never accepted, so it reached accept only after the client gave up \
+             (a scheduling stall, not a revert of the pipe-drop fix) or accept failed",
+        );
         gave_up.send(()).unwrap();
         saw_close
             .recv_timeout(Duration::from_secs(2))
