@@ -424,7 +424,11 @@ fn alive() -> Value {
 
 #[test]
 fn a_lead_on_a_joined_machine_is_planned_here_named_for_this_host() {
-    let laptop = Laptop::with_herd(json!({}), "[lead]\nprompt = \"lead {herd}\"\n");
+    let laptop = Laptop::with_herd(
+        json!({}),
+        // prefer, so native Windows, which has no sandbox, still plans the lead
+        "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n",
+    );
     let repo = laptop.repo();
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
