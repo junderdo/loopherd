@@ -3959,6 +3959,8 @@ fn run_doctor(
                 setup.authority.ledger(),
                 running,
             ));
+            let refused = host_loop::outbox::Outbox::in_state(&setup.paths.state).refused();
+            checks.extend(doctor::refused_writes_checks(refused));
         }
     }
     match json {

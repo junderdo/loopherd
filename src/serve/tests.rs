@@ -1535,8 +1535,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
 }
 
 #[test]
-fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_and_log_once() {
-    use std::collections::BTreeMap;
+fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_once() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::authority::{Authority, EmbeddedAuthority};
@@ -1621,6 +1620,16 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
         requester: None,
     };
 
+    let link = Arc::new(Cuttable::new(laptop_log.clone()));
+    let laptop = || MembersHost {
+        log: link.clone(),
+        key,
+        url: &url,
+        dirs,
+        herdr: &laptop_herdr,
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        poll: Duration::from_millis(10),
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let laptop_stop = AtomicBool::new(false);
     let mut on_laptop = vec![];
@@ -1634,6 +1643,9 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
             let _ = fold.sync();
             std::thread::sleep(Duration::from_millis(10));
         }
+
+        let hosting_laptop = scope.spawn(|| laptop().run(&laptop_stop));
+        let _stop_laptop_on_panic = StopOnDrop(&laptop_stop);
 
         let mut adding = crate::joined::hosting(dirs, &key, &url, Members::Every).unwrap();
         let laptop_paths = crate::herd::Paths {
@@ -1654,6 +1666,12 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
         .unwrap();
         assert_eq!(added.name, "pr-7");
         outbox.queue(&adding, dirs.home, None).unwrap();
+        let on_desk = || desk.ledger().entries().unwrap().contains_key("pr-7");
+        while !on_desk() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        link.cut(true);
         let reporting = crate::joined::hosting(dirs, &key, &url, Members::Own).unwrap();
         let reporter = crate::report::Reporter {
             own_pane: None,
@@ -1661,7 +1679,6 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
             own_socket: None,
             as_name: Some("pr-7"),
         };
-        let now = SystemTime::now();
         let ledger = reporting.ledger();
         crate::report::report(
             ledger,
@@ -1669,46 +1686,45 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
             &reporter,
             Kind::Done,
             "merged",
-            now,
+            SystemTime::now(),
         )
         .unwrap();
         outbox.queue(&reporting, dirs.home, None).unwrap();
+        // Passes of the laptop's host, each failing to send.
+        std::thread::sleep(Duration::from_millis(300));
+        let (while_cut, _) = desk.mailboxes().history("pr-7").unwrap();
+        assert!(
+            while_cut.iter().all(|e| e.report().is_none()),
+            "{while_cut:?}"
+        );
 
-        let laptop = MembersHost {
-            log: laptop_log.clone(),
-            key,
-            url: &url,
-            dirs,
-            herdr: &laptop_herdr,
-            watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
-            poll: Duration::from_millis(10),
+        link.cut(false);
+        let reached = || {
+            let (history, _) = desk.mailboxes().history("pr-7").unwrap();
+            let reported = history.iter().any(|e| e.report().is_some());
+            let answers = answers(&*served);
+            let fold = served
+                .snapshot("alpha")
+                .map(|s| s.state)
+                .unwrap_or_default();
+            let published = fold["mailboxes"]["pr-7"]
+                .as_array()
+                .is_some_and(|m| m.len() == history.len());
+            reported && published && !answers.is_empty() && answers.iter().all(Option::is_some)
         };
-        scope.spawn(|| {
-            let reached = || {
-                let (history, _) = desk.mailboxes().history("pr-7").unwrap();
-                let reported = history.iter().any(|e| e.report().is_some());
-                let answers = answers(&*served);
-                let fold = served
-                    .snapshot("alpha")
-                    .map(|s| s.state)
-                    .unwrap_or_default();
-                let published = fold["mailboxes"]["pr-7"]
-                    .as_array()
-                    .is_some_and(|m| m.len() == history.len());
-                reported && published && !answers.is_empty() && answers.iter().all(Option::is_some)
-            };
-            while !reached() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            laptop_stop.store(true, Ordering::SeqCst);
-        });
-        laptop.run(&laptop_stop).unwrap();
+        while !reached() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        laptop_stop.store(true, Ordering::SeqCst);
+        hosting_laptop.join().unwrap().unwrap();
         on_laptop = reporting.mailboxes().history("pr-7").unwrap().0;
-        // As a restart does, before it keeps a place in the outbox.
+        let head = served.read_after("alpha", 0).unwrap().len();
+        std::fs::remove_file(state.join("authority/outbox/alpha.sent")).unwrap();
         assert_eq!(
-            outbox.send(&*laptop_log, &mut BTreeMap::new()),
+            outbox.send(&*laptop_log, SystemTime::now()),
             Vec::<String>::new()
         );
+        assert_eq!(served.read_after("alpha", 0).unwrap().len(), head);
         // Past a mirror pass, so the desktop runs and publishes anything sent twice.
         std::thread::sleep(Duration::from_millis(1500));
         stop.store(true, Ordering::SeqCst);
@@ -1730,11 +1746,64 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
     };
     assert_eq!(published("ledger.member_set"), [true]);
     assert_eq!(published("mailbox.appended"), vec![true; history.len()]);
+    let reports_sent = events.iter().filter(|e| {
+        let body = &e.body;
+        body["verb"] == "mailbox_append" && body["entry"].to_string().contains("merged")
+    });
+    assert_eq!(reports_sent.count(), 1);
     let answers = answers(&*served);
     assert!(
         !answers.is_empty() && answers.iter().all(|code| *code == Some(0)),
         "{answers:?}"
     );
+}
+
+/// A link to an authority that can be cut: while cut, every call fails as unreachable.
+struct Cuttable {
+    log: Arc<dyn HerdLog>,
+    cut: std::sync::atomic::AtomicBool,
+}
+
+impl Cuttable {
+    fn new(log: Arc<dyn HerdLog>) -> Self {
+        Cuttable {
+            log,
+            cut: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn cut(&self, cut: bool) {
+        self.cut.store(cut, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn up(&self) -> Result<&dyn HerdLog, LogError> {
+        match self.cut.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Err(LogError::Transport("the connection was cut".into())),
+            false => Ok(&*self.log),
+        }
+    }
+}
+
+impl HerdLog for Cuttable {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        self.up()?.append(herd, write_id, body)
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        self.up()?.read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        self.up()?.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        self.up()?.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        self.up()?.compact(herd, through)
+    }
 }
 
 /// Sets its flag when dropped, so a panic in a scope stops the loops it would wait for.
