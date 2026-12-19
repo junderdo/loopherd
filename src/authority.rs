@@ -1520,8 +1520,9 @@ mod tests {
     }
 
     /// `text`'s production statements, each without comments. One ends at a
-    /// line closing in `;` or `{`, or in `,` or `}` once its brackets close,
-    /// so fields and match arms stay apart.
+    /// line whose code closes in `;` or `{`, or in `,` or `}` once its
+    /// brackets close, so fields and match arms stay apart; an attribute
+    /// ends at its closing `]`.
     fn statements(text: &str) -> Vec<Statement> {
         let mut comments = Comments::default();
         let mut within = None;
@@ -1557,8 +1558,10 @@ mod tests {
             statement.shown.push_str(line.trim());
             let end = code.trim_end();
             let closed = comments.depth <= *opened_at;
-            let outside = comments.string.is_none() && comments.block_depth == 0;
-            if outside && (end.ends_with([';', '{']) || (closed && end.ends_with([',', '}']))) {
+            let attribute = statement.code.trim_start().starts_with('#') && end.ends_with(']');
+            let ends =
+                end.ends_with([';', '{']) || (closed && (attribute || end.ends_with([',', '}'])));
+            if comments.string.is_none() && ends {
                 done.extend(open.take().map(|(statement, _)| statement));
             }
         }
@@ -1720,6 +1723,31 @@ mod tests {
                 "retire.rs: let c = dir.join(format!(\"{name}{}{}\", '.', \"notified\"));",
                 "retire.rs: let d = dir.join(format!(\"{name}\\x2e{}\", \"blocked\"));",
                 "retire.rs: let e = dir.join(format!( \"{name}.{KIND}\" ));",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_a_kind_under_an_attribute_or_after_an_open_comment() {
+        let text = "#[allow(dead_code)]\n\
+            const KIND: &str = \"blocked\";\n\
+            fn retire(dir: &Path, name: &str) {\n\
+                #[cfg(unix)]\n\
+                let unix = \"merges\";\n\
+                tidy(); /* a note\n\
+                that runs on */\n\
+                let noted = \"notified\";\n\
+                let a = dir.join(format!(\"{name}.{KIND}\"));\n\
+                let b = dir.join(format!(\"{name}.{unix}\"));\n\
+                let c = dir.join(format!(\"{name}.{noted}\"));\n\
+            }\n";
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            [
+                "retire.rs: let a = dir.join(format!(\"{name}.{KIND}\"));",
+                "retire.rs: let b = dir.join(format!(\"{name}.{unix}\"));",
+                "retire.rs: let c = dir.join(format!(\"{name}.{noted}\"));",
             ]
         );
     }
