@@ -1275,6 +1275,18 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
         !revive.contains("hasn't handed off since it started"),
         "{revive}"
     );
+    let body = flat_section(
+        &printed,
+        "### Detail on demand\n",
+        "\n### Talking to members\n",
+    );
+    assert!(
+        body.contains(
+            "Reviving after a herdr restart, and when `loopherd restart --force` is the human's \
+             (only for a lead that handed off on drained): `loopherd docs revive`."
+        ),
+        "{body}"
+    );
 
     let handoffs = flat_section(&printed, "# Handoffs\n", "\n# Notifying the human\n");
     for rule in [
