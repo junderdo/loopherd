@@ -2215,12 +2215,13 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
         authority.local_paths().state.to_path_buf(),
         herd::config_file(&herds),
     );
+    let cwd = workspace_cwd()?;
     let view_pane = match own_pane() {
         // The split pane gets the herdr server's environment, so pin the
         // roots this view resolved, set in its own environment or not.
         Some(pane) => Some(shepherd_pane::ViewPane {
             pane,
-            cwd: workspace_cwd()?,
+            cwd: cwd.clone(),
             env: vec![
                 ("XDG_STATE_HOME".into(), env_path(state.parent())?),
                 ("LOOPHERD_CONFIG_DIR".into(), env_path(config.parent())?),
@@ -2234,6 +2235,7 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
         local_mailboxes: report::local::dir(&state),
         config,
         view_pane,
+        cwd,
     };
     let forget = || {
         if let Some(view) = recorded

@@ -1,7 +1,7 @@
 //! Bringing up the shepherd from the herd view: its pane when it's alive,
 //! else a new one split off the view's on the side `view.layout` picks.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -77,15 +77,16 @@ pub enum Live {
     Gone,
 }
 
-/// The agent named `shepherd`, else the place the shepherd record holds,
-/// while its Claude, or the shell it ran in, is alive (D82, D88).
+/// The agent named as `shepherd`'s record is, else the place that record
+/// holds, while its Claude, or the shell it ran in, is alive (D82, D88).
 pub fn live_shepherd(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
     shepherd: &dyn ShepherdRecord,
 ) -> Result<Live> {
     let agents = herdr.agents()?;
-    if let Some(agent) = agents.iter().find(|a| a.name.as_deref() == Some(SHEPHERD)) {
+    let named = |a: &&crate::herdr::Agent| a.name.as_deref() == Some(shepherd.name());
+    if let Some(agent) = agents.iter().find(named) {
         return Ok(Live::Here(agent.pane_id.clone()));
     }
     let Some((place, shell)) = shepherd.place() else {
@@ -104,6 +105,16 @@ pub fn live_shepherd(
         (false, true) => Live::Elsewhere(place),
         (false, false) => Live::Gone,
     })
+}
+
+/// The shepherd the herd view's `s` brings up: the one `herd`'s file names,
+/// else the one the herds holding `cwd` all name, else the default (D336).
+pub fn shepherd_for(paths: &crate::herd::Paths, herd: Option<&str>, cwd: &Path) -> String {
+    let herds = crate::herd::shepherds(paths).map_or(vec![], |(herds, _)| herds);
+    if let Some(selected) = herd.and_then(|herd| herds.iter().find(|h| h.herd == herd)) {
+        return selected.shepherd.clone();
+    }
+    crate::shepherd_claim::shepherd_of_cwd(&herds, cwd).unwrap_or_else(|_| SHEPHERD.into())
 }
 
 /// Starts a shepherd split off `view`'s pane; `NoPane` without one.
@@ -152,10 +163,10 @@ pub fn start_in_tab(
     herdr: &dyn Herdr,
     shepherd: &dyn ShepherdRecord,
     workspace: &str,
-    cwd: &std::path::Path,
+    cwd: &Path,
     env: &[(&str, &str)],
 ) -> Result<(String, Option<String>)> {
-    let tab = herdr.create_tab(workspace, cwd, SHEPHERD, env)?;
+    let tab = herdr.create_tab(workspace, cwd, shepherd.name(), env)?;
     match start_in(herdr, shepherd, &tab.pane_id) {
         Ok(unprompted) => Ok((tab.pane_id, unprompted)),
         Err(e) => {
@@ -253,6 +264,7 @@ fn start_in(
     shepherd: &dyn ShepherdRecord,
     pane: &str,
 ) -> Result<Option<String>> {
+    let name = shepherd.name();
     wait_for_shell_prompt(herdr, pane, SHELL_TIMEOUT, SHELL_POLL)?;
     let resume = shepherd.new_resume(herdr.socket().as_deref())?;
     let prompt = resume
@@ -260,10 +272,10 @@ fn start_in(
         .map_or(START_PROMPT, |r| &r.prompt)
         .to_string();
     let deadline = Instant::now() + START_TIMEOUT;
-    let prompted = match herdr.start_claude(SHEPHERD, pane, START_TIMEOUT, &[]) {
-        Ok(StartOutcome::Ready(_)) => send_prompt(herdr, pane, &prompt, ""),
-        Ok(StartOutcome::Blocked) => match wait_out_dialog(herdr, pane, deadline) {
-            Ok(None) => send_prompt(herdr, pane, &prompt, " after a dialog"),
+    let prompted = match herdr.start_claude(name, pane, START_TIMEOUT, &[]) {
+        Ok(StartOutcome::Ready(_)) => send_prompt(herdr, name, pane, &prompt, ""),
+        Ok(StartOutcome::Blocked) => match wait_out_dialog(herdr, name, pane, deadline) {
+            Ok(None) => send_prompt(herdr, name, pane, &prompt, " after a dialog"),
             Ok(Some(why)) => Ok(Sent::Not(why)),
             Err(e) => Err(e),
         },
@@ -276,7 +288,7 @@ fn start_in(
     // Unless it was not sent, the prompt may have been taken, so the handoff stays used.
     let unprompted = match sent {
         Sent::Taken => {
-            let Err(e) = prompt::ensure_submitted(herdr, SHEPHERD, pane, &prompt, false) else {
+            let Err(e) = prompt::ensure_submitted(herdr, name, pane, &prompt, false) else {
                 return Ok(None);
             };
             if e.downcast_ref::<Unsubmitted>()
@@ -341,29 +353,35 @@ enum Sent {
 /// Prompts the shepherd. A failed call that reached Claude anyway counts as
 /// taken, and one that leaves the agent gone is an error, as the pane holds
 /// only a shell then.
-fn send_prompt(herdr: &dyn Herdr, pane: &str, prompt: &str, after: &str) -> Result<Sent> {
-    let Err(e) = herdr.prompt(SHEPHERD, prompt) else {
+fn send_prompt(
+    herdr: &dyn Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    after: &str,
+) -> Result<Sent> {
+    let Err(e) = herdr.prompt(name, prompt) else {
         return Ok(Sent::Taken);
     };
-    if !listed(herdr) {
+    if !listed(herdr, name) {
         return Err(e.context(format!(
             "the shepherd's agent is gone after its prompt failed{after}"
         )));
     }
     let failed = format!("its prompt failed{after}: {e:#}");
-    Ok(match prompt::delivered(herdr, SHEPHERD, pane, prompt, &e) {
+    Ok(match prompt::delivered(herdr, name, pane, prompt, &e) {
         Delivery::Seen => Sent::Taken,
         Delivery::JudgedFromBlock => Sent::JudgedFromBlock(failed),
         Delivery::Missed => Sent::Not(failed),
     })
 }
 
-/// Whether herdr still lists the shepherd's agent; a Claude that exited, or
-/// a herdr that stopped answering, leaves only a shell in its pane.
-fn listed(herdr: &dyn Herdr) -> bool {
+/// Whether herdr still lists the shepherd's agent `name`; a Claude that
+/// exited, or a herdr that stopped answering, leaves only a shell in its pane.
+fn listed(herdr: &dyn Herdr, name: &str) -> bool {
     herdr
         .agents()
-        .is_ok_and(|agents| agents.iter().any(|a| a.name.as_deref() == Some(SHEPHERD)))
+        .is_ok_and(|agents| agents.iter().any(|a| a.name.as_deref() == Some(name)))
 }
 
 /// `e`, once the handoff of a start that failed is given back.
@@ -381,10 +399,15 @@ fn give_back(
 /// Shows the dialog a blocked start waits on, and waits for the human to
 /// clear it before `deadline`; `Some` says why it wasn't cleared. The pane
 /// stays while herdr lists the agent: the human may be answering in it.
-fn wait_out_dialog(herdr: &dyn Herdr, pane: &str, deadline: Instant) -> Result<Option<String>> {
+fn wait_out_dialog(
+    herdr: &dyn Herdr,
+    name: &str,
+    pane: &str,
+    deadline: Instant,
+) -> Result<Option<String>> {
     let _ = herdr.focus(pane);
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let why = match herdr.wait(SHEPHERD, &[AgentStatus::Idle], remaining) {
+    let why = match herdr.wait(name, &[AgentStatus::Idle], remaining) {
         Ok(WaitOutcome::Reached) => return Ok(None),
         Ok(WaitOutcome::TimedOut) => format!(
             "it still waited on a dialog after {}s",
@@ -392,7 +415,7 @@ fn wait_out_dialog(herdr: &dyn Herdr, pane: &str, deadline: Instant) -> Result<O
         ),
         Err(e) => format!("waiting on its dialog failed: {e:#}"),
     };
-    if !listed(herdr) {
+    if !listed(herdr, name) {
         return Err(anyhow!(
             "the shepherd's agent is gone after its dialog: {why}"
         ));
@@ -403,7 +426,6 @@ fn wait_out_dialog(herdr: &dyn Herdr, pane: &str, deadline: Instant) -> Result<O
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herdr::Side;
@@ -433,6 +455,10 @@ mod tests {
     }
 
     fn recorded_at(state: &Path, pane: &str, socket: &str, at: &str) {
+        recorded_as(SHEPHERD, state, pane, socket, at);
+    }
+
+    fn recorded_as(name: &str, state: &Path, pane: &str, socket: &str, at: &str) {
         let place = Place {
             pane: pane.into(),
             socket: socket.into(),
@@ -444,12 +470,17 @@ mod tests {
         let at = humantime::parse_rfc3339(at).unwrap();
         EmbeddedAuthority::at(state)
             .shepherd()
+            .of(name)
             .record(&place, None, "s1", at)
             .unwrap();
     }
 
     fn handed_off(state: &Path, written: &str) -> std::path::PathBuf {
-        let path = state.join("handoffs/shepherd/handoff.md");
+        handed_off_as(SHEPHERD, state, written)
+    }
+
+    fn handed_off_as(name: &str, state: &Path, written: &str) -> std::path::PathBuf {
+        let path = state.join(format!("handoffs/{name}/handoff.md"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "## State\n").unwrap();
         let file = std::fs::File::options().write(true).open(&path).unwrap();
@@ -494,6 +525,73 @@ mod tests {
         assert_eq!(summoned, Summoned::Focused("w1:p5".into()));
         assert_eq!(herdr.focused(), vec!["w1:p5"]);
         assert_eq!(herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn a_named_shepherds_live_agent_is_focused_over_the_defaults() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "main"), ("w7", "caelum")])
+            .with_live_agent(Some("shepherd"), None, "w1:p5")
+            .with_live_agent(Some("shepherd-caelum"), None, "w7:pZ");
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            &*EmbeddedAuthority::at(state.path())
+                .shepherd()
+                .of("shepherd-caelum"),
+            Some(&view_pane("w1:p1")),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        assert_eq!(summoned, Summoned::Focused("w7:pZ".into()));
+        assert_eq!(herdr.focused(), vec!["w7:pZ"]);
+        assert_eq!(herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn with_no_live_named_shepherd_one_starts_under_its_name_resuming_from_its_handoff() {
+        let state = tempfile::tempdir().unwrap();
+        let caelum = "shepherd-caelum";
+        recorded_as(
+            caelum,
+            state.path(),
+            "w1:p7",
+            FAKE_SOCKET,
+            "2026-11-19T09:00:00Z",
+        );
+        handed_off_as(caelum, state.path(), "2026-11-19T09:05:00Z");
+        let herdr =
+            FakeHerdr::new(&[("w1", "main")]).with_live_agent(Some("shepherd"), None, "w1:p5");
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            &*EmbeddedAuthority::at(state.path()).shepherd().of(caelum),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(summoned, Summoned::Started(split.pane.clone()));
+        let [(name, prompt)] = herdr.prompts().try_into().unwrap();
+        assert_eq!(name, caelum);
+        assert!(
+            prompt.contains("You are the loopherd shepherd shepherd-caelum"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("handoffs/shepherd-caelum/prev.md"),
+            "{prompt}"
+        );
+        let [started] = herdr.started().try_into().unwrap();
+        assert_eq!(
+            (started.name.as_str(), started.pane_id),
+            (caelum, split.pane)
+        );
     }
 
     #[test]

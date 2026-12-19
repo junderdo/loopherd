@@ -166,7 +166,8 @@ checks the herd file. Run `loopherd lead` yourself, or ask the shepherd to.
 
 **When you're unsure how to do something, ask your shepherd.** The shepherd
 is the Claude session you work in beside the herd. `s` in `loopherd view`
-focuses it, or starts one beside the view when there's none; with the herdr
+focuses the selected herd's shepherd, or starts it beside the view when it
+isn't live; with the herdr
 plugin's key bindings, `prefix+shift+m` opens the view beside it. It reads
 loopherd's guide (`loopherd --skill`), so ask it things like "how do I pause
 a herd?" or "why didn't feed spawn anything?", and it can run the commands
