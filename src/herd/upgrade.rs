@@ -794,10 +794,7 @@ fn upgrade_herd(
                     Err(e) => {
                         writeln!(out, "Not applied: can't render it: {e:#}")?;
                         if ask(input, out, "Stop offering this?", false)? {
-                            paths
-                                .definitions
-                                .back_up(Backed::Definition(herd), backups)?;
-                            edit(paths, herd, |doc| {
+                            edit(paths, herd, Some(backups), |doc| {
                                 add_declined(doc, migration.id);
                                 Ok(true)
                             })?;
@@ -904,7 +901,7 @@ fn upgrade_herd(
                             paths.definitions.create_prompt(prompt, text)?;
                         }
                         let mut named = false;
-                        let added = edit(paths, herd, |doc| {
+                        let added = edit(paths, herd, Some(backups), |doc| {
                             named = prompt
                                 .as_ref()
                                 .is_some_and(|(prompt, _)| names_prompt(doc, paths, prompt));
@@ -917,9 +914,6 @@ fn upgrade_herd(
                             {
                                 return Ok(false);
                             }
-                            paths
-                                .definitions
-                                .back_up(Backed::Definition(herd), backups)?;
                             if let Some(queue) = &new.queue {
                                 route(doc, queue)?;
                             }
@@ -959,10 +953,7 @@ fn upgrade_herd(
             }
         };
         if decline {
-            paths
-                .definitions
-                .back_up(Backed::Definition(herd), backups)?;
-            edit(paths, herd, |doc| {
+            edit(paths, herd, Some(backups), |doc| {
                 add_declined(doc, migration.id);
                 Ok(true)
             })?;
@@ -985,7 +976,7 @@ fn apply(
     match change {
         Change::Herd(_) => {
             let mut why = NO_LONGER_TAKES;
-            let applied = edit(paths, herd, |doc| {
+            let applied = edit(paths, herd, Some(backups), |doc| {
                 let change = match pending(doc) {
                     State::Pending(changes) => changes.into_iter().find_map(|c| match c {
                         Change::Herd(change) => Some(change),
@@ -1001,9 +992,6 @@ fn apply(
                 let Some(change) = change else {
                     return Ok(false);
                 };
-                paths
-                    .definitions
-                    .back_up(Backed::Definition(herd), backups)?;
                 change(doc);
                 Ok(true)
             })?;
@@ -1472,6 +1460,54 @@ merge = false # the human merges
         assert_eq!(names, ["h.toml"]);
     }
 
+    /// Runs an upgrade of h answering `answer`, with the herd file rewritten
+    /// to `meanwhile` while the first question waits.
+    fn answered_after(paths: &Paths, meanwhile: &str, answer: &'static [u8]) -> Result<()> {
+        let file = paths.herds_dir().join("h.toml");
+        let mut input = Meanwhile {
+            meanwhile: Some(|| fs::write(&file, meanwhile).unwrap()),
+            answer,
+        };
+        let how = Upgrade {
+            running_leads: &BTreeSet::new(),
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: Some(&mut input),
+            render: &render,
+            local_tracker: &|_| Some(false),
+        };
+        upgrade(paths, Some("h"), how, &mut vec![])
+    }
+
+    #[test]
+    fn a_yes_refused_because_the_file_went_invalid_while_the_offer_waited_leaves_no_backup() {
+        let (_dir, paths) = herds(LED);
+        let repoless = LED.replace("repo = \"/src/repo\"\n", "");
+
+        let err = answered_after(&paths, &repoless, b"y\n").unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("missing field `repo`"),
+            "{err:#}"
+        );
+        assert_eq!(text(&paths), repoless);
+        assert_eq!(listing(&paths), ["h.toml"]);
+    }
+
+    #[test]
+    fn a_decline_refused_because_the_herd_is_already_invalid_leaves_no_backup() {
+        let (_dir, paths) = herds(LED);
+        let repoless = LED.replace("repo = \"/src/repo\"\n", "");
+
+        let err = answered_after(&paths, &repoless, b"n\n").unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("missing field `repo`"),
+            "{err:#}"
+        );
+        assert_eq!(text(&paths), repoless);
+        assert_eq!(listing(&paths), ["h.toml"]);
+    }
+
     #[test]
     fn a_yes_after_the_lead_was_removed_while_the_offer_waited_does_not_claim_the_change() {
         let (_dir, paths) = herds(LED);
@@ -1821,6 +1857,21 @@ merge = false # the human merges
         assert!(grill_applied_after(&paths, &broken).is_err());
 
         assert_eq!(text(&paths), broken);
+        assert_eq!(listing(&paths), ["h.toml"]);
+    }
+
+    #[test]
+    fn a_grill_refused_because_the_file_went_invalid_while_the_offer_waited_leaves_no_backup() {
+        let (_dir, paths) = herds(GRILLLESS);
+        let repoless = GRILLLESS.replace("repo = \"/src/repo\"\n", "");
+
+        let err = grill_applied_after(&paths, &repoless).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("missing field `repo`"),
+            "{err:#}"
+        );
+        assert_eq!(text(&paths), repoless);
         assert_eq!(listing(&paths), ["h.toml"]);
     }
 
