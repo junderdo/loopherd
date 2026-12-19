@@ -1801,6 +1801,11 @@ fn state_checks(
     for member in members.iter().filter(|r| !r.retired) {
         checks.extend(window_check(mailboxes, &member.name));
     }
+    let host = setup.authority.ledger().host();
+    let members: Vec<_> = members
+        .into_iter()
+        .filter(|r| r.hosted_elsewhere(host).is_none())
+        .collect();
     checks.extend(
         members
             .iter()
@@ -7848,6 +7853,19 @@ mod tests {
                     .into(),
                 0
             )
+        );
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_is_not_looked_for_in_this_herdr() {
+        let m = machine(&ALL);
+        let herdr = herdr().with_live_agent(Some("live"), None, "w1:p1");
+        let mut away = member("away", "h", "w1:p2", None);
+        away.host = Some("no-such-machine.invalid".into());
+        m.ledger(&[member("live", "h", "w1:p1", None), away]);
+        assert_eq!(
+            run(&m, &herdr),
+            ("doctor: 22 ok, 0 warnings, 0 failures\n".into(), 0)
         );
     }
 
