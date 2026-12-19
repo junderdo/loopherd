@@ -2124,6 +2124,59 @@ fn a_re_run_of_the_same_head_and_base_is_not_a_re_gate() {
 }
 
 #[test]
+fn a_member_s_pr_is_the_first_link_in_its_done_so_a_review_of_a_pr_it_stacked_on_ends_no_wait() {
+    let state = tempfile::tempdir().unwrap();
+    write_ledger(
+        state.path(),
+        &[
+            Member::new("lead-h", "2026-11-01T08:00:00Z").lead(),
+            Member::new("lh-1", "2026-11-01T09:00:00Z").retired("2026-11-01T12:00:00Z"),
+        ],
+    );
+    append_entries(
+        state.path(),
+        "lh-1",
+        &[serde_json::json!({
+            "at": "2026-11-01T10:00:00Z", "kind": "done",
+            "text": "opened https://github.com/o/r/pull/7 (stacked on https://github.com/o/r/pull/6)",
+        })],
+    );
+    let review = |at: &str, id: &str, description: &str| {
+        serde_json::json!({
+            "at": at, "kind": "subagent-start", "id": id, "type": "reviewer",
+            "description": description,
+        })
+    };
+    append_entries(
+        state.path(),
+        "lead-h",
+        &[
+            review("2026-11-01T10:05:00Z", "a1", "Review PR 6"),
+            review("2026-11-01T10:12:00Z", "a2", "Review PR #7"),
+        ],
+    );
+    write_gate_runs(
+        state.path(),
+        "h",
+        &[gate_run(
+            Some("lh-0"),
+            "ccc",
+            "b1",
+            [
+                "2026-11-01T08:00:00Z",
+                "2026-11-01T08:00:00Z",
+                "2026-11-01T08:05:00Z",
+            ],
+        )],
+    );
+
+    let json = json(state.path(), &[]);
+
+    let row = &json["herds"][0]["retired"][0];
+    assert_eq!(row["lead_wait_secs"], 12 * 60, "{row}");
+}
+
+#[test]
 fn the_lead_starting_a_review_of_the_member_s_pr_ends_its_wait_and_merge_ends_the_last() {
     let state = tempfile::tempdir().unwrap();
     write_ledger(

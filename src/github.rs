@@ -23,10 +23,10 @@ pub struct Pr {
     pub url: String,
 }
 
-/// The last `http(s)://…/pull/<n>` link in `text`: in a `done` report an
-/// earlier link is more often a PR it built on than one it opened.
-pub fn last_pr_link(text: &str) -> Option<Pr> {
-    text.split_whitespace().rev().find_map(|word| {
+/// The first `http(s)://…/pull/<n>` link in `text`: a `done` report names
+/// the member's own PR before any it built on.
+pub fn first_pr_link(text: &str) -> Option<Pr> {
+    text.split_whitespace().find_map(|word| {
         let start = word.find("https://").or_else(|| word.find("http://"))?;
         let (before, after) = word[start..].split_once("/pull/")?;
         let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
