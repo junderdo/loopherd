@@ -15,6 +15,8 @@ says, and relay any failure to the human with the fix it names. `scripts/install
 last, so a failure there is the same report. A `release` warning means a newer
 loopherd is out: recommend the human run `loopherd update`, then `herdr plugin
 update loopherd`, and restart any open `loopherd view`; don't run them yourself.
+When `claude --version` is newer than D173's "Last passed on", run its
+upgrade check ([D173](../decisions/D173.md), end of Why).
 
 A small change the human asks for directly, with no card, goes to a subagent
 (D300): cut a worktree at `../worktrees/<branch-slug>` from the main checkout
@@ -265,6 +267,8 @@ feeds, and its reap (`retire --close grill-<n>`) closes the grill's pane,
 worktree and branch before the grill runs its close-out. The lead then leaves
 you a note, `grill-<n> merged: LH-<n> closed out`, which your watch prints as
 `lead-loopherd-core note …`; take that as the close-out and do nothing more.
+A drained lead's watch has stopped, so no note comes: close out as for an
+unled herd below.
 The grill moves its card to Review when it opens its PR, so the lead's
 heartbeat check of each Review card's PR finds the merge too when its watch
 missed it.
@@ -302,7 +306,7 @@ and a second tell would make the fresh lead hold gates and restart for
 nothing. A bare `start` doesn't count: a revive records one too and resumes
 the old prompt.
 
-For an unled herd, close out either way below; feed's `after_merge` and
+For an unled herd, or once the lead has drained (D243), close out either way below; feed's `after_merge` and
 the reap (once the card is in Done) then close the grill's pane, worktree and
 branch.
 
@@ -401,7 +405,7 @@ may run a command it planted; loopherd's git for a herd's members
 doesn't (D89). Check a hand-spawned entry's `repo` in the ledger before
 `retire --close` or `release` on it.
 
-**A drained lead hands off** (D188). Its attended grills' merges are yours to close out then (the `<grill> merged` row in `loopherd docs task-life`, D243). On `loopherd-core drained` the lead
+**A drained lead hands off** (D188). Its attended grills' merges are yours to close out then, by [After the merge](#after-the-merge) (D243). On `loopherd-core drained` the lead
 writes its handoff, reports `--kind handoff` and then `done`, and stops
 without restarting itself; leave it stopped while the herd is paused. On
 `all drained`, write your own handoff before telling the human, and give
@@ -417,7 +421,9 @@ gone, which prompts it to re-arm). If
 herdr restarted in between, the revive (startup or yours) doesn't prompt
 the lead, since its handoff is waiting: its line reads
 `lead-loopherd-core handed off, so not prompted: loopherd restart
-lead-loopherd-core once its herd resumes` (D235). If its Claude is gone,
+lead-loopherd-core once its herd resumes` (D235). A fault on its watch
+lock comes first in that line, and revive exits 1: clear the lock before
+the restart, as `loopherd docs revive` lists (D285). If its Claude is gone,
 run `loopherd revive --name lead-loopherd-core` first; either way the
 plain restart works after the resume. Only a lead a revive did prompt
 (its handoff wasn't waiting then, or an older loopherd revived it) makes

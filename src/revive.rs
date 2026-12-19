@@ -548,18 +548,24 @@ fn rearm_lead(
         return warnings;
     };
     let name = &record.name;
-    let waiting = waiting.map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from);
-    let handoff_waiting = |warnings: &mut Vec<String>| {
-        *waiting.get_or_init(|| {
-            restart::handoff_waiting(&*req.mailboxes, &*req.handoffs, name).unwrap_or_else(
-                |error| {
-                    warnings.push(format!(
-                        "can't tell whether its handoff is waiting: {error:#}"
-                    ));
-                    false
-                },
-            )
+    let waiting = waiting.map_or_else(std::cell::OnceCell::new, |w| {
+        std::cell::OnceCell::from(Ok(w))
+    });
+    let read_waiting = || {
+        waiting.get_or_init(|| {
+            restart::handoff_waiting(&*req.mailboxes, &*req.handoffs, name)
+                .map_err(|error| format!("{error:#}"))
         })
+    };
+    // Warned of only where the answer decides the line, so not beside a running watch.
+    let handoff_waiting = |warnings: &mut Vec<String>| match read_waiting() {
+        Ok(waits) => *waits,
+        Err(error) => {
+            warnings.push(format!(
+                "can't tell whether its handoff is waiting: {error}"
+            ));
+            false
+        }
     };
     let handed_off_waiting = |fault: Option<Rearm>| Rearm::HandoffWaiting {
         lead: record.is_lead(),
@@ -579,12 +585,13 @@ fn rearm_lead(
     };
     // Nothing is typed to a lead whose handoff waits, so its pane needn't have started.
     if let (true, Some(pane)) = (alive, pane)
-        && !handoff_waiting(&mut warnings)
+        && read_waiting() != &Ok(true)
     {
         // A dry run only looks: it doesn't wait.
         let looked = std::cell::OnceCell::from(Instant::now());
         let by = if req.dry_run { &looked } else { unstarted_by };
         if let Err(error) = started_pane(herdr, req, pane, by) {
+            handoff_waiting(&mut warnings);
             *rearm = match req.dry_run {
                 true => Rearm::Unchecked(error),
                 false => Rearm::Failed(error),
@@ -2071,6 +2078,36 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_herds_worker_with_its_sandbox_off_is_not_revived_kept_or_not() {
+        for kept in [false, true] {
+            let cwd = tempfile::tempdir().unwrap();
+            let herdr = herdr();
+            let req = request();
+            let worker =
+                "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"";
+            let record = match kept {
+                true => kept_worker(&req, worker, cwd.path()),
+                false => unkept_worker(&req, worker, cwd.path()),
+            };
+            let mut ledger = ledger([record]);
+
+            let (out, code) = run(&herdr, &mut ledger, &req);
+
+            assert_eq!(code, 1, "{kept}: {out}");
+            assert!(
+                out.starts_with(
+                    "failed w1: sandbox: w1 can't start with merge_guard = \"credentials\": its \
+                     workers must run sandboxed, or it could have one merge or force-push as \
+                     you, and [worker] sandbox is \"off\", not \"require\"; run loopherd herd \
+                     set h worker.sandbox '\"require\"'"
+                ),
+                "{kept}: {out}"
+            );
+            assert!(herdr.started().is_empty(), "{kept}");
+        }
+    }
+
+    #[test]
     fn an_unkept_workers_recorded_launch_flags_are_dropped_and_written_afresh() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr();
@@ -3535,6 +3572,21 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_done_before_its_re_arm_doesnt_take_its_done_for_a_prompt_left_in_its_box() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        herdr.set_status("lead-h", AgentStatus::Done);
+        herdr.swallow_enters(1);
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p4 (prompted to re-arm its watch)", 0)
+        );
+        assert_eq!(herdr.submits(), vec!["lead-h".to_string()]);
+    }
+
+    #[test]
     fn a_re_arm_prompt_that_opens_a_dialog_gets_no_enter() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
@@ -4338,6 +4390,249 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_lead_whose_watch_lock_cant_be_read_fails_and_is_named_for_a_restart() {
+        let state = tempfile::tempdir().unwrap();
+        let not_a_dir = state.path().join("locks");
+        fs::write(&not_a_dir, "").unwrap();
+        let herdr = lead_herdr(Some(20));
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
+            watch_locks: WatchLocks::in_dir(&not_a_dir),
+            ..request()
+        };
+        hand_off(&req, "lead-h", None);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = revive(&herdr, &FakeProcs::pane(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                format!(
+                    "alive lead-h w1:p1 (re-arm failed: open {}: Not a directory (os error 20); \
+                     run loopherd revive --name lead-h; lead-h handed off, \
+                     so not prompted: loopherd restart lead-h once its herd resumes)",
+                    not_a_dir.join("watch-lead-h.lock").display()
+                )
+                .as_str(),
+                1
+            )
+        );
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_lead_whose_lock_a_non_watch_takes_from_its_ended_stale_watch_fails() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let mut procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        procs.add(5000, "/usr/bin/vim", 1, 500);
+        procs.set_cmdline(5000, &["vim"]);
+        let req = ReviveRequest {
+            terminate: terminate_and_rewatch,
+            ..request()
+        };
+        let (out, code) = revive_waiting_lead(&herdr, &procs, state.path(), req);
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; not prompted to re-arm: \
+                 its watch lock names pid 5000, which isn't a loopherd watch, so revive left it alone; \
+                 lead-h handed off, so not prompted: loopherd restart lead-h once its herd resumes)",
+                1
+            )
+        );
+        assert_eq!(terminated(), [4242]);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_lead_whose_lock_revive_cant_judge_after_ending_its_stale_watch_fails() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let mut herdr = lead_herdr(Some(20));
+        // A waiting lead's pane isn't waited on: once to judge the stale watch, then the new holder.
+        herdr.fail_shell_pid_of = Some(("w1:p1".into(), 1));
+        let mut procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        procs.add(5000, "/usr/bin/vim", 1, 500);
+        procs.set_cmdline(5000, &["vim"]);
+        let req = ReviveRequest {
+            terminate: terminate_and_rewatch,
+            ..request()
+        };
+        let (out, code) = revive_waiting_lead(&herdr, &procs, state.path(), req);
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; re-arm failed: \
+                 can't judge who took its watch lock: can't read pane w1:p1's shell: \
+                 herdr pane process-info failed; run loopherd revive --name lead-h; \
+                 lead-h handed off, so not prompted: loopherd restart lead-h once its herd resumes)",
+                1
+            )
+        );
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_lead_whose_pane_herdr_hasnt_started_judges_its_locks_new_holder_as_in_a_new_tab() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        herdr.resume_pending("w1:p1", None, 0);
+        let mut procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        procs.add(5000, "/home/u/.local/bin/loopherd", 20, 500);
+        procs.set_cmdline(5000, &["loopherd", "watch", "h"]);
+        let req = ReviveRequest {
+            terminate: terminate_and_rewatch,
+            ..request()
+        };
+        let (out, code) = revive_waiting_lead(&herdr, &procs, state.path(), req);
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; re-arm failed: \
+                 its watch lock passed to stale watch pid 5000; run loopherd revive --name lead-h; \
+                 lead-h handed off, so not prompted: loopherd restart lead-h once its herd resumes)",
+                1
+            )
+        );
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_lead_whose_pane_closes_after_herdr_started_it_has_its_watch_judged_as_in_a_new_tab() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let mut herdr = lead_herdr(Some(20));
+        herdr.close_after_shell_pid_reads = Some(("w1:p1".into(), 1));
+        let procs = lead_pane_with(4242, 20, &["loopherd", "watch"]);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
+            watch_locks: WatchLocks::in_dir(state.path()),
+            terminate: terminate_watch,
+            ..request()
+        };
+        let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; re-arm failed: \
+                 agent lead-h not found; run loopherd revive --name lead-h)",
+                1
+            )
+        );
+        assert_eq!(terminated(), [4242]);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_lead_whose_watch_runs_is_not_warned_of_a_mailbox_that_cant_say_whether_its_handoff_waits()
+    {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let procs = lead_pane_with(4242, 20, &["loopherd", "watch"]);
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
+            watch_locks: WatchLocks::in_dir(state.path()),
+            ..request()
+        };
+        hand_off(&req, "lead-h", None);
+        fs::create_dir(state.path().join("lead-h.jsonl")).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p1 (watch running)", 0)
+        );
+    }
+
+    #[test]
+    fn a_lead_without_a_watch_is_warned_of_a_mailbox_that_cant_say_whether_its_handoff_waits() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = lead_herdr(Some(20));
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
+            watch_locks: WatchLocks::in_dir(state.path()),
+            ..request()
+        };
+        hand_off(&req, "lead-h", None);
+        let flat = state.path().join("lead-h.jsonl");
+        fs::create_dir(&flat).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = revive(&herdr, &FakeProcs::pane(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                format!(
+                    "warning lead-h: can't tell whether its handoff is waiting: \
+                     could not read {}: isn't a plain file\n\
+                     alive lead-h w1:p1 (prompted to re-arm its watch)",
+                    flat.display()
+                )
+                .as_str(),
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn a_lead_whose_pane_herdr_hasnt_started_is_warned_of_a_mailbox_that_cant_say_whether_its_handoff_waits()
+     {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = lead_herdr(Some(20));
+        herdr.resume_pending("w1:p1", None, 0);
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
+            watch_locks: WatchLocks::in_dir(state.path()),
+            settle_timeout: Duration::from_millis(50),
+            ..request()
+        };
+        hand_off(&req, "lead-h", None);
+        let flat = state.path().join("lead-h.jsonl");
+        fs::create_dir(&flat).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = revive(&herdr, &FakeProcs::pane(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                format!(
+                    "warning lead-h: can't tell whether its handoff is waiting: \
+                     could not read {}: isn't a plain file\n\
+                     alive lead-h w1:p1 (re-arm failed: herdr hasn't started pane w1:p1 \
+                     to resume its Claude after 50ms; it does once a client attaches; \
+                     run loopherd revive --name lead-h)",
+                    flat.display()
+                )
+                .as_str(),
+                1
+            )
+        );
+    }
+
+    #[test]
     fn a_lock_held_only_by_a_read_only_probe_is_not_a_watch_to_end() {
         let state = tempfile::tempdir().unwrap();
         let lock = crate::watch::lead_lock_path(state.path(), "lead-h");
@@ -4934,25 +5229,15 @@ mod tests {
 
     #[test]
     fn a_credentials_lead_whose_workers_sandbox_isnt_required_is_not_revived_under_either_mode() {
-        for worker in ["off", "prefer"] {
+        for (table, worker) in [
+            ("[worker]\nsandbox = \"off\"\n", "off"),
+            ("[worker]\nsandbox = \"prefer\"\n", "prefer"),
+            ("", "off"),
+        ] {
             for mode in ["require", "prefer"] {
-                let cwd = tempfile::tempdir().unwrap();
-                let herdr = herdr();
-                let mut ledger = ledger([lead("lead-h", cwd.path())]);
-                let req = request();
-                std::fs::write(
-                    req.paths.herds_dir().join("h.toml"),
-                    format!(
-                        "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n\
-                         sandbox = \"{mode}\"\n[worker]\nsandbox = \"{worker}\"\n",
-                        own_repo()
-                    ),
-                )
-                .unwrap();
+                let (herdr, out, code) = revive_credentials_lead(mode, table);
 
-                let (out, code) = run(&herdr, &mut ledger, &req);
-
-                assert_eq!(code, 1, "{worker} {mode}: {out}");
+                assert_eq!(code, 1, "{table:?} {mode}: {out}");
                 assert!(
                     out.starts_with(&format!(
                         "failed lead-h: sandbox: lead-h can't start with merge_guard = \
@@ -4960,11 +5245,40 @@ mod tests {
                          merge or force-push as you, and [worker] sandbox is \"{worker}\", not \
                          \"require\"; run loopherd herd set h worker.sandbox '\"require\"'"
                     )),
-                    "{worker} {mode}: {out}"
+                    "{table:?} {mode}: {out}"
                 );
-                assert!(herdr.started().is_empty(), "{worker} {mode}");
+                assert!(herdr.started().is_empty(), "{table:?} {mode}");
             }
         }
+    }
+
+    #[test]
+    fn a_credentials_lead_whose_workers_sandbox_is_required_is_not_refused_for_its_workers() {
+        for mode in ["require", "prefer"] {
+            let (_, out, _) = revive_credentials_lead(mode, "[worker]\nsandbox = \"require\"\n");
+
+            assert!(!out.contains("[worker] sandbox is"), "{mode}: {out}");
+        }
+    }
+
+    /// Revives a credentials lead under lead sandbox `mode`, its herd's
+    /// `[worker]` written as `worker`.
+    fn revive_credentials_lead(mode: &str, worker: &str) -> (FakeHerdr, String, i32) {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = request();
+        std::fs::write(
+            req.paths.herds_dir().join("h.toml"),
+            format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n\
+                 sandbox = \"{mode}\"\n{worker}",
+                own_repo()
+            ),
+        )
+        .unwrap();
+        let (out, code) = run(&herdr, &mut ledger, &req);
+        (herdr, out, code)
     }
 
     #[test]

@@ -620,7 +620,7 @@ pub(crate) fn answers(event: &Event, seq: u64, host: &Answerer) -> bool {
 
 /// The request `event` answers, if it is a `request.done` from `host`: one
 /// another device wrote answers nothing.
-fn answered(event: &Event, host: &Answerer) -> Option<u64> {
+pub(super) fn answered(event: &Event, host: &Answerer) -> Option<u64> {
     let body = &event.body;
     let device = &body["actor"]["device"];
     let by_host = match host {
@@ -677,7 +677,7 @@ pub fn publisher_of(log: &dyn HerdLog, herd: &str) -> Result<Writer, LogError> {
 const UNSURE_RETRIES: u32 = 2;
 const RATE_LIMITED_RETRIES: u32 = 4;
 /// A missing `retry_after_ms` still waits the least; one over the most fails the command rather than hang it or resend early.
-const RATE_LIMITED_MIN_WAIT: Duration = Duration::from_millis(100);
+pub(super) const RATE_LIMITED_MIN_WAIT: Duration = Duration::from_millis(100);
 const RATE_LIMITED_MAX_WAIT: Duration = Duration::from_secs(30);
 
 /// Sends the write again under `write_id` while it may not have landed, and
@@ -1650,7 +1650,8 @@ mod tests {
         };
         let done = std::thread::scope(|scope| {
             scope.spawn(|| {
-                while host.log.read_after("alpha", 0).unwrap().is_empty() {
+                let sent = || host.log.read_after("alpha", 0).is_ok_and(|e| !e.is_empty());
+                while !sent() {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 answer("authority:done-1", Value::Null, "the desk's");

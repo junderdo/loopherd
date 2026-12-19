@@ -467,13 +467,24 @@ pub mod conformance {
                 .collect();
             racers.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        let panics: Vec<_> = outcomes
-            .iter()
-            .flatten()
-            .filter_map(|o| o.as_ref().err())
+        let panics: Vec<_> = (1..=rounds)
+            .flat_map(|round| {
+                let of_round = outcomes.iter().map(move |o| &o[round - 1]);
+                of_round.filter_map(move |o| Some((round, o.as_ref().err()?)))
+            })
             .collect();
-        if let Some(first) = panics.first() {
-            panic!("{} tries panicked, first: {first}", panics.len());
+        if let Some(&(earliest, _)) = panics.first() {
+            // A try that panics holding a lock poisons it, so its round's later
+            // tries panic too; naming every distinct text keeps the root among them.
+            let mut texts: Vec<_> = panics.iter().filter(|(r, _)| *r == earliest).collect();
+            texts.sort_by_key(|(_, text)| *text);
+            texts.dedup_by_key(|(_, text)| *text);
+            let texts: Vec<_> = texts.iter().map(|(_, text)| text.as_str()).collect();
+            panic!(
+                "{} tries panicked, earliest in w{earliest}: {}",
+                panics.len(),
+                texts.join(" | ")
+            );
         }
         for round in 1..=rounds {
             let seq = round as u64;
@@ -828,42 +839,44 @@ mod tests {
 
     super::herd_log_conformance!(|fold| Box::new(InProcessLog::new(fold)) as Box<dyn HerdLog>);
 
-    /// Panics on the first append of `alpha`'s `w5`, then behaves.
-    struct PanicsOnce {
-        inner: InProcessLog,
+    /// Panics on the first append of `alpha`'s `w5` while holding its lock, so
+    /// every later append panics on the poisoned lock.
+    struct PoisonsOnW5 {
+        inner: std::sync::Mutex<InProcessLog>,
         fired: AtomicBool,
     }
 
-    impl HerdLog for PanicsOnce {
+    impl HerdLog for PoisonsOnW5 {
         fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            let inner = self.inner.lock().unwrap();
             if (herd, write_id) == ("alpha", "w5") && !self.fired.swap(true, Ordering::SeqCst) {
                 panic!("append of w5 blew up");
             }
-            self.inner.append(herd, write_id, body)
+            inner.append(herd, write_id, body)
         }
 
         fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
-            self.inner.read_after(herd, cursor)
+            self.inner.lock().unwrap().read_after(herd, cursor)
         }
 
         fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
-            self.inner.snapshot(herd)
+            self.inner.lock().unwrap().snapshot(herd)
         }
 
         fn herds(&self) -> Result<Vec<String>, LogError> {
-            self.inner.herds()
+            self.inner.lock().unwrap().herds()
         }
 
         fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
-            self.inner.compact(herd, through)
+            self.inner.lock().unwrap().compact(herd, through)
         }
     }
 
     #[test]
-    fn the_race_check_fails_naming_a_panicking_try_instead_of_hanging() {
+    fn the_race_check_fails_naming_the_earliest_rounds_panic_instead_of_hanging() {
         let make = |fold: Fold| {
-            Box::new(PanicsOnce {
-                inner: InProcessLog::new(fold),
+            Box::new(PoisonsOnW5 {
+                inner: std::sync::Mutex::new(InProcessLog::new(fold)),
                 fired: AtomicBool::new(false),
             }) as Box<dyn HerdLog>
         };
@@ -879,6 +892,7 @@ mod tests {
         let message = failure
             .downcast_ref::<String>()
             .expect("a formatted message");
+        assert!(message.contains("earliest in w5:"), "{message}");
         assert!(message.contains("append of w5 blew up"), "{message}");
     }
 }

@@ -1335,6 +1335,23 @@ mod shell_tests {
         assert_eq!(check("test -e missing"), Ok(false));
         assert_eq!(check("echo broke >&2; exit 2"), Err("exit 2: broke".into()));
     }
+
+    #[test]
+    fn a_check_hands_git_an_origin_ref_path_unconverted() {
+        let repo = tempfile::tempdir().unwrap();
+        crate::worktree::testing::repo_with_origin_main_file(
+            repo.path(),
+            ".scratch/f/a.md",
+            "done\n",
+        );
+
+        let check = r#"test "$(git show origin/main:.scratch/f/a.md)" = done"#;
+
+        assert_eq!(
+            run_check(check, repo.path(), Duration::from_secs(20)),
+            Ok(true)
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2587,6 +2604,47 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_herds_worker_with_its_sandbox_off_is_not_fed_nor_said_to_be() {
+        for dry_run in [false, true] {
+            let setup = worker_setup(
+                "printf '1\\n'",
+                "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"",
+            );
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+
+            let fed = feed(
+                &herdr,
+                &mut ledger,
+                &setup.paths(),
+                &setup.request(dry_run, None),
+                Some("w1"),
+            )
+            .unwrap();
+
+            let verb = if dry_run {
+                "would not start"
+            } else {
+                "not started"
+            };
+            assert_eq!(
+                fed.lines[0],
+                format!(
+                    "{verb}: 1: zpr-1 can't start with merge_guard = \"credentials\": its \
+                     workers must run sandboxed, or it could have one merge or force-push as \
+                     you, and [worker] sandbox is \"off\", not \"require\"; run loopherd herd \
+                     set prs worker.sandbox '\"require\"', or loopherd herd set prs \
+                     lead.merge_guard '\"hook\"'"
+                ),
+                "{dry_run}"
+            );
+            assert_eq!(fed.code, 1, "{dry_run}");
+            assert!(ledger.0.is_empty(), "{dry_run}");
+            assert!(herdr.tabs().is_empty(), "{dry_run}");
+        }
+    }
+
+    #[test]
     fn a_dry_run_says_a_required_worker_its_sandbox_refuses_would_not_start() {
         let setup = worker_setup("printf '1\\n'", "sandbox = \"require\"");
         let herdr = herdr();
@@ -2993,16 +3051,10 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_preferred_worker_whose_worktree_is_in_claudes_temp_dir_has_the_warning_in_its_mailbox() {
-        // SAFETY: getuid can't fail and touches no memory.
-        let uid_dir = format!("claude-{}", unsafe { libc::getuid() });
-        // A sandboxed command's temp dir is already Claude Code's, and counts as the root itself.
-        let claude_tmp = match std::env::temp_dir() {
-            base if base.ends_with(&uid_dir) => base,
-            base => base.join(&uid_dir),
-        };
+        let base = tempfile::tempdir().unwrap();
+        let claude_tmp = base.path().join(crate::test_fakes::claude_uid_dir());
         fs::create_dir_all(&claude_tmp).unwrap();
-        let root = tempfile::tempdir_in(&claude_tmp).unwrap();
-        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let repo = crate::worktree::testing::repo_with_origin(&claude_tmp);
         let setup = Setup::new("printf '1\\n'", 5);
         let file = setup.config.path().join("herds/prs.toml");
         let herd = fs::read_to_string(&file).unwrap().replace(
@@ -3016,7 +3068,7 @@ mod tests {
         fs::write(file, herd).unwrap();
         let home = tempfile::tempdir().unwrap();
         let paths = Paths {
-            env: |name| (name == "CLAUDE_CODE_TMPDIR").then(|| std::env::temp_dir().into()),
+            env: crate::test_fakes::claude_tmpdir_env(base.path()),
             home: home.path().to_path_buf(),
             ..setup.paths()
         };

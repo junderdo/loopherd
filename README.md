@@ -58,8 +58,8 @@ for yourself. The herds run themselves in between.
 - `status` and the view show a worker that reported `done` and has stopped
   as `in review`, not herdr's `done`. The view's `PR` column shows each
   member's PR. A lead's reviewer row names the member whose PR its
-  description names (as `PR <n>`), when only that member holds it, and
-  that member's status adds `· reviewer running`.
+  description names (as `PR <n>`), when only that member of its herd holds
+  it, and that member's status adds `· reviewer running`.
 - A member blocked on a permission prompt says why (`permission: <tool>
   <target>`) in `watch`, its notification and the view, through the new
   `PermissionRequest` hook that `install-hook` adds.
@@ -166,7 +166,8 @@ checks the herd file. Run `loopherd lead` yourself, or ask the shepherd to.
 
 **When you're unsure how to do something, ask your shepherd.** The shepherd
 is the Claude session you work in beside the herd. `s` in `loopherd view`
-focuses it, or starts one beside the view when there's none; with the herdr
+focuses the selected herd's shepherd, or starts it beside the view when it
+isn't live; with the herdr
 plugin's key bindings, `prefix+shift+m` opens the view beside it. It reads
 loopherd's guide (`loopherd --skill`), so ask it things like "how do I pause
 a herd?" or "why didn't feed spawn anything?", and it can run the commands

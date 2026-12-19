@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::authority::Herds;
-use crate::config::{AuthoritySetting, ConfigFile};
+use crate::config::ConfigFile;
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Attended, Ledger};
 use crate::requester::Requester;
@@ -336,6 +336,9 @@ pub struct Paths {
     /// Every `credential.helper` the human's git config, read from `home`, sets, one per line;
     /// [`crate::credentials::git_credential_helpers`] under [`Paths::of`]; tests supply their own.
     pub credential_helpers: fn(&Path) -> String,
+    /// The token this host's gh holds for a login, `None` when it holds none;
+    /// [`crate::github::token_for`] under [`Paths::of`]; tests supply their own.
+    pub gh_token: fn(&str) -> Option<String>,
     /// loopherd's config dir, holding `config.toml` beside the definitions.
     pub config: PathBuf,
     /// The authority's herd definitions.
@@ -422,6 +425,7 @@ impl Paths {
         Ok(Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
+            gh_token: crate::github::token_for,
             config: config.to_path_buf(),
             definitions_dir: definitions_dir.to_path_buf(),
             definitions: authority.shared_herds(),
@@ -457,6 +461,8 @@ impl Paths {
         Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
+            // Every login is logged in, so only a test that asks sees one missing.
+            gh_token: |_| Some("token".into()),
             config: config.to_path_buf(),
             definitions_dir: definitions.folder().to_path_buf(),
             definitions,
@@ -931,20 +937,37 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
     });
     // A broken config.toml doesn't stop an add; it leaves the herd's own repo and account.
     let local = crate::config::read(&config_file(paths)).unwrap_or_default();
-    let joined = matches!(local.authority, Some(AuthoritySetting::Joined(_)));
+    let joined = local.joined();
     let repo = local_repo(paths, &local, &req.herd, &herd.repo);
+    let host = || {
+        crate::serve::host_label(Some(paths.config_dir())).unwrap_or_else(|| "this machine".into())
+    };
     if joined && !repo.is_dir() {
-        let host = crate::serve::host_label(Some(paths.config_dir()))
-            .unwrap_or_else(|| "this machine".into());
         bail!(
             "{herd_name}'s repo {} isn't on {host}; clone it there or set [repos] {herd_name} in config.toml",
             repo.display(),
             herd_name = req.herd,
+            host = host(),
         );
     }
     let host_account = local.gh_accounts.get(&req.herd).filter(|_| joined);
     let gh_account = gh_account(paths, &req.herd, &checked.prompt, host_account)
         .with_context(|| format!("template {} {}", req.template, checked.prompt.source))?;
+    if let Some((_, account)) = &gh_account
+        && joined
+        && (paths.gh_token)(account).is_none()
+    {
+        bail!("{}", gh_account::not_logged_in(account, &host(), &req.herd));
+    }
+    if let Some(account) = gh_account::on_this_host(paths, &local, &req.herd)
+        && let Some(other) = gh_account::other_login(&checked.prompt.text, &account)
+    {
+        bail!(
+            "template {}'s prompt names {other}; write {{gh_account}} so it pushes as {account} on {}",
+            req.template,
+            host(),
+        );
+    }
     let requester = (req.requester.clone()).unwrap_or_else(|| Requester::host(paths.config_dir()));
     let requested_by = (REQUESTED_BY.to_string(), requester.placeholder());
     let shepherd = (
@@ -1511,9 +1534,7 @@ pub fn herds(
                     parsed.shepherd.as_deref(),
                 )));
                 lines.extend(usages);
-                if let Some(account) = crate::init::recorded_account(paths, &herd) {
-                    lines.push(format!("  gh account: {account}"));
-                }
+                lines.extend(gh_account_line(paths, &herd));
                 let installs = parsed.lead.as_ref().is_some_and(|lead| {
                     lead.switches()
                         .over(defaults.as_ref().unwrap_or(&SwitchValues::default()))
@@ -1815,6 +1836,16 @@ pub fn credentials_with_workers_unrequired(herd: &str, sandbox: WorkerSandbox) -
     )
 }
 
+/// The `herd set` commands that switch herd `herd`'s lead to `merge_guard =
+/// "credentials"`, requiring its workers' sandbox first where it doesn't yet.
+pub fn set_credentials_guard(paths: &Paths, herd: &str) -> String {
+    let set_guard = format!("loopherd herd set {herd} lead.merge_guard '\"credentials\"'");
+    match worker(paths, herd).map(|w| w.sandbox) {
+        Ok(WorkerSandbox::Require) => set_guard,
+        _ => format!("loopherd herd set {herd} worker.sandbox '\"require\"', then {set_guard}"),
+    }
+}
+
 fn workers_unrequired(sandbox: WorkerSandbox) -> String {
     format!(
         "its workers must run sandboxed, or it could have one merge or force-push as you, and \
@@ -2069,6 +2100,15 @@ fn gh_account(
         );
     };
     Ok(Some((GH_ACCOUNT.to_string(), account)))
+}
+
+/// `herds`' line for the gh account `herd`'s prompts act as on this machine,
+/// marked as this host's on a joined one, whose own account it may be.
+pub fn gh_account_line(paths: &Paths, herd: &str) -> Option<String> {
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let account = gh_account::on_this_host(paths, &local, herd)?;
+    let here = if local.joined() { " (this host)" } else { "" };
+    Some(format!("  gh account: {account}{here}"))
 }
 
 /// Fails as `feed` does when `herd` has no herd file.
@@ -2637,6 +2677,48 @@ args = ["--model", "opus"]
         );
         assert!(herdr.started().is_empty());
         assert!(ledger.0.is_empty());
+    }
+
+    #[test]
+    fn add_refuses_a_credentials_herds_worker_with_its_sandbox_off_before_its_worktree() {
+        for worker in ["sandbox = \"off\"", ""] {
+            let (config, root) = worker_config(&format!(
+                "{worker}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\""
+            ));
+            let repo = root.path().join("proj/proj");
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+            let paths = config.paths();
+
+            let err = add(
+                &herdr,
+                &mut ledger,
+                &paths.locks(),
+                &crate::report::FileMailboxes::in_state(paths.state_dir()),
+                &paths,
+                &request("prs", "pr", &["1050"]),
+                Some("w1"),
+            )
+            .unwrap_err();
+
+            assert!(
+                err.downcast_ref::<crate::worker_sandbox::NotStarted>()
+                    .is_some(),
+                "{err:#}"
+            );
+            assert_eq!(
+                format!("{err:#}"),
+                "zpr-1050 can't start with merge_guard = \"credentials\": its workers must run \
+                 sandboxed, or it could have one merge or force-push as you, and [worker] \
+                 sandbox is \"off\", not \"require\"; run loopherd herd set prs worker.sandbox \
+                 '\"require\"', or loopherd herd set prs lead.merge_guard '\"hook\"'",
+                "{worker}"
+            );
+            let worktree = crate::worktree::planned_worktree(&repo, "feature/existing").unwrap();
+            assert!(!worktree.exists(), "{worker}");
+            assert!(herdr.started().is_empty(), "{worker}");
+            assert!(ledger.0.is_empty(), "{worker}");
+        }
     }
 
     /// `worker_config`'s herd with a home whose Claude settings allow Write.
@@ -3632,6 +3714,153 @@ args = ["--model", "opus"]
         let (herdr, _, _) = add_ok(&config, &request("h", "grill", &["lh-1"]));
 
         assert_eq!(herdr.prompts()[0].1, "grill lh-1, push as lapuser");
+    }
+
+    /// `add` of `req` with `paths`, which a test gives its own gh.
+    fn add_with(paths: &Paths, req: &AddRequest) -> Result<Added> {
+        add(
+            &herdr(),
+            &mut MemLedger::default(),
+            &paths.locks(),
+            &crate::report::FileMailboxes::in_state(paths.state_dir()),
+            paths,
+            req,
+            Some("w1"),
+        )
+    }
+
+    /// A laptop joined with `h`'s repo cloned at `repo`, and `rest` after `[repos]`.
+    fn joined_with_repo(config: &Config, repo: &Path, rest: &str) {
+        let repos = format!("[repos]\nh = {:?}\n", repo.display().to_string());
+        joined_laptop(config, &format!("{repos}{rest}"));
+    }
+
+    #[test]
+    fn a_joined_host_whose_gh_lacks_the_account_refuses_the_add() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "[gh_accounts]\nh = \"lapuser\"\n");
+        let paths = Paths {
+            gh_token: |_| None,
+            ..config.paths()
+        };
+
+        let err = add_with(&paths, &request("h", "grill", &["lh-1"])).unwrap_err();
+
+        assert!(
+            format!("{err:#}").ends_with(
+                "lapuser isn't logged in to gh on laptop; run gh auth login, \
+                 or set [gh_accounts] h in config.toml"
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_joined_host_asks_gh_for_the_herds_recorded_account_without_an_entry() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "");
+        let paths = Paths {
+            gh_token: |account| (account != "snuedev").then(|| "t".into()),
+            ..config.paths()
+        };
+
+        let err = add_with(&paths, &request("h", "grill", &["lh-1"])).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("snuedev isn't logged in to gh on laptop"),
+            "{err:#}"
+        );
+    }
+
+    /// `account_herd` with a `[template.push]` whose prompt is `prompt`.
+    fn pushing(prompt: &str) -> String {
+        format!(
+            "{}[template.push]\nparams = []\nprompt = {prompt:?}\n",
+            account_herd()
+        )
+    }
+
+    #[test]
+    fn a_prompt_running_gh_as_another_login_than_the_hosts_is_refused() {
+        let herd = pushing("GH_TOKEN=$(gh auth token --user snuedev) git push");
+        let config = Config::with(&[("h", &herd)]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "[gh_accounts]\nh = \"lapuser\"\n");
+
+        let err = add_err(&config, &request("h", "push", &[]));
+
+        assert!(
+            err.ends_with(
+                "template push's prompt names snuedev; write {gh_account} so it pushes as \
+                 lapuser on laptop"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_prompt_assigning_another_login_than_the_herds_is_refused() {
+        let config = Config::with(&[("h", &pushing("gh pr create --assignee carol"))]);
+
+        let err = add_err(&config, &request("h", "push", &[]));
+
+        assert!(err.contains("template push's prompt names carol"), "{err}");
+    }
+
+    #[test]
+    fn a_prompt_running_gh_as_the_account_in_another_case_is_refused() {
+        let config = Config::with(&[("h", &pushing("gh auth token --user SnueDev"))]);
+
+        let err = add_err(&config, &request("h", "push", &[]));
+
+        assert!(
+            err.contains("template push's prompt names SnueDev"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_prompt_naming_the_resolved_account_me_or_a_placeholder_is_added() {
+        let prompt = "GH_TOKEN=$(gh auth token --user snuedev) gh pr create --assignee @me, \
+                      --assignee SnueDev, --assignee {requested_by} and --assignee {gh_account}.";
+        let config = Config::with(&[("h", &pushing(prompt))]);
+
+        add_ok(&config, &request("h", "push", &[]));
+    }
+
+    #[test]
+    fn herds_on_a_joined_host_shows_the_account_its_members_act_as_here() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "[gh_accounts]\nh = \"lapuser\"\n");
+
+        let line = gh_account_line(&config.paths(), "h");
+
+        assert_eq!(line.as_deref(), Some("  gh account: lapuser (this host)"));
+    }
+
+    #[test]
+    fn herds_on_a_joined_host_without_an_entry_shows_the_herds_account_as_this_hosts() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "");
+
+        let line = gh_account_line(&config.paths(), "h");
+
+        assert_eq!(line.as_deref(), Some("  gh account: snuedev (this host)"));
+    }
+
+    #[test]
+    fn a_machine_not_joined_adds_without_asking_gh() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let paths = Paths {
+            gh_token: |_| None,
+            ..config.paths()
+        };
+
+        add_with(&paths, &request("h", "grill", &["lh-1"])).unwrap();
     }
 
     #[test]

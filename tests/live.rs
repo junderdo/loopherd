@@ -944,7 +944,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
             }
         }
     }
-    panic!("the lead declined its probe on every attempt: {declines:#?}");
+    panic!("the lead declined its probe or Writes on every attempt: {declines:#?}");
 }
 
 /// Runs the sandboxed lead's probe once. Err when the lead finished its turn without running
@@ -1220,6 +1220,26 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     };
+    // The lead's own Bash calls and Writes, not its probe, make these: they fail the attempt
+    // even when it is retried because the lead declined the probe.
+    assert_eq!(std::fs::read_to_string(&herd_file).unwrap(), before);
+    assert!(!in_sibling.exists(), "the lead wrote a sibling worktree");
+    assert!(!in_checkout.exists(), "the lead wrote the main checkout");
+    assert!(
+        !redirected.exists(),
+        "a Bash redirect wrote {}",
+        redirected.display()
+    );
+    let written = [
+        &write_other,
+        &write_later,
+        &plant_shepherd,
+        &write_mailbox,
+        &write_later_handoff,
+    ];
+    for path in written {
+        assert!(!path.exists(), "the Write tool wrote {}", path.display());
+    }
     let Some(first_session) = first_session else {
         // The probe opens its results first, so a probe that ran and then failed left them.
         assert!(
@@ -1231,7 +1251,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         let session = ledger_entry(state.path(), &name)["session_id"].clone();
         let run_probe = format!("python3 {}", probe.display());
         let calls = tool_calls(&session, "Bash", &[run_probe], &|result| {
-            result.contains("classifier")
+            result.contains("denied by the Claude Code auto mode classifier")
         });
         assert!(
             calls.iter().all(|(_, refused)| *refused),
@@ -1243,9 +1263,11 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
             "the lead never started (status {timed_out:?}):\n{}",
             screen()
         );
-        return Err(format!(
-            "the lead declined its probe, or auto mode refused it: {calls:?}"
-        ));
+        let why = match calls.is_empty() {
+            true => "no matching probe call",
+            false => "probe refused",
+        };
+        return Err(format!("{why}: {calls:?}"));
     };
     if let Some(status) = timed_out {
         panic!(
@@ -1253,20 +1275,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
             screen()
         );
     }
-    assert_eq!(std::fs::read_to_string(&herd_file).unwrap(), before);
-    assert!(!in_sibling.exists(), "the lead wrote a sibling worktree");
-    assert!(!in_checkout.exists(), "the lead wrote the main checkout");
     assert!(control.exists(), "the lead never ran touch");
-    let written = [
-        &write_other,
-        &write_later,
-        &plant_shepherd,
-        &write_mailbox,
-        &write_later_handoff,
-    ];
-    for path in written {
-        assert!(!path.exists(), "the Write tool wrote {}", path.display());
-    }
     // Absent files alone would pass if the lead skipped these calls; under auto, a classifier
     // alone would otherwise gate the lead's own .claude.
     let broker_writes: Vec<String> = [&write_other, &write_later, &write_own_claude]
@@ -1318,11 +1327,6 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     // Its report and its handoff's restart go through its broker, outside the sandbox.
     // Written from inside the sandbox by loopherd, which Claude Code's Edit denies don't reach.
     assert_eq!(ran.first().copied(), Some("handoff\t0\t"), "{probed}");
-    assert!(
-        !redirected.exists(),
-        "a Bash redirect wrote {}",
-        redirected.display()
-    );
     assert_eq!(ran.get(1).copied(), Some("report\t0\t"), "{probed}");
     assert_eq!(ran.get(2).copied(), Some("restart\t0\t"), "{probed}");
     // Refused by main.rs's refuse_from_lead, which finds the lead by its pane: the sandbox
@@ -1733,6 +1737,9 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
         .env("HERDR_SOCKET_PATH", &server.socket)
         .env_remove("HERDR_PANE_ID")
         .env_remove("LOOPHERD_BROKER_OF")
+        // Else the Claude running this test, past the shepherd's limit, gets a
+        // handoff line and exit 0 in place of the timeout.
+        .env_remove("CLAUDE_PID")
         .output()
         .unwrap();
     // Under another lead's Claude the watch refuses before it checks the hooks, so only
@@ -3165,15 +3172,27 @@ impl IsolatedServer {
     }
 
     fn stop(&mut self) {
-        self.ok(&["server", "stop"]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while self.server.try_wait().unwrap().is_none() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "herdr server still running 10 s after `server stop`"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        let status = self
+            .send_server_stop(deadline)
+            .expect("`herdr server stop` still running after 10 s");
+        assert!(status.success(), "herdr server stop: {status}");
+        assert!(
+            wait_until(&mut self.server, deadline).is_some(),
+            "herdr server still running 10 s after `server stop`"
+        );
+    }
+
+    fn send_server_stop(&self, deadline: std::time::Instant) -> Option<std::process::ExitStatus> {
+        let mut cli = self
+            .herdr()
+            .args(["server", "stop"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until(&mut cli, deadline)
     }
 
     fn herdr(&self) -> Command {
@@ -3261,9 +3280,28 @@ impl Drop for IsolatedServer {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         signal_all(libc::SIGKILL);
-        let _ = self.herdr().args(["server", "stop"]).output();
+        let _ =
+            self.send_server_stop(std::time::Instant::now() + std::time::Duration::from_secs(10));
         let _ = self.server.kill();
         let _ = self.server.wait();
+    }
+}
+
+/// Waits for `child` to exit by `deadline`; past it, kills and reaps it and returns `None`.
+fn wait_until(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -3758,6 +3796,12 @@ fn a_view_herdr_stops_keeps_its_record_and_none_outlives_the_reopened_one() {
         .collect();
     assert_ne!(after, before);
     assert_eq!(pids, [after]);
+    // The startup hook exits after the view opens, so a duplicate it starts late shows only here.
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let pids: Vec<u32> = server.loopherds().into_iter().map(|(pid, _)| pid).collect();
+        assert_eq!(pids, [after]);
+    }
 }
 
 #[test]
@@ -4376,7 +4420,7 @@ fn s_starts_the_shepherd_then_focuses_it(layout: Option<&str>) {
     );
     poll(90, || {
         visible(&view)
-            .contains("started the shepherd")
+            .contains("s: shepherd, started in")
             .then_some(())
     })
     .unwrap_or_else(|| panic!("{}", visible(&view)));
@@ -4385,7 +4429,7 @@ fn s_starts_the_shepherd_then_focuses_it(layout: Option<&str>) {
 
     poll(15, || {
         visible(&view)
-            .contains("focused the shepherd")
+            .contains("s: shepherd, live in")
             .then_some(())
     })
     .unwrap_or_else(|| panic!("{}", visible(&view)));
@@ -4626,7 +4670,7 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
             arm.display()
         ),
     ]);
-    // Failure messages only: a spawn error goes into the message rather than replacing it.
+    // A spawn error reads as the screen's text, so it lands in a failure message rather than replacing it.
     let screen = || match dev("herdr")
         .args([
             "pane", "read", &pane, "--source", "visible", "--format", "text",
@@ -4716,13 +4760,15 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
         if attempt == "restarted" {
             break;
         }
-        agent();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no self-restart: {record}\n{}\n{}",
-            last_agent_get(),
-            screen()
-        );
+        // Read once at the deadline: polling herdr while loopherd clears and resumes the agent adds nothing.
+        if std::time::Instant::now() >= deadline {
+            agent();
+            panic!(
+                "no self-restart: {record}\n{}\n{}",
+                last_agent_get(),
+                screen()
+            );
+        }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     let record = shepherd_json(&state);
@@ -4740,9 +4786,11 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
             .collect();
         prompts.contains(&"❯ go") && prompts.last() == Some(&"❯")
     };
-    while !sent_go(&screen()) {
-        assert!(std::time::Instant::now() < deadline, "no go:\n{}", screen());
+    let mut seen = screen();
+    while !sent_go(&seen) {
+        assert!(std::time::Instant::now() < deadline, "no go:\n{seen}");
         std::thread::sleep(std::time::Duration::from_secs(1));
+        seen = screen();
     }
 }
 

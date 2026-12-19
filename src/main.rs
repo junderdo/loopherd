@@ -1648,6 +1648,8 @@ fn run_joined_herds(url: &str) -> Result<i32> {
     if names.is_empty() {
         println!("no herds on {url}");
     }
+    // The synced copy `add` reads, so the account shown is the one it fills.
+    let here = joined::hosting_from_env(url, joined::Members::Own).and_then(|a| Paths::of(&a));
     for herd in names {
         let paused = match authority.paused().read(&herd).pause() {
             Some(pause) => format!("paused {}", pause.when()),
@@ -1655,6 +1657,13 @@ fn run_joined_herds(url: &str) -> Result<i32> {
         };
         let text = authority.herds().read(&herd)?;
         for line in herd::describe_served(&herd, &text, &paused) {
+            println!("{line}");
+        }
+        if let Some(line) = here
+            .as_ref()
+            .ok()
+            .and_then(|p| herd::gh_account_line(p, &herd))
+        {
             println!("{line}");
         }
     }
@@ -2285,6 +2294,11 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
         herds,
         local_mailboxes: report::local::dir(&state),
         config,
+        // A popup with no readable cwd still opens, its `s` taking the default.
+        cwd: match &view_pane {
+            Some(view) => view.cwd.clone(),
+            None => workspace_cwd().unwrap_or_default(),
+        },
         view_pane,
     };
     let forget = || {
@@ -3959,6 +3973,24 @@ fn run_doctor(
                 setup.authority.ledger(),
                 running,
             ));
+            let refused = host_loop::outbox::Outbox::in_state(&setup.paths.state).refused();
+            checks.extend(doctor::refused_writes_checks(refused));
+        }
+        // The herd files and members `add` reads here, not the local herds folder.
+        let hosting = joined::hosting_from_env(&joined.url, joined::Members::Own);
+        match hosting.and_then(|a| Ok((Paths::of(&a)?, a))) {
+            Ok((paths, hosting)) => checks.extend(doctor::joined_account_checks(
+                &paths,
+                hosting.ledger(),
+                herd.as_deref(),
+                &github::GhCli::default(),
+            )),
+            Err(e) => checks.push(doctor::Check {
+                name: "gh account".into(),
+                status: doctor::Status::Warning,
+                detail: format!("not checked: {e:#}"),
+                fix: Some(format!("loopherd authority join {}", joined.url)),
+            }),
         }
     }
     match json {
@@ -4387,11 +4419,7 @@ fn run_host() -> Result<i32> {
         );
     }
     let label = Writer::Device(pairing.device.clone());
-    let places = paths
-        .state
-        .join("authority")
-        .join("host")
-        .join(&serve::hex(&pairing.key)[..16]);
+    let places = host_places(&paths, &pairing.key);
     let stop = Arc::new(AtomicBool::new(false));
     stop_signal::catch(stop.clone())?;
     eprintln!(
@@ -4410,8 +4438,15 @@ fn run_host() -> Result<i32> {
     Ok(0)
 }
 
-/// Sends this joined machine's own members' writes to the authority it
-/// joined, keeping the herds' fold here, until stopped.
+/// Where a host keeps its place in each herd of the authority `key` tells apart.
+fn host_places(paths: &Paths, key: &[u8; 32]) -> PathBuf {
+    let prefix = &serve::hex(key)[..16];
+    paths.state.join("authority").join("host").join(prefix)
+}
+
+/// Runs the requests addressed to this joined machine and sends its own
+/// members' writes to the authority it joined, keeping the herds' fold
+/// here, until stopped.
 fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
     let config = paths.config_dir();
     if let Some(paired) = serve::paired_url(config).filter(|paired| paired != url) {
@@ -4465,6 +4500,7 @@ fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
             lfs: &crate::lfs_lock::GitLfs,
             people: People::Remote,
         },
+        places: Some(host_places(paths, &pairing.key)),
         watch: tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket())),
         poll: HOST_POLL,
     };

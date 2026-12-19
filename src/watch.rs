@@ -433,6 +433,15 @@ pub fn watch(
                 }
             }
         }
+        // Their lead's watch owns their events, but their flight can hold off `all drained`.
+        for member in led_members.iter().filter(|m| !m.gone) {
+            if agents_read {
+                seen_live.insert(member.name.clone());
+            }
+            if member.status != AgentStatus::Unknown {
+                last.insert(member.name.clone(), member.status);
+            }
+        }
         // An empty filter means every mailbox.
         if !names.is_empty() {
             // Stops first: a stop is appended after its report, so any stop
@@ -2579,9 +2588,17 @@ pub struct WatchLocks(PathBuf);
 impl WatchLocks {
     /// The locks under `reports` in the state dir, beside the mailboxes.
     pub fn in_state(state: &Path) -> WatchLocks {
-        WatchLocks::in_dir(&crate::report::local::dir(state))
+        WatchLocks(crate::report::local::dir(state))
     }
 
+    /// The locks beside `mailboxes`, wherever that store keeps its files.
+    pub fn beside(mailboxes: &crate::report::FileMailboxes) -> WatchLocks {
+        WatchLocks(mailboxes.dir().to_path_buf())
+    }
+
+    /// Test-only: production code passing a state dir here would probe a
+    /// lock no watch takes, so it goes through [`Self::in_state`] or [`Self::beside`].
+    #[cfg(test)]
     pub fn in_dir(dir: &Path) -> WatchLocks {
         WatchLocks(dir.to_path_buf())
     }
@@ -9592,6 +9609,16 @@ mod tests {
     }
 
     #[test]
+    fn watch_locks_beside_a_mailbox_store_sit_in_its_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = WatchLocks::beside(&FileMailboxes::at(dir.path()));
+        assert_eq!(locks.lead("lead-a"), dir.path().join("watch-lead-a.lock"));
+        assert!(!locks.running("lead-a").unwrap());
+        let _held = hold_lead_watch(dir.path(), "lead-a");
+        assert!(locks.running("lead-a").unwrap());
+    }
+
+    #[test]
     fn a_leads_watch_lock_held_on_either_round_keeps_the_shepherd_off_its_herd() {
         for lead_watching in [[true, false], [false, true]] {
             let world = Checked::drained_with_a_merged_grill();
@@ -10250,6 +10277,52 @@ mod tests {
         assert_eq!(world.shepherd(), None);
         world.herdr.set_status("groom-cards", AgentStatus::Idle);
         assert_eq!(world.shepherd().unwrap(), ["all drained"]);
+    }
+
+    #[test]
+    fn a_slot_false_members_done_and_stop_still_wake_the_watch_that_reads_it() {
+        let mut led = Checked::new();
+        led.herdr.set_status("lh-1", AgentStatus::Idle);
+        let mut unled = Checked::unled();
+        for world in [&mut led, &mut unled] {
+            world.open_groom();
+            let dir = world.reports();
+            put(&dir, "groom-cards", Body::Start { resumed: false });
+            send(&world.ledger, &dir, "groom-cards", Kind::Done, "groomed 3");
+            put(&dir, "groom-cards", stop(0, 0));
+        }
+        let want = [
+            "groom-cards done 2026-11-01 09:00 UTC groomed 3",
+            "groom-cards finished",
+        ];
+        assert_eq!(led.once("w9:p0").unwrap(), want);
+        assert_eq!(unled.shepherd().unwrap(), want);
+    }
+
+    #[test]
+    fn a_led_herds_slot_less_member_seen_working_gets_one_more_poll_for_its_stop_to_land() {
+        let world = Checked::paused_with_slotless("groom-cards", false, AgentStatus::Working);
+        let (woke, polls) = world.shepherd_until(None, |poll| {
+            if poll == 1 {
+                world.herdr.set_status("groom-cards", AgentStatus::Idle);
+            }
+        });
+        assert_eq!(woke.unwrap(), ["all drained"]);
+        assert_eq!(
+            polls, 2,
+            "drained on the first idle poll, with no grace poll"
+        );
+    }
+
+    #[test]
+    fn a_led_herds_slot_less_member_gone_after_the_watch_saw_it_live_holds_off_all_drained() {
+        let world = Checked::paused_with_slotless("groom-cards", false, AgentStatus::Working);
+        let (woke, _) = world.shepherd_until(Some(Duration::from_secs(10)), |poll| {
+            if poll == 1 {
+                world.herdr.remove_agent("groom-cards");
+            }
+        });
+        assert_eq!(woke, None);
     }
 
     #[test]

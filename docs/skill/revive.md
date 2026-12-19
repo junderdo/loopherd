@@ -47,18 +47,59 @@ With the plugin's startup
 revive on, this follows every herdr restart without anyone running
 `revive`, so check for a `handoff` before any restart that refuses.
 
+## A fault on a waiting lead's watch lock
+
+A waiting handoff doesn't excuse a fault on a lead's watch lock. Its
+line names the fault first, then the restart, and revive exits 1:
+
+    alive lead-h w1:p1 (re-arm failed: can't end stale watch pid 4242: …;
+    run loopherd revive --name lead-h; lead-h handed off, so not prompted:
+    loopherd restart lead-h once its herd resumes)
+
+The restart's resumed lead re-arms its watch, which bails on a lock
+still held, so clear the lock first:
+
+- `can't end stale watch pid <n>: Operation not permitted`: revive can't
+  signal that process, and a second revive fails the same way. Ask the
+  human to check, right before ending it, that `ps -o user=,args= -p <n>`
+  still shows a `loopherd watch`, end it as that user, then revive again.
+- `can't end stale watch pid <n>: refusing to signal: …`, from a revive
+  or a dry run's `re-arm would fail`: revive can't see the host's pids,
+  as inside a sandbox. Run `loopherd revive --name <lead>` outside it.
+- `not prompted to re-arm: its watch lock names pid <n>, which isn't a
+  loopherd watch`: revive never ends that holder. Show the human `ps -o
+  args= -p <n>`; once that process exits, or the human ends it after
+  checking `ps` again right before, revive again.
+- `its watch lock passed to stale watch pid <n>`, `its watch lock changed
+  hands while revive checked`, or `can't judge who took its watch lock`:
+  run `loopherd revive --name <lead>` again. It ends a stale watch and
+  still doesn't prompt the lead. A herdr that still can't read the pane
+  makes it print `left its watch alone: …` and `(watch running)`, which
+  clears nothing: fix herdr first.
+- `stale watch pid <n> still holds its lock 5s after SIGTERM`: run
+  `loopherd revive --name <lead>` once more, since a slow exit may finish.
+  If it fails the same way, ask the human to check, right before ending
+  it, that `ps -o user=,args= -p <n>` still shows a `loopherd watch`, end
+  it with `kill -KILL <n>`, then revive again.
+- `open …/watch-<lead>.lock: …` or `lock …/watch-<lead>.lock: …`: revive
+  can't open or lock the lock file. Fix that path (its permissions, or
+  what sits there), then revive again.
+
+Restart the lead once its line reads `<lead> handed off, so not
+prompted: …` with no fault before it (D285).
+
 ## A lead getting ready for a revive
 
-Keep your watch armed and keep working
-until the human quits your Claude: a quit Claude ends its watch and
-frees its lock, and `loopherd revive` has no check that a running shell
-fails. Stopping every background shell and Monitor you started, your
-watch among them, applies only before `restart --self`, whose stop must
-read finished; your After merge step still stops a merged PR's review shells. Any
-handoff you write,
-for any reason, is followed by `loopherd report --kind handoff`, never a
-plain `note`: the revive's start makes a plain `loopherd restart` refuse
-you anyway, so the report is what the shepherd or human checks in
-`loopherd reports --all <name>` before `loopherd restart <name> --force`,
-which the human runs only after you handed off on `<herd> drained`, and
-only when you show no work since the revive.
+Keep your watch armed and keep working until the human quits your
+Claude: a quit Claude ends its watch and frees its lock, and `loopherd
+revive` has no check that a running shell fails. Stopping every
+background shell and Monitor you started, your watch among them,
+applies only before `restart --self` or on `<herd> drained`, where your
+stop must read finished; your After merge step still stops a merged
+PR's review shells. Any handoff you write, for any reason, is followed
+by `loopherd report --kind handoff`, never a plain `note`: the revive's
+start makes a plain `loopherd restart` refuse you anyway, so the report
+is what the shepherd or human checks in `loopherd reports --all <name>`
+before `loopherd restart <name> --force`, which the human runs only
+after you handed off on `<herd> drained`, and only when you show no
+work since the revive.

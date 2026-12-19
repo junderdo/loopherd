@@ -503,10 +503,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("herdr.sock");
         let listener = listen(&socket);
+        let (accepted, saw_accept) = mpsc::channel();
         let (gave_up, given_up) = mpsc::channel::<()>();
         let (closed, saw_close) = mpsc::channel();
         std::thread::spawn(move || {
             let mut stream = listener.accept().unwrap();
+            let _ = accepted.send(());
             let _ = given_up.recv();
             // Never reads the request, so only a client that closes without
             // waiting for it to be read makes a write fail.
@@ -522,6 +524,12 @@ mod tests {
             .unwrap();
         assert!(e.to_string().contains("didn't answer"), "{e:#}");
         assert!(started.elapsed() < Duration::from_secs(3));
+        // A pipe the client closed before the server's accept ran is never
+        // accepted: interprocess drops it and waits for another client.
+        saw_accept.recv_timeout(Duration::from_secs(2)).expect(
+            "the server never accepted, so it reached accept only after the client gave up \
+             (a scheduling stall, not a revert of the pipe-drop fix) or accept failed",
+        );
         gave_up.send(()).unwrap();
         saw_close
             .recv_timeout(Duration::from_secs(2))
@@ -560,12 +568,16 @@ mod tests {
     #[test]
     fn a_signal_interrupting_the_wait_for_an_answer_doesnt_end_the_call() {
         use std::os::unix::thread::JoinHandleExt;
-        extern "C" fn ignore(_: libc::c_int) {}
+        use std::sync::atomic::AtomicUsize;
+        static HANDLED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn count(_: libc::c_int) {
+            HANDLED.fetch_add(1, Ordering::SeqCst);
+        }
         // SAFETY: a zeroed sigaction with only a handler set is valid, and
-        // SIGURG is otherwise ignored, so a no-op handler changes nothing else.
+        // SIGURG is otherwise ignored, so a handler that only counts changes nothing else.
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_sigaction = count as extern "C" fn(libc::c_int) as libc::sighandler_t;
             assert_eq!(
                 libc::sigaction(libc::SIGURG, &action, std::ptr::null_mut()),
                 0
@@ -574,11 +586,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("herdr.sock");
         let listener = listen(&socket);
+        let (handled, handled_while_waiting) = mpsc::channel();
         std::thread::spawn(move || {
             let stream = listener.accept().unwrap();
             let mut reader = BufReader::new(&stream);
             reader.read_line(&mut String::new()).unwrap();
+            let asked = HANDLED.load(Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(300));
+            let _ = handled.send(HANDLED.load(Ordering::SeqCst) - asked);
             writeln!(&stream, "{STARTED}").unwrap();
             while reader.read_line(&mut String::new()).unwrap_or(0) > 0 {}
         });
@@ -593,6 +608,8 @@ mod tests {
         }
         let answer = caller.join().unwrap().unwrap();
         assert_eq!(answer.trim(), STARTED);
+        let handled = handled_while_waiting.recv().unwrap();
+        assert!(handled > 0, "no signal landed while the read waited");
     }
 
     #[test]

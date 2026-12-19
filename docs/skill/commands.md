@@ -287,7 +287,9 @@ refuses.
   lead if its Claude is gone
   but doesn't prompt it, since its handoff is waiting: its line reads
   `lead-<herd> handed off, so not prompted: loopherd restart lead-<herd>
-  once its herd resumes`. If its Claude is gone, `loopherd revive --name
+  once its herd resumes`. A fault on its watch lock leads that line and
+  revive exits 1: clear the lock before the restart (`loopherd docs
+  revive`). If its Claude is gone, `loopherd revive --name
   lead-<herd>` first; then, after `loopherd resume`, the plain restart
   works (D235). A lead a revive did prompt (its handoff wasn't waiting
   then, or an older loopherd revived it) works on its old context; if
@@ -329,7 +331,9 @@ refuses.
   watch isn't running to re-arm it, unless its handoff is waiting (`loopherd
   docs revive`): then its line reads `<lead> handed off, so not prompted:
   loopherd restart <lead> once its herd resumes`, and that restart is the
-  next step. It never prompts workers; one whose handoff is waiting gets
+  next step. A fault on the lead's watch lock (a stale watch it can't end,
+  or a holder that isn't a watch) comes first in that line and exits 1:
+  clear the lock, then restart. It never prompts workers; one whose handoff is waiting gets
   the same line without `once its herd resumes`. It never moves a handoff. It skips a
   lead whose pane shows a subagent's view and exits 1 (`--dry-run` says
   so too): switch that pane back to the main conversation, then run
@@ -341,14 +345,14 @@ refuses.
   way round; run it in the member's own session. Members with no recorded
   socket are revived and take that server's. Neither holds when herdr
   can't name its socket: then nothing is skipped or filled in (D68).
-  It also skips an attended member the human closed (D140). A member
-  whose shell the human exited without the plugin's hook is skipped only
-  when the watch reading that member found its pane already gone. That
-  watch is its lead's for a led herd's worker, else the shepherd's. It
-  must have run since before Claude exited, with herdr readable on every
-  poll since, and still be running at the poll that confirms its Claude
-  gone, about 2-4s after Claude exits. A later shell exit, or one no such
-  watch saw, is revived. Bring a skipped one back with `loopherd revive
+  It also skips an attended member the human closed (D140). An attended
+  member whose shell the human exited without the plugin's hook is
+  skipped only when the watch reading that member found its pane already
+  gone at the poll that confirms its Claude gone, about 2-4s after Claude
+  exits. That watch is its lead's for a led herd's worker, else the
+  shepherd's. It must have seen the member live before Claude exited,
+  with herdr readable on every poll since, and still be running at that
+  poll. A later shell exit, or one no such watch saw, is revived. Bring a skipped one back with `loopherd revive
   --name <member>`.
 - **herdr plugin.** `herdr plugin install <owner>/loopherd/herdr-plugin`
   (loopherd's README names the repo; `herdr-plugin-windows` on Windows)

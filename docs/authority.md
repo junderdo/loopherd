@@ -323,7 +323,21 @@ loopherd host
 Each second, and at once when herdr shows a change, it reads the host's
 herds into this machine's copy, queues its members' pane states from this
 machine's herdr, and sends each herd's queued writes in order, one at a
-time. A write that fails holds up the rest of its herd until the next pass.
+time ([D363](decisions/D363.md)):
+
+- **Offline.** Commands and hooks only queue, so they never wait on the
+  network. A write that can't reach the host holds up the rest of its herd
+  until the next pass; on reconnect the outbox goes out in order.
+- **Restart.** `<herd>.sent`, beside the outbox, counts the writes the host
+  acked, so a restart sends only what's after it. A write sent twice is
+  acked as a duplicate and applied once. On start, `loopherd host` also
+  queues whatever the host's copy of this machine's members lacks.
+- **Refused for good.** A write the host refuses, or answers with code 2,
+  is dropped without holding up the rest; `loopherd host` prints it and
+  `doctor` warns of each one.
+- **Refused for now.** `rate_limited` sends the write again after
+  `retry_after_ms`; `quota_exceeded` keeps it, and the writes after it,
+  until the host takes it. `status` shows the held write.
 It refuses on a machine that isn't joined, and when `config.toml`'s `host`
 isn't the device it paired as. `doctor` fails on a joined machine with live
 members of its own while no `loopherd host` runs.
@@ -356,6 +370,51 @@ On a joined machine, `add` refuses when the repo isn't a directory there:
 `alpha's repo <path> isn't on laptop; clone it there or set [repos] alpha
 in config.toml`. `spawn`, `add` and `lead` take `--host <label>`; only this
 machine's label is accepted for now.
+
+### Joining a herd as another person
+
+A member on another person's machine pushes, opens PRs and comments on the
+tracker as that person, with their machine's credentials
+([D350](decisions/D350.md)). Before adding members there, that person:
+
+1. **Logs gh in** as the account the members act as: `gh auth login`.
+2. **Names that account** for the herd, unless it is the herd's recorded one,
+   and points the herd at their clone:
+
+   ```toml
+   [gh_accounts]
+   <herd> = "<login>"
+
+   [repos]
+   <herd> = "~/src/<repo>"
+   ```
+
+3. **Gets push access** to the herd's GitHub repo as a collaborator. Forks
+   aren't supported: members push their branches to the herd's repo itself.
+4. **Sets up the herd's tracker credentials** on their machine, as their
+   own, so claims and comments show as them; loopherd never copies them
+   between hosts, and the herd's host keeps its own. Where they go is the
+   tracker's: a token file in loopherd's config dir, an env var, or the
+   tracker CLI's own login. The herd's repo says which in its tracker doc,
+   such as `docs/agents/issue-tracker.md`. Without them, every claim and
+   comment a member makes on this machine fails.
+
+Every gh account in a template's prompt is written `{gh_account}`, which
+`add` fills with this machine's account. `loopherd herds` shows it as
+`gh account: <login> (this host)`. `add` refuses, before the member starts:
+
+- when gh holds no token for the account:
+  `<login> isn't logged in to gh on <host>; run gh auth login, or set
+  [gh_accounts] <herd> in config.toml`;
+- a template whose prompt runs `gh auth token --user <X>` or assigns
+  `--assignee <X>` for another login: `template <t>'s prompt names <X>;
+  write {gh_account} so it pushes as <login> on <host>`. `@me` and
+  placeholders such as `{requested_by}` are fine.
+
+`doctor` on a joined machine checks each herd set up there (a `[repos]` or
+`[gh_accounts]` entry, or a live member) whose prompts use `{gh_account}`.
+`herd <herd> gh account` fails when gh lacks the account. It warns when
+GitHub says the account can't push to the repo, or when it couldn't ask.
 
 ## 9. Steer from a phone
 

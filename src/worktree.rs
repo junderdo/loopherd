@@ -3541,6 +3541,19 @@ pub mod testing {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// A repo in `dir` whose `origin/main` holds `file` reading `contents`,
+    /// with no remote behind it.
+    pub fn repo_with_origin_main_file(dir: &Path, file: &str, contents: &str) {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+        run(dir, &["init", "--quiet"]);
+        run(dir, &["add", "."]);
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        run(dir, &[&id[..], &["commit", "--quiet", "-m", "a"]].concat());
+        run(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+
     /// A repo at `<root>/proj/proj` cloned from a bare origin with `main` and
     /// `feature/existing` branches.
     pub fn repo_with_origin(root: &Path) -> PathBuf {
@@ -3722,8 +3735,11 @@ pub mod testing {
     /// a PR merged on the forge would, leaving the repo's `origin/main` stale.
     pub fn merge_on_origin(root: &Path, branch: &str) {
         let other = root.join("other-clone");
-        let origin = root.join("origin.git");
-        run(root, &["clone", "--quiet", path(&origin), path(&other)]);
+        if !other.exists() {
+            let origin = root.join("origin.git");
+            run(root, &["clone", "--quiet", path(&origin), path(&other)]);
+        }
+        run(&other, &["fetch", "--quiet", "origin"]);
         let refspec = format!("origin/{branch}:main");
         run(&other, &["push", "--quiet", "origin", &refspec]);
     }
@@ -5675,11 +5691,62 @@ mod tests {
         git_in(&wt, &["config", "filter.x.smudge", &filter]);
         git_in(&wt, &["config", "filter.x.clean", &filter]);
         std::fs::write(wt.join(".git/info/attributes"), "* filter=x\n").unwrap();
+        let monitored = root.path().join("monitored");
+        // A status, even of a clean tree, runs the fsmonitor hook.
+        let monitor = format!("touch {}; :", monitored.display());
+        git_in(&wt, &["config", "core.fsmonitor", &monitor]);
         land_tracked_file(root.path(), &repo, "new.txt");
 
-        let _ = ensure_detached_clone(&repo, "lead-h");
+        ensure_detached_clone(&repo, "lead-h").unwrap();
 
+        assert_eq!(head(&wt), head_of(&repo, "origin/main"));
         assert!(!ran.exists(), "loopherd ran the clone's filter");
+        assert!(!monitored.exists(), "loopherd ran the clone's fsmonitor");
+    }
+
+    #[test]
+    fn a_reused_lead_clone_on_a_branch_at_origins_default_branch_head_is_detached() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
+        git_in(&wt, &["checkout", "--quiet", "-b", "scratch"]);
+
+        ensure_detached_clone(&repo, "lead-h").unwrap();
+
+        assert_eq!(current_branch(&wt), "");
+        assert_eq!(head(&wt), head_of(&repo, "origin/main"));
+    }
+
+    #[test]
+    fn a_reused_lead_clone_holding_a_gitlink_or_a_submodule_git_dir_is_refused_and_left_alone() {
+        let gitlink = |root: &Path, repo: &Path| {
+            land_gitlink(root, repo, "sub");
+            ensure_detached_clone(repo, "lead-h").unwrap()
+        };
+        let modules = |_: &Path, repo: &Path| {
+            let wt = ensure_detached_clone(repo, "lead-h").unwrap();
+            std::fs::create_dir_all(wt.join(".git/modules/sub")).unwrap();
+            wt
+        };
+        for hold in [&gitlink as &dyn Fn(&Path, &Path) -> PathBuf, &modules] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = hold(root.path(), &repo);
+            let start = head(&wt);
+            land_tracked_file(root.path(), &repo, "new.txt");
+
+            let err = ensure_detached_clone(&repo, "lead-h").unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "{} holds a submodule, which loopherd won't look inside; \
+                     remove the clone so a new one can start at origin/main",
+                    wt.display()
+                )
+            );
+            assert_eq!(head(&wt), start);
+        }
     }
 
     #[test]

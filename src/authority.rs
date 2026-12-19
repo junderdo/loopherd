@@ -995,8 +995,9 @@ impl Paused for MemPaused {
 }
 
 #[cfg(test)]
+/// The default shepherd's record, or the named one's `of` gives.
 #[derive(Default)]
-pub struct MemShepherd(std::sync::Mutex<Option<MemRecord>>);
+pub struct MemShepherd(std::sync::Mutex<Option<MemRecord>>, Option<String>);
 
 #[cfg(test)]
 struct MemRecord {
@@ -1010,16 +1011,16 @@ struct MemRecord {
 #[cfg(test)]
 impl ShepherdRecord for MemShepherd {
     fn name(&self) -> &str {
-        crate::context::SHEPHERD
+        self.1.as_deref().unwrap_or(crate::context::SHEPHERD)
     }
 
     fn named(&self) -> Vec<Box<dyn ShepherdRecord>> {
         vec![]
     }
 
-    /// A fresh record: this double keeps one shepherd's.
-    fn of(&self, _: &str) -> Box<dyn ShepherdRecord> {
-        Box::new(MemShepherd::default())
+    /// A fresh record of `name`: this double keeps only the default's.
+    fn of(&self, name: &str) -> Box<dyn ShepherdRecord> {
+        Box::new(MemShepherd(Default::default(), Some(name.into())))
     }
 
     fn forget(&self) -> Result<()> {
@@ -1478,22 +1479,94 @@ mod tests {
         if file == MARK_STORE {
             return vec![];
         }
-        let bound = kind_bindings(text);
-        let mut comments = Comments::default();
-        production_lines(text)
-            .filter(|line| {
-                let code = comments.strip(line);
-                let literals: Vec<&str> = comments.literals.split('\n').collect();
-                let dotted = literals.iter().any(|l| *l == "." || l.contains(".{"));
-                let reaches_kind = literals.iter().any(|l| is_mark_kind(l))
-                    || bound.iter().any(|name| holds_word(&code, name));
-                MARK_FILES
+        let statements = statements(text);
+        let bound: Vec<_> = statements.iter().filter_map(kind_binding).collect();
+        statements
+            .iter()
+            .filter(|s| {
+                let dotted = s.literals.iter().any(|l| l == "." || l.contains(".{"))
+                    || DOT_BUILDERS.iter().any(|b| s.code.contains(b));
+                let reaches_kind = s.literals.iter().any(|l| is_mark_kind(l))
+                    || bound.iter().any(|(within, name)| {
+                        within.is_none_or(|f| s.within.as_deref() == Some(f))
+                            && holds_word(&s.code, name)
+                    });
+                s.literals
                     .iter()
-                    .any(|name| comments.literals.contains(name))
+                    .any(|l| MARK_FILES.iter().any(|name| l.contains(name)))
                     || (dotted && reaches_kind)
             })
-            .map(|line| format!("{file}: {}", line.trim()))
+            .map(|s| format!("{file}: {}", s.shown))
             .collect()
+    }
+
+    /// Code that puts a dot in a name without a `"."` or `".{"` literal.
+    const DOT_BUILDERS: &[&str] = &[
+        "'.'",
+        "'\\x2e'",
+        "'\\u{2e}'",
+        "with_extension(",
+        "set_extension(",
+    ];
+
+    /// A production statement, whole however rustfmt wraps it, and the fn
+    /// it sits in.
+    #[derive(Default)]
+    struct Statement {
+        code: String,
+        literals: Vec<String>,
+        shown: String,
+        within: Option<String>,
+    }
+
+    /// `text`'s production statements, each without comments. One ends at a
+    /// line whose code closes in `;` or `{`, or in `,` or `}` once its
+    /// brackets close, so fields and match arms stay apart; an attribute
+    /// ends at its closing `]`.
+    fn statements(text: &str) -> Vec<Statement> {
+        let mut comments = Comments::default();
+        let mut within = None;
+        let mut done = vec![];
+        let mut open: Option<(Statement, isize)> = None;
+        for line in production_lines(text) {
+            let depth_before = comments.depth;
+            let (code, defined) = comments.strip_naming(line);
+            if defined.is_some() {
+                within = defined;
+            }
+            if open.is_none() && code.trim().is_empty() {
+                continue;
+            }
+            let (statement, opened_at) = open.get_or_insert_with(|| {
+                let statement = Statement {
+                    within: within.clone(),
+                    ..Statement::default()
+                };
+                (statement, depth_before)
+            });
+            statement.code.push_str(&code);
+            statement.code.push(' ');
+            statement.literals.extend(
+                comments
+                    .literals
+                    .split('\n')
+                    .map(|l| l.replace("\\x2e", ".").replace("\\u{2e}", ".")),
+            );
+            if !statement.shown.is_empty() {
+                statement.shown.push(' ');
+            }
+            statement.shown.push_str(line.trim());
+            let end = code.trim_end();
+            let closed = comments.depth <= *opened_at;
+            let attribute = statement.code.trim_start().starts_with('#') && end.ends_with(']');
+            let ends =
+                end.ends_with([';', '{']) || (closed && (attribute || end.ends_with([',', '}'])));
+            if comments.string.is_none() && ends {
+                done.extend(open.take().map(|(statement, _)| statement));
+            }
+        }
+        done.extend(open.map(|(statement, _)| statement));
+        done
     }
 
     /// Whether `literal` is a mark's kind, or starts one's sibling such as
@@ -1513,26 +1586,29 @@ mod tests {
         })
     }
 
-    /// Names `text` binds to a mark kind with `let`, `const` or `static`.
-    fn kind_bindings(text: &str) -> Vec<String> {
-        let mut comments = Comments::default();
-        production_lines(text)
-            .filter_map(|line| {
-                let code = comments.strip(line);
-                if !comments.literals.split('\n').any(is_mark_kind) {
-                    return None;
-                }
-                let code = code.trim_start().trim_start_matches("pub ");
-                let rest = ["let mut ", "let ", "const ", "static "]
-                    .iter()
-                    .find_map(|keyword| code.strip_prefix(keyword))?;
-                let name: String = rest
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                (!name.is_empty()).then_some(name)
-            })
-            .collect()
+    /// The name `statement` binds to a mark kind with `let`, `const` or
+    /// `static`, and for a `let` the fn it binds it in.
+    fn kind_binding(statement: &Statement) -> Option<(Option<&str>, String)> {
+        if !statement.literals.iter().any(|l| is_mark_kind(l)) {
+            return None;
+        }
+        let code = statement.code.trim_start();
+        let code = code
+            .strip_prefix("pub ")
+            .or_else(|| Some(code.strip_prefix("pub(")?.split_once(") ")?.1))
+            .unwrap_or(code);
+        let (keyword, rest) = ["let mut ", "let ", "const ", "static "]
+            .iter()
+            .find_map(|keyword| Some((*keyword, code.strip_prefix(keyword)?)))?;
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let within = keyword
+            .starts_with("let")
+            .then_some(statement.within.as_deref())
+            .flatten();
+        (!name.is_empty()).then_some((within, name))
     }
 
     fn holds_word(code: &str, word: &str) -> bool {
@@ -1601,6 +1677,94 @@ mod tests {
                 "retire.rs: let d = dir.join(format!(\"{name}.{kind}\"));",
                 "retire.rs: let e = dir.join(\".\".to_owned() + \"notify-\" + x + \".failed\");",
             ]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_a_kind_const_of_any_visibility() {
+        let text = "pub(crate) const KIND: &str = \"blocked\";\n\
+            pub(super) const OTHER: &str = \"merges\";\n\
+            pub(in crate::herd) static THIRD: &str = \"notified\";\n\
+            fn retire(dir: &Path, name: &str) {\n\
+                let a = dir.join(format!(\"{name}.{KIND}\"));\n\
+                let b = dir.join(format!(\"{name}.{OTHER}\"));\n\
+                let c = dir.join(format!(\"{name}.{THIRD}\"));\n\
+            }\n";
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            [
+                "retire.rs: let a = dir.join(format!(\"{name}.{KIND}\"));",
+                "retire.rs: let b = dir.join(format!(\"{name}.{OTHER}\"));",
+                "retire.rs: let c = dir.join(format!(\"{name}.{THIRD}\"));",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_reads_a_wrapped_statement_whole() {
+        let text = "const KIND: &str =\n    \"no-broker\";\n\
+            fn retire(dir: &Path, name: &str) {\n    \
+                let a = dir.join(format!(\n        \"{name}.{}\",\n        \"blocked\"\n    ));\n    \
+                let b = dir\n        .join(name)\n        .with_extension(\"merges\");\n    \
+                let c = dir.join(format!(\"{name}{}{}\", '.', \"notified\"));\n    \
+                let d = dir.join(format!(\"{name}\\x2e{}\", \"blocked\"));\n    \
+                let e = dir.join(format!(\n        \"{name}.{KIND}\"\n    ));\n    \
+                let f = dir.join(name).with_extension(\"tmp\");\n    \
+                let g = [\n        \".\",\n    ];\n    \
+                let h = \"blocked\";\n\
+            }\n";
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            [
+                "retire.rs: let a = dir.join(format!( \"{name}.{}\", \"blocked\" ));",
+                "retire.rs: let b = dir .join(name) .with_extension(\"merges\");",
+                "retire.rs: let c = dir.join(format!(\"{name}{}{}\", '.', \"notified\"));",
+                "retire.rs: let d = dir.join(format!(\"{name}\\x2e{}\", \"blocked\"));",
+                "retire.rs: let e = dir.join(format!( \"{name}.{KIND}\" ));",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_a_kind_under_an_attribute_or_after_an_open_comment() {
+        let text = "#[allow(dead_code)]\n\
+            const KIND: &str = \"blocked\";\n\
+            fn retire(dir: &Path, name: &str) {\n\
+                #[cfg(unix)]\n\
+                let unix = \"merges\";\n\
+                tidy(); /* a note\n\
+                that runs on */\n\
+                let noted = \"notified\";\n\
+                let a = dir.join(format!(\"{name}.{KIND}\"));\n\
+                let b = dir.join(format!(\"{name}.{unix}\"));\n\
+                let c = dir.join(format!(\"{name}.{noted}\"));\n\
+            }\n";
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            [
+                "retire.rs: let a = dir.join(format!(\"{name}.{KIND}\"));",
+                "retire.rs: let b = dir.join(format!(\"{name}.{unix}\"));",
+                "retire.rs: let c = dir.join(format!(\"{name}.{noted}\"));",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_scopes_a_let_binding_to_its_fn() {
+        let text = "fn alert(dir: &Path, name: &str) {\n\
+                let msg = \"merges\";\n\
+                let a = dir.join(format!(\"{name}.{msg}\"));\n\
+            }\n\
+            fn describe(name: &str, msg: &str) -> String {\n\
+                format!(\"{name}.{msg}\")\n\
+            }\n";
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            ["retire.rs: let a = dir.join(format!(\"{name}.{msg}\"));"]
         );
     }
 
@@ -2445,8 +2609,8 @@ fn c() {}
         ("install_allows.rs", "record_path"),
         // The authority's herd logs, journaled under this host's state dir.
         ("main.rs", "run_authority_serve"),
-        // The host loop's place in each remote herd log, kept under this host's state dir.
-        ("main.rs", "run_host"),
+        // A host loop's place in each remote herd log, kept under this host's state dir.
+        ("main.rs", "host_places"),
         // A joined machine's fold, outbox and host lock, kept under this host's state dir.
         ("main.rs", "run_members_host"),
         ("main.rs", "run_doctor"),
@@ -2545,15 +2709,23 @@ fn c() {}
         strays
     }
 
-    /// Whether `code` borrows a binding's `state` or `paused` dir as an
-    /// argument, as in `read_dir(&p.state)`.
+    /// Whether `code` borrows a `Paths` binding's `state` or `paused` dir,
+    /// as in `read_dir(&p.state)` or `let s = &paths.state;`. A `Paths` is
+    /// known by its name: `p`, `paths`, or a `paths()` call.
     fn lends_a_state_dir(code: &str) -> bool {
         [".state", ".paused"].iter().any(|field| {
             code.match_indices(field).any(|(at, _)| {
-                let after = code[at + field.len()..].chars().next();
-                let path = code[..at]
+                let after = &code[at + field.len()..];
+                let before = code[..at]
                     .trim_end_matches(|c: char| c.is_alphanumeric() || "_.()".contains(c));
-                matches!(after, Some(')' | ',')) && path.ends_with('&')
+                let binding = &code[before.len()..at];
+                let last = binding.rsplit('.').next().unwrap_or_default();
+                let is_paths =
+                    ["p", "paths", "paths()"].contains(&last) || last.ends_with("_paths()");
+                let ends = [")", ",", "]", " }", ";"]
+                    .iter()
+                    .any(|end| after.starts_with(end));
+                is_paths && ends && (before.ends_with('&') || before.ends_with("&mut "))
             })
         })
     }
@@ -2647,6 +2819,45 @@ fn run_more(p: &Paths) {
                 "main.rs: run_more: let lent = list(&p.paused, &self.paths().state);",
             ]
         );
+    }
+
+    #[test]
+    fn the_state_path_check_catches_a_state_dir_lent_into_a_binding_list_struct_or_take() {
+        let text = "fn run_other(p: &mut Paths, paths: &Paths) {
+    let s = &p.state;
+    let dirs = vec![&p.paused];
+    let probe = ProbeDir { dir: &paths.state };
+    let gone = std::mem::take(&mut p.paused);
+    let owned = take(&mut setup.paths().state, &own_paths().paused);
+}
+";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            [
+                "main.rs: run_other: let s = &p.state;",
+                "main.rs: run_other: let dirs = vec![&p.paused];",
+                "main.rs: run_other: let probe = ProbeDir { dir: &paths.state };",
+                "main.rs: run_other: let gone = std::mem::take(&mut p.paused);",
+                "main.rs: run_other: let owned = take(&mut setup.paths().state, &own_paths().paused);",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_passes_other_bindings_state_and_paused_fields() {
+        let text = "fn run_other(app: &App, log: &Log, req: &Request) -> Result<()> {
+    let normal = matches!(&app.state, Mode::Normal);
+    draw(&self.state);
+    let folded = serde_json::to_string(&log.state)?;
+    let s = &attempt.state;
+    let held = vec![&records.paused];
+    let next = Request { paused: &req.paused };
+    let was = std::mem::take(&mut req.paused);
+}
+";
+
+        assert_eq!(state_path_strays("main.rs", text), Vec::<String>::new());
     }
 
     #[test]
@@ -2802,6 +3013,8 @@ fn run_more(p: &Paths) {
         block_depth: usize,
         string: Option<Quote>,
         literals: String,
+        /// Open `(` and `[` outside strings and comments, over every line so far.
+        depth: isize,
     }
 
     /// The string literal a line ends inside: an ordinary one, or a raw one
@@ -2889,6 +3102,11 @@ fn run_more(p: &Paths) {
                         i += len;
                     }
                     (c, _) => {
+                        match c {
+                            '(' | '[' => self.depth += 1,
+                            ')' | ']' => self.depth -= 1,
+                            _ => {}
+                        }
                         code.push(c);
                         i += 1;
                     }

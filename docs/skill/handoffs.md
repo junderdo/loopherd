@@ -228,5 +228,5 @@ read the shepherd runbook of the repo you run in and of each repo your herds
 sit in (the herd file's `repo =`), where each has one (`docs/agents/shepherd.md`
 unless that repo's AGENTS.md says otherwise), and carry on from its next
 steps, each by the procedure in the runbook of the step's repo (the repo its work is in), else in the runbook of the repo
-you run in, else the handoff's method. Where a runbook and the handoff
-disagree, that runbook wins.
+you run in, else the handoff's method; where the runbook it falls to and the
+handoff disagree, that runbook wins.

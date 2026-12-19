@@ -104,6 +104,7 @@ struct State {
     malformed: bool,
     next_id: u32,
     shell_pid_reads: u32,
+    close_after_reads: u32,
     tabs: Vec<FakeTab>,
     panes: Vec<FakePane>,
     agents: Vec<Agent>,
@@ -142,9 +143,12 @@ struct State {
     /// A prompted agent stays as it was, rather than going `working` as
     /// Claude does on any prompt but a slash command.
     idle_on_prompt: bool,
-    /// A prompted agent reads `done` before a wait sees it `working`, as when
-    /// it takes the prompt and finishes, or its turn ends as the paste lands.
+    /// An agent that takes a prompt and would go `working` reads `done`
+    /// instead, as when it finishes before a wait sees it working.
     done_on_prompt: bool,
+    /// A prompted agent reads `done` whether or not it takes the prompt, as
+    /// when its own turn ends as the paste lands.
+    turn_ends_on_prompt: bool,
     /// Submissions (a prompt's own Enter, or a later one) left to swallow,
     /// leaving the text in the input box and the agent idle.
     enters_to_swallow: u32,
@@ -316,6 +320,9 @@ pub struct FakeHerdr {
     pub fail_shell_pid: bool,
     /// `shell_pid` fails for this one pane after answering it this many times.
     pub fail_shell_pid_of: Option<(String, u32)>,
+    /// This one pane closes once `shell_pid` has answered it this many times,
+    /// and reads of it then answer `pane_not_found`.
+    pub close_after_shell_pid_reads: Option<(String, u32)>,
     /// After `start_claude`, this many `agent` calls answer without the
     /// session, as herdr does before it has read it; a ready start's reply too.
     pub session_after_gets: u32,
@@ -391,6 +398,7 @@ impl FakeHerdr {
             fail_visible_text: false,
             fail_shell_pid: false,
             fail_shell_pid_of: None,
+            close_after_shell_pid_reads: None,
             session_after_gets: 0,
             agent_get_fails_after_start: false,
             new_tab_prompt_after: Some(0),
@@ -424,6 +432,10 @@ impl FakeHerdr {
         self.state.lock().unwrap().done_on_prompt = true;
     }
 
+    pub fn set_turn_ends_on_prompt(&self) {
+        self.state.lock().unwrap().turn_ends_on_prompt = true;
+    }
+
     /// The next `count` submissions leave the text unsubmitted in the agent's
     /// input box, as Claude does with an Enter that arrives too early.
     pub fn swallow_enters(&self, count: u32) {
@@ -447,6 +459,10 @@ impl FakeHerdr {
             return Ok(());
         }
         let working = !state.idle_on_prompt && !text.starts_with('/');
+        let taken = match state.done_on_prompt {
+            true => AgentStatus::Done,
+            false => AgentStatus::Working,
+        };
         let was_typed = state
             .screens
             .iter()
@@ -456,7 +472,7 @@ impl FakeHerdr {
             self.set_screen(&pane, &input_box(""));
         }
         if working {
-            self.set_status(name, AgentStatus::Working);
+            self.set_status(name, taken);
         }
         Ok(())
     }
@@ -1022,6 +1038,20 @@ impl Herdr for FakeHerdr {
             bail!("herdr pane process-info failed");
         }
         state.read_runtime(pane_id)?;
+        let closes = match &self.close_after_shell_pid_reads {
+            Some((pane, reads)) if pane == pane_id => Some(*reads),
+            _ => None,
+        };
+        if closes.is_some_and(|reads| state.close_after_reads >= reads) {
+            state.panes.retain(|p| p.id != pane_id);
+            state.agents.retain(|a| a.pane_id != pane_id);
+            return Err(
+                anyhow::Error::new(PaneNotFound).context(format!("pane {pane_id} not found"))
+            );
+        }
+        if closes.is_some() {
+            state.close_after_reads += 1;
+        }
         let pane = state.panes.iter().find(|p| p.id == pane_id);
         Ok(pane
             .ok_or_else(|| anyhow!("pane {pane_id} not found"))?
@@ -1363,7 +1393,7 @@ impl Herdr for FakeHerdr {
             .prompts
             .push((name.to_string(), text.to_string()));
         self.enter(name, text)?;
-        if self.state.lock().unwrap().done_on_prompt {
+        if self.state.lock().unwrap().turn_ends_on_prompt {
             self.set_status(name, AgentStatus::Done);
         }
         if self.prompt_opens_dialog {
