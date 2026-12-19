@@ -45,7 +45,7 @@ record_extra() {
 play_splash() {
   local splash_file="$root/scripts/install-splash.bash"
   [[ -r "$splash_file" ]] || return 0
-  # shellcheck source=install-splash.bash
+  # shellcheck source=SCRIPTDIR/install-splash.bash
   source "$splash_file"
   splash_wants_to_play || return 0
   splash_play
@@ -54,13 +54,13 @@ play_splash() {
 # The allows come last, and run whichever of the others are skipped.
 run_offers() {
   local agents=$1 skills=$2 herdr_plugin=$3 herdr_keys=$4 allows=$5 loopherd=$6 settings=${7:-}
-  # shellcheck source=install-agents.bash
+  # shellcheck source=SCRIPTDIR/install-agents.bash
   source "$root/scripts/install-agents.bash"
-  # shellcheck source=install-skills.bash
+  # shellcheck source=SCRIPTDIR/install-skills.bash
   source "$root/scripts/install-skills.bash"
-  # shellcheck source=install-herdr-plugin.bash
+  # shellcheck source=SCRIPTDIR/install-herdr-plugin.bash
   source "$root/scripts/install-herdr-plugin.bash"
-  # shellcheck source=install-herdr-keys.bash
+  # shellcheck source=SCRIPTDIR/install-herdr-keys.bash
   source "$root/scripts/install-herdr-keys.bash"
 
   local claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
