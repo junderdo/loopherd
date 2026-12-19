@@ -2725,7 +2725,7 @@ fn the_desktop_adds_a_member_on_a_laptop_retires_it_there_and_is_refused_one_on_
 #[test]
 fn feed_on_the_desktop_reaps_a_merged_member_on_the_laptop_there() {
     let repo = TempDir::new().unwrap();
-    let definition = ADDRESSED_HERD.replace("/src/app", repo.path().to_str().unwrap())
+    let definition = ADDRESSED_HERD.replace("\"/src/app\"", &format!("{:?}", repo.path()))
         + "done = \"true\"\nmerged = \"true\"\n\
            [queue]\ntemplate = \"pr\"\nsource = \"true\"\nmax = 2\n";
 
