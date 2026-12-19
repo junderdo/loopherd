@@ -1,7 +1,7 @@
 //! `loopherd restart`: give a member that handed off a fresh session in the
 //! same pane, which resumes from its handoff file (D20).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -83,6 +83,7 @@ pub fn restart(
     }
     let _running = take(req.state, name, "restart")?
         .ok_or_else(|| Refusal::Busy(format!("a restart of {name} is already running")))?;
+    clear_revive_mark(req.state, name)?;
     if req
         .own_pane
         .is_some_and(|pane| record.is_own_pane(pane, req.own_lineage))
@@ -397,6 +398,10 @@ fn poll_then_restart(
         if saw_busy {
             // Locked, so the handoff check can't race the other restart's rename.
             match take(req.state, name, "restart")? {
+                Some(_free) if last_held_by_revive(req.state, name) => {
+                    saw_busy = false;
+                    continue;
+                }
                 Some(_free) if waiting_handoff().is_some() => {
                     return Ok(Err(format!(
                         "self-restart stopped: another restart of {name} ended without using its handoff, \
@@ -630,6 +635,37 @@ pub fn take(state: &Path, name: &str, kind: &str) -> Result<Option<Lock>> {
     let path = dir.join(format!("{name}.{kind}.lock"));
     let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
     Lock::try_take(file).with_context(|| format!("lock {}", path.display()))
+}
+
+/// [`take`] of `name`'s restart lock for a revive, which sends no `/clear`,
+/// marked so a waiter that found it busy knows to try its restart again.
+/// The mark stays until a restart takes the lock.
+pub fn take_for_revive(state: &Path, name: &str) -> Result<Option<Lock>> {
+    let lock = take(state, name, "restart")?;
+    if lock.is_some() {
+        // Unmarked, a waiter only stops where it could have retried: no reason to drop the lock.
+        let _ = crate::lock::open(&revive_mark(state, name));
+    }
+    Ok(lock)
+}
+
+/// Whether a revive, not a restart, last held `name`'s restart lock; read under that lock.
+fn last_held_by_revive(state: &Path, name: &str) -> bool {
+    std::fs::symlink_metadata(revive_mark(state, name)).is_ok_and(|m| m.is_file())
+}
+
+fn clear_revive_mark(state: &Path, name: &str) -> Result<()> {
+    let mark = revive_mark(state, name);
+    match std::fs::remove_file(&mark) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", mark.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn revive_mark(state: &Path, name: &str) -> PathBuf {
+    state.join("restarts").join(format!("{name}.revive"))
 }
 
 const CLEAR_DIALOG: &str = "/clear acts on the main conversation";
@@ -3308,6 +3344,54 @@ mod tests {
         w.handed_off();
         let running = take(w.state.path(), "lh-1", "restart").unwrap().unwrap();
         // The first pause follows the waiter's own restart refusing as busy.
+        let running = std::cell::Cell::new(Some(running));
+        let other_restart_ends = || drop(running.take());
+        let waited = w.wait_paced(
+            Duration::from_secs(5),
+            false,
+            None,
+            &other_restart_ends,
+            &|| {},
+        );
+        assert!(matches!(waited.unwrap(), Waited::GaveUp));
+        assert!(w.herdr.prompts().is_empty());
+        let notes = w.notes();
+        assert!(
+            notes[0].starts_with(
+                "self-restart stopped: another restart of lh-1 ended without using its handoff"
+            ),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_self_restart_that_found_its_lock_held_by_a_revive_restarts_once_revive_lets_go() {
+        let w = World::new();
+        w.handed_off();
+        let revive = take_for_revive(w.state.path(), "lh-1").unwrap().unwrap();
+        let revive = std::cell::Cell::new(Some(revive));
+        let revive_lets_go = || drop(revive.take());
+        let waited = w.wait_paced(Duration::from_secs(5), false, None, &revive_lets_go, &|| {});
+        assert!(matches!(waited.unwrap(), Waited::Restarted));
+        assert_eq!(w.herdr.prompts().len(), 2);
+        assert!(w.notes().is_empty(), "{:?}", w.notes());
+    }
+
+    #[test]
+    fn a_restart_since_a_revive_held_the_lock_leaves_the_waiter_stopping_on_it() {
+        let w = World::new();
+        drop(take_for_revive(w.state.path(), "lh-1").unwrap().unwrap());
+        let (refused, _) = w.restart(false, true);
+        let refusal = refused.unwrap_err();
+        assert!(
+            matches!(
+                refusal.downcast_ref(),
+                Some(Refusal::NoHandoff(_) | Refusal::NotReady(_))
+            ),
+            "{refusal:#}"
+        );
+        w.handed_off();
+        let running = take(w.state.path(), "lh-1", "restart").unwrap().unwrap();
         let running = std::cell::Cell::new(Some(running));
         let other_restart_ends = || drop(running.take());
         let waited = w.wait_paced(
