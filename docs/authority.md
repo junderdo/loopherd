@@ -374,7 +374,8 @@ On a joined machine, `add` refuses when the repo isn't a directory there:
 `alpha's repo <path> isn't on laptop; clone it there or set [repos] alpha
 in config.toml`. `add --host <label>` starts the member on that machine
 while its `loopherd host` runs, from any machine, and the herd's host
-sends that member's `tell`, `retire`, `release` and `restart` there; with
+sends that member's `tell`, `retire`, `release` and `restart` there, and
+feed's notes and retire as `note` and `reap`; with
 `serve` down it says to start `loopherd authority serve`. `spawn` and
 `lead` take only this machine's label: a spawned member is in no herd, and
 a lead runs on its herd's host.
