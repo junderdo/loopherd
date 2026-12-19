@@ -130,7 +130,6 @@ pub fn feed(
         held
     };
     let held_back = lead_hold(herdr, ledger, req, &queue, &reaped.retiring, &mut lines)?;
-    let tasks = if held_back { "" } else { output.as_str() };
     let mut free = queue.max.saturating_sub(held);
     let mut taken = taken(ledger.entries().context("ledger")?);
 
@@ -139,7 +138,7 @@ pub fn feed(
     let probe = || probed.get_or_init(req.sandbox).clone();
     let (mut added, mut skipped, mut line_errors) = (0, 0, 0);
     let mut code = 0;
-    for task in tasks.lines().map(str::trim) {
+    for task in output.lines().map(str::trim) {
         if task.is_empty() || task.starts_with('#') {
             continue;
         }
@@ -152,6 +151,9 @@ pub fn feed(
                 continue;
             }
         };
+        if held_back {
+            continue;
+        }
         let card_params = params.clone();
         let spawn_req = match task_request(
             paths,
@@ -430,8 +432,8 @@ fn release_unstarted(
     }
 }
 
-/// Whether `[queue] max_waiting` members wait on the lead, holding spawns.
-/// Pushes the held line when they do.
+/// Whether `[queue] max_waiting` members wait on the lead, or herdr's agent
+/// list can't say, holding spawns. Pushes the held line when they do.
 fn lead_hold(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
@@ -453,14 +455,15 @@ fn lead_hold(
         max_waiting,
     )?;
     lines.extend(problem);
-    let held = wait.waiting >= max_waiting;
-    if held {
-        lines.push(format!(
-            "held spawns: waiting on lead: {}, max_waiting: {max_waiting}",
-            wait.waiting
-        ));
-    }
-    Ok(held)
+    let waiting = match wait {
+        Some(wait) if wait.waiting < max_waiting => return Ok(false),
+        Some(wait) => wait.waiting.to_string(),
+        None => "unknown, herdr's agent list is unreadable".to_string(),
+    };
+    lines.push(format!(
+        "held spawns: waiting on lead: {waiting}, max_waiting: {max_waiting}"
+    ));
+    Ok(true)
 }
 
 /// Names a task may not spawn: every ledger entry but a released one.
@@ -5653,6 +5656,61 @@ mod tests {
             "{:?}",
             fed.lines
         );
+        assert!(!ledger.entries().unwrap().contains_key("zpr-7"));
+    }
+
+    #[test]
+    fn a_held_feed_still_reports_a_malformed_line_and_exits_4() {
+        let setup = Setup::new("printf '7 8\\n9\\n'", 3);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 1\n";
+        fs::write(&herd, text).unwrap();
+        let (herdr, mut ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "held spawns: waiting on lead: 1, max_waiting: 1",
+                "error: 7 8: template pr takes 1 param (number), got 2",
+                "prs: 0 retired, 0 added, 0 skipped, 1 error",
+            ]
+        );
+        assert_eq!(fed.code, LINE_ERRORS_EXIT);
+        assert!(!ledger.entries().unwrap().contains_key("zpr-9"));
+    }
+
+    #[test]
+    fn max_waiting_holds_spawns_while_herdrs_agent_list_cant_be_read() {
+        let setup = Setup::new("printf '7\\n'", 3);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 2\n";
+        fs::write(&herd, text).unwrap();
+        let herdr = herdr();
+        herdr.set_malformed(true);
+        let mut ledger = MemLedger::default();
+
+        for dry_run in [true, false] {
+            let fed = setup.feed(&herdr, &mut ledger, dry_run).unwrap();
+
+            assert!(
+                fed.lines[0].starts_with("error: herdr's `agent list` output is malformed"),
+                "{:?}",
+                fed.lines
+            );
+            assert_eq!(
+                fed.lines[1],
+                "held spawns: waiting on lead: unknown, herdr's agent list is unreadable, \
+                 max_waiting: 2",
+            );
+            assert!(
+                !fed.lines.iter().any(|l| l.contains("add zpr-7")),
+                "{:?}",
+                fed.lines
+            );
+            assert_eq!(fed.code, 0);
+        }
         assert!(!ledger.entries().unwrap().contains_key("zpr-7"));
     }
 
