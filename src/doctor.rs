@@ -145,7 +145,10 @@ pub fn checks(
                 herd,
                 listed,
                 here.as_deref(),
-                retire_from.as_deref(),
+                RetireFrom {
+                    socket: retire_from.as_deref(),
+                    answered,
+                },
                 &BrokersOwn::of(install),
             ));
         }
@@ -375,11 +378,7 @@ fn worker_sandbox_check(paths: &Paths, worker: &AgentRecord) -> Option<Check> {
 
 /// A worker under a `lead-*` name whose kept `.lead.json` revive would resume
 /// it as. `add` refuses such names now; a bare `spawn` still takes one.
-fn lead_named_worker_check(
-    paths: &Paths,
-    worker: &AgentRecord,
-    here: Option<&Path>,
-) -> Option<Check> {
+fn lead_named_worker_check(paths: &Paths, worker: &AgentRecord, from: RetireFrom) -> Option<Check> {
     let name = &worker.name;
     let why = match crate::sandbox::Lead::kept(paths, name) {
         Ok(None) => return None,
@@ -394,8 +393,9 @@ fn lead_named_worker_check(
     };
     // A bare `spawn` keeps no member file, so retire has none to remove.
     let has_files = crate::worker_sandbox::member_file(paths, name).is_file();
+    let elsewhere = elsewhere(from.socket, worker);
     let retire = match &worker.socket {
-        Some(there) if elsewhere(here, worker) => {
+        Some(there) if elsewhere => {
             let files_go = match has_files {
                 true => {
                     ", since only that herdr sees its tab close and lets retire remove its \
@@ -410,24 +410,27 @@ fn lead_named_worker_check(
             false => name.to_string(),
         },
     };
+    let first = match from.answered || elsewhere {
+        true => "quit its Claude, ",
+        false => START_HERDR,
+    };
     Some(warning(
         &format!("worker {name}"),
         why,
         format!(
-            "quit its Claude, run loopherd retire --close {retire} and start it again under \
-             another name"
+            "{first}run loopherd retire --close {retire} and start it again under another name"
         ),
     ))
 }
 
 /// Kept worker records under a `lead-*` name, which make `calling_lead` skip
 /// that lead's settings. Only herd `only`'s lead's, when given. Each fix
-/// follows what `ledger` holds under the name, and whether `here` is its herdr's socket.
+/// follows what `ledger` holds under the name, and the herdr retire runs `from`.
 fn lead_named_member_files(
     paths: &Paths,
     ledger: &BTreeMap<String, AgentRecord>,
     only: Option<&str>,
-    here: Option<&Path>,
+    from: RetireFrom,
 ) -> Vec<Check> {
     let Ok(entries) = std::fs::read_dir(paths.config_dir().join("sandbox")) else {
         return vec![];
@@ -449,17 +452,20 @@ fn lead_named_member_files(
             let file = crate::worker_sandbox::member_file(paths, &name);
             let check = |why: String, fix: String| warning(&format!("sandbox {name}"), why, fix);
             // Retire removes the files only once its herdr sees the tab closed.
-            let retire = |record: &AgentRecord| match &record.socket {
-                Some(there) if elsewhere(here, record) => format!(
-                    "run loopherd retire --close {name} in herdr session {}, since only that \
-                     herdr sees its tab close and lets retire remove its member, settings and \
-                     MCP files",
+            let retire = |record: &AgentRecord, first: &str| match &record.socket {
+                Some(there) if elsewhere(from.socket, record) => format!(
+                    "{first}run loopherd retire --close {name} in herdr session {}, since only \
+                     that herdr sees its tab close and lets retire remove its member, settings \
+                     and MCP files",
                     there.display()
                 ),
-                _ => format!(
-                    "run loopherd retire --close {name}; its member, settings and MCP files go \
-                     once its tab is closed"
-                ),
+                _ => {
+                    let first = if from.answered { first } else { START_HERDR };
+                    format!(
+                        "{first}run loopherd retire --close {name}; its member, settings and MCP \
+                         files go once its tab is closed"
+                    )
+                }
             };
             match ledger.get(&name) {
                 Some(record) if record.is_lead() && record.retired => check(
@@ -467,7 +473,7 @@ fn lead_named_member_files(
                         "{} keeps a worker under retired lead {name}'s name",
                         file.display()
                     ),
-                    retire(record),
+                    retire(record, ""),
                 ),
                 Some(record) if record.is_lead() => check(
                     format!(
@@ -491,7 +497,7 @@ fn lead_named_member_files(
                         "{} is worker {name}'s kept record, under a lead's name",
                         file.display()
                     ),
-                    format!("quit its Claude if it still runs, then {}", retire(record)),
+                    retire(record, "quit its Claude if it still runs, then "),
                 ),
                 None => check(
                     format!(
@@ -1799,7 +1805,7 @@ fn state_checks(
     only: Option<&str>,
     listed: Option<Result<Vec<Agent>, Check>>,
     here: Option<&Path>,
-    retire_from: Option<&Path>,
+    retire_from: RetireFrom,
     binary: &BrokersOwn,
 ) -> Vec<Check> {
     let mut checks = pause_checks(&setup.paths, setup.authority.paused(), only);
@@ -2144,6 +2150,16 @@ fn window_check(mailboxes: &dyn Mailboxes, name: &str) -> Option<Check> {
     })??;
     Some(ok(&format!("context window {name}"), window.to_string()))
 }
+
+/// The herdr a fix naming `retire` has it run on: its socket, and whether it
+/// answered, since retire closes no tab on a herdr that is down.
+#[derive(Clone, Copy)]
+struct RetireFrom<'a> {
+    socket: Option<&'a Path>,
+    answered: bool,
+}
+
+const START_HERDR: &str = "start herdr, then ";
 
 /// Whether `record` is on another herdr than the one at `here`. With herdr's
 /// socket unknown, a recorded one can't be shown to be this herdr's.
@@ -5720,6 +5736,15 @@ mod tests {
     /// The `sandbox lead-*` warnings doctor gives with `member.json` kept
     /// under `name`, `lead.json` too when `lead`, and `record` in the ledger.
     fn member_file_warnings(name: &str, lead: bool, record: Option<AgentRecord>) -> Vec<String> {
+        member_file_warnings_from(name, lead, record, &herdr())
+    }
+
+    fn member_file_warnings_from(
+        name: &str,
+        lead: bool,
+        record: Option<AgentRecord>,
+        herdr: &FakeHerdr,
+    ) -> Vec<String> {
         let m = machine(&ALL);
         let dir = m.paths().config_dir().join("sandbox");
         std::fs::create_dir_all(&dir).unwrap();
@@ -5733,7 +5758,7 @@ mod tests {
         let kept = dir.join(format!("{name}.member.json"));
         std::fs::write(&kept, r#"{"herd": "h", "template": "t", "args": []}"#).unwrap();
         m.ledger(&record.into_iter().collect::<Vec<_>>());
-        problems(&m, &herdr())
+        problems(&m, herdr)
             .into_iter()
             .filter(|p| p.starts_with(&format!("warning sandbox {name}")))
             .map(|p| p.replace(&kept.display().to_string(), "<kept>"))
@@ -5779,6 +5804,37 @@ mod tests {
             worker.retired = retired;
             assert_eq!(member_file_warnings("lead-q", lead, Some(worker)), [retire]);
         }
+    }
+
+    #[test]
+    fn a_worker_s_kept_record_under_a_lead_name_names_starting_herdr_first_while_it_is_down() {
+        let herdr = herdr();
+        herdr.set_unreachable(true);
+        let mut lead = member("lead-x", "x", "w1:p1", Some(FAKE_SOCKET));
+        lead.role = Some(crate::ledger::Role::Lead);
+        lead.retired = true;
+
+        assert_eq!(
+            member_file_warnings_from(
+                "lead-q",
+                false,
+                Some(member("lead-q", "h", "w1:p1", Some(FAKE_SOCKET))),
+                &herdr
+            ),
+            [
+                "warning sandbox lead-q: <kept> is worker lead-q's kept record, under a lead's \
+                 name; fix: start herdr, then run loopherd retire --close lead-q; its member, \
+                 settings and MCP files go once its tab is closed"
+            ]
+        );
+        assert_eq!(
+            member_file_warnings_from("lead-x", true, Some(lead), &herdr),
+            [
+                "warning sandbox lead-x: <kept> keeps a worker under retired lead lead-x's \
+                 name; fix: start herdr, then run loopherd retire --close lead-x; its member, \
+                 settings and MCP files go once its tab is closed"
+            ]
+        );
     }
 
     #[test]
@@ -5983,13 +6039,21 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_named_worker_on_this_herdrs_socket_names_a_plain_retire_while_it_is_down() {
+    fn a_lead_named_worker_on_this_herdrs_socket_names_starting_herdr_first_while_it_is_down() {
         let herdr = herdr();
         herdr.set_unreachable(true);
 
         assert_eq!(
             lead_named_worker_warnings_from(Some(FAKE_SOCKET), &herdr),
-            PLAIN_RETIRE_WARNINGS
+            [
+                "warning worker lead-w: lead-w is a worker under a lead's name, which revive \
+                 would resume as lead lead-w from the kept lead-w.lead.json; fix: start herdr, \
+                 then run loopherd retire --close lead-w and start it again under another name",
+                "warning worker lead-x: lead-x is a worker under a lead's name, which revive \
+                 would resume as lead lead-x from the kept lead-x.lead.json; fix: start herdr, \
+                 then run loopherd retire --close lead-x, whose sandbox files go once its tab \
+                 is closed, and start it again under another name",
+            ]
         );
     }
 
