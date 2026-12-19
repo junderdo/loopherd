@@ -1,4 +1,4 @@
-//! The `request` events `serve` runs on the desktop, and the `request.done` it answers each with (D277).
+//! The `request` events the host loop runs, and the `request.done` it answers each with (D277).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -23,18 +23,18 @@ use crate::serve::{Person, Role, Trust};
 /// The exit code of a request refused without running anything.
 pub const REFUSED: i32 = 2;
 
-/// What `serve` runs requests with: the desktop's own stores, herdr and credentials.
+/// What the host loop runs requests with: this machine's own stores, herdr and credentials.
 pub struct Desk<'a> {
     pub authority: EmbeddedAuthority,
     pub paths: &'a Paths,
-    pub herdr: &'a dyn Herdr,
-    pub procs: &'a dyn Procs,
+    pub herdr: &'a (dyn Herdr + Sync),
+    pub procs: &'a (dyn Procs + Sync),
     pub process: Process,
     pub claude_dir: Option<PathBuf>,
     pub live: LiveSession,
     pub spawn_waiter: SpawnWaiter,
-    pub prs: &'a dyn crate::github::PullRequests,
-    pub lfs: &'a dyn crate::lfs_lock::LockServers,
+    pub prs: &'a (dyn crate::github::PullRequests + Sync),
+    pub lfs: &'a (dyn crate::lfs_lock::LockServers + Sync),
     pub people: People,
 }
 
@@ -203,21 +203,7 @@ pub struct Requests {
     unsent: BTreeMap<String, BTreeMap<u64, Value>>,
 }
 
-impl Default for Requests {
-    fn default() -> Self {
-        Requests {
-            writer: Writer::Authority,
-            publishers: Publishers::default(),
-            store: None,
-            stop: Arc::default(),
-            read: BTreeMap::new(),
-            waiting: BTreeMap::new(),
-            unsent: BTreeMap::new(),
-        }
-    }
-}
-
-/// A herd's place in its log as [`Requests::stored`] keeps it: every request
+/// A herd's place in its log as [`Requests::new`] keeps it: every request
 /// up to `cursor` is answered or in `unsent`.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Place {
@@ -226,12 +212,17 @@ struct Place {
 }
 
 impl Requests {
-    /// Answers as `writer`, keeping each herd's place under `dir`, so a restart neither skips nor repeats a request.
-    pub fn stored(writer: Writer, dir: PathBuf) -> Self {
+    /// Answers as `writer`. Kept under `store`, each herd's place survives a
+    /// restart, which then neither skips nor repeats a request.
+    pub(super) fn new(writer: Writer, store: Option<PathBuf>) -> Self {
         Requests {
             writer,
-            store: Some(dir),
-            ..Requests::default()
+            publishers: Publishers::default(),
+            store,
+            stop: Arc::default(),
+            read: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            unsent: BTreeMap::new(),
         }
     }
 
@@ -429,7 +420,7 @@ impl WriteIds {
         let mut bytes = [0u8; 4];
         getrandom::fill(&mut bytes).expect("the system's random source");
         WriteIds {
-            prefix: format!("{device}-{}", super::hex(&bytes)),
+            prefix: format!("{device}-{}", crate::serve::hex(&bytes)),
             count: 0,
         }
     }
@@ -441,7 +432,7 @@ impl WriteIds {
 }
 
 /// Whether `event` is the host's answer to request `seq`.
-pub(super) fn answers(event: &Event, seq: u64, host: &Writer) -> bool {
+pub(crate) fn answers(event: &Event, seq: u64, host: &Writer) -> bool {
     answered(event, host) == Some(seq)
 }
 
@@ -882,7 +873,7 @@ mod tests {
         let tell = json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": "rebase"});
         host.send("alpha", "laptop-1", tell.clone());
         host.send("alpha", "laptop-1", tell);
-        let mut requests = Requests::default();
+        let mut requests = Requests::new(Writer::Authority, None);
         host.pass(&mut requests);
         host.pass(&mut requests);
         assert_eq!(
@@ -915,7 +906,7 @@ mod tests {
     #[test]
     fn a_pause_then_a_resume_pause_and_resume_the_requests_herd_alone() {
         let host = Host::new();
-        let mut requests = Requests::default();
+        let mut requests = Requests::new(Writer::Authority, None);
         host.send(
             "alpha",
             "laptop-1",
@@ -969,7 +960,7 @@ mod tests {
             "laptop-1",
             json!({"kind": "request", "verb": "retire", "member": "lh-1"}),
         );
-        host.pass(&mut Requests::default());
+        host.pass(&mut Requests::new(Writer::Authority, None));
         let (code, message) = done_of(&host, "alpha");
         assert_eq!(code, 2);
         assert!(message.starts_with("refused:"), "{message}");
@@ -985,7 +976,7 @@ mod tests {
             "laptop-1",
             json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": "hi"}),
         );
-        host.pass(&mut Requests::default());
+        host.pass(&mut Requests::new(Writer::Authority, None));
         assert_eq!(
             done_of(&host, "beta"),
             (2, "refused: lh-1 isn't a member of herd beta".into())
@@ -1001,7 +992,7 @@ mod tests {
             "laptop-1",
             json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5}),
         );
-        host.pass(&mut Requests::default());
+        host.pass(&mut Requests::new(Writer::Authority, None));
         let (code, message) = done_of(&host, "alpha");
         assert_eq!(
             (code, message.as_str()),
@@ -1041,7 +1032,7 @@ mod tests {
         authority.herds().create("gamma", &definition, &[]).unwrap();
         let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
         host.send("gamma", "phone-1", from("p-alice", feed));
-        host.pass(&mut Requests::default());
+        host.pass(&mut Requests::new(Writer::Authority, None));
 
         let (code, message) = done_of(&host, "gamma");
         assert_eq!(code, 0, "{message}");
@@ -1078,7 +1069,7 @@ mod tests {
         let host = Host::new();
         with_people(&host);
         attended_by(&host, "p-alice", "alice");
-        let mut requests = Requests::default();
+        let mut requests = Requests::new(Writer::Authority, None);
         for (n, person) in ["p-bob", "p-alice", "p-olive"].into_iter().enumerate() {
             host.send("alpha", &format!("phone-{n}"), from(person, tell_grill()));
         }
@@ -1112,7 +1103,7 @@ mod tests {
         with_people(&host);
         attended_by(&host, "p-olive", "olive");
         host.send("alpha", "phone-1", from("p-bob", tell_grill()));
-        host.pass(&mut Requests::default());
+        host.pass(&mut Requests::new(Writer::Authority, None));
 
         assert_eq!(done_of(&host, "alpha").0, 2);
         assert_eq!(host.herdr.prompts(), []);
@@ -1126,7 +1117,7 @@ mod tests {
             "laptop-1",
             json!({"kind": "request", "verb": "mark_read"}),
         );
-        host.pass(&mut Requests::default());
+        host.pass(&mut Requests::new(Writer::Authority, None));
         let (code, message) = done_of(&host, "alpha");
         assert_eq!(code, 0);
         assert!(
@@ -1141,8 +1132,8 @@ mod tests {
         let host = Host::new();
         let tell = json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": "rebase"});
         host.send("alpha", "laptop-1", tell);
-        host.pass(&mut Requests::default());
-        host.pass(&mut Requests::default());
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        host.pass(&mut Requests::new(Writer::Authority, None));
         assert_eq!(host.herdr.prompts().len(), 1);
         assert_eq!(host.dones("alpha").len(), 1);
     }
@@ -1182,7 +1173,7 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(false);
         let answers = std::thread::scope(|scope| {
             scope.spawn(|| {
-                let mut requests = Requests::default();
+                let mut requests = Requests::new(Writer::Authority, None);
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                     host.pass(&mut requests);
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1403,9 +1394,9 @@ mod tests {
     }
 
     fn hosting(host: &Host) -> Requests {
-        Requests::stored(
+        Requests::new(
             Writer::Device("desktop".into()),
-            host.state().join("authority/host"),
+            Some(host.state().join("authority/host")),
         )
     }
 
@@ -1551,7 +1542,7 @@ mod tests {
         let host = Host::new();
         host.send("alpha", "laptop-1", tell("rebase"));
         host.send("alpha", "laptop-done-1", answered_by("laptop", 1));
-        host.pass(&mut Requests::default());
+        host.pass(&mut Requests::new(Writer::Authority, None));
         assert_eq!(host.herdr.prompts().len(), 1);
     }
 
@@ -1587,7 +1578,7 @@ mod tests {
             "laptop-2",
             json!({"kind": "request.done", "request": 1, "verb": "tell", "code": 0, "message": "forged"}),
         );
-        host.pass(&mut Requests::default());
+        host.pass(&mut Requests::new(Writer::Authority, None));
         assert_eq!(host.herdr.prompts().len(), 1);
     }
 
@@ -1601,23 +1592,23 @@ mod tests {
             "laptop-1",
             json!({"kind": "request", "verb": "resume"}),
         );
-        host.pass(&mut Requests::default());
+        host.pass(&mut Requests::new(Writer::Authority, None));
         assert_eq!(host.dones("gamma"), []);
     }
 
     #[test]
     fn a_laptop_joined_to_the_remote_a_desktop_publishes_to_sees_its_herds_and_tells_its_member() {
+        use super::super::mirror::Mirror;
         use crate::authority::Authority;
-        use crate::serve::client::{Certificate, RemoteLog};
-        use crate::serve::mirror::Mirror;
+        use crate::serve::{Certificate, RemoteLog};
 
         let host = Host::new();
         let remote_dir = tempfile::tempdir().unwrap();
         let authority = remote_dir.path().join("authority");
         std::fs::create_dir_all(&authority).unwrap();
         let devices = json!({"devices": [
-            {"name": "desktop", "token_sha256": crate::serve::trust::token_sha256("tok-desktop")},
-            {"name": "laptop", "token_sha256": crate::serve::trust::token_sha256("tok-laptop")},
+            {"name": "desktop", "token_sha256": crate::serve::token_sha256("tok-desktop")},
+            {"name": "laptop", "token_sha256": crate::serve::token_sha256("tok-laptop")},
         ]});
         std::fs::write(authority.join("devices.json"), devices.to_string()).unwrap();
         let running = crate::serve::start(crate::serve::Config {

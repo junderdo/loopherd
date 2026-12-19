@@ -1417,3 +1417,115 @@ fn an_upgrade_refused_with_403_quota_exceeded_or_429_rate_limited_refuses_the_wr
 
     assert_eq!(refusals, [Err(over_quota("w1")), Err(too_fast("w2", 250))]);
 }
+
+#[test]
+fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_its_tell() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::host_loop::HostLoop;
+    use crate::host_loop::requests::{Desk, Done, People, Request, Writer};
+    use crate::process::Procs;
+
+    let desk_dir = TempDir::new().unwrap();
+    let mut stores = EmbeddedAuthority::at(desk_dir.path());
+    for herd in ["alpha", "beta"] {
+        stores
+            .herds()
+            .create(herd, "repo = \"/src/app\"\n", &[])
+            .unwrap();
+    }
+    let member = serde_json::from_value(json!({
+        "name": "lh-1", "pane_id": "w9:p9", "session_id": null, "repo": "/r",
+        "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+        "created": "2026-12-17T00:00:00Z", "herd": "alpha",
+    }))
+    .unwrap();
+    stores.ledger_mut().record(member).unwrap();
+    let herdr = crate::herdr::fake::FakeHerdr::new(&[("w9", "desk")]).with_agent("lh-1");
+    herdr.set_screen("w9:p9", crate::subagent_view::screens::MAIN_VIEW);
+    let paths = crate::herd::Paths::under(desk_dir.path());
+    let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    let process = crate::ledger::Process {
+        pid,
+        start: crate::process::ProcFs.start(pid).unwrap(),
+    };
+
+    let remote_dir = TempDir::new().unwrap();
+    write_devices(
+        remote_dir.path(),
+        &[("desktop", "tok-desktop"), ("laptop", "tok-laptop")],
+    );
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: remote_dir.path().join("authority"),
+        log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
+        head_timeout: super::HEAD_TIMEOUT,
+    })
+    .unwrap();
+    let desktop = client(&running, "tok-desktop");
+    let laptop = client(&running, "tok-laptop");
+    let host = HostLoop {
+        log: &desktop,
+        label: Writer::Device("desktop".into()),
+        desk: Desk {
+            authority: stores,
+            paths: &paths,
+            herdr: &herdr,
+            procs: &crate::process::ProcFs,
+            process,
+            claude_dir: None,
+            live: |session| session.to_string(),
+            spawn_waiter: |_, _| Ok(()),
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people: People::Remote,
+        },
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        places: Some(desk_dir.path().join("authority/host")),
+        request_poll: Duration::from_millis(10),
+    };
+
+    let laptop_state = TempDir::new().unwrap();
+    let mut joined = crate::joined::JoinedAuthority::new(
+        Arc::new(laptop.clone()),
+        laptop_state.path(),
+        &[7; 32],
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let (herds, members, done) = std::thread::scope(|scope| {
+        let stopping = stop.clone();
+        scope.spawn(move || host.run(stopping));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while joined.herds().names().unwrap_or_default().len() < 2 && Instant::now() < deadline {
+            let _ = joined.sync();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let herds = joined.herds().names().unwrap();
+        let members = joined.ledger().entries().unwrap();
+        let follow =
+            |herd: &str, cursor: u64| Box::new(laptop.follow(herd, cursor)) as Box<dyn Follow>;
+        let tell = Request::Tell {
+            member: "lh-1".into(),
+            text: "rebase".into(),
+        };
+        let done = joined.send(&follow, "alpha", "laptop-1", &tell, Duration::from_secs(20));
+        stop.store(true, Ordering::SeqCst);
+        (herds, members, done)
+    });
+
+    assert_eq!(herds, ["alpha", "beta"]);
+    assert!(members.contains_key("lh-1"));
+    assert_eq!(
+        done.unwrap(),
+        Done {
+            code: 0,
+            message: "told lh-1; it's working".into(),
+        }
+    );
+    assert_eq!(
+        herdr.prompts(),
+        [("lh-1".to_string(), "rebase".to_string())]
+    );
+}
