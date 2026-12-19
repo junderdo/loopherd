@@ -352,6 +352,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D344](decisions/D344.md) | From LH-999, amends D258: a shepherd `s` start that judges its prompt delivered only from a block after a failed prompt reports it unprompted with the line to send, keeping the handoff used; `agent prompt`'s `agent_not_ready` is confirmed to type nothing. |
 | [D345](decisions/D345.md) | From LH-1057, amends D243, D140: the shepherd counts a led herd's two unwatched rounds per run of its watch, not across runs, so a run that wakes before its second round every time never covers that herd's attended `merged`; the grill's close-out prompt announces it, and nothing does for a grill that can't prompt. |
 | [D347](decisions/D347.md) | From LH-1010, amends D259: doctor's `release` lookup is also skipped when config and state can't be found or `config.toml` can't be read or isn't valid TOML, since either may hide `doctor.release_check = false`. |
+| [D348](decisions/D348.md) | From LH-1042, amends D253: `scripts/install` takes a linked worktree's main checkout from `core.worktree` or the common dir's parent only when git agrees it is one, else records the worktree with a warning (bare repo, separate git dir); records a main checkout by the path it was reached by, keeping D185's commit when old and new checkouts resolve to the same directory; resolves local origins before comparing; warns of a marker-less clone only when trusted. |
 
 ## Emerging model
 
