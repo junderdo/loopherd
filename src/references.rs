@@ -319,7 +319,7 @@ mod tests {
     fn no_reference_names_a_card_or_this_repos_tracker() {
         for reference in &ALL {
             let text = reference.text();
-            for word in ["loopherd-cards", "loopherd-dev", "Trello", "trello", "LH-"] {
+            for word in ["loopherd-cards", "loopherd-core", "Trello", "trello", "LH-"] {
                 assert!(!text.contains(word), "{} names {word:?}", reference.topic);
             }
         }

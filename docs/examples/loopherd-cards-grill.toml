@@ -1,10 +1,10 @@
-# Append to ~/.config/loopherd/herds/loopherd-dev.toml, and link the main
+# Append to ~/.config/loopherd/herds/loopherd-core.toml, and link the main
 # checkout's docs/ beside it so prompt_file reads the repo's current grill
 # prompt (prompt_file is relative to the herds directory):
 #   ln -s <main checkout>/docs ~/.config/loopherd/herds/docs
 #
 # The shepherd starts a grill for a wayfinding:grilling card with
-# `loopherd add --no-focus loopherd-dev grill <n> docs <slug>`, sends its
+# `loopherd add --no-focus loopherd-core grill <n> docs <slug>`, sends its
 # background with `loopherd tell`, then focuses its pane with `herdr agent
 # focus` (D145; docs/agents/shepherd.md#grilling). Never list it in [queue] templates: feed doesn't spawn attended
 # templates. The herd's watch prints only its `done` (its PR, D250), `merged`

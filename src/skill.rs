@@ -1168,7 +1168,7 @@ pub(crate) mod tests {
             "trello",
             "junderdo",
             "loopherd-cards",
-            "loopherd-dev",
+            "loopherd-core",
             "docs/",
             "cargo",
         ] {
