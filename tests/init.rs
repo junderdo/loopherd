@@ -8972,6 +8972,22 @@ fn the_grill_prompt_reports_its_handed_in_pr_as_its_one_loopherd_command() {
 }
 
 #[test]
+fn the_grill_prompt_merges_origin_main_on_a_conflict_and_never_rebases() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+
+    let prompt = grill_prompt(&fixture);
+
+    assert_has(
+        &prompt,
+        &[
+            "fix it,\n  merge origin/main where it conflicts (never rebase or force-push), push,\n  \
+           and report `done` again.",
+        ],
+    );
+}
+
+#[test]
 fn the_grill_fallback_is_at_most_four_lines() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
