@@ -4833,6 +4833,29 @@ mod tests {
         m.ledger(&[running]);
     }
 
+    /// The worktrees warning doctor gives on Windows for each of `herds` made by
+    /// [`Machine::herd`], whose root is long only when the test's temp dir is long.
+    fn long_root_warnings(m: &Machine, herds: &[&str]) -> Vec<String> {
+        herds
+            .iter()
+            .filter_map(|herd| {
+                let repo = m.dir.path().join(format!("repos/{herd}"));
+                let slot = crate::worktree::worktree_path(&repo, "member");
+                let root = slot.parent().unwrap().display().to_string();
+                let length = root.chars().count();
+                (length > LONG_WORKTREES_ROOT).then(|| {
+                    format!(
+                        "warning herd {herd} worktrees: {root} is {length} characters, over \
+                         {LONG_WORKTREES_ROOT}: its members' clones sit under it, and Windows \
+                         tools such as MSVC, Unreal's build tools and Git Bash stop at 260; fix: \
+                         move the repo to a shorter path, then loopherd herd set {herd} repo \
+                         '\"<path>\"'"
+                    )
+                })
+            })
+            .collect()
+    }
+
     #[test]
     fn on_native_windows_the_sandbox_probes_give_way_to_one_fact() {
         let mut m = machine(&ALL);
@@ -4841,7 +4864,7 @@ mod tests {
 
         let (out, _) = run(&m, &herdr());
 
-        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+        assert_eq!(problems(&m, &herdr()), long_root_warnings(&m, &["h"]));
         let sandbox: Vec<&str> = out.lines().filter(|l| l.contains(" sandbox:")).collect();
         assert_eq!(
             sandbox,
@@ -4990,15 +5013,15 @@ mod tests {
             .filter(|p| p.contains("herd h"))
             .collect();
 
-        assert_eq!(
-            found,
-            [
-                "failure herd h merge_guard: lead-h can't start with merge_guard = \
-                 \"credentials\": Claude Code has no sandbox on native Windows, and without \
-                 its sandbox the lead could read your GitHub credentials; fix: loopherd herd \
-                 set h lead.merge_guard '\"hook\"', or run the herd in WSL2"
-            ]
-        );
+        let mut expected = vec![
+            "failure herd h merge_guard: lead-h can't start with merge_guard = \
+             \"credentials\": Claude Code has no sandbox on native Windows, and without \
+             its sandbox the lead could read your GitHub credentials; fix: loopherd herd \
+             set h lead.merge_guard '\"hook\"', or run the herd in WSL2"
+                .to_string(),
+        ];
+        expected.extend(long_root_warnings(&m, &["h"]));
+        assert_eq!(found, expected);
     }
 
     #[test]
@@ -5041,16 +5064,15 @@ mod tests {
         let root = crate::worktree::worktree_path(&deep, "b");
         let root = root.parent().unwrap().display().to_string();
 
-        assert_eq!(
-            problems(&m, &herdr()),
-            [format!(
-                "warning herd deep worktrees: {root} is {} characters, over 80: its members' \
-                 clones sit under it, and Windows tools such as MSVC, Unreal's build tools and \
-                 Git Bash stop at 260; fix: move the repo to a shorter path, then loopherd herd \
-                 set deep repo '\"<path>\"'",
-                root.chars().count()
-            )]
-        );
+        let mut expected = vec![format!(
+            "warning herd deep worktrees: {root} is {} characters, over 80: its members' \
+             clones sit under it, and Windows tools such as MSVC, Unreal's build tools and \
+             Git Bash stop at 260; fix: move the repo to a shorter path, then loopherd herd \
+             set deep repo '\"<path>\"'",
+            root.chars().count()
+        )];
+        expected.extend(long_root_warnings(&m, &["short"]));
+        assert_eq!(problems(&m, &herdr()), expected);
 
         m.install.native_windows = false;
         m.install.sandbox = Ok(Sockets::Blocked);
@@ -6731,25 +6753,16 @@ mod tests {
         );
 
         // Where only the pin is exposed, reviving pins this env's instead.
-        let elsewhere = tempfile::tempdir().unwrap();
-        m.setup.as_mut().unwrap().paths.env = temp_env(elsewhere.path(), os_tmp.path());
+        m.setup.as_mut().unwrap().paths.env = temp_env(Path::new("/srv/next"), os_tmp.path());
         let found = problems(&m, &herdr());
-        let head = format!(
-            "warning herd h sandbox temp dir: lead-h's settings pin {} as its sandbox's open \
-             temp dir, but this env gives {}, which its next start would pin",
-            open_roots_shown(&root, os_tmp.path()),
-            open_roots_shown(elsewhere.path(), os_tmp.path())
-        );
-        let fixes = [
-            "; fix: run loopherd doctor from the shell that starts its lead, or quit its Claude \
-             and run loopherd revive --name lead-h to pin this env's",
-            "; fix: move its repo out of it, or run loopherd doctor from the shell that starts \
-             its lead",
-        ];
         assert!(
-            found
-                .iter()
-                .any(|p| p.starts_with(&head) && fixes.iter().any(|fix| p.ends_with(fix))),
+            found.contains(&format!(
+                "warning herd h sandbox temp dir: lead-h's settings pin {} as its sandbox's open \
+                 temp dir, but this env gives /srv/next/{uid}, which its next start would pin; \
+                 fix: run loopherd doctor from the shell that starts its lead, or quit its \
+                 Claude and run loopherd revive --name lead-h to pin this env's",
+                open_roots_shown(&root, os_tmp.path())
+            )),
             "{found:?}"
         );
         assert!(
