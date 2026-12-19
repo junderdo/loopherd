@@ -34,21 +34,44 @@ fn dir(state: &Path, socket: &Path) -> PathBuf {
         .to_string_lossy()
         .replace('%', "%25")
         .replace('/', "%2F");
-    state.join("views").join(socket)
+    views_dir(state).join(socket)
+}
+
+fn views_dir(state: &Path) -> PathBuf {
+    state.join("views")
 }
 
 fn path(state: &Path, socket: &Path, pane: &str) -> PathBuf {
     dir(state, socket).join(format!("{pane}.json"))
 }
 
+/// Records the view and clears its socket's gone-stamp: the herdr is back.
 pub fn record(state: &Path, view: &OpenView) -> Result<()> {
+    record_racing(state, view, || {})
+}
+
+/// `before_persist` runs where another process's sweep can remove the dir.
+fn record_racing(state: &Path, view: &OpenView, mut before_persist: impl FnMut()) -> Result<()> {
+    let dir = dir(state, &view.socket);
     let path = path(state, &view.socket, &view.pane);
     let written = || format!("write {}", path.display());
-    fs::create_dir_all(dir(state, &view.socket)).with_context(written)?;
+    fs::create_dir_all(&dir).with_context(written)?;
     // Written beside the views, not among them, so a reopen never reads half a record.
     let mut temp = tempfile::NamedTempFile::new_in(state).with_context(written)?;
     serde_json::to_writer_pretty(&mut temp, view).with_context(written)?;
-    temp.persist(&path).with_context(written)?;
+    let _ = fs::remove_file(gone_stamp(&dir));
+    for attempt in 1.. {
+        before_persist();
+        match temp.persist(&path) {
+            Ok(_) => break,
+            // A sweep removed the emptied dir; make it again.
+            Err(e) if e.error.kind() == io::ErrorKind::NotFound && attempt < 3 => {
+                temp = e.file;
+                fs::create_dir_all(&dir).with_context(written)?;
+            }
+            Err(e) => return Err(e.error).with_context(written),
+        }
+    }
     Ok(())
 }
 
@@ -65,12 +88,16 @@ pub fn forget(state: &Path, socket: &Path, pane: &str) -> Result<()> {
 
 /// The panes of the views recorded on the herdr at `socket`. After a restart
 /// each is a bare shell that belongs to its view's reopen, not to a member.
+/// A record matches whatever form of the socket path its view saw.
 pub fn recorded_panes(state: &Path, socket: &Path) -> Vec<String> {
-    fs::read_dir(dir(state, socket))
+    fs::read_dir(views_dir(state))
         .into_iter()
         .flatten()
         .flatten()
+        .flat_map(|socket_dir| fs::read_dir(socket_dir.path()).into_iter().flatten())
+        .flatten()
         .filter_map(|e| serde_json::from_slice::<OpenView>(&fs::read(e.path()).ok()?).ok())
+        .filter(|view| crate::worktree::same_dir(&view.socket, socket))
         .map(|view| view.pane)
         .collect()
 }
@@ -959,6 +986,37 @@ mod tests {
         sweep_at(state.path(), t0 + MONTH);
 
         assert!(path(state.path(), &socket, "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_herdr_that_comes_back_and_records_a_view_restarts_the_month() {
+        let state = tempfile::tempdir().unwrap();
+        let named = Path::new("/nonexistent/named.sock");
+        record(state.path(), &on_socket(named, "w1:p2")).unwrap();
+        let t0 = SystemTime::now();
+        sweep_at(state.path(), t0);
+        record(state.path(), &on_socket(named, "w1:p3")).unwrap();
+
+        sweep_at(state.path(), t0 + MONTH);
+
+        assert!(path(state.path(), named, "w1:p3").exists());
+    }
+
+    #[test]
+    fn a_record_whose_dir_a_sweep_removes_before_it_lands_still_lands() {
+        let state = tempfile::tempdir().unwrap();
+        let named = Path::new("/nonexistent/named.sock");
+        let mut swept = false;
+
+        record_racing(state.path(), &on_socket(named, "w1:p2"), || {
+            if !swept {
+                fs::remove_dir(dir(state.path(), named)).unwrap();
+                swept = true;
+            }
+        })
+        .unwrap();
+
+        assert!(path(state.path(), named, "w1:p2").exists());
     }
 
     #[test]

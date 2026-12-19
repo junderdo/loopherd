@@ -2178,7 +2178,14 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
         config,
         view_pane,
     };
-    let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let forget = || {
+        if let Some(view) = recorded
+            && let Err(e) = view_pane::restore::forget(&state, &view.socket, &view.pane)
+        {
+            eprintln!("loopherd view: warning: {e:#}");
+        }
+    };
+    let run = || {
         tui::run(
             CliHerdr,
             subscriber,
@@ -2193,12 +2200,16 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
                 .ok()
                 .filter(|n| !n.is_empty()),
         )
-    }));
-    if let Some(view) = recorded
-        && !view_record_outlives(&exit)
-        && let Err(e) = view_pane::restore::forget(&state, &view.socket, &view.pane)
-    {
-        eprintln!("loopherd view: warning: {e:#}");
+    };
+    run_recorded(run, forget)
+}
+
+/// Runs a view, forgetting its record unless herdr stopping ended it. A panic
+/// forgets it too before unwinding on.
+fn run_recorded(run: impl FnOnce() -> Result<i32>, forget: impl FnOnce()) -> Result<i32> {
+    let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    if !view_record_outlives(&exit) {
+        forget();
     }
     exit.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
@@ -4937,17 +4948,30 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn only_a_view_stopped_by_sighup_or_sigterm_keeps_its_record() {
-        let panicked: std::thread::Result<Result<i32>> = Err(Box::new("boom"));
+        let exit = |code: Option<i32>| code.ok_or_else(|| anyhow!("herdr reader thread stopped"));
         let cases = [
-            (Ok(Ok(0)), false),
-            (Ok(Ok(128 + libc::SIGHUP)), true),
-            (Ok(Ok(128 + libc::SIGTERM)), true),
-            (Ok(Err(anyhow!("herdr reader thread stopped"))), false),
-            (panicked, false),
+            (Some(0), false),
+            (Some(128 + libc::SIGHUP), true),
+            (Some(128 + libc::SIGTERM), true),
+            (None, false),
         ];
-        for (exit, kept) in cases {
-            assert_eq!(view_record_outlives(&exit), kept, "{exit:?}");
+        for (code, kept) in cases {
+            let mut forgot = false;
+            let ran = run_recorded(|| exit(code), || forgot = true);
+            assert_eq!(!forgot, kept, "{ran:?}");
+            assert_eq!(format!("{ran:?}"), format!("{:?}", exit(code)));
         }
+    }
+
+    #[test]
+    fn a_view_that_panics_forgets_its_record_then_panics_on() {
+        let forgot = std::cell::Cell::new(false);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_recorded(|| panic!("boom"), || forgot.set(true))
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"boom"));
+        assert!(forgot.get());
     }
 
     #[test]
