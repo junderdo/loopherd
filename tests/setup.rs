@@ -40,7 +40,8 @@ impl Config {
 
     fn env(&self, cmd: &mut Command) {
         cmd.env("LOOPHERD_CONFIG_DIR", &self.dir)
-            .env("XDG_STATE_HOME", self.dir.join("state"));
+            .env("XDG_STATE_HOME", self.dir.join("state"))
+            .env_remove("LOOPHERD_BROKER_OF");
     }
 
     /// Runs setup in a new session, so it has no terminal at all.
