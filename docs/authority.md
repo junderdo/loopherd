@@ -123,7 +123,8 @@ joined https://192.168.1.20:7443 as laptop
 
 `join` then keeps the certificate's fingerprint and this machine's token in
 the config dir's `authority/client.json`, and sets
-`authority = "https://192.168.1.20:7443"` in its `config.toml`. Every
+`authority = "https://192.168.1.20:7443"` and `host = "<device name>"` in
+its `config.toml`. Every
 later connection to the host refuses any other certificate. A later `join`
 doesn't use the kept one: it trusts no earlier fingerprint, so compare the
 fingerprints again on every `join`, re-pairing included.
@@ -140,7 +141,13 @@ pairing code:
 
 - **The device name** is how the host lists this machine. It defaults to
   the hostname; pass `--device <name>` to pick another (letters, digits,
-  `-`, `_` and `.`, up to 64).
+  `-`, `_` and `.`, up to 64). It is also this machine's host label, the
+  `host` a member running here records in the ledger (D328). The serving
+  machine's label is its own `config.toml` `host`, defaulting to its
+  hostname; a record without `host` runs on its herd's host. Each machine
+  acts on the panes, worktrees and herdr of its own members only:
+  `status` shows another host's member as `on <host>`, and `retire` or
+  `release` of one refuses with `<name> runs on <host>; run it there`.
 - **A wrong or expired code** fails with `bad_pairing_code` and leaves a
   good code good, so retype it, or run `pair` again if 10 minutes passed.
   A name already paired fails with `device_exists`; pick another with
@@ -294,17 +301,61 @@ A command that loses its connection sends its request again, and the host
 still runs it only once. One that gets no answer in 10 minutes stops
 waiting; the host still runs it, and `watch` shows when it's done.
 
-Commands that start, stop or change members or herd files run only on the
-host, and refuse here, naming the host:
+A joined machine runs its own members of the host's herds
+([D328](decisions/D328.md)): `loopherd add <herd> <template> <param>…` or
+`loopherd spawn` starts the member in this machine's herdr, its record
+naming this machine's `host` label. Its record, reports, marks and handoff
+live in this machine's state dir, as on any machine, and its Claude hooks
+work as there; the herd's file, its pause and the other hosts' members come
+from what this machine last read from the host, with no network needed.
+`add` refuses a name another host's member holds, and counts that host's
+members against the queue's `max`. Each such command queues the writes it
+made for the host in `$STATE/authority/outbox/<herd>.jsonl`; a `spawn`
+outside any herd queues nothing. Hooks, `report` and `handoff` see only this
+machine's members, so a pane id the host's member also has never matches it.
 
-```text
-loopherd spawn: `spawn` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
+`loopherd host` sends the outbox, keeping running until stopped:
+
+```sh
+loopherd host
 ```
 
-They are `spawn`, `add`, `retire`, `release`, `revive`, `lead`, `restart`,
-`view`, `init` and `herd set`, `unset`, `upgrade` and `remove`. `read`
-refuses too: it shows a member's screen, which never leaves the host. No
-members run on a joined machine, so its Claude hooks do nothing.
+Each second, and at once when herdr shows a change, it reads the host's
+herds into this machine's copy, queues its members' pane states from this
+machine's herdr, and sends each herd's queued writes in order, one at a
+time. A write that fails holds up the rest of its herd until the next pass.
+It refuses on a machine that isn't joined, and when `config.toml`'s `host`
+isn't the device it paired as. `doctor` fails on a joined machine with live
+members of its own while no `loopherd host` runs.
+
+Commands that stop or change members or herd files run only on the host,
+and refuse here, naming the host:
+
+```text
+loopherd retire: `retire` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
+```
+
+They are `retire`, `release`, `revive`, `restart`, `view`, `init` and
+`herd set`, `unset`, `upgrade` and `remove`. `read` refuses too: it shows
+a member's screen, which never leaves the host. `lead` refuses with `a lead
+runs on its herd's host (D211)`.
+
+A machine's `config.toml` says where a herd's members find their repo and
+which gh account they act as on it ([D328](decisions/D328.md),
+[D350](decisions/D350.md)):
+
+```toml
+[repos]
+alpha = "~/src/alpha"   # else the herd's repo, ~ expanded on this machine
+
+[gh_accounts]
+alpha = "lapuser"       # a joined machine's {gh_account}; else the herd's recorded account
+```
+
+On a joined machine, `add` refuses when the repo isn't a directory there:
+`alpha's repo <path> isn't on laptop; clone it there or set [repos] alpha
+in config.toml`. `spawn`, `add` and `lead` take `--host <label>`; only this
+machine's label is accepted for now.
 
 ## 9. Steer from a phone
 

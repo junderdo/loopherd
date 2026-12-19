@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::authority::{Authority, EmbeddedAuthority};
@@ -17,6 +17,7 @@ use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Process};
 use crate::pause;
 use crate::process::Procs;
+use crate::report::Entry;
 use crate::requester::Requester;
 use crate::serve::{Person, Role, Trust};
 
@@ -51,12 +52,60 @@ pub enum People {
 /// A request a client may send, as `docs/protocol.md` ("Requests") gives its body.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
-    Tell { member: String, text: String },
-    Feed { dry_run: bool, ready_timeout: u64 },
-    Pause { reason: Option<String> },
+    Tell {
+        member: String,
+        text: String,
+    },
+    Feed {
+        dry_run: bool,
+        ready_timeout: u64,
+    },
+    Pause {
+        reason: Option<String>,
+    },
     Resume,
     MarkRead,
+    MemberSet {
+        member: String,
+        record: Box<AgentRecord>,
+    },
+    MemberRemoved {
+        member: String,
+    },
+    MailboxAppend {
+        member: String,
+        index: usize,
+        entry: Entry,
+    },
+    MarkSet {
+        member: String,
+        mark: String,
+        text: String,
+    },
+    MarkRemoved {
+        member: String,
+        mark: String,
+    },
+    HandoffWritten {
+        member: String,
+        written_at: String,
+    },
+    PaneState {
+        member: String,
+        state: String,
+    },
 }
+
+/// The verbs a member's host sends to write that member's stores here.
+pub const HOST_VERBS: [&str; 7] = [
+    "member_set",
+    "member_removed",
+    "mailbox_append",
+    "mark_set",
+    "mark_removed",
+    "handoff_written",
+    "pane_state",
+];
 
 impl Request {
     pub fn verb(&self) -> &'static str {
@@ -66,6 +115,31 @@ impl Request {
             Request::Pause { .. } => "pause",
             Request::Resume => "resume",
             Request::MarkRead => "mark_read",
+            Request::MemberSet { .. } => "member_set",
+            Request::MemberRemoved { .. } => "member_removed",
+            Request::MailboxAppend { .. } => "mailbox_append",
+            Request::MarkSet { .. } => "mark_set",
+            Request::MarkRemoved { .. } => "mark_removed",
+            Request::HandoffWritten { .. } => "handoff_written",
+            Request::PaneState { .. } => "pane_state",
+        }
+    }
+
+    /// The member a host verb writes; `None` for the other verbs.
+    fn host_member(&self) -> Option<&str> {
+        match self {
+            Request::MemberSet { member, .. }
+            | Request::MemberRemoved { member }
+            | Request::MailboxAppend { member, .. }
+            | Request::MarkSet { member, .. }
+            | Request::MarkRemoved { member, .. }
+            | Request::HandoffWritten { member, .. }
+            | Request::PaneState { member, .. } => Some(member),
+            Request::Tell { .. }
+            | Request::Feed { .. }
+            | Request::Pause { .. }
+            | Request::Resume
+            | Request::MarkRead => None,
         }
     }
 
@@ -85,6 +159,22 @@ impl Request {
             }
             Request::Pause { reason } => body["reason"] = json!(reason),
             Request::Resume | Request::MarkRead => {}
+            Request::MemberSet { record, .. } => body["record"] = json!(record),
+            Request::MemberRemoved { .. } => {}
+            Request::MailboxAppend { index, entry, .. } => {
+                body["index"] = json!(index);
+                body["entry"] = json!(entry);
+            }
+            Request::MarkSet { mark, text, .. } => {
+                body["mark"] = json!(mark);
+                body["text"] = json!(text);
+            }
+            Request::MarkRemoved { mark, .. } => body["mark"] = json!(mark),
+            Request::HandoffWritten { written_at, .. } => body["written_at"] = json!(written_at),
+            Request::PaneState { state, .. } => body["state"] = json!(state),
+        }
+        if let Some(member) = self.host_member() {
+            body["member"] = json!(member);
         }
         body
     }
@@ -97,6 +187,10 @@ impl Request {
                 .map(str::to_string)
                 .ok_or_else(|| format!("a {} request needs {key}", body["verb"]))
         };
+        fn parsed<T: serde::de::DeserializeOwned>(body: &Value, key: &str) -> Result<T, String> {
+            serde_json::from_value(body[key].clone())
+                .map_err(|e| format!("refused: a {} request's {key}: {e}", body["verb"]))
+        }
         match body["verb"].as_str() {
             Some("tell") => Ok(Request::Tell {
                 member: text("member")?,
@@ -111,8 +205,42 @@ impl Request {
             }),
             Some("resume") => Ok(Request::Resume),
             Some("mark_read") => Ok(Request::MarkRead),
+            Some("member_set") => Ok(Request::MemberSet {
+                member: text("member")?,
+                record: parsed(body, "record")?,
+            }),
+            Some("member_removed") => Ok(Request::MemberRemoved {
+                member: text("member")?,
+            }),
+            Some("mailbox_append") => Ok(Request::MailboxAppend {
+                member: text("member")?,
+                index: body["index"]
+                    .as_u64()
+                    .ok_or_else(|| "a mailbox_append request needs index".to_string())?
+                    as usize,
+                entry: parsed(body, "entry")?,
+            }),
+            Some("mark_set") => Ok(Request::MarkSet {
+                member: text("member")?,
+                mark: text("mark")?,
+                text: text("text")?,
+            }),
+            Some("mark_removed") => Ok(Request::MarkRemoved {
+                member: text("member")?,
+                mark: text("mark")?,
+            }),
+            Some("handoff_written") => Ok(Request::HandoffWritten {
+                member: text("member")?,
+                written_at: text("written_at")?,
+            }),
+            Some("pane_state") => Ok(Request::PaneState {
+                member: text("member")?,
+                state: text("state")?,
+            }),
             _ => Err(format!(
-                "refused: the host runs only tell, feed, pause, resume and mark_read, not {}",
+                "refused: the host runs only tell, feed, pause, resume, mark_read and the host verbs \
+                 {}, not {}",
+                HOST_VERBS.join(", "),
                 body["verb"]
             )),
         }
@@ -276,7 +404,17 @@ impl Requests {
         while !self.stop.load(Ordering::SeqCst)
             && let Some((seq, body)) = self.waiting.entry(herd.into()).or_default().pop_first()
         {
-            let done = done_body(seq, &body, &desk.run(herd, &body));
+            let (mut done, logged) = desk.run(herd, &body);
+            if let Some(logged) = logged {
+                let id = self.writer.id(&format!("{}-{seq}", logged.name));
+                if let Err(e) = log.append(herd, &id, logged.body) {
+                    done = Done {
+                        code: 1,
+                        message: format!("append {id}: {e}"),
+                    };
+                }
+            }
+            let done = done_body(seq, &body, &done);
             self.unsent
                 .entry(herd.into())
                 .or_default()
@@ -519,28 +657,38 @@ fn done_body(seq: u64, request: &Value, done: &Done) -> Value {
     })
 }
 
+/// An event a host verb with no file on this host adds to the log itself,
+/// under the write ID `<name>-<seq>` of its request's `seq`.
+struct Logged {
+    name: &'static str,
+    body: Value,
+}
+
 impl Desk<'_> {
     /// Runs `body`, a request in `herd`'s log, on this host.
-    pub fn run(&self, herd: &str, body: &Value) -> Done {
+    fn run(&self, herd: &str, body: &Value) -> (Done, Option<Logged>) {
         let request = match Request::parse(body) {
             Ok(request) => request,
             Err(why) => {
-                return Done {
+                let done = Done {
                     code: REFUSED,
                     message: why,
                 };
+                return (done, None);
             }
         };
         let mut kept = Kept::default();
         let actor = match self.actor(body) {
             Ok(actor) => actor,
             Err(e) => {
-                return Done {
+                let done = Done {
                     code: 1,
                     message: format!("{e:#}"),
                 };
+                return (done, None);
             }
         };
+        let mut logged = None;
         let ran = match request {
             Request::Tell { member, text } => self.tell(herd, &member, text, &actor, &mut kept),
             Request::Feed {
@@ -563,15 +711,155 @@ impl Desk<'_> {
                 );
                 Ok(0)
             }
+            host_verb => self
+                .host_verb(herd, host_verb, &actor, &mut kept)
+                .map(|(code, event)| {
+                    logged = event;
+                    code
+                }),
         };
         let code = ran.unwrap_or_else(|e| {
             kept.0.push(format!("{e:#}"));
             1
         });
-        Done {
+        let done = Done {
             code,
             message: kept.0.join("\n"),
+        };
+        (done, logged)
+    }
+
+    /// Writes a member's host's change to this machine's stores, or returns
+    /// the event to log for one this machine keeps no file of.
+    fn host_verb(
+        &self,
+        herd: &str,
+        request: Request,
+        actor: &Actor,
+        kept: &mut Kept,
+    ) -> Result<(i32, Option<Logged>)> {
+        let entries = self.authority.ledger().entries()?;
+        if let Some(why) = self.refusal(herd, &request, actor, &entries) {
+            kept.0.push(format!("refused: {why}"));
+            return Ok((REFUSED, None));
         }
+        let mut authority = self.authority.clone();
+        let marks = self.authority.mailboxes().marks();
+        let event = |name, body: Value| Some(Logged { name, body });
+        let logged = match request {
+            Request::MemberSet { member, record } => {
+                let ledger = authority.ledger_mut();
+                match entries.contains_key(&member) {
+                    true => drop(ledger.update(&member, &mut |r| {
+                        *r = (*record).clone();
+                        Ok(())
+                    })?),
+                    false => ledger.record(*record)?,
+                }
+                None
+            }
+            Request::MemberRemoved { member } => {
+                authority.ledger_mut().remove(&member)?;
+                None
+            }
+            Request::MailboxAppend {
+                member,
+                index,
+                entry,
+            } => {
+                let mailboxes = self.authority.mailboxes();
+                if !mailboxes.append_unless(&member, &entry, &|held| held.len() != index)? {
+                    let (held, _) = mailboxes.history(&member)?;
+                    if held.get(index) != Some(&entry) {
+                        bail!(
+                            "{member}'s mailbox holds {} entries, so entry {index} can't be appended",
+                            held.len()
+                        );
+                    }
+                }
+                None
+            }
+            Request::MarkSet { member, mark, text } => {
+                marks.write(&member, &mark, &text)?;
+                None
+            }
+            Request::MarkRemoved { member, mark } => {
+                marks.remove(&member, &mark)?;
+                None
+            }
+            Request::HandoffWritten { member, written_at } => event(
+                "handoff",
+                json!({"kind": "handoff.written", "member": member, "written_at": written_at, "actor": "host"}),
+            ),
+            Request::PaneState { member, state } => event(
+                "pane",
+                json!({"kind": "pane.state", "member": member, "state": state, "actor": "host"}),
+            ),
+            other => bail!("{} isn't a host verb", other.verb()),
+        };
+        Ok((0, logged))
+    }
+
+    /// Why `request`, a host verb, may not write here: only the device a
+    /// member runs on writes it, as an owner, and never as this machine.
+    fn refusal(
+        &self,
+        herd: &str,
+        request: &Request,
+        actor: &Actor,
+        entries: &BTreeMap<String, AgentRecord>,
+    ) -> Option<String> {
+        let verb = request.verb();
+        let member = request.host_member()?;
+        let Some(device) = actor.device.as_deref() else {
+            return Some(format!(
+                "a {verb} request must come from a member's host device"
+            ));
+        };
+        if actor.role != Role::Owner {
+            return Some(format!("only an owner's device may send {verb}"));
+        }
+        let here = self.authority.ledger().host();
+        if Some(device) == here {
+            return Some(format!(
+                "{device} is this machine; its members' stores are written here directly"
+            ));
+        }
+        if let Request::MarkSet { mark, .. } | Request::MarkRemoved { mark, .. } = request
+            && !is_mark_name(mark)
+        {
+            return Some(format!("{mark:?} isn't a mark name"));
+        }
+        let runs_on = |record: &AgentRecord| record.host.clone().or(here.map(str::to_string));
+        if let Request::MemberSet { record, .. } = request {
+            if let Err(e) = crate::spawn::validate_name(member) {
+                return Some(format!("{e:#}"));
+            }
+            if record.name != member {
+                return Some(format!("the record names {}, not {member}", record.name));
+            }
+            if record.herd.as_deref() != Some(herd) {
+                return Some(format!("{member}'s record isn't of herd {herd}"));
+            }
+            if record.host.as_deref() != Some(device) {
+                let host = runs_on(record).unwrap_or_else(|| "this machine".into());
+                return Some(format!("{member}'s record runs on {host}, not {device}"));
+            }
+        }
+        let Some(stored) = entries.get(member) else {
+            return match request {
+                Request::MemberSet { .. } | Request::MemberRemoved { .. } => None,
+                _ => Some(format!("{member} isn't in the ledger")),
+            };
+        };
+        if stored.herd.as_deref() != Some(herd) {
+            return Some(format!("{member} isn't a member of herd {herd}"));
+        }
+        if stored.host.as_deref() != Some(device) {
+            let host = runs_on(stored).unwrap_or_else(|| "this machine".into());
+            return Some(format!("{member} runs on {host}, not {device}"));
+        }
+        None
     }
 
     fn tell(
@@ -620,10 +908,12 @@ impl Desk<'_> {
     /// authority names people this host can't read: each is the host's own person.
     fn actor(&self, body: &Value) -> Result<Actor> {
         let id = body["actor"]["person"].as_str();
+        let device = body["actor"]["device"].as_str().map(str::to_string);
         let Some(id) = id.filter(|_| self.people == People::Local) else {
             return Ok(Actor {
                 requester: Requester::host(self.paths.config_dir()),
                 role: Role::Owner,
+                device,
             });
         };
         let people = self.people()?;
@@ -634,6 +924,7 @@ impl Desk<'_> {
         Ok(Actor {
             requester: Requester::of(person),
             role: person.role,
+            device,
         })
     }
 
@@ -698,6 +989,8 @@ impl Desk<'_> {
 struct Actor {
     requester: Requester,
     role: Role,
+    /// The device its authority stamped on the request, if any.
+    device: Option<String>,
 }
 
 impl Actor {
@@ -711,6 +1004,18 @@ impl Actor {
         self.role == Role::Owner
             || (self.requester.person.is_some() && self.requester.person.as_deref() == started_by)
     }
+}
+
+/// Whether `mark` names a member's mark file and nothing beside it.
+fn is_mark_name(mark: &str) -> bool {
+    let reserved = mark == "jsonl" || mark.ends_with(".lock") || mark.ends_with(".new");
+    !reserved
+        && !mark.starts_with('.')
+        && !mark.contains("..")
+        && !mark.is_empty()
+        && mark
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// A member with no `started_by` is the host's owner person's.
@@ -752,6 +1057,7 @@ mod tests {
     use super::*;
     use crate::herd_log::{Follow, Followed, InProcessLog};
     use crate::herdr::fake::FakeHerdr;
+    use crate::report::{Body, Kind};
     use crate::subagent_view::screens::MAIN_VIEW;
 
     const PANE: &str = "w9:p9";
@@ -953,7 +1259,7 @@ mod tests {
     }
 
     #[test]
-    fn a_verb_outside_the_five_is_refused_and_runs_nothing() {
+    fn a_verb_the_host_does_not_run_is_refused_and_runs_nothing() {
         let host = Host::new();
         host.send(
             "alpha",
@@ -1675,6 +1981,347 @@ mod tests {
         );
     }
 
+    /// The host serves as `desktop`, with `with_people`'s people.
+    fn serving_as_desktop(host: &Host) {
+        with_people(host);
+        std::fs::write(host.state().join("config.toml"), "host = \"desktop\"\n").unwrap();
+    }
+
+    fn on(device: &str, person: &str, mut request: Value) -> Value {
+        request["actor"] = json!({"person": person, "device": device});
+        request
+    }
+
+    fn laptop(request: Value) -> Value {
+        on("laptop", "p-olive", request)
+    }
+
+    fn laptops(name: &str) -> AgentRecord {
+        AgentRecord {
+            host: Some("laptop".into()),
+            ..member(name, "alpha")
+        }
+    }
+
+    fn running_on_laptop(host: &Host, name: &str) {
+        let mut authority = EmbeddedAuthority::at(host.state());
+        authority.ledger_mut().record(laptops(name)).unwrap();
+    }
+
+    fn reported(text: &str) -> Value {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let entry = Entry::new(at, Body::report(Kind::Done, text));
+        serde_json::to_value(entry).unwrap()
+    }
+
+    fn host_verb(verb: &str, member: &str, fields: Value) -> Value {
+        let mut body = json!({"kind": "request", "verb": verb, "member": member});
+        for (key, value) in fields.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body
+    }
+
+    /// Each `request.done` of `herd`'s log, as `(code, message)`.
+    fn answers(host: &Host, herd: &str) -> Vec<(i64, String)> {
+        host.dones(herd)
+            .into_iter()
+            .map(|(_, done)| {
+                (
+                    done["code"].as_i64().unwrap(),
+                    done["message"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    }
+
+    fn publish(host: &Host) {
+        let stores = EmbeddedAuthority::at(host.state());
+        let mirror =
+            super::super::mirror::Mirror::new(&stores, &*host.log, host.state(), Writer::Authority);
+        let pass = mirror.pass(None);
+        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+    }
+
+    fn kinds_for(host: &Host, member: &str) -> Vec<String> {
+        host.log
+            .read_after("alpha", 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.body["member"] == member && e.body["kind"] != "request")
+            .map(|e| e.body["kind"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_laptops_member_set_mailbox_append_and_mark_set_reach_the_desktops_files_once() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        let record = laptops("lt-1");
+        let requests = [
+            host_verb(
+                "member_set",
+                "lt-1",
+                json!({"record": serde_json::to_value(&record).unwrap()}),
+            ),
+            host_verb(
+                "mailbox_append",
+                "lt-1",
+                json!({"index": 0, "entry": reported("shipped")}),
+            ),
+            host_verb("mark_set", "lt-1", json!({"mark": "pr", "text": "#12"})),
+        ];
+        for (n, request) in requests.iter().chain(&requests).enumerate() {
+            host.send("alpha", &format!("laptop-{n}"), laptop(request.clone()));
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        publish(&host);
+
+        let answered = answers(&host, "alpha");
+        assert_eq!(answered.len(), 6, "{answered:?}");
+        assert!(answered.iter().all(|(code, _)| *code == 0), "{answered:?}");
+        let authority = EmbeddedAuthority::at(host.state());
+        assert_eq!(authority.ledger().entries().unwrap()["lt-1"], record);
+        let (entries, _) = authority.mailboxes().history("lt-1").unwrap();
+        assert_eq!(
+            serde_json::to_value(entries).unwrap(),
+            json!([reported("shipped")])
+        );
+        let marks = authority.mailboxes().marks();
+        assert_eq!(marks.read("lt-1", "pr").unwrap().as_deref(), Some("#12"));
+        assert_eq!(
+            kinds_for(&host, "lt-1"),
+            ["ledger.member_set", "mailbox.appended", "marks.set"]
+        );
+    }
+
+    #[test]
+    fn a_laptops_pane_state_and_handoff_are_logged_once_and_the_mirror_keeps_them() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let at = "2026-12-17T10:00:00Z";
+        let pane = host_verb("pane_state", "lt-1", json!({"state": "working"}));
+        let handoff = host_verb("handoff_written", "lt-1", json!({"written_at": at}));
+        host.send("alpha", "laptop-1", laptop(pane));
+        host.send("alpha", "laptop-2", laptop(handoff));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        publish(&host);
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [(0, String::new()), (0, String::new())]
+        );
+        let logged: Vec<(String, Value)> = host
+            .log
+            .read_after("alpha", 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.write_id.starts_with("authority:pane-")
+                    || e.write_id.starts_with("authority:handoff-")
+            })
+            .map(|e| (e.write_id, e.body))
+            .collect();
+        assert_eq!(
+            logged,
+            [
+                (
+                    "authority:pane-1".to_string(),
+                    json!({"kind": "pane.state", "member": "lt-1", "state": "working", "actor": "host"})
+                ),
+                (
+                    "authority:handoff-2".to_string(),
+                    json!({"kind": "handoff.written", "member": "lt-1", "written_at": at, "actor": "host"})
+                ),
+            ]
+        );
+        let kinds = kinds_for(&host, "lt-1");
+        assert!(
+            !kinds.contains(&"handoff.set_aside".to_string()),
+            "{kinds:?}"
+        );
+        let state = host.log.snapshot("alpha").unwrap().state;
+        assert_eq!(state["panes"]["lt-1"], "working");
+        assert_eq!(state["handoffs"]["lt-1"], json!({"written_at": at}));
+    }
+
+    #[test]
+    fn a_laptops_removals_apply_once_and_again_change_nothing() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let requests = [
+            host_verb("mark_set", "lt-1", json!({"mark": "pr", "text": "#12"})),
+            host_verb("mark_removed", "lt-1", json!({"mark": "pr"})),
+            host_verb("mark_removed", "lt-1", json!({"mark": "pr"})),
+            host_verb("member_removed", "lt-1", json!({})),
+            host_verb("member_removed", "lt-1", json!({})),
+        ];
+        for (n, request) in requests.into_iter().enumerate() {
+            host.send("alpha", &format!("laptop-{n}"), laptop(request));
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let answered = answers(&host, "alpha");
+        assert!(answered.iter().all(|(code, _)| *code == 0), "{answered:?}");
+        let authority = EmbeddedAuthority::at(host.state());
+        assert!(!authority.ledger().entries().unwrap().contains_key("lt-1"));
+        assert_eq!(
+            authority.mailboxes().marks().read("lt-1", "pr").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mailbox_append_past_a_gap_or_over_another_entry_fails_and_changes_nothing() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let append = |index: u64, text: &str| {
+            host_verb(
+                "mailbox_append",
+                "lt-1",
+                json!({"index": index, "entry": reported(text)}),
+            )
+        };
+        let requests = [
+            append(0, "first"),
+            append(2, "past a gap"),
+            append(0, "other"),
+        ];
+        for (n, request) in requests.into_iter().enumerate() {
+            host.send("alpha", &format!("laptop-{n}"), laptop(request));
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let codes: Vec<i64> = answers(&host, "alpha").iter().map(|(c, _)| *c).collect();
+        assert_eq!(codes, [0, 1, 1]);
+        let authority = EmbeddedAuthority::at(host.state());
+        let (entries, _) = authority.mailboxes().history("lt-1").unwrap();
+        assert_eq!(
+            serde_json::to_value(entries).unwrap(),
+            json!([reported("first")])
+        );
+    }
+
+    #[test]
+    fn a_host_verb_from_the_wrong_device_person_or_record_is_refused_and_changes_nothing() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let mark = host_verb("mark_set", "lt-1", json!({"mark": "pr", "text": "#12"}));
+        let set = |member: &str, record: AgentRecord| {
+            host_verb(
+                "member_set",
+                member,
+                json!({"record": serde_json::to_value(record).unwrap()}),
+            )
+        };
+        let desktops = member("lh-1", "alpha");
+        let refused = [
+            (
+                "a member another host runs",
+                laptop(host_verb(
+                    "mark_set",
+                    "lh-1",
+                    json!({"mark": "pr", "text": "#1"}),
+                )),
+            ),
+            ("another device", on("phone", "p-olive", mark.clone())),
+            ("an operator", on("laptop", "p-bob", mark.clone())),
+            ("no device", from_person_alone("p-olive", mark.clone())),
+            (
+                "the desktop's own label",
+                on("desktop", "p-olive", set("lh-1", desktops.clone())),
+            ),
+            (
+                "a member not in the ledger",
+                laptop(host_verb(
+                    "mark_set",
+                    "lt-9",
+                    json!({"mark": "pr", "text": "#1"}),
+                )),
+            ),
+            (
+                "an unsafe mark",
+                laptop(host_verb(
+                    "mark_set",
+                    "lt-1",
+                    json!({"mark": "../pr", "text": "#1"}),
+                )),
+            ),
+            (
+                "a record of another host",
+                laptop(set(
+                    "lt-1",
+                    AgentRecord {
+                        host: Some("phone".into()),
+                        ..laptops("lt-1")
+                    },
+                )),
+            ),
+            (
+                "a record moving hosts",
+                laptop(set(
+                    "lh-1",
+                    AgentRecord {
+                        host: Some("laptop".into()),
+                        ..desktops
+                    },
+                )),
+            ),
+            (
+                "a record of another name",
+                laptop(set("lt-2", laptops("lt-1"))),
+            ),
+            (
+                "a record of another herd",
+                laptop(set(
+                    "lt-1",
+                    AgentRecord {
+                        herd: Some("beta".into()),
+                        ..laptops("lt-1")
+                    },
+                )),
+            ),
+        ];
+        let before = EmbeddedAuthority::at(host.state())
+            .ledger()
+            .entries()
+            .unwrap();
+        for (n, (_, request)) in refused.iter().enumerate() {
+            host.send("alpha", &format!("laptop-{n}"), request.clone());
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        for ((why, _), (code, message)) in refused.iter().zip(answers(&host, "alpha")) {
+            assert_eq!(code, 2, "{why}: {message}");
+            assert!(message.starts_with("refused:"), "{why}: {message}");
+        }
+        let authority = EmbeddedAuthority::at(host.state());
+        assert_eq!(authority.ledger().entries().unwrap(), before);
+        assert_eq!(
+            authority.mailboxes().marks().kinds("lt-1").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            authority.mailboxes().marks().kinds("lh-1").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    fn from_person_alone(person: &str, mut request: Value) -> Value {
+        request["actor"] = json!({"person": person});
+        request
+    }
+
     #[test]
     fn each_request_body_holds_its_verb_and_arguments_alone() {
         let bodies = [
@@ -1691,6 +2338,21 @@ mod tests {
             },
             Request::Resume,
             Request::MarkRead,
+            Request::MemberRemoved {
+                member: "lt-1".into(),
+            },
+            Request::MarkRemoved {
+                member: "lt-1".into(),
+                mark: "pr".into(),
+            },
+            Request::HandoffWritten {
+                member: "lt-1".into(),
+                written_at: "2026-12-17T10:00:00Z".into(),
+            },
+            Request::PaneState {
+                member: "lt-1".into(),
+                state: "idle".into(),
+            },
         ]
         .map(|request| {
             assert_eq!(Request::parse(&request.body()), Ok(request.clone()));
@@ -1704,6 +2366,10 @@ mod tests {
                 json!({"kind": "request", "verb": "pause", "reason": "lunch"}),
                 json!({"kind": "request", "verb": "resume"}),
                 json!({"kind": "request", "verb": "mark_read"}),
+                json!({"kind": "request", "verb": "member_removed", "member": "lt-1"}),
+                json!({"kind": "request", "verb": "mark_removed", "member": "lt-1", "mark": "pr"}),
+                json!({"kind": "request", "verb": "handoff_written", "member": "lt-1", "written_at": "2026-12-17T10:00:00Z"}),
+                json!({"kind": "request", "verb": "pane_state", "member": "lt-1", "state": "idle"}),
             ]
         );
     }

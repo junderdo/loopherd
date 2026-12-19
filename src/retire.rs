@@ -53,6 +53,15 @@ pub fn refuse_own_lead(
     Ok(())
 }
 
+/// Fails when `record` runs on a machine other than `here`, whose herdr and
+/// worktrees are that machine's to act on.
+pub fn refuse_hosted_elsewhere(record: &AgentRecord, here: Option<&str>) -> Result<()> {
+    match record.hosted_elsewhere(here) {
+        Some(host) => bail!("refused: {} runs on {host}; run it there", record.name),
+        None => Ok(()),
+    }
+}
+
 const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Fails when `name` isn't retired yet and herdr shows its agent working or
@@ -798,7 +807,9 @@ fn confirmed(
             if pane.id == pane_id {
                 continue;
             }
-            if let Some(other) = member_in(others, &pane.id, socket.as_deref()) {
+            // A member is retired only on its own host, so its host names here.
+            let here = record.host.as_deref();
+            if let Some(other) = member_in(others, &pane.id, socket.as_deref(), here) {
                 let why = format!("pane {} belongs to {}", pane.id, other.name);
                 return Err(not_its(&tab_id, &why));
             }
@@ -886,7 +897,12 @@ fn pane_use(
     others: &BTreeMap<String, AgentRecord>,
 ) -> Result<PaneUse> {
     let pane_id = pane.id.as_str();
-    if let Some(other) = member_in(others, pane_id, herdr.socket().as_deref()) {
+    if let Some(other) = member_in(
+        others,
+        pane_id,
+        herdr.socket().as_deref(),
+        record.host.as_deref(),
+    ) {
         return Ok(PaneUse::Held(format!("pane belongs to {}", other.name)));
     }
     if let Some(agent) = agents.iter().find(|a| a.pane_id == pane_id) {
@@ -943,6 +959,7 @@ mod tests {
     fn record(name: &str) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,

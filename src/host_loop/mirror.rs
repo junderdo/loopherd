@@ -125,7 +125,8 @@ impl<'a> Mirror<'a> {
             Err(e) => return Err(anyhow!(e)),
         };
         let mut observed = herd_state::observe(self.authority, herd, self.home)?;
-        let panes = add_panes(&mut observed, &folded, agents);
+        let here = self.authority.ledger().host();
+        let panes = add_panes(&mut observed, &folded, agents, here);
         for (n, mut body) in (head + 1..).zip(herd_state::diff(&folded, &observed)) {
             body["actor"] = Value::from("host");
             self.log
@@ -136,9 +137,15 @@ impl<'a> Mirror<'a> {
     }
 }
 
-/// Sets each member's pane state: herdr's for an unretired member when
-/// `agents` has its answer, else the one the log holds.
-fn add_panes(observed: &mut Value, folded: &Value, agents: Option<&[Agent]>) -> Vec<String> {
+/// Sets each member's pane state: herdr's for an unretired member hosted
+/// `here` when `agents` has its answer, else the one the log holds. A member
+/// hosted elsewhere keeps the handoff the log holds too, as no file here has it.
+pub(super) fn add_panes(
+    observed: &mut Value,
+    folded: &Value,
+    agents: Option<&[Agent]>,
+    here: Option<&str>,
+) -> Vec<String> {
     let mut panes = vec![];
     let members: Vec<(String, Value)> = observed["ledger"]
         .as_object()
@@ -148,7 +155,10 @@ fn add_panes(observed: &mut Value, folded: &Value, agents: Option<&[Agent]>) -> 
         .collect();
     for (name, record) in members {
         let pane = record["pane_id"].as_str().unwrap_or_default();
-        let live = record["retired"] != true && !pane.is_empty();
+        let hosted_here = record["host"]
+            .as_str()
+            .is_none_or(|host| Some(host) == here);
+        let live = hosted_here && record["retired"] != true && !pane.is_empty();
         if live {
             panes.push(pane.to_string());
         }
@@ -158,6 +168,10 @@ fn add_panes(observed: &mut Value, folded: &Value, agents: Option<&[Agent]>) -> 
         };
         if !state.is_null() {
             observed["panes"][&name] = state;
+        }
+        let handoff = &folded["handoffs"][&name];
+        if !hosted_here && !handoff.is_null() {
+            observed["handoffs"][&name] = handoff.clone();
         }
     }
     panes
@@ -194,7 +208,17 @@ mod tests {
 
     impl Desk {
         fn new() -> Desk {
+            Desk::in_dir(tempfile::tempdir().unwrap())
+        }
+
+        fn hosting_as(label: &str) -> Desk {
             let dir = tempfile::tempdir().unwrap();
+            let config = format!("host = \"{label}\"\n");
+            std::fs::write(dir.path().join("config.toml"), config).unwrap();
+            Desk::in_dir(dir)
+        }
+
+        fn in_dir(dir: tempfile::TempDir) -> Desk {
             let authority = EmbeddedAuthority::at(dir.path());
             authority.herds().create("alpha", DEFINITION, &[]).unwrap();
             Desk {
@@ -604,6 +628,67 @@ mod tests {
                 id,
                 json!({"kind": "paused.set", "actor": "host", "since": "2026-12-17T10:00:00Z", "reason": null})
             )]
+        );
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_gets_no_pane_state_here_and_its_pane_is_not_watched() {
+        let mut desk = Desk::hosting_as("desktop");
+        for (name, host) in [("ann", "laptop"), ("bobby", "desktop")] {
+            let record = AgentRecord {
+                host: Some(host.into()),
+                ..member(name)
+            };
+            desk.authority.ledger_mut().record(record).unwrap();
+        }
+
+        let pass = desk.mirror().pass(Some(&[]));
+
+        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+        assert_eq!(pass.panes, ["w1:p5"]);
+        let panes: Vec<Value> = desk
+            .events()
+            .into_iter()
+            .filter(|(_, body)| body["kind"] == "pane.state")
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(
+            panes,
+            [json!({"kind": "pane.state", "actor": "host", "member": "bobby", "state": "gone"})]
+        );
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_keeps_the_handoff_and_pane_state_its_host_sent() {
+        let desk = Desk::hosting_as("desktop");
+        let record = AgentRecord {
+            host: Some("laptop".into()),
+            ..member("ann")
+        };
+        let mut authority = EmbeddedAuthority::at(desk.dir.path());
+        authority.ledger_mut().record(record).unwrap();
+        desk.pass();
+        let sent = [
+            json!({"kind": "handoff.written", "member": "ann", "written_at": "2026-12-17T10:00:00Z"}),
+            json!({"kind": "pane.state", "member": "ann", "state": "working"}),
+        ];
+        for (n, body) in sent.into_iter().enumerate() {
+            desk.log
+                .append("alpha", &format!("authority:sent-{n}"), body)
+                .unwrap();
+        }
+        let before = desk.events().len();
+
+        desk.pass();
+
+        assert_eq!(desk.events().split_off(before), []);
+        let state = desk.log.snapshot("alpha").unwrap().state;
+        assert_eq!(
+            (&state["handoffs"]["ann"], &state["panes"]["ann"]),
+            (
+                &json!({"written_at": "2026-12-17T10:00:00Z"}),
+                &json!("working")
+            )
         );
     }
 

@@ -194,7 +194,8 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
 
 `herd` and `paused` are `null` when there is none. `ledger` holds the
 herd's members, each a ledger record as `ledger.json` stores it, retired
-ones included. The other per-member keys hold only members in `ledger`,
+ones included; a record's `host`, when set, is the label of the machine it
+runs on, and only that machine sets its `panes` entry. The other per-member keys hold only members in `ledger`,
 and only those with something to hold.
 
 **Events.** Every body names its `kind`; `member` is a ledger name.
@@ -265,6 +266,20 @@ stores and credentials, and appends a `request.done` answering it.
 | `pause` | `reason`, a string or `null` | `loopherd pause <herd> --reason <reason>` |
 | `resume` | | `loopherd resume <herd>` |
 | `mark_read` | | nothing: each device keeps its own read place, so the desktop's is untouched |
+| `member_set` | `member`; `record`, its whole ledger record | sets `member`'s ledger record to `record` |
+| `member_removed` | `member` | removes `member`'s ledger record |
+| `mailbox_append` | `member`; `index`, the entry's place from 0; `entry`, a mailbox line | appends `entry` to `member`'s mailbox |
+| `mark_set` | `member`; `mark`, the mark's kind; `text` | writes `member`'s `mark` with `text` |
+| `mark_removed` | `member`; `mark` | removes `member`'s `mark` |
+| `handoff_written` | `member`; `written_at`, an RFC 3339 time | appends `handoff.written`; the handoff stays on its host |
+| `pane_state` | `member`; `state`, as `pane.state` gives it | appends `pane.state` |
+
+The last seven are **host verbs** (D328): a member's host sends them to
+write that member's stores on the desktop, one per event family, and the
+desktop publishes each change as it would its own. `handoff_written` and
+`pane_state` have no file on the desktop, so the runner appends the event
+itself, as `authority:handoff-<seq>` or `authority:pane-<seq>` for the
+request's `seq`.
 
 Every request body is `{"kind": "request", "verb": …}` plus its fields and
 the `actor` `serve` stamps on it (above), and names its herd by the log it
@@ -280,10 +295,22 @@ line per line. Its write ID is `authority:done-<seq>`, or
   request and runs nothing again. `serve` answers each request it finds
   without a `request.done`, in `seq` order, one at a time; on a restart it
   reads the log again and runs only the requests still unanswered.
-- **Refused.** A `verb` outside the five, a request missing a field, a
+- **Refused.** A `verb` not in the table, a request missing a field, a
   `tell` naming no member of the herd, or a `tell` to an attended member
   from an operator who didn't start it is answered with `code` 2 and a
   `message` starting `refused:`, and nothing runs.
+- **Host verbs, refused.** Each is refused the same way when it has no
+  `actor.device`, comes from an operator, or comes from the desktop's own
+  label; when its member's record has a `host` other than `actor.device`,
+  or isn't of the herd; when it names a member the ledger hasn't, except
+  `member_set` and `member_removed`; and when a `member_set`'s `record`
+  has another name, another herd or a `host` other than `actor.device`,
+  which refuses a `member_set` that changes a member's host.
+- **Host verbs, again.** Applying one again changes nothing and answers
+  `code` 0: a `mailbox_append` whose `index` already holds `entry`, a
+  `member_removed` of a member already gone. A `mailbox_append` past the
+  mailbox's end, or over a different entry, fails with `code` 1. A host
+  verb's `request.done` with `code` 0 wakes no `watch`.
 - **Started by.** A member a `feed` request starts records the request's
   person as `started_by`, `{"person": <id>, "name": <name>}`, and its
   prompt's `{requested_by}` names them. A request with no `actor` was

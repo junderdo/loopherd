@@ -225,7 +225,9 @@ A grill runs in one of two modes (D132, D298), picked by the human with the
   sends it to `grill-batch`, an ordinary member a lead's feed may start. It
   posts its batch as a card comment, adds `need-human`, moves the card to
   Backlog and reports a question; its `done` check then passes and feed
-  reaps it. When the human has answered on the card, restart it:
+  reaps it. The batch's closing line asks the human to reply on the card,
+  then tell you; nothing watches the card for the reply. When they tell
+  you, restart it:
 
   ```bash
   scripts/trello label LH-<n> -need-human

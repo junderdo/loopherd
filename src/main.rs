@@ -637,7 +637,10 @@ enum Command {
     },
     /// Publish this machine's herds to the remote authority `[authority] url`
     /// names in config.toml, and run the requests other devices write there,
-    /// once each. Runs until stopped; `authority join <url> --host` sets it up.
+    /// once each; `authority join <url> --host` sets it up. On a machine
+    /// joined with `authority join <url>`, send its own members' writes and
+    /// pane states to the authority instead, and keep its herds' fold here.
+    /// Runs until stopped.
     Host,
     /// Serve herd logs over TLS to paired devices (docs/protocol.md).
     Authority {
@@ -995,6 +998,9 @@ struct SpawnArgs {
     /// Seconds to wait for the agent to become idle.
     #[arg(long, default_value_t = 60)]
     ready_timeout: u64,
+    /// The host label of the machine the member runs on; only this machine's.
+    #[arg(long, value_name = "LABEL")]
+    host: Option<String>,
     /// Passed through to claude.
     #[arg(last = true)]
     claude_args: Vec<String>,
@@ -1066,6 +1072,9 @@ struct LeadArgs {
     /// Seconds to wait for the agent to become idle.
     #[arg(long, default_value_t = 60)]
     ready_timeout: u64,
+    /// The host label of the machine the lead runs on; only this machine's.
+    #[arg(long, value_name = "LABEL")]
+    host: Option<String>,
     /// Passed to claude after [lead].args, else the herd's args.
     #[arg(last = true)]
     claude_args: Vec<String>,
@@ -1086,6 +1095,9 @@ struct AddArgs {
     /// Leave focus where it is instead of moving to an attended member's pane.
     #[arg(long)]
     no_focus: bool,
+    /// The host label of the machine the member runs on; only this machine's.
+    #[arg(long, value_name = "LABEL")]
+    host: Option<String>,
     /// Passed to claude after the herd's and the template's args.
     #[arg(last = true)]
     claude_args: Vec<String>,
@@ -1120,7 +1132,8 @@ fn main() -> ExitCode {
             )
             .exit();
     };
-    if let Some(joined) = joined_url()
+    let joined = joined_url();
+    if let Some(joined) = &joined
         && let Some((name, result)) = run_joined(&command, &joined.url)
     {
         if let Some(problem) = &joined.unread_config
@@ -1130,7 +1143,16 @@ fn main() -> ExitCode {
         }
         return finish(name, result);
     }
-    let authority = EmbeddedAuthority::from_env().context("ledger");
+    let hosting = joined.zip(hosts_members(&command));
+    let authority = match &hosting {
+        Some((joined, members)) => joined::hosting_from_env(&joined.url, *members),
+        None => EmbeddedAuthority::from_env(),
+    }
+    .context("ledger");
+    // Hooks stayed silent on a joined machine before it hosted members, and still do without a pairing.
+    if hosting.is_some() && authority.is_err() && is_hook(&command) {
+        return ExitCode::SUCCESS;
+    }
     if let Some((name, why)) = refused_to_leads(&command)
         && let Ok(authority) = &authority
         && !(matches!(command, Command::Update { .. }) && own_lead_installs(authority))
@@ -1349,6 +1371,12 @@ fn main() -> ExitCode {
         }
         Command::InstallSummary(args) => ("install-summary", run_install_summary(args)),
     };
+    if hosting.is_some()
+        && let Ok(authority) = &authority
+        && let Err(e) = queue_host_writes(authority)
+    {
+        eprintln!("loopherd {command}: warning: queue the writes for the authority: {e:#}");
+    }
     finish(command, result)
 }
 
@@ -1389,10 +1417,13 @@ fn joined_url() -> Option<JoinedUrl> {
 }
 
 /// Runs `command` as a machine joined to `url` does (D277), or `None` for
-/// one that runs as it does anywhere: the read commands go to the
-/// authority, the herd's host commands refuse, and hooks stay silent, since
-/// no member runs here.
+/// one that runs as it does anywhere, or as its members' host does: the
+/// read commands go to the authority and the herd's host commands refuse.
 fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>)> {
+    // A joined machine is never its herd's host.
+    if let Command::Lead(_) = command {
+        return Some(("lead", Err(anyhow!(LEAD_OFF_HOST))));
+    }
     if let Some(name) = host_only(command) {
         let refusal =
             anyhow!("`{name}` runs on the herd's host; this machine is joined to {url} (D277)");
@@ -1477,23 +1508,44 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
                  this machine is joined to {url} (D277)"
             )),
         ),
-        Command::StopHook => ("stop-hook", Ok(0)),
-        Command::HerdrEventHook => ("herdr-event-hook", Ok(0)),
-        Command::SessionHook => ("session-hook", Ok(0)),
-        Command::PromptHook => ("prompt-hook", Ok(0)),
-        Command::SubagentHook => ("subagent-hook", Ok(0)),
-        Command::PermissionHook => ("permission-hook", Ok(0)),
-        Command::ToolHook => ("tool-hook", Ok(0)),
-        Command::FileHook => ("file-hook", Ok(0)),
         _ => return None,
     })
+}
+
+/// Which members `command` reads when a member's host runs it for itself,
+/// on [`joined::hosting_from_env`] with its writes queued; `None` for the rest.
+fn hosts_members(command: &Command) -> Option<joined::Members> {
+    match command {
+        Command::Spawn(_) | Command::Add(_) => Some(joined::Members::Every),
+        Command::Report { .. } | Command::Handoff => Some(joined::Members::Own),
+        _ if is_hook(command) => Some(joined::Members::Own),
+        _ => None,
+    }
+}
+
+fn is_hook(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::StopHook
+            | Command::HerdrEventHook
+            | Command::SessionHook
+            | Command::PromptHook
+            | Command::SubagentHook
+            | Command::PermissionHook
+            | Command::ToolHook
+            | Command::FileHook
+    )
+}
+
+/// Queues the writes this machine's own members made for the authority it joined.
+fn queue_host_writes(authority: &EmbeddedAuthority) -> Result<()> {
+    let home = dirs::home(dirs::env).context(dirs::Unset::Home)?;
+    host_loop::outbox::Outbox::in_state(authority.local_paths().state).queue(authority, &home, None)
 }
 
 /// The commands only the herd's host runs (D277), named as they're typed.
 fn host_only(command: &Command) -> Option<&'static str> {
     Some(match command {
-        Command::Spawn(_) => "spawn",
-        Command::Add(_) => "add",
         Command::Retire { .. } => "retire",
         Command::Release { .. } => "release",
         Command::Revive { .. } => "revive",
@@ -2396,6 +2448,7 @@ fn run_pr(authority: &dyn Authority, url: Option<String>, popup: bool) -> Result
                 &ledger.entries()?,
                 mailboxes,
                 &CliHerdr,
+                ledger.host(),
                 width,
             )
         })();
@@ -3100,10 +3153,13 @@ fn run_handoff(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let authority = authority?;
     let state = authority.local_paths().state;
     let own_pane = own_pane();
-    let entries = authority.ledger().entries()?;
+    let ledger = authority.ledger();
+    let entries = ledger.entries()?;
     let socket = socket_from_env();
     let member = own_pane.as_deref().and_then(|pane| {
-        let found = report::member_of_own_pane(&entries, pane, &own_lineage(), socket.as_deref());
+        let lineage = own_lineage();
+        let found =
+            report::member_of_own_pane(&entries, pane, &lineage, socket.as_deref(), ledger.host());
         found.map(|e| e.name.clone())
     });
     let of = handoff_of(
@@ -3902,6 +3958,13 @@ fn run_doctor(
     };
     if let Some(joined) = joined_url() {
         checks.push(authority_check(&joined.url));
+        if let Ok(setup) = &setup {
+            let running = host_loop::members_host_running(&setup.paths.state);
+            checks.extend(doctor::members_host_check(
+                setup.authority.ledger(),
+                running,
+            ));
+        }
     }
     match json {
         true => println!("{}", doctor::json(&checks)),
@@ -4309,9 +4372,13 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
 fn run_host() -> Result<i32> {
     let paths = Paths::from_env()?;
     let config = paths.config_dir().join("config.toml");
+    if let Some(url) = config::joined_authority(&config)? {
+        return run_members_host(&paths, &url);
+    }
     let Some(url) = config::hosted_authority(&config)? else {
         bail!(
-            "this machine hosts its herds on no remote authority: \
+            "this machine is joined to no authority and hosts its herds on none: \
+             `loopherd authority join <url>` joins one, and \
              `loopherd authority join <url> --host` sets [authority] url in {}",
             config.display()
         );
@@ -4344,6 +4411,47 @@ fn run_host() -> Result<i32> {
         HOST_POLL,
         stop,
     )?;
+    eprintln!("stopped hosting on {url}");
+    Ok(0)
+}
+
+/// Sends this joined machine's own members' writes to the authority it
+/// joined, keeping the herds' fold here, until stopped.
+fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
+    let config = paths.config_dir();
+    if let Some(paired) = serve::paired_url(config).filter(|paired| paired != url) {
+        bail!(
+            "config.toml joins {url}, but this machine is paired with {paired}; \
+             run `loopherd authority join {url}`"
+        );
+    }
+    let label = serve::host_label(Some(config)).unwrap_or_default();
+    if let Some(device) = serve::paired_device(config).filter(|device| *device != label) {
+        bail!(
+            "config.toml's host is {label}, but this machine is paired as {device}; \
+             set host = \"{device}\" in {}",
+            config.join("config.toml").display()
+        );
+    }
+    let pairing = serve::joined(config)?;
+    let home = dirs::home(dirs::env).context(dirs::Unset::Home)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    stop_signal::catch(stop.clone())?;
+    let host = host_loop::MembersHost {
+        log: Arc::new(pairing.log.clone()),
+        key: pairing.key,
+        url,
+        dirs: joined::Dirs {
+            state: &paths.state,
+            config,
+            home: &home,
+        },
+        herdr: &CliHerdr,
+        watch: tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket())),
+        poll: HOST_POLL,
+    };
+    eprintln!("hosting this machine's members of {url}'s herds as {label}");
+    host.run(&stop)?;
     eprintln!("stopped hosting on {url}");
     Ok(0)
 }
@@ -4635,7 +4743,23 @@ fn own_pane() -> Option<String> {
         .filter(|p| !p.is_empty())
 }
 
+/// Refuses a `--host` naming a machine other than this one.
+fn member_on_this_host(host: Option<&str>) -> Result<()> {
+    let own = serve::host_label(herd::config_dir_from_env().as_deref());
+    match host {
+        Some(host) if Some(host) != own.as_deref() => bail!(
+            "--host {host}: this machine is {}, and placing a member on another machine \
+             isn't supported yet",
+            own.as_deref().unwrap_or("unlabelled")
+        ),
+        _ => Ok(()),
+    }
+}
+
+const LEAD_OFF_HOST: &str = "a lead runs on its herd's host (D211)";
+
 fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> {
+    member_on_this_host(args.host.as_deref())?;
     let ledger = authority.ledger();
     broker::refuse_spawn(own_broker(authority).as_ref(), ledger)?;
     let prompt = match &args.prompt_file {
@@ -4692,6 +4816,7 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
 }
 
 fn run_add(authority: &mut EmbeddedAuthority, args: AddArgs) -> Result<i32> {
+    member_on_this_host(args.host.as_deref())?;
     let op = broker::Op::Add {
         herd: args.herd,
         template: args.template,
@@ -4705,6 +4830,9 @@ fn run_add(authority: &mut EmbeddedAuthority, args: AddArgs) -> Result<i32> {
 }
 
 fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
+    if member_on_this_host(args.host.as_deref()).is_err() {
+        bail!(LEAD_OFF_HOST);
+    }
     let paths = Paths::of(authority).context("herd")?;
     let req = LeadRequest {
         herd: args.herd,
@@ -4961,6 +5089,7 @@ fn inherited_workspace(ledger: &dyn Ledger) -> Result<Option<String>> {
         own_pane().as_deref(),
         &own_lineage(),
         socket_from_env().as_deref(),
+        ledger.host(),
         env,
     ))
 }
