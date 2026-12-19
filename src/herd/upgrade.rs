@@ -95,7 +95,7 @@ enum Change {
     /// it as it reads at each use.
     Prompt {
         file: PathBuf,
-        edit: &'static dyn PromptEdit,
+        edit: Box<dyn PromptEdit>,
     },
 }
 
@@ -181,22 +181,25 @@ fn gh_account_prompts(herd: &Herd) -> State {
         .lines()
         .take_while(|line| line.starts_with('#'))
         .any(|line| line.contains("Written by `loopherd init`"));
-    if !by_init || crate::init::recorded_account(herd.paths, herd.name).is_none() {
+    let Some(account) = crate::init::recorded_account(herd.paths, herd.name).filter(|_| by_init)
+    else {
         return State::Current;
-    }
+    };
+    let edit = gh_account::GhAccount { account };
     let mut changes = vec![];
-    if placeholders_inline(&mut herd.doc.clone()) {
-        changes.push(Change::Herd(Box::new(|doc| {
-            placeholders_inline(doc);
+    if placeholders_inline(&mut herd.doc.clone(), &edit) {
+        let edit = edit.clone();
+        changes.push(Change::Herd(Box::new(move |doc| {
+            placeholders_inline(doc, &edit);
         })));
     }
-    // Prompts naming two logins, or whose quoting can't hold the change.
+    // Prompts naming two logins or another login, or whose quoting can't hold the change.
     let mut unplaced = vec![];
     let mut files = BTreeSet::new();
     for (name, table) in prompt_tables(herd.doc) {
         let inline = table.get("prompt").and_then(Item::as_value);
         if let Some(Placed::Unplaced { .. } | Placed::Unquotable) =
-            inline.and_then(|prompt| gh_account::GhAccount.place_in_toml(prompt))
+            inline.and_then(|prompt| edit.place_in_toml(prompt))
         {
             unplaced.push(format!("{name}'s prompt"));
         }
@@ -208,10 +211,10 @@ fn gh_account_prompts(herd: &Herd) -> State {
         let Ok(text) = herd.paths.definitions.read_prompt(&file) else {
             continue;
         };
-        match gh_account::GhAccount.place(&text) {
+        match edit.place(&text) {
             Placed::Edited(_) => changes.push(Change::Prompt {
                 file,
-                edit: &gh_account::GhAccount,
+                edit: Box::new(edit.clone()),
             }),
             Placed::Unplaced { .. } => {
                 let path = herd.paths.definitions.prompt_location(&file);
@@ -224,10 +227,16 @@ fn gh_account_prompts(herd: &Herd) -> State {
         (false, _) => State::Pending(changes),
         (true, true) => State::Current,
         (true, false) => State::Tailored {
-            reason: "it names more than one gh account, or its quoting can't hold the change"
-                .into(),
+            reason: format!(
+                "it names a gh account other than {}, or more than one, \
+                 or its quoting can't hold the change",
+                edit.account
+            ),
             place: unplaced.join(", "),
-            snippet: "{gh_account}, in place of the login each command runs gh as".into(),
+            snippet: format!(
+                "{{gh_account}}, in place of {} where a command runs gh as it",
+                edit.account
+            ),
         },
     }
 }
@@ -245,10 +254,10 @@ fn prompt_tables(doc: &DocumentMut) -> impl Iterator<Item = (String, &dyn toml_e
 }
 
 /// Writes `{gh_account}` into each inline prompt that takes it; whether any did.
-fn placeholders_inline(doc: &mut DocumentMut) -> bool {
+fn placeholders_inline(doc: &mut DocumentMut, edit: &gh_account::GhAccount) -> bool {
     let place = |table: &mut dyn toml_edit::TableLike| {
         let edited = (table.get("prompt").and_then(Item::as_value))
-            .and_then(|prompt| gh_account::GhAccount.place_in_toml(prompt));
+            .and_then(|prompt| edit.place_in_toml(prompt));
         let Some(Placed::Edited(new)) = edited else {
             return false;
         };
@@ -488,7 +497,10 @@ fn lead_prompt(herd: &Herd, edit: &'static dyn PromptEdit) -> State {
             let source = path.display().to_string();
             match edit.place(&text) {
                 Placed::Has => return State::Current,
-                Placed::Edited(_) => return State::Pending(vec![Change::Prompt { file, edit }]),
+                Placed::Edited(_) => {
+                    let edit = Box::new(edit);
+                    return State::Pending(vec![Change::Prompt { file, edit }]);
+                }
                 Placed::Unplaced { matches } => (Some(matches), source, text),
                 Placed::Unquotable => (None, source, text),
             }
@@ -739,7 +751,7 @@ fn upgrade_herd(
                             (file.clone(), doc.to_string(), after.to_string())
                         }
                         Change::Prompt { file, edit } => {
-                            match placed_in_file(paths, file, *edit)? {
+                            match placed_in_file(paths, file, edit.as_ref())? {
                                 Some((was, now)) => {
                                     (paths.definitions.prompt_location(file), was, now)
                                 }
@@ -2686,9 +2698,28 @@ merge = false # the human merges
 
         assert!(
             shown.contains(
-                "Not applied: it names more than one gh account, or its quoting can't hold the \
-                 change. It belongs in [template.issue]'s prompt:\n  \
-                 {gh_account}, in place of the login each command runs gh as\n"
+                "Not applied: it names a gh account other than acme, or more than one, or its \
+                 quoting can't hold the change. It belongs in [template.issue]'s prompt:\n  \
+                 {gh_account}, in place of acme where a command runs gh as it\n"
+            ),
+            "{shown}"
+        );
+        let after: toml::Table = text(&paths).parse().unwrap();
+        assert_eq!(after["template"]["issue"]["prompt"].as_str(), Some(prompt));
+    }
+
+    #[test]
+    fn a_prompt_running_gh_as_a_login_the_herd_does_not_record_is_shown_for_a_hand_edit() {
+        let prompt = "Push as bot with `GH_TOKEN=$(gh auth token --user bot) git push`.\n";
+        let herd = format!("{BY_INIT}{}", issue_herd(prompt, MERGED_AS_ACME));
+        let (_dir, paths) = herds(&herd);
+
+        let shown = answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+        assert!(
+            shown.contains(
+                "Not applied: it names a gh account other than acme, or more than one, or its \
+                 quoting can't hold the change. It belongs in [template.issue]'s prompt:\n"
             ),
             "{shown}"
         );
