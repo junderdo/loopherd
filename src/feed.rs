@@ -3051,16 +3051,10 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_preferred_worker_whose_worktree_is_in_claudes_temp_dir_has_the_warning_in_its_mailbox() {
-        // SAFETY: getuid can't fail and touches no memory.
-        let uid_dir = format!("claude-{}", unsafe { libc::getuid() });
-        // A sandboxed command's temp dir is already Claude Code's, and counts as the root itself.
-        let claude_tmp = match std::env::temp_dir() {
-            base if base.ends_with(&uid_dir) => base,
-            base => base.join(&uid_dir),
-        };
+        let base = tempfile::tempdir().unwrap();
+        let claude_tmp = base.path().join(crate::test_fakes::claude_uid_dir());
         fs::create_dir_all(&claude_tmp).unwrap();
-        let root = tempfile::tempdir_in(&claude_tmp).unwrap();
-        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let repo = crate::worktree::testing::repo_with_origin(&claude_tmp);
         let setup = Setup::new("printf '1\\n'", 5);
         let file = setup.config.path().join("herds/prs.toml");
         let herd = fs::read_to_string(&file).unwrap().replace(
@@ -3074,7 +3068,7 @@ mod tests {
         fs::write(file, herd).unwrap();
         let home = tempfile::tempdir().unwrap();
         let paths = Paths {
-            env: |name| (name == "CLAUDE_CODE_TMPDIR").then(|| std::env::temp_dir().into()),
+            env: crate::test_fakes::claude_tmpdir_env(base.path()),
             home: home.path().to_path_buf(),
             ..setup.paths()
         };
