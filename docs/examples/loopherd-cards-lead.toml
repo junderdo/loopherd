@@ -36,7 +36,7 @@ follow_ups_ready = false
 # review_rounds = 3
 # How many times land gates a PR again when its base moved while its gate
 # ran, before waking the lead; 0 skips the check. Unset, it comes from
-# config.toml's [lead_defaults], else 2 (D371).
+# config.toml's [lead_defaults], else 2 (D374).
 # regate_rounds = 2
 # The checks `loopherd gate <sha>` runs in the lead's broker, outside its
 # sandbox, on a PR's head merged with main (D149).
