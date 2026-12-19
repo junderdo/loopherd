@@ -164,7 +164,7 @@ workers. When you take one on, tell the human the herd runs unled.
 Never skip, decline or retire a lead on your own to save cost; whether a
 herd has a lead is the human's call (D275).
 
-For a herd you run unled, offer `loopherd lead <herd>` when:
+For an unled herd, offer `loopherd lead <herd>` when:
 
 1. two or more workers are open and a PR waits for review;
 2. the human says they're stepping away;
@@ -175,8 +175,8 @@ Offer once per trigger per session. Each offer states its cost, another
 Claude session's tokens, and what it buys: the routine loop runs without
 the human, though merges still need the human unless `merge` is on.
 
-Without a `[lead]` table, the human adds one by hand or with `loopherd
-init` on a terminal; off one, init adds none, so never run it.
+With no `[lead]` table, the human adds one by hand or with `loopherd
+init` on a terminal. Never run init for one: off a terminal it adds none.
 
 ### Several herds on one tracker
 
