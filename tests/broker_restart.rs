@@ -1302,7 +1302,7 @@ fn state_and_parent(pid: u32) -> Option<(String, u32)> {
     Some((state, parent))
 }
 
-#[cfg(unix)] // /proc
+#[cfg(target_os = "linux")] // /proc
 /// Children of `pid` left as zombies.
 fn zombies_of(pid: u32) -> Vec<u32> {
     fs::read_dir("/proc")
@@ -1314,9 +1314,10 @@ fn zombies_of(pid: u32) -> Vec<u32> {
         .collect()
 }
 
-#[cfg(unix)] // /proc
+#[cfg(target_os = "linux")] // /proc
 /// Processes other than this test with `path` open.
 fn holders_of(path: &Path) -> Vec<u32> {
+    let path = path.canonicalize().unwrap();
     fs::read_dir("/proc")
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
@@ -1330,7 +1331,7 @@ fn holders_of(path: &Path) -> Vec<u32> {
         .collect()
 }
 
-#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
+#[cfg(target_os = "linux")] // /proc
 #[test]
 fn a_restart_waiter_spawned_before_a_move_is_reaped_once_it_exits() {
     let world = World::new();
