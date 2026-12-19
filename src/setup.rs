@@ -157,7 +157,12 @@ fn cap(window: u64) -> u64 {
 }
 
 fn over_cap(limit: Limit, window: u64) -> Option<String> {
-    (limit.of(window) > cap(window)).then(|| {
+    let over = match limit {
+        // Not by its tokens: under 12,500 the floor alone is over the cap.
+        Limit::Percent(percent) => percent > 80,
+        Limit::Tokens(tokens) => tokens > cap(window),
+    };
+    over.then(|| {
         format!(
             "{limit} is over the cap of {}, 80% of the {window}-token window; give {} or 80% or less, or a bigger window",
             cap(window),
@@ -195,14 +200,16 @@ fn context_flag(flag: &str, file: &ConfigFile) -> Result<Limits> {
         .window
         .or(file.context_window)
         .unwrap_or(LARGEST_WINDOW);
+    // A stored percentage runs at 80% at most, so only a stored token count can be over the new cap.
+    let stored = |limit: Option<Limit>| limit.filter(|l| matches!(l, Limit::Tokens(_)));
     for (key, limit) in [
         (
             "default_context_limit",
-            context.limit.or(file.default_context_limit),
+            context.limit.or(stored(file.default_context_limit)),
         ),
         (
             "shepherd.context_limit",
-            context.shepherd.or(shepherd(file)),
+            context.shepherd.or(stored(shepherd(file))),
         ),
     ] {
         if let Some(over) = limit.and_then(|limit| over_cap(limit, window)) {
@@ -333,7 +340,7 @@ fn ask(term: &mut Terminal, q: Question) -> Result<Option<Limit>> {
             Limit::Tokens(tokens) => format!("{} tokens", grouped(tokens)),
             Limit::Percent(percent) => format!(
                 "{} tokens ({percent}% of {})",
-                grouped(value.of(q.window)),
+                grouped(value.of(q.window).min(cap(q.window))),
                 grouped(q.window)
             ),
         };
