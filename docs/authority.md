@@ -342,15 +342,24 @@ It refuses on a machine that isn't joined, and when `config.toml`'s `host`
 isn't the device it paired as. `doctor` fails on a joined machine with live
 members of its own while no `loopherd host` runs.
 
-Commands that stop or change members or herd files run only on the host,
-and refuse here, naming the host:
+`retire`, `release` and `revive` run here for this machine's own members,
+offline too, and queue their writes for `loopherd host` to send
+([D368](decisions/D368.md)). On a member hosted elsewhere they refuse,
+naming its host:
 
 ```text
-loopherd retire: `retire` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
+loopherd retire: refused: lh-1 runs on 192.168.1.20; run it there
 ```
 
-They are `retire`, `release`, `revive`, `restart`, `view`, `init` and
-`herd set`, `unset`, `upgrade` and `remove`. `read` refuses too: it shows
+Commands that change herd files, and `restart`, run only on the host, and
+refuse here, naming the host:
+
+```text
+loopherd restart: `restart` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
+```
+
+They are `restart`, `view`, `init` and `herd set`, `unset`, `upgrade` and
+`remove`. `read` refuses too: it shows
 a member's screen, which never leaves the host. `lead` refuses with `a lead
 runs on its herd's host (D211)`.
 
