@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -87,6 +88,9 @@ pub struct AgentRecord {
     /// and in ledgers written before members recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<StartedBy>,
+    /// The label of the machine it runs on; missing is its herd's host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// Set on a member of an attended template, whose pane the human sits in (D112).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attended: Option<Attended>,
@@ -221,6 +225,12 @@ impl AgentRecord {
         matches!(self.role, Some(Role::Lead | Role::Unknown(_)))
     }
 
+    /// The host it runs on when that isn't `here`, the label of the machine
+    /// reading it; `None` for a member of this machine's.
+    pub fn hosted_elsewhere(&self, here: Option<&str>) -> Option<&str> {
+        self.host.as_deref().filter(|host| Some(*host) != here)
+    }
+
     /// Whether it runs on the herdr whose socket is `here`. A record without a
     /// socket runs on any; one with a socket runs on no herdr whose socket is
     /// unknown. Two spellings of one file, as through a symlink, are one socket.
@@ -274,6 +284,10 @@ pub trait Ledger {
         herd: &str,
         before: &mut dyn FnMut(&[String]) -> Result<()>,
     ) -> Result<RemovedHerd>;
+    /// Removes `name`'s entry and its earlier runs; one not there is already removed.
+    fn remove(&mut self, name: &str) -> Result<()> {
+        anyhow::bail!("this ledger can't remove {name}")
+    }
     /// Appends a `start` boundary to `name`'s mailbox in `mailboxes`; `resumed` when the
     /// conversation carried over, as on a revive. A warning when the start is
     /// recorded but an awaiting mark naming `name` couldn't be cleared.
@@ -291,6 +305,11 @@ pub trait Ledger {
     }
     /// The directory whose permissions decide [`Ledger::read_only`].
     fn dir_shown(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The host label of the machine whose members these are: a record
+    /// naming another host is that host's to act on.
+    fn host(&self) -> Option<&str> {
         None
     }
 }
@@ -384,11 +403,49 @@ fn remove_herd_from(
 #[derive(Clone)]
 pub struct FileLedger {
     path: PathBuf,
+    host: Option<String>,
+    /// Other hosts' members, read-only, on a machine hosting members of an
+    /// authority's herds; `None` where this machine hosts its herds itself.
+    others: Option<Arc<BTreeMap<String, AgentRecord>>>,
 }
 
 impl FileLedger {
+    #[cfg(test)]
     pub fn new(path: PathBuf) -> Self {
-        FileLedger { path }
+        FileLedger::hosted(path, None)
+    }
+
+    /// The ledger at `path` of the machine labelled `host`.
+    pub fn hosted(path: PathBuf, host: Option<String>) -> Self {
+        FileLedger {
+            path,
+            host,
+            others: None,
+        }
+    }
+
+    /// The ledger at `path` of `host`'s own members, beside `others`, the
+    /// authority's records of every member: those hosted elsewhere are read
+    /// and never written, and a record written here is stamped `host`'s.
+    pub fn beside(path: PathBuf, host: String, others: BTreeMap<String, AgentRecord>) -> Self {
+        let here = Some(host.as_str());
+        let others = others
+            .into_iter()
+            .filter(|(_, r)| r.hosted_elsewhere(here).is_some())
+            .collect();
+        FileLedger {
+            path,
+            host: Some(host),
+            others: Some(Arc::new(others)),
+        }
+    }
+
+    fn refuse_others(&self, name: &str) -> Result<()> {
+        let elsewhere = self.others.as_ref().and_then(|others| others.get(name));
+        match elsewhere.and_then(|r| r.host.as_deref()) {
+            Some(host) => anyhow::bail!("{name} runs on {host}; run it there"),
+            None => Ok(()),
+        }
     }
 
     #[cfg(test)]
@@ -478,11 +535,21 @@ impl Ledger for FileLedger {
         self.dir().ok()
     }
 
-    fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
-        self.load()
+    fn host(&self) -> Option<&str> {
+        self.host.as_deref()
     }
 
-    fn record(&mut self, record: AgentRecord) -> Result<()> {
+    fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
+        let mut entries = self.others.as_deref().cloned().unwrap_or_default();
+        entries.extend(self.load()?);
+        Ok(entries)
+    }
+
+    fn record(&mut self, mut record: AgentRecord) -> Result<()> {
+        self.refuse_others(&record.name)?;
+        if self.others.is_some() && record.host.is_none() {
+            record.host = self.host.clone();
+        }
         let _lock = self.lock()?;
         let mut entries = self.load()?;
         insert(&mut entries, record);
@@ -494,6 +561,7 @@ impl Ledger for FileLedger {
         name: &str,
         change: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
     ) -> Result<AgentRecord> {
+        self.refuse_others(name)?;
         let _lock = self.lock()?;
         let mut entries = self.load()?;
         let record = entries
@@ -517,6 +585,15 @@ impl Ledger for FileLedger {
             self.save(&entries)?;
         }
         Ok(removed)
+    }
+
+    fn remove(&mut self, name: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut entries = self.load()?;
+        if entries.remove(name).is_some() {
+            self.save(&entries)?;
+        }
+        Ok(())
     }
 
     fn started(
@@ -567,6 +644,11 @@ impl Ledger for MemLedger {
         before: &mut dyn FnMut(&[String]) -> Result<()>,
     ) -> Result<RemovedHerd> {
         remove_herd_from(&mut self.0, herd, before)
+    }
+
+    fn remove(&mut self, name: &str) -> Result<()> {
+        self.0.remove(name);
+        Ok(())
     }
 
     fn started(
@@ -672,6 +754,7 @@ mod tests {
     fn record(name: &str, prompt_sent: bool) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,
@@ -716,6 +799,33 @@ mod tests {
         json.as_object_mut().unwrap().remove("process");
         let parsed: AgentRecord = serde_json::from_value(json).unwrap();
         assert_eq!(parsed.process, None);
+    }
+
+    #[test]
+    fn a_ledger_beside_other_hosts_reads_their_members_and_writes_only_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosted = |name: &str, host: &str| AgentRecord {
+            host: Some(host.into()),
+            ..record(name, true)
+        };
+        let others = BTreeMap::from([
+            ("d".to_string(), hosted("d", "desk")),
+            ("l".to_string(), hosted("l", "laptop")),
+        ]);
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::beside(path.clone(), "laptop".into(), others);
+
+        ledger.record(record("a", false)).unwrap();
+        let refused = ledger.record(record("d", false)).unwrap_err();
+        let unchanged = ledger.update("d", &mut |_| Ok(())).unwrap_err();
+
+        assert_eq!(format!("{refused:#}"), "d runs on desk; run it there");
+        assert_eq!(format!("{unchanged:#}"), "d runs on desk; run it there");
+        let entries = ledger.entries().unwrap();
+        assert_eq!(entries.keys().collect::<Vec<_>>(), ["a", "d"]);
+        assert_eq!(entries["a"].host.as_deref(), Some("laptop"));
+        let own = FileLedger::new(path).entries().unwrap();
+        assert_eq!(own.keys().collect::<Vec<_>>(), ["a"]);
     }
 
     #[test]

@@ -279,6 +279,7 @@ pub fn spawn(
     inherited_workspace: Option<&str>,
     trust: Option<&Trust>,
 ) -> Result<Spawned> {
+    ensure_name_here(ledger, &req.name).context("name")?;
     let (template, workspace, socket) = check(herdr, req, inherited_workspace)?;
     let worktree = match &req.worktree {
         Some(checkout) => Some(checkout.ensure(&req.repo, herdr).context("worktree")?),
@@ -358,6 +359,7 @@ pub fn spawn(
         role: req.member_of.as_ref().and_then(|m| m.role.clone()),
         attended: req.member_of.as_ref().and_then(|m| m.attended.clone()),
         started_by: req.member_of.as_ref().and_then(|m| m.started_by.clone()),
+        host: None,
         no_slot: req.member_of.as_ref().is_some_and(|m| m.no_slot),
         fold: req.member_of.as_ref().is_some_and(|m| m.fold),
         after_merge: None,
@@ -558,6 +560,18 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuses `name` while another host's member holds it, before anything is started.
+pub fn ensure_name_here(ledger: &dyn Ledger, name: &str) -> Result<()> {
+    let entries = ledger.entries().context("ledger")?;
+    match entries
+        .get(name)
+        .and_then(|r| r.hosted_elsewhere(ledger.host()))
+    {
+        Some(host) => bail!("{name} runs on {host}; pick another name, or start it there"),
+        None => Ok(()),
+    }
+}
+
 pub fn ensure_name_free(herdr: &dyn Herdr, name: &str) -> Result<()> {
     if let Some(agent) = herdr
         .agents()?
@@ -578,11 +592,12 @@ pub fn inherited_workspace(
     own_pane: Option<&str>,
     own_lineage: &[Process],
     socket: Option<&Path>,
+    here: Option<&str>,
     env_workspace: Option<String>,
 ) -> Option<String> {
     let moved = |m: &&AgentRecord| own_pane != Some(m.pane_id.as_str());
     own_pane
-        .and_then(|pane| member_of_own_pane(entries, pane, own_lineage, socket))
+        .and_then(|pane| member_of_own_pane(entries, pane, own_lineage, socket, here))
         .filter(moved)
         .map(|member| member.workspace.clone())
         .or(env_workspace)
@@ -984,6 +999,7 @@ mod tests {
                     Some(pane),
                     lineage,
                     Some(Path::new(socket)),
+                    None,
                     Some(env.into()),
                 )
             };

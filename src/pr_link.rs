@@ -186,6 +186,7 @@ pub fn card(
     entries: &BTreeMap<String, AgentRecord>,
     mailboxes: &dyn Mailboxes,
     herdr: &dyn Herdr,
+    here: Option<&str>,
     width: usize,
 ) -> Result<String> {
     let record = entries
@@ -194,10 +195,11 @@ pub fn card(
     let status = match herdr.agents() {
         Ok(mut agents) => {
             crate::matching::follow_continued(herdr, &mut agents, entries.values());
-            let live = member_view(record, Some(&agents), |_| None);
-            match live.gone {
-                true => "gone".to_string(),
-                false => live.status.as_str().to_string(),
+            let live = member_view(record, Some(&agents), here, |_| None);
+            match (&live.host, live.gone) {
+                (Some(host), _) => format!("on {host}"),
+                (None, true) => "gone".to_string(),
+                (None, false) => live.status.as_str().to_string(),
             }
         }
         Err(_) => "unknown (herdr unreachable)".to_string(),
@@ -297,6 +299,7 @@ mod tests {
     fn record(name: &str) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,
@@ -964,6 +967,7 @@ mod tests {
             &entries([record("lh-1")]),
             &FileMailboxes::at(dir.path()),
             &herdr,
+            None,
             80,
         )
         .unwrap();
@@ -1004,6 +1008,7 @@ mod tests {
             &entries([record("lh-1")]),
             &FileMailboxes::at(dir.path()),
             &herdr,
+            None,
             80,
         )
         .unwrap();
@@ -1028,6 +1033,7 @@ mod tests {
             &entries([bare]),
             &FileMailboxes::at(dir.path()),
             &herdr,
+            None,
             80,
         )
         .unwrap();
@@ -1061,6 +1067,7 @@ mod tests {
             &entries([record("lh-1")]),
             &FileMailboxes::at(dir.path()),
             &FakeHerdr::new(&[]),
+            None,
             80,
         )
         .unwrap();
@@ -1101,6 +1108,7 @@ mod tests {
             &entries([record("lh-1")]),
             &FileMailboxes::at(dir.path()),
             &FakeHerdr::new(&[]),
+            None,
             40,
         )
         .unwrap();
@@ -1122,6 +1130,7 @@ mod tests {
             &entries([record("lh-1")]),
             &FileMailboxes::at(dir.path()),
             &FakeHerdr::new(&[]),
+            None,
             30,
         )
         .unwrap();

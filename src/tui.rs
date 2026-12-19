@@ -1547,7 +1547,7 @@ mod tests {
             branch: Some("feat/x".into()),
             ..entry("w", None)
         };
-        let member = crate::herd_view::member(&record, None, |r| r.branch.clone());
+        let member = crate::herd_view::member(&record, None, None, |r| r.branch.clone());
         let ledger = MemLedger([("w".to_string(), record)].into(), vec![]);
 
         let heads = branch_heads(&ledger)(&member);
@@ -1634,7 +1634,7 @@ mod tests {
             branch: Some("feat/x".into()),
             ..entry("w", None)
         };
-        let member = crate::herd_view::member(&record, None, |r| r.branch.clone());
+        let member = crate::herd_view::member(&record, None, None, |r| r.branch.clone());
         (
             MemLedger([("w".to_string(), record)].into(), vec![]),
             member,
@@ -1644,6 +1644,7 @@ mod tests {
     fn entry(name: &str, herd: Option<&str>) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: format!("w1:p{name}"),
             env_pane_id: None,

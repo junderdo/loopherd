@@ -1833,6 +1833,11 @@ fn state_checks(
     for member in members.iter().filter(|r| !r.retired) {
         checks.extend(window_check(mailboxes, &member.name));
     }
+    let host = setup.authority.ledger().host();
+    let members: Vec<_> = members
+        .into_iter()
+        .filter(|r| r.hosted_elsewhere(host).is_none())
+        .collect();
     checks.extend(
         members
             .iter()
@@ -2827,6 +2832,47 @@ pub fn json(checks: &[Check]) -> String {
         "failures": count(checks, Status::Failure),
     })
     .to_string()
+}
+
+/// On a joined machine: fails while members of its own are live here and
+/// `loopherd host`, per `running`, isn't sending their writes to the
+/// authority; `None` when no member runs here.
+pub fn members_host_check(
+    ledger: &dyn crate::ledger::Ledger,
+    running: Result<bool>,
+) -> Option<Check> {
+    let entries = match ledger.entries() {
+        Ok(entries) => entries,
+        Err(e) => {
+            return Some(failure(
+                "host",
+                format!("ledger: {e:#}"),
+                "loopherd host".into(),
+            ));
+        }
+    };
+    let here = ledger.host();
+    let live = (entries.values())
+        .filter(|r| !r.retired && r.hosted_elsewhere(here).is_none())
+        .count();
+    if live == 0 {
+        return None;
+    }
+    Some(match running {
+        Ok(true) => ok(
+            "host",
+            format!("loopherd host sends the writes of {live} members here"),
+        ),
+        Ok(false) => failure(
+            "host",
+            format!(
+                "{live} members run here, but no loopherd host sends their writes, \
+                 so the authority doesn't see their reports"
+            ),
+            "loopherd host".into(),
+        ),
+        Err(e) => failure("host", format!("{e:#}"), "loopherd host".into()),
+    })
 }
 
 /// 0 when clean or only warnings, 1 on any failure.
@@ -4209,6 +4255,40 @@ mod tests {
             "created": "2026-11-01T00:00:00Z", "herd": herd, "socket": socket,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_joined_machine_with_a_live_member_of_its_own_fails_until_loopherd_host_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        let own = AgentRecord {
+            host: Some("laptop".into()),
+            ..member("pr-7", "alpha", "w1:p1", None)
+        };
+        ledger.record(own).unwrap();
+
+        let stopped = members_host_check(&ledger, Ok(false)).unwrap();
+        let running = members_host_check(&ledger, Ok(true)).unwrap();
+
+        assert_eq!(stopped.status, Status::Failure, "{}", stopped.detail);
+        assert_eq!(stopped.fix.as_deref(), Some("loopherd host"));
+        assert_eq!(running.status, Status::Ok, "{}", running.detail);
+    }
+
+    #[test]
+    fn a_joined_machine_whose_members_are_retired_needs_no_loopherd_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        let retired = AgentRecord {
+            host: Some("laptop".into()),
+            retired: true,
+            ..member("pr-7", "alpha", "w1:p1", None)
+        };
+        ledger.record(retired).unwrap();
+
+        assert!(members_host_check(&ledger, Ok(false)).is_none());
     }
 
     #[test]
@@ -7986,6 +8066,19 @@ mod tests {
                     .into(),
                 0
             )
+        );
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_is_not_looked_for_in_this_herdr() {
+        let m = machine(&ALL);
+        let herdr = herdr().with_live_agent(Some("live"), None, "w1:p1");
+        let mut away = member("away", "h", "w1:p2", None);
+        away.host = Some("no-such-machine.invalid".into());
+        m.ledger(&[member("live", "h", "w1:p1", None), away]);
+        assert_eq!(
+            run(&m, &herdr),
+            ("doctor: 22 ok, 0 warnings, 0 failures\n".into(), 0)
         );
     }
 
