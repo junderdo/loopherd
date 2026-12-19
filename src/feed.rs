@@ -808,6 +808,8 @@ fn reap(
         let reach = match (&host, req.elsewhere) {
             (None, _) => None,
             (Some(host), Some(_)) => Some(host.as_str()),
+            // Each host reaps its own members; a joined machine reaches no other host.
+            (Some(_), None) if ledger.joined() => continue,
             (Some(host), None) => {
                 lines.push(format!(
                     "left {name}: it runs on {host}, which this feed doesn't reach"
@@ -4395,6 +4397,30 @@ mod tests {
             ]
         );
         assert!(!ledger.0["zpr-1"].retired);
+        assert!(!setup.repo.path().join("checked").exists());
+    }
+
+    #[test]
+    fn a_joined_machines_feed_leaves_another_hosts_members_unsaid_and_skips_their_names() {
+        let setup = Setup::with_done("printf '1\\n2\\n'", 1, "touch checked; true");
+        let herdr = herdr();
+        let mut desk = on_laptop("zpr-1");
+        desk.host = Some("desk".into());
+        let others = [(desk.name.clone(), desk)].into();
+        let path = setup.config.path().join("joined/ledger.json");
+        let mut ledger = crate::ledger::FileLedger::beside(path, "laptop".into(), others);
+
+        let req = setup.request(false, None);
+        let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "skipped: exists zpr-1",
+                "added zpr-2",
+                "prs: 0 retired, 1 added, 1 skipped, 0 errors"
+            ]
+        );
         assert!(!setup.repo.path().join("checked").exists());
     }
 

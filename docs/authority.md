@@ -403,8 +403,10 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   first. Another host's lead doesn't count.
 - **Feed.** In that lead, `feed` runs here: it runs the herd's `[queue]`
   source in this machine's repo (`[repos]`), reserves each name through
-  `serve` (D379), and starts members in this machine's herdr. A person's
-  `feed` here stays a request the host runs.
+  `serve` (D379), and starts members in this machine's herdr; members on
+  other hosts it leaves without a line. A pause on the herd's host stops it
+  once `loopherd host` syncs. A person's `feed` here stays a request the
+  host runs.
 - **`--host`.** `lead --host <other>` refuses: a lead starts where `lead`
   runs.
 

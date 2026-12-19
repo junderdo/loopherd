@@ -1155,6 +1155,8 @@ fn main() -> ExitCode {
         return finish(name, result);
     }
     let hosting = joined.zip(hosts_members(&command));
+    // A lead's feed runs in its broker, and `loopherd host` queues what that wrote.
+    let queues = hosting.is_some() && !matches!(command, Command::Feed { .. });
     let authority = match &hosting {
         Some((joined, members)) => joined::hosting_from_env(&joined.url, *members),
         None => EmbeddedAuthority::from_env(),
@@ -1382,7 +1384,7 @@ fn main() -> ExitCode {
         }
         Command::InstallSummary(args) => ("install-summary", run_install_summary(args)),
     };
-    if hosting.is_some()
+    if queues
         && let Ok(authority) = &authority
         && let Err(e) = queue_host_writes(authority)
     {
@@ -1526,8 +1528,9 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
 fn hosts_members(command: &Command) -> Option<joined::Members> {
     match command {
         Command::Spawn(_) | Command::Add(_) | Command::Lead(_) => Some(joined::Members::Every),
-        // A lead here feeds only this machine's members, which `serve` reserves names among.
-        Command::Feed { .. } | Command::Broker { .. } => Some(joined::Members::Own),
+        // A lead's broker serves its add, retire and the rest, which check every host's names.
+        Command::Broker { .. } => Some(joined::Members::Every),
+        Command::Feed { .. } => Some(joined::Members::Own),
         // Every host's, so a member hosted elsewhere is refused by name, not unknown.
         Command::Retire { .. } | Command::Release { .. } | Command::Revive { .. } => {
             Some(joined::Members::Every)
@@ -1670,12 +1673,14 @@ fn run_joined_herds(url: &str) -> Result<i32> {
         for line in herd::describe_served(&herd, &text, &paused) {
             println!("{line}");
         }
-        if let Some(line) = here
-            .as_ref()
-            .ok()
-            .and_then(|p| herd::gh_account_line(p, &herd))
-        {
-            println!("{line}");
+        if let Ok(here) = &here {
+            let lines = [
+                herd::gh_account_line(here, &herd),
+                herd::host_max_line(here, &herd),
+            ];
+            for line in lines.into_iter().flatten() {
+                println!("{line}");
+            }
         }
     }
     Ok(0)

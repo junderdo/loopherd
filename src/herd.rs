@@ -1197,8 +1197,9 @@ pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
     check_lead_prompt(&prompt).context("lead")?;
     let gh_account = gh_account(paths, herd, &prompt, None).context("lead")?;
     let defaults = lead_defaults(paths)?;
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
     Ok(LeadConfig {
-        repo: expand_home(&file.repo, &paths.home),
+        repo: local_repo(paths, &local, herd, &file.repo),
         workspace: file.workspace,
         prompt,
         switches: lead.switches().over(&defaults),
@@ -1658,10 +1659,7 @@ pub fn herds(
                 )));
                 lines.extend(usages);
                 lines.extend(gh_account_line(paths, &herd));
-                let local = crate::config::read(&config_file(paths)).unwrap_or_default();
-                if let (Some(_), Some(max)) = (&parsed.queue, host_max(&local, &herd)) {
-                    lines.push(format!("  max: {max} (this host)"));
-                }
+                lines.extend(host_max_line(paths, &herd));
                 let installs = parsed.lead.as_ref().is_some_and(|lead| {
                     lead.switches()
                         .over(defaults.as_ref().unwrap_or(&SwitchValues::default()))
@@ -2243,6 +2241,14 @@ pub fn gh_account_line(paths: &Paths, herd: &str) -> Option<String> {
     let account = gh_account::on_this_host(paths, &local, herd)?;
     let here = if local.joined() { " (this host)" } else { "" };
     Some(format!("  gh account: {account}{here}"))
+}
+
+/// `herds`' line for this machine's `[max] <herd>`, when the herd has a queue.
+pub fn host_max_line(paths: &Paths, herd: &str) -> Option<String> {
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let max = host_max(&local, herd)?;
+    load(paths, herd).ok()?.queue?;
+    Some(format!("  max: {max} (this host)"))
 }
 
 /// Fails as `feed` does when `herd` has no herd file.
@@ -4053,6 +4059,24 @@ args = ["--model", "opus"]
         assert_eq!(default.repo, PathBuf::from("/home/me/r"));
         assert_eq!(overridden.repo, PathBuf::from("/home/me/src/r"));
         assert_eq!(repo(&paths, "h").unwrap(), PathBuf::from("/home/me/src/r"));
+    }
+
+    #[test]
+    fn a_lead_starts_in_the_hosts_own_repo_for_the_herd() {
+        let config = Config::with(&[(
+            "h",
+            "repo = \"~/r\"\n[template.a]\nparams = []\nprompt = \"go\"\n[lead]\nprompt = \"lead\"\n",
+        )]);
+        let paths = config.paths();
+        fs::write(
+            config.path().join("config.toml"),
+            "[repos]\nh = \"~/src/r\"\n",
+        )
+        .unwrap();
+
+        let lead = lead_config(&paths, "h").unwrap();
+
+        assert_eq!(lead.repo, PathBuf::from("/home/me/src/r"));
     }
 
     #[test]
