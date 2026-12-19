@@ -125,6 +125,10 @@ pub enum Request {
         member: String,
         outcome: Outcome,
     },
+    Reserve {
+        member: String,
+        card: String,
+    },
 }
 
 /// The verbs a member's host sends to write that member's stores here.
@@ -161,6 +165,7 @@ impl Request {
             Request::Restart { .. } => "restart",
             Request::Note { .. } => "note",
             Request::Reap { .. } => "reap",
+            Request::Reserve { .. } => "reserve",
         }
     }
 
@@ -185,7 +190,8 @@ impl Request {
             | Request::Release { .. }
             | Request::Restart { .. }
             | Request::Note { .. }
-            | Request::Reap { .. } => None,
+            | Request::Reap { .. }
+            | Request::Reserve { .. } => None,
         }
     }
 
@@ -258,6 +264,10 @@ impl Request {
             Request::Reap { member, outcome } => {
                 body["member"] = json!(member);
                 body["outcome"] = json!(outcome);
+            }
+            Request::Reserve { member, card } => {
+                body["member"] = json!(member);
+                body["card"] = json!(card);
             }
         }
         if let Some(member) = self.host_member() {
@@ -377,8 +387,12 @@ impl Request {
                     }
                 },
             }),
+            Some("reserve") => Ok(Request::Reserve {
+                member: text("member")?,
+                card: text("card")?,
+            }),
             _ => Err(format!(
-                "refused: the host runs only tell, feed, pause, resume, mark_read, the member verbs \
+                "refused: the host runs only tell, feed, pause, resume, mark_read, reserve, the member verbs \
                  {} and the host verbs {}, not {}",
                 MEMBER_VERBS.join(", "),
                 HOST_VERBS.join(", "),
@@ -592,7 +606,7 @@ impl Requests {
         {
             let verb = body["verb"].as_str().unwrap_or_default();
             let (mut done, logged) = match self.unaddressed || MEMBER_HOST_VERBS.contains(&verb) {
-                true => desk.run(herd, &body),
+                true => desk.run(log, herd, &body),
                 false => {
                     let refused = Done {
                         code: REFUSED,
@@ -968,7 +982,7 @@ impl Desk<'_> {
     }
 
     /// Runs `body`, a request in `herd`'s log, on this host.
-    fn run(&self, herd: &str, body: &Value) -> (Done, Option<Logged>) {
+    fn run(&self, log: &dyn HerdLog, herd: &str, body: &Value) -> (Done, Option<Logged>) {
         let request = match Request::parse(body) {
             Ok(request) => request,
             Err(why) => {
@@ -1004,8 +1018,15 @@ impl Desk<'_> {
                     dry_run,
                     ready_timeout_secs: ready_timeout,
                 };
-                self.op(&op, Some(actor.requester), &mut kept)
+                let arbiter = Arbiter { desk: self, log };
+                self.op(&op, Some(actor.requester), Some(&arbiter), &mut kept)
             }
+            Request::Reserve { member, card } => self
+                .reserve(log, herd, &member, &card, &actor, &mut kept)
+                .map(|(code, event)| {
+                    logged = event;
+                    code
+                }),
             Request::Pause { reason } => self.pause(herd, reason.as_deref(), &mut kept),
             Request::Resume => self.resume(herd, &mut kept),
             Request::MarkRead => {
@@ -1260,7 +1281,7 @@ impl Desk<'_> {
             },
             other => bail!("{} isn't a member verb", other.verb()),
         };
-        self.op(&op, Some(actor.requester.clone()), kept)
+        self.op(&op, Some(actor.requester.clone()), None, kept)
     }
 
     /// Retires `record`, which feed on the herd's host found finished as
@@ -1352,7 +1373,7 @@ impl Desk<'_> {
             name: member.into(),
             text,
         };
-        self.op(&op, Some(actor.requester.clone()), kept)
+        self.op(&op, Some(actor.requester.clone()), None, kept)
     }
 
     fn people(&self) -> Result<Vec<Person>> {
@@ -1426,7 +1447,77 @@ impl Desk<'_> {
         Ok(done.code)
     }
 
-    fn op(&self, op: &broker::Op, requester: Option<Requester>, kept: &mut Kept) -> Result<i32> {
+    /// Grants `member`'s name to the device that sent the request, logging
+    /// its reservation, unless another holds it (D369 item 1).
+    fn reserve(
+        &self,
+        log: &dyn HerdLog,
+        herd: &str,
+        member: &str,
+        card: &str,
+        actor: &Actor,
+        kept: &mut Kept,
+    ) -> Result<(i32, Option<Logged>)> {
+        let Some(device) = actor.device.as_deref() else {
+            kept.0
+                .push("refused: a reserve request must come from a device".into());
+            return Ok((REFUSED, None));
+        };
+        if let Err(e) = crate::spawn::validate_name(member) {
+            kept.0.push(format!("refused: {e:#}"));
+            return Ok((REFUSED, None));
+        }
+        let now = SystemTime::now();
+        if let Some(holder) = self.holder(log, herd, member, Some(device), now)? {
+            kept.0.push(reserved_by(member, &holder));
+            return Ok((REFUSED, None));
+        }
+        kept.0.push(format!("reserved {member} for {device}"));
+        let at = humantime::format_rfc3339_seconds(now).to_string();
+        let body = json!({"kind": "reservation", "member": member, "card": card, "host": device, "at": at});
+        Ok((
+            0,
+            Some(Logged {
+                name: "reservation",
+                body,
+            }),
+        ))
+    }
+
+    /// The host holding `member`'s name at `now`: its unretired record's,
+    /// else a live reservation's other than `device`'s.
+    fn holder(
+        &self,
+        log: &dyn HerdLog,
+        herd: &str,
+        member: &str,
+        device: Option<&str>,
+        now: SystemTime,
+    ) -> Result<Option<String>> {
+        let ledger = self.authority.ledger();
+        let entries = ledger.entries()?;
+        if let Some(record) = entries.get(member).filter(|r| !r.retired) {
+            let host = record.host.as_deref().or(ledger.host());
+            return Ok(Some(host.unwrap_or("the herd's host").into()));
+        }
+        let state = match log.snapshot(herd) {
+            Ok(snapshot) => snapshot.state,
+            Err(LogError::UnknownHerd(_)) => Value::Null,
+            Err(e) => return Err(anyhow!(e).context(format!("read herd {herd}"))),
+        };
+        let reserved = crate::herd_state::live_reservation(&state, member, now);
+        Ok(reserved
+            .filter(|host| Some(*host) != device)
+            .map(str::to_string))
+    }
+
+    fn op(
+        &self,
+        op: &broker::Op,
+        requester: Option<Requester>,
+        reserve: Option<&dyn crate::feed::Reserve>,
+        kept: &mut Kept,
+    ) -> Result<i32> {
         let mut authority = self.authority.clone();
         let a = self.authority.clone();
         let mut ctx = broker::Ctx {
@@ -1456,8 +1547,41 @@ impl Desk<'_> {
             prs: self.prs,
             lfs: self.lfs,
             elsewhere: None,
+            reserve,
         };
         broker::run(&mut ctx, None, op, kept)
+    }
+}
+
+/// The refusal of a reserve for `member`, whose name `host` holds.
+pub(crate) fn reserved_by(member: &str, host: &str) -> String {
+    format!("refused: {member} is reserved by {host}")
+}
+
+/// The host a [`reserved_by`] refusal for `member` names, if `message` is one.
+pub(crate) fn holder_named(member: &str, message: &str) -> Option<String> {
+    let host = message.strip_prefix(&format!("refused: {member} is reserved by "))?;
+    Some(host.to_string())
+}
+
+/// Reserves for a feed this runner runs, which no reserve request can
+/// interleave with, so it logs none: the member's record holds its name once
+/// it starts. This machine's own label's reservations hold too, as another of
+/// its feeds may be starting that name.
+struct Arbiter<'a> {
+    desk: &'a Desk<'a>,
+    log: &'a dyn HerdLog,
+}
+
+impl crate::feed::Reserve for Arbiter<'_> {
+    fn reserve(&self, herd: &str, member: &str, _card: &str) -> Result<crate::feed::Reserved> {
+        let held = self
+            .desk
+            .holder(self.log, herd, member, None, SystemTime::now())?;
+        Ok(match held {
+            Some(host) => crate::feed::Reserved::HeldBy(host),
+            None => crate::feed::Reserved::Granted,
+        })
     }
 }
 
@@ -3548,5 +3672,165 @@ mod tests {
                 ))
             );
         }
+    }
+
+    fn reserve(member: &str, device: &str) -> Value {
+        json!({
+            "kind": "request", "verb": "reserve", "member": member, "card": "7",
+            "actor": {"person": "p-alice", "device": device, "role": "operator"},
+        })
+    }
+
+    /// Herd `alpha`'s host, labelled `desk`, with [`with_people`]'s people.
+    fn desk() -> Host {
+        let host = Host::new();
+        std::fs::write(host.state().join("config.toml"), "host = \"desk\"\n").unwrap();
+        with_people(&host);
+        host
+    }
+
+    #[test]
+    fn a_reserve_is_granted_to_its_sending_device_and_logged_as_its_reservation() {
+        let host = desk();
+        host.send("alpha", "laptop-1", reserve("pr-7", "laptop"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [(0, "reserved pr-7 for laptop".into())]
+        );
+        let events = host.log.read_after("alpha", 0).unwrap();
+        let logged = events
+            .iter()
+            .find(|e| e.body["kind"] == "reservation")
+            .unwrap();
+        assert_eq!(logged.write_id, "authority:reservation-1");
+        let mut body = logged.body.clone();
+        let at = humantime::parse_rfc3339(body["at"].as_str().unwrap()).unwrap();
+        body.as_object_mut().unwrap().remove("at");
+        assert_eq!(
+            body,
+            json!({"kind": "reservation", "member": "pr-7", "card": "7", "host": "laptop"})
+        );
+        assert!(SystemTime::now().duration_since(at).unwrap() < Duration::from_secs(60));
+        let state = host.log.snapshot("alpha").unwrap().state;
+        assert_eq!(
+            crate::herd_state::live_reservation(&state, "pr-7", SystemTime::now()),
+            Some("laptop")
+        );
+    }
+
+    #[test]
+    fn a_reserve_is_refused_naming_the_holder_of_an_unretired_record_or_of_another_devices_live_reservation()
+     {
+        let host = desk();
+        host.send("alpha", "laptop-1", reserve("pr-7", "laptop"));
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+        host.send("alpha", "laptop-2", reserve("pr-7", "laptop"));
+        host.send("alpha", "phone-2", reserve("lh-1", "phone"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [
+                (0, "reserved pr-7 for laptop".into()),
+                (2, "refused: pr-7 is reserved by laptop".into()),
+                (0, "reserved pr-7 for laptop".into()),
+                (2, "refused: lh-1 is reserved by desk".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lapsed_reservation_and_a_retired_record_hold_no_name() {
+        let host = desk();
+        let lapsed =
+            humantime::format_rfc3339_seconds(SystemTime::now() - Duration::from_secs(31 * 60));
+        let reservation = json!({
+            "kind": "reservation", "member": "pr-7", "card": "7", "host": "laptop",
+            "at": lapsed.to_string(),
+        });
+        host.send("alpha", "authority:reservation-0", reservation);
+        let mut authority = EmbeddedAuthority::at(host.state());
+        let ledger = authority.ledger_mut();
+        ledger
+            .update("lh-1", &mut |r| {
+                r.retired = true;
+                Ok(())
+            })
+            .unwrap();
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+        host.send("alpha", "phone-2", reserve("lh-1", "phone"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [
+                (0, "reserved pr-7 for phone".into()),
+                (0, "reserved lh-1 for phone".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reserve_from_no_device_or_without_a_card_is_refused() {
+        let host = desk();
+        let mut unstamped = reserve("pr-7", "laptop");
+        unstamped.as_object_mut().unwrap().remove("actor");
+        let mut no_card = reserve("pr-7", "laptop");
+        no_card.as_object_mut().unwrap().remove("card");
+        host.send("alpha", "desk-1", unstamped);
+        host.send("alpha", "laptop-1", no_card);
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let answers = answers(&host, "alpha");
+        assert_eq!(
+            answers.iter().map(|a| a.0).collect::<Vec<_>>(),
+            [2, 2],
+            "{answers:?}"
+        );
+        assert_eq!(
+            answers[0].1,
+            "refused: a reserve request must come from a device"
+        );
+        assert!(answers[1].1.contains("needs card"), "{answers:?}");
+    }
+
+    #[test]
+    fn a_feed_this_runner_runs_skips_every_reserved_name_its_own_labels_included_and_logs_no_reservation()
+     {
+        let host = desk();
+        let definition = format!(
+            "repo = {:?}\nworkspace = \"desk\"\n\
+             [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"printf '7\\\\n8\\\\n'\"\nmax = 2\n",
+            host.state().join("repo").to_str().unwrap()
+        );
+        let authority = EmbeddedAuthority::at(host.state());
+        authority.herds().create("gamma", &definition, &[]).unwrap();
+        host.send("gamma", "laptop-1", reserve("pr-7", "laptop"));
+        host.send("gamma", "desk-1", reserve("pr-8", "desk"));
+        let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
+        host.send("gamma", "phone-1", from("p-alice", feed));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let answers = answers(&host, "gamma");
+        assert_eq!(answers[2].0, 0, "{answers:?}");
+        let lines: Vec<&str> = answers[2].1.lines().collect();
+        assert_eq!(lines[0], "skipped pr-7: reserved by laptop");
+        assert_eq!(lines[1], "skipped pr-8: reserved by desk");
+        assert!(host.herdr.prompts().is_empty());
+        let events = host.log.read_after("gamma", 0).unwrap();
+        let reserved: Vec<&Value> = events
+            .iter()
+            .filter(|e| e.body["kind"] == "reservation")
+            .map(|e| &e.body["member"])
+            .collect();
+        assert_eq!(reserved, [&json!("pr-7"), &json!("pr-8")]);
     }
 }

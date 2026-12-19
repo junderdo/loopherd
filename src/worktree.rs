@@ -5863,6 +5863,32 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_reused_detached_worker_clone_names_every_lock_an_interrupted_move_left() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "groom-h").unwrap();
+        let ours = head(&wt);
+        land_tracked_file(root.path(), &repo, "new.txt");
+        let left = ["index.lock", "HEAD.lock", "refs/remotes/origin/main.lock"]
+            .map(|lock| wt.join(".git").join(lock));
+        for lock in &left {
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(lock, "").unwrap();
+        }
+
+        let err = ensure_detached_clone(&repo, "groom-h").unwrap_err();
+
+        let err = format!("{err:#}");
+        for lock in &left {
+            assert!(err.contains(&lock.display().to_string()), "{err}");
+            assert!(lock.exists());
+        }
+        assert!(err.contains("interrupted"), "{err}");
+        assert_eq!(head(&wt), ours);
+        assert!(!wt.join("new.txt").exists());
+    }
+
+    #[test]
     fn a_reused_detached_worker_clone_with_its_own_commits_or_tracked_changes_is_refused_and_left_alone()
      {
         let own_commit = |wt: &Path| commit(wt, "left behind");
@@ -5976,6 +6002,31 @@ mod tests {
 
         assert_eq!(format!("{err:#}"), on_no_origin_branch(&wt));
         assert_eq!(head(&wt), reviewed);
+    }
+
+    #[test]
+    fn a_reused_clone_at_a_force_pushed_prs_old_head_a_main_checkout_branch_holds_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "pr-review-7").unwrap();
+        detach_at_open_pr(&repo, &wt);
+        let reviewed = head(&wt);
+        git_in(
+            &repo,
+            &["fetch", "--quiet", "origin", "feat/pr:refs/heads/pr-7"],
+        );
+        let pr = worktree_path(&repo, "feat/pr");
+        git_in(&pr, &["reset", "--quiet", "--hard", "origin/main"]);
+        commit_file(&pr, "rewritten.txt", "round two\n");
+        git_in(
+            &pr,
+            &["push", "--quiet", "--force", "origin", "HEAD:feat/pr"],
+        );
+
+        ensure_detached_clone(&repo, "pr-review-7").unwrap();
+
+        assert_eq!(head(&wt), head_of(&repo, "origin/main"));
+        assert_eq!(head_of(&repo, "pr-7"), reviewed);
     }
 
     #[test]

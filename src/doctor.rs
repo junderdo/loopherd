@@ -2064,7 +2064,7 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
             format!("a loopherd from before brokers recorded their build, not {own}")
         }
         Recorded::Unwritten => {
-            format!("a build it hasn't recorded yet, as it is starting or exiting, maybe not {own}")
+            format!("a build its empty lock record doesn't name, maybe not {own}")
         }
         Recorded::Unreadable => {
             format!("a build its unreadable lock record doesn't name, maybe not {own}")
@@ -5668,7 +5668,7 @@ mod tests {
     }
 
     #[test]
-    fn a_broker_whose_record_stays_empty_past_the_grace_is_warned_about_as_unrecorded() {
+    fn a_broker_whose_record_stays_empty_past_the_grace_is_warned_about_without_a_cause() {
         let mut m = machine(&ALL);
         let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
         std::fs::write(&lock, "").unwrap();
@@ -5678,7 +5678,8 @@ mod tests {
 
         assert_eq!(brokers.len(), 1, "{brokers:?}");
         assert!(
-            brokers[0].contains("a build it hasn't recorded yet, as it is starting or exiting")
+            brokers[0].contains("a build its empty lock record doesn't name, maybe not")
+                && !brokers[0].contains("starting or exiting")
                 && !brokers[0].contains("before brokers recorded their build"),
             "{}",
             brokers[0]
@@ -5916,6 +5917,7 @@ mod tests {
                 leash: None,
                 path: None,
                 elsewhere: None,
+                reserve: None,
             };
             let poll = Duration::from_millis(10);
             crate::broker::serve(
