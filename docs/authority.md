@@ -344,7 +344,7 @@ members of its own while no `loopherd host` runs.
 
 `retire`, `release` and `revive` run here for this machine's own members,
 offline too, and queue their writes for `loopherd host` to send
-([D371](decisions/D371.md)). On a member hosted elsewhere they refuse,
+([D372](decisions/D372.md)). On a member hosted elsewhere they refuse,
 naming its host:
 
 ```text
