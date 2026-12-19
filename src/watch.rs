@@ -2484,8 +2484,12 @@ fn reader(ledger: &dyn Ledger, req: &Request, warn: &mut dyn FnMut(&str)) -> Res
     // Pane ids repeat across herdrs, but this may be a lead whose recorded socket is stale.
     let on_other_socket = || {
         let pane = req.own_pane?;
-        let on_pane =
-            |e: &&AgentRecord| !e.retired && e.is_lead() && e.is_own_pane(pane, req.own_lineage);
+        let on_pane = |e: &&AgentRecord| {
+            !e.retired
+                && e.is_lead()
+                && e.hosted_elsewhere(ledger.host()).is_none()
+                && e.is_own_pane(pane, req.own_lineage)
+        };
         entries.values().find(on_pane).map(|lead| {
             format!(
                 "pane {pane} holds lead {} on socket {}, but this watch's socket is {}",
@@ -6043,6 +6047,31 @@ mod tests {
 
             assert_eq!(warnings, [expected]);
         }
+    }
+
+    #[test]
+    fn a_lead_hosted_elsewhere_in_this_pane_id_warns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ledger, herdr) = socketed_lead(dir.path());
+        ledger.0.get_mut("lead-cards").unwrap().host = Some("laptop".into());
+        let req = Request {
+            own_socket: Some(Path::new("/run/dev.sock")),
+            ..from_pane("w9:p0")
+        };
+        let mut warnings = vec![];
+
+        watch(
+            &herdr,
+            &ledger,
+            &FileMailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
+            &req,
+            &mut steps(|_| {}),
+            &mut |w| warnings.push(w.to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(warnings, Vec::<String>::new());
     }
 
     #[test]

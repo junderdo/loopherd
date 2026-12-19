@@ -66,6 +66,7 @@ pub fn restart(
     if record.retired {
         bail!("{name} is retired");
     }
+    crate::retire::refuse_hosted_elsewhere(&record, ledger.host())?;
     let guard = sandbox::Guard::new(req.paths.clone(), req.caller.map(String::from));
     if let Some(why) = guard.caller_refusal(&record)? {
         bail!("refused: {why}");
@@ -1525,7 +1526,12 @@ mod tests {
     #[test]
     fn a_member_it_cant_follow_or_its_own_pane_is_refused_even_with_force() {
         type Edit<'a> = &'a dyn Fn(&mut AgentRecord);
-        let cases: [(Option<&str>, Edit, &str); 4] = [
+        let cases: [(Option<&str>, Edit, &str); 5] = [
+            (
+                Some("w1:p1"),
+                &|r| r.host = Some("laptop".into()),
+                "refused: lh-1 runs on laptop; run it there",
+            ),
             (
                 None,
                 &|r| r.socket = None,
@@ -3523,6 +3529,31 @@ mod tests {
         );
         assert!(matches!(waited.unwrap(), Waited::RestartedElsewhere));
         assert!(w.notes().is_empty());
+    }
+
+    #[test]
+    fn a_lead_hosted_elsewhere_in_this_pane_schedules_no_restart() {
+        let w = World::new();
+        w.put(Body::Handoff { text: "x".into() });
+        let mut lead = record("lh-1");
+        lead.role = Some(crate::ledger::Role::Lead);
+        lead.host = Some("laptop".into());
+        let ledger = MemLedger([("lh-1".to_string(), lead)].into(), vec![]);
+        let err = schedule_self(
+            &w.herdr,
+            &ledger,
+            Some("w1:p1"),
+            &[],
+            w.state.path(),
+            &FileMailboxes::in_state(w.state.path()),
+            &crate::handoff::FileHandoffs::new(w.state.path()),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{err:#}").starts_with("no member runs in pane w1:p1 of this herdr"),
+            "{err:#}"
+        );
     }
 
     #[test]
