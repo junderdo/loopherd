@@ -958,6 +958,7 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
         ready_timeout: req.ready_timeout,
         shell_timeout: SHELL_TIMEOUT,
         claude_args: [&herd.args[..], &template.args, &req.claude_args].concat(),
+        shepherd: None,
         member_of: Some(MemberOf {
             herd: req.herd.clone(),
             template: Some(req.template.clone()),
@@ -1557,15 +1558,24 @@ pub fn shepherds(paths: &Paths) -> Result<(Vec<Shepherded>, Vec<String>)> {
 fn lenient_shepherd(paths: &Paths, herd: &str) -> Option<(String, Option<String>)> {
     let table: toml::Table = toml::from_str(&paths.definitions.read(herd).ok()?).ok()?;
     let repo = table.get("repo")?.as_str()?.to_string();
-    let key = match table.get("shepherd") {
-        None => None,
-        Some(value) => {
-            let key = value.as_str()?;
-            crate::context::check_shepherd_key(key).ok()?;
-            Some(key.to_string())
-        }
+    Some((repo, shepherd_in(&table)?))
+}
+
+/// The valid `shepherd` key `herd`'s file sets, `Some(None)` when it sets
+/// none, read without the file's other checks; `None` when the file or the
+/// key can't be read.
+pub fn shepherd_key(paths: &Paths, herd: &str) -> Option<Option<String>> {
+    let table: toml::Table = toml::from_str(&paths.definitions.read(herd).ok()?).ok()?;
+    shepherd_in(&table)
+}
+
+fn shepherd_in(table: &toml::Table) -> Option<Option<String>> {
+    let Some(value) = table.get("shepherd") else {
+        return Some(None);
     };
-    Some((repo, key))
+    let key = value.as_str()?;
+    crate::context::check_shepherd_key(key).ok()?;
+    Some(Some(key.to_string()))
 }
 
 /// `herds`' line for a herd someone other than the host's person keeps, or whose keeper is no one.
@@ -5800,6 +5810,7 @@ args = ["--model", "opus"]
             outcome: None,
             released_at: None,
             herd: herd.map(str::to_string),
+            shepherd: None,
             template: template.map(str::to_string),
             params: None,
             socket: None,

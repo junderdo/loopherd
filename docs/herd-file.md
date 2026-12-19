@@ -31,8 +31,8 @@ lock_wait_timeout = 24
 # Optional; default the authority's owner person (D278).
 # keeper = "alice"
 # The shepherd over this herd is `shepherd-<this>`, set with `loopherd herd
-# set <herd> shepherd <name>`. Optional; unset, the default shepherd,
-# `shepherd` (D336).
+# set <herd> shepherd <name>`; only its watch reads the herd. Optional;
+# unset, the default shepherd, `shepherd` (D336, D354).
 # shepherd = "caelum"
 
 # What `loopherd feed` starts.

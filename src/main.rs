@@ -712,15 +712,19 @@ enum Command {
     /// an unread report (marked read), a stop from the Stop hook that leaves a
     /// member paused, finished or failed, or one going blocked or gone in
     /// herdr. Polls every 2s, read-only toward herdr. Run from a lead's pane it
-    /// reads that lead's herd's workers; otherwise it is the shepherd's and
-    /// reads leads and unled herds. One watch per reader at a time, and only
+    /// reads that lead's herd's workers. Otherwise it is a shepherd's, named
+    /// as `shepherd claim` names it, and reads the leads and unled herds
+    /// whose herd file names that shepherd (the default `shepherd`: every
+    /// herd naming none), and the members in no herd it spawned. One watch
+    /// per reader at a time, and only
     /// with loopherd's Stop, StopFailure and SessionStart hooks installed. Run
     /// from no member's pane, it adds `shepherd handoff <n>k over <limit>k`
     /// once per session when its caller's Claude is past the shepherd's limit.
     /// It exits with `<herd> drained` (a lead's) or `all drained` (the
     /// shepherd's) once the herds it reads are paused with nothing in flight.
     Watch {
-        /// Only members of these herds; a led herd narrows the shepherd to its lead.
+        /// Only members of these herds, each one this shepherd's; a led herd
+        /// narrows the shepherd to its lead.
         herds: Vec<String>,
         /// Give up after this many seconds, exiting 2 with no output unless a
         /// shepherd handoff line is due.
@@ -2961,11 +2965,12 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
     let mailboxes = authority.mailboxes();
     let config_file = Paths::of(authority).map(|p| p.config_dir().join("config.toml"));
     let name = authority.shepherd().name();
+    let recorded = authority.shepherd().place();
     let mut notify = |text: &str| match &config_file {
         Ok(config_file) => notify_self_restart(name, text, config_file, mailboxes),
         Err(e) => eprintln!("loopherd restart-wait: warning: sent no notification: {e:#}"),
     };
-    let Some((place, _)) = authority.shepherd().place() else {
+    let Some((place, _)) = recorded.clone() else {
         let why = "the shepherd's handoff record is gone";
         notify(&format!("self-restart gave up: {why}"));
         bail!(why);
@@ -3286,6 +3291,7 @@ fn run_watch(
         merges: None,
         pane_label: false,
         kept_by: None,
+        shepherd: None,
     };
     // Which sessions were asked to hand off is noted on this host.
     let state = authority.local_paths().state.to_path_buf();
@@ -3304,7 +3310,20 @@ fn run_watch(
         let keeper = roster.as_ref()?.keeper(setting.as_deref());
         keeper.elsewhere().map(str::to_string)
     };
+    let shepherd = || {
+        let cwd = std::env::current_dir().context("the current directory")?;
+        shepherd_claim::watching(&shepherd_claim::Ground {
+            paths: &herd_paths,
+            herdr: &CliHerdr,
+            procs: &process::ProcFs,
+            shepherd: authority.shepherd(),
+            pane: own_pane.as_deref(),
+            cwd: &cwd,
+            sleep: &std::thread::sleep,
+        })
+    };
     let req = watch::Request {
+        shepherd: Some(&shepherd),
         kept_by: Some(&kept_by),
         shepherd_handoff: Some(&handoff),
         notify_own: Some(&notify_own),
@@ -3331,9 +3350,9 @@ fn run_watch(
         .and_then(|()| out.flush())
         .context("print the wake; left it unread")?;
     notify_waiting(&wake.waiting, &config, mailboxes);
-    let shepherd = match wake.asks_shepherd_handoff() {
-        true => pane_shepherd(authority).unwrap_or_else(|| authority.clone()),
-        false => authority.clone(),
+    let shepherd = match wake.handoff_shepherd() {
+        Some(name) => authority.as_shepherd(name),
+        None => authority.clone(),
     };
     wake.mark_read(shepherd.shepherd(), &mut |warning| {
         eprintln!("loopherd watch: warning: {warning}")
@@ -4613,6 +4632,10 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
         shell_timeout: SHELL_TIMEOUT,
         claude_args: args.claude_args,
         member_of: None,
+        shepherd: own_pane().and_then(|pane| {
+            let agents = CliHerdr.agents().ok()?;
+            shepherd_claim::named_shepherd(&agents, &pane)
+        }),
     };
     let inherited = inherited_workspace(authority.ledger())?;
     let trust = match &req.worktree {
@@ -4862,8 +4885,7 @@ fn run_shepherd_claim(
     split: &[String],
     name: Option<&str>,
 ) -> Result<i32> {
-    let pane =
-        own_pane().context("run it in the shepherd's herdr pane: $HERDR_PANE_ID is unset")?;
+    let pane = own_pane();
     let cwd = std::env::current_dir().context("the current directory")?;
     let paths = Paths::of(authority).context("herd")?;
     let ground = shepherd_claim::Ground {
@@ -4871,7 +4893,7 @@ fn run_shepherd_claim(
         herdr: &CliHerdr,
         procs: &process::ProcFs,
         shepherd: authority.shepherd(),
-        pane: &pane,
+        pane: pane.as_deref(),
         cwd: &cwd,
         sleep: &std::thread::sleep,
     };

@@ -4745,3 +4745,151 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
+
+/// Herd cards, the default shepherd's, and herd prs, whose file names
+/// shepherd-prs, each with one member recorded on the dev herdr.
+struct TwoShepherds {
+    state: tempfile::TempDir,
+    config: tempfile::TempDir,
+    cards: tempfile::TempDir,
+    prs: tempfile::TempDir,
+}
+
+impl TwoShepherds {
+    fn new() -> TwoShepherds {
+        let (state, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (cards, prs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let herds = config.path().join("herds");
+        std::fs::create_dir_all(&herds).unwrap();
+        let repo =
+            |dir: &tempfile::TempDir| format!("repo = {:?}\n", dir.path().display().to_string());
+        std::fs::write(herds.join("cards.toml"), repo(&cards)).unwrap();
+        let prs_file = format!("shepherd = \"prs\"\n{}", repo(&prs));
+        std::fs::write(herds.join("prs.toml"), prs_file).unwrap();
+        let member = |name: &str, herd: &str, pane: &str| {
+            serde_json::json!({
+                "name": name, "pane_id": pane, "session_id": null, "repo": "/",
+                "worktree": null, "workspace": "w999", "prompt": null, "prompt_sent": true,
+                "created": "2026-12-19T00:00:00Z", "herd": herd,
+                "socket": dev_socket().to_str().unwrap(),
+            })
+        };
+        let ledger = serde_json::json!({
+            "lh-cards": member("lh-cards", "cards", "w999:p1"),
+            "lh-prs": member("lh-prs", "prs", "w999:p2"),
+        });
+        std::fs::create_dir_all(state.path().join("loopherd")).unwrap();
+        std::fs::write(
+            state.path().join("loopherd/ledger.json"),
+            ledger.to_string(),
+        )
+        .unwrap();
+        let world = TwoShepherds {
+            state,
+            config,
+            cards,
+            prs,
+        };
+        let out = world
+            .loopherd(world.cards.path())
+            .args(["install-hook", "--settings"])
+            .arg(world.settings())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        world
+    }
+
+    fn settings(&self) -> PathBuf {
+        self.state.path().join("settings.json")
+    }
+
+    fn loopherd(&self, cwd: &Path) -> Command {
+        let mut cmd = dev(env!("CARGO_BIN_EXE_loopherd"));
+        cmd.current_dir(cwd)
+            .env("XDG_STATE_HOME", self.state.path())
+            .env("LOOPHERD_CONFIG_DIR", self.config.path());
+        cmd
+    }
+
+    /// A watch started from `cwd`, outside any pane, so its herds' repos name it.
+    fn watch_from(&self, cwd: &Path) -> std::process::Child {
+        self.loopherd(cwd)
+            .args(["watch", "--timeout", "60", "--settings"])
+            .arg(self.settings())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn ask(&self, member: &str, text: &str) {
+        let out = self
+            .loopherd(self.cards.path())
+            .args(["report", "--kind", "question", "--as", member, text])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+/// Kills the watch when dropped, so a failed assertion leaves none running.
+struct KillChild(Option<std::process::Child>);
+
+impl KillChild {
+    fn wait(mut self) -> Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn asked(out: &Output) -> Vec<String> {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .map(|l| l.split(" question ").next().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn two_shepherds_watches_on_one_state_dir_each_wake_only_for_their_own_herd() {
+    if !live_enabled() {
+        return;
+    }
+    assert_dev_session();
+    let world = TwoShepherds::new();
+    let mut default = KillChild(Some(world.watch_from(world.cards.path())));
+    let prs = KillChild(Some(world.watch_from(world.prs.path())));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+
+    world.ask("lh-prs", "which pr?");
+    let prs = prs.wait();
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let still_asleep = default.0.as_mut().unwrap().try_wait().unwrap().is_none();
+    world.ask("lh-cards", "which card?");
+    let default = default.wait();
+
+    assert!(
+        still_asleep,
+        "the default's watch woke for prs: {default:?}"
+    );
+    assert_eq!(asked(&prs), ["lh-prs"]);
+    assert_eq!(asked(&default), ["lh-cards"]);
+    let reports = world.state.path().join("loopherd/reports");
+    assert!(reports.join("watch.lock").exists());
+    assert!(reports.join("watch-shepherd-prs.lock").exists());
+}
