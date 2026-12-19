@@ -412,16 +412,51 @@ impl Place {
     }
 }
 
+/// Which members a machine hosting members of an authority's herds reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Members {
+    /// Every host's, so a new member's name and slot are checked against all.
+    Every,
+    /// Only its own, so a pane or name never matches another host's member.
+    Own,
+}
+
 /// This machine's stores as the host of its own members of the herds on
 /// the authority at `url`: its own files, beside the herds' folds as last
 /// synced, read without the network.
-pub fn hosting_from_env(url: &str) -> Result<EmbeddedAuthority> {
+pub fn hosting_from_env(url: &str, members: Members) -> Result<EmbeddedAuthority> {
     let config = crate::herd::config_dir_from_env().context(crate::dirs::Unset::Config)?;
     let state = crate::authority::state_dir_from_env()?;
     let home = crate::dirs::home(crate::dirs::env).context(crate::dirs::Unset::Home)?;
     let key = crate::serve::pairing_key(&config)?;
-    let fold = Place::new(&state, &key).fold(url_host(url), &home)?;
-    Ok(EmbeddedAuthority::hosting(&state, &config, fold))
+    let dirs = Dirs {
+        state: &state,
+        config: &config,
+        home: &home,
+    };
+    hosting(dirs, &key, url, members)
+}
+
+/// Where a machine keeps its state and config, and its home.
+#[derive(Clone, Copy)]
+pub struct Dirs<'a> {
+    pub state: &'a Path,
+    pub config: &'a Path,
+    pub home: &'a Path,
+}
+
+/// [`hosting_from_env`] in `dirs`, paired with the authority `key` tells apart.
+pub fn hosting(
+    dirs: Dirs,
+    key: &[u8; 32],
+    url: &str,
+    members: Members,
+) -> Result<EmbeddedAuthority> {
+    let mut fold = Place::new(dirs.state, key).fold(url_host(url), dirs.home)?;
+    if members == Members::Own {
+        fold.members.clear();
+    }
+    Ok(EmbeddedAuthority::hosting(dirs.state, dirs.config, fold))
 }
 
 /// The host name in an `https://<host>:<port>` URL.

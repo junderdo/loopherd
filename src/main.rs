@@ -1107,12 +1107,16 @@ fn main() -> ExitCode {
         }
         return finish(name, result);
     }
-    let hosting = joined.filter(|_| hosts_members(&command));
+    let hosting = joined.zip(hosts_members(&command));
     let authority = match &hosting {
-        Some(joined) => joined::hosting_from_env(&joined.url),
+        Some((joined, members)) => joined::hosting_from_env(&joined.url, *members),
         None => EmbeddedAuthority::from_env(),
     }
     .context("ledger");
+    // Hooks stayed silent on a joined machine before it hosted members, and still do without a pairing.
+    if hosting.is_some() && authority.is_err() && is_hook(&command) {
+        return ExitCode::SUCCESS;
+    }
     if let Some((name, why)) = refused_to_leads(&command)
         && let Ok(authority) = &authority
         && !(matches!(command, Command::Update { .. }) && own_lead_installs(authority))
@@ -1457,16 +1461,21 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
     })
 }
 
-/// Whether `command` is one a member's host runs for it: on a joined
-/// machine it runs on [`joined::hosting_from_env`], and its writes are queued.
-fn hosts_members(command: &Command) -> bool {
+/// Which members `command` reads when a member's host runs it for itself,
+/// on [`joined::hosting_from_env`] with its writes queued; `None` for the rest.
+fn hosts_members(command: &Command) -> Option<joined::Members> {
+    match command {
+        Command::Spawn(_) | Command::Add(_) => Some(joined::Members::Every),
+        Command::Report { .. } | Command::Handoff => Some(joined::Members::Own),
+        _ if is_hook(command) => Some(joined::Members::Own),
+        _ => None,
+    }
+}
+
+fn is_hook(command: &Command) -> bool {
     matches!(
         command,
-        Command::Spawn(_)
-            | Command::Add(_)
-            | Command::Report { .. }
-            | Command::Handoff
-            | Command::StopHook
+        Command::StopHook
             | Command::HerdrEventHook
             | Command::SessionHook
             | Command::PromptHook

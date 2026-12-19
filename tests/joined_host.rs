@@ -87,6 +87,10 @@ impl Laptop {
     }
 
     fn run(&self, args: &[&str], stdin: &str) -> Output {
+        self.run_in(&[], args, stdin)
+    }
+
+    fn run_in(&self, env: &[(&str, &str)], args: &[&str], stdin: &str) -> Output {
         use std::io::Write;
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
             .args(args)
@@ -97,6 +101,7 @@ impl Laptop {
             .env("XDG_STATE_HOME", self.root.path().join("state"))
             .env("HERDR_SOCKET_PATH", "/run/laptop/herdr.sock")
             .env("PATH", fakes::path_with([self.bin()]))
+            .envs(env.iter().copied())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -113,6 +118,23 @@ impl Laptop {
 
     fn ledger(&self) -> Value {
         serde_json::from_slice(&fs::read(self.state().join("ledger.json")).unwrap()).unwrap()
+    }
+
+    /// The files under the state dir named for `member`.
+    fn files_of(&self, member: &str) -> Vec<PathBuf> {
+        let mut found = vec![];
+        let mut dirs = vec![self.state()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if entry.file_name().to_string_lossy().starts_with(member) {
+                    found.push(path);
+                }
+            }
+        }
+        found
     }
 
     fn outbox(&self) -> Vec<Value> {
@@ -242,5 +264,56 @@ fn a_spawn_without_a_herd_on_a_joined_machine_queues_nothing() {
             .iter()
             .all(|n| !n.to_string_lossy().ends_with(".jsonl")),
         "{names:?}"
+    );
+}
+
+#[test]
+fn a_hook_or_report_in_a_pane_the_desktops_member_also_has_writes_nothing_for_it() {
+    let mut member = desktop_member("pr-1");
+    member["pr-1"]["pane_id"] = json!("w1:p2");
+    member["pr-1"]["socket"] = json!("/run/laptop/herdr.sock");
+    let laptop = Laptop::new(member);
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+
+    let out = laptop.run_in(&pane, &["report", "--kind", "done", "merged"], "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("pane w1:p2 of /run/laptop/herdr.sock is not a member"),
+        "{err}"
+    );
+    let out = laptop.run(&["report", "--as", "pr-1", "--kind", "done", "merged"], "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("pr-1 is not in the ledger"), "{err}");
+    let stop = r#"{"session_id": "s9", "stop_hook_active": false}"#;
+    succeeded(&laptop.run_in(&pane, &["stop-hook"], stop));
+    succeeded(&laptop.run_in(
+        &pane,
+        &["session-hook"],
+        r#"{"session_id": "s9", "cwd": "/"}"#,
+    ));
+
+    assert_eq!(laptop.files_of("pr-1"), Vec::<PathBuf>::new());
+    assert_eq!(laptop.outbox(), Vec::<Value>::new());
+}
+
+#[test]
+fn a_hook_without_a_pairing_stays_silent_and_a_report_says_why_it_fails() {
+    let laptop = Laptop::new(json!({}));
+    fs::remove_file(laptop.config().join("authority/client.json")).unwrap();
+    let pane = [("HERDR_PANE_ID", "w1:p1")];
+
+    let stop = r#"{"session_id": "s1", "stop_hook_active": false}"#;
+    let out = laptop.run_in(&pane, &["stop-hook"], stop);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+
+    let out = laptop.run(&["report", "--as", "pr-7", "--kind", "done", "merged"], "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("client.json; run `loopherd authority join` again"),
+        "{err}"
     );
 }
