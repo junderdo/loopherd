@@ -9230,7 +9230,6 @@ fn herd_upgrade_moves_a_github_herds_wayfinding_route_off_the_apis_label_order()
         r#"[{"number": 1, "title": "a", "labels": [{"name": "ready-for-agent"}, {"name": "wayfinding:prototype"}, {"name": "wayfinding:research"}]}]"#,
     );
     assert_ok(&fixture.init(&["--with", "groom", "--with", "wayfinding"]));
-    let today = fixture.herd_get("queue.source");
     let herd_file = fixture.herds().join("widgets.toml");
     let herd = fs::read_to_string(&herd_file).unwrap();
     let route = herd.lines().find(|l| l.contains("as $wayfinding")).unwrap();
@@ -9247,7 +9246,11 @@ fn herd_upgrade_moves_a_github_herds_wayfinding_route_off_the_apis_label_order()
     assert_ok(&out);
     let shown = text(&out.stdout);
     assert!(shown.contains("wayfinding-order — "), "{shown}");
-    assert_eq!(fixture.herd_get("queue.source"), today, "{shown}");
+    let upgraded = fs::read_to_string(&herd_file).unwrap();
+    let undeclined: Vec<&str> = (upgraded.lines())
+        .filter(|line| !line.starts_with("declined = "))
+        .collect();
+    assert_eq!(undeclined, herd.lines().collect::<Vec<_>>(), "{shown}");
     assert_eq!(fixture.github_tasks(), "wayfinding 1 docs research a\n");
     assert!(!shown.contains("Not applied: [queue]'s source"), "{shown}");
 }

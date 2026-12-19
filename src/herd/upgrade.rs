@@ -335,8 +335,9 @@ fn wayfinding_order(herd: &Herd) -> State {
         };
     };
     State::Pending(vec![Change::Herd(Box::new(move |doc| {
-        if let Some(queue) = doc.get_mut("queue").and_then(Item::as_table_like_mut) {
-            queue.insert("source", Item::Value(ordered.clone()));
+        // In place: insert would clear the comment above the key.
+        if let Some(source) = doc.get_mut("queue").and_then(|q| q.get_mut("source")) {
+            *source = Item::Value(ordered.clone());
         }
     }))])
 }
