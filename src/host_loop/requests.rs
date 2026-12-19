@@ -259,6 +259,15 @@ impl Request {
                 .map_err(|e| format!("refused: a {} request's {key}: {e}", body["verb"]))
         }
         let flag = |key: &str| body[key].as_bool().unwrap_or(false);
+        let ready_timeout = || match body["ready_timeout"].as_u64() {
+            None => Ok(60),
+            Some(secs) if secs <= broker::MAX_READY_TIMEOUT_SECS => Ok(secs),
+            Some(secs) => Err(format!(
+                "refused: a {} request's ready_timeout of {secs}s is over the {}s a request may ask for",
+                body["verb"],
+                broker::MAX_READY_TIMEOUT_SECS
+            )),
+        };
         match body["verb"].as_str() {
             Some("tell") => Ok(Request::Tell {
                 member: text("member")?,
@@ -266,7 +275,7 @@ impl Request {
             }),
             Some("feed") => Ok(Request::Feed {
                 dry_run: body["dry_run"].as_bool().unwrap_or(false),
-                ready_timeout: body["ready_timeout"].as_u64().unwrap_or(60),
+                ready_timeout: ready_timeout()?,
             }),
             Some("pause") => Ok(Request::Pause {
                 reason: body["reason"].as_str().map(str::to_string),
@@ -315,7 +324,7 @@ impl Request {
                     false => parsed(body, "params")?,
                 },
                 dry_run: flag("dry_run"),
-                ready_timeout: body["ready_timeout"].as_u64().unwrap_or(60),
+                ready_timeout: ready_timeout()?,
             }),
             Some("retire") => Ok(Request::Retire {
                 member: text("member")?,
@@ -2368,6 +2377,36 @@ mod tests {
         assert!(!entries["lh-1"].retired && !entries["lh-2"].retired);
         assert!(!entries.contains_key("pr-7"));
         assert_eq!(host.herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn an_add_or_feed_asking_for_a_ready_timeout_past_the_cap_is_refused_and_the_next_runs() {
+        let host = Host::new();
+        let mut requests = joined_as_laptop(&host);
+        let forever = u64::MAX;
+        host.send(
+            "alpha",
+            "phone-1",
+            to_laptop_as(
+                "owner",
+                json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "ready_timeout": forever}),
+            ),
+        );
+        host.send("alpha", "phone-2", tell_to("laptop", "rebase"));
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+        let feed = json!({"kind": "request", "verb": "feed", "ready_timeout": forever});
+        host.send("beta", "phone-3", feed);
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let cap = broker::MAX_READY_TIMEOUT_SECS;
+        let over = |verb: &str| {
+            format!(
+                "refused: a \"{verb}\" request's ready_timeout of {forever}s is over the {cap}s a request may ask for"
+            )
+        };
+        assert_eq!(codes(&host, "alpha")[0], (2, over("add")));
+        assert_eq!(codes(&host, "alpha")[1].0, 0);
+        assert_eq!(codes(&host, "beta"), [(2, over("feed"))]);
     }
 
     #[test]
