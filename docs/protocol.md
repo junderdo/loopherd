@@ -434,6 +434,11 @@ The server answers each write with
 error naming the `write_id`. The writer also receives its own event on the
 stream like everyone else; acks and events may interleave in either order.
 
+The cloud authority answers the exact text `{"type":"ping"}` with
+`{"type":"pong"}`, a keepalive that doesn't wake its herd object (D341).
+Any other spelling of a ping, spaces included, is `bad_message`. `serve`
+has no such message; it sends WebSocket pings itself.
+
 Opening a socket to a herd with no log succeeds; its first write creates
 the herd's log. A `snapshot` or `follow` of a herd with no log is refused
 with `unknown_herd`, and the socket closes.
@@ -516,6 +521,8 @@ wait that long gives up on the write instead; `loopherd` gives up when
 `retry_after_ms` is over 30 s. Either may come as the HTTP
 answer to the upgrade of the socket a write was opened for, or as a frame
 naming the write's `write_id`, after which the socket stays open.
+The cloud authority refuses an event body over 1 MiB of JSON with
+`quota_exceeded`, until its 64 KB beta cap (D279, D341).
 `loopherd authority serve` keeps no caps and never sends either.
 
 | `code` | HTTP | On the socket | When |
