@@ -404,7 +404,7 @@ pub fn dialog_showing(screen: &str) -> bool {
     // A pane too short for the whole dialog scrolls it, its path last.
     let scrolled = (options.iter().rposition(|o| o.starts_with("Trusting: ")))
         .is_some_and(|i| options[i..].iter().all(|o| !o.is_empty()));
-    let options_shown = shown(&TRUST_OPTIONS) && options.contains(&"No, exit");
+    let options_shown = shown(&TRUST_OPTIONS) && options.iter().any(|o| o.starts_with("No, "));
     options_shown || scrolled || shown(&[TOO_SHORT])
 }
 
@@ -1134,6 +1134,10 @@ mod tests {
             format!(
                 "{rule}\n Trust every worktree listed in this folder, now or later?\n\n /w\n\n \
                  \u{276f} No, exit\n   Yes, trust every listed worktree\n"
+            ),
+            format!(
+                "{rule}\n Trust this repository?\n\n /w/main\n\n \u{276f} No, continue without \
+                 trusting the repository\n   Yes, I trust this repository\n"
             ),
             format!(
                 "{rule}\n Accessing workspace:\n\n /w/a\n\n \u{276f} No, exit\n   \
