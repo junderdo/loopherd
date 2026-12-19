@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Key, Table, TableLike, Value};
 
-use super::{Fix, Paths, check, one_default};
+use super::{CredentialsRefusal, Fix, HerdFile, Paths, check, one_default};
 use crate::line_ending;
 
 /// The value at dotted `key` in `herd`'s file, as TOML; an error when unset.
@@ -131,15 +131,27 @@ pub(super) fn edit(
 /// passes the checks `loopherd herds` makes.
 fn checked(paths: &Paths, herd: &str, file: &Path, original: &str, text: &str) -> Result<String> {
     let text = line_ending::restore(original, text);
-    // A file that was already invalid needs its own fix, whatever the edit.
-    let fix = match check(herd, original, paths, Fix::Commands) {
-        Ok(_) => Fix::Edit,
-        Err(_) => Fix::Commands,
-    };
-    check(herd, &text, paths, fix)
+    check_edit(paths, herd, original, &text)
         .and_then(|parsed| one_default(paths, herd, &parsed))
         .with_context(|| format!("refused, {} is unchanged", file.display()))?;
     Ok(text)
+}
+
+/// `check` of `text`, an edit of `original`. A credentials refusal says what
+/// the edit must leave, unless `original` already broke the same rule: then
+/// only commands that fix the file as it stands can clear it.
+fn check_edit(paths: &Paths, herd: &str, original: &str, text: &str) -> Result<HerdFile> {
+    let refusal = match check(herd, text, paths).map_err(|e| e.downcast::<CredentialsRefusal>()) {
+        Ok(parsed) => return Ok(parsed),
+        Err(Err(other)) => return Err(other),
+        Err(Ok(refusal)) => refusal,
+    };
+    let already = check(herd, original, paths).err().is_some_and(|e| {
+        e.downcast_ref::<CredentialsRefusal>()
+            .is_some_and(|was| was.rule.same_as(refusal.rule))
+    });
+    let fix = if already { Fix::Commands } else { Fix::Edit };
+    Err(CredentialsRefusal { fix, ..refusal }.into())
 }
 
 fn parse(text: &str, file: &Path) -> Result<DocumentMut> {
@@ -468,6 +480,25 @@ sandbox = "require"
     }
 
     #[test]
+    fn a_credentials_refusal_on_a_herd_invalid_for_another_reason_gives_advice_for_the_edit() {
+        let duplicated = format!("{CREDENTIALS_HERD}mcp_servers = [\"github\", \"github\"]\n");
+        let (_dir, paths) = herds(&duplicated);
+        let err = format!(
+            "{:#}",
+            set(&paths, "h", "lead.unix_sockets", "\"all\"").unwrap_err()
+        );
+        assert!(
+            err.contains(
+                "make the edit leave lead.merge = true, or only one of lead.unix_sockets = \
+                 \"all\" and lead.merge_guard = \"credentials\""
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("run loopherd herd unset"), "{err}");
+        assert_eq!(text(&paths), duplicated);
+    }
+
+    #[test]
     fn set_and_unset_write_through_the_herd_definitions() {
         let (_dir, mut paths) = herds(HERD);
         let file = paths.herds_dir().join("h.toml");
@@ -643,6 +674,6 @@ sandbox = "require"
                 format!("\"lead {{herd}} {round}\"")
             );
         }
-        crate::herd::check("h", &text(&paths), &paths, crate::herd::Fix::Edit).unwrap();
+        crate::herd::check("h", &text(&paths), &paths).unwrap();
     }
 }
