@@ -65,8 +65,10 @@ prompt = """
 You're {name}, working on branch {branch} in {worktree}.
 
 Work Trello card LH-{card} per AGENTS.md and docs/agents/issue-tracker.md: read the card and every
-comment with `scripts/trello show LH-{card}`, claim it (move to In Progress, comment "claimed by {name}"),
-and resolve it with the skill its kind label names. Wayfinding output goes on this branch.
+comment with `scripts/trello show LH-{card}`. If the card has left Backlog, carries a `herd:` label other
+than `herd:{herd}`, or carries two `herd:` labels, don't claim it: run
+`loopherd report --kind question "<what changed>"` and stop. Otherwise claim it (move to In Progress,
+comment "claimed by {name}"), and resolve it with the skill its kind label names. Wayfinding output goes on this branch.
 
 Push as <gh-user>: `GH_TOKEN=$(gh auth token --user <gh-user>) git -c credential.helper= -c credential.helper='!gh auth git-credential' push ...`.
 Open the PR with --assignee @me, title `docs(LH-{card}): ...`, card URL as the first line and
