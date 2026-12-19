@@ -853,9 +853,9 @@ fn a_broken_notify_table_sends_nothing_and_warns() {
 
 #[cfg(unix)]
 impl Sandbox {
-    /// A watch run from a copy of loopherd that is replaced, as a reinstall
-    /// does, before `question` arrives.
-    fn notify_watch_from_a_replaced_binary(&self, question: &str) -> Output {
+    /// A watch run from a copy of loopherd that a reinstall renames over, or
+    /// that is removed, before `question` arrives.
+    fn notify_watch_from_a_replaced_binary(&self, question: &str, reinstalled: bool) -> Output {
         self.install_hook();
         self.notify_config("");
         fs::write(self.mailbox(), "").unwrap();
@@ -871,8 +871,13 @@ impl Sandbox {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        fs::write(self.path("new"), b"").unwrap();
-        fs::rename(self.path("new"), &old).unwrap();
+        match reinstalled {
+            true => {
+                loopherd_copy(&self.path("new"));
+                fs::rename(self.path("new"), &old).unwrap();
+            }
+            false => fs::remove_file(&old).unwrap(),
+        }
         self.ask("2026-11-02T09:01:00Z", question);
         watch.wait_with_output().unwrap()
     }
@@ -881,11 +886,25 @@ impl Sandbox {
 // A running exe can't be replaced on Windows.
 #[cfg(unix)]
 #[test]
-fn a_watch_whose_binary_was_replaced_sends_through_loopherd_on_path() {
+fn a_watch_whose_binary_was_reinstalled_sends_through_the_reinstalled_file() {
+    let sandbox = Sandbox::new();
+
+    let watched = sandbox.notify_watch_from_a_replaced_binary("Which way?", true);
+
+    assert_eq!(watched.status.code(), Some(0), "{}", stderr(&watched));
+    assert!(
+        eventually(&sandbox.path("herdr.out"), |t| !t.is_empty()).contains("--body\nWhich way?\n")
+    );
+}
+
+// A running exe can't be removed on Windows.
+#[cfg(unix)]
+#[test]
+fn a_watch_whose_binary_was_removed_sends_through_loopherd_on_path() {
     let sandbox = Sandbox::new();
     loopherd_copy(&sandbox.path("bin/loopherd"));
 
-    let watched = sandbox.notify_watch_from_a_replaced_binary("Which way?");
+    let watched = sandbox.notify_watch_from_a_replaced_binary("Which way?", false);
 
     assert_eq!(watched.status.code(), Some(0), "{}", stderr(&watched));
     assert!(
@@ -899,7 +918,7 @@ fn a_watch_whose_binary_was_replaced_sends_through_loopherd_on_path() {
 fn a_notification_that_cannot_start_is_noted_in_the_mailbox() {
     let sandbox = Sandbox::new();
 
-    let watched = sandbox.notify_watch_from_a_replaced_binary("Which way?");
+    let watched = sandbox.notify_watch_from_a_replaced_binary("Which way?", false);
 
     assert_eq!(watched.status.code(), Some(0), "{}", stderr(&watched));
     let mailbox = fs::read_to_string(sandbox.mailbox()).unwrap();
