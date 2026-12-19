@@ -34,9 +34,20 @@ pub fn get(paths: &Paths, herd: &str, key: &str) -> Result<String> {
 pub fn set(paths: &Paths, herd: &str, key: &str, value: &str) -> Result<()> {
     let keys = parse_key(key)?;
     let (last, parents) = keys.split_last().context("empty key")?;
-    let mut value: Value = value
-        .parse()
-        .with_context(|| format!("{value} is not a TOML value; quote a string"))?;
+    let parsed = value.parse::<Value>();
+    // A shepherd's name is a plain word, so it may go unquoted, even one TOML reads as a scalar.
+    let word = key == "shepherd"
+        && match &parsed {
+            Ok(v) => v.is_bool() || v.is_integer() || v.is_float(),
+            Err(_) => true,
+        };
+    let mut value: Value = match parsed {
+        _ if word => Value::from(value),
+        Ok(value) => value,
+        Err(e) => {
+            return Err(e).with_context(|| format!("{value} is not a TOML value; quote a string"));
+        }
+    };
     edit(paths, herd, |doc| {
         let mut table = doc.as_table_mut() as &mut dyn TableLike;
         for k in parents {
@@ -294,6 +305,47 @@ merge = false
         )
         .unwrap();
         set(&paths, "h", "default", "false").unwrap();
+    }
+
+    #[test]
+    fn set_names_a_herds_shepherd_bare_or_quoted_and_unset_returns_it_to_the_default() {
+        let (_dir, paths) = herds("repo = \"/src/repo\"\n");
+
+        set(&paths, "h", "shepherd", "caelum").unwrap();
+        assert_eq!(
+            text(&paths),
+            "repo = \"/src/repo\"\nshepherd = \"caelum\"\n"
+        );
+        set(&paths, "h", "shepherd", "\"cards\"").unwrap();
+        assert_eq!(text(&paths), "repo = \"/src/repo\"\nshepherd = \"cards\"\n");
+        for word in ["true", "7", "nan"] {
+            set(&paths, "h", "shepherd", word).unwrap();
+            let expected = format!("repo = \"/src/repo\"\nshepherd = \"{word}\"\n");
+            assert_eq!(text(&paths), expected);
+        }
+
+        assert!(unset(&paths, "h", "shepherd").unwrap());
+        assert_eq!(text(&paths), "repo = \"/src/repo\"\n");
+    }
+
+    #[test]
+    fn set_refuses_a_shepherd_name_that_cant_name_a_herdr_agent() {
+        let (_dir, paths) = herds("repo = \"/src/repo\"\n");
+        for (value, expected) in [
+            ("Caelum", "shepherd-<name> must match [a-z][a-z0-9_-]{0,31}"),
+            (
+                "a-name-longer-than-23-chars",
+                "at most 23 of a-z, 0-9, _ and -",
+            ),
+            ("\"\"", "at most 23 of a-z, 0-9, _ and -"),
+            ("shepherd", "the default shepherd is the unset key"),
+            ("shepherd-x", "name it without the shepherd- prefix"),
+            ("[1]", "invalid type"),
+        ] {
+            let err = format!("{:#}", set(&paths, "h", "shepherd", value).unwrap_err());
+            assert!(err.contains(expected), "{value}: {err}");
+            assert_eq!(text(&paths), "repo = \"/src/repo\"\n", "{value}");
+        }
     }
 
     const CREDENTIALS_HERD: &str = r#"repo = "/src/repo"
