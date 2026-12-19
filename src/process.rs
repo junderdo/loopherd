@@ -349,7 +349,9 @@ mod os {
     /// Only this session's processes are asked: services run in session 0,
     /// and asking them, lsass among them, to be read is what EDR flags.
     pub fn working_in(dir: &Path) -> WorkingIn {
+        let given = dir;
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let roots = super::CloneRoots::of(given, &dir);
         let mine = session(std::process::id());
         let mut working = WorkingIn::default();
         for (pid, _, image) in snapshot() {
@@ -357,7 +359,7 @@ mod os {
                 super::Scan::Skip => {}
                 super::Scan::Unread => working.unread += 1,
                 super::Scan::Walk => match cwd(pid) {
-                    Some(cwd) if within(&cwd, &dir) => {
+                    Some(cwd) if within(&cwd, &dir, &roots) => {
                         working.named.push(format!("{image} (pid {pid})"))
                     }
                     Some(_) => {}
@@ -380,8 +382,8 @@ mod os {
 
     /// Whether `cwd` is `dir` or under it, both as their final paths, since
     /// a cwd keeps the spelling it was set with: short names, any case.
-    fn within(cwd: &Path, dir: &Path) -> bool {
-        std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(dir))
+    fn within(cwd: &Path, dir: &Path, roots: &super::CloneRoots) -> bool {
+        roots.may_hold(cwd) && std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(dir))
     }
 
     /// Ends `pid` at once: Windows has no signal to ask it to stop.
@@ -755,6 +757,80 @@ fn classify(mine: Option<u32>, theirs: Option<u32>) -> Scan {
         (None | Some(0), _) | (_, None) => Scan::Unread,
         (Some(mine), Some(theirs)) if mine != theirs => Scan::Skip,
         _ => Scan::Walk,
+    }
+}
+
+/// The drive or share a Windows path starts with, case folded, parsed from
+/// its spelling so it reads the same on every OS. `Other` is any other start.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq)]
+enum Root {
+    Disk(u8),
+    Share(String),
+    Other,
+}
+
+#[cfg(any(windows, test))]
+impl Root {
+    fn of(path: &Path) -> Self {
+        let path = path.to_string_lossy();
+        let verbatim = ["\\\\?\\", "\\\\.\\"]
+            .iter()
+            .find_map(|start| path.strip_prefix(start));
+        match verbatim {
+            Some(rest) => match rest.get(..4) {
+                Some(unc) if unc.eq_ignore_ascii_case("UNC\\") => Self::share(&rest[4..], &['\\']),
+                _ => Self::disk(rest),
+            },
+            None => match path.strip_prefix(['\\', '/']) {
+                Some(rest) => rest
+                    .strip_prefix(['\\', '/'])
+                    .map_or(Self::Other, |rest| Self::share(rest, &['\\', '/'])),
+                None => Self::disk(&path),
+            },
+        }
+    }
+
+    fn disk(path: &str) -> Self {
+        match path.as_bytes() {
+            [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+                Self::Disk(letter.to_ascii_uppercase())
+            }
+            _ => Self::Other,
+        }
+    }
+
+    fn share(path: &str, separators: &[char]) -> Self {
+        let mut parts = path.split(separators);
+        match (parts.next(), parts.next()) {
+            (Some(server), Some(share)) if !server.is_empty() && !share.is_empty() => {
+                Self::Share(format!("{server}\\{share}").to_lowercase())
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The drives or shares a clone is reached by: as given and as canonicalized,
+/// which differ for a mapped or `subst` drive.
+#[cfg(any(windows, test))]
+struct CloneRoots([Root; 2]);
+
+#[cfg(any(windows, test))]
+impl CloneRoots {
+    fn of(given: &Path, canonical: &Path) -> Self {
+        Self([Root::of(given), Root::of(canonical)])
+    }
+
+    /// Whether `cwd` may be inside the clone, judged from its spelling alone:
+    /// canonicalizing a cwd on a disconnected drive or slow share stalls.
+    fn may_hold(&self, cwd: &Path) -> bool {
+        let cwd = Root::of(cwd);
+        cwd == Root::Other
+            || self
+                .0
+                .iter()
+                .any(|root| *root == Root::Other || *root == cwd)
     }
 }
 
@@ -1307,6 +1383,63 @@ mod tests {
     #[test]
     fn a_process_in_loopherds_own_session_is_walked() {
         assert_eq!(classify(Some(1), Some(1)), Scan::Walk);
+    }
+
+    fn may_hold(clone: &str, canonical: &str, cwd: &str) -> bool {
+        CloneRoots::of(Path::new(clone), Path::new(canonical)).may_hold(Path::new(cwd))
+    }
+
+    #[test]
+    fn a_cwd_on_the_clones_drive_is_a_candidate_in_any_case() {
+        assert!(may_hold(r"C:\", r"C:\", r"C:\x"));
+        assert!(may_hold(r"C:\", r"C:\", r"c:\x"));
+        assert!(may_hold(r"C:\wt\m", r"\\?\C:\wt\m", r"C:\wt\m\src"));
+    }
+
+    #[test]
+    fn a_cwd_on_another_drive_or_a_share_is_skipped() {
+        assert!(!may_hold(r"C:\", r"C:\", r"D:\y"));
+        assert!(!may_hold(r"C:\", r"C:\", r"\\server\share\z"));
+        assert!(!may_hold(r"C:\wt\m", r"\\?\C:\wt\m", r"\\?\D:\y"));
+    }
+
+    #[test]
+    fn a_cwd_on_the_clones_share_is_a_candidate_in_any_case() {
+        assert!(may_hold(
+            r"\\SERVER\share\b",
+            r"\\SERVER\share\b",
+            r"\\server\share\a"
+        ));
+        assert!(may_hold(
+            r"\\server\share\b",
+            r"\\?\UNC\server\share\b",
+            r"//Server/Share/a"
+        ));
+    }
+
+    #[test]
+    fn a_cwd_on_another_share_of_the_clones_server_is_skipped() {
+        assert!(!may_hold(
+            r"\\server\share\b",
+            r"\\server\share\b",
+            r"\\server\other\a"
+        ));
+    }
+
+    #[test]
+    fn a_cwd_spelled_by_the_clones_mapped_drive_or_its_share_is_a_candidate() {
+        let (clone, canonical) = (r"Z:\wt\m", r"\\?\UNC\server\share\wt\m");
+
+        assert!(may_hold(clone, canonical, r"Z:\wt\m\src"));
+        assert!(may_hold(clone, canonical, r"\\server\share\wt\m"));
+        assert!(!may_hold(clone, canonical, r"C:\x"));
+    }
+
+    #[test]
+    fn a_cwd_or_clone_with_no_drive_or_share_is_always_a_candidate() {
+        assert!(may_hold(r"C:\", r"C:\", r"\\?\Volume{1}\x"));
+        assert!(may_hold(r"C:\", r"C:\", r"relative\x"));
+        assert!(may_hold(r"\\?\Volume{1}\m", r"\\?\Volume{1}\m", r"D:\y"));
     }
 
     #[test]
