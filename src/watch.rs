@@ -9540,6 +9540,24 @@ mod tests {
     }
 
     #[test]
+    fn the_shepherd_says_only_the_attended_merge_of_a_led_herd_whose_lead_isnt_watching() {
+        let mut world = Checked::drained_with_a_merged_grill();
+        let worker = AgentRecord {
+            template: Some("card".into()),
+            params: Some([("n".to_string(), "5".to_string())].into()),
+            ..member("lh-5", "w9:p5", Some("cards"))
+        };
+        world.add(worker, AgentStatus::Working);
+        world.touch("merged-5", "");
+        world.touch("done-5", "");
+        assert_eq!(
+            world.shepherd_rounds(&[false, false]).unwrap(),
+            ["lh-1 merged"],
+            "the ordinary worker's merge is its lead's"
+        );
+    }
+
+    #[test]
     fn the_shepherd_says_nothing_else_for_a_led_herd_whose_lead_isnt_watching() {
         let world = Checked::new().attended(true);
         world.herdr.set_status("lead-cards", AgentStatus::Idle);
