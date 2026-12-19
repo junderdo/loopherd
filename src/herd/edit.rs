@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Key, Table, TableLike, Value};
 
-use super::{CredentialsRefusal, Fix, HerdFile, Paths, check, one_default};
+use super::{CredentialsRefusal, Fix, HerdFile, Paths, check, lead_defaults_or_off, one_default};
 use crate::authority::{Backed, Backups};
 use crate::line_ending;
 
@@ -150,15 +150,19 @@ fn checked(paths: &Paths, herd: &str, file: &Path, original: &str, text: &str) -
 /// the edit must leave, unless `original` already broke the same rule: then
 /// only commands that fix the file as it stands can clear it.
 fn check_edit(paths: &Paths, herd: &str, original: &str, text: &str) -> Result<HerdFile> {
-    let refusal = match check(herd, text, paths).map_err(|e| e.downcast::<CredentialsRefusal>()) {
-        Ok(parsed) => return Ok(parsed),
-        Err(Err(other)) => return Err(other),
-        Err(Ok(refusal)) => refusal,
-    };
-    let already = check(herd, original, paths).err().is_some_and(|e| {
-        e.downcast_ref::<CredentialsRefusal>()
-            .is_some_and(|was| was.rule.same_as(refusal.rule))
-    });
+    let defaults = lead_defaults_or_off(paths);
+    let refusal =
+        match check(herd, text, paths, &defaults).map_err(|e| e.downcast::<CredentialsRefusal>()) {
+            Ok(parsed) => return Ok(parsed),
+            Err(Err(other)) => return Err(other),
+            Err(Ok(refusal)) => refusal,
+        };
+    let already = check(herd, original, paths, &defaults)
+        .err()
+        .is_some_and(|e| {
+            e.downcast_ref::<CredentialsRefusal>()
+                .is_some_and(|was| was.rule.same_as(refusal.rule))
+        });
     let fix = if already { Fix::Commands } else { Fix::Edit };
     Err(CredentialsRefusal { fix, ..refusal }.into())
 }
@@ -703,6 +707,7 @@ sandbox = "require"
                 format!("\"lead {{herd}} {round}\"")
             );
         }
-        crate::herd::check("h", &text(&paths), &paths).unwrap();
+        let defaults = crate::herd::lead_defaults_or_off(&paths);
+        crate::herd::check("h", &text(&paths), &paths, &defaults).unwrap();
     }
 }

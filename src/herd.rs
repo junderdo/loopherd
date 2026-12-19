@@ -1343,7 +1343,7 @@ pub fn guards_by_credentials(paths: &Paths, herd: &str) -> Result<bool> {
     let file = load(paths, herd).context("herd")?;
     Ok(file
         .lead
-        .is_some_and(|lead| lead.guards_by_credentials(paths)))
+        .is_some_and(|lead| lead.guards_by_credentials(&lead_defaults_or_off(paths))))
 }
 
 /// The repo whose merges the human hears of while `herd`'s lead runs: one
@@ -1388,10 +1388,42 @@ fn lead_defaults(paths: &Paths) -> Result<SwitchValues> {
     Ok(file.lead_defaults.unwrap_or_default())
 }
 
+/// A broken `config.toml`, which `herds` and doctor report, counts as every
+/// switch off, keeping a credentials lead confined.
+fn lead_defaults_or_off(paths: &Paths) -> SwitchValues {
+    lead_defaults(paths).unwrap_or_default()
+}
+
+/// Refuses `defaults` as `config.toml`'s new `[lead_defaults]` when a herd
+/// that passes `herds`' checks now would fail them under `defaults`.
+pub fn refuse_breaking_lead_defaults(paths: &Paths, defaults: &SwitchValues) -> Result<()> {
+    let herds = &*paths.definitions;
+    let mut broken = vec![];
+    for herd in herds.names()? {
+        if checked(&herd, paths).is_ok()
+            && check(&herd, &herds.read(&herd)?, paths, defaults).is_err()
+        {
+            broken.push(herd);
+        }
+    }
+    if broken.is_empty() {
+        return Ok(());
+    }
+    let fixes: Vec<_> = (broken.iter())
+        .map(|herd| format!("loopherd herd set {herd} lead.merge true"))
+        .collect();
+    bail!(
+        "refused, {} is unchanged: the new lead defaults would make {} {} invalid; run {} first",
+        config_file(paths).display(),
+        if broken.len() == 1 { "herd" } else { "herds" },
+        broken.join(", "),
+        fixes.join(" and ")
+    )
+}
+
 impl LeadFile {
-    fn guards_by_credentials(&self, paths: &Paths) -> bool {
-        let defaults = lead_defaults(paths).unwrap_or_default();
-        !self.switches().over(&defaults).merge && self.merge_guard == MergeGuard::Credentials
+    fn guards_by_credentials(&self, defaults: &SwitchValues) -> bool {
+        !self.switches().over(defaults).merge && self.merge_guard == MergeGuard::Credentials
     }
 
     fn switches(&self) -> SwitchValues {
@@ -1581,7 +1613,7 @@ pub fn herds(
                 let credentials = parsed
                     .lead
                     .as_ref()
-                    .is_some_and(|lead| lead.guards_by_credentials(paths));
+                    .is_some_and(|lead| lead.guards_by_credentials(&lead_defaults_or_off(paths)));
                 if paths.native_windows && credentials {
                     let (why, fix) =
                         crate::sandbox::windows_credentials_refusal(&format!("lead-{herd}"), &herd);
@@ -1725,7 +1757,7 @@ fn checked(herd: &str, paths: &Paths) -> std::result::Result<HerdFile, String> {
         .read(herd)
         // The store's read names the file; this message names it already.
         .map_err(|e| anyhow::anyhow!("{}", e.root_cause()))
-        .and_then(|text| check(herd, &text, paths))
+        .and_then(|text| check(herd, &text, paths, &lead_defaults_or_off(paths)))
         .and_then(|parsed| one_default(paths, herd, &parsed).map(|()| parsed))
         .map_err(|e| {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
@@ -1797,8 +1829,8 @@ impl std::fmt::Display for CredentialsRefusal {
 impl std::error::Error for CredentialsRefusal {}
 
 /// `text` parsed as a herd file and checked as far as `add` and `lead` would
-/// before knowing any params.
-fn check(herd: &str, text: &str, paths: &Paths) -> Result<HerdFile> {
+/// before knowing any params, with `defaults` as the lead defaults.
+fn check(herd: &str, text: &str, paths: &Paths, defaults: &SwitchValues) -> Result<HerdFile> {
     let parsed = parse(text)?;
     if let Some(key) = &parsed.shepherd {
         crate::context::check_shepherd_key(key)?;
@@ -1810,7 +1842,7 @@ fn check(herd: &str, text: &str, paths: &Paths) -> Result<HerdFile> {
         let prompt = read_prompt(&lead.prompt, &lead.prompt_file, paths);
         prompt.and_then(|p| check_lead_prompt(&p)).context("lead")?;
         check_mcp_servers(&lead.mcp_servers).context("lead")?;
-        let credentials = lead.guards_by_credentials(paths);
+        let credentials = lead.guards_by_credentials(defaults);
         let refuse = |rule| CredentialsRefusal {
             herd: herd.to_string(),
             rule,
