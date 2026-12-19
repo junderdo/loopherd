@@ -224,7 +224,7 @@ runs on, and only that machine sets its `panes` entry. `reservations` holds
 each name's latest reservation until that name's `ledger.member_set`; one
 whose `at` is 30 minutes or more from the reader's clock, either way, is no
 longer live, which each reader checks, as the fold never reads a clock
-(D378). The other per-member keys hold only members in `ledger`,
+(D379). The other per-member keys hold only members in `ledger`,
 and only those with something to hold.
 
 **Events.** Every body names its `kind`; `member` is a ledger name.
@@ -319,7 +319,7 @@ another host: the note feed would append to its mailbox, and its retire
 once its `done` check passes. A `reap` answers its retire's lines, joined
 by `; `, and again for a member already retired answers `code` 0.
 
-`reserve` (D369 item 1, D378) is how a feed claims a name before it
+`reserve` (D369 item 1, D379) is how a feed claims a name before it
 spawns, so two machines' feeds never start the same task. It is sent
 unaddressed, so the herd's host's runner arbitrates it, one request at a
 time, and carries no `host` of its own: the reserving host is the
