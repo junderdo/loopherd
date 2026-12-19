@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::authority::{
-    Authority, Backed, Backups, Change, Created, Emptied, Gates, Handoffs, Held, HerdPrompt, Herds,
-    Locks, Paused, ShepherdRecord, Stored,
+    Authority, Backed, Backups, Change, Created, EmbeddedAuthority, Emptied, Gates, Handoffs, Held,
+    HerdPrompt, Herds, Locks, Paused, ShepherdRecord, Stored,
 };
 use crate::gate_runs::GateRun;
 use crate::handoff::SetAside;
@@ -288,13 +288,41 @@ impl JoinedAuthority {
     }
 
     fn rebuild(&mut self) -> Result<()> {
+        let folded = Folded::of(&self.herds, None)?;
+        for synced in self.herds.values() {
+            copy_mailboxes(&self.place.mailboxes, &synced.state["mailboxes"])?;
+        }
+        self.ledger = FoldLedger {
+            entries: folded.ledger,
+            panes: folded.panes,
+        };
+        self.paused = folded.paused;
+        self.definitions = folded.definitions;
+        self.gates = folded.gates;
+        Ok(())
+    }
+}
+
+/// What the herds' folds hold, as a joined machine's stores read it.
+struct Folded {
+    ledger: BTreeMap<String, AgentRecord>,
+    panes: BTreeMap<String, String>,
+    paused: FoldPaused,
+    definitions: FoldHerds,
+    gates: FoldGates,
+}
+
+impl Folded {
+    /// `herds`' folds; with `home`, a prompt file is also found by its
+    /// `prompt_file` with `~` expanded to it, as an `add` here asks for it.
+    fn of(herds: &BTreeMap<String, Synced>, home: Option<&Path>) -> Result<Folded> {
         let mut ledger = BTreeMap::new();
         let mut paused = BTreeMap::new();
         let mut definitions = BTreeMap::new();
         let mut prompts = BTreeMap::new();
         let mut gates = BTreeMap::new();
         let mut panes = BTreeMap::new();
-        for (herd, synced) in &self.herds {
+        for (herd, synced) in herds {
             let state = &synced.state;
             for (name, record) in state["ledger"].as_object().into_iter().flatten() {
                 let record: AgentRecord = serde_json::from_value(record.clone())
@@ -315,6 +343,9 @@ impl JoinedAuthority {
                 definitions.insert(herd.clone(), definition.to_string());
                 for (file, text) in state["herd"]["prompts"].as_object().into_iter().flatten() {
                     let text = text.as_str().unwrap_or_default().to_string();
+                    if let Some(home) = home {
+                        prompts.insert(crate::herd::expand_home(file, home), text.clone());
+                    }
                     prompts.insert(PathBuf::from(file), text);
                 }
             }
@@ -323,18 +354,83 @@ impl JoinedAuthority {
             for (name, pane) in state["panes"].as_object().into_iter().flatten() {
                 panes.insert(name.clone(), pane.as_str().unwrap_or_default().to_string());
             }
-            copy_mailboxes(&self.place.mailboxes, &state["mailboxes"])?;
         }
-        self.ledger = FoldLedger {
-            entries: ledger,
+        Ok(Folded {
+            ledger,
             panes,
-        };
-        self.paused = FoldPaused(paused);
-        self.definitions.definitions = definitions;
-        self.definitions.prompts = prompts;
-        self.gates = FoldGates(gates);
-        Ok(())
+            paused: FoldPaused(paused),
+            definitions: FoldHerds {
+                definitions,
+                prompts,
+            },
+            gates: FoldGates(gates),
+        })
     }
+}
+
+/// What a machine hosting members of an authority's herds reads from the
+/// herds' folds rather than its own files.
+pub struct Fold {
+    pub herds: Arc<dyn Herds>,
+    pub paused: Arc<dyn Paused + Send>,
+    pub gates: Arc<dyn Gates + Send>,
+    /// Every member's record, each naming its host.
+    pub members: BTreeMap<String, AgentRecord>,
+}
+
+impl Place {
+    /// Each herd's fold as this machine last saved it, read without the
+    /// network. A record naming no host is the herd's host's, `herd_host`.
+    pub fn fold(&self, herd_host: &str, home: &Path) -> Result<Fold> {
+        let mut herds = BTreeMap::new();
+        let listed = match fs::read_dir(&self.cursors) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            listed => listed
+                .with_context(|| format!("read {}", self.cursors.display()))?
+                .collect::<std::io::Result<Vec<_>>>()?,
+        };
+        for entry in listed {
+            let herd = entry.file_name().to_string_lossy().to_string();
+            if let Some(synced) = crate::herd::is_name(&herd)
+                .then(|| self.load(&herd))
+                .flatten()
+            {
+                herds.insert(herd, synced);
+            }
+        }
+        let folded = Folded::of(&herds, Some(home))?;
+        let mut members = folded.ledger;
+        for record in members.values_mut() {
+            record.host.get_or_insert_with(|| herd_host.to_string());
+        }
+        Ok(Fold {
+            herds: Arc::new(folded.definitions),
+            paused: Arc::new(folded.paused),
+            gates: Arc::new(folded.gates),
+            members,
+        })
+    }
+}
+
+/// This machine's stores as the host of its own members of the herds on
+/// the authority at `url`: its own files, beside the herds' folds as last
+/// synced, read without the network.
+pub fn hosting_from_env(url: &str) -> Result<EmbeddedAuthority> {
+    let config = crate::herd::config_dir_from_env().context(crate::dirs::Unset::Config)?;
+    let state = crate::authority::state_dir_from_env()?;
+    let home = crate::dirs::home(crate::dirs::env).context(crate::dirs::Unset::Home)?;
+    let key = crate::serve::pairing_key(&config)?;
+    let fold = Place::new(&state, &key).fold(url_host(url), &home)?;
+    Ok(EmbeddedAuthority::hosting(&state, &config, fold))
+}
+
+/// The host name in an `https://<host>:<port>` URL.
+fn url_host(url: &str) -> &str {
+    let host_port = url.trim_start_matches("https://").trim_end_matches('/');
+    let host = host_port
+        .rsplit_once(':')
+        .map_or(host_port, |(host, _)| host);
+    host.trim_start_matches('[').trim_end_matches(']')
 }
 
 /// Brings each member's mailbox file in `dir` in step with the fold's,

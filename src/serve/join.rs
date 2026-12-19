@@ -123,15 +123,17 @@ pub struct Joined {
     pub log: RemoteLog,
 }
 
-/// The authority `config_dir`'s `authority/client.json` pairs this machine with.
-pub fn joined(config_dir: &Path) -> Result<Joined> {
-    #[derive(serde::Deserialize)]
-    struct Client {
-        url: String,
-        device: String,
-        token: String,
-        pin: Option<String>,
-    }
+#[derive(serde::Deserialize)]
+struct Client {
+    url: String,
+    device: String,
+    token: String,
+    pin: Option<String>,
+}
+
+/// `config_dir`'s pairing, as [`join`] kept it, with the certificate it
+/// trusts and the key telling the authority apart.
+fn client(config_dir: &Path) -> Result<(Client, Certificate, [u8; 32])> {
     let path = config_dir.join("authority").join("client.json");
     let again = || {
         format!(
@@ -148,6 +150,12 @@ pub fn joined(config_dir: &Path) -> Result<Joined> {
         }
         None => (Certificate::Public, Sha256::digest(&client.url).into()),
     };
+    Ok((client, certificate, key))
+}
+
+/// The authority `config_dir`'s `authority/client.json` pairs this machine with.
+pub fn joined(config_dir: &Path) -> Result<Joined> {
+    let (client, certificate, key) = client(config_dir)?;
     let log = RemoteLog::new(Address::of_url(&client.url)?, certificate, client.token)?;
     Ok(Joined {
         url: client.url,
@@ -155,6 +163,11 @@ pub fn joined(config_dir: &Path) -> Result<Joined> {
         key,
         log,
     })
+}
+
+/// [`Joined::key`] of `config_dir`'s pairing, read without looking the authority up.
+pub fn pairing_key(config_dir: &Path) -> Result<[u8; 32]> {
+    client(config_dir).map(|(_, _, key)| key)
 }
 
 /// The URL in `config_dir`'s `authority/client.json`, if this machine holds a pairing.

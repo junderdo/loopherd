@@ -381,10 +381,12 @@ pub struct EmbeddedAuthority {
     shepherd: FileShepherd,
     mailboxes: FileMailboxes,
     handoffs: FileHandoffs,
-    paused: FilePaused,
-    herds: Arc<FileHerds>,
+    paused: Arc<dyn Paused + Send>,
+    herds: Arc<dyn Herds>,
+    /// The herd definitions' folder on this machine.
+    definitions: Option<PathBuf>,
     locks: Arc<FileLocks>,
-    gates: FileGates,
+    gates: Arc<dyn Gates + Send>,
 }
 
 impl EmbeddedAuthority {
@@ -396,19 +398,35 @@ impl EmbeddedAuthority {
     /// The state files in `state` and the herd definitions in `config`; with
     /// no `config`, every herd read fails with [`NoConfigDir`].
     pub fn new(state: &Path, config: Option<&Path>) -> Self {
+        let herds = match config {
+            Some(config) => FileHerds::new(config),
+            None => FileHerds::unplaced(),
+        };
         EmbeddedAuthority {
             config: config.map(Path::to_path_buf),
             ledger: FileLedger::hosted(state.join("ledger.json"), crate::serve::host_label(config)),
             shepherd: FileShepherd::new(state),
             mailboxes: FileMailboxes::in_state(state),
             handoffs: FileHandoffs::new(state),
-            paused: FilePaused::new(&crate::pause::dir_in(state)),
-            herds: Arc::new(match config {
-                Some(config) => FileHerds::new(config),
-                None => FileHerds::unplaced(),
-            }),
+            paused: Arc::new(FilePaused::new(&crate::pause::dir_in(state))),
+            definitions: herds.local_dir().map(Path::to_path_buf),
+            herds: Arc::new(herds),
             locks: Arc::new(FileLocks::new(state)),
-            gates: FileGates::new(state),
+            gates: Arc::new(FileGates::new(state)),
+        }
+    }
+
+    /// The host of this machine's own members of an authority's herds: their
+    /// records, mailboxes, marks, handoffs and locks are the files in `state`
+    /// as on any machine, and the rest is `fold`'s.
+    pub fn hosting(state: &Path, config: &Path, fold: crate::joined::Fold) -> Self {
+        let label = crate::serve::host_label(Some(config)).unwrap_or_default();
+        EmbeddedAuthority {
+            ledger: FileLedger::beside(state.join("ledger.json"), label, fold.members),
+            paused: fold.paused,
+            herds: fold.herds,
+            gates: fold.gates,
+            ..Self::new(state, Some(config))
         }
     }
 
@@ -446,7 +464,7 @@ impl EmbeddedAuthority {
         LocalPaths {
             state: self.shepherd.state(),
             config: self.config.as_deref(),
-            definitions: self.herds.local_dir(),
+            definitions: self.definitions.as_deref(),
         }
     }
 }
@@ -485,7 +503,7 @@ impl Authority for EmbeddedAuthority {
     }
 
     fn paused(&self) -> &dyn Paused {
-        &self.paused
+        &*self.paused
     }
 
     fn herds(&self) -> &dyn Herds {
@@ -497,7 +515,7 @@ impl Authority for EmbeddedAuthority {
     }
 
     fn gates(&self) -> &dyn Gates {
-        &self.gates
+        &*self.gates
     }
 }
 
@@ -1574,8 +1592,13 @@ mod tests {
     const MAILBOX_MODULES: &[&str] = &["authority.rs", "report.rs", "ledger.rs", "joined.rs"];
 
     /// Modules that build `<name>.jsonl` files that aren't mailboxes: Claude
-    /// transcripts, and gate run logs.
-    const JSONL_MODULES: &[&str] = &["continuation.rs", "gate_runs.rs", "serve/journal.rs"];
+    /// transcripts, gate run logs, and a joined machine's outbox.
+    const JSONL_MODULES: &[&str] = &[
+        "continuation.rs",
+        "gate_runs.rs",
+        "serve/journal.rs",
+        "host_loop/outbox.rs",
+    ];
 
     #[test]
     fn only_the_embedded_modules_name_mailbox_files() {
@@ -2279,6 +2302,8 @@ fn c() {}
         ("herd.rs", "of"),
         // The LFS lock ledger, shared by every herd on this host (D299).
         ("main.rs", "run_lock"),
+        // A joined machine's outbox, which only this host sends from.
+        ("main.rs", "queue_host_writes"),
         // Its definition, and the watch locks built from it.
         ("authority.rs", "local_paths"),
         ("authority.rs", "watch_locks"),

@@ -523,6 +523,7 @@ pub fn add(
     inherited_workspace: Option<&str>,
 ) -> Result<Added> {
     let spawn_req = resolve(paths, req)?;
+    crate::spawn::ensure_name_here(ledger, &spawn_req.name).context("name")?;
     let member_of = spawn_req.member_of.as_ref();
     let attended = member_of.is_some_and(|m| m.attended.is_some());
     let max = match member_of.is_some_and(|m| m.no_slot) {

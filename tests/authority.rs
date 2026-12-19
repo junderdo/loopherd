@@ -383,15 +383,13 @@ fn a_joined_laptop_reads_the_desktops_herds_live() {
 }
 
 #[test]
-fn a_joined_laptop_refuses_the_hosts_commands_keeps_hooks_silent_and_checks_the_authority() {
+fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_authority() {
     let desktop = desktop_with_a_herd();
     let laptop = Machine::new();
     let (served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
 
-    let refused: [&[&str]; 12] = [
-        &["spawn", "--name", "x"],
-        &["add", "alpha", "pr", "7"],
+    let refused: [&[&str]; 10] = [
         &["retire", "lh-1"],
         &["release", "lh-1"],
         &["revive"],

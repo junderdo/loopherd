@@ -276,6 +276,7 @@ pub fn spawn(
     inherited_workspace: Option<&str>,
     trust: Option<&Trust>,
 ) -> Result<Spawned> {
+    ensure_name_here(ledger, &req.name).context("name")?;
     let (template, workspace, socket) = check(herdr, req, inherited_workspace)?;
     let worktree = match &req.worktree {
         Some(checkout) => Some(checkout.ensure(&req.repo, herdr).context("worktree")?),
@@ -547,6 +548,18 @@ pub fn validate_name(name: &str) -> Result<()> {
         bail!("{name} is reserved: the shepherd's handoff is handoffs/{SHEPHERD}/");
     }
     Ok(())
+}
+
+/// Refuses `name` while another host's member holds it, before anything is started.
+pub fn ensure_name_here(ledger: &dyn Ledger, name: &str) -> Result<()> {
+    let entries = ledger.entries().context("ledger")?;
+    match entries
+        .get(name)
+        .and_then(|r| r.hosted_elsewhere(ledger.host()))
+    {
+        Some(host) => bail!("{name} runs on {host}; pick another name, or start it there"),
+        None => Ok(()),
+    }
 }
 
 pub fn ensure_name_free(herdr: &dyn Herdr, name: &str) -> Result<()> {

@@ -2,6 +2,7 @@
 //! publishes its state files and herdr panes to their logs, as one writer (D328).
 
 mod mirror;
+pub mod outbox;
 pub mod requests;
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};

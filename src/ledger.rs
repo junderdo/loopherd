@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -399,17 +400,48 @@ fn remove_herd_from(
 pub struct FileLedger {
     path: PathBuf,
     host: Option<String>,
+    /// Other hosts' members, read-only, on a machine hosting members of an
+    /// authority's herds; `None` where this machine hosts its herds itself.
+    others: Option<Arc<BTreeMap<String, AgentRecord>>>,
 }
 
 impl FileLedger {
     #[cfg(test)]
     pub fn new(path: PathBuf) -> Self {
-        FileLedger { path, host: None }
+        FileLedger::hosted(path, None)
     }
 
     /// The ledger at `path` of the machine labelled `host`.
     pub fn hosted(path: PathBuf, host: Option<String>) -> Self {
-        FileLedger { path, host }
+        FileLedger {
+            path,
+            host,
+            others: None,
+        }
+    }
+
+    /// The ledger at `path` of `host`'s own members, beside `others`, the
+    /// authority's records of every member: those hosted elsewhere are read
+    /// and never written, and a record written here is stamped `host`'s.
+    pub fn beside(path: PathBuf, host: String, others: BTreeMap<String, AgentRecord>) -> Self {
+        let here = Some(host.as_str());
+        let others = others
+            .into_iter()
+            .filter(|(_, r)| r.hosted_elsewhere(here).is_some())
+            .collect();
+        FileLedger {
+            path,
+            host: Some(host),
+            others: Some(Arc::new(others)),
+        }
+    }
+
+    fn refuse_others(&self, name: &str) -> Result<()> {
+        let elsewhere = self.others.as_ref().and_then(|others| others.get(name));
+        match elsewhere.and_then(|r| r.host.as_deref()) {
+            Some(host) => anyhow::bail!("{name} runs on {host}; run it there"),
+            None => Ok(()),
+        }
     }
 
     #[cfg(test)]
@@ -504,10 +536,16 @@ impl Ledger for FileLedger {
     }
 
     fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
-        self.load()
+        let mut entries = self.others.as_deref().cloned().unwrap_or_default();
+        entries.extend(self.load()?);
+        Ok(entries)
     }
 
-    fn record(&mut self, record: AgentRecord) -> Result<()> {
+    fn record(&mut self, mut record: AgentRecord) -> Result<()> {
+        self.refuse_others(&record.name)?;
+        if self.others.is_some() && record.host.is_none() {
+            record.host = self.host.clone();
+        }
         let _lock = self.lock()?;
         let mut entries = self.load()?;
         insert(&mut entries, record);
@@ -519,6 +557,7 @@ impl Ledger for FileLedger {
         name: &str,
         change: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
     ) -> Result<AgentRecord> {
+        self.refuse_others(name)?;
         let _lock = self.lock()?;
         let mut entries = self.load()?;
         let record = entries
@@ -755,6 +794,33 @@ mod tests {
         json.as_object_mut().unwrap().remove("process");
         let parsed: AgentRecord = serde_json::from_value(json).unwrap();
         assert_eq!(parsed.process, None);
+    }
+
+    #[test]
+    fn a_ledger_beside_other_hosts_reads_their_members_and_writes_only_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosted = |name: &str, host: &str| AgentRecord {
+            host: Some(host.into()),
+            ..record(name, true)
+        };
+        let others = BTreeMap::from([
+            ("d".to_string(), hosted("d", "desk")),
+            ("l".to_string(), hosted("l", "laptop")),
+        ]);
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::beside(path.clone(), "laptop".into(), others);
+
+        ledger.record(record("a", false)).unwrap();
+        let refused = ledger.record(record("d", false)).unwrap_err();
+        let unchanged = ledger.update("d", &mut |_| Ok(())).unwrap_err();
+
+        assert_eq!(format!("{refused:#}"), "d runs on desk; run it there");
+        assert_eq!(format!("{unchanged:#}"), "d runs on desk; run it there");
+        let entries = ledger.entries().unwrap();
+        assert_eq!(entries.keys().collect::<Vec<_>>(), ["a", "d"]);
+        assert_eq!(entries["a"].host.as_deref(), Some("laptop"));
+        let own = FileLedger::new(path).entries().unwrap();
+        assert_eq!(own.keys().collect::<Vec<_>>(), ["a"]);
     }
 
     #[test]

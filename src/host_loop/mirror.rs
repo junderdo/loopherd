@@ -140,7 +140,7 @@ impl<'a> Mirror<'a> {
 /// Sets each member's pane state: herdr's for an unretired member hosted
 /// `here` when `agents` has its answer, else the one the log holds. A member
 /// hosted elsewhere keeps the handoff the log holds too, as no file here has it.
-fn add_panes(
+pub(super) fn add_panes(
     observed: &mut Value,
     folded: &Value,
     agents: Option<&[Agent]>,

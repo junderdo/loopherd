@@ -301,18 +301,29 @@ A command that loses its connection sends its request again, and the host
 still runs it only once. One that gets no answer in 10 minutes stops
 waiting; the host still runs it, and `watch` shows when it's done.
 
-Commands that start, stop or change members or herd files run only on the
-host, and refuse here, naming the host:
+A joined machine runs its own members of the host's herds
+([D328](decisions/D328.md)): `loopherd add <herd> <template> <param>…` or
+`loopherd spawn` starts the member in this machine's herdr, its record
+naming this machine's `host` label. Its record, reports, marks and handoff
+live in this machine's state dir, as on any machine, and its Claude hooks
+work as there; the herd's file, its pause and the other hosts' members come
+from what this machine last read from the host, with no network needed.
+`add` refuses a name another host's member holds, and counts that host's
+members against the queue's `max`. Each such command queues the writes it
+made for the host in `$STATE/authority/outbox/<herd>.jsonl`; a `spawn`
+outside any herd queues nothing.
+
+Commands that stop or change members or herd files run only on the host,
+and refuse here, naming the host:
 
 ```text
-loopherd spawn: `spawn` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
+loopherd retire: `retire` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
 ```
 
-They are `spawn`, `add`, `retire`, `release`, `revive`, `restart`,
-`view`, `init` and `herd set`, `unset`, `upgrade` and `remove`. `read`
-refuses too: it shows a member's screen, which never leaves the host. No
-members run on a joined machine, so its Claude hooks do nothing. `lead`
-refuses with `a lead runs on its herd's host (D211)`.
+They are `retire`, `release`, `revive`, `restart`, `view`, `init` and
+`herd set`, `unset`, `upgrade` and `remove`. `read` refuses too: it shows
+a member's screen, which never leaves the host. `lead` refuses with `a lead
+runs on its herd's host (D211)`.
 
 A machine's `config.toml` says where a herd's members find their repo and
 which gh account they act as on it ([D328](decisions/D328.md),

@@ -1096,7 +1096,8 @@ fn main() -> ExitCode {
             )
             .exit();
     };
-    if let Some(joined) = joined_url()
+    let joined = joined_url();
+    if let Some(joined) = &joined
         && let Some((name, result)) = run_joined(&command, &joined.url)
     {
         if let Some(problem) = &joined.unread_config
@@ -1106,7 +1107,12 @@ fn main() -> ExitCode {
         }
         return finish(name, result);
     }
-    let authority = EmbeddedAuthority::from_env().context("ledger");
+    let hosting = joined.filter(|_| hosts_members(&command));
+    let authority = match &hosting {
+        Some(joined) => joined::hosting_from_env(&joined.url),
+        None => EmbeddedAuthority::from_env(),
+    }
+    .context("ledger");
     if let Some((name, why)) = refused_to_leads(&command)
         && let Ok(authority) = &authority
         && !(matches!(command, Command::Update { .. }) && own_lead_installs(authority))
@@ -1319,6 +1325,12 @@ fn main() -> ExitCode {
         }
         Command::InstallSummary(args) => ("install-summary", run_install_summary(args)),
     };
+    if hosting.is_some()
+        && let Ok(authority) = &authority
+        && let Err(e) = queue_host_writes(authority)
+    {
+        eprintln!("loopherd {command}: warning: queue the writes for the authority: {e:#}");
+    }
     finish(command, result)
 }
 
@@ -1359,9 +1371,8 @@ fn joined_url() -> Option<JoinedUrl> {
 }
 
 /// Runs `command` as a machine joined to `url` does (D277), or `None` for
-/// one that runs as it does anywhere: the read commands go to the
-/// authority, the herd's host commands refuse, and hooks stay silent, since
-/// no member runs here.
+/// one that runs as it does anywhere, or as its members' host does: the
+/// read commands go to the authority and the herd's host commands refuse.
 fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>)> {
     // A joined machine is never its herd's host.
     if let Command::Lead(_) = command {
@@ -1442,23 +1453,39 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
                  this machine is joined to {url} (D277)"
             )),
         ),
-        Command::StopHook => ("stop-hook", Ok(0)),
-        Command::HerdrEventHook => ("herdr-event-hook", Ok(0)),
-        Command::SessionHook => ("session-hook", Ok(0)),
-        Command::PromptHook => ("prompt-hook", Ok(0)),
-        Command::SubagentHook => ("subagent-hook", Ok(0)),
-        Command::PermissionHook => ("permission-hook", Ok(0)),
-        Command::ToolHook => ("tool-hook", Ok(0)),
-        Command::FileHook => ("file-hook", Ok(0)),
         _ => return None,
     })
+}
+
+/// Whether `command` is one a member's host runs for it: on a joined
+/// machine it runs on [`joined::hosting_from_env`], and its writes are queued.
+fn hosts_members(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Spawn(_)
+            | Command::Add(_)
+            | Command::Report { .. }
+            | Command::Handoff
+            | Command::StopHook
+            | Command::HerdrEventHook
+            | Command::SessionHook
+            | Command::PromptHook
+            | Command::SubagentHook
+            | Command::PermissionHook
+            | Command::ToolHook
+            | Command::FileHook
+    )
+}
+
+/// Queues the writes this machine's own members made for the authority it joined.
+fn queue_host_writes(authority: &EmbeddedAuthority) -> Result<()> {
+    let home = dirs::home(dirs::env).context(dirs::Unset::Home)?;
+    host_loop::outbox::Outbox::in_state(authority.local_paths().state).queue(authority, &home, None)
 }
 
 /// The commands only the herd's host runs (D277), named as they're typed.
 fn host_only(command: &Command) -> Option<&'static str> {
     Some(match command {
-        Command::Spawn(_) => "spawn",
-        Command::Add(_) => "add",
         Command::Retire { .. } => "retire",
         Command::Release { .. } => "release",
         Command::Revive { .. } => "revive",

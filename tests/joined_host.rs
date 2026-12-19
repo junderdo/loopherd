@@ -1,0 +1,246 @@
+//! A joined machine runs its own members of the authority's herds in its own
+//! herdr, and queues their writes for the authority as host verbs.
+
+mod fakes;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Output;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const URL: &str = "https://desktop.lan:7443";
+
+const HERDR: &str = r#"#!/bin/sh
+case "$1 $2" in
+  "status server") echo '{"status": "running", "socket": "/run/laptop/herdr.sock"}' ;;
+  "agent list") echo '{"result": {"agents": []}}' ;;
+  "workspace list") echo '{"result": {"workspaces": [{"workspace_id": "w1", "label": "ws"}]}}' ;;
+  "tab create") echo '{"result": {"tab": {"tab_id": "w1:t1"}, "root_pane": {"pane_id": "w1:p1"}}}' ;;
+  "pane process-info") echo '{"result": {"process_info": {"shell_pid": 7, "foreground_process_group_id": 7, "foreground_processes": [{"pid": 7}]}}}' ;;
+  "pane read") echo '$' ;;
+  "agent start") echo '{"result": {"agent": {"name": "a", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": null}}}' ;;
+  "agent get") echo '{"result": {"agent": {"name": "a", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": {"value": "s1"}}}}' ;;
+  *) echo '{"result": {}}' ;;
+esac
+"#;
+
+/// A laptop joined to the desktop at [`URL`] as `laptop`, holding the fold
+/// of herd `alpha` as its last sync left it, with herdr faked.
+struct Laptop {
+    root: tempfile::TempDir,
+}
+
+impl Laptop {
+    fn new(desktop_members: Value) -> Laptop {
+        let laptop = Laptop {
+            root: tempfile::tempdir().unwrap(),
+        };
+        let config = laptop.config();
+        fs::create_dir_all(config.join("authority")).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            format!("authority = {URL:?}\nhost = \"laptop\"\n"),
+        )
+        .unwrap();
+        let client = json!({"url": URL, "device": "laptop", "token": "t"});
+        fs::write(config.join("authority/client.json"), client.to_string()).unwrap();
+        fs::create_dir_all(laptop.repo()).unwrap();
+        fs::create_dir_all(laptop.bin()).unwrap();
+        fakes::executable(&laptop.bin().join("herdr"), HERDR);
+
+        let repo = laptop.repo().display().to_string().replace('\\', "/");
+        let definition = format!(
+            "repo = {repo:?}\nworkspace = \"ws\"\n[template.pr]\nparams = [\"n\"]\n\
+             prompt_file = \"~/prompts/pr.md\"\n[queue]\ntemplate = \"pr\"\nsource = \"true\"\n\
+             max = 1\n[worker]\nsandbox = \"off\"\n"
+        );
+        let state = json!({
+            "herd": {"definition": definition, "prompts": {"~/prompts/pr.md": "work on pr {n}"}},
+            "ledger": desktop_members,
+            "mailboxes": {}, "marks": {}, "paused": null, "gates": [], "handoffs": {}, "panes": {},
+        });
+        let key: [u8; 32] = Sha256::digest(URL).into();
+        let prefix: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let cursors = laptop.state().join("authority/cursors").join(prefix);
+        fs::create_dir_all(&cursors).unwrap();
+        let synced = json!({"cursor": 5, "state": state});
+        fs::write(cursors.join("alpha"), synced.to_string()).unwrap();
+        laptop
+    }
+
+    fn config(&self) -> PathBuf {
+        self.root.path().join("config")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.path().join("state/loopherd")
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.root.path().join("repo")
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.root.path().join("bin")
+    }
+
+    fn run(&self, args: &[&str], stdin: &str) -> Output {
+        use std::io::Write;
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
+            .args(args)
+            .env_clear()
+            .envs(fakes::base_env())
+            .env("HOME", self.root.path())
+            .env("LOOPHERD_CONFIG_DIR", self.config())
+            .env("XDG_STATE_HOME", self.root.path().join("state"))
+            .env("HERDR_SOCKET_PATH", "/run/laptop/herdr.sock")
+            .env("PATH", fakes::path_with([self.bin()]))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn ledger(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.state().join("ledger.json")).unwrap()).unwrap()
+    }
+
+    fn outbox(&self) -> Vec<Value> {
+        let path = self.state().join("authority/outbox/alpha.jsonl");
+        let text = fs::read_to_string(path).unwrap_or_default();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+fn succeeded(out: &Output) -> String {
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    err
+}
+
+fn desktop_member(name: &str) -> Value {
+    json!({
+        name: {
+            "name": name, "pane_id": "w1:p1", "session_id": "s9", "repo": "/src/app",
+            "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-18T09:00:00Z", "herd": "alpha", "template": "pr",
+            "socket": "/run/desktop/herdr.sock",
+        }
+    })
+}
+
+fn verbs(lines: &[Value]) -> Vec<(&str, &str)> {
+    lines
+        .iter()
+        .map(|line| {
+            let body = &line["body"];
+            assert_eq!(body["kind"], "request", "{line}");
+            (
+                body["verb"].as_str().unwrap(),
+                body["member"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_joined_machine_adds_a_worker_in_its_own_herdr_and_queues_its_writes() {
+    let laptop = Laptop::new(json!({}));
+
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+
+    let ledger = laptop.ledger();
+    assert_eq!(ledger["pr-7"]["host"], "laptop", "{ledger}");
+    assert_eq!(ledger["pr-7"]["prompt"], "work on pr 7", "{ledger}");
+    let queued = laptop.outbox();
+    assert_eq!(
+        verbs(&queued),
+        [("member_set", "pr-7"), ("mailbox_append", "pr-7")]
+    );
+    assert_eq!(queued[0]["body"]["record"], ledger["pr-7"]);
+    assert_eq!(queued[1]["body"]["index"], 0);
+    let ids: Vec<&str> = queued
+        .iter()
+        .map(|l| l["write_id"].as_str().unwrap())
+        .collect();
+    let random = ids[0]
+        .strip_prefix("laptop-")
+        .and_then(|rest| rest.strip_suffix("-1"))
+        .unwrap_or_else(|| panic!("{ids:?}"));
+    assert!(!random.is_empty() && !random.contains('-'), "{ids:?}");
+    assert_eq!(ids[1], format!("laptop-{random}-2"));
+
+    succeeded(&laptop.run(&["report", "--as", "pr-7", "--kind", "done", "merged"], ""));
+    let queued = laptop.outbox();
+    assert_eq!(queued.len(), 3, "{queued:?}");
+    assert_eq!(verbs(&queued[2..]), [("mailbox_append", "pr-7")]);
+    assert_eq!(queued[2]["body"]["index"], 1);
+    assert_eq!(queued[2]["body"]["entry"]["text"], "merged");
+    assert_eq!(queued[2]["write_id"], format!("laptop-{random}-3"));
+
+    succeeded(&laptop.run(&["session-hook"], r#"{"session_id": "s0", "cwd": "/"}"#));
+    assert_eq!(laptop.outbox().len(), 3);
+}
+
+#[test]
+fn a_desktop_member_from_the_fold_holds_its_slot_and_its_name() {
+    let laptop = Laptop::new(desktop_member("pr-1"));
+
+    let err = succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    assert!(
+        err.contains("alpha now has 2 members, past its queue max of 1"),
+        "{err}"
+    );
+    assert!(laptop.ledger()["pr-1"].is_null());
+
+    let out = laptop.run(&["add", "alpha", "pr", "1"], "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("pr-1 runs on desktop.lan"), "{err}");
+    assert!(laptop.ledger()["pr-1"].is_null());
+    let members: Vec<_> = verbs(&laptop.outbox())
+        .into_iter()
+        .map(|(_, member)| member.to_string())
+        .collect();
+    assert!(members.iter().all(|m| m == "pr-7"), "{members:?}");
+}
+
+#[test]
+fn a_spawn_without_a_herd_on_a_joined_machine_queues_nothing() {
+    let laptop = Laptop::new(json!({}));
+    let repo = laptop.repo().display().to_string();
+
+    let args = [
+        "spawn",
+        "--name",
+        "solo",
+        "--workspace",
+        "ws",
+        "--repo",
+        &repo,
+    ];
+    succeeded(&laptop.run(&args, ""));
+
+    assert_eq!(laptop.ledger()["solo"]["host"], "laptop");
+    let outbox = laptop.state().join("authority/outbox");
+    let queued = fs::read_dir(outbox).into_iter().flatten().flatten();
+    let names: Vec<_> = queued.map(|e| e.file_name()).collect();
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.to_string_lossy().ends_with(".jsonl")),
+        "{names:?}"
+    );
+}
