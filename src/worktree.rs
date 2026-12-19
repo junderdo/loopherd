@@ -3541,6 +3541,19 @@ pub mod testing {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// A repo in `dir` whose `origin/main` holds `file` reading `contents`,
+    /// with no remote behind it.
+    pub fn repo_with_origin_main_file(dir: &Path, file: &str, contents: &str) {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+        run(dir, &["init", "--quiet"]);
+        run(dir, &["add", "."]);
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        run(dir, &[&id[..], &["commit", "--quiet", "-m", "a"]].concat());
+        run(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+
     /// A repo at `<root>/proj/proj` cloned from a bare origin with `main` and
     /// `feature/existing` branches.
     pub fn repo_with_origin(root: &Path) -> PathBuf {

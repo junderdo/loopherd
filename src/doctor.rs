@@ -2970,6 +2970,34 @@ pub fn exit_code(checks: &[Check]) -> i32 {
     }
 }
 
+#[cfg(test)]
+mod tracker_tests {
+    use super::*;
+
+    #[test]
+    fn a_tracker_check_hands_git_an_origin_ref_path_unconverted() {
+        let repo = tempfile::tempdir().unwrap();
+        crate::worktree::testing::repo_with_origin_main_file(
+            repo.path(),
+            ".scratch/f/a.md",
+            "LH-1\nLH-2\n",
+        );
+
+        let check = tracker(
+            "core",
+            "source",
+            "git show origin/main:.scratch/f/a.md",
+            repo.path(),
+            Duration::from_secs(20),
+        );
+
+        assert_eq!(
+            (check.status, check.detail.as_str()),
+            (Status::Ok, "exit 0, 2 tasks")
+        );
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
