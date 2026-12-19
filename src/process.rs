@@ -1510,18 +1510,48 @@ mod tests {
     }
 
     #[cfg(windows)]
-    struct Impersonating(windows_sys::Win32::Foundation::HANDLE);
+    struct Token(windows_sys::Win32::Foundation::HANDLE);
+
+    #[cfg(windows)]
+    impl Drop for Token {
+        fn drop(&mut self) {
+            // SAFETY: the token was opened by the test that holds it and is closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+
+    /// This thread impersonating a token; dropping it reverts, then closes the token.
+    #[cfg(windows)]
+    struct Impersonating {
+        _token: Token,
+    }
 
     #[cfg(windows)]
     impl Drop for Impersonating {
         fn drop(&mut self) {
-            use windows_sys::Win32::Foundation::CloseHandle;
-            use windows_sys::Win32::Security::RevertToSelf;
-            // SAFETY: undoes this thread's impersonation and closes the token once.
-            unsafe {
-                RevertToSelf();
-                CloseHandle(self.0);
+            // SAFETY: undoes this thread's impersonation.
+            unsafe { windows_sys::Win32::Security::RevertToSelf() };
+        }
+    }
+
+    /// Why opening `pid` as `ProcFs` does fails, or `None` where it opens.
+    #[cfg(windows)]
+    fn refused_opening(pid: u32) -> Option<std::io::Error> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        // SAFETY: OpenProcess takes no pointers; a non-null handle is closed at once.
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if !handle.is_null() {
+                CloseHandle(handle);
             }
+            handle.is_null().then(std::io::Error::last_os_error)
         }
     }
 
@@ -1530,7 +1560,7 @@ mod tests {
     #[cfg(windows)]
     fn refusing_child() -> (Killed, Impersonating) {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LUID};
+        use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, LUID};
         use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
         use windows_sys::Win32::Security::{
             ACL, ACL_REVISION, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, DuplicateTokenEx,
@@ -1567,35 +1597,36 @@ mod tests {
         // SeDebugPrivilege opens any process whatever its DACL, and an elevated
         // runner holds it, so this thread drops it by impersonating a copy without it.
         let (mut token, mut copy): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
-        let mut debug = LUID {
-            LowPart: 0,
-            HighPart: 0,
+        // SAFETY: OpenProcessToken writes only the out-pointer it is given.
+        let opened = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &mut token,
+            )
         };
-        // SAFETY: each call writes only the out-pointer it is given; handles are closed below.
-        unsafe {
-            assert_ne!(
-                OpenProcessToken(
-                    GetCurrentProcess(),
-                    TOKEN_DUPLICATE | TOKEN_QUERY,
-                    &mut token
-                ),
-                0
-            );
-            let duplicated = DuplicateTokenEx(
-                token,
+        assert_ne!(opened, 0, "{}", std::io::Error::last_os_error());
+        let token = Token(token);
+        // SAFETY: as above, for DuplicateTokenEx; `token` is open.
+        let duplicated = unsafe {
+            DuplicateTokenEx(
+                token.0,
                 TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE | TOKEN_QUERY,
                 std::ptr::null(),
                 SecurityImpersonation,
                 TokenImpersonation,
                 &mut copy,
-            );
-            CloseHandle(token);
-            assert_ne!(duplicated, 0, "{}", std::io::Error::last_os_error());
-            assert_ne!(
-                LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME, &mut debug),
-                0
-            );
-        }
+            )
+        };
+        assert_ne!(duplicated, 0, "{}", std::io::Error::last_os_error());
+        let copy = Token(copy);
+        let mut debug = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        // SAFETY: LookupPrivilegeValueW writes only the LUID it is given.
+        let found = unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME, &mut debug) };
+        assert_ne!(found, 0, "{}", std::io::Error::last_os_error());
         let removed = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
             Privileges: [LUID_AND_ATTRIBUTES {
@@ -1607,7 +1638,7 @@ mod tests {
         // A token without the privilege succeeds with ERROR_NOT_ALL_ASSIGNED, which is fine.
         let ok = unsafe {
             AdjustTokenPrivileges(
-                copy,
+                copy.0,
                 0,
                 &removed,
                 0,
@@ -1617,39 +1648,39 @@ mod tests {
         };
         assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
         // SAFETY: a null thread means this one; `copy` is an impersonation token.
-        let ok = unsafe { SetThreadToken(std::ptr::null(), copy) };
+        let ok = unsafe { SetThreadToken(std::ptr::null(), copy.0) };
         assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
-        let impersonating = Impersonating(copy);
-        (child, impersonating)
+        (child, Impersonating { _token: copy })
     }
 
     #[test]
     #[cfg(windows)]
     fn a_process_that_refuses_access_reads_no_command_line() {
-        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        };
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
         let (child, impersonating) = refusing_child();
 
-        // SAFETY: OpenProcess takes no pointers; a non-null handle is closed at once.
-        let refused = unsafe {
-            let handle = OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                0,
-                child.0.id(),
-            );
-            if !handle.is_null() {
-                CloseHandle(handle);
-            }
-            handle.is_null().then(std::io::Error::last_os_error)
-        };
+        let refused = refused_opening(child.0.id());
         let read = ProcFs.cmdline(child.0.id());
         drop(impersonating);
 
         let refused = refused.expect("the child's empty DACL refuses opening it");
         assert_eq!(refused.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
         assert_eq!(read, None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn every_listed_process_reads_a_command_line_or_none_where_it_cannot_be_opened() {
+        let listed = os::listed();
+
+        assert!(!listed.is_empty());
+        for (pid, _) in listed {
+            let refused = refused_opening(pid);
+            let read = ProcFs.cmdline(pid);
+            if let Some(refused) = refused {
+                assert_eq!(read, None, "pid {pid}, refused with {refused}");
+            }
+        }
     }
 
     #[test]
