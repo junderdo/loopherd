@@ -227,17 +227,14 @@ fn arming(
     if !switches.prompt_hook {
         return Ok(Arming::Refused(NO_PROMPT_HOOK.into()));
     }
-    let waiter = match restart::take(state, context::SHEPHERD, "waiter")? {
-        Some(lock) => lock,
-        None => {
-            if let Some(armed) = pending_since(shepherd, place)? {
-                return Ok(Arming::AlreadyArmed(format!(
-                    "already armed at {}; restarts after {} quiet minutes",
-                    humantime::format_rfc3339_seconds(armed),
-                    switches.quiet.as_secs() / 60
-                )));
-            }
-            claim(state, clock)?
+    let waiter = match claim(state, shepherd, place, clock)? {
+        Claim::Taken(lock) => lock,
+        Claim::Pending(armed) => {
+            return Ok(Arming::AlreadyArmed(format!(
+                "already armed at {}; restarts after {} quiet minutes",
+                humantime::format_rfc3339_seconds(armed),
+                switches.quiet.as_secs() / 60
+            )));
         }
     };
     let now = clock.now();
@@ -314,12 +311,28 @@ fn arm_record(r: &mut Recorded, now: SystemTime) -> Result<(), Refused> {
     Ok(())
 }
 
-/// The shepherd's waiter claim, waiting briefly for a cancelled waiter to exit.
-fn claim(state: &Path, clock: &mut dyn Clock) -> Result<Lock> {
+enum Claim {
+    Taken(Lock),
+    /// Another waiter holds the claim for the attempt armed at this time.
+    Pending(SystemTime),
+}
+
+/// The shepherd's waiter claim, waiting briefly for a cancelled waiter to
+/// exit. The record is read after each miss, since a concurrent arm takes
+/// the claim before it records its attempt.
+fn claim(
+    state: &Path,
+    shepherd: &dyn ShepherdRecord,
+    place: &Place,
+    clock: &mut dyn Clock,
+) -> Result<Claim> {
     let give_up = clock.now() + CLAIM_WAIT;
     loop {
         if let Some(lock) = restart::take(state, context::SHEPHERD, "waiter")? {
-            return Ok(lock);
+            return Ok(Claim::Taken(lock));
+        }
+        if let Some(armed) = pending_since(shepherd, place)? {
+            return Ok(Claim::Pending(armed));
         }
         if clock.now() >= give_up {
             bail!("a self-restart of yours is already waiting");
@@ -1534,6 +1547,43 @@ mod tests {
             "2026-11-19T10:02:00.000000000Z"
         );
         assert!(w.notified.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_arm_racing_one_that_holds_the_claim_but_has_not_recorded_names_it_once_recorded() {
+        let w = World::new();
+        let _other = restart::take(w.path(), context::SHEPHERD, "waiter")
+            .unwrap()
+            .unwrap();
+        let shepherd = EmbeddedAuthority::at(w.path());
+        let mut other_records = |_| {
+            shepherd
+                .shepherd()
+                .update(&place(), |r| arm_record(r, at(ARMED)).ok())
+                .unwrap();
+        };
+        let mut notify = |_: &str| {};
+
+        let Arm::AlreadyArmed(message) = arm(
+            w.path(),
+            EmbeddedAuthority::at(w.path()).shepherd(),
+            &place(),
+            &on(),
+            &mut clock_at("2026-11-19T10:02:01Z", &mut other_records),
+            &mut notify,
+        )
+        .unwrap() else {
+            panic!("armed a second waiter");
+        };
+
+        assert!(
+            message.starts_with(&format!("already armed at {ARMED}")),
+            "{message}"
+        );
+        assert_eq!(
+            w.saved()["self_restart"]["armed"],
+            "2026-11-19T10:02:00.000000000Z"
+        );
     }
 
     #[test]
