@@ -2573,7 +2573,7 @@ fn own_lead(authority: &EmbeddedAuthority) -> Option<broker::Found> {
     let paths = Paths::of(authority).ok()?;
     let ledger = authority.ledger();
     let id = own_pane();
-    let shepherd = || shepherd_here(authority.shepherd(), id.as_deref()).is_some();
+    let shepherd = || own_shepherd(authority, id.as_deref()).is_some();
     let lineage = own_lineage();
     let socket = socket_from_env();
     let pane = id.as_deref().map(|id| tool_hook::Pane {
@@ -2608,9 +2608,9 @@ fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
     let caller =
         sandbox::calling_lead(&Paths::of(authority)?, &process::ProcFs, std::process::id());
     if matches!(caller, Ok(None))
-        && let Some(place) = shepherd_here(authority.shepherd(), own_pane().as_deref())
+        && let Some((shepherd, place)) = own_shepherd(authority, own_pane().as_deref())
     {
-        println!("{}", arm_shepherd(authority, &place)?);
+        println!("{}", arm_shepherd(&shepherd, &place)?);
         return Ok(0);
     }
     run_routed(authority, &broker::Op::RestartSelf)
@@ -2620,12 +2620,13 @@ fn arm_shepherd(authority: &EmbeddedAuthority, place: &shepherd_resume::Place) -
     let config = Paths::of(authority)?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
-    let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
+    let name = authority.shepherd().name();
+    let mut notify = |text: &str| notify_self_restart(name, text, &config, mailboxes);
     shepherd_restart::arm(
         &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
         &mut notify,
-        |waiter| spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), waiter),
+        |waiter| spawn_waiter(broker::Waiter::Restart(name), waiter),
     )
 }
 
@@ -2637,12 +2638,13 @@ fn arm_shepherd_at_stop(
     let config = Paths::of(authority)?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
-    let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
+    let name = authority.shepherd().name();
+    let mut notify = |text: &str| notify_self_restart(name, text, &config, mailboxes);
     shepherd_restart::arm_at_stop(
         &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
         &mut notify,
-        |waiter| spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), waiter),
+        |waiter| spawn_waiter(broker::Waiter::Restart(name), waiter),
     )
 }
 
@@ -2919,9 +2921,9 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
     let mailboxes = authority.mailboxes().shared();
     // A second handle, since the ledger is borrowed mutably below.
     let handoffs = authority.clone();
-    // No member may be named `shepherd`.
-    if name == context::SHEPHERD {
-        return run_shepherd_wait(&authority, fd);
+    // No member may take a shepherd's name.
+    if context::valid_shepherd_name(name) {
+        return run_shepherd_wait(&authority.as_shepherd(name), fd);
     }
     let _claim = restart::adopt_claim(&state, name, fd)?;
     let paths = Paths::of(&authority).inspect_err(|e| {
@@ -2958,8 +2960,9 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
     let state = authority.local_paths().state;
     let mailboxes = authority.mailboxes();
     let config_file = Paths::of(authority).map(|p| p.config_dir().join("config.toml"));
+    let name = authority.shepherd().name();
     let mut notify = |text: &str| match &config_file {
-        Ok(config_file) => notify_self_restart(text, config_file, mailboxes),
+        Ok(config_file) => notify_self_restart(name, text, config_file, mailboxes),
         Err(e) => eprintln!("loopherd restart-wait: warning: sent no notification: {e:#}"),
     };
     let Some((place, _)) = authority.shepherd().place() else {
@@ -2991,7 +2994,7 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
         enabled: &enabled,
         quiet: Duration::from_secs(quiet * 60),
     };
-    let _claim = match restart::adopt_claim(state, context::SHEPHERD, fd) {
+    let _claim = match restart::adopt_claim(state, name, fd) {
         Ok(claim) => claim,
         Err(e) => {
             if let Err(unsaid) = shepherd_restart::refused(&waiter, &format!("{e:#}"), &mut notify)
@@ -3005,11 +3008,11 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
     Ok(0)
 }
 
-/// Sends `text` as the shepherd's `self_restart` notification.
-fn notify_self_restart(text: &str, config: &Path, mailboxes: &dyn report::Mailboxes) {
+/// Sends `text` as shepherd `name`'s `self_restart` notification.
+fn notify_self_restart(name: &str, text: &str, config: &Path, mailboxes: &dyn report::Mailboxes) {
     let waiting = notify::Waiting {
         herd: None,
-        member: context::SHEPHERD.into(),
+        member: name.into(),
         kind: notify::Kind::SelfRestart,
         text: text.into(),
         at: Some(humantime::format_rfc3339_nanos(SystemTime::now()).to_string()),
@@ -3087,6 +3090,7 @@ fn run_handoff(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         .context("read the handoff from stdin")?;
     let authority = authority?;
     let ledger = authority.ledger();
+    let state = authority.local_paths().state;
     let name = match own_broker(&authority) {
         Some(broker) => broker.lead().to_string(),
         None => {
@@ -3098,10 +3102,21 @@ fn run_handoff(authority: Result<EmbeddedAuthority>) -> Result<i32> {
                 own_socket: own_socket.as_deref(),
                 as_name: None,
             };
-            report::reporter(ledger, &who)?
+            match report::reporter(ledger, &who) {
+                Ok(member) => member,
+                Err(e) => {
+                    let Some(shepherd) = pane_shepherd(&authority) else {
+                        return Err(e);
+                    };
+                    let name = shepherd.shepherd().name();
+                    let written = handoff::write_shepherds(state, name, &text)?;
+                    println!("wrote {}", written.display());
+                    return Ok(0);
+                }
+            }
         }
     };
-    let written = handoff::write(authority.local_paths().state, &name, &text)?;
+    let written = handoff::write(state, &name, &text)?;
     println!("wrote {}", written.display());
     Ok(0)
 }
@@ -3312,7 +3327,8 @@ fn run_watch(
         .and_then(|()| out.flush())
         .context("print the wake; left it unread")?;
     notify_waiting(&wake.waiting, &config, mailboxes);
-    wake.mark_read(authority.shepherd(), &mut |warning| {
+    let shepherd = pane_shepherd(authority).unwrap_or_else(|| authority.clone());
+    wake.mark_read(shepherd.shepherd(), &mut |warning| {
         eprintln!("loopherd watch: warning: {warning}")
     })?;
     Ok(0)
@@ -3466,9 +3482,10 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let local = authority.local_paths().state.to_path_buf();
     let state = local.clone();
     let handoffs = authority.clone();
-    if let Some(place) = shepherd_here(authority.shepherd(), Some(pane.id)) {
+    if let Some((shepherd, place)) = own_shepherd(&authority, Some(pane.id)) {
+        let authority = &shepherd;
         // Armed before the stop is recorded: the waiter takes only a stop at or after its arming.
-        if let Err(e) = arm_shepherd_at_stop(&authority, &place) {
+        if let Err(e) = arm_shepherd_at_stop(authority, &place) {
             eprintln!("loopherd stop-hook: warning: arm the shepherd's self-restart: {e:#}");
         }
         if let Err(e) =
@@ -3595,16 +3612,40 @@ fn shepherd_resume(
     let Some(place) = own_place(Some(pane.id)) else {
         return Ok(None);
     };
+    for named in shepherd.named() {
+        let resume = named.session_started(&place, input, &live_session)?;
+        if resume.is_some() {
+            return Ok(resume);
+        }
+    }
     shepherd.session_started(&place, input, &live_session)
 }
 
-/// [`own_place`] when the shepherd's handoff record names it.
-fn shepherd_here(
-    shepherd: &dyn ShepherdRecord,
+/// The shepherd whose handoff record names this pane's [`own_place`], and that place.
+fn own_shepherd(
+    authority: &EmbeddedAuthority,
     pane: Option<&str>,
-) -> Option<shepherd_resume::Place> {
-    let (recorded, _) = shepherd.place()?;
-    own_place(pane).filter(|place| *place == recorded)
+) -> Option<(EmbeddedAuthority, shepherd_resume::Place)> {
+    let place = own_place(pane)?;
+    authority
+        .recorded_shepherds()
+        .into_iter()
+        .find_map(|shepherd| {
+            let (recorded, _) = shepherd.shepherd().place()?;
+            (recorded == place).then(|| (shepherd, place.clone()))
+        })
+}
+
+/// The shepherd this pane runs: [`own_shepherd`]'s, else the one herdr
+/// names the pane; `None` in no shepherd's pane.
+fn pane_shepherd(authority: &EmbeddedAuthority) -> Option<EmbeddedAuthority> {
+    let pane = own_pane()?;
+    if let Some((shepherd, _)) = own_shepherd(authority, Some(&pane)) {
+        return Some(shepherd);
+    }
+    let agents = CliHerdr.agents().ok()?;
+    let name = agents.into_iter().find(|a| a.pane_id == pane)?.name?;
+    context::valid_shepherd_name(&name).then(|| authority.as_shepherd(&name))
 }
 
 /// This pane, herdr and the Claude this process runs under, as a shepherd
@@ -3684,12 +3725,17 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let ledger = authority.ledger();
     // The shepherd's restart claim is a liveness lock, kept on this host.
     let state = authority.local_paths().state.to_path_buf();
-    if let Some(place) = shepherd_here(authority.shepherd(), Some(&pane)) {
+    if let Some((shepherd, place)) = own_shepherd(&authority, Some(&pane)) {
+        let authority = &shepherd;
+        let name = authority.shepherd().name();
         let mailboxes = authority.mailboxes();
-        let mut notify = |text: &str| match Paths::of(&authority) {
-            Ok(paths) => {
-                notify_self_restart(text, &paths.config_dir().join("config.toml"), mailboxes)
-            }
+        let mut notify = |text: &str| match Paths::of(authority) {
+            Ok(paths) => notify_self_restart(
+                name,
+                text,
+                &paths.config_dir().join("config.toml"),
+                mailboxes,
+            ),
             Err(e) => eprintln!("loopherd prompt-hook: warning: sent no notification: {e:#}"),
         };
         match shepherd_restart::prompted(&state, authority.shepherd(), &place, &input, &mut notify)

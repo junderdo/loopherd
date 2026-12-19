@@ -11,7 +11,6 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::authority::{Handoffs, ShepherdRecord};
-use crate::context;
 use crate::handoff;
 use crate::herdr::{AgentStatus, Herdr};
 use crate::ledger::Process;
@@ -330,7 +329,7 @@ fn claim(
 ) -> Result<Claim> {
     let give_up = clock.now() + CLAIM_WAIT;
     loop {
-        if let Some(lock) = restart::take(state, context::SHEPHERD, "waiter")? {
+        if let Some(lock) = restart::take(state, shepherd.name(), "waiter")? {
             return Ok(Claim::Taken(lock));
         }
         if let Some(armed) = pending_since(shepherd, place)? {
@@ -552,8 +551,8 @@ fn restart_now(w: &Waiter, clock: &mut dyn Clock, notify: &mut dyn FnMut(&str)) 
     };
     let handoff = w
         .handoffs
-        .find(context::SHEPHERD)
-        .unwrap_or_else(|| handoff::path(w.local, context::SHEPHERD));
+        .find(w.shepherd.name())
+        .unwrap_or_else(|| handoff::path(w.local, w.shepherd.name()));
     let paste = format!(
         "continue as the loopherd shepherd from {}",
         handoff.display()
@@ -601,7 +600,7 @@ fn give_up(w: &Waiter, why: &str, notify: &mut dyn FnMut(&str)) -> Result<Waited
 /// `notify` is told.
 pub fn refused(w: &Waiter, why: &str, notify: &mut dyn FnMut(&str)) -> Result<()> {
     // Kept to the end, so a restart armed meanwhile isn't the one marked.
-    let claim = restart::take(w.state, context::SHEPHERD, "waiter");
+    let claim = restart::take(w.state, w.shepherd.name(), "waiter");
     if matches!(claim, Ok(None)) {
         notify(&format!(
             "a self-restart waiter was refused: {why}; the one already waiting carries on"
@@ -639,7 +638,7 @@ pub fn prompted(
         return Ok(None);
     }
     // A free claim means no waiter runs: it never started, or died.
-    let waiter_runs = restart::take(state, context::SHEPHERD, "waiter")?.is_none();
+    let waiter_runs = restart::take(state, shepherd.name(), "waiter")?.is_none();
     let ended = shepherd.update(place, |r| {
         let attempt = r.restart.self_restart.as_mut();
         let attempt = attempt.filter(|a| a.state == AttemptState::Pending && !r.used)?;
@@ -690,6 +689,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::context;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::authority::{Authority, EmbeddedAuthority};
@@ -760,6 +760,7 @@ mod tests {
 
     struct World {
         state: tempfile::TempDir,
+        name: &'static str,
         herdr: FakeHerdr,
         alive: Cell<bool>,
         enabled: Cell<bool>,
@@ -777,12 +778,18 @@ mod tests {
         /// A shepherd that wrote its handoff after its handoff line, idle in
         /// [`PANE`] with an empty input box, with the switch on and the hook in.
         fn new() -> World {
+            World::named(context::SHEPHERD)
+        }
+
+        /// [`World::new`] for shepherd `name`.
+        fn named(name: &'static str) -> World {
             let state = tempfile::tempdir().unwrap();
             EmbeddedAuthority::at(state.path())
+                .as_shepherd(name)
                 .shepherd()
                 .record(&place(), None, "s-old", at(RECORDED))
                 .unwrap();
-            let handoff = handoff::path(state.path(), context::SHEPHERD);
+            let handoff = handoff::path(state.path(), name);
             fs::create_dir_all(handoff.parent().unwrap()).unwrap();
             fs::write(&handoff, "## Next steps\n").unwrap();
             fs::File::options()
@@ -791,14 +798,12 @@ mod tests {
                 .unwrap()
                 .set_modified(at(HANDOFF))
                 .unwrap();
-            let herdr = FakeHerdr::new(&[("w1", "dev")]).with_live_agent(
-                Some("shepherd"),
-                Some("s-old"),
-                PANE,
-            );
+            let herdr =
+                FakeHerdr::new(&[("w1", "dev")]).with_live_agent(Some(name), Some("s-old"), PANE);
             herdr.set_screen(PANE, MAIN_VIEW);
             World {
                 state,
+                name,
                 herdr,
                 alive: Cell::new(true),
                 enabled: Cell::new(true),
@@ -815,6 +820,10 @@ mod tests {
             self.state.path()
         }
 
+        fn authority(&self) -> EmbeddedAuthority {
+            EmbeddedAuthority::at(self.path()).as_shepherd(self.name)
+        }
+
         fn arm_at(&self, now: &str, switches: Switches) -> Result<String> {
             self.arm_on(&place(), &mut clock_at(now, |_| {}), switches)
         }
@@ -825,7 +834,7 @@ mod tests {
             clock: &mut dyn Clock,
             switches: Switches,
         ) -> Result<String> {
-            let authority = EmbeddedAuthority::at(self.path());
+            let authority = self.authority();
             let mailboxes = self.mailboxes();
             let arming = Arming {
                 state: self.path(),
@@ -864,7 +873,7 @@ mod tests {
 
         /// The label a shepherd's stop at `now` left on its pane, if it labelled it.
         fn arm_at_stop_at(&self, now: &str, switches: Switches) -> Option<String> {
-            let authority = EmbeddedAuthority::at(self.path());
+            let authority = self.authority();
             self.arm_at_stop_on(authority.shepherd(), now, switches, |waiter| {
                 self.start(waiter)
             })
@@ -902,7 +911,7 @@ mod tests {
             let input =
                 json!({"hook_event_name": "Stop", "background_tasks": tasks, "session_crons": []});
             crate::stop_hook::shepherd_stopped(
-                EmbeddedAuthority::at(self.path()).shepherd(),
+                self.authority().shepherd(),
                 &place(),
                 input.to_string().as_bytes(),
                 now,
@@ -915,7 +924,7 @@ mod tests {
             let mut notify = |text: &str| self.notified.borrow_mut().push(text.into());
             prompted(
                 self.path(),
-                EmbeddedAuthority::at(self.path()).shepherd(),
+                self.authority().shepherd(),
                 &place(),
                 input.to_string().as_bytes(),
                 &mut notify,
@@ -932,7 +941,7 @@ mod tests {
                 .any(|(_, text)| text == "/clear");
             if cleared {
                 let input = br#"{"source":"clear","session_id":"s-new"}"#;
-                EmbeddedAuthority::at(self.path())
+                self.authority()
                     .shepherd()
                     .session_started(&place(), input, &|s| s.into())
                     .unwrap();
@@ -958,7 +967,7 @@ mod tests {
                 Ok(self.enabled.get())
             };
             let mailboxes = self.mailboxes();
-            let authority = EmbeddedAuthority::at(self.path());
+            let authority = self.authority();
             let waiter = Waiter {
                 herdr: &self.herdr,
                 state: self.path(),
@@ -976,8 +985,10 @@ mod tests {
         }
 
         fn saved(&self) -> Value {
-            serde_json::from_str(&fs::read_to_string(self.path().join("shepherd.json")).unwrap())
-                .unwrap()
+            serde_json::from_str(
+                &fs::read_to_string(self.path().join(format!("{}.json", self.name))).unwrap(),
+            )
+            .unwrap()
         }
 
         fn sent(&self) -> Vec<String> {
@@ -1024,6 +1035,47 @@ mod tests {
         assert!(w.path().join("handoffs/shepherd/prev.md").is_file());
         assert!(w.notified.borrow().is_empty());
         assert_eq!(w.herdr.label(PANE), None);
+    }
+
+    #[test]
+    fn a_named_shepherd_restarts_from_its_own_record_handoff_and_claim() {
+        let w = World::named("shepherd-caelum");
+        w.arm();
+        assert!(
+            restart::take(w.path(), "shepherd-caelum", "waiter")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            restart::take(w.path(), context::SHEPHERD, "waiter")
+                .unwrap()
+                .is_some()
+        );
+        w.stop(at(ARMED), 0);
+
+        let waited = w.wait(|_| w.resume_on_clear());
+
+        assert_eq!(waited, Waited::Restarted);
+        assert_eq!(w.sent(), ["/clear", "go"]);
+        assert_eq!(w.saved()["self_restart"]["state"], "restarted");
+        assert!(!w.path().join("shepherd.json").exists());
+        assert!(w.path().join("handoffs/shepherd-caelum/prev.md").is_file());
+    }
+
+    #[test]
+    fn a_named_shepherds_paste_line_names_its_own_handoff() {
+        let w = World::named("shepherd-caelum");
+        w.arm();
+        w.stop(at(ARMED), 0);
+
+        assert_eq!(w.wait(|_| {}), Waited::Fallback);
+
+        let handoff = w.path().join("handoffs/shepherd-caelum/handoff.md");
+        let line = format!(
+            "continue as the loopherd shepherd from {}",
+            handoff.display()
+        );
+        assert_eq!(w.sent(), ["/clear".to_string(), line]);
     }
 
     const ARMED_LABEL: &str = "shepherd: self-restart in 5 min; any prompt here stops it";
@@ -1233,6 +1285,12 @@ mod tests {
     }
 
     impl ShepherdRecord for FailsFrom<'_> {
+        fn name(&self) -> &str {
+            self.record.name()
+        }
+        fn named(&self) -> Vec<Box<dyn ShepherdRecord>> {
+            unreachable!()
+        }
         fn record(&self, _: &Place, _: Option<Process>, _: &str, _: SystemTime) -> Result<()> {
             unreachable!()
         }

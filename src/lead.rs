@@ -964,16 +964,23 @@ mod tests {
         })
     }
 
-    /// A rule names a path and everything under it; `*` stands for one name.
+    /// A rule names a path and everything under it; `*` stands for any run
+    /// of characters within one name.
     fn covers(spec: &str, path: &Path) -> bool {
         let spec = Path::new(spec.trim_end_matches("/**"));
         let path: Vec<_> = path.components().collect();
         let spec: Vec<_> = spec.components().collect();
+        let matches = |s: &str, p: &str| match s.split_once('*') {
+            Some((head, tail)) => {
+                p.len() >= head.len() + tail.len() && p.starts_with(head) && p.ends_with(tail)
+            }
+            None => s == p,
+        };
         spec.len() <= path.len()
-            && spec
-                .iter()
-                .zip(&path)
-                .all(|(s, p)| s.as_os_str() == "*" || s == p)
+            && spec.iter().zip(&path).all(|(s, p)| {
+                let (s, p) = (s.as_os_str().to_str(), p.as_os_str().to_str());
+                s.zip(p).is_some_and(|(s, p)| matches(s, p))
+            })
     }
 
     #[test]
@@ -1161,7 +1168,7 @@ mod tests {
             settings["permissions"]["deny"]
                 .as_array_mut()
                 .unwrap()
-                .split_off(22),
+                .split_off(24),
         );
         if cfg!(target_os = "linux") {
             assert_eq!(
@@ -1240,6 +1247,8 @@ mod tests {
                         format!("Edit(/{root}/state/paused/**)"),
                         format!("Edit(/{root}/state/shepherd.json)"),
                         format!("Edit(/{root}/state/shepherd.json.lock)"),
+                        format!("Edit(/{root}/state/shepherd-*.json)"),
+                        format!("Edit(/{root}/state/shepherd-*.json.lock)"),
                         format!("Edit(/{root}/state/ledger.json)"),
                         format!("Edit(/{root}/state/ledger.lock)"),
                     ],
@@ -1394,6 +1403,75 @@ mod tests {
     #[test]
     fn a_lead_cant_hold_the_shepherds_record_lock() {
         assert_denied("shepherd.json.lock", false);
+    }
+
+    #[test]
+    fn a_lead_cant_rewrite_a_named_shepherds_record_or_hold_its_lock() {
+        let setup = Setup::with_lead(PROMPT);
+        let herdr = herdr();
+        let paths = setup.paths();
+
+        lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        let (_, settings) = started_settings(&herdr);
+        let deny = &settings["permissions"]["deny"];
+        let state = paths.state_dir();
+        for file in ["shepherd-caelum.json", "shepherd-caelum.json.lock"] {
+            let path = state.join(file);
+            assert!(denied_to_file_tools(deny, &path), "{file} {deny}");
+            let bash_may = listed(&settings, "allowWrite")
+                .iter()
+                .any(|d| path.starts_with(d));
+            assert!(!bash_may, "{file}");
+        }
+        assert!(!denied_to_file_tools(
+            deny,
+            &state.join("shepherd-caelum.json.bak")
+        ));
+    }
+
+    #[test]
+    fn a_lead_cant_write_the_handoff_of_a_shepherd_a_herd_names() {
+        let setup = Setup::with_lead(PROMPT);
+        let herds = setup.root.join("config/herds");
+        let text = fs::read_to_string(herds.join("h.toml")).unwrap();
+        fs::write(
+            herds.join("g.toml"),
+            format!("shepherd = \"caelum\"\n{text}"),
+        )
+        .unwrap();
+        let herdr = herdr();
+        let paths = setup.paths();
+
+        lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        let (_, settings) = started_settings(&herdr);
+        let deny = &settings["permissions"]["deny"];
+        let dir = paths.state_dir().join("handoffs/shepherd-caelum");
+        assert!(dir.is_dir(), "made now, so a deny names it without a glob");
+        let handoff = dir.join("handoff.md");
+        assert!(denied_to_file_tools(deny, &handoff), "{deny}");
+        assert_eq!(
+            denied_to_sandbox(deny, &handoff),
+            !cfg!(target_os = "linux"),
+            "{deny}"
+        );
     }
 
     #[test]

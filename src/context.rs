@@ -30,6 +30,15 @@ pub fn is_shepherd(name: &str) -> bool {
     name == SHEPHERD || name.starts_with(SHEPHERD_PREFIX)
 }
 
+/// Whether `name` is `shepherd` or `shepherd-<key>` with a key
+/// [`check_shepherd_key`] passes, so it is safe in a state dir's paths.
+pub fn valid_shepherd_name(name: &str) -> bool {
+    match name.strip_prefix(SHEPHERD_PREFIX) {
+        Some(key) => check_shepherd_key(key).is_ok(),
+        None => name == SHEPHERD,
+    }
+}
+
 /// The shepherd a herd file's `shepherd` key names; the default without one.
 pub fn shepherd_named(key: Option<&str>) -> String {
     match key {

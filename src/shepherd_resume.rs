@@ -98,24 +98,20 @@ pub struct Recorded {
     pub restart: Restart,
 }
 
-fn record_path(state: &Path) -> PathBuf {
-    state.join("shepherd.json")
-}
-
 /// Replaces any earlier record with an unused one for `session` at `place`,
 /// whose pane runs `shell`. An unused record of the same session and place
 /// keeps its time, so a repeated handoff line can't postdate a handoff
 /// already written. The last self-restart's time carries over from the
 /// record replaced.
 fn record(
-    state: &Path,
+    s: &FileShepherd,
     place: &Place,
     shell: Option<Process>,
     session: &str,
     at: SystemTime,
 ) -> Result<()> {
-    let _lock = lock(state)?;
-    let earlier = last_record(state);
+    let _lock = lock(s)?;
+    let earlier = last_record(s);
     let record = match earlier {
         Some(earlier) if !earlier.used && earlier.session == session && earlier.place == *place => {
             Record {
@@ -136,12 +132,13 @@ fn record(
             used: false,
         },
     };
-    write(state, &record)
+    write(s, &record)
 }
 
-/// Holds `shepherd.json` for one read and rewrite: hooks and the self-restart waiter share it.
-fn lock(state: &Path) -> Result<Lock> {
-    let path = state.join("shepherd.json.lock");
+/// Holds the record for one read and rewrite: hooks and the self-restart waiter share it.
+fn lock(s: &FileShepherd) -> Result<Lock> {
+    let state = &s.state;
+    let path = state.join(format!("{}.json.lock", s.name));
     fs::create_dir_all(state).with_context(|| format!("create {}", state.display()))?;
     let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
     Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
@@ -150,32 +147,32 @@ fn lock(state: &Path) -> Result<Lock> {
 /// Runs `change` on the record at `place`, used or not, under its lock, and
 /// saves what it changed; `None` when there's no record for `place`.
 fn update<T>(
-    state: &Path,
-    handoffs: &dyn Handoffs,
+    s: &FileShepherd,
     place: &Place,
     change: impl FnOnce(&mut Recorded) -> T,
 ) -> Result<Option<T>> {
-    let _lock = lock(state)?;
-    let Some(mut record) = read_any(state, place)? else {
+    let _lock = lock(s)?;
+    let Some(mut record) = read_any(s, place)? else {
         return Ok(None);
     };
     let mut recorded = Recorded {
         at: humantime::parse_rfc3339(&record.at).ok(),
         used: record.used,
-        handoff_written: handoff_written_after(state, handoffs, &record.at)?.is_some(),
-        handoff_skipped: handoffs.skipped(context::SHEPHERD),
+        handoff_written: handoff_written_after(s, &record.at)?.is_some(),
+        handoff_skipped: s.handoffs.skipped(&s.name),
         restart: record.restart.clone(),
     };
     let out = change(&mut recorded);
     if recorded.restart != record.restart {
         record.restart = recorded.restart;
-        write(state, &record)?;
+        write(s, &record)?;
     }
     Ok(Some(out))
 }
 
-fn write(state: &Path, record: &Record) -> Result<()> {
-    let path = record_path(state);
+fn write(s: &FileShepherd, record: &Record) -> Result<()> {
+    let state = &s.state;
+    let path = s.record_path();
     let written = || format!("write {}", path.display());
     fs::create_dir_all(state).with_context(written)?;
     let mut temp = tempfile::NamedTempFile::new_in(state).with_context(written)?;
@@ -185,26 +182,26 @@ fn write(state: &Path, record: &Record) -> Result<()> {
 }
 
 /// The last record's place and the shell its pane ran, used or not.
-fn recorded_place_and_shell(state: &Path) -> Option<(Place, Option<Process>)> {
-    last_record(state).map(|r| (r.place, r.shell))
+fn recorded_place_and_shell(s: &FileShepherd) -> Option<(Place, Option<Process>)> {
+    last_record(s).map(|r| (r.place, r.shell))
 }
 
 /// The record, used or not; `None` when missing or it won't parse.
-fn last_record(state: &Path) -> Option<Record> {
-    let text = fs::read_to_string(record_path(state)).ok()?;
+fn last_record(s: &FileShepherd) -> Option<Record> {
+    let text = fs::read_to_string(s.record_path()).ok()?;
     serde_json::from_str(&text).ok()
 }
 
 /// The unused record for `place`; see [`read_any`].
-fn read(state: &Path, place: &Place) -> Result<Option<Record>> {
-    Ok(read_any(state, place)?.filter(|r| !r.used))
+fn read(s: &FileShepherd, place: &Place) -> Result<Option<Record>> {
+    Ok(read_any(s, place)?.filter(|r| !r.used))
 }
 
 /// The record for `place`, used or not. A record that isn't JSON, or names
 /// another pane or socket, is none; one for this pane and socket that won't
 /// parse is an error.
-fn read_any(state: &Path, place: &Place) -> Result<Option<Record>> {
-    let path = record_path(state);
+fn read_any(s: &FileShepherd, place: &Place) -> Result<Option<Record>> {
+    let path = s.record_path();
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -222,17 +219,26 @@ fn read_any(state: &Path, place: &Place) -> Result<Option<Record>> {
     Ok((record.place == *place).then_some(record))
 }
 
-/// `shepherd.json` in a state dir, which also holds the shepherd's handoff.
+/// A shepherd's record, `<name>.json` in a state dir, which also holds its
+/// handoff in `handoffs/<name>/`.
 #[derive(Clone)]
 pub struct FileShepherd {
     state: PathBuf,
+    name: String,
     handoffs: FileHandoffs,
 }
 
 impl FileShepherd {
+    /// The default shepherd's: `shepherd.json` and `handoffs/shepherd/`.
     pub fn new(state: &Path) -> Self {
+        Self::named(state, context::SHEPHERD)
+    }
+
+    /// `name`'s, `shepherd` or `shepherd-<name>`.
+    pub fn named(state: &Path, name: &str) -> Self {
         FileShepherd {
             state: state.to_path_buf(),
+            name: name.into(),
             handoffs: FileHandoffs::new(state),
         }
     }
@@ -240,9 +246,42 @@ impl FileShepherd {
     pub fn state(&self) -> &Path {
         &self.state
     }
+
+    fn record_path(&self) -> PathBuf {
+        self.state.join(format!("{}.json", self.name))
+    }
+}
+
+/// The shepherds with a record in `state`, each named one before the
+/// default: a record naming a pane the default's also names was taken later,
+/// since a session takes a name only by claiming it.
+pub fn recorded(state: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(state) else {
+        return vec![];
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|file| file.strip_suffix(".json").map(str::to_string))
+        .filter(|name| context::valid_shepherd_name(name))
+        .collect();
+    names.sort_by_key(|name| (name == context::SHEPHERD, name.clone()));
+    names
 }
 
 impl ShepherdRecord for FileShepherd {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn named(&self) -> Vec<Box<dyn ShepherdRecord>> {
+        let names = recorded(&self.state).into_iter();
+        let named = names.filter(|name| name != context::SHEPHERD);
+        let record = |name: String| FileShepherd::named(&self.state, &name);
+        named
+            .map(|name| Box::new(record(name)) as Box<dyn ShepherdRecord>)
+            .collect()
+    }
+
     fn record(
         &self,
         place: &Place,
@@ -250,15 +289,15 @@ impl ShepherdRecord for FileShepherd {
         session: &str,
         at: SystemTime,
     ) -> Result<()> {
-        record(&self.state, place, shell, session, at)
+        record(self, place, shell, session, at)
     }
 
     fn update_with(&self, place: &Place, change: &mut dyn FnMut(&mut Recorded)) -> Result<bool> {
-        Ok(update(&self.state, &self.handoffs, place, change)?.is_some())
+        Ok(update(self, place, change)?.is_some())
     }
 
     fn place(&self) -> Option<(Place, Option<Process>)> {
-        recorded_place_and_shell(&self.state)
+        recorded_place_and_shell(self)
     }
 
     fn session_started(
@@ -267,15 +306,15 @@ impl ShepherdRecord for FileShepherd {
         input: &[u8],
         live_session: &dyn Fn(&str) -> String,
     ) -> Result<Option<String>> {
-        session_started(&self.state, &self.handoffs, place, input, live_session)
+        session_started(self, place, input, live_session)
     }
 
     fn new_resume(&self, socket: Option<&Path>) -> Result<Option<NewResume>> {
-        new_shepherd_resume(&self.state, &self.handoffs, socket)
+        new_shepherd_resume(self, socket)
     }
 
     fn undo_resume(&self, resume: NewResume) -> Result<()> {
-        resume.undo(&self.state, &self.handoffs)
+        resume.undo(self)
     }
 }
 
@@ -286,8 +325,7 @@ impl ShepherdRecord for FileShepherd {
 /// `shepherd.prev.md`, so a failed move leaves it where the fallback names it.
 /// Any other start only follows the process to the session it started.
 fn session_started(
-    state: &Path,
-    handoffs: &dyn Handoffs,
+    s: &FileShepherd,
     place: &Place,
     input: &[u8],
     live_session: &dyn Fn(&str) -> String,
@@ -295,27 +333,27 @@ fn session_started(
     let Some((source, started)) = parse(input) else {
         return Ok(None);
     };
-    let _lock = lock(state)?;
-    let Some(mut record) = read(state, place)? else {
+    let _lock = lock(s)?;
+    let Some(mut record) = read(s, place)? else {
         return Ok(None);
     };
     let cleared = record.current.as_deref().unwrap_or(&record.session);
     let of_the_recorded = live_session(cleared) == live_session(&record.session);
     let written = match source == "clear" && of_the_recorded {
-        true => handoff_written_after(state, handoffs, &record.at)?,
+        true => handoff_written_after(s, &record.at)?,
         false => None,
     };
     let Some((handoff, written)) = written else {
         if record.current.as_deref() != Some(started.as_str()) {
             record.current = Some(started);
-            write(state, &record)?;
+            write(s, &record)?;
         }
         return Ok(None);
     };
     record.used = true;
     record.current = Some(started);
-    write(state, &record)?;
-    let (resume, _) = resume_from_moved_handoff(handoffs, &handoff, written)?;
+    write(s, &record)?;
+    let (resume, _) = resume_from_moved_handoff(s, &handoff, written)?;
     let restarting = record.restart.self_restart.as_ref().map(|a| a.state);
     Ok(Some(match restarting {
         Some(AttemptState::Restarting) => format!(
@@ -338,13 +376,13 @@ pub struct NewResume {
 
 impl NewResume {
     /// Moves the handoff back from where it was set aside and unmarks the record.
-    fn undo(self, state: &Path, handoffs: &dyn Handoffs) -> Result<()> {
-        let _lock = lock(state)?;
-        handoffs.restore(&self.read, &self.handoff)?;
-        match last_record(state) {
+    fn undo(self, s: &FileShepherd) -> Result<()> {
+        let _lock = lock(s)?;
+        s.handoffs.restore(&self.read, &self.handoff)?;
+        match last_record(s) {
             Some(mut record) => {
                 record.used = false;
-                write(state, &record)
+                write(s, &record)
             }
             None => Ok(()),
         }
@@ -356,13 +394,9 @@ impl NewResume {
 /// another session, and `handoffs/shepherd.md` was written after it: marks the
 /// record used and moves the handoff as a resume does. A moved session means
 /// the handoff was already acted on.
-fn new_shepherd_resume(
-    state: &Path,
-    handoffs: &dyn Handoffs,
-    socket: Option<&Path>,
-) -> Result<Option<NewResume>> {
-    let _lock = lock(state)?;
-    let Some(mut record) = last_record(state) else {
+fn new_shepherd_resume(s: &FileShepherd, socket: Option<&Path>) -> Result<Option<NewResume>> {
+    let _lock = lock(s)?;
+    let Some(mut record) = last_record(s) else {
         return Ok(None);
     };
     let moved_on = record
@@ -373,12 +407,12 @@ fn new_shepherd_resume(
     if record.used || moved_on || !here {
         return Ok(None);
     }
-    let Some((handoff, written)) = handoff_written_after(state, handoffs, &record.at)? else {
+    let Some((handoff, written)) = handoff_written_after(s, &record.at)? else {
         return Ok(None);
     };
     record.used = true;
-    write(state, &record)?;
-    let (prompt, read) = resume_from_moved_handoff(handoffs, &handoff, written)?;
+    write(s, &record)?;
+    let (prompt, read) = resume_from_moved_handoff(s, &handoff, written)?;
     Ok(Some(NewResume {
         prompt,
         handoff,
@@ -389,17 +423,17 @@ fn new_shepherd_resume(
 /// Sets `handoff` aside and returns the context that resumes the shepherd
 /// from it, with where it now is.
 fn resume_from_moved_handoff(
-    handoffs: &dyn Handoffs,
+    s: &FileShepherd,
     handoff: &Path,
     written: SystemTime,
 ) -> Result<(String, PathBuf)> {
-    let aside = handoffs.set_aside(context::SHEPHERD, handoff)?;
+    let aside = s.handoffs.set_aside(&s.name, handoff)?;
     let read = aside.prev;
     let warning = aside
         .warning
         .map_or(String::new(), |w| format!(" loopherd warning: {w}"));
     let prompt = format!(
-        "You are the loopherd shepherd, resuming after your handoff. Run `loopherd --skill --section shepherd`, \
+        "You are the loopherd shepherd {}, resuming after your handoff. Run `loopherd --skill --section shepherd`, \
          read your handoff at {} (written {}), run `loopherd status` and \
          `loopherd reports --all --tail 40` (for a fuller history, `--since <time>` or plain \
          `--all`), re-arm your watch, read the shepherd runbook of the repo you run in and of \
@@ -409,6 +443,7 @@ fn resume_from_moved_handoff(
          the procedure in the runbook of the step's repo (the repo its work is in), \
          else in the runbook of the repo you run in, else the handoff's method; where a \
          runbook and the handoff disagree, that runbook wins.{warning}",
+        s.name,
         read.display(),
         humantime::format_rfc3339_seconds(written),
     );
@@ -416,19 +451,15 @@ fn resume_from_moved_handoff(
 }
 
 /// The handoff and when it was written, if after the record's time `at`.
-fn handoff_written_after(
-    state: &Path,
-    handoffs: &dyn Handoffs,
-    at: &str,
-) -> Result<Option<(PathBuf, SystemTime)>> {
-    let Some(handoff) = handoffs.find(context::SHEPHERD) else {
+fn handoff_written_after(s: &FileShepherd, at: &str) -> Result<Option<(PathBuf, SystemTime)>> {
+    let Some(handoff) = s.handoffs.find(&s.name) else {
         return Ok(None);
     };
-    let Some(written) = handoffs.written_at(&handoff)? else {
+    let Some(written) = s.handoffs.written_at(&handoff)? else {
         return Ok(None);
     };
     let at = humantime::parse_rfc3339(at)
-        .with_context(|| format!("parse the time in {}", record_path(state).display()))?;
+        .with_context(|| format!("parse the time in {}", s.record_path().display()))?;
     Ok((written > at).then_some((handoff, written)))
 }
 
@@ -444,6 +475,24 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    fn record(
+        state: &Path,
+        place: &Place,
+        shell: Option<Process>,
+        session: &str,
+        at: SystemTime,
+    ) -> Result<()> {
+        super::record(&FileShepherd::new(state), place, shell, session, at)
+    }
+
+    fn record_path(state: &Path) -> PathBuf {
+        FileShepherd::new(state).record_path()
+    }
+
+    fn recorded_place_and_shell(state: &Path) -> Option<(Place, Option<Process>)> {
+        super::recorded_place_and_shell(&FileShepherd::new(state))
+    }
 
     fn handoff_path(state: &Path) -> PathBuf {
         crate::handoff::path(state, context::SHEPHERD)
@@ -743,6 +792,99 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved(state.path())["at"], "2026-11-18T10:10:00.000000000Z");
+    }
+
+    fn set_mtime(path: &Path, written: &str) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at(written))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_named_shepherd_records_and_resumes_from_its_own_files() {
+        let state = tempfile::tempdir().unwrap();
+        let caelum = FileShepherd::named(state.path(), "shepherd-caelum");
+        caelum
+            .record(&place(), None, "s-old", at(RECORDED_AT))
+            .unwrap();
+        let handoff = state.path().join("handoffs/shepherd-caelum/handoff.md");
+        fs::create_dir_all(handoff.parent().unwrap()).unwrap();
+        fs::write(&handoff, "## State\n").unwrap();
+        set_mtime(&handoff, "2026-11-18T10:05:00Z");
+
+        let told = caelum
+            .session_started(&place(), &start("clear"), &|s| s.to_string())
+            .unwrap()
+            .unwrap();
+
+        assert!(state.path().join("shepherd-caelum.json").is_file());
+        assert!(!state.path().join("shepherd.json").exists());
+        assert_eq!(FileShepherd::new(state.path()).place(), None);
+        let prev = state.path().join("handoffs/shepherd-caelum/prev.md");
+        assert_eq!(fs::read_to_string(&prev).unwrap(), "## State\n");
+        assert!(told.starts_with("You are the loopherd shepherd shepherd-caelum, resuming"));
+        assert!(told.contains(&format!("read your handoff at {}", prev.display())));
+    }
+
+    #[test]
+    fn the_default_shepherds_handoff_doesnt_resume_a_named_one() {
+        let state = handed_off("2026-11-18T10:05:00Z");
+        let caelum = FileShepherd::named(state.path(), "shepherd-caelum");
+        caelum
+            .record(&place(), None, "s-old", at(RECORDED_AT))
+            .unwrap();
+
+        let told = caelum
+            .session_started(&place(), &start("clear"), &|s| s.to_string())
+            .unwrap();
+
+        assert_eq!(told, None);
+        assert!(handoff_path(state.path()).is_file());
+    }
+
+    #[test]
+    fn a_state_dir_from_before_named_shepherds_resumes_the_default_as_it_did() {
+        let state = tempfile::tempdir().unwrap();
+        let old = r#"{"pane": "w1:p1", "socket": "/run/herdr.sock",
+            "process": {"pid": 30, "start": 300}, "session": "s-old",
+            "at": "2026-11-18T10:00:00Z", "used": false}"#;
+        fs::write(state.path().join("shepherd.json"), old).unwrap();
+        let handoff = state.path().join("handoffs/shepherd/handoff.md");
+        fs::create_dir_all(handoff.parent().unwrap()).unwrap();
+        fs::write(&handoff, "## State\n").unwrap();
+        set_mtime(&handoff, "2026-11-18T10:05:00Z");
+
+        let told = resume(state.path(), &place(), &start("clear"))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(recorded(state.path()), ["shepherd"]);
+        let prev = state.path().join("handoffs/shepherd/prev.md");
+        assert!(told.starts_with("You are the loopherd shepherd shepherd, resuming"));
+        assert!(told.contains(&format!("read your handoff at {}", prev.display())));
+    }
+
+    #[test]
+    fn the_recorded_shepherds_are_each_named_one_then_the_default() {
+        let state = tempfile::tempdir().unwrap();
+        for file in [
+            "shepherd-wise.json",
+            "ledger.json",
+            "shepherd.json",
+            "shepherd-caelum.json",
+            "shepherd.json.lock",
+            "shepherd-Not_A_Key!.json",
+        ] {
+            fs::write(state.path().join(file), "{}").unwrap();
+        }
+
+        assert_eq!(
+            recorded(state.path()),
+            ["shepherd-caelum", "shepherd-wise", "shepherd"]
+        );
     }
 
     #[test]

@@ -259,7 +259,12 @@ fn named_another(agents: &[Agent], pane: &str) -> bool {
 /// The session's name, first match wins; else why none can be told.
 fn resolve(ground: &Ground, herds: &[Shepherded]) -> Result<Result<String, String>> {
     let agents = ground.herdr.agents()?;
-    if !named_another(&agents, ground.pane) && recorded_here(ground)? {
+    for named in ground.shepherd.named() {
+        if recorded_here(ground, &*named)? {
+            return Ok(Ok(named.name().into()));
+        }
+    }
+    if !named_another(&agents, ground.pane) && recorded_here(ground, ground.shepherd)? {
         return Ok(Ok(SHEPHERD.into()));
     }
     let own = agents.iter().find(|a| a.pane_id == ground.pane);
@@ -289,10 +294,9 @@ fn resolve(ground: &Ground, herds: &[Shepherded]) -> Result<Result<String, Strin
     })
 }
 
-/// The default shepherd's record names this pane, and its Claude, or the
-/// shell it ran in, is still there.
-fn recorded_here(ground: &Ground) -> Result<bool> {
-    let Some((place, shell)) = ground.shepherd.place() else {
+/// `record` names this pane, and its Claude, or the shell it ran in, is still there.
+fn recorded_here(ground: &Ground, record: &dyn ShepherdRecord) -> Result<bool> {
+    let Some((place, shell)) = record.place() else {
         return Ok(false);
     };
     let socket = ground.herdr.socket();
@@ -460,6 +464,31 @@ mod tests {
         assert_eq!(text, "you are shepherd, over herd cards");
         assert_eq!(code, 0);
         assert_eq!(w.own_name().as_deref(), Some("shepherd"));
+    }
+
+    #[test]
+    fn a_named_shepherds_record_in_this_unnamed_pane_comes_before_the_cwd() {
+        let mut w = two_shepherds();
+        record_as(&w, "shepherd-caelum", "w1:p1");
+        w.procs.add(4242, "/usr/bin/claude", 1, 7);
+
+        let (text, code) = w.claim_in("/src/cards", &Request::default());
+
+        assert_eq!(text, "you are shepherd-caelum, over herds caelum, wise");
+        assert_eq!(code, 0);
+        assert_eq!(w.own_name().as_deref(), Some("shepherd-caelum"));
+    }
+
+    #[test]
+    fn a_named_shepherds_record_comes_before_the_defaults_naming_the_same_pane() {
+        let mut w = two_shepherds();
+        record_in(&w, "w1:p1");
+        record_as(&w, "shepherd-caelum", "w1:p1");
+        w.procs.add(4242, "/usr/bin/claude", 1, 7);
+
+        let (text, _) = w.claim_in("/src/cards", &Request::default());
+
+        assert_eq!(text, "you are shepherd-caelum, over herds caelum, wise");
     }
 
     #[test]
@@ -891,6 +920,11 @@ mod tests {
 
     /// The default shepherd's record: its Claude, pid 4242 started at 7, in `pane`.
     fn record_in(w: &World, pane: &str) {
+        record_as(w, SHEPHERD, pane);
+    }
+
+    /// `name`'s record: its Claude, pid 4242 started at 7, in `pane`.
+    fn record_as(w: &World, name: &str, pane: &str) {
         let place = crate::shepherd_resume::Place {
             pane: pane.into(),
             socket: crate::herdr::fake::FAKE_SOCKET.into(),
@@ -900,6 +934,7 @@ mod tests {
             },
         };
         let at = humantime::parse_rfc3339("2026-12-18T09:00:00Z").unwrap();
-        w.state.shepherd().record(&place, None, "s1", at).unwrap();
+        let state = w.state.as_shepherd(name);
+        state.shepherd().record(&place, None, "s1", at).unwrap();
     }
 }

@@ -984,6 +984,8 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
             "ledger.lock",
             "shepherd.json",
             "shepherd.json.lock",
+            "shepherd-*.json",
+            "shepherd-*.json.lock",
         ]
         .map(|file| file_rule(&state.join(file))),
     );
@@ -1248,6 +1250,8 @@ mod tests {
             format!("Edit(/{})", git.join("config").display()),
             format!("Edit(/{})", state.join("ledger.json").display()),
             format!("Edit(/{})", state.join("shepherd.json").display()),
+            format!("Edit(/{})", state.join("shepherd-*.json").display()),
+            format!("Edit(/{})", state.join("shepherd-*.json.lock").display()),
             format!("Edit(/{}/**)", state.join("paused").display()),
             format!("Edit(/{}/**)", state.join("broker").display()),
             format!("Edit(/{}/**)", state.join("locks").display()),
