@@ -220,7 +220,8 @@ fn decide(
 }
 
 /// The lead running in `pane`. A retired lead counts while no unretired
-/// entry holds the pane, since its agent may still run there.
+/// entry holds the pane, since its agent may still run there. A lead hosted
+/// on another machine runs in none of this machine's panes.
 pub fn lead_in(ledger: &dyn Ledger, pane: &Pane) -> Result<Option<AgentRecord>> {
     let Some(socket) = pane.socket else {
         return Ok(None);
@@ -228,7 +229,11 @@ pub fn lead_in(ledger: &dyn Ledger, pane: &Pane) -> Result<Option<AgentRecord>> 
     let (live, retired): (Vec<_>, Vec<_>) = ledger
         .entries()?
         .into_values()
-        .filter(|e| e.is_own_pane(pane.id, pane.lineage) && e.socket.as_deref() == Some(socket))
+        .filter(|e| {
+            e.hosted_elsewhere(ledger.host()).is_none()
+                && e.is_own_pane(pane.id, pane.lineage)
+                && e.socket.as_deref() == Some(socket)
+        })
         .partition(|e| !e.retired);
     Ok(match live.into_iter().next() {
         Some(entry) => entry.may_be_lead().then_some(entry),
@@ -1121,6 +1126,23 @@ mod tests {
                 run_with(&with_worker, Some(SOCKET), &input(command), &switches),
                 None,
                 "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lead_hosted_elsewhere_in_the_same_pane_and_socket_gates_nothing_here() {
+        let mut away = lead();
+        away.host = Some("laptop".into());
+        let mut retired_away = entry("lead-r", Some(Role::Lead));
+        retired_away.host = Some("laptop".into());
+        retired_away.retired = true;
+        for leads in [ledger(vec![away]), ledger(vec![retired_away])] {
+            assert_eq!(
+                run_with(&leads, Some(SOCKET), &input("gh pr merge 3"), &|_| {
+                    Ok(Switches::default())
+                }),
+                None
             );
         }
     }
