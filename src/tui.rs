@@ -1785,10 +1785,21 @@ max = 3
 
     /// The app after one read with herd files and pauses under `root`.
     fn app_in(root: &std::path::Path, herdr: &FakeHerdr, ledger: &MemLedger, now: Instant) -> App {
+        let mail = quiet_mail(ledger).path().to_path_buf();
+        app_in_with_mail(root, herdr, ledger, &mail, now)
+    }
+
+    fn app_in_with_mail(
+        root: &std::path::Path,
+        herdr: &FakeHerdr,
+        ledger: &MemLedger,
+        mail: &std::path::Path,
+        now: Instant,
+    ) -> App {
         let mut app = App::new(Options::default(), truecolor());
         let request = app.tick(now).unwrap();
         let dirs = Dirs {
-            local_mailboxes: quiet_mail(ledger).path().into(),
+            local_mailboxes: mail.into(),
             herds: herd::Paths::under(root),
             config: root.join("config.toml"),
             ..nowhere()
@@ -5773,6 +5784,16 @@ max = 3
         fn app(&self, herdr: &FakeHerdr, now: Instant) -> App {
             app_in(self.root.path(), herdr, &self.ledger, now)
         }
+
+        /// The app with each worker started and then reporting done.
+        fn app_reviewing(&self, herdr: &FakeHerdr, now: Instant) -> App {
+            let mail = tempfile::tempdir().unwrap();
+            for name in ["lh-1", "lh-2"] {
+                post(mail.path(), name, Body::Start { resumed: false });
+                post(mail.path(), name, done("PR open"));
+            }
+            app_in_with_mail(self.root.path(), herdr, &self.ledger, mail.path(), now)
+        }
     }
 
     fn gate_herdr(lead: AgentStatus, workers: AgentStatus) -> FakeHerdr {
@@ -5852,7 +5873,7 @@ max = 3
         busy_lane(&world);
         let now = Instant::now();
 
-        let waiting = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Done), now);
+        let waiting = world.app_reviewing(&gate_herdr(AgentStatus::Idle, AgentStatus::Done), now);
         let working = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Working), now);
 
         let terminal = render_tall(&waiting, now);

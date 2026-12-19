@@ -16,7 +16,7 @@ use crate::context::ShepherdHandoff;
 use crate::feed::{claimable, claimable_count, run_check, run_in_repo, run_source};
 use crate::github::Merges;
 use crate::herd::{self, MemberCheck, MemberChecks, Paths, holds_slot, lead_checks};
-use crate::herd_view::{LeadWait, Member, Options, View, lead_wait};
+use crate::herd_view::{LeadWait, Member, Options, View, lead_wait, lead_wait_known};
 use crate::herdr::events::PaneNotFound;
 use crate::herdr::{AgentStatus, Herdr};
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Process};
@@ -475,8 +475,9 @@ pub fn watch(
         let mut fired = None;
         if let Some(checks) = checks.as_mut().filter(|c| clock.elapsed() >= c.next) {
             let mut events = checks.run(ledger, lock_poll(clock.now()), warn)?;
-            if agents_read && statuses_known(&members) {
-                events.extend(checks.saturation(ledger, mailboxes, &members, clock.now())?);
+            if agents_read {
+                let now = clock.now();
+                events.extend(checks.saturation(ledger, mailboxes, &members, now)?);
             }
             let (after, problem) = herd::stalled_after(checks.paths, &checks.herd);
             warn_once(&mut checks.bad_stalled_after, problem, warn);
@@ -559,8 +560,9 @@ pub fn watch(
                         .into_iter()
                         .filter(|e| !unled.fired.keys.contains(&e.key)),
                 );
-                if agents_read && statuses_known(&members) {
-                    events.extend(unled.saturation(ledger, mailboxes, &members, clock.now())?);
+                if agents_read {
+                    let now = clock.now();
+                    events.extend(unled.saturation(ledger, mailboxes, &members, now)?);
                 }
                 unled.next = clock.elapsed() + CHECK_EVERY;
                 lines.extend(events.iter().map(|e| e.line.clone()));
@@ -1358,14 +1360,21 @@ impl Checks<'_> {
         members: &[Member],
         now: SystemTime,
     ) -> Result<Vec<Event>> {
-        let Ok(max_waiting) = herd::max_waiting(self.paths, &self.herd) else {
+        if !lead_wait_known(members) {
             return Ok(vec![]);
-        };
+        }
+        let max_waiting = max_waiting_or_unset(self.paths, &self.herd);
         let mut marked = members.to_vec();
         status::mark_reviews_in(&mut marked, &ledger.entries()?, mailboxes);
         let wait = lead_wait(&marked, max_waiting, now);
         Ok(saturation_event(&self.fired, &self.herd, wait))
     }
+}
+
+/// `herd`'s `max_waiting`, unset when unreadable: that fails the round's load
+/// too, which already warns.
+fn max_waiting_or_unset(paths: &Paths, herd: &str) -> Option<usize> {
+    herd::max_waiting(paths, herd).0
 }
 
 /// The `lead saturated` line when `wait` saturates `herd`, and its ` ended`
@@ -1388,14 +1397,6 @@ fn saturation_event(fired: &Fired, herd: &str, wait: LeadWait) -> Vec<Event> {
         }],
         _ => vec![],
     }
-}
-
-/// Whether every member's status is known. An unknown status is a herdr read
-/// that failed, not a member that stopped waiting, so a streak keeps its state.
-fn statuses_known(members: &[Member]) -> bool {
-    members
-        .iter()
-        .all(|m| m.gone || m.status != AgentStatus::Unknown)
 }
 
 /// The tail of a `running low` line for a herd with no open worker.
@@ -1474,9 +1475,6 @@ impl Unled<'_> {
             {
                 continue;
             }
-            let Ok(max_waiting) = herd::max_waiting(self.paths, &herd) else {
-                continue;
-            };
             let own: Vec<Member> = marked
                 .iter()
                 .filter(|m| {
@@ -1484,6 +1482,10 @@ impl Unled<'_> {
                 })
                 .cloned()
                 .collect();
+            if !lead_wait_known(&own) {
+                continue;
+            }
+            let max_waiting = max_waiting_or_unset(self.paths, &herd);
             let wait = lead_wait(&own, max_waiting, now);
             events.extend(saturation_event(&self.fired, &herd, wait));
         }
@@ -7829,6 +7831,166 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(world.once("w9:p0"), None, "ended twice");
+    }
+
+    impl Checked {
+        /// `Checked::new` with `max_waiting = 1` and a second working card, lh-2.
+        fn waiting_one_of_two() -> Checked {
+            let mut world = Checked::new();
+            world.edit_herd(|h| h.replace("max = 2", "max = 2\nmax_waiting = 1"));
+            let lh_2 = AgentRecord {
+                template: Some("card".into()),
+                params: Some([("n".to_string(), "2".to_string())].into()),
+                ..member("lh-2", "w9:p2", Some("cards"))
+            };
+            world.add(lh_2, AgentStatus::Working);
+            world.report_done("lh-1");
+            world.herdr.set_status("lh-1", AgentStatus::Done);
+            world
+        }
+    }
+
+    fn saturation_lines(lines: Option<Vec<String>>) -> Vec<String> {
+        let lines = lines.unwrap_or_default().into_iter();
+        lines.filter(|l| l.contains("saturated")).collect()
+    }
+
+    #[test]
+    fn a_herds_own_unknown_member_holds_its_saturation_streak() {
+        let world = Checked::waiting_one_of_two();
+        let started = saturation_lines(world.once("w9:p0"));
+        assert!(
+            started[0].starts_with("cards lead saturated  waiting on lead: 1, oldest "),
+            "{started:?}"
+        );
+
+        world.herdr.set_status("lh-2", AgentStatus::Unknown);
+        world.herdr.set_status("lh-1", AgentStatus::Working);
+        assert_eq!(saturation_lines(world.once("w9:p0")), Vec::<String>::new());
+
+        world.herdr.set_status("lh-2", AgentStatus::Working);
+        assert_eq!(
+            saturation_lines(world.once("w9:p0")),
+            ["cards lead no longer saturated"]
+        );
+    }
+
+    #[test]
+    fn an_unled_herds_own_unknown_member_holds_its_saturation_streak() {
+        let mut world = Checked::waiting_one_of_two();
+        world.retire("lead-cards");
+        world.shepherd();
+        let started = saturation_lines(world.shepherd());
+        assert!(
+            started
+                .first()
+                .is_some_and(|l| l.starts_with("cards lead saturated  waiting on lead: 1, oldest ")),
+            "{started:?}"
+        );
+
+        world.herdr.set_status("lh-2", AgentStatus::Unknown);
+        world.herdr.set_status("lh-1", AgentStatus::Working);
+        assert_eq!(saturation_lines(world.shepherd()), Vec::<String>::new());
+
+        world.herdr.set_status("lh-2", AgentStatus::Working);
+        assert_eq!(
+            saturation_lines(world.shepherd()),
+            ["cards lead no longer saturated"]
+        );
+    }
+
+    impl Checked {
+        /// Adds cards members that hold no slot, both `unknown`: attended
+        /// lh-9 and `slot = false` lh-8.
+        fn add_unknown_slotless(&mut self) {
+            for (n, attended) in [("9", true), ("8", false)] {
+                let mut record = AgentRecord {
+                    template: Some("card".into()),
+                    params: Some([("n".to_string(), n.to_string())].into()),
+                    ..member(&format!("lh-{n}"), &format!("w9:p{n}"), Some("cards"))
+                };
+                if attended {
+                    record.attended = Some(Default::default());
+                } else {
+                    record.no_slot = true;
+                }
+                self.add(record, AgentStatus::Unknown);
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_members_without_a_slot_leave_their_leads_saturation_check_running() {
+        let mut world = Checked::waiting_one_of_two();
+        world.add_unknown_slotless();
+
+        let started = saturation_lines(world.once("w9:p0"));
+        assert!(
+            started
+                .first()
+                .is_some_and(|l| l.starts_with("cards lead saturated  waiting on lead: 1, oldest ")),
+            "{started:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_members_an_unled_herd_does_not_count_leave_its_saturation_check_running() {
+        let mut world = Checked::waiting_one_of_two();
+        world.retire("lead-cards");
+        world.add(member("lh-42", "w9:p42", None), AgentStatus::Unknown);
+        world.add_unknown_slotless();
+
+        world.shepherd();
+        let started = saturation_lines(world.shepherd());
+        assert!(
+            started.first().is_some_and(|l| l.starts_with("cards lead saturated  waiting on lead: 1, oldest ")),
+            "{started:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_max_waiting_saturates_as_if_unset_under_the_rounds_one_warning() {
+        for led in [true, false] {
+            let mut world = Checked::new();
+            world.edit_herd(|h| h.replace("max = 2", "max = 2\nmax_waiting = 0"));
+            world.report_done("lh-1");
+            world.herdr.set_status("lh-1", AgentStatus::Done);
+            if !led {
+                world.retire("lead-cards");
+                world.shepherd();
+            }
+            let req = if led {
+                world.request("w9:p0")
+            } else {
+                world.shepherd_request()
+            };
+            let mut warnings = vec![];
+
+            let woke = watch(
+                &world.herdr,
+                &world.ledger,
+                &FileMailboxes::at(&world.reports()),
+                &WatchLocks::in_dir(&world.reports()),
+                &req,
+                &mut steps(|_| {}),
+                &mut |w| warnings.push(w.to_string()),
+            )
+            .unwrap();
+
+            let lines = woke.map(printed).unwrap_or_default();
+            assert!(
+                lines.iter().any(|l| l.starts_with("cards lead saturated")),
+                "led {led}: {lines:?}"
+            );
+            assert_eq!(
+                warnings,
+                [format!(
+                    "warning: cards's checks: herd: {}: queue: max_waiting must be at least 1, got 0",
+                    world.paths.herds_dir().join("cards.toml").display()
+                )],
+                "led {led}"
+            );
+        }
     }
 
     #[test]
