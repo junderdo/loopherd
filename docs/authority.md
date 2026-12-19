@@ -323,7 +323,21 @@ loopherd host
 Each second, and at once when herdr shows a change, it reads the host's
 herds into this machine's copy, queues its members' pane states from this
 machine's herdr, and sends each herd's queued writes in order, one at a
-time. A write that fails holds up the rest of its herd until the next pass.
+time ([D360](decisions/D360.md)):
+
+- **Offline.** Commands and hooks only queue, so they never wait on the
+  network. A write that can't reach the host holds up the rest of its herd
+  until the next pass; on reconnect the outbox goes out in order.
+- **Restart.** `<herd>.sent`, beside the outbox, counts the writes the host
+  acked, so a restart sends only what's after it. A write sent twice is
+  acked as a duplicate and applied once. On start, `loopherd host` also
+  queues whatever the host's copy of this machine's members lacks.
+- **Refused for good.** A write the host refuses, or answers with code 2,
+  is dropped without holding up the rest; `loopherd host` prints it and
+  `doctor` warns of each one.
+- **Refused for now.** `rate_limited` sends the write again after
+  `retry_after_ms`; `quota_exceeded` keeps it, and the writes after it,
+  until the host takes it. `status` shows the held write.
 It refuses on a machine that isn't joined, and when `config.toml`'s `host`
 isn't the device it paired as. `doctor` fails on a joined machine with live
 members of its own while no `loopherd host` runs.
