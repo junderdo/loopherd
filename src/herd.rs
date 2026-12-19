@@ -5776,7 +5776,10 @@ args = ["--model", "opus"]
     #[test]
     fn the_documented_grill_pings_its_herds_own_shepherd() {
         for (key, close_out) in [
-            ("shepherd = \"caelum\"\n", "herdr agent prompt shepherd-caelum \"LH-345"),
+            (
+                "shepherd = \"caelum\"\n",
+                "herdr agent prompt shepherd-caelum \"LH-345",
+            ),
             ("", "herdr agent prompt shepherd \"LH-345"),
         ] {
             let root = tempfile::tempdir().unwrap();

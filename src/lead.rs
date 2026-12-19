@@ -816,7 +816,11 @@ mod tests {
 
         assert!(herdr.prompts()[0].1.starts_with("ping shepherd-caelum\n"));
         let again = rendered(&setup.paths(), "h", "lead-h", &setup.worktree()).unwrap();
-        assert!(again.text.starts_with("ping shepherd-caelum\n"), "{}", again.text);
+        assert!(
+            again.text.starts_with("ping shepherd-caelum\n"),
+            "{}",
+            again.text
+        );
     }
 
     fn trusted(paths: &Paths, dir: &Path) -> bool {
