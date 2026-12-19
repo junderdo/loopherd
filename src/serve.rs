@@ -25,12 +25,14 @@ use serde_json::json;
 
 use crate::herd_log::HerdLog;
 #[cfg(test)]
-use client::RemoteLog;
+pub(crate) use client::{Certificate, RemoteLog};
 use identity::Identity;
 pub use identity::hex;
 pub use join::{Join, Joined, default_device_name, join, joined, live_herds, paired_url};
 pub use journal::JournaledLog;
 pub use phone::{lan_ip, phone_url, qr};
+#[cfg(test)]
+pub(crate) use trust::token_sha256;
 use trust::{Holder, Refused};
 pub use trust::{Person, Role, Trust, default_person_name};
 

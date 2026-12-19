@@ -1597,6 +1597,85 @@ mod tests {
     }
 
     #[test]
+    fn a_laptop_joined_to_the_remote_a_desktop_publishes_to_sees_its_herds_and_tells_its_member() {
+        use super::super::mirror::Mirror;
+        use crate::authority::Authority;
+        use crate::serve::{Certificate, RemoteLog};
+
+        let host = Host::new();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let authority = remote_dir.path().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        let devices = json!({"devices": [
+            {"name": "desktop", "token_sha256": crate::serve::token_sha256("tok-desktop")},
+            {"name": "laptop", "token_sha256": crate::serve::token_sha256("tok-laptop")},
+        ]});
+        std::fs::write(authority.join("devices.json"), devices.to_string()).unwrap();
+        let running = crate::serve::start(crate::serve::Config {
+            listen: vec!["127.0.0.1:0".parse().unwrap()],
+            dir: authority,
+            log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
+            head_timeout: crate::serve::HEAD_TIMEOUT,
+        })
+        .unwrap();
+        let device = |token: &str| {
+            let pin = Certificate::Pinned(running.fingerprint());
+            RemoteLog::new(running.addrs()[0].into(), pin, token).unwrap()
+        };
+        let desktop = device("tok-desktop");
+        let laptop = device("tok-laptop");
+
+        let stores = EmbeddedAuthority::at(host.state());
+        let desktop_writer = Writer::Device("desktop".into());
+        let mirror = Mirror::new(&stores, &desktop, host.state(), desktop_writer);
+        assert!(mirror.pass(None).failed.is_empty());
+
+        let laptop_state = tempfile::tempdir().unwrap();
+        let mut joined = crate::joined::JoinedAuthority::new(
+            Arc::new(laptop.clone()),
+            laptop_state.path(),
+            &[7; 32],
+        );
+        joined.sync().unwrap();
+        assert_eq!(joined.herds().names().unwrap(), ["alpha", "beta"]);
+        assert!(joined.ledger().entries().unwrap().contains_key("lh-1"));
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let done = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut requests = hosting(&host);
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let failed = requests.pass(&desktop, &remote_desk(&host));
+                    assert!(failed.is_empty(), "{failed:?}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            });
+            let follow =
+                |herd: &str, cursor: u64| Box::new(laptop.follow(herd, cursor)) as Box<dyn Follow>;
+            let tell = Request::Tell {
+                member: "lh-1".into(),
+                text: "rebase".into(),
+            };
+            let wait = std::time::Duration::from_secs(20);
+            let done = joined.send(&follow, "alpha", "laptop-1", &tell, wait);
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            done
+        });
+
+        assert_eq!(
+            done.unwrap(),
+            Done {
+                code: 0,
+                message: "told lh-1; it's working".into(),
+            }
+        );
+        assert_eq!(
+            host.herdr.prompts(),
+            [("lh-1".to_string(), "rebase".to_string())]
+        );
+    }
+
+    #[test]
     fn each_request_body_holds_its_verb_and_arguments_alone() {
         let bodies = [
             Request::Tell {

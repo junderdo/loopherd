@@ -1419,7 +1419,7 @@ fn an_upgrade_refused_with_403_quota_exceeded_or_429_rate_limited_refuses_the_wr
 }
 
 #[test]
-fn a_laptop_joined_to_the_remote_a_desktop_publishes_to_sees_its_herds_and_tells_its_member() {
+fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_its_tell() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::authority::{Authority, EmbeddedAuthority};
