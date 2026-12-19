@@ -12,7 +12,7 @@ use toml_edit::{DocumentMut, Item, RawString, Table, TableLike, Value};
 
 use crate::context::{self, Limit, check_limit, check_tokens};
 use crate::herd::SwitchValues;
-use crate::line_ending::LineEnding;
+use crate::line_ending;
 use crate::tui::theme::Palette;
 use crate::view_pane::Layout;
 
@@ -649,7 +649,7 @@ fn edit(config: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<()>) -> R
         doc.decor_mut().set_prefix(comments);
     }
     change(&mut doc)?;
-    let text = LineEnding::of(&original).apply(&doc.to_string());
+    let text = line_ending::restore(&original, &doc.to_string());
     check(&text).with_context(|| format!("refused, {} is unchanged", config.display()))?;
     let written = || format!("write {}", config.display());
     let dir = config.parent().context("config.toml has no directory")?;

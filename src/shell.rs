@@ -100,8 +100,9 @@ const INSTALL_GIT: &str = "install Git for Windows (https://gitforwindows.org), 
 
 #[cfg(any(windows, test))]
 const FIX_SETTING: &str = "correct CLAUDE_CODE_GIT_BASH_PATH to Git for Windows's \
-    bin\\bash.exe, or unset it so loopherd finds Git Bash itself, in loopherd's own \
-    environment: Claude Code's settings.json \"env\" reaches only what Claude Code starts";
+    bin\\bash.exe, or unset it so loopherd finds Git Bash itself, where it is set: in \
+    loopherd's own environment, or in Claude Code's settings.json \"env\" when Claude Code \
+    started loopherd";
 
 /// Where Git Bash may be, in the order [`find_git_bash`] tries them.
 #[cfg(any(windows, test))]
@@ -133,9 +134,10 @@ impl BashSources {
     }
 }
 
-/// The first of `sources` that is a file by absolute path, never one in
-/// `System32`, whose `bash.exe` is WSL's launcher. A setting that names no
-/// such file is an error, not skipped, so a typo can't pass unnoticed.
+/// The first of `sources` that is a `bash.exe` or `sh.exe` file by absolute
+/// path, never one in `System32`, whose `bash.exe` is WSL's launcher. A
+/// setting that names no such file is an error, not skipped, so a typo can't
+/// pass unnoticed.
 #[cfg(any(windows, test))]
 pub(crate) fn find_git_bash(sources: &BashSources) -> Result<PathBuf, NoGitBash> {
     if let Some(bash) = &sources.explicit {
@@ -183,9 +185,18 @@ fn unusable(bash: &std::path::Path) -> Option<&'static str> {
         Some("is not a file")
     } else if in_system32(bash) {
         Some("is WSL's bash, not Git Bash")
+    } else if !is_bash_or_sh(bash) {
+        Some("is not bash.exe or sh.exe")
     } else {
         None
     }
+}
+
+#[cfg(any(windows, test))]
+fn is_bash_or_sh(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("bash.exe") || name.eq_ignore_ascii_case("sh.exe")
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -666,6 +677,42 @@ mod lookup_tests {
     }
 
     #[test]
+    fn a_setting_naming_a_file_other_than_bash_or_sh_fails() {
+        let root = tempfile::tempdir().unwrap();
+        file(&root.path().join("default").join("bash.exe"));
+        let git = root.path().join("Git");
+        for name in ["git-bash.exe", "cmd/git.exe"] {
+            let other = file(&git.join(name));
+
+            let found = find_git_bash(&BashSources {
+                explicit: Some(other.clone()),
+                ..sources(root.path())
+            });
+
+            assert_eq!(
+                found,
+                Err(NoGitBash {
+                    why: format!(
+                        "CLAUDE_CODE_GIT_BASH_PATH is {}, which is not bash.exe or sh.exe",
+                        other.display()
+                    ),
+                    remedy: FIX_SETTING,
+                })
+            );
+        }
+        for name in ["usr/bin/sh.exe", "bin/BASH.EXE", "usr/bin/Sh.Exe"] {
+            let shell = file(&git.join(name));
+
+            let found = find_git_bash(&BashSources {
+                explicit: Some(shell.clone()),
+                ..sources(root.path())
+            });
+
+            assert_eq!(found, Ok(shell));
+        }
+    }
+
+    #[test]
     fn an_unusable_setting_says_to_correct_or_unset_it_and_no_setting_says_to_install_git() {
         let root = tempfile::tempdir().unwrap();
         let typo = root.path().join("Gti").join("bin").join("bash.exe");
@@ -683,8 +730,8 @@ mod lookup_tests {
                 "CLAUDE_CODE_GIT_BASH_PATH is {}, which is not a file: herd commands run \
                  through Git for Windows's bash.exe; correct CLAUDE_CODE_GIT_BASH_PATH to \
                  Git for Windows's bin\\bash.exe, or unset it so loopherd finds Git Bash \
-                 itself, in loopherd's own environment: Claude Code's settings.json \"env\" \
-                 reaches only what Claude Code starts",
+                 itself, where it is set: in loopherd's own environment, or in Claude Code's \
+                 settings.json \"env\" when Claude Code started loopherd",
                 typo.display()
             )
         );
