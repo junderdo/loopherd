@@ -40,7 +40,9 @@ shepherd`.
    An optional `[queue] max_waiting = <n>`, unset by default, makes feed start
    no member while n or more of the herd's members wait on the lead (in
    review); `max` stays the ceiling. A held feed prints `held spawns:
-   waiting on lead: <n>, max_waiting: <n>` (D246).
+   waiting on lead: <n>, max_waiting: <n>`, with `unknown` for `<n>` when
+   herdr's agent list can't be read, and still reports malformed lines
+   (D246).
    An optional top-level `stalled_after = <minutes>`, default 30 and at
    least 1, is how long a member may sit idle on a paused stop before a
    watch says it `stalled` (D152).

@@ -332,8 +332,8 @@ fn status_of(
 }
 
 /// `herd`'s members waiting on its lead, read as `status` reads them, but not
-/// `leaving`, the members a dry run would retire. Also returns the herdr
-/// problem, if any, that left statuses unknown.
+/// `leaving`, the members a dry run would retire; `None` when herdr's agent
+/// list can't be read. Also returns the herdr problem, if any.
 pub fn lead_wait_of(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
@@ -342,7 +342,7 @@ pub fn lead_wait_of(
     herd: &str,
     leaving: &[String],
     max_waiting: usize,
-) -> Result<(LeadWait, Option<String>)> {
+) -> Result<(Option<LeadWait>, Option<String>)> {
     let subagents = Subagents { mailboxes, now };
     let read = read_with(
         herdr,
@@ -353,6 +353,9 @@ pub fn lead_wait_of(
         false,
         Some((&subagents, false)),
     )?;
+    if read.code != 0 {
+        return Ok((None, read.problem));
+    }
     let members: Vec<Member> = read
         .view
         .herds
@@ -366,7 +369,10 @@ pub fn lead_wait_of(
                 .collect()
         })
         .unwrap_or_default();
-    Ok((lead_wait(&members, Some(max_waiting), now), read.problem))
+    Ok((
+        Some(lead_wait(&members, Some(max_waiting), now)),
+        read.problem,
+    ))
 }
 
 /// Fills each herd's members waiting on its lead, and whether they saturate it.
