@@ -17,25 +17,45 @@ pub struct Join<'a> {
     pub url: &'a str,
     pub device: &'a str,
     pub config_dir: &'a Path,
-    /// What [`live_herds`] found in this machine's ledger.
-    pub live_herds: &'a [String],
+    /// This machine's ledger.
+    pub members: &'a BTreeMap<String, AgentRecord>,
     /// This machine hosts its herds on the authority, publishing them, rather than leaving them for another host.
     pub host: bool,
 }
 
 /// Pairs with the authority at `join.url`: shows a self-signed certificate's fingerprint, reads the code from `input`, then writes the token, any pin and the device name to `authority/client.json` and the URL to `config.toml`.
 pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
-    if !join.host && !join.live_herds.is_empty() {
+    let config = join.config_dir.join("config.toml");
+    let file = crate::config::read(&config)?;
+    let label = match join.host {
+        true => file.host.as_deref().unwrap_or(join.device),
+        false => join.device,
+    };
+    let relabelled: Vec<String> = (join.members.values())
+        .filter(|r| !r.retired)
+        .filter_map(|r| {
+            Some(format!(
+                "{} on {}",
+                r.name,
+                r.hosted_elsewhere(Some(label))?
+            ))
+        })
+        .collect();
+    if !relabelled.is_empty() {
+        bail!(
+            "joining as {label} would leave this machine's unretired members looking hosted elsewhere: {}; retire them, or join with the --device they carry",
+            relabelled.join(", ")
+        );
+    }
+    let live_herds = live_herds(join.members);
+    if !join.host && !live_herds.is_empty() {
         bail!(
             "this machine has live embedded herds: {}; retire their members before joining an authority (D211)",
-            join.live_herds.join(", ")
+            live_herds.join(", ")
         );
     }
     let url = authority_url(join.url)?;
-    let config = join.config_dir.join("config.toml");
-    if let Some(crate::config::AuthoritySetting::Serves(_)) =
-        crate::config::read(&config)?.authority
-    {
+    if let Some(crate::config::AuthoritySetting::Serves(_)) = file.authority {
         bail!(
             "this machine serves an authority ([authority] in {}), so it doesn't join one",
             config.display()
@@ -243,7 +263,7 @@ fn hostname() -> Option<String> {
 }
 
 /// The herds with an unretired member in this ledger, sorted; a member in no herd is named on its own.
-pub fn live_herds(ledger: &BTreeMap<String, AgentRecord>) -> Vec<String> {
+fn live_herds(ledger: &BTreeMap<String, AgentRecord>) -> Vec<String> {
     let live: BTreeSet<String> = ledger
         .values()
         .filter(|record| !record.retired)
