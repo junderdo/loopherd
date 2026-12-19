@@ -419,7 +419,9 @@ gone, which prompts it to re-arm). If
 herdr restarted in between, the revive (startup or yours) doesn't prompt
 the lead, since its handoff is waiting: its line reads
 `lead-loopherd-core handed off, so not prompted: loopherd restart
-lead-loopherd-core once its herd resumes` (D235). If its Claude is gone,
+lead-loopherd-core once its herd resumes` (D235). A fault on its watch
+lock comes first in that line, and revive exits 1: clear the lock before
+the restart, as `loopherd docs revive` lists (D285). If its Claude is gone,
 run `loopherd revive --name lead-loopherd-core` first; either way the
 plain restart works after the resume. Only a lead a revive did prompt
 (its handoff wasn't waiting then, or an older loopherd revived it) makes

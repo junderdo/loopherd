@@ -104,6 +104,7 @@ struct State {
     malformed: bool,
     next_id: u32,
     shell_pid_reads: u32,
+    close_after_reads: u32,
     tabs: Vec<FakeTab>,
     panes: Vec<FakePane>,
     agents: Vec<Agent>,
@@ -319,6 +320,9 @@ pub struct FakeHerdr {
     pub fail_shell_pid: bool,
     /// `shell_pid` fails for this one pane after answering it this many times.
     pub fail_shell_pid_of: Option<(String, u32)>,
+    /// This one pane closes once `shell_pid` has answered it this many times,
+    /// and reads of it then answer `pane_not_found`.
+    pub close_after_shell_pid_reads: Option<(String, u32)>,
     /// After `start_claude`, this many `agent` calls answer without the
     /// session, as herdr does before it has read it; a ready start's reply too.
     pub session_after_gets: u32,
@@ -394,6 +398,7 @@ impl FakeHerdr {
             fail_visible_text: false,
             fail_shell_pid: false,
             fail_shell_pid_of: None,
+            close_after_shell_pid_reads: None,
             session_after_gets: 0,
             agent_get_fails_after_start: false,
             new_tab_prompt_after: Some(0),
@@ -1033,6 +1038,20 @@ impl Herdr for FakeHerdr {
             bail!("herdr pane process-info failed");
         }
         state.read_runtime(pane_id)?;
+        let closes = match &self.close_after_shell_pid_reads {
+            Some((pane, reads)) if pane == pane_id => Some(*reads),
+            _ => None,
+        };
+        if closes.is_some_and(|reads| state.close_after_reads >= reads) {
+            state.panes.retain(|p| p.id != pane_id);
+            state.agents.retain(|a| a.pane_id != pane_id);
+            return Err(
+                anyhow::Error::new(PaneNotFound).context(format!("pane {pane_id} not found"))
+            );
+        }
+        if closes.is_some() {
+            state.close_after_reads += 1;
+        }
         let pane = state.panes.iter().find(|p| p.id == pane_id);
         Ok(pane
             .ok_or_else(|| anyhow!("pane {pane_id} not found"))?

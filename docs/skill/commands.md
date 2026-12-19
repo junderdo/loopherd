@@ -287,7 +287,9 @@ refuses.
   lead if its Claude is gone
   but doesn't prompt it, since its handoff is waiting: its line reads
   `lead-<herd> handed off, so not prompted: loopherd restart lead-<herd>
-  once its herd resumes`. If its Claude is gone, `loopherd revive --name
+  once its herd resumes`. A fault on its watch lock leads that line and
+  revive exits 1: clear the lock before the restart (`loopherd docs
+  revive`). If its Claude is gone, `loopherd revive --name
   lead-<herd>` first; then, after `loopherd resume`, the plain restart
   works (D235). A lead a revive did prompt (its handoff wasn't waiting
   then, or an older loopherd revived it) works on its old context; if
@@ -329,7 +331,9 @@ refuses.
   watch isn't running to re-arm it, unless its handoff is waiting (`loopherd
   docs revive`): then its line reads `<lead> handed off, so not prompted:
   loopherd restart <lead> once its herd resumes`, and that restart is the
-  next step. It never prompts workers; one whose handoff is waiting gets
+  next step. A fault on the lead's watch lock (a stale watch it can't end,
+  or a holder that isn't a watch) comes first in that line and exits 1:
+  clear the lock, then restart. It never prompts workers; one whose handoff is waiting gets
   the same line without `once its herd resumes`. It never moves a handoff. It skips a
   lead whose pane shows a subagent's view and exits 1 (`--dry-run` says
   so too): switch that pane back to the main conversation, then run
