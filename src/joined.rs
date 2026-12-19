@@ -1120,8 +1120,8 @@ pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format)
         Ok(()) => herds_status(authority, options, format, authority.away())?,
         Err(e) => {
             let failed = format!("{e:#}\n");
-            match authority.read_saved()? {
-                Some(since) => {
+            match authority.read_saved() {
+                Ok(Some(since)) => {
                     let away = authority.away().stale(since);
                     let out = herds_status(authority, options, format, away)?;
                     Output {
@@ -1130,9 +1130,14 @@ pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format)
                         ..out
                     }
                 }
-                None => Output {
+                Ok(None) => Output {
                     stdout: String::new(),
                     stderr: failed,
+                    code: 1,
+                },
+                Err(unsaved) => Output {
+                    stdout: String::new(),
+                    stderr: format!("{failed}read the herds last synced: {unsaved:#}\n"),
                     code: 1,
                 },
             }
@@ -2153,6 +2158,42 @@ mod status_tests {
         assert_eq!(
             json["herds"][0]["stale_since"].as_str(),
             header.strip_prefix("alpha  stale since ")
+        );
+    }
+
+    #[test]
+    fn status_offline_with_the_herds_last_synced_unreadable_still_says_why_and_exits_1() {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let member =
+            json!({"kind": "ledger.member_set", "member": "lh-1", "record": record("lh-1")});
+        log.append("alpha", "authority:sync-1", member).unwrap();
+        let state = TempDir::new().unwrap();
+        JoinedAuthority::new(log, state.path(), &[1; 32])
+            .sync()
+            .unwrap();
+        let cursors = Place::new(state.path(), &[1; 32]).cursors;
+        fs::remove_dir_all(&cursors).unwrap();
+        fs::write(&cursors, "not a directory").unwrap();
+        let mut offline = JoinedAuthority::new(Arc::new(ReadsRefused), state.path(), &[1; 32]);
+
+        let out = status(
+            &mut offline,
+            Options::default(),
+            Format::Text { color: false },
+        )
+        .unwrap();
+
+        assert_eq!(out.code, 1);
+        let lines: Vec<&str> = out.stderr.lines().collect();
+        assert!(
+            lines[0].starts_with("list the authority's herds: "),
+            "{}",
+            out.stderr
+        );
+        assert!(
+            lines[1].starts_with("read the herds last synced: "),
+            "{}",
+            out.stderr
         );
     }
 
