@@ -15,6 +15,8 @@ says, and relay any failure to the human with the fix it names. `scripts/install
 last, so a failure there is the same report. A `release` warning means a newer
 loopherd is out: recommend the human run `loopherd update`, then `herdr plugin
 update loopherd`, and restart any open `loopherd view`; don't run them yourself.
+When `claude --version` is newer than D173's "Last passed on", run its
+upgrade check ([D173](../decisions/D173.md), end of Why).
 
 A small change the human asks for directly, with no card, goes to a subagent
 (D300): cut a worktree at `../worktrees/<branch-slug>` from the main checkout
