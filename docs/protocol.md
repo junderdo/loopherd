@@ -283,7 +283,9 @@ request's `seq`.
 
 Every request body is `{"kind": "request", "verb": …}` plus its fields and
 the `actor` `serve` stamps on it (above), and names its herd by the log it
-is written to. No body or answer carries a
+is written to. It may also carry `host`, a host label (D328): the request
+is then the machine with that label's to run, not the herd's host's
+(below). No body or answer carries a
 token, a credential or a file of the desktop's.
 
 `request.done` has `request`, the request's `seq`; `verb`, as the request
@@ -330,6 +332,31 @@ line per line. Its write ID is `authority:done-<seq>`, or
   `forbidden`, is logged and dropped, so it can't hold up the requests
   behind it. The host can't read the authority's people, so each request
   runs as the host's own person, as an owner.
+- **Addressed requests.** The herd's host runs only the requests
+  addressed to no host or to its own label (its `config.toml`'s `host`,
+  else its hostname). A machine joined to the authority runs, in its
+  `loopherd host`, only those addressed to its own label, in every herd,
+  once each, in `seq` order, keeping its place as a host on a remote
+  authority does (above). The addressed machine answers
+  under its own write ID, `authority:done-<seq>` from `serve` and
+  `<device>-done-<seq>` from a joined machine, and the answer's `actor` has
+  that machine's label as `device`: the authority stamps a device's, and
+  `serve` writes its own. A request naming a member whose record has another
+  `host` is refused `<member> runs on <host>, not <label>`.
+- **Addressed, refused at once.** An authority takes a `request` with a
+  `host` only while that host is connected: the label is the serving
+  machine's own, or a socket of the device so named follows the herd's
+  log as its host (`{"type": "follow", …, "host": true}`, [The log
+  socket](#the-log-socket)). Otherwise it refuses the write with
+  `host_not_connected`, carrying `host`, and the request never reaches the
+  log. A client exits with code 2, printing `refused: host <label> is not
+  connected`.
+- **Counted answers.** A reader, the client waiting on its request or a
+  `watch`, counts a `request.done` for an addressed request only when its
+  `actor.device` is the request's `host`, and for any other only from the
+  herd's publisher (above). A `watch` reads the answered request to tell
+  which; an answer whose request it can't read, compacted or never written,
+  wakes nothing.
 - **A client** writes the request, retrying a write that may not have
   landed under the same ID, then follows the log after the request's `seq`
   until its `request.done` comes, and exits with its `code`. With no
@@ -441,6 +468,9 @@ A client that reads sends one of these, once per socket:
 - To `snapshot`, the server sends
   `{"type": "snapshot", "cursor": 42, "state": …}`, then follows from that
   cursor.
+- A `follow` may add `"host": true`: the device follows the herd as a
+  host of its members, and while the socket stays open, requests addressed
+  to the device's name are taken ([Requests](#requests)).
 - To `follow`, the server sends every event after `cursor`, then
   `{"type": "caught_up", "cursor": <last seq sent>}`, then keeps following.
   `caught_up` is what lets a client read a finite backlog and stop.
@@ -572,6 +602,7 @@ The cloud authority refuses an event body over 1 MiB of JSON with
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
 | `forbidden` | | frame, socket stays open | A `request` whose verb the device's person's role doesn't allow |
+| `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd; carries `host` |
 | `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write would go over a cap; not retried |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |
