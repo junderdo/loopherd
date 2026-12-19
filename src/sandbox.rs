@@ -2361,12 +2361,15 @@ const PROTECTED_IN_CLAUDE: [(&str, bool); 12] = [
 /// What in the state dir is the human's or the shepherd's, denied by name
 /// to the file tools, which the sandbox doesn't cover. `true` marks a
 /// directory. Every mailbox and watch file is in `reports/`, which the
-/// lead's report and watch write from outside its sandbox.
-const KEPT_FROM_FILE_TOOLS: [(&str, bool); 6] = [
+/// lead's report and watch write from outside its sandbox. The globs are
+/// named shepherds' records.
+const KEPT_FROM_FILE_TOOLS: [(&str, bool); 8] = [
     ("reports", true),
     ("paused", true),
     ("shepherd.json", false),
     ("shepherd.json.lock", false),
+    ("shepherd-*.json", false),
+    ("shepherd-*.json.lock", false),
     ("ledger.json", false),
     ("ledger.lock", false),
 ];
@@ -2377,19 +2380,19 @@ const KEPT_FROM_FILE_TOOLS: [(&str, bool); 6] = [
 pub fn create_state(paths: &Paths, name: &str) -> Result<()> {
     let state = paths.state.as_path();
     let requests = crate::broker::requests_dir(paths, name);
-    // Every herd's lead and the shepherd, so one started later sits in a folder a literal deny names.
-    let leads: Vec<String> = paths
-        .definitions
-        .names()?
-        .into_iter()
+    // Every herd's lead and every shepherd a herd names, so one started later
+    // sits in a folder a literal deny names.
+    let leads: Vec<String> = (paths.definitions.names()?.into_iter())
         .filter_map(|herd| crate::lead::lead_name(&herd).ok())
         .collect();
+    let (herds, _) = herd::shepherds(paths)?;
+    let shepherds = herds.into_iter().map(|h| h.shepherd);
+    let mut agents: Vec<String> = leads.iter().cloned().chain(shepherds).collect();
+    agents.extend([name.to_string(), crate::context::SHEPHERD.to_string()]);
+    agents.sort();
+    agents.dedup();
     let broker = state.join("broker");
-    let handoffs = leads
-        .iter()
-        .map(String::as_str)
-        .chain([name, crate::context::SHEPHERD])
-        .map(|agent| handoff::dir(state, agent));
+    let handoffs = agents.iter().map(|agent| handoff::dir(state, agent));
     for dir in [state.to_path_buf(), paths.locks_dir()]
         .into_iter()
         .chain(handoffs)
@@ -2488,8 +2491,11 @@ fn settings_on(
         deny.push(file_rule(&state.join("broker/*")));
         deny.push(file_rule(&state.join("handoffs/*")));
     } else {
-        // The shepherd's resume still reads this, which may not exist to be listed below.
+        // Each shepherd's resume still reads these, which may not exist to be listed below.
         deny.push(file_rule(&handoff::flat(state, crate::context::SHEPHERD)));
+        deny.push(file_rule(&handoff::flat(state, "shepherd-*")));
+        // A shepherd a herd names after this lead starts has no dir to list below.
+        deny.push(edit_rule(&handoff::dir(state, "shepherd-*")));
     }
     // On Linux the globs cover the file tools, and a named path that later goes
     // missing would get the sandbox's empty placeholder, which may read as a handoff.

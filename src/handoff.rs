@@ -228,6 +228,23 @@ pub fn write(state: &Path, name: &str, text: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// [`write`] for shepherd `name`, stamping its name in the first line; a
+/// stamp already heading `text`, as in a handoff rewritten from its last
+/// one, is replaced.
+pub fn write_shepherds(state: &Path, name: &str, text: &str) -> Result<PathBuf> {
+    let body = match text.split_once('\n') {
+        Some((first, rest)) if first.starts_with(SHEPHERD_STAMP) => rest.trim_start_matches('\n'),
+        None if text.starts_with(SHEPHERD_STAMP) => "",
+        _ => text,
+    };
+    if body.trim().is_empty() {
+        anyhow::bail!("the handoff is empty; nothing was written");
+    }
+    write(state, name, &format!("{SHEPHERD_STAMP}{name}\n\n{body}"))
+}
+
+const SHEPHERD_STAMP: &str = "loopherd shepherd: ";
+
 /// Refuses a link or other non-plain file at `path`, which a missing file passes.
 fn refuse_link_at(path: &Path) -> Result<()> {
     match plain_file_to_read(path) {
@@ -269,6 +286,50 @@ mod tests {
             .unwrap()
             .set_modified(humantime::parse_rfc3339(at).unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn a_shepherds_handoff_goes_in_its_own_dir_under_a_line_naming_it() {
+        let state = tempfile::tempdir().unwrap();
+
+        let written = write_shepherds(state.path(), "shepherd-caelum", "## State\n").unwrap();
+
+        assert_eq!(
+            written,
+            state.path().join("handoffs/shepherd-caelum/handoff.md")
+        );
+        assert_eq!(
+            fs::read_to_string(&written).unwrap(),
+            "loopherd shepherd: shepherd-caelum\n\n## State\n"
+        );
+    }
+
+    #[test]
+    fn a_shepherds_handoff_rewritten_from_its_last_keeps_one_stamp_of_its_own_name() {
+        let state = tempfile::tempdir().unwrap();
+        let last = "loopherd shepherd: shepherd-old\n\n## State\n";
+
+        let written = write_shepherds(state.path(), "shepherd-caelum", last).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&written).unwrap(),
+            "loopherd shepherd: shepherd-caelum\n\n## State\n"
+        );
+    }
+
+    #[test]
+    fn a_shepherds_handoff_of_only_a_stamp_is_empty_and_not_written() {
+        let state = tempfile::tempdir().unwrap();
+
+        for text in [
+            "loopherd shepherd: shepherd\n\n",
+            "loopherd shepherd: shepherd",
+            " \n",
+        ] {
+            let err = write_shepherds(state.path(), "shepherd", text).unwrap_err();
+            assert!(format!("{err}").contains("empty"), "{text:?}");
+        }
+        assert!(!path(state.path(), "shepherd").exists());
     }
 
     #[cfg(unix)]

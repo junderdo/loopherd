@@ -196,12 +196,15 @@ pub struct Wake {
     pending: Vec<Pending>,
     fired: Option<Fired>,
     no_starts: Option<NoStarts>,
-    handoff: Option<ShepherdHandoff>,
+    /// The handoff line's, with the shepherd the watch reads as.
+    handoff: Option<(String, ShepherdHandoff)>,
     /// Held until marked read, so an overlapping watch can't print it too.
     _only: Lock,
 }
 
 impl Wake {
+    /// `shepherd` is any shepherd's record: a handoff line is recorded in the
+    /// one beside it of the shepherd the watch read as.
     pub fn mark_read(
         self,
         shepherd: &dyn ShepherdRecord,
@@ -211,7 +214,8 @@ impl Wake {
         if let Some(fired) = self.fired {
             fired.save(&mut |w| warn(w.to_string()));
         }
-        self.handoff.map_or(Ok(()), |h| h.mark(shepherd, warn))?;
+        self.handoff
+            .map_or(Ok(()), |(name, h)| h.mark(&*shepherd.of(&name), warn))?;
         self.no_starts.map_or(Ok(()), NoStarts::save)
     }
 }
@@ -676,7 +680,7 @@ pub fn watch(
         let handoff = exiting
             .then(|| shepherd_handoff(ledger, req, &reader))
             .flatten();
-        lines.extend(handoff.iter().map(|h| h.line.clone()));
+        lines.extend(handoff.iter().map(|(_, h)| h.line.clone()));
         if !lines.is_empty() {
             if !waiting.is_empty() {
                 let entries = ledger.entries()?;
@@ -2528,10 +2532,10 @@ fn shepherd_handoff(
     ledger: &dyn Ledger,
     req: &Request,
     reader: &Reader,
-) -> Option<ShepherdHandoff> {
-    if !matches!(reader, Reader::Shepherd(_)) {
+) -> Option<(String, ShepherdHandoff)> {
+    let Reader::Shepherd(scope) = reader else {
         return None;
-    }
+    };
     let entries = ledger.entries().ok()?;
     if req.own_pane.is_some_and(|pane| {
         member_of_own_pane(&entries, pane, req.own_lineage, req.own_socket).is_some()
@@ -2541,7 +2545,7 @@ fn shepherd_handoff(
     let handoff = (req.shepherd_handoff?)()?;
     let a_members =
         |e: &AgentRecord| !e.retired && e.session_id.as_deref() == Some(handoff.session.as_str());
-    (!entries.values().any(a_members)).then_some(handoff)
+    (!entries.values().any(a_members)).then(|| (scope.name.clone(), handoff))
 }
 
 fn shown(socket: Option<&Path>) -> String {
@@ -11278,6 +11282,57 @@ mod tests {
             ["lead-cards question 2026-11-01 09:00 UTC cards?"]
         );
         assert_eq!(prs.lines, ["lead-prs question 2026-11-01 09:00 UTC prs?"]);
+    }
+
+    #[test]
+    fn a_named_shepherds_watch_records_its_handoff_line_in_that_shepherds_own_record() {
+        let world = TwoShepherds::new();
+        let state = tempfile::tempdir().unwrap();
+        let place = crate::shepherd_resume::Place {
+            pane: "w2:p1".into(),
+            socket: "/run/herdr.sock".into(),
+            process: crate::ledger::Process {
+                pid: 40,
+                start: 400,
+            },
+        };
+        let marker = state.path().join("told/s-prs");
+        let check = || {
+            Some(ShepherdHandoff::resuming(
+                TOLD,
+                "s-prs",
+                marker.clone(),
+                place.clone(),
+            ))
+        };
+        let resolved = || Ok("shepherd-prs".to_string());
+        let req = Request {
+            herds: &[],
+            herd_files: Some(&world.paths),
+            shepherd: Some(&resolved),
+            shepherd_handoff: Some(&check),
+            ..ONCE
+        };
+        let dir = world.reports();
+        let woke = watch(
+            &world.herdr,
+            &world.ledger,
+            &FileMailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
+            &req,
+            &mut steps(|_| {}),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(woke.lines, [TOLD]);
+
+        let records = crate::shepherd_resume::FileShepherd::new(state.path());
+        woke.mark_read(&records, &mut |w| panic!("{w}")).unwrap();
+
+        let named = records.of("shepherd-prs");
+        assert_eq!(named.place().map(|(p, _)| p), Some(place));
+        assert!(!state.path().join("shepherd.json").exists());
     }
 
     #[test]
