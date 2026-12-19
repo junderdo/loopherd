@@ -4569,17 +4569,25 @@ mod tests {
     #[test]
     fn on_native_windows_doctor_fails_without_git_bash_giving_the_lookups_remedy_once() {
         let mut m = machine(&ALL);
-        m.install.git_bash = Some(Err(crate::shell::NoGitBash {
-            why: r"CLAUDE_CODE_GIT_BASH_PATH is C:\Gti\bin\bash.exe, which is not a file".into(),
-            remedy: "correct CLAUDE_CODE_GIT_BASH_PATH, or unset it",
-        }));
+        let typo = m.dir.path().join("Gti").join("bin").join("bash.exe");
+        let missing = crate::shell::find_git_bash(&crate::shell::BashSources {
+            explicit: Some(typo.clone()),
+            installs: vec![],
+            path: None,
+            default: m.dir.path().join("Git").join("bin").join("bash.exe"),
+        })
+        .unwrap_err();
+        let remedy = missing.remedy;
+        assert!(remedy.contains("in loopherd's own environment"), "{remedy}");
+        m.install.git_bash = Some(Err(missing));
 
         assert_eq!(
             problems(&m, &herdr()),
-            [
-                "failure git bash: CLAUDE_CODE_GIT_BASH_PATH is C:\\Gti\\bin\\bash.exe, which is \
-              not a file; fix: correct CLAUDE_CODE_GIT_BASH_PATH, or unset it"
-            ]
+            [format!(
+                "failure git bash: CLAUDE_CODE_GIT_BASH_PATH is {}, which is not a file; \
+                 fix: {remedy}",
+                typo.display()
+            )]
         );
 
         m.install.git_bash = Some(Ok(PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")));
