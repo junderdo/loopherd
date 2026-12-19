@@ -506,7 +506,7 @@ pub fn watch(
             if !events.is_empty() {
                 lines.extend(events.iter().map(|e| e.line.clone()));
                 waiting.extend(events.iter_mut().filter_map(|e| e.waiting.take()));
-                fired = Some(checks.fired.with(&events));
+                fired = Some(checks.fired.with(&events, warn));
             }
         }
         for mailbox in &wakes {
@@ -569,7 +569,7 @@ pub fn watch(
                 waiting.extend(events.iter_mut().filter_map(|e| e.waiting.take()));
             }
             if !events.is_empty() {
-                fired = Some(unled.fired.with(&events));
+                fired = Some(unled.fired.with(&events, warn));
             }
         }
         if let (Some(notify_own), Some(own), Reader::Lead { herd, .. }) =
@@ -1923,8 +1923,9 @@ struct Fired {
     /// Why the mark's last read was refused. A planted link or FIFO warns,
     /// keeping the keys last read, and never ends a watch.
     unread: Option<String>,
-    /// Why the mark's last write was refused, kept until a write succeeds.
-    unwritten: Option<String>,
+    /// Why the mark's last write was refused, kept until a write succeeds,
+    /// or for a link or FIFO, until a read finds a plain file there.
+    unwritten: Option<Unwritten>,
     /// What [`Fired::warn`] last said.
     warned: Option<String>,
 }
@@ -1967,6 +1968,9 @@ impl Fired {
             }
         };
         self.unread = None;
+        if self.unwritten.as_ref().is_some_and(|w| w.not_plain) {
+            self.unwritten = None;
+        }
         match keys_under(&text, &self.header) {
             Some(keys) => self.keys = keys,
             None => {
@@ -1978,12 +1982,16 @@ impl Fired {
     }
 
     fn wrote(&mut self, written: Result<()>) {
-        self.unwritten = written.err().map(|e| refused(&e));
+        self.unwritten = written.err().map(|e| Unwritten {
+            warning: refused(&e),
+            not_plain: crate::report::refused_as_not_plain(&e),
+        });
     }
 
     /// Warns once a streak that the mark was refused.
     fn warn(&mut self, warn: &mut dyn FnMut(&str)) {
-        let problem = self.unread.clone().or_else(|| self.unwritten.clone());
+        let unwritten = self.unwritten.as_ref().map(|w| w.warning.clone());
+        let problem = self.unread.clone().or(unwritten);
         warn_once(&mut self.warned, problem, warn);
     }
 
@@ -2041,8 +2049,10 @@ impl Fired {
         Ok(keys.is_some_and(|keys| keys.contains(key)))
     }
 
-    /// The keys to append once `events` print.
-    fn with(&self, events: &[Event]) -> Fired {
+    /// The keys to append once `events` print. Warns first, so the save
+    /// doesn't repeat this poll's warning.
+    fn with(&mut self, events: &[Event], warn: &mut dyn FnMut(&str)) -> Fired {
+        self.warn(warn);
         Fired {
             mailboxes: self.mailboxes.clone(),
             member: self.member.clone(),
@@ -2140,6 +2150,11 @@ impl Fired {
     fn append(&self, text: &str) -> Result<()> {
         self.mailboxes.marks().append(&self.member, FIRED, text)
     }
+}
+
+struct Unwritten {
+    warning: String,
+    not_plain: bool,
 }
 
 /// The line `resume` appends to `watch-<lead>.fired`. Every key has a space
@@ -6960,13 +6975,15 @@ mod tests {
     #[test]
     fn fired_keys_saved_by_overlapping_watches_are_all_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let first = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
-        let second = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
+        let mut first = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
+        let mut second = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
         first
-            .with(&[Event::new("lh-1 merged".into())])
+            .with(&[Event::new("lh-1 merged".into())], &mut |w| panic!("{w}"))
             .save(&mut |w| panic!("{w}"));
         second
-            .with(&[Event::new("lh-2 claimable".into())])
+            .with(&[Event::new("lh-2 claimable".into())], &mut |w| {
+                panic!("{w}")
+            })
             .save(&mut |w| panic!("{w}"));
         let keys = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0").keys;
         assert_eq!(
@@ -7003,6 +7020,69 @@ mod tests {
             warnings[0].contains("watch-lead-cards.fired"),
             "{warnings:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_again_after_a_plain_mark_with_its_header_replaced_it_warns_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("watch-lead-cards.fired");
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, "lead t0\n").unwrap();
+        let plant = || std::os::unix::fs::symlink(&target, &mark).unwrap();
+        plant();
+        let mut fired = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
+        let mut warnings = vec![];
+        fired.add(vec!["lh-1 merged".into()]);
+        fired.warn(&mut |w| warnings.push(w.to_string()));
+
+        fs::remove_file(&mark).unwrap();
+        fs::write(&mark, "lead t0\n").unwrap();
+        fired.reload();
+        fired.warn(&mut |w| warnings.push(w.to_string()));
+        fs::remove_file(&mark).unwrap();
+        plant();
+        fired.reload();
+        fired.warn(&mut |w| warnings.push(w.to_string()));
+
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings[0], warnings[1]);
+        assert!(
+            warnings[1].contains("watch-lead-cards.fired"),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_again_after_one_only_a_write_saw_warns_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("watch-lead-cards.fired");
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, "lead t0\n").unwrap();
+        let plant = || std::os::unix::fs::symlink(&target, &mark).unwrap();
+        let plain = || {
+            let _ = fs::remove_file(&mark);
+            fs::write(&mark, "lead t0\n").unwrap();
+        };
+        plain();
+        let mut fired = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t0");
+        let mut warnings = vec![];
+        fs::remove_file(&mark).unwrap();
+        plant();
+        fired.add(vec!["lh-1 merged".into()]);
+        fired.warn(&mut |w| warnings.push(w.to_string()));
+
+        plain();
+        fired.reload();
+        fired.warn(&mut |w| warnings.push(w.to_string()));
+        fs::remove_file(&mark).unwrap();
+        plant();
+        fired.reload();
+        fired.warn(&mut |w| warnings.push(w.to_string()));
+
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings[0], warnings[1]);
     }
 
     #[cfg(unix)]
@@ -9272,7 +9352,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(lines, ["cards out of work"]);
-            assert_eq!(warnings.len(), 2, "a read and a save: {warnings:?}");
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert!(
                 warnings.iter().all(|w| w.contains("watch.fired")),
                 "{warnings:?}"

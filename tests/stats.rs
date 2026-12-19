@@ -870,17 +870,11 @@ fn an_unreadable_mailbox_warns_and_its_row_keeps_the_ledger_columns() {
 
     let out = run(state.path(), &[]);
 
-    // Windows refuses to open a directory as a file before loopherd can look at it.
-    let why = if cfg!(windows) {
-        "Access is denied. (os error 5)"
-    } else {
-        "isn't a plain file"
-    };
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         stderr,
         format!(
-            "loopherd stats: warning: could not read {}: {why}\n",
+            "loopherd stats: warning: could not read {}: isn't a plain file\n",
             unreadable.display()
         )
     );
