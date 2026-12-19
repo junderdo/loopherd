@@ -783,7 +783,10 @@ impl App {
                 height: body.height.saturating_sub(height),
                 ..body
             };
-            self.draw_quiet(out, below, line, body.height >= QUIET_SHEEP_MIN_HEIGHT);
+            // The sheep, a blank and the line, else the line alone.
+            let fits = below.height >= SHEEP.len() as u16 + 2;
+            let sheep = fits && body.height >= QUIET_SHEEP_MIN_HEIGHT;
+            self.draw_quiet(out, below, line, sheep);
         }
     }
 
@@ -3237,6 +3240,32 @@ max = 3
             "{shown:#?}"
         );
         assert!(!shown.iter().any(|l| l.contains("▄█▄")), "{shown:#?}");
+    }
+
+    #[test]
+    fn under_the_leads_detail_the_paused_line_shows_and_the_sheep_only_whole() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+        let now = Instant::now();
+        let app = app_in(root.path(), &herdr, &ledger, now);
+        for (width, height) in [(80, 24), (120, 15), (120, 19), (120, 20)] {
+            let shown = text(&render_at(&app, now, width, height));
+            assert!(
+                shown.iter().any(|l| l.contains("the herd is paused")),
+                "{width}x{height}: {shown:#?}"
+            );
+        }
+        for width in [72, 80, 120] {
+            for height in 13..=36 {
+                let shown = text(&render_at(&app, now, width, height));
+                let rows = SHEEP
+                    .iter()
+                    .filter(|r| shown.iter().any(|l| l.contains(r.trim())));
+                assert!(
+                    [0, SHEEP.len()].contains(&rows.count()),
+                    "{width}x{height}: {shown:#?}"
+                );
+            }
+        }
     }
 
     #[test]
