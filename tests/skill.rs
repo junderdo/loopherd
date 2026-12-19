@@ -1563,7 +1563,9 @@ fn the_shepherd_offers_a_lead_on_four_triggers_and_never_drops_one_to_save_cost(
         "A herd is **unled** when its shepherd does the lead's job",
         "tell the human the herd runs unled",
         "Never skip, decline or retire a lead on your own to save cost",
-        "offer `loopherd lead <herd>` (or, when its herd file has no `[lead]` table, `loopherd init` to add one)",
+        "offer `loopherd lead <herd>` when:",
+        "With no `[lead]` table, the human adds one by hand or with `loopherd init` on a terminal",
+        "Never run init for one: off a terminal it adds none",
         "1. two or more workers are open and a PR waits for review;",
         "2. the human says they're stepping away;",
         "3. the human wants what a lead's switch covers (`merge`, `install`, `new_cards` …);",
@@ -1576,6 +1578,11 @@ fn the_shepherd_offers_a_lead_on_four_triggers_and_never_drops_one_to_save_cost(
     }
     let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!flat.contains("when they want one"), "{flat}");
+    assert!(!flat.contains("`loopherd init` to add one"), "{flat}");
+    assert!(
+        !offer.contains("never run it."),
+        "unscoped, it forbids setup's init: {offer}"
+    );
 }
 
 const SHEPHERD_MODEL_TIERS: [&str; 7] = [
