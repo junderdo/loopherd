@@ -208,7 +208,7 @@ origin_of() {
 }
 
 # The checkout update follows: this tree's main checkout, which a linked worktree or
-# member clone would otherwise hide once it's removed (D253, D346).
+# member clone would otherwise hide once it's removed (D253, D348).
 resolve_checkout() {
   local gitdir common main marked
   checkout=$tree
