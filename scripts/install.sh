@@ -191,13 +191,18 @@ main() {
   run_extras splash || exit
 
   mkdir -p "$bin_dir"
-  tmp=$(mktemp "$bin_dir/.loopherd.XXXXXX")
-  trap 'rm -rf "$work" "$tmp"' EXIT
-  cp "$work/loopherd" "$tmp"
-  chmod 755 "$tmp"
-  # A rename, so a running loopherd or a hook mid-call never sees a half-copied file.
-  mv -f "$tmp" "$bin_dir/loopherd"
-  say "installed $bin_dir/loopherd"
+  # An unchanged binary keeps its file, whose dev/ino brokers and doctor follow to spot a new one.
+  if [ -x "$bin_dir/loopherd" ] && command -v cmp >/dev/null && cmp -s "$work/loopherd" "$bin_dir/loopherd"; then
+    say "$bin_dir/loopherd is unchanged"
+  else
+    tmp=$(mktemp "$bin_dir/.loopherd.XXXXXX")
+    trap 'rm -rf "$work" "$tmp"' EXIT
+    cp "$work/loopherd" "$tmp"
+    chmod 755 "$tmp"
+    # A rename, so a running loopherd or a hook mid-call never sees a half-copied file.
+    mv -f "$tmp" "$bin_dir/loopherd"
+    say "installed $bin_dir/loopherd"
+  fi
   tag=$(installed_tag "$version")
 
   # </dev/null: under `curl | sh` stdin is this script. Setup reads /dev/tty.
