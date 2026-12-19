@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::authority::HerdPrompt;
 use crate::context::Limit;
-use crate::herd::{self, MergeGuard, Paths};
+use crate::herd::{self, MergeGuard, Paths, gh_account};
 use crate::worktree::{checkout_root, same_dir};
 
 mod agents;
@@ -455,6 +455,9 @@ struct Herd {
     /// Whether unlabeled issues feed it (D280); `None` for a herd init wrote
     /// before herd labels, which it renders as it was.
     default: Option<bool>,
+    /// Whether its prompts name the gh account itself, as init wrote them
+    /// before `{gh_account}` (D350), which it renders as it was.
+    literal_account: bool,
 }
 
 /// Writes the herd file, its lead and grill prompts and creates missing labels,
@@ -1055,6 +1058,7 @@ fn settle(
         wayfinding,
         grill_batch,
         default,
+        literal_account: recorded.as_ref().is_some_and(|r| r.literal_account),
     })
 }
 
@@ -1511,7 +1515,8 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     let credentials = herd.merge_guard == Some(MergeGuard::Credentials);
     let token = gh_token(account, herd.merge_guard);
     let gh = format!("{token} gh");
-    let member_token = template_text(&token);
+    let check_token = template_text(&token);
+    let (prompt_account, prompt_token) = prompt_account(herd, account);
     let switches = match herd.merge_guard {
         Some(MergeGuard::Credentials) => format!(
             "{}\nmerge_guard = \"credentials\"\n\n[worker]\n\
@@ -1530,9 +1535,10 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         ("DECLINED", declined.as_str()),
         ("MERGE_METHOD", herd.merge_method.flag()),
         ("OWNER_REPO", slug),
-        ("ACCOUNT", account),
+        ("ACCOUNT", prompt_account),
         ("GH", &gh),
-        ("GH_TOKEN", &member_token),
+        ("CHECK_TOKEN", &check_token),
+        ("GH_TOKEN", &prompt_token),
         ("CHECKOUT_OF", checkout_of),
         ("HERD", name),
         ("REPO", &repo_path),
@@ -1556,7 +1562,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         ("HANDED_IN", github_text("PR link", "branch")),
         ("WORK", github_text("PR", "branch")),
     ];
-    let rule: Vec<_> = herd_rule(name, herd.default, tracker.kind, account)
+    let rule: Vec<_> = herd_rule(name, herd.default, tracker.kind, &claimed(herd, account))
         .into_iter()
         .map(|(key, text)| (key, fill(&text, &values)))
         .collect();
@@ -2027,6 +2033,27 @@ fn gh_token(account: &str, merge_guard: Option<MergeGuard>) -> String {
     }
 }
 
+/// The account a prompt names and its [`gh_token`]: `{gh_account}`, which the
+/// host that runs it fills in, unless the herd's prompts name `account` itself.
+fn prompt_account<'a>(herd: &Herd, account: &'a str) -> (&'a str, String) {
+    if herd.literal_account {
+        return (account, template_text(&gh_token(account, herd.merge_guard)));
+    }
+    let token = template_text(&gh_token("@ACCOUNT@", herd.merge_guard));
+    (
+        gh_account::PLACEHOLDER,
+        token.replace("@ACCOUNT@", gh_account::PLACEHOLDER),
+    )
+}
+
+/// The jq value the claim check compares each lowercased assignee with.
+fn claimed(herd: &Herd, account: &str) -> String {
+    match herd.literal_account {
+        true => format!("\"{}\"", account.to_ascii_lowercase()),
+        false => format!("(\"{}\" | ascii_downcase)", gh_account::PLACEHOLDER),
+    }
+}
+
 /// `text` for a template (checks, worker and lead prompts), which takes `{{` and
 /// `}}` for braces.
 fn template_text(text: &str) -> String {
@@ -2042,9 +2069,10 @@ fn push_account(herd: &Herd) -> Option<(&str, String)> {
     ))
 }
 
-/// [`push_account`] for a template.
+/// [`push_account`] for a prompt.
 fn template_account(herd: &Herd) -> Option<(&str, String)> {
-    push_account(herd).map(|(account, token)| (account, template_text(&token)))
+    let github = herd.github.as_ref()?;
+    Some(prompt_account(herd, &github.account))
 }
 
 /// How whoever relays a local batch grill's answer pushes it to `branch`: as the
@@ -2460,9 +2488,9 @@ fn herd_rule(
     name: &str,
     default: Option<bool>,
     kind: tracker::Kind,
-    account: &str,
+    claimed: &str,
 ) -> Vec<(&'static str, String)> {
-    let mut rule = herd_rule_parts(name, default, kind, account);
+    let mut rule = herd_rule_parts(name, default, kind, claimed);
     for key in [
         "DEFAULT",
         "HERD_NOTE",
@@ -2487,7 +2515,7 @@ fn herd_rule_parts(
     name: &str,
     default: Option<bool>,
     kind: tracker::Kind,
-    account: &str,
+    claimed: &str,
 ) -> Vec<(&'static str, String)> {
     let Some(default) = default else {
         return vec![];
@@ -2553,12 +2581,11 @@ fn herd_rule_parts(
     ]);
     let check = format!(
         "first check it's yours:
-`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | [.comments[].body | select(startswith(\"claimed by \"))][-1] as $claim | .state == \"OPEN\" and (.assignees == [] or ($claim == \"claimed by {{name}}\" and all(.assignees[].login | ascii_downcase; . == \"{account}\"))) and ({mine})'`
+`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | [.comments[].body | select(startswith(\"claimed by \"))][-1] as $claim | .state == \"OPEN\" and (.assignees == [] or ($claim == \"claimed by {{name}}\" and all(.assignees[].login | ascii_downcase; . == {claimed}))) and ({mine})'`
 must print `true`: open, {words}, and unassigned or held by your latest
 `claimed by`; else claim nothing:
 `loopherd report --kind question \"#{{number}} isn't herd {name}'s: <why>\"`
-and stop. Then claim it: ",
-        account = account.to_ascii_lowercase(),
+and stop. Then claim it: "
     );
     rule.push(("CLAIM_CHECK", check.replace('\n', "\n   ")));
     rule.push(("GRILL_CLAIM_CHECK", check));
@@ -2870,6 +2897,8 @@ struct Recorded {
     wayfinding: bool,
     grill_batch: bool,
     default: Option<bool>,
+    /// Whether the worker prompt runs gh as the login itself, not `{gh_account}`.
+    literal_account: bool,
 }
 
 impl Recorded {
@@ -2949,6 +2978,7 @@ impl Recorded {
                 .get("template")
                 .is_some_and(|t| t.get("grill-batch").is_some()),
             default: herd.get("default").and_then(toml::Value::as_bool),
+            literal_account: !gh_account::literal_logins(prompt).is_empty(),
         })
     }
 }

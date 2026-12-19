@@ -60,25 +60,25 @@ prompt = '''
 You're {name}, working GitHub issue #{number} of acme/widgets on branch
 {branch} in {worktree}.
 
-Run every gh command as acme, prefixed with
-`GH_TOKEN=$(gh auth token --user acme)` as in the commands below.
+Run every gh command as {gh_account}, prefixed with
+`GH_TOKEN=$(gh auth token --user {gh_account})` as in the commands below.
 
 1. Read the issue and every comment:
-   `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --comments`.
+   `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --comments`.
 2. Claim it: first check it's yours:
-   `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | [.comments[].body | select(startswith("claimed by "))][-1] as $claim | .state == "OPEN" and (.assignees == [] or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == "acme"))) and ($herds == ["herd:widgets"] or $herds == [])'`
+   `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | [.comments[].body | select(startswith("claimed by "))][-1] as $claim | .state == "OPEN" and (.assignees == [] or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == ("{gh_account}" | ascii_downcase)))) and ($herds == ["herd:widgets"] or $herds == [])'`
    must print `true`: open, its only herd: label, if any, is herd:widgets, and unassigned or held by your latest
    `claimed by`; else claim nothing:
    `loopherd report --kind question "#{number} isn't herd widgets's: <why>"`
-   and stop. Then claim it: `GH_TOKEN=$(gh auth token --user acme) gh issue comment {number} --repo acme/widgets --body "claimed by {name}"`,
-   then `GH_TOKEN=$(gh auth token --user acme) gh issue edit {number} --repo acme/widgets --add-assignee acme`.
+   and stop. Then claim it: `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue comment {number} --repo acme/widgets --body "claimed by {name}"`,
+   then `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue edit {number} --repo acme/widgets --add-assignee {gh_account}`.
 3. Build it with the {skill} skill.
 4. Before calling it done, run each check and fix what fails:
    - `cargo test`
    - `cargo fmt --check`
-5. Push the branch as acme:
-   `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
-   Open a PR with `GH_TOKEN=$(gh auth token --user acme) gh pr create --repo acme/widgets --base main --head {branch} --assignee acme --title "<title>" --body "<summary>"`,
+5. Push the branch as {gh_account}:
+   `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+   Open a PR with `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account} --title "<title>" --body "<summary>"`,
    the body ending with the line `Closes #{number}`.
 6. Finish with `loopherd report --kind done "<PR link and one-line summary>"`.
 
@@ -86,7 +86,7 @@ If main moves under you, merge origin/main into your branch; never
 rebase or force-push.
 
 If you hit a question only the human can answer, stop rather than guess:
-`GH_TOKEN=$(gh auth token --user acme) gh issue edit {number} --repo acme/widgets --add-label needs-info`, comment the
+`GH_TOKEN=$(gh auth token --user {gh_account}) gh issue edit {number} --repo acme/widgets --add-label needs-info`, comment the
 question and the options you see on the issue, then
 `loopherd report --kind question "<the exact question>"`.
 '''
@@ -102,23 +102,23 @@ You're {name}, resolving GitHub issue #{number} of acme/widgets on branch
 {branch} in {worktree}. It's a wayfinding task: its output is a research note,
 a decision record or a prototype, not a feature.
 
-Run every gh command as acme, prefixed with
-`GH_TOKEN=$(gh auth token --user acme)` as in the commands below.
+Run every gh command as {gh_account}, prefixed with
+`GH_TOKEN=$(gh auth token --user {gh_account})` as in the commands below.
 
 1. Read the issue and every comment:
-   `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --comments`.
+   `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --comments`.
 2. Claim it: first check it's yours:
-   `GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | [.comments[].body | select(startswith("claimed by "))][-1] as $claim | .state == "OPEN" and (.assignees == [] or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == "acme"))) and ($herds == ["herd:widgets"] or $herds == [])'`
+   `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | [.comments[].body | select(startswith("claimed by "))][-1] as $claim | .state == "OPEN" and (.assignees == [] or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == ("{gh_account}" | ascii_downcase)))) and ($herds == ["herd:widgets"] or $herds == [])'`
    must print `true`: open, its only herd: label, if any, is herd:widgets, and unassigned or held by your latest
    `claimed by`; else claim nothing:
    `loopherd report --kind question "#{number} isn't herd widgets's: <why>"`
-   and stop. Then claim it: `GH_TOKEN=$(gh auth token --user acme) gh issue comment {number} --repo acme/widgets --body "claimed by {name}"`,
-   then `GH_TOKEN=$(gh auth token --user acme) gh issue edit {number} --repo acme/widgets --add-assignee acme`.
+   and stop. Then claim it: `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue comment {number} --repo acme/widgets --body "claimed by {name}"`,
+   then `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue edit {number} --repo acme/widgets --add-assignee {gh_account}`.
 3. Resolve it with the {skill} skill.
 4. Commit its output (a research note, a decision record or a prototype) on {branch}.
-5. Push the branch as acme:
-   `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
-   Open a PR with `GH_TOKEN=$(gh auth token --user acme) gh pr create --repo acme/widgets --base main --head {branch} --assignee acme --title "<title>" --body "<summary>"`,
+5. Push the branch as {gh_account}:
+   `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+   Open a PR with `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account} --title "<title>" --body "<summary>"`,
    the body a three-line summary of the outcome, then the line `Closes #{number}`.
 6. Finish with `loopherd report --kind done "<PR link and one-line summary>"`.
 
@@ -126,7 +126,7 @@ If main moves under you, merge origin/main into your branch; never
 rebase or force-push.
 
 If you hit a question only the human can answer, stop rather than guess:
-`GH_TOKEN=$(gh auth token --user acme) gh issue edit {number} --repo acme/widgets --add-label needs-info`, comment the
+`GH_TOKEN=$(gh auth token --user {gh_account}) gh issue edit {number} --repo acme/widgets --add-label needs-info`, comment the
 question and the options you see on the issue, then
 `loopherd report --kind question "<the exact question>"`.
 '''
@@ -159,8 +159,8 @@ You're {name}, the lead of herd {herd}, in {worktree}, a detached checkout of
 acme/widgets you never commit in. No human is in this pane.
 
 Read `loopherd --skill --section lead` in full. Tasks are GitHub issues in acme/widgets. A worker opens a PR whose body carries `Closes #<n>`, so its issue closes when the PR merges. Label each issue you file `herd:widgets`, so it stays with this herd.
-Run every gh command as acme, prefixed with
-`GH_TOKEN=$(gh auth token --user acme)`. You run the shepherd's loop for {herd}'s workers: feed, watch, verify
+Run every gh command as {gh_account}, prefixed with
+`GH_TOKEN=$(gh auth token --user {gh_account})`. You run the shepherd's loop for {herd}'s workers: feed, watch, verify
 each worker's PR with a reviewer subagent, send only blocking findings back
 to the member, and the after-merge steps.
 
@@ -193,7 +193,7 @@ Start now:
 When you need the human, run `loopherd report --kind question "<the exact
 question>"` and end your turn. With merge off, a merge question carries the PR
 link, any PR that must merge first, and the line
-`! GH_TOKEN=$(gh auth token --user acme) gh pr merge <n> --repo acme/widgets --squash --match-head-commit <full sha>`
+`! GH_TOKEN=$(gh auth token --user {gh_account}) gh pr merge <n> --repo acme/widgets --squash --match-head-commit <full sha>`
 for the head your reviewer verified. Single-quote that question ('...', not
 "..."): double quotes run the $(...) and leak the token.
 == AGENTS.md
