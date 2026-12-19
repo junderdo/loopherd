@@ -279,6 +279,10 @@ pub trait Ledger {
         herd: &str,
         before: &mut dyn FnMut(&[String]) -> Result<()>,
     ) -> Result<RemovedHerd>;
+    /// Removes `name`'s entry and its earlier runs; one not there is already removed.
+    fn remove(&mut self, name: &str) -> Result<()> {
+        anyhow::bail!("this ledger can't remove {name}")
+    }
     /// Appends a `start` boundary to `name`'s mailbox in `mailboxes`; `resumed` when the
     /// conversation carried over, as on a revive. A warning when the start is
     /// recorded but an awaiting mark naming `name` couldn't be cleared.
@@ -540,6 +544,15 @@ impl Ledger for FileLedger {
         Ok(removed)
     }
 
+    fn remove(&mut self, name: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut entries = self.load()?;
+        if entries.remove(name).is_some() {
+            self.save(&entries)?;
+        }
+        Ok(())
+    }
+
     fn started(
         &mut self,
         mailboxes: &dyn crate::report::Mailboxes,
@@ -588,6 +601,11 @@ impl Ledger for MemLedger {
         before: &mut dyn FnMut(&[String]) -> Result<()>,
     ) -> Result<RemovedHerd> {
         remove_herd_from(&mut self.0, herd, before)
+    }
+
+    fn remove(&mut self, name: &str) -> Result<()> {
+        self.0.remove(name);
+        Ok(())
     }
 
     fn started(

@@ -1082,7 +1082,7 @@ fn wake_lines(herd: &str, body: &Value) -> Vec<String> {
         "pane.state" if matches!(body["state"].as_str(), Some("blocked" | "gone")) => {
             vec![format!("{member} {} (herd {herd})", text("state"))]
         }
-        "request.done" => vec![format!(
+        "request.done" if !applied_host_verb(body) => vec![format!(
             "request {} done (herd {herd}): exit {}, {}",
             text("verb"),
             body["code"],
@@ -1090,6 +1090,12 @@ fn wake_lines(herd: &str, body: &Value) -> Vec<String> {
         )],
         _ => vec![],
     }
+}
+
+/// A host verb's answer is news only when it failed: every stop hook on a host sends one.
+fn applied_host_verb(body: &Value) -> bool {
+    let verb = body["verb"].as_str().unwrap_or_default();
+    body["code"] == 0 && crate::host_loop::requests::HOST_VERBS.contains(&verb)
 }
 
 fn wakes(entry: &Entry) -> bool {
@@ -1439,6 +1445,31 @@ mod watch_tests {
         );
 
         assert_eq!(watched(&desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn a_host_verbs_answer_wakes_a_watch_only_when_it_failed() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        let applied =
+            json!({"kind": "request.done", "verb": "mailbox_append", "code": 0, "message": ""});
+        desktop.append("alpha", applied);
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        let refused = json!({
+            "kind": "request.done", "verb": "pane_state", "code": 2,
+            "message": "refused: lh-1 runs on desktop, not laptop",
+        });
+        desktop.append("alpha", refused);
+        assert_eq!(
+            watched(&desktop, state.path(), &[]).unwrap(),
+            [
+                "request pane_state done (herd alpha): exit 2, refused: lh-1 runs on desktop, not laptop"
+            ]
+        );
     }
 
     #[test]

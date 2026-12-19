@@ -138,7 +138,8 @@ impl<'a> Mirror<'a> {
 }
 
 /// Sets each member's pane state: herdr's for an unretired member hosted
-/// `here` when `agents` has its answer, else the one the log holds.
+/// `here` when `agents` has its answer, else the one the log holds. A member
+/// hosted elsewhere keeps the handoff the log holds too, as no file here has it.
 fn add_panes(
     observed: &mut Value,
     folded: &Value,
@@ -167,6 +168,10 @@ fn add_panes(
         };
         if !state.is_null() {
             observed["panes"][&name] = state;
+        }
+        let handoff = &folded["handoffs"][&name];
+        if !hosted_here && !handoff.is_null() {
+            observed["handoffs"][&name] = handoff.clone();
         }
     }
     panes
@@ -650,6 +655,40 @@ mod tests {
         assert_eq!(
             panes,
             [json!({"kind": "pane.state", "actor": "host", "member": "bobby", "state": "gone"})]
+        );
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_keeps_the_handoff_and_pane_state_its_host_sent() {
+        let desk = Desk::hosting_as("desktop");
+        let record = AgentRecord {
+            host: Some("laptop".into()),
+            ..member("ann")
+        };
+        let mut authority = EmbeddedAuthority::at(desk.dir.path());
+        authority.ledger_mut().record(record).unwrap();
+        desk.pass();
+        let sent = [
+            json!({"kind": "handoff.written", "member": "ann", "written_at": "2026-12-17T10:00:00Z"}),
+            json!({"kind": "pane.state", "member": "ann", "state": "working"}),
+        ];
+        for (n, body) in sent.into_iter().enumerate() {
+            desk.log
+                .append("alpha", &format!("authority:sent-{n}"), body)
+                .unwrap();
+        }
+        let before = desk.events().len();
+
+        desk.pass();
+
+        assert_eq!(desk.events().split_off(before), []);
+        let state = desk.log.snapshot("alpha").unwrap().state;
+        assert_eq!(
+            (&state["handoffs"]["ann"], &state["panes"]["ann"]),
+            (
+                &json!({"written_at": "2026-12-17T10:00:00Z"}),
+                &json!("working")
+            )
         );
     }
 
