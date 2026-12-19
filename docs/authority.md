@@ -478,9 +478,11 @@ Stop it with Ctrl+C or SIGTERM: it finishes the request it is running,
 starts no other, and exits. Only a crash during a run may repeat it.
 Other machines `join` the same authority as in step 5.
 
-- Requests run as this host's own person, so an attended member takes a
-  `tell` from anyone the authority lets send one. The authority checks
-  each sender's role against the verb.
+- The host can't read the authority's people, so each request runs under
+  this host's name, in the role the authority stamped on it. An attended
+  member takes a `tell` only from an owner; a member fed through this host
+  records no `started_by`. The authority also checks each sender's role
+  against the verb.
 - Pair the host as an owner's device: an operator's device can't answer
   requests, and the host logs each answer the authority refuses.
 - The host must stay up, as with `serve` ([Keep the host up](#keep-the-host-up)).
