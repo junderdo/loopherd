@@ -2380,6 +2380,75 @@ mod tests {
     }
 
     #[test]
+    fn serve_runs_a_member_verb_for_its_own_member_from_an_owner_alone() {
+        let host = Host::new();
+        with_people(&host);
+        std::fs::write(host.state().join("config.toml"), "host = \"desk\"\n").unwrap();
+        let mut laptops = member("lh-2", "alpha");
+        laptops.host = Some("laptop".into());
+        host.desk().authority.ledger_mut().record(laptops).unwrap();
+        let verb = |verb: &str, member: &str| json!({"kind": "request", "verb": verb, "member": member, "force": true});
+        for (n, (herd, person, request)) in [
+            ("alpha", "p-bob", verb("retire", "lh-1")),
+            ("alpha", "p-olive", verb("retire", "lh-2")),
+            ("alpha", "p-olive", verb("release", "lh-9")),
+            ("beta", "p-olive", verb("restart", "lh-1")),
+            ("alpha", "p-olive", verb("retire", "lh-1")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            host.send(herd, &format!("phone-{n}"), from(person, request));
+        }
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let answered: Vec<(i64, String)> = ["alpha", "beta"]
+            .iter()
+            .flat_map(|herd| codes(&host, herd))
+            .collect();
+        assert_eq!(
+            answered,
+            [
+                (2, "refused: only an owner may retire".into()),
+                (2, "refused: lh-2 runs on laptop, not desk".into()),
+                (2, "refused: lh-9 isn't a member of herd alpha".into()),
+                (0, "retired lh-1".into()),
+                (2, "refused: lh-1 isn't a member of herd beta".into()),
+            ]
+        );
+        let entries = host.desk().authority.ledger().entries().unwrap();
+        assert!(entries["lh-1"].retired && !entries["lh-2"].retired);
+    }
+
+    #[test]
+    fn a_member_verb_stamped_with_no_role_or_one_this_host_doesnt_know_is_refused() {
+        let host = Host::new();
+        let mut requests = joined_as_laptop(&host);
+        let mut lh_1 = member("lh-1", "alpha");
+        lh_1.host = Some("laptop".into());
+        host.desk().authority.ledger_mut().record(lh_1).unwrap();
+        let retire = |actor: Value| {
+            json!({"kind": "request", "verb": "retire", "member": "lh-1", "force": true,
+                   "host": "laptop", "actor": actor})
+        };
+        host.send(
+            "alpha",
+            "phone-1",
+            retire(json!({"person": "p-olive", "device": "phone"})),
+        );
+        host.send(
+            "alpha",
+            "phone-2",
+            retire(json!({"person": "p-olive", "device": "phone", "role": "viewer"})),
+        );
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let refused = (2, "refused: only an owner may retire".to_string());
+        assert_eq!(codes(&host, "alpha"), [refused.clone(), refused]);
+        assert!(!host.desk().authority.ledger().entries().unwrap()["lh-1"].retired);
+    }
+
+    #[test]
     fn an_add_or_feed_asking_for_a_ready_timeout_past_the_cap_is_refused_and_the_next_runs() {
         let host = Host::new();
         let mut requests = joined_as_laptop(&host);
