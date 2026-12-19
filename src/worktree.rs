@@ -2566,9 +2566,10 @@ const NO_HOOKS: [&str; 2] = ["-c", HOOKS_PATH_OFF];
 #[cfg(unix)]
 const HOOKS_PATH_OFF: &str = "core.hooksPath=/dev/null";
 
-/// Unlike a folder, `NUL` is one git-lfs can't install its hooks into (D248).
+/// The null device, which git-lfs can't install its hooks into (D248). A bare
+/// `NUL` is relative: git runs `NUL\<hook>.exe` from a real folder of that name.
 #[cfg(windows)]
-const HOOKS_PATH_OFF: &str = "core.hooksPath=NUL";
+const HOOKS_PATH_OFF: &str = r"core.hooksPath=\\.\NUL";
 
 /// Keeps git out of a member's submodules, whose config the member writes. A
 /// status still needs `--ignore-submodules=all`: `.gitmodules` can override
@@ -8770,6 +8771,11 @@ mod windows_tests {
         std::fs::write(repo.join("asset.bin"), "a large asset\n").unwrap();
         git(repo, &["add", "."]).unwrap();
         commit(repo, "asset");
+        let stored = git(repo, &["cat-file", "-p", "HEAD:asset.bin"]).unwrap();
+        assert!(
+            stored.starts_with("version https://git-lfs.github.com/spec/v1"),
+            "git-lfs didn't clean asset.bin: {stored}"
+        );
         let ran = repo.join("hook-ran");
         std::fs::write(
             repo.join(".git/hooks/pre-commit"),
@@ -8800,6 +8806,41 @@ mod windows_tests {
         assert!(!ran.exists(), "a hook ran with hooks off");
         assert!(git(repo, &commit).is_err(), "the hook runs with hooks on");
         assert!(ran.exists());
+    }
+
+    #[test]
+    fn hooks_stay_off_with_an_exe_hook_in_a_real_nul_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "--quiet"]).unwrap();
+        std::fs::write(repo.join("file"), "x\n").unwrap();
+        git(repo, &["add", "."]).unwrap();
+        commit(repo, "file");
+        git(repo, &["config", "core.protectNTFS", "false"]).unwrap();
+        // Only a verbatim path makes a folder Windows reserves the name of.
+        let nul = repo.canonicalize().unwrap().join("NUL");
+        std::fs::create_dir(&nul).unwrap();
+        // whoami refuses the three arguments git hands post-checkout, so the
+        // checkout fails if the hook runs.
+        let whoami = Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\whoami.exe");
+        std::fs::copy(whoami, nul.join("post-checkout.exe")).unwrap();
+        let checkout = ["checkout", "--quiet", "HEAD"];
+
+        let off = git(repo, &[&NO_HOOKS[..], &checkout].concat());
+
+        assert!(
+            off.is_ok(),
+            "a hook ran with hooks off: {:#}",
+            off.unwrap_err()
+        );
+        assert!(
+            git(
+                repo,
+                &[&["-c", "core.hooksPath=NUL"][..], &checkout].concat()
+            )
+            .is_err(),
+            "the hook runs from a relative NUL"
+        );
     }
 
     #[test]
