@@ -45,6 +45,16 @@ pub struct NewTemplate {
     /// What init also writes for it beyond the herd file and its prompt, each
     /// a heading naming where, and the text; shown, never written.
     pub elsewhere: Vec<(String, String)>,
+    /// What init also does for it beyond the herd file and its prompt.
+    pub on_apply: Option<OnApply>,
+}
+
+pub struct OnApply {
+    /// Run once the template is added; each heading says what it did or left
+    /// undone, over any text the human needs.
+    pub run: Box<dyn Fn() -> Vec<(String, String)>>,
+    /// Shown, as `elsewhere` is, when the template isn't added.
+    pub undone: Vec<(String, String)>,
 }
 
 /// The `[queue]` init writes without and with a routed template. The template
@@ -99,7 +109,7 @@ enum Change {
     },
 }
 
-static MIGRATIONS: [Migration; 10] = [
+static MIGRATIONS: [Migration; 11] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -144,10 +154,17 @@ static MIGRATIONS: [Migration; 10] = [
     },
     Migration {
         id: "wayfinding",
-        explanation: "Adds [template.wayfinding] and routes the queue's wayfinding:research, :domain\n\
-                      and :prototype tasks to it, resolved with that skill on a docs/ branch.",
+        explanation: "Adds [template.wayfinding] and routes wayfinding:research, :domain and :prototype tasks\n\
+                      to it on a docs/ branch, with the labels and docs section init writes for them.",
         lead_reads_at_start: false,
         state: wayfinding,
+    },
+    Migration {
+        id: "wayfinding-order",
+        explanation: "Routes a GitHub issue with several wayfinding labels by research, then domain,\n\
+                      then prototype, as a local tracker does, rather than by gh's label order.",
+        lead_reads_at_start: false,
+        state: wayfinding_order,
     },
     Migration {
         id: "grill-batch",
@@ -295,6 +312,58 @@ fn wayfinding(herd: &Herd) -> State {
         _ if member_name_fits(herd, "research") => template(herd, "wayfinding"),
         _ => State::Current,
     }
+}
+
+/// The skill init's GitHub source took from the first wayfinding label in gh's order.
+const API_ORDER_WAYFINDING_SKILL: &str = r#"([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0])"#;
+
+fn wayfinding_order(herd: &Herd) -> State {
+    let source = herd.doc.get("queue").and_then(|q| q.get("source"));
+    let Some(source) = source.and_then(Item::as_value) else {
+        return State::Current;
+    };
+    if !source
+        .as_str()
+        .is_some_and(|s| s.contains(API_ORDER_WAYFINDING_SKILL))
+    {
+        return State::Current;
+    }
+    let Some(ordered) = ordered_wayfinding(source) else {
+        return State::Tailored {
+            reason: "its quoting can't hold the change".into(),
+            place: "[queue]'s source".into(),
+            snippet: format!(
+                "{} in place of {API_ORDER_WAYFINDING_SKILL}",
+                crate::init::GITHUB_WAYFINDING_SKILL
+            ),
+        };
+    };
+    State::Pending(vec![Change::Herd(Box::new(move |doc| {
+        // In place: insert would clear the comment above the key.
+        if let Some(source) = doc.get_mut("queue").and_then(|q| q.get_mut("source")) {
+            *source = Item::Value(ordered.clone());
+        }
+    }))])
+}
+
+/// `source` with init's ordered wayfinding pick in place of the API-order
+/// one, in its own quoting; none when that quoting escapes the old pick.
+fn ordered_wayfinding(source: &Value) -> Option<Value> {
+    let Value::String(formatted) = source else {
+        return None;
+    };
+    let raw = formatted.as_repr()?.as_raw().as_str()?;
+    if raw.matches(API_ORDER_WAYFINDING_SKILL).count() != 1 {
+        return None;
+    }
+    let raw = raw.replacen(
+        API_ORDER_WAYFINDING_SKILL,
+        crate::init::GITHUB_WAYFINDING_SKILL,
+        1,
+    );
+    let mut new: Value = raw.parse().ok()?;
+    *new.decor_mut() = source.decor().clone();
+    Some(new)
 }
 
 fn local_tracker(herd: &Herd) -> Option<bool> {
@@ -859,6 +928,7 @@ fn upgrade_herd(
                         None => {}
                     }
                     show_elsewhere(out, &new.elsewhere)?;
+                    show_undone(out, &new)?;
                     ask(input, out, "Stop offering this?", false)?
                 } else if let Some((prompt, _)) = prompt
                     .as_ref()
@@ -880,6 +950,7 @@ fn upgrade_herd(
                         path.display()
                     )?;
                     show_elsewhere(out, &new.elsewhere)?;
+                    show_undone(out, &new)?;
                     ask(input, out, "Stop offering this?", false)?
                 } else {
                     let (was, now) = (doc.to_string(), after.to_string());
@@ -932,6 +1003,8 @@ fn upgrade_herd(
                                 "Not applied: {} changed while the offer waited.",
                                 file.display()
                             )?;
+                        } else if let Some(on_apply) = &new.on_apply {
+                            show_elsewhere(out, &(on_apply.run)())?;
                         }
                         false
                     } else {
@@ -1026,6 +1099,13 @@ fn apply(
         }
     }
     Ok(())
+}
+
+fn show_undone(out: &mut dyn Write, new: &NewTemplate) -> Result<()> {
+    match &new.on_apply {
+        Some(on_apply) => show_elsewhere(out, &on_apply.undone),
+        None => Ok(()),
+    }
 }
 
 fn show_elsewhere(out: &mut dyn Write, elsewhere: &[(String, String)]) -> Result<()> {
@@ -1164,6 +1244,7 @@ merge = false # the human merges
                 prompt: Some(("h-grill.md".into(), "grill {number}\n".into())),
                 queue: None,
                 elsewhere: vec![],
+                on_apply: None,
             },
             "wayfinding" => NewTemplate {
                 table:
@@ -1180,6 +1261,7 @@ merge = false # the human merges
                     ),
                 }),
                 elsewhere: vec![],
+                on_apply: None,
             },
             _ => bail!("no template {template}"),
         })
@@ -1940,8 +2022,8 @@ merge = false # the human merges
         assert_eq!(
             printed,
             format!(
-                "wayfinding — Adds [template.wayfinding] and routes the queue's wayfinding:research, :domain\n\
-                 and :prototype tasks to it, resolved with that skill on a docs/ branch.\n\
+                "wayfinding — Adds [template.wayfinding] and routes wayfinding:research, :domain and :prototype tasks\n\
+                 to it on a docs/ branch, with the labels and docs section init writes for them.\n\
                  --- {file}\n\
                  +++ {file}\n\
                  @@ -2,9 +2,9 @@\n \

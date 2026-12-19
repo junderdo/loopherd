@@ -17,7 +17,7 @@ const LOOPHERD_OTHER: &str = include_str!("agents/loopherd-other.md");
 const SHEPHERD: &str = include_str!("agents/shepherd.md");
 
 const AGENTS_MD: &str = "AGENTS.md";
-const LOOPHERD_DOC: &str = "docs/agents/loopherd.md";
+pub const LOOPHERD_DOC: &str = "docs/agents/loopherd.md";
 pub const SHEPHERD_DOC: &str = "docs/agents/shepherd.md";
 
 /// A file init writes into the repo, uncommitted.
@@ -233,7 +233,7 @@ fn appended(existing: &str) -> String {
 
 /// Whether `rel`'s directory, or its nearest existing ancestor, resolves
 /// inside the repo's work tree, outside its `.git`.
-fn lands_inside(repo: &Path, rel: &str) -> Result<bool> {
+pub(super) fn lands_inside(repo: &Path, rel: &str) -> Result<bool> {
     let root = repo
         .canonicalize()
         .with_context(|| format!("read {}", repo.display()))?;
