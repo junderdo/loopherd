@@ -104,22 +104,31 @@ impl std::fmt::Display for Unsubmitted {
 
 impl std::error::Error for Unsubmitted {}
 
+/// How `text`, whose `herdr agent prompt` call failed, fared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// herdr refused the agent as blocked or not yet running, so typed
+    /// nothing, or nothing shows the text arrived.
+    Missed,
+    /// The agent went to work, or the text sits in its input box.
+    Seen,
+    /// Only a block shows. It is taken as a dialog the text raised, but one
+    /// of the agent's own would look the same.
+    JudgedFromBlock,
+}
+
 /// Whether `text`, whose `herdr agent prompt` call failed with `error`,
-/// reached `name` anyway: a failed call doesn't prove nothing was typed. It
-/// didn't when herdr refused the agent as blocked or not yet running. It did when the agent went to
-/// work, or blocked on a dialog its prompt raised, or the text sits in its
-/// input box.
+/// reached `name` anyway: a failed call doesn't prove nothing was typed.
 pub fn delivered(
     herdr: &dyn Herdr,
     name: &str,
     pane: &str,
     text: &str,
     error: &anyhow::Error,
-) -> bool {
+) -> Delivery {
     if error.is::<AgentBlocked>() || error.is::<AgentNotReady>() {
-        return false;
+        return Delivery::Missed;
     }
-    // herdr refuses a blocked agent, so a block now is taken as raised by the text.
     let worked = herdr.wait(
         name,
         &[
@@ -130,11 +139,24 @@ pub fn delivered(
         TAKEN_TIMEOUT,
     );
     if matches!(worked, Ok(WaitOutcome::Reached)) {
-        return true;
+        // herdr refuses a blocked agent, so a block now is taken as raised by the text.
+        let blocked = herdr
+            .agent(name)
+            .map_or(true, |agent| agent.status == AgentStatus::Blocked);
+        return if blocked {
+            Delivery::JudgedFromBlock
+        } else {
+            Delivery::Seen
+        };
     }
-    herdr
+    if herdr
         .visible_text(pane)
         .is_ok_and(|screen| input_box_holds(&screen, text))
+    {
+        Delivery::Seen
+    } else {
+        Delivery::Missed
+    }
 }
 
 fn started(herdr: &dyn Herdr, name: &str, done_before: bool) -> Result<bool> {
@@ -219,24 +241,32 @@ mod tests {
             anyhow::Error::new(AgentBlocked),
             anyhow::Error::new(AgentNotReady),
         ] {
-            assert!(
-                !delivered(&herdr, "lh-1", "w9:p9", "go", &refusal),
+            assert_eq!(
+                delivered(&herdr, "lh-1", "w9:p9", "go", &refusal),
+                Delivery::Missed,
                 "{refusal}"
             );
         }
     }
 
     #[test]
-    fn a_dialog_after_any_other_failed_prompt_counts_as_delivered() {
+    fn a_dialog_after_any_other_failed_prompt_is_judged_delivered() {
         let herdr = FakeHerdr::new(&[]).with_agent_in("lh-1", AgentStatus::Blocked);
 
-        assert!(delivered(
-            &herdr,
-            "lh-1",
-            "w9:p9",
-            "go",
-            &anyhow!("prompt timed out")
-        ));
+        assert_eq!(
+            delivered(&herdr, "lh-1", "w9:p9", "go", &anyhow!("prompt timed out")),
+            Delivery::JudgedFromBlock
+        );
+    }
+
+    #[test]
+    fn an_agent_at_work_after_a_failed_prompt_is_seen_delivered() {
+        let herdr = FakeHerdr::new(&[]).with_agent_in("lh-1", AgentStatus::Working);
+
+        assert_eq!(
+            delivered(&herdr, "lh-1", "w9:p9", "go", &anyhow!("prompt timed out")),
+            Delivery::Seen
+        );
     }
 
     fn record(name: &str) -> AgentRecord {
