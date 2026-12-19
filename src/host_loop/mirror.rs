@@ -1,4 +1,4 @@
-//! Keeps each served herd's log in step with the desktop's state files and herdr panes (D277).
+//! Keeps each herd log this host publishes in step with its state files and herdr panes (D277).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -13,7 +13,7 @@ use crate::authority::Authority;
 use crate::herd_log::{HerdLog, LogError};
 use crate::herd_state;
 use crate::herdr::{Agent, AgentStatus, Herdr};
-use crate::serve::requests::{Publishers, Writer};
+use crate::host_loop::requests::{Publishers, Writer};
 use crate::tui::watcher::{Signal, Watch};
 
 /// Runs passes until `stop` is set: every `poll`, and at once when herdr
@@ -577,7 +577,7 @@ mod tests {
             assert!(pass.failed.is_empty(), "{:?}", pass.failed);
         };
         let first = {
-            let log = super::super::JournaledLog::open(&logs, herd_state::fold).unwrap();
+            let log = crate::serve::JournaledLog::open(&logs, herd_state::fold).unwrap();
             mirror_into(&log);
             events_in(&log)
         };
@@ -586,7 +586,7 @@ mod tests {
                 .iter()
                 .all(|(id, _)| id.starts_with("authority:adopt-"))
         );
-        let restarted = super::super::JournaledLog::open(&logs, herd_state::fold).unwrap();
+        let restarted = crate::serve::JournaledLog::open(&logs, herd_state::fold).unwrap();
         mirror_into(&restarted);
         assert_eq!(events_in(&restarted), first);
         drop(restarted);
@@ -594,7 +594,7 @@ mod tests {
             .paused()
             .write("alpha", "2026-12-17T10:00:00Z", None)
             .unwrap();
-        let restarted = super::super::JournaledLog::open(&logs, herd_state::fold).unwrap();
+        let restarted = crate::serve::JournaledLog::open(&logs, herd_state::fold).unwrap();
         mirror_into(&restarted);
         let after = events_in(&restarted).split_off(first.len());
         let id = format!("authority:sync-{}", first.len() + 1);

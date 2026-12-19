@@ -5,9 +5,7 @@ mod http;
 mod identity;
 mod join;
 mod journal;
-mod mirror;
 mod phone;
-pub mod requests;
 mod socket;
 #[cfg(test)]
 mod tests;
@@ -32,7 +30,6 @@ use identity::Identity;
 pub use identity::hex;
 pub use join::{Join, Joined, default_device_name, join, joined, live_herds, paired_url};
 pub use journal::JournaledLog;
-pub use mirror::{Mirror, run as mirror};
 pub use phone::{lan_ip, phone_url, qr};
 use trust::{Holder, Refused};
 pub use trust::{Person, Role, Trust, default_person_name};
@@ -41,8 +38,6 @@ pub use trust::{Person, Role, Trust, default_person_name};
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
-/// How often the mirror reads the state files, which nothing announces a change to.
-pub const MIRROR_POLL: Duration = Duration::from_secs(1);
 
 pub struct Config {
     pub listen: Vec<SocketAddr>,
