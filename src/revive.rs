@@ -2826,6 +2826,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn never_resumes_a_member_in_a_pane_a_view_recorded_on_its_socket_by_another_path() {
+        let cwd = tempfile::tempdir().unwrap();
+        let run_dir = tempfile::tempdir().unwrap();
+        let socket = run_dir.path().join("herdr.sock");
+        std::fs::write(&socket, "").unwrap();
+        let link = run_dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        let mut herdr = herdr();
+        herdr.socket = Some(link);
+        let (_, member) = view_beside_member(&herdr, cwd.path(), socket.to_str().unwrap());
+        let mut ledger = ledger([record("a", cwd.path())]);
+
+        let (out, _) = run(&herdr, &mut ledger, &request());
+
+        assert_eq!(out, format!("resumed a {member}"));
+    }
+
+    #[test]
     fn a_view_recorded_on_another_socket_leaves_its_pane_number_reusable() {
         let cwd = tempfile::tempdir().unwrap();
         let mut herdr = herdr();

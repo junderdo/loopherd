@@ -108,8 +108,9 @@ pub fn input_box_holds(screen: &str, text: &str) -> bool {
 }
 
 /// Whether the latest prompt Claude's transcript on `screen` echoes above
-/// its live box, the lowest `❯` line at column 0 with its indented
-/// continuation lines, is `text` or its first words.
+/// its live box, the lowest `❯` line at column 0 with its indented and blank
+/// continuation lines up to the next line at column 0 or Claude's `⎿` result
+/// line, is `text` or its first words.
 pub fn prompt_echoed(screen: &str, text: &str) -> bool {
     let lines: Vec<&str> = screen.lines().map(unframed).collect();
     let Some(bottom) = lines.iter().rposition(|l| is_rule(&unboxed(l))) else {
@@ -124,7 +125,8 @@ pub fn prompt_echoed(screen: &str, text: &str) -> bool {
     let first = &lines[at]['❯'.len_utf8()..];
     let continued = lines[at + 1..top]
         .iter()
-        .take_while(|l| l.starts_with(char::is_whitespace) && !l.trim().is_empty())
+        .take_while(|l| l.is_empty() || l.starts_with(char::is_whitespace))
+        .take_while(|l| !l.trim_start().starts_with('⎿'))
         .copied();
     let mut echoed = std::iter::once(first)
         .chain(continued)
@@ -301,6 +303,34 @@ mod tests {
             "Fix the bug\nin module A"
         ));
         assert!(prompt_echoed(&echo("❯ go"), "go"));
+    }
+
+    #[test]
+    fn an_echo_carries_over_blank_lines_to_its_later_paragraphs() {
+        let echo = |prompt: &str| format!("{prompt}\n● ok\n\n{MAIN_VIEW}");
+        let text = "Fix the bug\n\nin module A";
+        assert!(!prompt_echoed(
+            &echo("❯ Fix the bug\n\n  in module B"),
+            text
+        ));
+        assert!(!prompt_echoed(
+            &echo("❯ Fix the bug\n  \n  in module B"),
+            text
+        ));
+        assert!(prompt_echoed(&echo("❯ Fix the bug\n\n  in module A"), text));
+        assert!(prompt_echoed(
+            &echo("❯ Fix the bug\n\n  in module A\n"),
+            text
+        ));
+    }
+
+    #[test]
+    fn a_result_line_under_an_echo_isnt_part_of_the_prompt() {
+        let interrupted = "❯ start work\n  ⎿  Interrupted · What should Claude do instead?";
+        let screen = format!("{interrupted}\n\n{MAIN_VIEW}");
+        assert!(prompt_echoed(&screen, "start work"));
+        let after_a_blank = format!("❯ start work\n\n  ⎿  Interrupted\n\n{MAIN_VIEW}");
+        assert!(prompt_echoed(&after_a_blank, "start work"));
     }
 
     #[test]
