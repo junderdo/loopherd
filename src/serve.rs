@@ -290,6 +290,11 @@ impl Shared {
                 "device_exists",
                 format!("a device named {device} is already paired; revoke it first"),
             )),
+            Ok(Err(Refused::NameOfAnother)) => Err(http::Failure::new(
+                409,
+                "device_name_taken",
+                format!("{device} was another person's device; pick another name"),
+            )),
             Err(e) => Err(internal(format!("{e:#}"))),
         }
     }
