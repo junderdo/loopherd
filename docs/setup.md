@@ -165,8 +165,9 @@ its clean `pr-review-1050` clone to origin's default branch, except for a
 PR from a fork or one whose branch was force-pushed since the last round:
 its clone's HEAD is then on no origin branch, so the feed is refused until
 you remove the clone, unless a ref of your main checkout holds that commit
-(after `gh pr checkout 1050` there, say), in which case feed moves the
-clone ([D292](decisions/D292.md)). Patterns take `{param}`
+(`gh pr checkout 1050` there for a fork PR, or a local branch kept at
+the pre-force-push head for a force-pushed one), in which case feed moves
+the clone ([D292](decisions/D292.md)). Patterns take `{param}`
 placeholders and `{herd}`; `prompt`, `done` and `merged` also take
 `{name}`, `{branch}`, `{worktree}` and `{pane}`. A `prompt` also takes
 `{gh_account}`, the gh account a template's `done` or `merged` names with
