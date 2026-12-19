@@ -1357,8 +1357,8 @@ fn main() -> ExitCode {
         Command::Docs { topic } => ("docs", run_docs(topic)),
         Command::Host => ("host", run_host()),
         Command::Authority { action } => {
-            let live_herds = || Ok(serve::live_herds(&state()?.ledger().entries()?));
-            ("authority", run_authority(action, live_herds))
+            let members = || state()?.ledger().entries();
+            ("authority", run_authority(action, members))
         }
         Command::Update { check, version } => ("update", run_update(check, version, state())),
         Command::InstallHerdrKeys { remove } => {
@@ -4223,7 +4223,7 @@ fn install_or_remove_skill(
 
 fn run_authority(
     action: AuthorityAction,
-    live_herds: impl FnOnce() -> Result<Vec<String>>,
+    members: impl FnOnce() -> Result<std::collections::BTreeMap<String, ledger::AgentRecord>>,
 ) -> Result<i32> {
     let dir = || -> Result<PathBuf> { Ok(Paths::from_env()?.config_dir().join("authority")) };
     let trust = || -> Result<serve::Trust> {
@@ -4269,12 +4269,12 @@ fn run_authority(
                 None => serve::default_device_name()?,
             };
             let config_dir = Paths::from_env()?.config_dir().to_path_buf();
-            let live_herds = live_herds().context("read this machine's herds")?;
+            let members = members().context("read this machine's members")?;
             let join = serve::Join {
                 url: &url,
                 device: &device,
                 config_dir: &config_dir,
-                live_herds: &live_herds,
+                members: &members,
                 host,
             };
             serve::join(&join, &mut std::io::stdin().lock(), &mut std::io::stdout())?;

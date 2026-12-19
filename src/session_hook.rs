@@ -24,7 +24,8 @@ pub struct Pane<'a> {
 /// member's name if it did. Once the member's Claude process is known, its
 /// session changes are adopted whatever the source and other processes' are
 /// not; until then only `clear` and `resume` are. A pane matched without an
-/// exact socket, or a session another live member owns, changes nothing.
+/// exact socket, one hosted on another machine, or a session another live
+/// member owns, changes nothing.
 /// Sessions are taken as `live_session` resolves them, and a recorded one
 /// that resolves elsewhere is moved there first.
 pub fn session_hook(
@@ -42,10 +43,13 @@ pub fn session_hook(
         return Ok(None);
     };
     let entries = ledger.entries()?;
+    let here = ledger.host().map(str::to_owned);
     let live = || entries.values().filter(|e| !e.retired);
-    let Some(member) = live()
-        .find(|e| e.is_own_pane(pane.id, pane.lineage) && e.socket.as_deref() == Some(socket))
-    else {
+    let Some(member) = live().find(|e| {
+        e.hosted_elsewhere(here.as_deref()).is_none()
+            && e.is_own_pane(pane.id, pane.lineage)
+            && e.socket.as_deref() == Some(socket)
+    }) else {
         return Ok(None);
     };
     let followed = follow_recorded(ledger, &entries, member, live_session)?;
@@ -397,6 +401,18 @@ mod tests {
         let mut ledger = ledger(vec![retired, member("lh-3", "w1:p3", Some(SOCKET), "x")]);
         assert_eq!(run(&mut ledger, Some(SOCKET), &start("clear", "new")), None);
         assert_eq!(session_of(&ledger, "lh-1").as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_in_the_same_pane_and_socket_is_not_adopted() {
+        let mut away = member("aaa-away", "w1:p1", Some(SOCKET), "old");
+        away.host = Some("laptop".into());
+        let mut ledger = ledger(vec![away, member("zzz-here", "w1:p1", Some(SOCKET), "x")]);
+        assert_eq!(
+            run(&mut ledger, Some(SOCKET), &start("clear", "new")).as_deref(),
+            Some("zzz-here")
+        );
+        assert_eq!(session_of(&ledger, "aaa-away").as_deref(), Some("old"));
     }
 
     fn claimed(mut m: AgentRecord, pid: u32, start: u64) -> AgentRecord {

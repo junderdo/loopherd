@@ -3765,6 +3765,30 @@ mod tests {
     }
 
     #[test]
+    fn close_keeps_a_pane_only_an_entry_on_the_retired_members_own_host_records() {
+        let cases = [
+            (None, "closed tab w1:t2"),
+            (Some("laptop"), "kept tab w1:t2: pane belongs to b"),
+        ];
+        for (host, expected) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+            let wt = root.path().join("proj/worktrees/feat-new");
+            let pane = reused_after_restart(&herdr, &mut ledger, &wt, true);
+            ledger.0.get_mut("a").unwrap().host = host.map(String::from);
+            let mut b = record("b");
+            b.pane_id = pane;
+            b.socket = Some(FAKE_SOCKET.into());
+            b.host = Some("laptop".into());
+            ledger.0.insert("b".into(), b);
+
+            let out = close(&herdr, &mut ledger);
+
+            assert_eq!(out[1], expected, "a on {host:?}");
+        }
+    }
+
+    #[test]
     fn close_keeps_a_pane_a_socketless_entry_recorded_when_herdr_names_no_socket() {
         let root = tempfile::tempdir().unwrap();
         let (mut herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
@@ -3901,6 +3925,24 @@ mod tests {
             "refused: tab w1:t2 isn't a's to close: pane belongs to b"
         );
         assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_closes_a_confirmed_tab_whose_pane_id_an_entry_hosted_elsewhere_records() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let pane = reused_after_restart(&herdr, &mut ledger, &wt, false);
+        let mut b = record("b");
+        b.pane_id = pane;
+        b.socket = Some(FAKE_SOCKET.into());
+        b.host = Some("laptop".into());
+        ledger.0.insert("b".into(), b);
+
+        let (result, _) = close_confirming(&herdr, &mut ledger, "w1:t2", None);
+
+        result.unwrap();
+        assert!(herdr.tabs().is_empty());
     }
 
     #[test]

@@ -1054,10 +1054,13 @@ impl HerdRound<'_> {
         warn_once(&mut warned.lock_waits, problem, warn);
         let locked = locked.unwrap_or_default();
         let budget = self.budget;
-        let workers = ledger
-            .entries()?
-            .into_values()
-            .filter(|e| !e.retired && !e.may_be_lead() && e.herd.as_deref() == Some(herd));
+        // Feed keeps a worker hosted elsewhere, and its slot; its own host checks it.
+        let workers = ledger.entries()?.into_values().filter(|e| {
+            !e.retired
+                && !e.may_be_lead()
+                && e.herd.as_deref() == Some(herd)
+                && e.hosted_elsewhere(ledger.host()).is_none()
+        });
         let after_merge = queue.as_ref().is_some_and(|q| !q.after_merge.is_empty());
         let mut events = vec![];
         let mut failing = vec![];
@@ -2484,8 +2487,12 @@ fn reader(ledger: &dyn Ledger, req: &Request, warn: &mut dyn FnMut(&str)) -> Res
     // Pane ids repeat across herdrs, but this may be a lead whose recorded socket is stale.
     let on_other_socket = || {
         let pane = req.own_pane?;
-        let on_pane =
-            |e: &&AgentRecord| !e.retired && e.is_lead() && e.is_own_pane(pane, req.own_lineage);
+        let on_pane = |e: &&AgentRecord| {
+            !e.retired
+                && e.is_lead()
+                && e.hosted_elsewhere(ledger.host()).is_none()
+                && e.is_own_pane(pane, req.own_lineage)
+        };
         entries.values().find(on_pane).map(|lead| {
             format!(
                 "pane {pane} holds lead {} on socket {}, but this watch's socket is {}",
@@ -6046,6 +6053,52 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_hosted_elsewhere_on_this_pane_and_socket_reads_as_the_shepherd() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ledger, _herdr) = socketed_lead(dir.path());
+        let req = Request {
+            own_socket: Some(Path::new("/run/live.sock")),
+            ..from_pane("w9:p0")
+        };
+        assert!(matches!(
+            reader(&ledger, &req, &mut |_| {}).unwrap(),
+            Reader::Lead { .. }
+        ));
+
+        ledger.0.get_mut("lead-cards").unwrap().host = Some("laptop".into());
+
+        assert!(matches!(
+            reader(&ledger, &req, &mut |_| {}).unwrap(),
+            Reader::Shepherd(_)
+        ));
+    }
+
+    #[test]
+    fn a_lead_hosted_elsewhere_in_this_pane_id_warns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ledger, herdr) = socketed_lead(dir.path());
+        ledger.0.get_mut("lead-cards").unwrap().host = Some("laptop".into());
+        let req = Request {
+            own_socket: Some(Path::new("/run/dev.sock")),
+            ..from_pane("w9:p0")
+        };
+        let mut warnings = vec![];
+
+        watch(
+            &herdr,
+            &ledger,
+            &FileMailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
+            &req,
+            &mut steps(|_| {}),
+            &mut |w| warnings.push(w.to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(warnings, Vec::<String>::new());
+    }
+
+    #[test]
     fn a_workers_pane_on_its_own_socket_warns_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr) = led_world(dir.path());
@@ -7030,6 +7083,18 @@ mod tests {
             world.touch("merged-1", "");
             world.touch("done-1", "");
             assert_eq!(world.once("w9:p0").unwrap(), woke, "max {max}");
+        }
+    }
+
+    #[test]
+    fn a_worker_hosted_elsewhere_frees_no_slot_and_is_never_said_merged() {
+        for file in ["merged-1", "done-1"] {
+            let mut world = Checked::new();
+            world.edit_herd(|herd| herd.replace("max = 2", "max = 1"));
+            world.ledger.0.get_mut("lh-1").unwrap().host = Some("laptop".into());
+            world.touch("tasks", "1\n2\n3\n");
+            world.touch(file, "");
+            assert_eq!(world.once("w9:p0"), None, "{file}");
         }
     }
 

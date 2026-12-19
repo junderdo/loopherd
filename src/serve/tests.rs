@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::Path;
@@ -14,6 +15,7 @@ use crate::herd_log::{
     Appended, Event, Fold, Follow, Followed, HerdLog, InProcessLog, LogError, Snapshot, bodies,
     herd_log_conformance,
 };
+use crate::ledger::AgentRecord;
 use crate::platform;
 
 const TOKEN: &str = "tok-laptop-0123456789";
@@ -451,19 +453,32 @@ fn a_certificate_other_than_the_pinned_one_is_refused_before_the_token_is_sent()
     assert_eq!(heard.join().unwrap(), Vec::<u8>::new());
 }
 
+/// A ledger of one unretired member per herd in `herds`, stamped `host`.
+fn live_in(herds: &[&str], host: Option<&str>) -> BTreeMap<String, AgentRecord> {
+    let member = |herd: &&str| {
+        let record = json!({
+            "name": format!("{herd}-1"), "pane_id": "p", "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-17T00:00:00Z", "retired": false, "herd": herd, "host": host,
+        });
+        (format!("{herd}-1"), serde_json::from_value(record).unwrap())
+    };
+    herds.iter().map(member).collect()
+}
+
 fn joining(
     running: &Running,
     config_dir: &Path,
-    live: &[String],
+    live: &[&str],
     typed: &str,
 ) -> (anyhow::Result<()>, String) {
-    joining_as(running, config_dir, live, typed, false)
+    joining_as(running, config_dir, &live_in(live, None), typed, false)
 }
 
 fn joining_as(
     running: &Running,
     config_dir: &Path,
-    live: &[String],
+    members: &BTreeMap<String, AgentRecord>,
     typed: &str,
     host: bool,
 ) -> (anyhow::Result<()>, String) {
@@ -474,7 +489,7 @@ fn joining_as(
             url: &url,
             device: "laptop-2",
             config_dir,
-            live_herds: live,
+            members,
             host,
         },
         &mut typed.as_bytes(),
@@ -519,13 +534,69 @@ fn join_refuses_with_a_live_embedded_herd_naming_it_before_asking_for_a_code() {
     let dir = TempDir::new().unwrap();
     let laptop = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    let live = ["alpha".to_string(), "beta".to_string()];
-    let (joined, said) = joining(&running, laptop.path(), &live, "");
+    let (joined, said) = joining(&running, laptop.path(), &["alpha", "beta"], "");
     let refusal = format!("{:#}", joined.unwrap_err());
     assert!(refusal.contains("alpha, beta"), "{refusal}");
     assert_eq!(said, "");
     assert!(!laptop.path().join("authority").exists());
     assert!(!laptop.path().join("config.toml").exists());
+}
+
+#[test]
+fn a_rejoin_under_another_device_refuses_naming_the_members_that_carry_the_old_one() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let carried = live_in(&["alpha", "beta"], Some("laptop"));
+    let labelled = |laptop: &Path| {
+        std::fs::write(laptop.join("config.toml"), "host = \"laptop\"\n").unwrap();
+    };
+    let paired = |laptop: &Path| {
+        std::fs::create_dir_all(laptop.join("authority")).unwrap();
+        let client = r#"{"url": "https://desk.lan:7443", "device": "laptop", "token": "t"}"#;
+        std::fs::write(laptop.join("authority/client.json"), client).unwrap();
+    };
+    type Setup<'a> = &'a dyn Fn(&Path);
+    let cases: [(Setup, bool); 2] = [(&labelled, false), (&paired, true)];
+    for (setup, host) in cases {
+        let laptop = TempDir::new().unwrap();
+        setup(laptop.path());
+        let before = std::fs::read_dir(laptop.path()).unwrap().count();
+
+        let (joined, said) = joining_as(&running, laptop.path(), &carried, "", host);
+
+        let refusal = format!("{:#}", joined.unwrap_err());
+        assert_eq!(
+            refusal,
+            "joining as laptop-2 would leave this machine's unretired members on laptop \
+             looking hosted elsewhere: alpha-1, beta-1; retire them, or join with --device laptop",
+            "host {host}"
+        );
+        assert_eq!(said, "");
+        assert_eq!(std::fs::read_dir(laptop.path()).unwrap().count(), before);
+    }
+}
+
+#[test]
+fn rejoining_as_the_herds_host_leaves_its_laptops_members_alone() {
+    let dir = TempDir::new().unwrap();
+    let desktop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    std::fs::write(desktop.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+    let laptops = live_in(&["alpha"], Some("laptop"));
+
+    let (joined, _) = joining_as(
+        &running,
+        desktop.path(),
+        &laptops,
+        &format!("{code}\n"),
+        true,
+    );
+
+    joined.unwrap();
 }
 
 #[test]
@@ -537,7 +608,7 @@ fn joining_as_the_host_of_live_herds_pairs_and_names_the_authority_as_the_one_it
         .issue(SystemTime::now(), None)
         .unwrap()
         .code;
-    let live = ["alpha".to_string()];
+    let live = live_in(&["alpha"], None);
     let (joined, said) = joining_as(&running, desktop.path(), &live, &format!("{code}\n"), true);
     joined.unwrap();
     assert!(said.contains("loopherd host"), "{said}");

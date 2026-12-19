@@ -889,6 +889,46 @@ fn a_member_writes_its_handoff_from_stdin_into_its_own_handoff_dir() {
 }
 
 #[test]
+fn a_handoff_skips_a_member_hosted_elsewhere_in_the_same_pane_and_socket() {
+    use std::io::Write;
+    let state = tempfile::tempdir().unwrap();
+    write_ledger(state.path());
+    let ledger = state.path().join("loopherd/ledger.json");
+    let mut entries: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&ledger).unwrap()).unwrap();
+    let mut away = entries["lh-2"].clone();
+    away["name"] = "aaa-away".into();
+    away["host"] = "laptop".into();
+    entries["aaa-away"] = away;
+    fs::write(&ledger, entries.to_string()).unwrap();
+    let config = state.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "host = \"desk\"\n").unwrap();
+
+    let mut child = loopherd(state.path(), Some("w1:p2"), &["handoff"])
+        .env("LOOPHERD_CONFIG_DIR", &config)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"at step 3\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(handoff_of(state.path())).unwrap(),
+        "at step 3\n"
+    );
+    assert!(!state.path().join("loopherd/handoffs/aaa-away").exists());
+}
+
+#[test]
 fn a_stray_pane_writes_no_handoff() {
     let state = tempfile::tempdir().unwrap();
     write_ledger(state.path());
