@@ -41,14 +41,33 @@ fn path(state: &Path, socket: &Path, pane: &str) -> PathBuf {
     dir(state, socket).join(format!("{pane}.json"))
 }
 
+/// Records the view and clears its socket's gone-stamp: the herdr is back.
 pub fn record(state: &Path, view: &OpenView) -> Result<()> {
+    record_racing(state, view, || {})
+}
+
+/// `before_persist` runs where another process's sweep can remove the dir.
+fn record_racing(state: &Path, view: &OpenView, mut before_persist: impl FnMut()) -> Result<()> {
+    let dir = dir(state, &view.socket);
     let path = path(state, &view.socket, &view.pane);
     let written = || format!("write {}", path.display());
-    fs::create_dir_all(dir(state, &view.socket)).with_context(written)?;
+    fs::create_dir_all(&dir).with_context(written)?;
     // Written beside the views, not among them, so a reopen never reads half a record.
     let mut temp = tempfile::NamedTempFile::new_in(state).with_context(written)?;
     serde_json::to_writer_pretty(&mut temp, view).with_context(written)?;
-    temp.persist(&path).with_context(written)?;
+    let _ = fs::remove_file(gone_stamp(&dir));
+    for attempt in 1.. {
+        before_persist();
+        match temp.persist(&path) {
+            Ok(_) => break,
+            // A sweep removed the emptied dir; make it again.
+            Err(e) if e.error.kind() == io::ErrorKind::NotFound && attempt < 3 => {
+                temp = e.file;
+                fs::create_dir_all(&dir).with_context(written)?;
+            }
+            Err(e) => return Err(e.error).with_context(written),
+        }
+    }
     Ok(())
 }
 
@@ -278,7 +297,7 @@ fn reopen_one(
         _ => &view.pane,
     };
     let mut running = None;
-    for open in views_in_tab_of(herdr, &restored) {
+    for open in views_in_tab_of(herdr, &restored)? {
         if open == view.pane {
             continue;
         }
@@ -318,15 +337,15 @@ fn reopen_one(
 
 /// Told apart from a bare shell by its process, as focusing it would
 /// switch the human's tab. With no argv from herdr, a `loopherd` process
-/// is taken for the view, sparing a live view from being closed.
+/// is taken for the view, sparing a live view from being closed. The
+/// plugin's view runs `sh loopherd.sh view` until the wrapper execs loopherd.
 fn runs_view(herdr: &dyn Herdr, pane: &str) -> Result<bool> {
+    let named = |path: &str, name: &str| Path::new(path).file_name().is_some_and(|n| n == name);
     let is_view = |p: &ForegroundProcess| match p.argv.as_slice() {
         [] => p.name == "loopherd",
+        [.., wrapper, view] if named(wrapper, "loopherd.sh") && view == VIEW => true,
         [bin, rest @ ..] => {
-            Path::new(bin)
-                .file_name()
-                .is_some_and(|name| name == "loopherd")
-                && rest.first().map(String::as_str) == Some(VIEW)
+            named(bin, "loopherd") && rest.first().map(String::as_str) == Some(VIEW)
         }
     };
     Ok(herdr.foreground_processes(pane)?.iter().any(is_view))
@@ -582,6 +601,79 @@ mod tests {
         assert!(lines[0].contains("still runs"), "{lines:?}");
         assert!(herdr.has_pane(&running));
         assert_eq!(herdr.plugin_panes().len(), 1);
+    }
+
+    #[test]
+    fn a_running_view_whose_probe_fails_keeps_its_pane_and_record() {
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = restarted();
+        let running = with_view_running(&herdr, state.path());
+        herdr.fail_process_info_of = Some(running.clone());
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(lines[0].contains("record kept"), "{lines:?}");
+        assert!(herdr.has_pane(&running));
+        assert_eq!(herdr.plugin_panes().len(), 1);
+        assert!(view_path(state.path(), &running).exists());
+    }
+
+    /// `restarted()`, with a second pane in the tab named as the view is.
+    fn with_view_named_pane(herdr: &FakeHerdr) -> String {
+        let candidate = herdr.split("w1:t1", Path::new("/src"));
+        herdr.set_label(&candidate, "loopherd view");
+        candidate
+    }
+
+    #[test]
+    fn a_view_named_pane_whose_probe_fails_keeps_the_record_and_the_bare_pane() {
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = restarted();
+        let candidate = with_view_named_pane(&herdr);
+        herdr.fail_process_info_of = Some(candidate);
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(lines[0].contains("record kept"), "{lines:?}");
+        assert!(herdr.has_pane("w1:p2"));
+        assert!(herdr.plugin_panes().is_empty());
+        assert!(view_path(state.path(), "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_view_still_in_the_plugins_wrapper_counts_as_running() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = restarted();
+        let starting = with_view_named_pane(&herdr);
+        herdr.set_foreground(&starting, "sh", &["sh", "loopherd.sh", "view"]);
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(
+            lines[0].contains(&format!("already runs in {starting}")),
+            "{lines:?}"
+        );
+        assert!(herdr.plugin_panes().is_empty());
+    }
+
+    #[test]
+    fn a_failed_pane_listing_keeps_the_record_and_opens_no_view() {
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = restarted();
+        herdr
+            .open_plugin_pane("view", &split_off("w1:p1", Side::Right), &[])
+            .unwrap();
+        herdr.fail_panes_in = true;
+        record(state.path(), &view_in("w1:p2", "w1:p1")).unwrap();
+
+        let lines = reopen_here(&herdr, state.path());
+
+        assert!(lines[0].contains("record kept"), "{lines:?}");
+        assert!(herdr.has_pane("w1:p2"));
+        assert_eq!(herdr.plugin_panes().len(), 1);
+        assert!(view_path(state.path(), "w1:p2").exists());
     }
 
     #[test]
@@ -886,6 +978,37 @@ mod tests {
         sweep_at(state.path(), t0 + MONTH);
 
         assert!(path(state.path(), &socket, "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_herdr_that_comes_back_and_records_a_view_restarts_the_month() {
+        let state = tempfile::tempdir().unwrap();
+        let named = Path::new("/nonexistent/named.sock");
+        record(state.path(), &on_socket(named, "w1:p2")).unwrap();
+        let t0 = SystemTime::now();
+        sweep_at(state.path(), t0);
+        record(state.path(), &on_socket(named, "w1:p3")).unwrap();
+
+        sweep_at(state.path(), t0 + MONTH);
+
+        assert!(path(state.path(), named, "w1:p3").exists());
+    }
+
+    #[test]
+    fn a_record_whose_dir_a_sweep_removes_before_it_lands_still_lands() {
+        let state = tempfile::tempdir().unwrap();
+        let named = Path::new("/nonexistent/named.sock");
+        let mut swept = false;
+
+        record_racing(state.path(), &on_socket(named, "w1:p2"), || {
+            if !swept {
+                fs::remove_dir(dir(state.path(), named)).unwrap();
+                swept = true;
+            }
+        })
+        .unwrap();
+
+        assert!(path(state.path(), named, "w1:p2").exists());
     }
 
     #[test]
