@@ -1623,6 +1623,7 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
 
     let stop = Arc::new(AtomicBool::new(false));
     let laptop_stop = AtomicBool::new(false);
+    let mut on_laptop = vec![];
     let deadline = Instant::now() + Duration::from_secs(20);
     std::thread::scope(|scope| {
         let stopping = stop.clone();
@@ -1702,6 +1703,7 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
             laptop_stop.store(true, Ordering::SeqCst);
         });
         laptop.run(&laptop_stop).unwrap();
+        on_laptop = reporting.mailboxes().history("pr-7").unwrap().0;
         // As a restart does, before it keeps a place in the outbox.
         assert_eq!(
             outbox.send(&*laptop_log, &mut BTreeMap::new()),
@@ -1715,9 +1717,6 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
     let ledger = desk.ledger().entries().unwrap();
     assert_eq!(ledger["pr-7"].host.as_deref(), Some("laptop"));
     let (history, _) = desk.mailboxes().history("pr-7").unwrap();
-    let (on_laptop, _) = crate::report::FileMailboxes::in_state(&state)
-        .history("pr-7")
-        .unwrap();
     assert_eq!(history, on_laptop);
     let reports: Vec<_> = history.iter().filter_map(|e| e.report()).collect();
     assert_eq!(reports, [(Kind::Done, "merged")]);
