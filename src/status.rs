@@ -374,17 +374,9 @@ pub fn lead_wait_of(
 pub fn mark_lead_waits(view: &mut View, paths: Option<&Paths>, now: SystemTime) -> Vec<String> {
     let mut problems = vec![];
     for herd in &mut view.herds {
-        let max_waiting = match paths.map(|paths| herd::max_waiting(paths, &herd.name)) {
-            Some(Ok(max_waiting)) => max_waiting,
-            Some(Err(e)) => {
-                problems.push(format!(
-                    "warning: {}'s max_waiting is unreadable, not saturating: {e:#}",
-                    herd.name
-                ));
-                None
-            }
-            None => None,
-        };
+        let (max_waiting, problem) =
+            paths.map_or((None, None), |paths| herd::max_waiting(paths, &herd.name));
+        problems.extend(problem);
         herd.lead_wait = Some(lead_wait(&herd.members, max_waiting, now));
     }
     problems
@@ -2094,6 +2086,10 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     fn status_text(herdr: &FakeHerdr, ledger: &MemLedger, dir: &Path) -> String {
+        status_as(herdr, ledger, dir, PLAIN)
+    }
+
+    fn status_as(herdr: &FakeHerdr, ledger: &MemLedger, dir: &Path, format: Format) -> String {
         let mailboxes = FileMailboxes::at(dir);
         let mailboxes = Subagents {
             mailboxes: &mailboxes,
@@ -2106,7 +2102,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             &not_paused(),
             None,
             options,
-            PLAIN,
+            format,
             Some(&mailboxes),
             &WatchLocks::in_dir(dir),
         );
@@ -2888,6 +2884,25 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     #[test]
+    fn json_carries_each_herds_wait_on_its_lead_and_saturation() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let herdr = two_members_waiting_on_their_lead(mailboxes.path());
+        let json = status_as(&herdr, &ledger(), mailboxes.path(), Format::Json);
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let prs = json["herds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["name"] == "prs")
+            .unwrap();
+        assert_eq!(
+            prs["lead_wait"],
+            serde_json::json!({"waiting": 2, "oldest_minutes": 60, "saturated": true}),
+            "{json}"
+        );
+    }
+
+    #[test]
     fn a_herd_with_no_member_waiting_on_its_lead_shows_no_wait() {
         let mailboxes = tempfile::tempdir().unwrap();
         let herdr = FakeHerdr::new(&[("w1", "main")])
@@ -2924,7 +2939,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         let herdr = two_members_waiting_on_their_lead(mailboxes.path());
         let herd = "repo = \"/r\"\n[queue]\nsource = \"echo 1\"\nmax = 3\nmax_waiting = 0\n";
         let out = herd_file_status(&herdr, &ledger(), mailboxes.path(), herd);
-        let warning = "warning: prs's max_waiting is unreadable, not saturating: ";
+        let warning = "warning: prs's max_waiting is unreadable, saturating as if unset: ";
         assert!(out.stderr.contains(warning), "{}", out.stderr);
         assert!(
             out.stdout
