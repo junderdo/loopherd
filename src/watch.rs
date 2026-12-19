@@ -1421,7 +1421,8 @@ struct Unled<'a> {
     watch_locks: &'a WatchLocks,
     /// The shepherd's herdr, whose leads' watch locks are on this host.
     here: Option<PathBuf>,
-    /// The open leads, by spawn, whose watch lock was free on the last round.
+    /// The open leads, by spawn, whose watch lock was free on this run's last
+    /// round; a new run starts empty, so two free rounds are counted per run.
     unwatched: HashSet<String>,
 }
 
@@ -9279,7 +9280,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_link_at_the_shepherds_fired_mark_warns_once_and_the_lead_still_says_merged() {
+    fn a_link_at_the_shepherds_fired_mark_warns_once_over_rounds_and_the_lead_says_merged() {
         let mut world = Checked::new().attended(true);
         let grill = AgentRecord {
             attended: Some(Default::default()),
@@ -9316,6 +9317,28 @@ mod tests {
         );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("watch.fired"), "{warnings:?}");
+
+        let req = Request {
+            timeout: Some(Duration::from_secs(70)),
+            ..world.request("w9:p0")
+        };
+        let mut later = vec![];
+        let mut polls = 0;
+        let woke = watch(
+            &world.herdr,
+            &world.ledger,
+            &FileMailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
+            &req,
+            // Check rounds run at 0s and 60s; a poll is 2s.
+            &mut steps(|poll| polls = poll),
+            &mut |w| later.push(w.to_string()),
+        );
+
+        assert!(woke.unwrap().is_none());
+        assert!(polls > 30, "{polls} polls end before the 60s round");
+        assert!(dir.join("watch.fired").is_symlink());
+        assert_eq!(later, Vec::<String>::new());
     }
 
     #[cfg(unix)]
