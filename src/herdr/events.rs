@@ -507,7 +507,6 @@ mod tests {
         let (gave_up, given_up) = mpsc::channel::<()>();
         let (closed, saw_close) = mpsc::channel();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
             let mut stream = listener.accept().unwrap();
             let _ = accepted.send(());
             let _ = given_up.recv();
