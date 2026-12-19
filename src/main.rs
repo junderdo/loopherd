@@ -5211,12 +5211,14 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")] // /proc
     fn a_child_another_thread_starts_while_a_waiter_spawns_never_holds_its_claim() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();
+        // /proc's fd links give resolved paths, so a TMPDIR through a symlink must match them.
+        let root = dir.path().canonicalize().unwrap();
         let claims: Vec<_> = (0..30)
-            .map(|n| dir.path().join(format!("w{n}.waiter.lock")))
+            .map(|n| root.join(format!("w{n}.waiter.lock")))
             .collect();
         let spawning = AtomicBool::new(true);
         let bystanders = std::thread::scope(|scope| {
