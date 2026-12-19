@@ -406,18 +406,18 @@ impl Paths {
         Paths::of(&crate::authority::EmbeddedAuthority::from_env()?)
     }
 
-    /// `authority`'s herd definitions and local paths, with the config dir
-    /// from [`config_dir_from_env`].
+    /// `authority`'s herd definitions, config dir and local paths.
     pub fn of(authority: &crate::authority::EmbeddedAuthority) -> Result<Paths> {
         let home = home_from_env()?;
         let local = authority.local_paths();
         let state = local.state.to_path_buf();
+        let config = local.config.context(crate::dirs::Unset::Config)?;
         let definitions_dir = local.definitions.context(crate::dirs::Unset::Config)?;
         let claude_config_dir = crate::credentials::claude_config_dir(&|n| std::env::var_os(n));
         Ok(Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
-            config: config_dir_from_env().context(crate::dirs::Unset::Config)?,
+            config: config.to_path_buf(),
             definitions_dir: definitions_dir.to_path_buf(),
             definitions: authority.shared_herds(),
             claude_json: claude_config_dir
@@ -578,13 +578,21 @@ pub fn members(ledger: &dyn Ledger, herd: &str) -> Result<usize> {
         .count())
 }
 
-/// Whether `herd` has a herd file in `herds` or any ledger record, retired included.
+/// Whether `herd` has a herd file in `herds` or any ledger record, retired
+/// included. Fails with why `herds` can't tell, for a herd the ledger lacks.
 pub fn known(herds: &dyn Herds, ledger: &dyn Ledger, herd: &str) -> Result<bool> {
-    if is_name(herd) && herds.defines(herd).unwrap_or(false) {
+    let defined = match is_name(herd) {
+        true => herds.defines(herd),
+        false => Ok(false),
+    };
+    if matches!(defined, Ok(true)) {
         return Ok(true);
     }
     let entries = ledger.entries().context("ledger")?;
-    Ok(entries.values().any(|e| e.herd.as_deref() == Some(herd)))
+    if entries.values().any(|e| e.herd.as_deref() == Some(herd)) {
+        return Ok(true);
+    }
+    defined.with_context(|| format!("herd {herd}"))
 }
 
 /// Whether `record` counts against its herd's queue `max`: an open worker
@@ -2130,6 +2138,19 @@ mod tests {
             std::sync::Arc::as_ptr(&shared),
         ));
         assert_eq!(paths.state, dir.path());
+    }
+
+    #[test]
+    fn paths_of_an_authority_keep_config_toml_in_the_authoritys_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let authority =
+            crate::authority::EmbeddedAuthority::new(&dir.path().join("state"), Some(&config));
+
+        let paths = Paths::of(&authority).unwrap();
+
+        assert_eq!(config_file(&paths), config.join("config.toml"));
+        assert_eq!(paths.definitions_dir, config.join("herds"));
     }
 
     #[test]
