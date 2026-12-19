@@ -1909,6 +1909,7 @@ pub fn template(
             prompt: None,
             queue: None,
             elsewhere: vec![],
+            on_apply: None,
         });
     }
     let prompt_file = grill_file(paths, &herd.name);
@@ -1923,6 +1924,7 @@ pub fn template(
         prompt: Some((prompt_name(paths, &herd.name, HerdPrompt::Grill), prompt)),
         queue: None,
         elsewhere: vec![],
+        on_apply: None,
     })
 }
 
@@ -1952,23 +1954,72 @@ fn routed(paths: &Paths, herd: &mut Herd, template: Template) -> Result<herd::Ne
     };
     let (before, _) = render(false)?;
     let (after, rendered) = render(true)?;
-    let (table, prompt, elsewhere) = match template {
+    let (table, prompt, elsewhere, on_apply) = match template {
         Template::GrillBatch => {
             let prompt = rendered
                 .files
                 .into_iter()
                 .find(|(path, _)| *path == batch_file)
                 .map(|(_, text)| (prompt_name(paths, &herd.name, HerdPrompt::GrillBatch), text));
-            (rendered.grill_batch, prompt, grill_batch_elsewhere(herd))
+            (
+                rendered.grill_batch,
+                prompt,
+                grill_batch_elsewhere(herd),
+                None,
+            )
         }
-        _ => (rendered.wayfinding, None, vec![]),
+        _ => (
+            rendered.wayfinding,
+            None,
+            vec![],
+            Some(wayfinding_on_apply(herd)),
+        ),
     };
     Ok(herd::NewTemplate {
         table,
         prompt,
         queue: Some(herd::RoutedQueue { before, after }),
         elsewhere,
+        on_apply,
     })
+}
+
+/// What init does for wayfinding beyond the herd file: on a GitHub tracker,
+/// creates the wayfinding labels the repo lacks.
+fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
+    let github = (herd.github.clone()).filter(|_| herd.tracker.kind == tracker::Kind::GitHub);
+    Box::new(move || {
+        let mut done = vec![];
+        if let Some(github) = &github {
+            let wanted = wayfinding_labels();
+            match create_labels(&github.token, &github.slug, &wanted) {
+                Ok(created) => done.extend(created.into_iter().map(|line| (line, String::new()))),
+                Err(e) => done.push((
+                    format!(
+                        "Not created: labels on {}, as {e:#}. Init creates each where missing with:",
+                        github.slug
+                    ),
+                    label_creates(github, &wanted),
+                )),
+            }
+        }
+        done
+    })
+}
+
+/// The `gh label create` line for each of `labels` on the herd's repo, as its account.
+fn label_creates(github: &GitHub, labels: &[(&str, &str, &str)]) -> String {
+    labels
+        .iter()
+        .map(|(name, description, color)| {
+            format!(
+                "GH_TOKEN=$(gh auth token --user {}) gh label create {name} --repo {} \
+                 --description {description:?} --color {color}",
+                github.account, github.slug
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What init writes for a batch grill outside the herd file and its prompt,
@@ -2005,22 +2056,16 @@ fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
     if let Some(github) = &herd.github
         && herd.tracker.kind == tracker::Kind::GitHub
     {
-        let creates = wanted_labels(&herd.tracker.labels, None, false, true)
+        let batch: Vec<_> = wanted_labels(&herd.tracker.labels, None, false, true)
             .into_iter()
             .filter(|(name, ..)| ["grilling", "grill:batch"].contains(name))
-            .map(|(name, description, color)| {
-                format!(
-                    "GH_TOKEN=$(gh auth token --user {}) gh label create {name} --repo {} \
-                     --description {description:?} --color {color}",
-                    github.account, github.slug
-                )
-            });
+            .collect();
         elsewhere.push((
             format!(
                 "Not created: labels on {}. Init creates each where missing with:",
                 github.slug
             ),
-            creates.collect::<Vec<_>>().join("\n"),
+            label_creates(github, &batch),
         ));
     }
     elsewhere
@@ -2648,10 +2693,12 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
         Some(github) if tracker.kind == tracker::Kind::GitHub => create_labels(
             &github.token,
             &github.slug,
-            &tracker.labels,
-            herd_label(&herd).as_deref(),
-            herd.wayfinding,
-            herd.grill_batch,
+            &wanted_labels(
+                &tracker.labels,
+                herd_label(&herd).as_deref(),
+                herd.wayfinding,
+                herd.grill_batch,
+            ),
         )?,
         _ => vec![],
     };
@@ -3161,9 +3208,7 @@ fn wanted_labels<'a>(
     ];
     wanted.extend(herd_label.map(|label| (label, "Feeds the herd it names", "C5DEF5")));
     if wayfinding {
-        wanted.extend(
-            WAYFINDING_SKILLS.map(|(label, _, description)| (label, description, "1D76DB")),
-        );
+        wanted.extend(wayfinding_labels());
     }
     if grill_batch {
         wanted.extend([
@@ -3178,17 +3223,12 @@ fn wanted_labels<'a>(
     wanted
 }
 
-/// Creates each label the herd's queue and workers use that the repo lacks,
-/// one line per label created.
-fn create_labels(
-    token: &str,
-    slug: &str,
-    labels: &tracker::Labels,
-    herd_label: Option<&str>,
-    wayfinding: bool,
-    grill_batch: bool,
-) -> Result<Vec<String>> {
-    let wanted = wanted_labels(labels, herd_label, wayfinding, grill_batch);
+fn wayfinding_labels() -> [(&'static str, &'static str, &'static str); 3] {
+    WAYFINDING_SKILLS.map(|(label, _, description)| (label, description, "1D76DB"))
+}
+
+/// Creates each of `wanted` that the repo lacks, one line per label created.
+fn create_labels(token: &str, slug: &str, wanted: &[(&str, &str, &str)]) -> Result<Vec<String>> {
     let existing = gh(
         Some(token),
         &[
@@ -3198,7 +3238,7 @@ fn create_labels(
     )?;
     let existing: Vec<&str> = existing.lines().collect();
     let mut created = vec![];
-    for (name, description, color) in wanted {
+    for &(name, description, color) in wanted {
         if existing
             .iter()
             .any(|label| label.eq_ignore_ascii_case(name))

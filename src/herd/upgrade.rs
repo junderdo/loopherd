@@ -45,7 +45,13 @@ pub struct NewTemplate {
     /// What init also writes for it beyond the herd file and its prompt, each
     /// a heading naming where, and the text; shown, never written.
     pub elsewhere: Vec<(String, String)>,
+    /// What init also does for it beyond the herd file and its prompt, run
+    /// once the template is added; each heading says what it did or left
+    /// undone, over any text the human needs.
+    pub on_apply: Option<OnApply>,
 }
+
+pub type OnApply = Box<dyn Fn() -> Vec<(String, String)>>;
 
 /// The `[queue]` init writes without and with a routed template. The template
 /// and its routing are added together or not at all.
@@ -996,6 +1002,8 @@ fn upgrade_herd(
                                 "Not applied: {} changed while the offer waited.",
                                 file.display()
                             )?;
+                        } else if let Some(on_apply) = &new.on_apply {
+                            show_elsewhere(out, &on_apply())?;
                         }
                         false
                     } else {
@@ -1234,6 +1242,7 @@ merge = false # the human merges
                 prompt: Some(("h-grill.md".into(), "grill {number}\n".into())),
                 queue: None,
                 elsewhere: vec![],
+                on_apply: None,
             },
             "wayfinding" => NewTemplate {
                 table:
@@ -1250,6 +1259,7 @@ merge = false # the human merges
                     ),
                 }),
                 elsewhere: vec![],
+                on_apply: None,
             },
             _ => bail!("no template {template}"),
         })

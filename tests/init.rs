@@ -9118,6 +9118,40 @@ fn herd_upgrade_skips_wayfinding_over_a_source_the_human_edited() {
     );
 }
 
+#[test]
+fn herd_upgrade_creates_a_github_herds_missing_wayfinding_labels_as_init_does() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    fixture.gh_json("labels.json", r#"[{"name": "Wayfinding:Domain"}]"#);
+    fs::remove_file(fixture.gh_dir().join("calls")).unwrap();
+
+    // Takes wayfinding and declines the grill-batch offered after it.
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let calls = fixture.gh_calls();
+    assert!(
+        calls.contains(
+            "label create wayfinding:research --repo acme/widgets \
+             --description Resolved with the research skill --color 1D76DB"
+        ),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("label create wayfinding:prototype --repo acme/widgets"),
+        "{calls}"
+    );
+    assert!(!calls.contains("label create wayfinding:domain"), "{calls}");
+    assert!(!calls.contains("label create ready-for-agent"), "{calls}");
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("created label wayfinding:research in acme/widgets"),
+        "{shown}"
+    );
+}
+
 /// The route line init wrote before it ordered the wayfinding labels.
 const API_ORDER_ROUTE: &str = r#"([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0])"#;
 
