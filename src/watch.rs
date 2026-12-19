@@ -10242,6 +10242,26 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_false_members_done_and_stop_still_wake_the_watch_that_reads_it() {
+        let mut led = Checked::new();
+        led.herdr.set_status("lh-1", AgentStatus::Idle);
+        let mut unled = Checked::unled();
+        for world in [&mut led, &mut unled] {
+            world.open_groom();
+            let dir = world.reports();
+            put(&dir, "groom-cards", Body::Start { resumed: false });
+            send(&world.ledger, &dir, "groom-cards", Kind::Done, "groomed 3");
+            put(&dir, "groom-cards", stop(0, 0));
+        }
+        let want = [
+            "groom-cards done 2026-11-01 09:00 UTC groomed 3",
+            "groom-cards finished",
+        ];
+        assert_eq!(led.once("w9:p0").unwrap(), want);
+        assert_eq!(unled.shepherd().unwrap(), want);
+    }
+
+    #[test]
     fn a_led_herds_slot_less_member_seen_working_gets_one_more_poll_for_its_stop_to_land() {
         let world = Checked::paused_with_slotless("groom-cards", false, AgentStatus::Working);
         let (woke, polls) = world.shepherd_until(None, |poll| {
