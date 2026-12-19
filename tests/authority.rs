@@ -128,6 +128,14 @@ fn code_in(said: &str) -> String {
         .to_string()
 }
 
+/// The pin in the `join … --pin <hex>` command `pair` printed.
+fn pin_in(said: &str) -> String {
+    said.split_once("--pin ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no --pin in {said}"))
+        .to_string()
+}
+
 fn read_json(path: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
@@ -141,6 +149,7 @@ fn a_laptop_pairs_joins_is_listed_and_is_revoked() {
     let (said, err, code) = desktop.run(&["pair"], "");
     assert_eq!(code, Some(0), "{err}");
     let pairing_code = code_in(&said);
+    let pin = pin_in(&said);
     assert!(said.contains("10 minutes"), "{said}");
     let pairing = desktop.config().join("authority/pairing.json");
     let pending = std::fs::read_to_string(&pairing).unwrap();
@@ -153,7 +162,7 @@ fn a_laptop_pairs_joins_is_listed_and_is_revoked() {
     assert_eq!(keys, ["code_sha256", "expires_at", "person"]);
 
     let (said, err, code) = laptop.run(
-        &["join", &url, "--device", "laptop"],
+        &["join", &url, "--device", "laptop", "--pin", &pin],
         &format!("{pairing_code}\n"),
     );
     assert_eq!(code, Some(0), "{said}{err}");
@@ -192,7 +201,7 @@ fn join(desktop: &Machine, url: &str, person: Option<&str>, device: &str) {
     assert_eq!(code, Some(0), "{err}");
     let laptop = Machine::new();
     let (said, err, code) = laptop.run(
-        &["join", url, "--device", device],
+        &["join", url, "--device", device, "--pin", &pin_in(&said)],
         &format!("{}\n", code_in(&said)),
     );
     assert_eq!(code, Some(0), "{said}{err}");
@@ -311,13 +320,7 @@ fn report(desktop: &Machine, kind: &str, text: &str) {
 }
 
 fn join_from(laptop: &Machine, desktop: &Machine, url: &str) {
-    let (said, err, code) = desktop.run(&["pair"], "");
-    assert_eq!(code, Some(0), "{err}");
-    let (said, err, code) = laptop.run(
-        &["join", url, "--device", "laptop"],
-        &format!("{}\n", code_in(&said)),
-    );
-    assert_eq!(code, Some(0), "{said}{err}");
+    paired_with(desktop, laptop, url, true);
 }
 
 /// `status --json` on `laptop` once it shows `lh-1` with `status`, within ten seconds.
@@ -554,13 +557,16 @@ impl TestRoot {
     }
 }
 
-fn paired_with(desktop: &Machine, laptop: &Machine, url: &str) -> String {
+/// Pairs `laptop` with `desktop`, passing `pair`'s `--pin` when `pinned`; what `join` said.
+fn paired_with(desktop: &Machine, laptop: &Machine, url: &str, pinned: bool) -> String {
     let (said, err, code) = desktop.run(&["pair"], "");
     assert_eq!(code, Some(0), "{err}");
-    let (said, err, code) = laptop.run(
-        &["join", url, "--device", "laptop"],
-        &format!("{}\n", code_in(&said)),
-    );
+    let pin = pin_in(&said);
+    let mut args = vec!["join", url, "--device", "laptop"];
+    if pinned {
+        args.extend(["--pin", &pin]);
+    }
+    let (said, err, code) = laptop.run(&args, &format!("{}\n", code_in(&said)));
     assert_eq!(code, Some(0), "{said}{err}");
     said
 }
@@ -578,7 +584,7 @@ fn an_authority_whose_certificate_chains_to_a_trusted_root_is_joined_without_a_p
     root.certify(&desktop);
     let (served, url) = serve(&desktop);
 
-    let said = paired_with(&desktop, &laptop, &url);
+    let said = paired_with(&desktop, &laptop, &url, false);
     assert!(
         said.contains("chains to a root this machine trusts"),
         "{said}"
@@ -616,12 +622,8 @@ fn a_self_signed_authority_is_pinned_and_refused_once_it_shows_another_certifica
     root.trusted_by(&laptop);
     let (served, url) = serve(&desktop);
 
-    let said = paired_with(&desktop, &laptop, &url);
-    assert!(
-        said.contains("certificate doesn't chain to a root this machine trusts"),
-        "{said}"
-    );
-    assert!(said.contains("shows certificate sha256 "), "{said}");
+    let said = paired_with(&desktop, &laptop, &url, true);
+    assert!(said.contains("matches --pin"), "{said}");
     let client = read_json(&laptop.config().join("authority/client.json"));
     assert_eq!(client["pin"].as_str().map(str::len), Some(64), "{client}");
 
@@ -631,4 +633,102 @@ fn a_self_signed_authority_is_pinned_and_refused_once_it_shows_another_certifica
     let (out, err, code) = laptop.run_loopherd(&["herds"], "");
     assert_ne!(code, Some(0), "{out}{err}");
     assert!(err.contains("isn't the paired one"), "{err}");
+}
+
+#[test]
+fn pair_prints_the_laptops_join_command_with_the_pin_and_no_bare_fingerprint() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+
+    let (said, err, code) = desktop.run(&["pair", "--url", "https://desk.lan:7443"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let pin = pin_in(&said);
+    assert_eq!(pin.len(), 64, "{said}");
+    assert!(pin.bytes().all(|b| b.is_ascii_hexdigit()), "{said}");
+    assert!(
+        said.contains(&format!(
+            "on a laptop, run: loopherd authority join https://desk.lan:7443 --pin {pin}\n"
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("certificate sha256"), "{said}");
+
+    let (said, err, code) = desktop.run(&["pair"], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        said.contains(&format!(
+            "on a laptop, run: loopherd authority join https://<host>:<port> --pin {pin}\n"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains("no phone link: set [authority] listen"),
+        "{said}"
+    );
+    assert!(!said.contains("certificate sha256"), "{said}");
+
+    let laptop = Machine::new();
+    paired_with(&desktop, &laptop, &url, true);
+    let client = read_json(&laptop.config().join("authority/client.json"));
+    assert_eq!(client["pin"], pin, "{client}");
+}
+
+#[test]
+fn a_join_without_a_pin_refuses_a_self_signed_authority_pointing_at_pair() {
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let (said, err, code) = desktop.run(&["pair"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let pin = pin_in(&said);
+
+    let (out, err, code) = laptop.run(
+        &["join", &url, "--device", "laptop"],
+        &format!("{}\n", code_in(&said)),
+    );
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(
+        err.contains("doesn't chain to a root this machine trusts"),
+        "{err}"
+    );
+    assert!(err.contains("loopherd authority pair"), "{err}");
+    assert!(!out.contains(&pin) && !err.contains(&pin), "{out}{err}");
+    assert!(!out.contains("pairing code"), "{out}");
+    assert!(!laptop.config().join("authority/client.json").exists());
+}
+
+#[test]
+fn a_pin_pins_even_a_trusted_certificate_and_a_rejoin_that_switches_mode_says_so() {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    root.trusted_by(&laptop);
+    root.certify(&desktop);
+    let (_served, url) = serve(&desktop);
+    let client_json = laptop.config().join("authority/client.json");
+
+    let said = paired_with(&desktop, &laptop, &url, false);
+    assert!(!said.contains("was pinned"), "{said}");
+    assert_eq!(read_json(&client_json).get("pin"), None);
+
+    desktop.run(&["revoke", "laptop"], "");
+    let said = paired_with(&desktop, &laptop, &url, true);
+    let pin = read_json(&client_json)["pin"].as_str().unwrap().to_string();
+    assert_eq!(pin.len(), 64);
+    assert!(
+        said.contains(&format!(
+            "{url} was trusted through the roots; now pinned to {pin}\n"
+        )),
+        "{said}"
+    );
+
+    desktop.run(&["revoke", "laptop"], "");
+    let said = paired_with(&desktop, &laptop, &url, false);
+    assert!(
+        said.contains(&format!(
+            "{url} was pinned to {pin}; now trusted through this machine's roots\n"
+        )),
+        "{said}"
+    );
+    assert_eq!(read_json(&client_json).get("pin"), None);
 }

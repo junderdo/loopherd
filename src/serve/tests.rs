@@ -281,7 +281,8 @@ fn trust(dir: &Path) -> Trust {
 }
 
 fn pair(running: &Running, code: &str, device: &str) -> Result<String, Refusal> {
-    let pairing = Pairing::connect(running.addrs()[0].into()).map_err(Refusal::transport)?;
+    let pairing = Pairing::connect(running.addrs()[0].into(), Some(running.fingerprint()))
+        .map_err(Refusal::transport)?;
     let pin = Certificate::Pinned(running.fingerprint());
     assert_eq!(pairing.certificate(), pin);
     pairing.pair(code, device)
@@ -497,12 +498,25 @@ fn joining(
     joining_as(running, config_dir, &live_in(live, None), typed, false)
 }
 
+/// Joins `running` with `--pin` set to its own fingerprint, as `pair` prints it.
 fn joining_as(
     running: &Running,
     config_dir: &Path,
     members: &BTreeMap<String, AgentRecord>,
     typed: &str,
     host: bool,
+) -> (anyhow::Result<()>, String) {
+    let pin = super::hex(&running.fingerprint());
+    joining_pinned(running, config_dir, members, typed, host, Some(&pin))
+}
+
+fn joining_pinned(
+    running: &Running,
+    config_dir: &Path,
+    members: &BTreeMap<String, AgentRecord>,
+    typed: &str,
+    host: bool,
+    pin: Option<&str>,
 ) -> (anyhow::Result<()>, String) {
     let url = format!("https://{}", running.addrs()[0]);
     let mut out = Vec::new();
@@ -513,6 +527,7 @@ fn joining_as(
             config_dir,
             members,
             host,
+            pin,
         },
         &mut typed.as_bytes(),
         &mut out,
@@ -521,7 +536,101 @@ fn joining_as(
 }
 
 #[test]
-fn join_shows_and_pins_the_certificate_and_keeps_the_token_owner_only() {
+fn join_without_a_pin_refuses_a_self_signed_certificate_before_asking_for_the_code() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let presented = super::hex(&running.fingerprint());
+    for host in [false, true] {
+        let laptop = TempDir::new().unwrap();
+        let (joined, said) =
+            joining_pinned(&running, laptop.path(), &BTreeMap::new(), "", host, None);
+        let refusal = format!("{:#}", joined.unwrap_err());
+        assert!(
+            refusal.contains("doesn't chain to a root this machine trusts"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("loopherd authority pair"), "{refusal}");
+        assert!(refusal.contains("--pin"), "{refusal}");
+        assert!(!refusal.contains(&presented), "{refusal}");
+        assert!(!said.contains(&presented), "{said}");
+        assert!(!said.contains("pairing code"), "{said}");
+        assert!(!laptop.path().join("authority/client.json").exists());
+    }
+}
+
+#[test]
+fn join_takes_a_pin_of_64_hex_digits_in_either_case_and_refuses_any_other() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let pin = super::hex(&running.fingerprint());
+    for bad in [
+        &pin[..62],
+        &format!("{pin}00"),
+        &format!("+{}", &pin[1..]),
+        "",
+        &format!("{}zz", &pin[..62]),
+    ] {
+        let laptop = TempDir::new().unwrap();
+        let (joined, said) = joining_pinned(
+            &running,
+            laptop.path(),
+            &BTreeMap::new(),
+            "",
+            false,
+            Some(bad),
+        );
+        let refusal = format!("{:#}", joined.unwrap_err());
+        assert!(refusal.contains("64 hex"), "{bad:?}: {refusal}");
+        assert!(!said.contains("pairing code"), "{said}");
+    }
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+    let laptop = TempDir::new().unwrap();
+    let upper = pin.to_uppercase();
+    let (joined, said) = joining_pinned(
+        &running,
+        laptop.path(),
+        &BTreeMap::new(),
+        &format!("{code}\n"),
+        false,
+        Some(&upper),
+    );
+    joined.unwrap();
+    let client_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(laptop.path().join("authority/client.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(client_json["pin"], pin, "{said}");
+}
+
+#[test]
+fn join_refuses_a_certificate_other_than_the_pin_without_sending_the_code() {
+    let dir = TempDir::new().unwrap();
+    let laptop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let presented = super::hex(&running.fingerprint());
+    let other = "ab".repeat(32);
+    let (joined, said) = joining_pinned(
+        &running,
+        laptop.path(),
+        &BTreeMap::new(),
+        "",
+        false,
+        Some(&other),
+    );
+    let refusal = format!("{:#}", joined.unwrap_err());
+    assert!(refusal.contains("isn't the one --pin names"), "{refusal}");
+    assert!(refusal.contains("the code wasn't sent"), "{refusal}");
+    assert!(!refusal.contains(&presented), "{refusal}");
+    assert!(!said.contains(&presented), "{said}");
+    assert!(!said.contains("pairing code"), "{said}");
+    assert!(!laptop.path().join("authority/client.json").exists());
+}
+
+#[test]
+fn join_pins_the_certificate_to_its_pin_and_keeps_the_token_owner_only() {
     let dir = TempDir::new().unwrap();
     let laptop = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
@@ -532,7 +641,7 @@ fn join_shows_and_pins_the_certificate_and_keeps_the_token_owner_only() {
     let (joined, said) = joining(&running, laptop.path(), &[], &format!("{code}\n"));
     joined.unwrap();
     let pin = super::hex(&running.fingerprint());
-    assert!(said.contains(&pin), "{said}");
+    assert!(said.contains("matches --pin"), "{said}");
     let file = laptop.path().join("authority/client.json");
     assert_eq!(platform::mode_of(&file).unwrap() & 0o777, 0o600);
     let client_json: Value =
@@ -683,7 +792,7 @@ fn a_code_typed_after_the_servers_request_timeout_still_pairs() {
         .issue(SystemTime::now(), None)
         .unwrap()
         .code;
-    let pairing = Pairing::connect(running.addrs()[0].into()).unwrap();
+    let pairing = Pairing::connect(running.addrs()[0].into(), Some(running.fingerprint())).unwrap();
     std::thread::sleep(Duration::from_millis(600));
     let token = pairing.pair(&code, "phone").unwrap();
     assert!(client(&running, &token).herds().is_ok());
