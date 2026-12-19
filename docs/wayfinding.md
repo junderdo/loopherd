@@ -352,7 +352,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D344](decisions/D344.md) | From LH-999, amends D258: a shepherd `s` start that judges its prompt delivered only from a block after a failed prompt reports it unprompted with the line to send, keeping the handoff used; `agent prompt`'s `agent_not_ready` is confirmed to type nothing. |
 | [D345](decisions/D345.md) | From LH-1057, amends D243, D140: the shepherd counts a led herd's two unwatched rounds per run of its watch, not across runs, so a run that wakes before its second round every time never covers that herd's attended `merged`; the grill's close-out prompt announces it, and nothing does for a grill that can't prompt. |
 | [D347](decisions/D347.md) | From LH-1010, amends D259: doctor's `release` lookup is also skipped when config and state can't be found or `config.toml` can't be read or isn't valid TOML, since either may hide `doctor.release_check = false`. |
-| [D348](decisions/D348.md) | From LH-1024, amends D221: prompt updates and removals take one `herds/.prompts.lock` instead of a `.<name>.lock` beside each prompt's target, so a removed prompt leaves no lock named for it and a symlinked prompt's dotfiles folder gets none. |
+| [D349](decisions/D349.md) | From LH-1024, amends D221: prompt updates and removals take one `herds/.prompts.lock` instead of a `.<name>.lock` beside each prompt's target, so a removed prompt leaves no lock named for it and a symlinked prompt's dotfiles folder gets none. |
 
 ## Emerging model
 
