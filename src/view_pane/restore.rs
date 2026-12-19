@@ -41,14 +41,33 @@ fn path(state: &Path, socket: &Path, pane: &str) -> PathBuf {
     dir(state, socket).join(format!("{pane}.json"))
 }
 
+/// Records the view and clears its socket's gone-stamp: the herdr is back.
 pub fn record(state: &Path, view: &OpenView) -> Result<()> {
+    record_racing(state, view, || {})
+}
+
+/// `before_persist` runs where another process's sweep can remove the dir.
+fn record_racing(state: &Path, view: &OpenView, mut before_persist: impl FnMut()) -> Result<()> {
+    let dir = dir(state, &view.socket);
     let path = path(state, &view.socket, &view.pane);
     let written = || format!("write {}", path.display());
-    fs::create_dir_all(dir(state, &view.socket)).with_context(written)?;
+    fs::create_dir_all(&dir).with_context(written)?;
     // Written beside the views, not among them, so a reopen never reads half a record.
     let mut temp = tempfile::NamedTempFile::new_in(state).with_context(written)?;
     serde_json::to_writer_pretty(&mut temp, view).with_context(written)?;
-    temp.persist(&path).with_context(written)?;
+    let _ = fs::remove_file(gone_stamp(&dir));
+    for attempt in 1.. {
+        before_persist();
+        match temp.persist(&path) {
+            Ok(_) => break,
+            // A sweep removed the emptied dir; make it again.
+            Err(e) if e.error.kind() == io::ErrorKind::NotFound && attempt < 3 => {
+                temp = e.file;
+                fs::create_dir_all(&dir).with_context(written)?;
+            }
+            Err(e) => return Err(e.error).with_context(written),
+        }
+    }
     Ok(())
 }
 
@@ -886,6 +905,37 @@ mod tests {
         sweep_at(state.path(), t0 + MONTH);
 
         assert!(path(state.path(), &socket, "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_herdr_that_comes_back_and_records_a_view_restarts_the_month() {
+        let state = tempfile::tempdir().unwrap();
+        let named = Path::new("/nonexistent/named.sock");
+        record(state.path(), &on_socket(named, "w1:p2")).unwrap();
+        let t0 = SystemTime::now();
+        sweep_at(state.path(), t0);
+        record(state.path(), &on_socket(named, "w1:p3")).unwrap();
+
+        sweep_at(state.path(), t0 + MONTH);
+
+        assert!(path(state.path(), named, "w1:p3").exists());
+    }
+
+    #[test]
+    fn a_record_whose_dir_a_sweep_removes_before_it_lands_still_lands() {
+        let state = tempfile::tempdir().unwrap();
+        let named = Path::new("/nonexistent/named.sock");
+        let mut swept = false;
+
+        record_racing(state.path(), &on_socket(named, "w1:p2"), || {
+            if !swept {
+                fs::remove_dir(dir(state.path(), named)).unwrap();
+                swept = true;
+            }
+        })
+        .unwrap();
+
+        assert!(path(state.path(), named, "w1:p2").exists());
     }
 
     #[test]
