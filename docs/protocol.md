@@ -147,7 +147,7 @@ beside the devices:
   removed.
 - **Roles.** An `owner` may do everything; an `operator` may send the
   requests D277 names: `tell`, `feed`, `pause`, `resume` and `mark_read`,
-  and the eight host verbs, which the runner limits to the sending device's
+  `reserve`, as feeding is (D369 item 8), and the eight host verbs, which the runner limits to the sending device's
   own members (D369 item 8). Every other verb is an owner's. A write whose body is
   `{"kind": "request", "verb": …}` is checked against the sending device's
   person's role before it is appended; one the role doesn't allow is
@@ -212,14 +212,18 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
   "paused": {"since": "2026-12-17T10:00:00Z", "reason": "…"},
   "gates": [{"member": "…", "head": "…", "outcome": "pass", "…": "…"}],
   "handoffs": {"<member>": {"written_at": "2026-12-17T10:00:00.000000000Z"}},
-  "panes": {"<member>": "working"}
+  "panes": {"<member>": "working"},
+  "reservations": {"<member>": {"card": "<task>", "host": "<label>", "at": "2026-12-19T10:00:00Z"}}
 }
 ```
 
 `herd` and `paused` are `null` when there is none. `ledger` holds the
 herd's members, each a ledger record as `ledger.json` stores it, retired
 ones included; a record's `host`, when set, is the label of the machine it
-runs on, and only that machine sets its `panes` entry. The other per-member keys hold only members in `ledger`,
+runs on, and only that machine sets its `panes` entry. `reservations` holds
+each name's latest reservation until that name's `ledger.member_set`; one
+whose `at` is 30 minutes past is no longer live, which each reader checks
+against its own clock, as the fold never reads one (D378). The other per-member keys hold only members in `ledger`,
 and only those with something to hold.
 
 **Events.** Every body names its `kind`; `member` is a ledger name.
@@ -228,7 +232,7 @@ and only those with something to hold.
 |---|---|---|
 | `herd.defined` | `definition`, the herd file's text; `prompts`, each prompt file its lead and templates name, keyed by its `prompt_file` as written, holding its text | `herd` becomes `{definition, prompts}` |
 | `herd.removed` | | `herd` becomes `null` |
-| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record` |
+| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record`, and `member` leaves `reservations` |
 | `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `marks`, `handoffs` and `panes` |
 | `mailbox.appended` | `member`, `index`, `entry`, one mailbox line | `mailboxes[member]` is cut to `index` entries, then `entry` is added |
 | `marks.set` | `member`, `mark`, `text` | `marks[member][mark]` becomes `text` |
@@ -240,6 +244,7 @@ and only those with something to hold.
 | `handoff.written` | `member`, `written_at` | `handoffs[member]` becomes `{written_at}` |
 | `handoff.set_aside` | `member` | `member` leaves `handoffs` |
 | `pane.state` | `member`, `state`: `working`, `idle`, `blocked` or `gone` | `panes[member]` becomes `state` |
+| `reservation` | `member`; `card`; `host`, the reserving device; `at`, RFC 3339 to the second | `reservations[member]` becomes `{card, host, at}` |
 
 - **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
   events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each
@@ -296,6 +301,7 @@ stores and credentials, and appends a `request.done` answering it.
 | `restart` | `member`; `force`, a boolean | `loopherd restart <member>`, with `--force` as given |
 | `note` | `member`; `text` | appends a note of `text` to `member`'s mailbox |
 | `reap` | `member`; `outcome`, `merged` or `closed` | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks |
+| `reserve` | `member`; `card`, the task feed would start it for | reserves `member`'s name for the sending device, logging a `reservation` |
 | `member_set` | `member`; `record`, its whole ledger record | sets `member`'s ledger record to `record` |
 | `member_removed` | `member` | removes `member`'s ledger record |
 | `mailbox_append` | `member`; `index`, the entry's place from 0; `entry`, a mailbox line | appends `entry` to `member`'s mailbox |
@@ -311,6 +317,34 @@ would. Feed on the herd's host sends `note` and `reap` for a member on
 another host: the note feed would append to its mailbox, and its retire
 once its `done` check passes. A `reap` answers its retire's lines, joined
 by `; `, and again for a member already retired answers `code` 0.
+
+`reserve` (D369 item 1, D378) is how a feed claims a name before it
+spawns, so two machines' feeds never start the same task. It is sent
+unaddressed, so the herd's host's runner arbitrates it, one request at a
+time, and carries no `host` of its own: the reserving host is the
+request's `actor.device`, so a device reserves only for itself.
+
+- **Granted** with `code` 0, `reserved <member> for <device>`, unless a
+  holder below has the name. The runner appends `reservation`, with `host`
+  that device and `at` now, as `authority:reservation-<seq>`. Reserving a
+  name the same device holds is granted again, from a new `at`.
+- **Refused** with `code` 2, `refused: <member> is reserved by <host>`,
+  when an unretired ledger record of any herd has the name, naming its
+  `host` or the herd's host's label for a record naming none, or when
+  another device's live reservation does, naming that device. A `reserve`
+  with no `actor.device` is refused too.
+- **Ending.** A reservation ends at its name's `ledger.member_set`, or 30
+  minutes after its `at` with none.
+- **Feed.** On a herd with an authority (`config.toml`'s `authority` set,
+  and not `"embedded"`), feed reserves each name once its slot and lock
+  checks pass and before it takes the card's Git LFS locks. The herd's
+  host reserves through its loopback device, and a host on a remote
+  authority through its pairing. A refused name is `skipped <name>:
+  reserved by <host>`, and its slot goes to the next task; a reserve that
+  fails stops the feed with code 1. A dry run reserves nothing. A feed the
+  runner runs from a `feed` request checks the live reservations itself
+  against its own label and logs none, as no reserve can run before that
+  feed ends.
 
 The last eight are **host verbs** (D328): a member's host sends them to
 write that member's stores on the desktop, one per event family, and the
