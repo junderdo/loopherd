@@ -2071,6 +2071,36 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_herds_worker_with_its_sandbox_off_is_not_revived_kept_or_not() {
+        for kept in [false, true] {
+            let cwd = tempfile::tempdir().unwrap();
+            let herdr = herdr();
+            let req = request();
+            let worker =
+                "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"";
+            let record = match kept {
+                true => kept_worker(&req, worker, cwd.path()),
+                false => unkept_worker(&req, worker, cwd.path()),
+            };
+            let mut ledger = ledger([record]);
+
+            let (out, code) = run(&herdr, &mut ledger, &req);
+
+            assert_eq!(code, 1, "{kept}: {out}");
+            assert!(
+                out.starts_with(
+                    "failed w1: sandbox: w1 can't start with merge_guard = \"credentials\": its \
+                     workers must run sandboxed, or it could have one merge or force-push as \
+                     you, and [worker] sandbox is \"off\", not \"require\"; run loopherd herd \
+                     set h worker.sandbox '\"require\"'"
+                ),
+                "{kept}: {out}"
+            );
+            assert!(herdr.started().is_empty(), "{kept}");
+        }
+    }
+
+    #[test]
     fn an_unkept_workers_recorded_launch_flags_are_dropped_and_written_afresh() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr();
@@ -4934,25 +4964,15 @@ mod tests {
 
     #[test]
     fn a_credentials_lead_whose_workers_sandbox_isnt_required_is_not_revived_under_either_mode() {
-        for worker in ["off", "prefer"] {
+        for (table, worker) in [
+            ("[worker]\nsandbox = \"off\"\n", "off"),
+            ("[worker]\nsandbox = \"prefer\"\n", "prefer"),
+            ("", "off"),
+        ] {
             for mode in ["require", "prefer"] {
-                let cwd = tempfile::tempdir().unwrap();
-                let herdr = herdr();
-                let mut ledger = ledger([lead("lead-h", cwd.path())]);
-                let req = request();
-                std::fs::write(
-                    req.paths.herds_dir().join("h.toml"),
-                    format!(
-                        "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n\
-                         sandbox = \"{mode}\"\n[worker]\nsandbox = \"{worker}\"\n",
-                        own_repo()
-                    ),
-                )
-                .unwrap();
+                let (herdr, out, code) = revive_credentials_lead(mode, table);
 
-                let (out, code) = run(&herdr, &mut ledger, &req);
-
-                assert_eq!(code, 1, "{worker} {mode}: {out}");
+                assert_eq!(code, 1, "{table:?} {mode}: {out}");
                 assert!(
                     out.starts_with(&format!(
                         "failed lead-h: sandbox: lead-h can't start with merge_guard = \
@@ -4960,11 +4980,40 @@ mod tests {
                          merge or force-push as you, and [worker] sandbox is \"{worker}\", not \
                          \"require\"; run loopherd herd set h worker.sandbox '\"require\"'"
                     )),
-                    "{worker} {mode}: {out}"
+                    "{table:?} {mode}: {out}"
                 );
-                assert!(herdr.started().is_empty(), "{worker} {mode}");
+                assert!(herdr.started().is_empty(), "{table:?} {mode}");
             }
         }
+    }
+
+    #[test]
+    fn a_credentials_lead_whose_workers_sandbox_is_required_is_not_refused_for_its_workers() {
+        for mode in ["require", "prefer"] {
+            let (_, out, _) = revive_credentials_lead(mode, "[worker]\nsandbox = \"require\"\n");
+
+            assert!(!out.contains("[worker] sandbox is"), "{mode}: {out}");
+        }
+    }
+
+    /// Revives a credentials lead under lead sandbox `mode`, its herd's
+    /// `[worker]` written as `worker`.
+    fn revive_credentials_lead(mode: &str, worker: &str) -> (FakeHerdr, String, i32) {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = request();
+        std::fs::write(
+            req.paths.herds_dir().join("h.toml"),
+            format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n\
+                 sandbox = \"{mode}\"\n{worker}",
+                own_repo()
+            ),
+        )
+        .unwrap();
+        let (out, code) = run(&herdr, &mut ledger, &req);
+        (herdr, out, code)
     }
 
     #[test]

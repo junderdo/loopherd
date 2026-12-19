@@ -337,21 +337,25 @@ fn resolve(ground: &Ground, herds: &[Shepherded]) -> Result<Result<String, Strin
     if herds.iter().all(|h| h.shepherd == SHEPHERD) {
         return Ok(Ok(SHEPHERD.into()));
     }
-    let cwd = ground.cwd;
+    Ok(shepherd_of_cwd(herds, ground.cwd))
+}
+
+/// The shepherd the herds whose repo holds `cwd` all name; else why none.
+pub fn shepherd_of_cwd(herds: &[Shepherded], cwd: &Path) -> Result<String, String> {
     let named: BTreeSet<&str> = herds
         .iter()
         .filter(|h| holds(&h.repo, cwd))
         .map(|h| h.shepherd.as_str())
         .collect();
     let mut named = named.into_iter();
-    Ok(match (named.next(), named.next()) {
+    match (named.next(), named.next()) {
         (Some(one), None) => Ok(one.into()),
         (None, _) => Err(format!("no herd's repo holds {}", cwd.display())),
         (Some(_), Some(_)) => Err(format!(
             "the herds whose repo holds {} name different shepherds",
             cwd.display()
         )),
-    })
+    }
 }
 
 /// `record` names this pane, and its Claude, or the shell it ran in, is still there.
