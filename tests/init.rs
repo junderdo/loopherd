@@ -9101,6 +9101,7 @@ fn herd_upgrade_skips_wayfinding_over_a_source_the_human_edited() {
     assert_ok(&fixture.init(&["--with", "groom"]));
     assert_ok(&fixture.loopherd(&["herd", "set", "widgets", "queue.source", "'echo'"]));
     let before = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+    fs::remove_file(fixture.gh_dir().join("calls")).unwrap();
 
     let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n\n") else {
         return;
@@ -9115,6 +9116,26 @@ fn herd_upgrade_skips_wayfinding_over_a_source_the_human_edited() {
     assert_eq!(
         fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap(),
         before
+    );
+    assert!(
+        shown
+            .contains("Not created: labels on acme/widgets. Init creates each where missing with:"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("gh label create wayfinding:research --repo acme/widgets"),
+        "{shown}"
+    );
+    assert!(shown.contains("  ## Wayfinding tasks"), "{shown}");
+    assert!(
+        !fixture.gh_calls().contains("label create"),
+        "{}",
+        fixture.gh_calls()
+    );
+    assert!(
+        !fs::read_to_string(fixture.repo().join("docs/agents/loopherd.md"))
+            .unwrap()
+            .contains("## Wayfinding tasks")
     );
 }
 

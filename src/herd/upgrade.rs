@@ -45,13 +45,17 @@ pub struct NewTemplate {
     /// What init also writes for it beyond the herd file and its prompt, each
     /// a heading naming where, and the text; shown, never written.
     pub elsewhere: Vec<(String, String)>,
-    /// What init also does for it beyond the herd file and its prompt, run
-    /// once the template is added; each heading says what it did or left
-    /// undone, over any text the human needs.
+    /// What init also does for it beyond the herd file and its prompt.
     pub on_apply: Option<OnApply>,
 }
 
-pub type OnApply = Box<dyn Fn() -> Vec<(String, String)>>;
+pub struct OnApply {
+    /// Run once the template is added; each heading says what it did or left
+    /// undone, over any text the human needs.
+    pub run: Box<dyn Fn() -> Vec<(String, String)>>,
+    /// Shown, as `elsewhere` is, when the template isn't added.
+    pub undone: Vec<(String, String)>,
+}
 
 /// The `[queue]` init writes without and with a routed template. The template
 /// and its routing are added together or not at all.
@@ -927,6 +931,7 @@ fn upgrade_herd(
                         None => {}
                     }
                     show_elsewhere(out, &new.elsewhere)?;
+                    show_undone(out, &new)?;
                     ask(input, out, "Stop offering this?", false)?
                 } else if let Some((prompt, _)) = prompt
                     .as_ref()
@@ -948,6 +953,7 @@ fn upgrade_herd(
                         path.display()
                     )?;
                     show_elsewhere(out, &new.elsewhere)?;
+                    show_undone(out, &new)?;
                     ask(input, out, "Stop offering this?", false)?
                 } else {
                     let (was, now) = (doc.to_string(), after.to_string());
@@ -1004,7 +1010,7 @@ fn upgrade_herd(
                                 file.display()
                             )?;
                         } else if let Some(on_apply) = &new.on_apply {
-                            show_elsewhere(out, &on_apply())?;
+                            show_elsewhere(out, &(on_apply.run)())?;
                         }
                         false
                     } else {
@@ -1105,6 +1111,13 @@ fn apply(
         }
     }
     Ok(())
+}
+
+fn show_undone(out: &mut dyn Write, new: &NewTemplate) -> Result<()> {
+    match &new.on_apply {
+        Some(on_apply) => show_elsewhere(out, &on_apply.undone),
+        None => Ok(()),
+    }
 }
 
 fn show_elsewhere(out: &mut dyn Write, elsewhere: &[(String, String)]) -> Result<()> {

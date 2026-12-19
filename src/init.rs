@@ -2004,7 +2004,24 @@ fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
         &herd.tracker.labels.needs_info,
         &relay_push(push_account(herd), "<branch>"),
     );
-    Box::new(move || {
+    let mut undone = vec![(
+        format!(
+            "Not changed: {}, or {} where init wrote it. Init writes this section in each:",
+            agents::LOOPHERD_DOC,
+            tracker::TRACKER_DOC
+        ),
+        section.trim().to_string(),
+    )];
+    if let Some(github) = &github {
+        undone.push((
+            format!(
+                "Not created: labels on {}. Init creates each where missing with:",
+                github.slug
+            ),
+            label_creates(github, &wayfinding_labels()),
+        ));
+    }
+    let run = Box::new(move || {
         let tracker_doc = |body: &str| tracker_body.as_deref() == Some(body);
         let added = [
             add_wayfinding_section(&repo, tracker::TRACKER_DOC, &tracker_doc, &section, &batch),
@@ -2013,20 +2030,33 @@ fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
         ];
         let mut done: Vec<_> = added.into_iter().flatten().collect();
         if let Some(github) = &github {
-            let wanted = wayfinding_labels();
-            match create_labels(&github.token, &github.slug, &wanted) {
-                Ok(created) => done.extend(created.into_iter().map(|line| (line, String::new()))),
-                Err(e) => done.push((
+            // One at a time, so a failure names only the labels still missing.
+            let mut failed = vec![];
+            let mut error = None;
+            for label in wayfinding_labels() {
+                match create_labels(&github.token, &github.slug, &[label]) {
+                    Ok(created) => {
+                        done.extend(created.into_iter().map(|line| (line, String::new())))
+                    }
+                    Err(e) => {
+                        error.get_or_insert(e);
+                        failed.push(label);
+                    }
+                }
+            }
+            if let Some(e) = error {
+                done.push((
                     format!(
                         "Not created: labels on {}, as {e:#}. Init creates each where missing with:",
                         github.slug
                     ),
-                    label_creates(github, &wanted),
-                )),
+                    label_creates(github, &failed),
+                ));
             }
         }
         done
-    })
+    });
+    herd::OnApply { run, undone }
 }
 
 /// Adds `section` to the repo's `doc` where init writes it: before init's
