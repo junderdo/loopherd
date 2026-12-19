@@ -34,7 +34,11 @@ fn dir(state: &Path, socket: &Path) -> PathBuf {
         .to_string_lossy()
         .replace('%', "%25")
         .replace('/', "%2F");
-    state.join("views").join(socket)
+    views_dir(state).join(socket)
+}
+
+fn views_dir(state: &Path) -> PathBuf {
+    state.join("views")
 }
 
 fn path(state: &Path, socket: &Path, pane: &str) -> PathBuf {
@@ -84,12 +88,16 @@ pub fn forget(state: &Path, socket: &Path, pane: &str) -> Result<()> {
 
 /// The panes of the views recorded on the herdr at `socket`. After a restart
 /// each is a bare shell that belongs to its view's reopen, not to a member.
+/// A record matches whatever form of the socket path its view saw.
 pub fn recorded_panes(state: &Path, socket: &Path) -> Vec<String> {
-    fs::read_dir(dir(state, socket))
+    fs::read_dir(views_dir(state))
         .into_iter()
         .flatten()
         .flatten()
+        .flat_map(|socket_dir| fs::read_dir(socket_dir.path()).into_iter().flatten())
+        .flatten()
         .filter_map(|e| serde_json::from_slice::<OpenView>(&fs::read(e.path()).ok()?).ok())
+        .filter(|view| crate::worktree::same_dir(&view.socket, socket))
         .map(|view| view.pane)
         .collect()
 }
