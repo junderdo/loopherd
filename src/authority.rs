@@ -2391,6 +2391,7 @@ fn c() {}
         // Restart claims, liveness locks kept on this host.
         ("restart.rs", "adopt_claim"),
         ("restart.rs", "take"),
+        ("restart.rs", "revive_mark"),
         // The view panes open on this host, for revive to reopen.
         ("view_pane/restore.rs", "dir"),
         // Those views' panes, which revive must not resume a member in.
@@ -2415,6 +2416,7 @@ fn c() {}
         ("broker.rs", "requests_dir"),
         // The restart claims revive holds while it prompts a lead.
         ("revive.rs", "restart_lock"),
+        ("revive.rs", "waiter_lock"),
         // A lead's watch lock, which its status reads, and the dir it is in.
         ("broker.rs", "status"),
         ("watch.rs", "in_state"),
