@@ -32,7 +32,7 @@ lock_wait_timeout = 24
 # keeper = "alice"
 # The shepherd over this herd is `shepherd-<this>`, set with `loopherd herd
 # set <herd> shepherd <name>`; only its watch reads the herd. Optional;
-# unset, the default shepherd, `shepherd` (D336, D353).
+# unset, the default shepherd, `shepherd` (D336, D354).
 # shepherd = "caelum"
 
 # What `loopherd feed` starts.
