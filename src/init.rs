@@ -61,8 +61,9 @@ const GITHUB_ROUTING_NOTE: &str = "
 # A wayfinding:research, wayfinding:domain or wayfinding:prototype label
 # routes the issue to the wayfinding template, as type docs with the research,
 # domain-modeling or prototype skill; any other issue goes to issue.";
-const GITHUB_ROUTE: &str = r#"  | ([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0]) as $wayfinding
-"#;
+/// The skill of a GitHub issue's wayfinding label. A list, not an object: the
+/// first label in it wins, and gh's jq sorts object keys.
+pub(crate) const GITHUB_WAYFINDING_SKILL: &str = r#"([[["wayfinding:research", "research"], ["wayfinding:domain", "domain-modeling"], ["wayfinding:prototype", "prototype"]][] | select(.[0] as $label | any($labels[]; . == $label)) | .[1]][0])"#;
 const GITHUB_TASK_HEAD: &str = r"\(.number) \($type) \($skill)";
 const GITHUB_ROUTED_TASK: &str = r#""issue \(.number) \($type) \($skill)""#;
 const GITHUB_WAYFINDING_TASK: &str = r#""wayfinding \(.number) docs \($wayfinding)""#;
@@ -1686,6 +1687,10 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         }
         false => GITHUB_TASK_HEAD.to_string(),
     };
+    let github_route = match herd.wayfinding {
+        true => format!("  | {GITHUB_WAYFINDING_SKILL} as $wayfinding\n"),
+        false => String::new(),
+    };
     let local_print = match routed {
         true => local_routed_print(herd.wayfinding, herd.grill_batch),
         false => LOCAL_PRINT.to_string(),
@@ -1701,7 +1706,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     values.extend([
         ("SOURCE_PRINTS", source_prints.as_str()),
         ("ROUTING_NOTE", &routing_note),
-        ("ROUTE", if herd.wayfinding { GITHUB_ROUTE } else { "" }),
+        ("ROUTE", &github_route),
         ("TASK_HEAD", &task_head),
         ("QUEUE_TEMPLATE", &queue_template),
         ("READY_LABEL", &ready_label),
@@ -1920,6 +1925,7 @@ pub fn template(
             prompt: None,
             queue: None,
             elsewhere: vec![],
+            on_apply: None,
         });
     }
     let prompt_file = grill_file(paths, &herd.name);
@@ -1934,6 +1940,7 @@ pub fn template(
         prompt: Some((prompt_name(paths, &herd.name, HerdPrompt::Grill), prompt)),
         queue: None,
         elsewhere: vec![],
+        on_apply: None,
     })
 }
 
@@ -1963,23 +1970,181 @@ fn routed(paths: &Paths, herd: &mut Herd, template: Template) -> Result<herd::Ne
     };
     let (before, _) = render(false)?;
     let (after, rendered) = render(true)?;
-    let (table, prompt, elsewhere) = match template {
+    let (table, prompt, elsewhere, on_apply) = match template {
         Template::GrillBatch => {
             let prompt = rendered
                 .files
                 .into_iter()
                 .find(|(path, _)| *path == batch_file)
                 .map(|(_, text)| (prompt_name(paths, &herd.name, HerdPrompt::GrillBatch), text));
-            (rendered.grill_batch, prompt, grill_batch_elsewhere(herd))
+            (
+                rendered.grill_batch,
+                prompt,
+                grill_batch_elsewhere(herd),
+                None,
+            )
         }
-        _ => (rendered.wayfinding, None, vec![]),
+        _ => (
+            rendered.wayfinding,
+            None,
+            vec![],
+            Some(wayfinding_on_apply(herd)),
+        ),
     };
     Ok(herd::NewTemplate {
         table,
         prompt,
         queue: Some(herd::RoutedQueue { before, after }),
         elsewhere,
+        on_apply,
     })
+}
+
+/// What init does for wayfinding beyond the herd file: adds its section to
+/// the docs init writes it in and, on a GitHub tracker, creates the
+/// wayfinding labels the repo lacks.
+fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
+    let github = (herd.github.clone()).filter(|_| herd.tracker.kind == tracker::Kind::GitHub);
+    let repo = herd.repo.clone();
+    let tracker_body = (tracker::built_in(&repo, "").ok())
+        .and_then(|docs| {
+            docs.into_iter()
+                .find(|doc| doc.path == tracker::TRACKER_DOC)
+        })
+        .map(|doc| doc.text);
+    let section = sections(herd.tracker.kind, true, false, "", "");
+    let batch = sections(
+        herd.tracker.kind,
+        false,
+        true,
+        &herd.tracker.labels.needs_info,
+        &relay_push(push_account(herd), "<branch>"),
+    );
+    let mut undone = vec![(
+        format!(
+            "Not changed: {}, or {} where init wrote it. Init writes this section in each:",
+            agents::LOOPHERD_DOC,
+            tracker::TRACKER_DOC
+        ),
+        section.trim().to_string(),
+    )];
+    if let Some(github) = &github {
+        undone.push((
+            format!(
+                "Not created: labels on {}. Init creates each where missing with:",
+                github.slug
+            ),
+            label_creates(github, &wayfinding_labels()),
+        ));
+    }
+    let run = Box::new(move || {
+        let tracker_doc = |body: &str| tracker_body.as_deref() == Some(body);
+        let added = [
+            add_wayfinding_section(&repo, tracker::TRACKER_DOC, &tracker_doc, &section, &batch),
+            // Init records no checks, which loopherd.md names, so any body is taken as init's.
+            add_wayfinding_section(&repo, agents::LOOPHERD_DOC, &|_| true, &section, &batch),
+        ];
+        let mut done: Vec<_> = added.into_iter().flatten().collect();
+        if let Some(github) = &github {
+            // One at a time, so a failure names only the labels still missing.
+            let mut failed = vec![];
+            let mut error = None;
+            for label in wayfinding_labels() {
+                match create_labels(&github.token, &github.slug, &[label]) {
+                    Ok(created) => {
+                        done.extend(created.into_iter().map(|line| (line, String::new())))
+                    }
+                    Err(e) => {
+                        error.get_or_insert(e);
+                        failed.push(label);
+                    }
+                }
+            }
+            if let Some(e) = error {
+                done.push((
+                    format!(
+                        "Not created: labels on {}, as {e:#}. Init creates each where missing with:",
+                        github.slug
+                    ),
+                    label_creates(github, &failed),
+                ));
+            }
+        }
+        done
+    });
+    herd::OnApply { run, undone }
+}
+
+/// Adds `section` to the repo's `doc` where init writes it: before init's
+/// `batch` section ending the doc, else at its end, when `by_init` takes the
+/// doc's text above them. Says what it did, or shows the section when where
+/// it goes is the human's call; none when the doc already has it.
+fn add_wayfinding_section(
+    repo: &Path,
+    doc: &str,
+    by_init: &dyn Fn(&str) -> bool,
+    section: &str,
+    batch: &str,
+) -> Option<(String, String)> {
+    let path = repo.join(doc);
+    let not_changed = |why: &str| {
+        Some((
+            format!("Not changed: {doc}, {why}. Add this section to it:"),
+            section.trim().to_string(),
+        ))
+    };
+    let text = match fs::symlink_metadata(&path) {
+        Err(_) => return not_changed("which the repo lacks"),
+        Ok(m) if m.is_file() && agents::lands_inside(repo, doc).unwrap_or(false) => {
+            match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) => return not_changed(&format!("as reading it failed: {e}")),
+            }
+        }
+        Ok(_) => return not_changed("which isn't a file in the repo"),
+    };
+    let has = |heading: &str| text.lines().any(|line| line.trim_end() == heading);
+    if has("## Wayfinding tasks") {
+        return None;
+    }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let (section, batch) = (section.replace('\n', nl), batch.replace('\n', nl));
+    let (body, tail) = match text.strip_suffix(batch.as_str()) {
+        Some(head) if has("## Batch grills") => (head, batch.as_str()),
+        _ if has("## Batch grills") => {
+            return not_changed("whose Batch grills section isn't the one init writes at its end");
+        }
+        _ => (text.as_str(), ""),
+    };
+    if !by_init(&body.replace("\r\n", "\n")) {
+        return not_changed("which isn't the one init writes");
+    }
+    let added = match tail {
+        "" => format!("{}{nl}{section}", body.trim_end_matches(['\r', '\n'])),
+        _ => format!("{body}{section}{tail}"),
+    };
+    match fs::write(&path, added) {
+        Ok(()) => Some((
+            format!("added the Wayfinding tasks section to {doc} (uncommitted)"),
+            String::new(),
+        )),
+        Err(e) => not_changed(&format!("as writing it failed: {e}")),
+    }
+}
+
+/// The `gh label create` line for each of `labels` on the herd's repo, as its account.
+fn label_creates(github: &GitHub, labels: &[(&str, &str, &str)]) -> String {
+    labels
+        .iter()
+        .map(|(name, description, color)| {
+            format!(
+                "GH_TOKEN=$(gh auth token --user {}) gh label create {name} --repo {} \
+                 --description {description:?} --color {color}",
+                github.account, github.slug
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What init writes for a batch grill outside the herd file and its prompt,
@@ -2016,22 +2181,16 @@ fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
     if let Some(github) = &herd.github
         && herd.tracker.kind == tracker::Kind::GitHub
     {
-        let creates = wanted_labels(&herd.tracker.labels, None, false, true)
+        let batch: Vec<_> = wanted_labels(&herd.tracker.labels, None, false, true)
             .into_iter()
             .filter(|(name, ..)| ["grilling", "grill:batch"].contains(name))
-            .map(|(name, description, color)| {
-                format!(
-                    "GH_TOKEN=$(gh auth token --user {}) gh label create {name} --repo {} \
-                     --description {description:?} --color {color}",
-                    github.account, github.slug
-                )
-            });
+            .collect();
         elsewhere.push((
             format!(
                 "Not created: labels on {}. Init creates each where missing with:",
                 github.slug
             ),
-            creates.collect::<Vec<_>>().join("\n"),
+            label_creates(github, &batch),
         ));
     }
     elsewhere
@@ -2370,19 +2529,24 @@ fn grill_batch(
 }
 
 /// The `[template.wayfinding]`: the rendered `issue` template's settings on a
-/// `docs/` branch and a `-research-` name, with the tracker's wayfinding prompt.
+/// `docs/` branch and a `research` name, with the tracker's wayfinding prompt.
 fn wayfinding(issue: &str, kind: tracker::Kind, values: &[(&str, &str)]) -> String {
     let prompt = match kind {
         tracker::Kind::GitHub => GITHUB_WAYFINDING,
         tracker::Kind::Local => LOCAL_WAYFINDING,
         tracker::Kind::Other => OTHER_WAYFINDING,
     };
+    let (issue_name, name) = match kind {
+        // A plain local id ends in its issue's number, so no plain name ends in -research.
+        tracker::Kind::Local => ("name = \"{herd}-{id}\"", "name = \"{herd}-{id}-research\""),
+        _ => ("name = \"{herd}-", "name = \"{herd}-research-"),
+    };
     let (settings, _) = issue
         .split_once("prompt = '''")
         .expect("the issue template has a prompt");
     let settings = settings
         .replacen("[template.issue]", "[template.wayfinding]", 1)
-        .replacen("name = \"{herd}-", "name = \"{herd}-research-", 1)
+        .replacen(issue_name, name, 1)
         .replacen("branch = \"{type}/", "branch = \"docs/", 1);
     format!("{settings}{}", fill(prompt, values))
 }
@@ -2654,10 +2818,12 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
         Some(github) if tracker.kind == tracker::Kind::GitHub => create_labels(
             &github.token,
             &github.slug,
-            &tracker.labels,
-            herd_label(&herd).as_deref(),
-            herd.wayfinding,
-            herd.grill_batch,
+            &wanted_labels(
+                &tracker.labels,
+                herd_label(&herd).as_deref(),
+                herd.wayfinding,
+                herd.grill_batch,
+            ),
         )?,
         _ => vec![],
     };
@@ -3167,9 +3333,7 @@ fn wanted_labels<'a>(
     ];
     wanted.extend(herd_label.map(|label| (label, "Feeds the herd it names", "C5DEF5")));
     if wayfinding {
-        wanted.extend(
-            WAYFINDING_SKILLS.map(|(label, _, description)| (label, description, "1D76DB")),
-        );
+        wanted.extend(wayfinding_labels());
     }
     if grill_batch {
         wanted.extend([
@@ -3184,17 +3348,12 @@ fn wanted_labels<'a>(
     wanted
 }
 
-/// Creates each label the herd's queue and workers use that the repo lacks,
-/// one line per label created.
-fn create_labels(
-    token: &str,
-    slug: &str,
-    labels: &tracker::Labels,
-    herd_label: Option<&str>,
-    wayfinding: bool,
-    grill_batch: bool,
-) -> Result<Vec<String>> {
-    let wanted = wanted_labels(labels, herd_label, wayfinding, grill_batch);
+fn wayfinding_labels() -> [(&'static str, &'static str, &'static str); 3] {
+    WAYFINDING_SKILLS.map(|(label, _, description)| (label, description, "1D76DB"))
+}
+
+/// Creates each of `wanted` that the repo lacks, one line per label created.
+fn create_labels(token: &str, slug: &str, wanted: &[(&str, &str, &str)]) -> Result<Vec<String>> {
     let existing = gh(
         Some(token),
         &[
@@ -3204,7 +3363,7 @@ fn create_labels(
     )?;
     let existing: Vec<&str> = existing.lines().collect();
     let mut created = vec![];
-    for (name, description, color) in wanted {
+    for &(name, description, color) in wanted {
         if existing
             .iter()
             .any(|label| label.eq_ignore_ascii_case(name))

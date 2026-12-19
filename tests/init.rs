@@ -8046,6 +8046,62 @@ fn with_wayfinding_the_github_queue_routes_each_wayfinding_label_to_its_template
 }
 
 #[test]
+fn an_issue_with_several_wayfinding_labels_takes_research_then_domain_then_prototype_on_github() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.gh_json(
+        "issues.json",
+        r#"[
+  {"number": 1, "title": "a", "labels": [{"name": "ready-for-agent"}, {"name": "wayfinding:prototype"}, {"name": "wayfinding:domain"}]},
+  {"number": 2, "title": "b", "labels": [{"name": "wayfinding:prototype"}, {"name": "ready-for-agent"}, {"name": "wayfinding:research"}]},
+  {"number": 3, "title": "c", "labels": [{"name": "Wayfinding:Domain"}, {"name": "wayfinding:research"}, {"name": "ready-for-agent"}]}
+]"#,
+    );
+
+    assert_ok(&fixture.init(&["--with", "wayfinding"]));
+
+    assert_eq!(
+        fixture.github_tasks(),
+        "wayfinding 1 docs domain-modeling a\n\
+         wayfinding 2 docs research b\n\
+         wayfinding 3 docs research c\n"
+    );
+}
+
+#[test]
+fn an_issue_with_several_wayfinding_words_takes_research_then_domain_then_prototype_locally() {
+    let fixture = Fixture::new(&["acme"]);
+    let env = fixture.push_local_issues(&[
+        (
+            ".scratch/f/issues/01-a.md",
+            "Status: ready-for-agent wayfinding:prototype wayfinding:domain\n",
+        ),
+        (
+            ".scratch/f/issues/02-b.md",
+            "Status: wayfinding:prototype ready-for-agent wayfinding:research\n",
+        ),
+        (
+            ".scratch/f/issues/03-c.md",
+            "Status: Wayfinding:Domain wayfinding:research ready-for-agent\n",
+        ),
+    ]);
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "wayfinding"]));
+
+    let tasks = fixture.run(
+        fakes::snippet_sh()
+            .args(["-c", &fixture.herd_get("queue.source")])
+            .envs(env.iter().map(|(k, v)| (k, v))),
+    );
+
+    assert_ok(&tasks);
+    assert_eq!(
+        text(&tasks.stdout),
+        "wayfinding f-01 docs domain-modeling a .scratch/f/issues/01-a.md\n\
+         wayfinding f-02 docs research b .scratch/f/issues/02-b.md\n\
+         wayfinding f-03 docs research c .scratch/f/issues/03-c.md\n"
+    );
+}
+
+#[test]
 fn routing_leaves_the_backlog_as_it_was() {
     let plain = Fixture::new(&["acme"]);
     assert_ok(&plain.init(&[]));
@@ -8228,7 +8284,7 @@ fn the_local_wayfinding_template_names_its_member_by_id_and_resolves_the_issue_f
     let template = wayfinding(&fixture);
     let issue = herd_toml(&fixture)["template"]["issue"].clone();
     assert_eq!(template["params"], issue["params"]);
-    assert_eq!(template["name"].as_str(), Some("{herd}-research-{id}"));
+    assert_eq!(template["name"].as_str(), Some("{herd}-{id}-research"));
     assert_eq!(template["branch"].as_str(), Some("docs/{id}-{slug}"));
     assert_eq!(template["done"], issue["done"]);
     assert!(!template.contains_key("args"));
@@ -8471,12 +8527,41 @@ fn a_local_wayfinding_issue_in_a_long_feature_takes_a_shorter_cut_id_that_fits_i
     assert!(lines[0].starts_with("wayfinding queue-ro_"), "{shown}");
     assert!(research_id.ends_with("-03"), "{shown}");
     assert!(
-        "widgets-research-".len() + research_id.len() <= 32,
+        "widgets-".len() + research_id.len() + "-research".len() <= 32,
         "{research_id}"
     );
     assert_eq!(
         lines[1],
         "issue queue-routing-04 feat tdd build .scratch/queue-routing/issues/04-build.md"
+    );
+}
+
+#[test]
+fn a_local_wayfinding_member_never_takes_a_plain_issues_name() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.push_local_issues_to_plain_origin(&[
+        (
+            ".scratch/queue/issues/01-survey.md",
+            "Status: ready-for-agent wayfinding:research\n",
+        ),
+        (
+            ".scratch/research-queue/issues/01-build.md",
+            "Status: ready-for-agent\n",
+        ),
+    ]);
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "wayfinding", "--max", "4"]));
+
+    let feed = fixture.loopherd(&["feed", "widgets", "--dry-run"]);
+
+    assert_ok(&feed);
+    let fed = text(&feed.stdout);
+    assert!(
+        fed.contains("would add widgets-research-queue-01 (template issue)"),
+        "{fed}"
+    );
+    assert!(
+        fed.contains("would add widgets-queue-01-research (template wayfinding)"),
+        "{fed}"
     );
 }
 
@@ -9125,6 +9210,7 @@ fn herd_upgrade_skips_wayfinding_over_a_source_the_human_edited() {
     assert_ok(&fixture.init(&["--with", "groom"]));
     assert_ok(&fixture.loopherd(&["herd", "set", "widgets", "queue.source", "'echo'"]));
     let before = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+    fs::remove_file(fixture.gh_dir().join("calls")).unwrap();
 
     let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n\n") else {
         return;
@@ -9140,6 +9226,195 @@ fn herd_upgrade_skips_wayfinding_over_a_source_the_human_edited() {
         fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap(),
         before
     );
+    assert!(
+        shown
+            .contains("Not created: labels on acme/widgets. Init creates each where missing with:"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("gh label create wayfinding:research --repo acme/widgets"),
+        "{shown}"
+    );
+    assert!(shown.contains("  ## Wayfinding tasks"), "{shown}");
+    assert!(
+        !fixture.gh_calls().contains("label create"),
+        "{}",
+        fixture.gh_calls()
+    );
+    assert!(
+        !fs::read_to_string(fixture.repo().join("docs/agents/loopherd.md"))
+            .unwrap()
+            .contains("## Wayfinding tasks")
+    );
+}
+
+#[test]
+fn herd_upgrade_creates_a_github_herds_missing_wayfinding_labels_as_init_does() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    fixture.gh_json("labels.json", r#"[{"name": "Wayfinding:Domain"}]"#);
+    fs::remove_file(fixture.gh_dir().join("calls")).unwrap();
+
+    // Takes wayfinding and declines the grill-batch offered after it.
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let calls = fixture.gh_calls();
+    assert!(
+        calls.contains(
+            "label create wayfinding:research --repo acme/widgets \
+             --description Resolved with the research skill --color 1D76DB"
+        ),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("label create wayfinding:prototype --repo acme/widgets"),
+        "{calls}"
+    );
+    assert!(!calls.contains("label create wayfinding:domain"), "{calls}");
+    assert!(!calls.contains("label create ready-for-agent"), "{calls}");
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("created label wayfinding:research in acme/widgets"),
+        "{shown}"
+    );
+}
+
+const WAYFINDING_DOCS: [&str; 2] = ["docs/agents/issue-tracker.md", "docs/agents/loopherd.md"];
+
+#[test]
+fn herd_upgrade_adds_the_wayfinding_sections_init_writes_in_the_repos_docs() {
+    for with in [
+        &["--with", "groom"][..],
+        &["--with", "groom", "--with", "grill-batch"],
+    ] {
+        let routed = Fixture::new(&["acme"]);
+        assert_ok(&routed.init(&[with, &["--with", "wayfinding"]].concat()));
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(with));
+
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n")
+        else {
+            return;
+        };
+
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        for doc in WAYFINDING_DOCS {
+            let read = |fixture: &Fixture| fs::read_to_string(fixture.repo().join(doc)).unwrap();
+            assert_eq!(read(&fixture), read(&routed), "{with:?} {doc}\n{shown}");
+            assert!(
+                shown.contains(&format!(
+                    "added the Wayfinding tasks section to {doc} (uncommitted)"
+                )),
+                "{shown}"
+            );
+        }
+    }
+}
+
+#[test]
+fn herd_upgrade_shows_the_wayfinding_section_for_a_doc_whose_end_was_edited_by_hand() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    let loopherd_doc = fixture.repo().join("docs/agents/loopherd.md");
+    let edited = format!(
+        "{}\n## Batch grills\n\nOurs.\n",
+        fs::read_to_string(&loopherd_doc).unwrap()
+    );
+    fs::write(&loopherd_doc, &edited).unwrap();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert_eq!(fs::read_to_string(&loopherd_doc).unwrap(), edited);
+    assert!(
+        shown.contains(
+            "Not changed: docs/agents/loopherd.md, whose Batch grills section isn't the one \
+             init writes at its end. Add this section to it:"
+        ),
+        "{shown}"
+    );
+    assert!(shown.contains("  ## Wayfinding tasks"), "{shown}");
+    assert!(
+        shown.contains(
+            "added the Wayfinding tasks section to docs/agents/issue-tracker.md (uncommitted)"
+        ),
+        "{shown}"
+    );
+}
+
+#[test]
+fn herd_upgrade_shows_the_wayfinding_section_for_a_tracker_doc_init_didnt_write() {
+    let fixture = Fixture::new(&["acme"]);
+    let tracker_doc = fixture.repo().join("docs/agents/issue-tracker.md");
+    fs::create_dir_all(tracker_doc.parent().unwrap()).unwrap();
+    let ours = "# Issue tracker: GitHub\n\nIssues live on GitHub.\n";
+    fs::write(&tracker_doc, ours).unwrap();
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    fs::remove_file(fixture.repo().join("docs/agents/loopherd.md")).unwrap();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert_eq!(fs::read_to_string(&tracker_doc).unwrap(), ours);
+    assert!(
+        shown.contains(
+            "Not changed: docs/agents/issue-tracker.md, which isn't the one init writes. \
+             Add this section to it:"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "Not changed: docs/agents/loopherd.md, which the repo lacks. Add this section to it:"
+        ),
+        "{shown}"
+    );
+}
+
+/// The route line init wrote before it ordered the wayfinding labels.
+const API_ORDER_ROUTE: &str = r#"([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0])"#;
+
+#[test]
+fn herd_upgrade_moves_a_github_herds_wayfinding_route_off_the_apis_label_order() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.gh_json(
+        "issues.json",
+        r#"[{"number": 1, "title": "a", "labels": [{"name": "ready-for-agent"}, {"name": "wayfinding:prototype"}, {"name": "wayfinding:research"}]}]"#,
+    );
+    assert_ok(&fixture.init(&["--with", "groom", "--with", "wayfinding"]));
+    let herd_file = fixture.herds().join("widgets.toml");
+    let herd = fs::read_to_string(&herd_file).unwrap();
+    let route = herd.lines().find(|l| l.contains("as $wayfinding")).unwrap();
+    let (_, ordered) = route.split_once("| ").unwrap();
+    let ordered = ordered.trim_end_matches(" as $wayfinding");
+    fs::write(&herd_file, herd.replacen(ordered, API_ORDER_ROUTE, 1)).unwrap();
+    assert_eq!(fixture.github_tasks(), "wayfinding 1 docs prototype a\n");
+
+    // Takes the route and declines the grill-batch offered after it.
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(shown.contains("wayfinding-order — "), "{shown}");
+    let upgraded = fs::read_to_string(&herd_file).unwrap();
+    let undeclined: Vec<&str> = (upgraded.lines())
+        .filter(|line| !line.starts_with("declined = "))
+        .collect();
+    assert_eq!(undeclined, herd.lines().collect::<Vec<_>>(), "{shown}");
+    assert_eq!(fixture.github_tasks(), "wayfinding 1 docs research a\n");
+    assert!(!shown.contains("Not applied: [queue]'s source"), "{shown}");
 }
 
 const GRILL_BATCH_ISSUES: &str = r#"[
