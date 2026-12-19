@@ -254,6 +254,7 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
         ready_timeout: req.ready_timeout,
         shell_timeout: SHELL_TIMEOUT,
         claude_args: [config.args, req.claude_args.clone()].concat(),
+        shepherd: None,
         member_of: Some(MemberOf {
             herd: req.herd.clone(),
             template: None,
@@ -1457,6 +1458,8 @@ mod tests {
             "reports/lh-1.jsonl",
             "reports/lh-1/mailbox.jsonl",
             "reports/watch.lock",
+            "reports/watch-shepherd-caelum.lock",
+            "reports/watch-shepherd-caelum.fired",
             "reports/.cursor",
             "handoffs/shepherd/handoff.md",
             "handoffs/shepherd.md",

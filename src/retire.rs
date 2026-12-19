@@ -962,6 +962,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: None,
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -1219,6 +1220,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -1261,6 +1263,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -1333,6 +1336,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             herdr,
@@ -2043,6 +2047,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2095,6 +2100,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2139,6 +2145,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2282,6 +2289,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2434,6 +2442,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,

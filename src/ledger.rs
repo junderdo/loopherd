@@ -64,6 +64,10 @@ pub struct AgentRecord {
     /// Set by `loopherd add`; spawn leaves it empty.
     #[serde(default)]
     pub herd: Option<String>,
+    /// For a member in no herd, the named shepherd whose pane spawned it,
+    /// as `shepherd-<name>`; `None` is the default shepherd's (D336).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shepherd: Option<String>,
     #[serde(default)]
     pub template: Option<String>,
     /// Each param's value by name, for members of a herd.
@@ -688,6 +692,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: None,
+            shepherd: None,
             template: None,
             params: None,
             socket: None,

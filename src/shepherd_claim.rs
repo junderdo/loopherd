@@ -21,8 +21,8 @@ pub struct Ground<'a> {
     pub procs: &'a dyn Procs,
     /// The default shepherd's record.
     pub shepherd: &'a dyn ShepherdRecord,
-    /// This session's pane.
-    pub pane: &'a str,
+    /// This session's pane; `None` outside herdr, where only a watch runs.
+    pub pane: Option<&'a str>,
     pub cwd: &'a Path,
     /// Waits between polls of a pending start.
     pub sleep: &'a dyn Fn(Duration),
@@ -42,6 +42,9 @@ pub const TAKEN: i32 = 5;
 
 /// The text to print and the exit code.
 pub fn claim(ground: &Ground, request: &Request) -> Result<(String, i32)> {
+    if ground.pane.is_none() {
+        bail!("run it in the shepherd's herdr pane: $HERDR_PANE_ID is unset");
+    }
     let (herds, unknown) = crate::herd::shepherds(ground.paths)?;
     let (text, code) = claim_over(ground, request, &herds)?;
     let first = |line: &str| line.lines().next().unwrap_or_default().to_string();
@@ -142,7 +145,7 @@ fn split_off(ground: &Ground, request: &Request, herds: &[Shepherded]) -> Result
 /// Where a live shepherd other than this session holds `name`.
 fn held(ground: &Ground, name: &str) -> Result<Option<String>> {
     let (herdr, procs, record) = (ground.herdr, ground.procs, ground.shepherd);
-    holder(herdr, procs, record, name, Some(ground.pane))
+    holder(herdr, procs, record, name, ground.pane)
 }
 
 /// Names this pane `name`, a name no live shepherd holds, and says what came of it.
@@ -181,8 +184,11 @@ enum Naming {
 
 /// Renames this pane `name`, waiting out a pending start (D88, D146).
 fn name_pane(ground: &Ground, name: &str) -> Naming {
+    let Some(pane) = ground.pane else {
+        return Naming::Unnamed("this session runs in no herdr pane".into());
+    };
     // None while the start is pending.
-    let rename = || match ground.herdr.rename_agent(ground.pane, name) {
+    let rename = || match ground.herdr.rename_agent(pane, name) {
         Ok(Renamed::Done) => Some(Naming::Named),
         Ok(Renamed::Taken(why)) => Some(Naming::Taken(why)),
         Ok(Renamed::LaunchPending) => None,
@@ -190,7 +196,7 @@ fn name_pane(ground: &Ground, name: &str) -> Naming {
     };
     let own = || -> Result<Option<Agent>> {
         let agents = ground.herdr.agents()?;
-        Ok(agents.into_iter().find(|a| a.pane_id == ground.pane))
+        Ok(agents.into_iter().find(|a| a.pane_id == pane))
     };
     if let Some(naming) = rename() {
         return naming;
@@ -237,6 +243,30 @@ pub fn holder(
     Ok(named.next().map(|a| a.pane_id).filter(others))
 }
 
+/// The shepherd a watch runs as, resolved as a claim resolves it but never
+/// asking the human. With herdr unread it is the default's while no herd
+/// file names a shepherd.
+pub fn watching(ground: &Ground) -> Result<String> {
+    let (herds, _) = crate::herd::shepherds(ground.paths)?;
+    let why = match resolve(ground, &herds) {
+        Ok(Ok(name)) => return Ok(name),
+        Err(_) if herds.iter().all(|h| h.shepherd == SHEPHERD) => return Ok(SHEPHERD.into()),
+        Ok(Err(why)) => why,
+        Err(e) => format!("herdr can't be read: {e:#}"),
+    };
+    bail!(
+        "can't tell which shepherd this watch is: {why}; run loopherd shepherd claim in the \
+         shepherd's pane first"
+    )
+}
+
+/// The named shepherd, `shepherd-<name>`, that herdr names the agent in `pane`.
+pub fn named_shepherd(agents: &[Agent], pane: &str) -> Option<String> {
+    let name = agents.iter().find(|a| a.pane_id == pane)?.name.as_deref()?;
+    let key = name.strip_prefix(SHEPHERD_PREFIX)?;
+    check_shepherd_key(key).is_ok().then(|| name.to_string())
+}
+
 /// A `--name`: `shepherd`, `shepherd-<name>`, or the bare `<name>` a herd file's key holds.
 fn given(name: &str) -> Result<String> {
     if name == SHEPHERD {
@@ -259,10 +289,13 @@ fn named_another(agents: &[Agent], pane: &str) -> bool {
 /// The session's name, first match wins; else why none can be told.
 fn resolve(ground: &Ground, herds: &[Shepherded]) -> Result<Result<String, String>> {
     let agents = ground.herdr.agents()?;
-    if !named_another(&agents, ground.pane) && recorded_here(ground)? {
+    let own = agents
+        .iter()
+        .find(|a| Some(a.pane_id.as_str()) == ground.pane);
+    let named_another = ground.pane.is_some_and(|pane| named_another(&agents, pane));
+    if !named_another && recorded_here(ground)? {
         return Ok(Ok(SHEPHERD.into()));
     }
-    let own = agents.iter().find(|a| a.pane_id == ground.pane);
     if let Some(name) = own
         .and_then(|a| a.name.as_deref())
         .filter(|name| given(name).is_ok_and(|given| given == *name))
@@ -292,18 +325,18 @@ fn resolve(ground: &Ground, herds: &[Shepherded]) -> Result<Result<String, Strin
 /// The default shepherd's record names this pane, and its Claude, or the
 /// shell it ran in, is still there.
 fn recorded_here(ground: &Ground) -> Result<bool> {
-    let Some((place, shell)) = ground.shepherd.place() else {
+    let (Some((place, shell)), Some(pane)) = (ground.shepherd.place(), ground.pane) else {
         return Ok(false);
     };
     let socket = ground.herdr.socket();
-    if place.pane != ground.pane || socket.as_deref() != Some(place.socket.as_path()) {
+    if place.pane != pane || socket.as_deref() != Some(place.socket.as_path()) {
         return Ok(false);
     }
     if process::live(ground.procs, Some(place.process)).is_some() {
         return Ok(true);
     }
     Ok(match process::live(ground.procs, shell) {
-        Some(shell) => ground.herdr.shell_pid(ground.pane)? == Some(shell.pid),
+        Some(shell) => ground.herdr.shell_pid(pane)? == Some(shell.pid),
         None => false,
     })
 }
@@ -384,7 +417,7 @@ mod tests {
                 herdr: &self.herdr,
                 procs: &self.procs,
                 shepherd: self.state.shepherd(),
-                pane: "w1:p1",
+                pane: Some("w1:p1"),
                 cwd: Path::new(cwd),
                 sleep: &|_| {},
             }
@@ -901,5 +934,70 @@ mod tests {
         };
         let at = humantime::parse_rfc3339("2026-12-18T09:00:00Z").unwrap();
         w.state.shepherd().record(&place, None, "s1", at).unwrap();
+    }
+
+    #[test]
+    fn a_watch_resolves_its_name_as_a_claim_does_and_renames_nothing() {
+        let mut w = two_shepherds();
+        let in_pane = w.ground("/src/caelum");
+        assert_eq!(watching(&in_pane).unwrap(), "shepherd-caelum");
+
+        w.herdr = FakeHerdr::new(&[("w1", "main")]).with_live_agent(
+            Some("shepherd-caelum"),
+            None,
+            "w1:p1",
+        );
+        assert_eq!(
+            watching(&w.ground("/src/elsewhere")).unwrap(),
+            "shepherd-caelum"
+        );
+        let outside_herdr = Ground {
+            pane: None,
+            ..w.ground("/src/cards/sub")
+        };
+        let refused = watching(&outside_herdr).err().unwrap();
+
+        assert_eq!(
+            format!("{refused:#}"),
+            "can't tell which shepherd this watch is: the herds whose repo holds \
+             /src/cards/sub name different shepherds; run loopherd shepherd claim in \
+             the shepherd's pane first"
+        );
+        assert!(w.herdr.renames().is_empty());
+    }
+
+    #[test]
+    fn a_watch_with_herdr_unread_is_the_default_until_a_herd_file_names_a_shepherd() {
+        let w = World::new();
+        w.herd("cards", "repo = \"/src/cards\"\n");
+        w.herdr.set_unreachable(true);
+        assert_eq!(watching(&w.ground("/src/cards")).unwrap(), "shepherd");
+
+        w.herd("caelum", "repo = \"/src/caelum\"\nshepherd = \"caelum\"\n");
+        let refused = watching(&w.ground("/src/caelum")).err().unwrap();
+        assert!(
+            format!("{refused:#}").starts_with("can't tell which shepherd this watch is: "),
+            "{refused:#}"
+        );
+    }
+
+    #[test]
+    fn a_pane_is_a_named_shepherds_only_while_herdr_names_it_one() {
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_live_agent(Some("shepherd-caelum"), None, "w1:p1")
+            .with_live_agent(Some("shepherd"), None, "w1:p2")
+            .with_live_agent(Some("shepherd-NOT"), None, "w1:p3")
+            .with_live_agent(Some("lh-7"), None, "w1:p4");
+        let agents = herdr.agents().unwrap();
+
+        let named: Vec<Option<String>> = ["w1:p1", "w1:p2", "w1:p3", "w1:p4", "w1:p9"]
+            .into_iter()
+            .map(|pane| named_shepherd(&agents, pane))
+            .collect();
+
+        assert_eq!(
+            named,
+            [Some("shepherd-caelum".to_string()), None, None, None, None]
+        );
     }
 }

@@ -8,7 +8,7 @@ use std::process::Output;
 const SHIM: &str = r#"#!/bin/sh
 case "$1 $2" in
   "status server") echo "$STATUS" ;;
-  "agent list") echo '{"result": {"agents": []}}' ;;
+  "agent list") echo "{\"result\": {\"agents\": [${AGENTS:-}]}}" ;;
   "workspace list") echo '{"result": {"workspaces": [{"workspace_id": "w1", "label": "ws"}]}}' ;;
   "tab create") echo '{"result": {"tab": {"tab_id": "w1:t1"}, "root_pane": {"pane_id": "w1:p1"}}}' ;;
   "pane process-info") echo '{"result": {"process_info": {"shell_pid": 7, "foreground_process_group_id": 7, "foreground_processes": [{"pid": 7}]}}}' ;;
@@ -36,6 +36,42 @@ fn spawn_outside_herdr(state: &Path, status: &str) -> Output {
         .env("STATUS", status)
         .output()
         .unwrap()
+}
+
+#[test]
+fn a_spawn_from_a_named_shepherds_pane_records_that_shepherd_on_the_member() {
+    let state = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    executable(&bin.path().join("herdr"), SHIM);
+    let shepherd = r#"{"name": "shepherd-prs", "pane_id": "w1:p9", "tab_id": "w1:t9", "agent_status": "idle", "agent_session": null}"#;
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .args(["spawn", "--name", "a", "--workspace", "ws", "--repo"])
+        .arg(repo.path())
+        .env_clear()
+        .envs(fakes::base_env())
+        .env("PATH", fakes::path_with([bin.path()]))
+        .env("XDG_STATE_HOME", state.path())
+        .env(
+            "STATUS",
+            r#"{"status": "running", "socket": "/run/shim/herdr.sock"}"#,
+        )
+        .env("HERDR_PANE_ID", "w1:p9")
+        .env("AGENTS", shepherd)
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.path().join("loopherd/ledger.json")).unwrap())
+            .unwrap();
+    assert_eq!(ledger["a"]["shepherd"], "shepherd-prs", "{ledger}");
 }
 
 #[test]
