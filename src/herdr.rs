@@ -1454,6 +1454,72 @@ mod tests {
         assert_eq!(socket.as_deref(), Some(expected.as_str()), "{out:?}");
     }
 
+    const REFUSING_HERDR: &str = "LOOPHERD_TEST_REFUSING_HERDR";
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_herdr_maps_herdrs_refusals_of_an_unstarted_pane_and_a_booting_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = dir.path().join("herdr");
+        std::fs::write(
+            &herdr,
+            r#"#!/bin/sh
+case "$1 $2" in
+"pane process-info") code=pane_not_found; message="pane w1:p1 not found" ;;
+"agent prompt") code=agent_not_ready; message="agent lead-h is not running" ;;
+*) code=unexpected; message="$*" ;;
+esac
+printf '{"error":{"code":"%s","message":"%s"}}' "$code" "$message" >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "herdr::tests::print_cli_herdrs_refusals_in_child",
+            ])
+            .env(REFUSING_HERDR, "1")
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.starts_with("refused:"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "refused: shell_pid PaneNotFound: herdr pane process-info: \
+                 pane w1:p1 not found: herdr has no such pane running",
+                "refused: prompt AgentNotReady: herdr agent prompt: \
+                 agent lead-h is not running: the agent isn't running in its pane yet",
+            ],
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn print_cli_herdrs_refusals_in_child() {
+        if std::env::var_os(REFUSING_HERDR).is_none() {
+            return;
+        }
+        let kind = |error: &anyhow::Error| match () {
+            () if error.is::<events::PaneNotFound>() => "PaneNotFound",
+            () if error.is::<AgentNotReady>() => "AgentNotReady",
+            () => "unmapped",
+        };
+        let error = CliHerdr.shell_pid("w1:p1").unwrap_err();
+        println!("refused: shell_pid {}: {error:#}", kind(&error));
+        let error = CliHerdr.prompt("lead-h", "hi").unwrap_err();
+        println!("refused: prompt {}: {error:#}", kind(&error));
+    }
+
     #[test]
     fn tests_never_inherit_a_panes_herdr_bin_path() {
         assert_eq!(
