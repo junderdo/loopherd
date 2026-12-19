@@ -2875,6 +2875,83 @@ pub fn members_host_check(
     })
 }
 
+/// Whether a gh account may push to a GitHub repo.
+pub trait PushAccess {
+    /// What GitHub says of `token`'s push permission on `slug`, `owner/repo`.
+    fn can_push(&self, slug: &str, token: &str) -> Result<bool>;
+}
+
+/// On a joined machine, for each herd set up here (an entry in `[repos]` or
+/// `[gh_accounts]`, or a live member) whose prompts write `{gh_account}`:
+/// whether gh holds that account here, and whether it may push to the repo.
+pub fn joined_account_checks(
+    paths: &Paths,
+    ledger: &dyn crate::ledger::Ledger,
+    only: Option<&str>,
+    github: &dyn PushAccess,
+) -> Vec<Check> {
+    // An unreadable config.toml fails in config_checks.
+    let local = crate::config::read(&paths.config_dir().join("config.toml")).unwrap_or_default();
+    if !local.joined() {
+        return vec![];
+    }
+    let here = ledger.host();
+    let live = (ledger.entries().unwrap_or_default().into_values())
+        .filter(|r| !r.retired && r.hosted_elsewhere(here).is_none())
+        .filter_map(|r| r.herd);
+    let set_up: std::collections::BTreeSet<String> = (local.repos.keys().cloned())
+        .chain(local.gh_accounts.keys().cloned())
+        .chain(live)
+        .filter(|herd| only.is_none_or(|o| o == herd))
+        .collect();
+    let host =
+        crate::serve::host_label(Some(paths.config_dir())).unwrap_or_else(|| "this machine".into());
+    let mut checks = vec![];
+    for herd in set_up {
+        if !crate::herd::gh_account::used_by_a_prompt(paths, &herd) {
+            continue;
+        }
+        let Some(account) = crate::herd::gh_account::on_this_host(paths, &local, &herd) else {
+            continue;
+        };
+        let name = format!("herd {herd} gh account");
+        let Some(token) = (paths.gh_token)(&account) else {
+            let why = crate::herd::gh_account::not_logged_in(&account, &host, &herd);
+            checks.push(failure(&name, why, format!("gh auth login, as {account}")));
+            continue;
+        };
+        let unasked = |about: String, e: anyhow::Error| {
+            warning(
+                &name,
+                format!("couldn't ask GitHub whether {account} can push to {about}: {e:#}"),
+                "check gh can reach GitHub, then loopherd doctor".into(),
+            )
+        };
+        let slug = crate::herd::repo(paths, &herd)
+            .and_then(|repo| Ok(crate::github::github_com_origin(&repo)?.slug));
+        let slug = match slug {
+            Ok(slug) => slug,
+            Err(e) => {
+                checks.push(unasked(format!("{herd}'s repo"), e));
+                continue;
+            }
+        };
+        checks.push(match github.can_push(&slug, &token) {
+            Ok(true) => ok(&name, format!("{account} can push to {slug}")),
+            Ok(false) => warning(
+                &name,
+                format!(
+                    "{account} can't push to {slug}; add them as a collaborator \
+                     (forks aren't supported, D350)"
+                ),
+                format!("ask an admin of {slug} to add {account} with write access"),
+            ),
+            Err(e) => unasked(slug, e),
+        });
+    }
+    checks
+}
+
 /// 0 when clean or only warnings, 1 on any failure.
 pub fn exit_code(checks: &[Check]) -> i32 {
     match count(checks, Status::Failure) {
@@ -4289,6 +4366,197 @@ mod tests {
         ledger.record(retired).unwrap();
 
         assert!(members_host_check(&ledger, Ok(false)).is_none());
+    }
+
+    /// GitHub's answer to whether a token may push, and each `(slug, token)` it was asked.
+    struct FakePush {
+        answer: std::result::Result<bool, String>,
+        asked: std::cell::RefCell<Vec<(String, String)>>,
+    }
+
+    impl PushAccess for FakePush {
+        fn can_push(&self, slug: &str, token: &str) -> Result<bool> {
+            self.asked.borrow_mut().push((slug.into(), token.into()));
+            self.answer.clone().map_err(anyhow::Error::msg)
+        }
+    }
+
+    fn github_says(answer: std::result::Result<bool, &str>) -> FakePush {
+        FakePush {
+            answer: answer.map_err(String::from),
+            asked: Default::default(),
+        }
+    }
+
+    /// A machine labelled `laptop`, joined to an authority, whose `config.toml`
+    /// ends with `rest`; herd `h` has a clone of acme/widgets here, and its
+    /// template pushes as `push`. gh holds a token only for lapuser.
+    struct JoinedLaptop {
+        _dir: tempfile::TempDir,
+        paths: Paths,
+        ledger: FileLedger,
+        repo: PathBuf,
+    }
+
+    fn joined_laptop(rest: &str, push: &str) -> JoinedLaptop {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("widgets");
+        std::fs::create_dir_all(&repo).unwrap();
+        let origin = "git@github.com:acme/widgets.git";
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", origin]] {
+            let git = Command::new("git").args(args).current_dir(&repo).output();
+            assert!(git.unwrap().status.success());
+        }
+        let paths = Paths {
+            gh_token: |login| (login == "lapuser").then(|| "lapuser-token".into()),
+            ..Paths::under(dir.path())
+        };
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
+        let herd = format!(
+            "repo = \"/desktop/widgets\"\n[template.issue]\nparams = []\n\
+             prompt = \"Push as {push}.\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user acme) gh pr list\"\n"
+        );
+        std::fs::write(paths.herds_dir().join("h.toml"), herd).unwrap();
+        let config = format!("authority = \"https://desk.lan:7443\"\nhost = \"laptop\"\n{rest}",);
+        std::fs::write(paths.config_dir().join("config.toml"), config).unwrap();
+        let ledger = FileLedger::hosted(dir.path().join("ledger.json"), Some("laptop".into()));
+        JoinedLaptop {
+            _dir: dir,
+            paths,
+            ledger,
+            repo,
+        }
+    }
+
+    impl JoinedLaptop {
+        /// `[repos] h` naming this machine's clone, then `rest`.
+        fn with_repo(rest: &str, push: &str) -> JoinedLaptop {
+            let laptop = joined_laptop("", push);
+            let repos = format!(
+                "[repos]\nh = {:?}\n{rest}",
+                laptop.repo.display().to_string()
+            );
+            let config = laptop.paths.config_dir().join("config.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(&config, format!("{text}{repos}")).unwrap();
+            laptop
+        }
+
+        fn checks(&self, github: &FakePush) -> Vec<Check> {
+            joined_account_checks(&self.paths, &self.ledger, None, github)
+        }
+    }
+
+    #[test]
+    fn a_joined_host_whose_gh_lacks_the_herds_account_fails() {
+        let laptop = JoinedLaptop::with_repo("", "{gh_account}");
+
+        let checks = laptop.checks(&github_says(Ok(true)));
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "herd h gh account");
+        assert_eq!(checks[0].status, Status::Failure);
+        assert_eq!(
+            checks[0].detail,
+            "acme isn't logged in to gh on laptop; run gh auth login, \
+             or set [gh_accounts] h in config.toml"
+        );
+    }
+
+    #[test]
+    fn a_joined_host_whose_account_can_push_passes_having_asked_as_its_token() {
+        let laptop = JoinedLaptop::with_repo("[gh_accounts]\nh = \"lapuser\"\n", "{gh_account}");
+        let github = github_says(Ok(true));
+
+        let checks = laptop.checks(&github);
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Status::Ok, "{}", checks[0].detail);
+        assert_eq!(
+            *github.asked.borrow(),
+            [("acme/widgets".to_string(), "lapuser-token".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_joined_host_whose_account_cant_push_warns_to_add_a_collaborator() {
+        let laptop = JoinedLaptop::with_repo("[gh_accounts]\nh = \"lapuser\"\n", "{gh_account}");
+
+        let checks = laptop.checks(&github_says(Ok(false)));
+
+        assert_eq!(checks[0].name, "herd h gh account");
+        assert_eq!(checks[0].status, Status::Warning);
+        assert_eq!(
+            checks[0].detail,
+            "lapuser can't push to acme/widgets; add them as a collaborator \
+             (forks aren't supported, D350)"
+        );
+    }
+
+    #[test]
+    fn a_joined_host_that_cant_ask_github_warns_so() {
+        let laptop = JoinedLaptop::with_repo("[gh_accounts]\nh = \"lapuser\"\n", "{gh_account}");
+
+        let checks = laptop.checks(&github_says(Err("HTTP 502")));
+
+        assert_eq!(checks[0].status, Status::Warning);
+        assert_eq!(
+            checks[0].detail,
+            "couldn't ask GitHub whether lapuser can push to acme/widgets: HTTP 502"
+        );
+    }
+
+    #[test]
+    fn a_herd_with_a_live_member_here_is_checked_without_a_config_entry() {
+        let laptop = joined_laptop("", "{gh_account}");
+        let mut ledger = laptop.ledger;
+        let own = AgentRecord {
+            host: Some("laptop".into()),
+            ..member("issue-7", "h", "w1:p1", None)
+        };
+        ledger.record(own).unwrap();
+        let laptop = JoinedLaptop { ledger, ..laptop };
+
+        let checks = laptop.checks(&github_says(Ok(true)));
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Status::Failure, "{}", checks[0].detail);
+    }
+
+    #[test]
+    fn a_joined_host_skips_herds_not_set_up_here_and_prompts_without_the_placeholder() {
+        let unset = joined_laptop("", "{gh_account}");
+        let elsewhere = joined_laptop("", "{gh_account}");
+        let mut ledger = elsewhere.ledger;
+        let away = AgentRecord {
+            host: Some("desktop".into()),
+            ..member("issue-7", "h", "w1:p1", None)
+        };
+        ledger.record(away).unwrap();
+        let elsewhere = JoinedLaptop {
+            ledger,
+            ..elsewhere
+        };
+        let literal = JoinedLaptop::with_repo("", "acme");
+
+        for laptop in [unset, elsewhere, literal] {
+            assert!(laptop.checks(&github_says(Ok(true))).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_machine_not_joined_has_no_gh_account_checks() {
+        let laptop = JoinedLaptop::with_repo("", "{gh_account}");
+        let config = laptop.paths.config_dir().join("config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replace("authority = \"https://desk.lan:7443\"\n", ""),
+        )
+        .unwrap();
+
+        assert!(laptop.checks(&github_says(Ok(true))).is_empty());
     }
 
     #[test]

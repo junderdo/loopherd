@@ -1648,6 +1648,8 @@ fn run_joined_herds(url: &str) -> Result<i32> {
     if names.is_empty() {
         println!("no herds on {url}");
     }
+    // The synced copy `add` reads, so the account shown is the one it fills.
+    let here = joined::hosting_from_env(url, joined::Members::Own).and_then(|a| Paths::of(&a));
     for herd in names {
         let paused = match authority.paused().read(&herd).pause() {
             Some(pause) => format!("paused {}", pause.when()),
@@ -1655,6 +1657,13 @@ fn run_joined_herds(url: &str) -> Result<i32> {
         };
         let text = authority.herds().read(&herd)?;
         for line in herd::describe_served(&herd, &text, &paused) {
+            println!("{line}");
+        }
+        if let Some(line) = here
+            .as_ref()
+            .ok()
+            .and_then(|p| herd::gh_account_line(p, &herd))
+        {
             println!("{line}");
         }
     }
@@ -3964,6 +3973,22 @@ fn run_doctor(
                 setup.authority.ledger(),
                 running,
             ));
+        }
+        // The herd files and members `add` reads here, not the local herds folder.
+        let hosting = joined::hosting_from_env(&joined.url, joined::Members::Own);
+        match hosting.and_then(|a| Ok((Paths::of(&a)?, a))) {
+            Ok((paths, hosting)) => checks.extend(doctor::joined_account_checks(
+                &paths,
+                hosting.ledger(),
+                herd.as_deref(),
+                &github::GhCli::default(),
+            )),
+            Err(e) => checks.push(doctor::Check {
+                name: "gh account".into(),
+                status: doctor::Status::Warning,
+                detail: format!("not checked: {e:#}"),
+                fix: Some(format!("loopherd authority join {}", joined.url)),
+            }),
         }
     }
     match json {

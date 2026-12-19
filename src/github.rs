@@ -271,6 +271,26 @@ impl crate::doctor::TokenReads for GhCli {
     }
 }
 
+impl crate::doctor::PushAccess for GhCli {
+    fn can_push(&self, slug: &str, token: &str) -> Result<bool> {
+        let endpoint = format!("repos/{slug}");
+        let args = ["api", &endpoint, "--jq", ".permissions.push"];
+        let Some(output) = self.run_as(Path::new("."), &args, MERGES_TIMEOUT, Some(token))? else {
+            bail!("no GitHub CLI (gh) on PATH");
+        };
+        let said = String::from_utf8_lossy(&output.stdout);
+        let failed = String::from_utf8_lossy(&output.stderr);
+        match (output.status.success(), said.trim()) {
+            (true, "true") => Ok(true),
+            (true, "false") => Ok(false),
+            (true, other) => bail!("{} said {other:?}", shown(&args)),
+            // GitHub hides a private repo from an account that isn't a collaborator.
+            (false, _) if failed.contains("HTTP 404") => Ok(false),
+            (false, _) => bail!("{}: {}", shown(&args), failed.trim()),
+        }
+    }
+}
+
 impl PrHeads for GhCli {
     fn head_of(&self, pr: &str) -> Result<Option<PrHead>> {
         let args = [
@@ -353,6 +373,21 @@ impl GhCli {
             Ok(None) => bail!("{shown} didn't answer in time"),
             Ok(Some(output)) => Ok(Some(output)),
         }
+    }
+}
+
+/// The token this machine's gh holds for `login`, from `gh auth token --user`;
+/// `None` when gh holds none, or there's no gh.
+pub fn token_for(login: &str) -> Option<String> {
+    GhCli::default().token_for(login)
+}
+
+impl GhCli {
+    fn token_for(&self, login: &str) -> Option<String> {
+        let args = ["auth", "token", "--user", login];
+        let output = self.run(Path::new("."), &args, HEAD_TIMEOUT).ok()??;
+        let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !token.is_empty()).then_some(token)
     }
 }
 
@@ -782,6 +817,51 @@ mod tests {
             "github_pat_1 api repos/o/r --jq .default_branch\n\
              github_pat_1 api repos/o/r/actions/runs?per_page=1\n\
              github_pat_1 api repos/o/r/commits/trunk/status?per_page=1\n"
+        );
+    }
+
+    #[test]
+    fn a_login_gh_holds_gives_its_token_and_one_it_lacks_none() {
+        let (_dir, gh) = fake_gh("git@github.com:o/r.git", "");
+        crate::test_fakes::executable(
+            &gh.program,
+            "#!/bin/sh\n[ \"$*\" = 'auth token --user lapuser' ] && echo gho_1 && exit 0\n\
+             echo 'no oauth token found for github.com account other' >&2\nexit 1\n",
+        );
+
+        assert_eq!(gh.token_for("lapuser").as_deref(), Some("gho_1"));
+        assert_eq!(gh.token_for("other"), None);
+    }
+
+    #[test]
+    fn push_access_is_asked_as_the_token_and_read_from_the_repos_permissions() {
+        let (dir, gh) = fake_gh("git@github.com:o/r.git", "");
+        let script = format!(
+            "#!/bin/sh\necho \"$GH_TOKEN $@\" >> '{}'\n\
+             case \"$*\" in\n\
+             *o/yes*) echo true ;;\n\
+             *o/no*) echo false ;;\n\
+             *o/hidden*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;\n\
+             *) echo 'gh: Server Error (HTTP 502)' >&2; exit 1 ;;\n\
+             esac\n",
+            dir.path().join("args").display()
+        );
+        crate::test_fakes::executable(&gh.program, script);
+        let can_push = |slug| crate::doctor::PushAccess::can_push(&gh, slug, "gho_1");
+
+        assert!(can_push("o/yes").unwrap());
+        assert!(!can_push("o/no").unwrap());
+        assert!(!can_push("o/hidden").unwrap());
+        assert_eq!(
+            format!("{:#}", can_push("o/down").unwrap_err()),
+            "gh api repos/o/down: gh: Server Error (HTTP 502)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("args")).unwrap(),
+            "gho_1 api repos/o/yes --jq .permissions.push\n\
+             gho_1 api repos/o/no --jq .permissions.push\n\
+             gho_1 api repos/o/hidden --jq .permissions.push\n\
+             gho_1 api repos/o/down --jq .permissions.push\n"
         );
     }
 
