@@ -1821,24 +1821,39 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
 /// The gh account the herd's checks run as, from the first `--user <login>`
 /// in a template's `done` or `merged`, `[template.issue]`'s first (D308).
 pub(crate) fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
-    let herd: toml::Table = paths.definitions.read(herd).ok()?.parse().ok()?;
-    let templates = herd.get("template")?.as_table()?;
-    let issue_first = (templates.get("issue").into_iter()).chain(
-        templates
-            .iter()
-            .filter(|(name, _)| *name != "issue")
-            .map(|(_, t)| t),
-    );
+    check_logins(paths, herd)
+        .into_iter()
+        .next()
+        .map(|(_, login)| login)
+}
+
+/// Each template and the login its `done` then `merged` first runs gh as,
+/// `[template.issue]` first and the rest by name.
+pub(crate) fn check_logins(paths: &Paths, herd: &str) -> Vec<(String, String)> {
+    let Some(herd) =
+        (paths.definitions.read(herd).ok()).and_then(|text| text.parse::<toml::Table>().ok())
+    else {
+        return vec![];
+    };
+    let Some(templates) = herd.get("template").and_then(|t| t.as_table()) else {
+        return vec![];
+    };
+    let issue_first = (templates.get_key_value("issue").into_iter())
+        .chain(templates.iter().filter(|(name, _)| *name != "issue"));
+    let login_of = |template: &toml::Value| {
+        (["done", "merged"].iter())
+            .filter_map(|key| template.get(key)?.as_str())
+            .find_map(|check| {
+                let (_, after) = check.split_once("gh auth token --user ")?;
+                let login = after
+                    .split(|c: char| c == ')' || c.is_whitespace())
+                    .next()?;
+                is_github_name(login).then(|| login.to_string())
+            })
+    };
     issue_first
-        .flat_map(|template| ["done", "merged"].map(|key| template.get(key)))
-        .filter_map(|check| check?.as_str())
-        .find_map(|check| {
-            let (_, after) = check.split_once("gh auth token --user ")?;
-            let login = after
-                .split(|c: char| c == ')' || c.is_whitespace())
-                .next()?;
-            is_github_name(login).then(|| login.to_string())
-        })
+        .filter_map(|(name, template)| Some((name.clone(), login_of(template)?)))
+        .collect()
 }
 
 struct Rendered {

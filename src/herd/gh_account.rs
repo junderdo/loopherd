@@ -77,15 +77,65 @@ pub fn not_logged_in(account: &str, host: &str, herd: &str) -> String {
     )
 }
 
+/// How to give a herd that records no gh account one.
+pub const RECORD_ONE: &str =
+    "name it with `gh auth token --user <login>` in a template's merged check";
+
+/// A fault in `herd`'s gh account that `add` would meet only on starting a member.
+pub struct Fault {
+    /// What doctor names its check after, following `herd <name> `.
+    pub check: &'static str,
+    pub what: String,
+    pub fix: String,
+}
+
+/// `herd`'s faults: prompts writing `{gh_account}` with no account here to
+/// fill it, and templates whose checks run gh as different logins.
+pub fn faults(paths: &Paths, local: &ConfigFile, herd: &str) -> Vec<Fault> {
+    let writing = templates_writing(paths, herd);
+    let unfilled = !writing.is_empty() && on_this_host(paths, local, herd).is_none();
+    let unfilled = unfilled.then(|| Fault {
+        check: "gh_account",
+        what: format!(
+            "template {}'s prompt writes {PLACEHOLDER}, but herd {herd} records no gh account",
+            writing.join(", ")
+        ),
+        fix: RECORD_ONE.to_string(),
+    });
+    let logins = crate::init::check_logins(paths, herd);
+    let differ = logins.iter().any(|(_, login)| *login != logins[0].1);
+    let mixed = differ.then(|| {
+        let each: Vec<String> = (logins.iter())
+            .map(|(template, login)| format!("{template} as {login}"))
+            .collect();
+        Fault {
+            check: "gh logins",
+            what: format!(
+                "templates' checks run gh as different logins: {}, so herd {herd} records {}",
+                each.join(", "),
+                logins[0].1
+            ),
+            fix: "run every template's done and merged as one login".into(),
+        }
+    });
+    unfilled.into_iter().chain(mixed).collect()
+}
+
 /// Whether any of `herd`'s template prompts writes `{gh_account}`.
 pub fn used_by_a_prompt(paths: &Paths, herd: &str) -> bool {
+    !templates_writing(paths, herd).is_empty()
+}
+
+/// Each of `herd`'s templates whose prompt writes `{gh_account}`, by name.
+fn templates_writing(paths: &Paths, herd: &str) -> Vec<String> {
     let Ok(file) = load(paths, herd) else {
-        return false;
+        return vec![];
     };
-    file.template.values().any(|template| {
+    let writing = file.template.iter().filter(|(_, template)| {
         read_prompt(&template.prompt, &template.prompt_file, paths)
             .is_ok_and(|prompt| prompt.text.contains(PLACEHOLDER))
-    })
+    });
+    writing.map(|(name, _)| name.clone()).collect()
 }
 
 /// `herd`'s recorded account and each template whose prompt names it
