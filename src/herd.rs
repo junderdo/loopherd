@@ -1101,7 +1101,7 @@ pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
     let prompt = read_prompt(&lead.prompt, &lead.prompt_file, paths).context("lead")?;
     check_lead_prompt(&prompt).context("lead")?;
-    let gh_account = gh_account(paths, herd, &prompt).context("lead")?;
+    let gh_account = gh_account(paths, herd, &prompt, None).context("lead")?;
     let defaults = lead_defaults(paths)?;
     Ok(LeadConfig {
         repo: expand_home(&file.repo, &paths.home),

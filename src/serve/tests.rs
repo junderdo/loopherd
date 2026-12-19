@@ -1545,7 +1545,7 @@ fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_a
     use crate::host_loop::{HostLoop, MembersHost};
     use crate::joined::{Dirs, JoinedAuthority, Members};
     use crate::process::Procs;
-    use crate::report::{Kind, Mailboxes};
+    use crate::report::Kind;
 
     let desk_dir = TempDir::new().unwrap();
     std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
