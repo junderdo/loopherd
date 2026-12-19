@@ -49,6 +49,7 @@ impl Machine {
             .env_remove("SSL_CERT_DIR")
             .env_remove("HERDR_BIN_PATH")
             .env_remove("HERDR_PANE_ID")
+            .env_remove("LOOPHERD_BROKER_OF")
             .env("USER", "dana")
             .env("USERNAME", "dana");
         command
