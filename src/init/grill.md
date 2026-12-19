@@ -48,7 +48,7 @@ Outcome:
   sees it waiting on a merge:
   `loopherd report --kind done "<@HANDED_IN@ and one-line summary>"`.
   If a `loopherd tell` then says a check failed or it conflicts, fix it,
-  merge origin/main where it conflicts (never rebase or force-push), push,
+  merge origin/@BRANCH@ where it conflicts (never rebase or force-push), push,
   and report `done` again.
 
 When the conversation ends (issues filed, your work handed in), tell the human

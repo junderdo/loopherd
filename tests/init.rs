@@ -8972,19 +8972,25 @@ fn the_grill_prompt_reports_its_handed_in_pr_as_its_one_loopherd_command() {
 }
 
 #[test]
-fn the_grill_prompt_merges_origin_main_on_a_conflict_and_never_rebases() {
-    let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&[]));
+fn the_grill_prompt_merges_the_herds_branch_on_a_conflict_and_never_rebases() {
+    for branch in ["main", "trunk"] {
+        let fixture = Fixture::new(&["acme"]);
+        fixture.gh_json(
+            "repo.json",
+            &format!(r#"{{"defaultBranchRef": {{"name": "{branch}"}}}}"#),
+        );
+        assert_ok(&fixture.init(&[]));
 
-    let prompt = grill_prompt(&fixture);
+        let prompt = grill_prompt(&fixture);
 
-    assert_has(
-        &prompt,
-        &[
-            "fix it,\n  merge origin/main where it conflicts (never rebase or force-push), push,\n  \
-           and report `done` again.",
-        ],
-    );
+        assert_has(
+            &prompt,
+            &[&format!(
+                "fix it,\n  merge origin/{branch} where it conflicts (never rebase or force-push), \
+                 push,\n  and report `done` again."
+            )],
+        );
+    }
 }
 
 #[test]
