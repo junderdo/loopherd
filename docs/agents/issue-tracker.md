@@ -55,11 +55,11 @@ Herd: at most one of these, saying which herd feeds the card (D280).
 
 | Label | Meaning |
 |---|---|
-| `herd:<name>` | The card belongs to the herd whose herd file is `<name>.toml`, such as `herd:loopherd-cards`. The name comes from the file, never from a setting. |
+| `herd:<name>` | The card belongs to the herd whose herd file is `<name>.toml`, such as `herd:loopherd-dev`. The name comes from the file, never from a setting. |
 
 - **The default herd.** A card with no `herd:` label belongs to the
   repo's one default herd, the herd file that sets `default = true`.
-  `loopherd-cards` is this board's default herd.
+  `loopherd-dev` is this board's default herd.
 - **Moving a card** between herds is a relabel, and only while it sits in
   Backlog. A claimed card stays with the herd that claimed it; to move
   it, release it to Backlog first.
@@ -181,7 +181,7 @@ The grill files the implementation cards once the decision settles.
 
 ```bash
 scripts/trello create Backlog "Spawn a herd member from a template" \
-  --label impl:feat --label ready-for-agent --label herd:loopherd-cards \
+  --label impl:feat --label ready-for-agent --label herd:loopherd-dev \
   --desc-file card.md
 ```
 
