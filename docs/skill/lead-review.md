@@ -62,9 +62,11 @@ included, runs your gate on it merged with its PR's base, sockets and
 all, then squash-merges pinned to the sha with `merge` on, or with
 `merge` off files the merge question for you. With `merge` on, success brings the usual
 `<member> merged` line. It wakes you with a `land` line only on a failed
-check, gate or merge, a conflict or a moved head: send a failure or
-conflict back to the member, and land a fixed PR's new head after its
-next round passes. One land runs per PR, so a second for it is refused;
+check, gate or merge, a conflict, a moved head, or a base that kept
+moving while it gated (it gates again on a moved base up to
+`regate_rounds` times, D374): send a failure or conflict back to the
+member, land a fixed PR's new head after its next round passes, and land
+the same head again for a moved base. One land runs per PR, so a second for it is refused;
 it stops without merging if you retire. Where it refuses (on Windows), run `loopherd gate
 <full head sha>` yourself, adding `--base <branch>` from `gh pr view <n> --json
 baseRefName` for a PR into another branch (a stacked PR's parent, a

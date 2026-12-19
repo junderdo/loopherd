@@ -167,6 +167,11 @@ pub struct Ctx<'a> {
 pub trait Elsewhere {
     /// This machine's host label.
     fn label(&self) -> &str;
+    /// Whether this machine is joined to its authority, where `retire`,
+    /// `release` and `restart` steer its own members alone.
+    fn joined(&self) -> bool {
+        false
+    }
     /// Has `host` run `request` in `herd`, waiting up to `wait` for its answer.
     fn send(
         &self,
@@ -426,7 +431,14 @@ impl Op {
         {
             bail!("refused: --host {host}: this machine has no host label to reach {host} from");
         }
-        if let Some(elsewhere) = ctx.elsewhere
+        let steers = |e: &dyn Elsewhere| {
+            !e.joined()
+                || !matches!(
+                    self,
+                    Op::Retire { .. } | Op::Release { .. } | Op::Restart { .. }
+                )
+        };
+        if let Some(elsewhere) = ctx.elsewhere.filter(|e| steers(*e))
             && let Some((herd, host, request)) = self.elsewhere(ctx, elsewhere.label())?
         {
             if matches!(self, Op::Add { .. }) && ctx.caller.lead.is_some() {
@@ -674,7 +686,7 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
     let member = gated_member(&*ctx.ledger, &repo, &lead.herd, &sha);
     let slug = format!("loopherd-gate-{}", lead.name);
     let merged = crate::worktree::merge_with_base(&repo, &slug, &sha, base)?;
-    let checked = format!("gate {sha} merged with {} {}", merged.base, merged.base_sha);
+    let checked = checked_line(&sha, &merged.base, &merged.base_sha);
     let failure = match merged.conflicts.is_empty() {
         false => Some(format!(
             "it doesn't merge cleanly; conflicts in:\n{}",
@@ -719,6 +731,21 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
             Ok(1)
         }
     }
+}
+
+fn checked_line(sha: &str, base: &str, base_sha: &str) -> String {
+    format!("gate {sha} merged with {base} {base_sha}")
+}
+
+/// The base commit the gate that answered `out` merged with, read from
+/// its [`checked_line`]; a branch name holds no space.
+pub fn gated_base(out: &str) -> Option<&str> {
+    let merged = out.lines().find_map(|line| {
+        let (_, merged) = line.strip_prefix("gate ")?.split_once(" merged with ")?;
+        Some(merged)
+    })?;
+    let (_, base_sha) = merged.split_once(' ')?;
+    base_sha.split_once(':').map(|(base_sha, _)| base_sha)
 }
 
 /// Why `sha`'s changes to `lockable` paths fail the gate: any its member
@@ -4713,6 +4740,7 @@ mod tests {
         done: requests::Done,
         sent: Mutex<Vec<(String, String, requests::Request)>>,
         waits: Mutex<Vec<Duration>>,
+        joined: bool,
     }
 
     impl Sends {
@@ -4724,6 +4752,7 @@ mod tests {
                 },
                 sent: Mutex::default(),
                 waits: Mutex::default(),
+                joined: false,
             }
         }
 
@@ -4739,6 +4768,10 @@ mod tests {
     impl Elsewhere for Sends {
         fn label(&self) -> &str {
             "desk"
+        }
+
+        fn joined(&self) -> bool {
+            self.joined
         }
 
         fn send(
@@ -4765,6 +4798,36 @@ mod tests {
         let mut record = member(name, Some("h"));
         record.host = Some(host.into());
         record
+    }
+
+    #[test]
+    fn a_joined_machine_tells_a_member_elsewhere_but_retires_releases_and_restarts_only_its_own() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let joined = Sends {
+            joined: true,
+            ..Sends::answering(0, "told lh-1; it's working")
+        };
+        let steering = [
+            retire_op("lh-1", true, false),
+            release_op("lh-1", false),
+            Op::Restart {
+                name: "lh-1".into(),
+                force: true,
+            },
+        ];
+
+        let told = reaching(&world, &joined, &tell("lh-1", "rebase")).unwrap();
+        let refused: Vec<String> = steering
+            .iter()
+            .map(|op| format!("{:#}", reaching(&world, &joined, op).err().unwrap()))
+            .collect();
+
+        assert_eq!(told.0, 0);
+        assert_eq!(joined.sent().len(), 1, "{:?}", joined.sent());
+        for refusal in refused {
+            assert!(refusal.contains("lh-1 runs on laptop"), "{refusal}");
+        }
     }
 
     #[test]
@@ -10758,9 +10821,10 @@ mod tests {
         new.unwrap().join().unwrap().0.unwrap();
     }
 
-    /// A green PR 12 from `feat/x` at `head`.
+    /// A green PR 12 from `feat/x` at `head`, onto `main` at `base`.
     struct GreenPr {
         head: String,
+        base: String,
         merged: Mutex<Vec<u64>>,
     }
 
@@ -10783,6 +10847,10 @@ mod tests {
 
         fn runs(&self, _: &str) -> Result<crate::land::Runs> {
             Ok(crate::land::Runs::default())
+        }
+
+        fn tip(&self, _: &str) -> Result<String> {
+            Ok(self.base.clone())
         }
 
         fn merge(&self, pr: u64, _: &str) -> Result<()> {
@@ -10860,6 +10928,7 @@ mod tests {
         );
         let github = GreenPr {
             head: head.clone(),
+            base: head.clone(),
             merged: Mutex::new(vec![]),
         };
         let ledger = world.ledger();
@@ -10972,6 +11041,7 @@ mod tests {
         let serving = world.serve(FakeHerdr::new(&[]));
         let github = GreenPr {
             head: head.clone(),
+            base: crate::worktree::testing::head_of(&world.repos.path().join("seed"), "main"),
             merged: Mutex::new(vec![]),
         };
         let ledger = world.ledger();

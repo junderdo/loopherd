@@ -306,6 +306,11 @@ impl Shared {
                 "device_exists",
                 format!("{device} is the authority's own name; pair under another"),
             )),
+            Ok(Err(Refused::NameOfAnother)) => Err(http::Failure::new(
+                409,
+                "device_name_taken",
+                format!("{device} was another person's device; pick another name"),
+            )),
             Err(e) => Err(internal(format!("{e:#}"))),
         }
     }

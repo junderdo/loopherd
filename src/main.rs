@@ -197,7 +197,8 @@ enum Command {
     LeadDefaults {
         /// Write [lead_defaults] with these switches on and the rest off: a comma
         /// list such as `merge,install`, or `none`. Keeps config.toml's other
-        /// keys and comments.
+        /// keys and comments. Refuses, changing nothing, switches that would make
+        /// a valid herd invalid, naming each.
         #[arg(long, value_name = "SWITCHES")]
         set: Option<String>,
     },
@@ -207,6 +208,8 @@ enum Command {
     /// `shepherd.context_limit`, each a number of tokens (`250000`, `250k`,
     /// `1.5M`), the two limits also a percentage of the window (`65%`),
     /// `lead_defaults.review_rounds`, each lead's review-round limit,
+    /// `lead_defaults.regate_rounds`, how many times a land gates again on a
+    /// moved base (`0` skips the check),
     /// `shepherd.self_restart`, `herdr_plugin.revive_on_startup` or
     /// `doctor.release_check` (`true` or `false`), `shepherd.self_restart_quiet`,
     /// the minutes the self-restart waits for no prompt (1 to 25, default 5; a
@@ -749,8 +752,9 @@ enum AuthorityAction {
         #[arg(long = "listen", value_name = "ADDR")]
         listen: Vec<SocketAddr>,
     },
-    /// Print a one-time pairing code, good for 10 minutes, and the certificate
-    /// fingerprint a joining machine should see. A new code replaces the last;
+    /// Print a one-time pairing code, good for 10 minutes, and the `join
+    /// … --pin …` command a laptop runs, its pin this authority's certificate
+    /// fingerprint. A new code replaces the last;
     /// only its hash is kept, in authority/pairing.json, which a running
     /// `serve` reads. The device it pairs belongs to the person named. Also
     /// prints a QR of the phone page's link with the code, for a phone to scan.
@@ -766,12 +770,18 @@ enum AuthorityAction {
         url: Option<String>,
     },
     /// Pair this machine with the authority at <url> (https://<host>:<port>):
-    /// show its certificate's fingerprint, ask for the code `pair` printed
-    /// there, pin the certificate, keep the token in the config dir's
-    /// authority/client.json and set `authority = "<url>"` in config.toml.
+    /// check its certificate, ask for the code `pair` printed there, keep the
+    /// token in the config dir's authority/client.json and set
+    /// `authority = "<url>"` in config.toml. Without --pin the certificate
+    /// must chain to a root this machine trusts; a self-signed one is refused.
     /// Refuses while this machine has live embedded herds.
     Join {
         url: String,
+        /// Pin the authority's certificate to this SHA-256, 64 hex digits, as
+        /// the `join` command `loopherd authority pair` prints; the code is
+        /// asked for only once the certificate matches.
+        #[arg(long, value_name = "SHA256")]
+        pin: Option<String>,
         /// The name the authority lists this machine under; defaults to its hostname.
         #[arg(long)]
         device: Option<String>,
@@ -1518,6 +1528,10 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
 fn hosts_members(command: &Command) -> Option<joined::Members> {
     match command {
         Command::Spawn(_) | Command::Add(_) => Some(joined::Members::Every),
+        // Every host's, so a member hosted elsewhere is refused by name, not unknown.
+        Command::Retire { .. } | Command::Release { .. } | Command::Revive { .. } => {
+            Some(joined::Members::Every)
+        }
         Command::Report { .. } | Command::Handoff => Some(joined::Members::Own),
         _ if is_hook(command) => Some(joined::Members::Own),
         _ => None,
@@ -1547,9 +1561,6 @@ fn queue_host_writes(authority: &EmbeddedAuthority) -> Result<()> {
 /// The commands only the herd's host runs (D277), named as they're typed.
 fn host_only(command: &Command) -> Option<&'static str> {
     Some(match command {
-        Command::Retire { .. } => "retire",
-        Command::Release { .. } => "release",
-        Command::Revive { .. } => "revive",
         Command::Lead(_) => "lead",
         Command::Restart { .. } => "restart",
         Command::View { .. } => "view",
@@ -1988,8 +1999,11 @@ fn run_merge_guard(herd: &str, authority: Result<EmbeddedAuthority>) -> Result<i
 }
 
 fn run_lead_defaults(set: Option<String>) -> Result<i32> {
-    let config = config_path()?;
+    let paths = Paths::from_env()?;
+    let config = herd::config_file(&paths);
     if let Some(list) = set {
+        let defaults = config::lead_defaults_after_set(&config, &list)?;
+        herd::refuse_breaking_lead_defaults(&paths, &defaults)?;
         config::set_lead_defaults(&config, &list)?;
     }
     if let Some(defaults) = config::lead_defaults(&config)?.filter(SwitchValues::sets_a_switch) {
@@ -3038,6 +3052,8 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
         Ok(config_file) => notify_self_restart(name, text, config_file, mailboxes),
         Err(e) => eprintln!("loopherd restart-wait: warning: sent no notification: {e:#}"),
     };
+    // Before any notify: adopting sets close-on-exec, so no notify-run inherits the claim.
+    let adopted = restart::adopt_claim(state, name, fd);
     let Some((place, _)) = recorded.clone() else {
         let why = "the shepherd's handoff record is gone";
         notify(&format!("self-restart gave up: {why}"));
@@ -3067,7 +3083,7 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
         enabled: &enabled,
         quiet: Duration::from_secs(quiet * 60),
     };
-    let _claim = match restart::adopt_claim(state, name, fd) {
+    let _claim = match adopted {
         Ok(claim) => claim,
         Err(e) => {
             if let Err(unsaid) = shepherd_restart::refused(&waiter, &format!("{e:#}"), &mut notify)
@@ -4046,7 +4062,8 @@ fn authority_check(url: &str) -> doctor::Check {
             format!("{url}: {e:#}"),
             Some(
                 "start `loopherd authority serve` on the herd's host, \
-                 or pair again with `loopherd authority join`"
+                 or pair again with the `loopherd authority join` command \
+                 the host's `loopherd authority pair` prints"
                     .to_string(),
             ),
         ),
@@ -4244,28 +4261,37 @@ fn run_authority(
                 issued.person.name,
                 role_name(issued.person.role)
             );
-            println!(
-                "certificate sha256 {}",
-                serve::hex(&serve::fingerprint(&dir)?)
-            );
+            let pin = serve::hex(&serve::fingerprint(&dir)?);
             let config = Paths::from_env()?.config_dir().join("config.toml");
             let base = match url {
                 Some(url) => Some(url.trim_end_matches('/').to_string()),
                 None => serve::phone_url(&config::authority_listen(&config)?, serve::lan_ip),
             };
+            let laptop = |base: &str| {
+                println!("on a laptop, run: loopherd authority join {base} --pin {pin}");
+            };
             match base {
                 Some(base) => {
+                    laptop(&base);
                     let link = format!("{base}/phone#code={}", issued.code);
                     println!("on a phone, open {link}, or scan:\n{}", serve::qr(&link)?);
                 }
-                None => println!(
-                    "no phone link: set [authority] listen in {}, or pass --url",
-                    config.display()
-                ),
+                None => {
+                    laptop("https://<host>:<port>");
+                    println!(
+                        "no phone link: set [authority] listen in {}, or pass --url",
+                        config.display()
+                    );
+                }
             }
             Ok(0)
         }
-        AuthorityAction::Join { url, device, host } => {
+        AuthorityAction::Join {
+            url,
+            device,
+            host,
+            pin,
+        } => {
             let device = match device {
                 Some(device) => device,
                 None => serve::default_device_name()?,
@@ -4278,6 +4304,7 @@ fn run_authority(
                 config_dir: &config_dir,
                 members: &members,
                 host,
+                pin: pin.as_deref(),
             };
             serve::join(&join, &mut std::io::stdin().lock(), &mut std::io::stdout())?;
             Ok(0)
@@ -4420,7 +4447,8 @@ fn run_host() -> Result<i32> {
     if pairing.url != url {
         bail!(
             "[authority] url is {url}, but this machine is paired with {}; \
-             run `loopherd authority join {url} --host`",
+             run `loopherd authority join {url} --host`, adding the `--pin` \
+             that `loopherd authority pair` prints there for a self-signed authority",
             pairing.url
         );
     }
@@ -4458,7 +4486,8 @@ fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
     if let Some(paired) = serve::paired_url(config).filter(|paired| paired != url) {
         bail!(
             "config.toml joins {url}, but this machine is paired with {paired}; \
-             run `loopherd authority join {url}`"
+             run the `loopherd authority join {url} …` command \
+             that `loopherd authority pair` prints there"
         );
     }
     let label = serve::host_label(Some(config)).unwrap_or_default();
@@ -4821,9 +4850,13 @@ fn member_on_this_host(host: Option<&str>) -> Result<()> {
 fn elsewhere() -> Option<addressed::Addressed> {
     let config = herd::config_dir_from_env()?;
     let label = serve::host_label(Some(&config))?;
-    Some(match config::paired(&config) {
-        true => addressed::Addressed::paired(config, label),
-        false => addressed::Addressed::serving(config, label),
+    let setting = config::read(&config.join("config.toml")).map(|f| f.authority);
+    Some(match setting {
+        Ok(Some(config::AuthoritySetting::Joined(_))) => {
+            addressed::Addressed::joined(config, label)
+        }
+        Ok(Some(config::AuthoritySetting::Hosts(_))) => addressed::Addressed::paired(config, label),
+        _ => addressed::Addressed::serving(config, label),
     })
 }
 
