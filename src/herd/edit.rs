@@ -271,6 +271,20 @@ merge = false
     }
 
     #[test]
+    fn set_and_unset_take_a_leads_regate_rounds_zero_included() {
+        let (_dir, paths) = herds(HERD);
+        let rounds = || crate::herd::lead_regate_rounds(&paths, "h").unwrap();
+        set(&paths, "h", "lead.regate_rounds", "0").unwrap();
+        assert_eq!(get(&paths, "h", "lead.regate_rounds").unwrap(), "0");
+        assert_eq!(rounds(), 0);
+
+        assert!(unset(&paths, "h", "lead.regate_rounds").unwrap());
+        assert_eq!(rounds(), crate::herd::DEFAULT_REGATE_ROUNDS);
+        let err = set(&paths, "h", "lead.regate_rounds", "-1").unwrap_err();
+        assert!(format!("{err:#}").contains("regate_rounds"), "{err:#}");
+    }
+
+    #[test]
     fn set_creates_missing_tables() {
         let (_dir, paths) = herds("repo = \"/r\"\n");
         set(&paths, "h", "lead.prompt", "\"lead {herd}\"").unwrap();

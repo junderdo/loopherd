@@ -79,6 +79,7 @@ struct LeadFile {
     blocked_dialogs: Option<bool>,
     follow_ups_ready: Option<bool>,
     review_rounds: Option<NonZeroU32>,
+    regate_rounds: Option<u32>,
     context_limit: Option<crate::context::Limit>,
     #[serde(default)]
     merge_guard: MergeGuard,
@@ -164,9 +165,9 @@ fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
-/// The switches and review-round limit one layer sets: a herd file's
-/// `[lead]`, or `config.toml`'s `[lead_defaults]`. A switch neither sets is
-/// off, and the limit is [`DEFAULT_REVIEW_ROUNDS`].
+/// The switches and round limits one layer sets: a herd file's `[lead]`,
+/// or `config.toml`'s `[lead_defaults]`. A switch neither sets is off, and
+/// the limits are [`DEFAULT_REVIEW_ROUNDS`] and [`DEFAULT_REGATE_ROUNDS`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwitchValues {
@@ -178,10 +179,13 @@ pub struct SwitchValues {
     pub blocked_dialogs: Option<bool>,
     pub follow_ups_ready: Option<bool>,
     pub review_rounds: Option<NonZeroU32>,
+    pub regate_rounds: Option<u32>,
 }
 
 /// How many review rounds a lead runs on a PR before asking the human.
 const DEFAULT_REVIEW_ROUNDS: u32 = 3;
+/// How many times a land gates again when its base moved while its gate ran.
+pub const DEFAULT_REGATE_ROUNDS: u32 = 2;
 
 impl SwitchValues {
     pub const NAMES: [&str; 7] = [
@@ -194,7 +198,7 @@ impl SwitchValues {
         "follow_ups_ready",
     ];
 
-    /// Whether this layer sets any switch; `review_rounds` alone doesn't count.
+    /// Whether this layer sets any switch; a round limit alone doesn't count.
     pub fn sets_a_switch(&self) -> bool {
         self.values().iter().any(Option::is_some)
     }
@@ -256,6 +260,15 @@ impl SwitchValues {
             (Some(rounds), _) => (rounds.get(), "herd file"),
             (None, Some(rounds)) => (rounds.get(), "lead_defaults"),
             (None, None) => (DEFAULT_REVIEW_ROUNDS, "built-in"),
+        }
+    }
+
+    /// Like [`Self::review_rounds_over`], for the regate limit.
+    fn regate_rounds_over(&self, defaults: &SwitchValues) -> (u32, &'static str) {
+        match (self.regate_rounds, defaults.regate_rounds) {
+            (Some(rounds), _) => (rounds, "herd file"),
+            (None, Some(rounds)) => (rounds, "lead_defaults"),
+            (None, None) => (DEFAULT_REGATE_ROUNDS, "built-in"),
         }
     }
 }
@@ -1300,6 +1313,15 @@ pub fn lead_switches(paths: &Paths, herd: &str) -> Result<Switches> {
     Ok(lead_sandbox(paths, herd)?.0)
 }
 
+/// How many times a herd's lands gate again on a base that moved under their gate.
+pub fn lead_regate_rounds(paths: &Paths, herd: &str) -> Result<u32> {
+    let file = load(paths, herd).context("herd")?;
+    let lead = file
+        .lead
+        .with_context(|| format!("herd: {herd} has no [lead]"))?;
+    Ok(lead.switches().regate_rounds_over(&lead_defaults(paths)?).0)
+}
+
 /// How `herd`'s lead is kept from merging: `None` without a `[lead]`, or
 /// with `merge` on, which ignores `merge_guard`.
 pub fn merge_guard(paths: &Paths, herd: &str) -> Result<Option<MergeGuard>> {
@@ -1379,6 +1401,7 @@ impl LeadFile {
             blocked_dialogs: self.blocked_dialogs,
             follow_ups_ready: self.follow_ups_ready,
             review_rounds: self.review_rounds,
+            regate_rounds: self.regate_rounds,
         }
     }
 }
@@ -1953,7 +1976,11 @@ fn describe(
             format!("  switches: {}", switch_sources(&lead.switches(), defaults)),
             format!(
                 "  review_rounds: {}",
-                review_rounds_source(&lead.switches(), defaults)
+                rounds_source(defaults, |d| lead.switches().review_rounds_over(d))
+            ),
+            format!(
+                "  regate_rounds: {}",
+                rounds_source(defaults, |d| lead.switches().regate_rounds_over(d))
             ),
             match lead.mcp_servers.is_empty() {
                 true => "  mcp_servers: none".into(),
@@ -2053,11 +2080,14 @@ fn switch_sources(own: &SwitchValues, defaults: Option<&SwitchValues>) -> String
         .join(", ")
 }
 
-fn review_rounds_source(own: &SwitchValues, defaults: Option<&SwitchValues>) -> String {
+fn rounds_source(
+    defaults: Option<&SwitchValues>,
+    over: impl FnOnce(&SwitchValues) -> (u32, &'static str),
+) -> String {
     let Some(defaults) = defaults else {
         return "unknown until config.toml is fixed".into();
     };
-    let (rounds, source) = own.review_rounds_over(defaults);
+    let (rounds, source) = over(defaults);
     format!("{rounds} ({source})")
 }
 
@@ -5522,6 +5552,33 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn regate_rounds_come_from_the_herd_file_over_lead_defaults_else_two() {
+        let config = Config::with(&[
+            (
+                "own",
+                &format!("{LEAD_HERD}[lead]\nprompt = \"go\"\nregate_rounds = 0\n"),
+            ),
+            ("unset", &format!("{LEAD_HERD}[lead]\nprompt = \"go\"\n")),
+        ]);
+        let rounds = |herd: &str| lead_regate_rounds(&config.paths(), herd).unwrap();
+        assert_eq!((rounds("own"), rounds("unset")), (0, 2));
+
+        fs::write(
+            config.path().join("config.toml"),
+            "[lead_defaults]\nregate_rounds = 4\n",
+        )
+        .unwrap();
+        assert_eq!((rounds("own"), rounds("unset")), (0, 4));
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+        assert_eq!(code, 0, "{report}");
+        let shown: Vec<_> = (report.lines())
+            .filter_map(|l| l.strip_prefix("  regate_rounds: "))
+            .collect();
+        assert_eq!(shown, ["0 (herd file)", "4 (lead_defaults)"]);
+    }
+
+    #[test]
     fn herds_shows_each_leads_review_rounds_and_where_they_came_from() {
         let lead = |rounds: &str| format!("{LEAD_HERD}[lead]\nprompt = \"go\"\n{rounds}");
         let config = Config::with(&[("own", &lead("review_rounds = 5\n")), ("unset", &lead(""))]);
@@ -6071,6 +6128,7 @@ args = ["--model", "opus"]
              new_cards off (built-in), design_escalation off (built-in), blocked_dialogs off (built-in), \
              follow_ups_ready off (built-in)\n\
              \x20 review_rounds: 3 (built-in)\n\
+             \x20 regate_rounds: 2 (built-in)\n\
              \x20 mcp_servers: none\n\
              \x20 unix_sockets: none\n\
              \x20 gate: none\n\

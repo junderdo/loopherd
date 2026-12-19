@@ -511,7 +511,7 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
     let member = gated_member(&*ctx.ledger, &repo, &lead.herd, &sha);
     let slug = format!("loopherd-gate-{}", lead.name);
     let merged = crate::worktree::merge_with_base(&repo, &slug, &sha, base)?;
-    let checked = format!("gate {sha} merged with {} {}", merged.base, merged.base_sha);
+    let checked = checked_line(&sha, &merged.base, &merged.base_sha);
     let failure = match merged.conflicts.is_empty() {
         false => Some(format!(
             "it doesn't merge cleanly; conflicts in:\n{}",
@@ -556,6 +556,21 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
             Ok(1)
         }
     }
+}
+
+fn checked_line(sha: &str, base: &str, base_sha: &str) -> String {
+    format!("gate {sha} merged with {base} {base_sha}")
+}
+
+/// The base commit the gate that answered `out` merged with, read from
+/// its [`checked_line`]; a branch name holds no space.
+pub fn gated_base(out: &str) -> Option<&str> {
+    let merged = out.lines().find_map(|line| {
+        let (_, merged) = line.strip_prefix("gate ")?.split_once(" merged with ")?;
+        Some(merged)
+    })?;
+    let (_, base_sha) = merged.split_once(' ')?;
+    base_sha.split_once(':').map(|(base_sha, _)| base_sha)
 }
 
 /// Why `sha`'s changes to `lockable` paths fail the gate: any its member
@@ -10254,9 +10269,10 @@ mod tests {
         new.unwrap().join().unwrap().0.unwrap();
     }
 
-    /// A green PR 12 from `feat/x` at `head`.
+    /// A green PR 12 from `feat/x` at `head`, onto `main` at `base`.
     struct GreenPr {
         head: String,
+        base: String,
         merged: Mutex<Vec<u64>>,
     }
 
@@ -10279,6 +10295,10 @@ mod tests {
 
         fn runs(&self, _: &str) -> Result<crate::land::Runs> {
             Ok(crate::land::Runs::default())
+        }
+
+        fn tip(&self, _: &str) -> Result<String> {
+            Ok(self.base.clone())
         }
 
         fn merge(&self, pr: u64, _: &str) -> Result<()> {
@@ -10356,6 +10376,7 @@ mod tests {
         );
         let github = GreenPr {
             head: head.clone(),
+            base: head.clone(),
             merged: Mutex::new(vec![]),
         };
         let ledger = world.ledger();
@@ -10468,6 +10489,7 @@ mod tests {
         let serving = world.serve(FakeHerdr::new(&[]));
         let github = GreenPr {
             head: head.clone(),
+            base: crate::worktree::testing::head_of(&world.repos.path().join("seed"), "main"),
             merged: Mutex::new(vec![]),
         };
         let ledger = world.ledger();
