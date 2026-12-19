@@ -1783,7 +1783,7 @@ impl Broker<'_> {
         op: &Op,
         id: &str,
     ) -> Reply {
-        match self.refusal(ledger, op) {
+        match self.refusal(ledger, mailboxes, op) {
             Ok(Some(why)) => return Reply::Refused(why),
             Ok(None) => {}
             Err(e) => return Reply::Failed(format!("{e:#}")),
@@ -1858,7 +1858,12 @@ impl Broker<'_> {
 
     /// Why `op` is outside the lead's reach: its own herd's unretired
     /// workers, and the templates of its herd's file.
-    fn refusal(&self, ledger: &dyn Ledger, op: &Op) -> Result<Option<String>> {
+    fn refusal(
+        &self,
+        ledger: &dyn Ledger,
+        mailboxes: &dyn Mailboxes,
+        op: &Op,
+    ) -> Result<Option<String>> {
         let (lead, herd) = (self.lead, self.herd);
         let target = match op.reach() {
             Reach::Herd(other) if other != herd => {
@@ -1935,7 +1940,7 @@ impl Broker<'_> {
             None => Some(format!("{target} is in no herd; {reach}")),
             Some(other) if other != herd => Some(format!("{target} is in herd {other}; {reach}")),
             Some(_) if record.is_lead() => Some(format!("{target} is a lead; {reach}")),
-            // A tell is how the lead sends a grill's failing PR back to it (D250).
+            // A tell, once its PR is up, is how the lead sends a grill's failing PR back to it (D250).
             Some(_)
                 if record.attended.is_some()
                     && !matches!(op, Op::Read { .. } | Op::Tell { .. }) =>
@@ -1948,6 +1953,16 @@ impl Broker<'_> {
                 Some(format!(
                     "{target} is attended: the human works in its pane, so {lead} leaves it to them \
                  for its whole life; {what_remains} (D112)"
+                ))
+            }
+            Some(_)
+                if record.attended.is_some()
+                    && matches!(op, Op::Tell { .. })
+                    && crate::report::done_since_start(mailboxes, target).is_none() =>
+            {
+                Some(format!(
+                    "{target} is attended and hasn't reported done since its start; tell it only \
+                     once its PR is up (D112/D250)"
                 ))
             }
             Some(_) if record.may_be_lead() => Some(format!(
@@ -4682,11 +4697,28 @@ mod tests {
         assert_eq!(herdr.calls(), 0);
     }
 
+    /// Appends `body` to `name`'s mailbox, `minute` minutes after a fixed time.
+    fn post(world: &World, name: &str, minute: u64, body: Body) {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + minute * 60);
+        FileMailboxes::in_state(world.paths.state_dir())
+            .append(name, &crate::report::Entry::new(at, body))
+            .unwrap();
+    }
+
+    fn done() -> Body {
+        Body::report(Kind::Done, "PR 7 is up")
+    }
+
+    const UNDONE: &str = "lead-h's broker refused tell: lh-1 is attended and hasn't reported \
+                          done since its start; tell it only once its PR is up (D112/D250)";
+
     #[test]
     fn a_lead_s_broker_tells_an_attended_member_what_holds_up_its_pr() {
         let world = World::new();
         with_grill(&world);
         world.add(grill("lh-1"));
+        post(&world, "lh-1", 0, Body::Start { resumed: false });
+        post(&world, "lh-1", 1, done());
         let serving = world.serve(telling_herdr());
 
         let told = world.client().call(&tell("lh-1", "CI fails on PR 7"));
@@ -4695,6 +4727,42 @@ mod tests {
         world.retire("lead-h");
         let (_, herdr) = serving.join().unwrap();
         assert!(herdr.calls() > 0);
+    }
+
+    #[test]
+    fn a_lead_s_broker_refuses_to_tell_an_attended_member_that_has_not_reported_done() {
+        let world = World::new();
+        with_grill(&world);
+        world.add(grill("lh-1"));
+        post(&world, "lh-1", 0, Body::Start { resumed: false });
+        let serving = world.serve(telling_herdr());
+
+        let told = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+
+        assert_eq!(format!("{:#}", told.unwrap_err()), UNDONE);
+        world.retire("lead-h");
+        let (_, herdr) = serving.join().unwrap();
+        assert_eq!(herdr.calls(), 0);
+    }
+
+    #[test]
+    fn a_lead_s_broker_refuses_to_tell_an_attended_member_restarted_since_its_done() {
+        let world = World::new();
+        with_grill(&world);
+        world.add(grill("lh-1"));
+        post(&world, "lh-1", 0, Body::Start { resumed: false });
+        post(&world, "lh-1", 1, done());
+        post(&world, "lh-1", 2, Body::Start { resumed: true });
+        let serving = world.serve(telling_herdr());
+
+        let before = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+        post(&world, "lh-1", 3, done());
+        let after = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+
+        assert_eq!(format!("{:#}", before.unwrap_err()), UNDONE);
+        assert_eq!(after.unwrap().2, 0);
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
     }
 
     #[test]
