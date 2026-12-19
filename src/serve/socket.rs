@@ -33,7 +33,7 @@ pub type CurrentHolder<'a> = &'a dyn Fn() -> anyhow::Result<Option<Holder>>;
 /// Which host labels a request may be addressed to in each herd: this
 /// machine's own, and each device with a socket following the herd as its host.
 pub struct Hosts {
-    label: Option<String>,
+    pub(super) label: Option<String>,
     following: Mutex<BTreeMap<(String, String), usize>>,
 }
 
@@ -45,9 +45,13 @@ impl Hosts {
         }
     }
 
+    fn is_own(&self, device: &str) -> bool {
+        self.label.as_deref() == Some(device)
+    }
+
     fn connected(&self, host: &str, herd: &str) -> bool {
         let key = (host.to_string(), herd.to_string());
-        self.label.as_deref() == Some(host) || self.following.lock().unwrap().contains_key(&key)
+        self.is_own(host) || self.following.lock().unwrap().contains_key(&key)
     }
 
     fn follow(&self, device: &str, herd: &str) -> Following<'_> {
@@ -206,6 +210,13 @@ impl Session<'_> {
                 Err(end) => return Some(end),
             };
             if let Err(message) = holder.stamp(&mut body) {
+                return self.reply(&error_frame("forbidden", &message, Some(write_id)));
+            }
+            if body["kind"] == "request.done" && self.hosts.is_own(&holder.device) {
+                let message = format!(
+                    "{} is the authority's own name; only the authority answers as it",
+                    holder.device
+                );
                 return self.reply(&error_frame("forbidden", &message, Some(write_id)));
             }
         }

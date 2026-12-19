@@ -188,10 +188,14 @@ loopherd authority devices
 ```
 
 ```text
+desk    dana  paired 2026-12-19T09:02:41Z  this machine
 laptop  dana  paired 2026-12-17T19:36:10Z
 ```
 
 Each line is the device, the person it belongs to, and when it paired.
+`this machine` marks the device `serve` pairs its own CLI as, anew at each
+start, which sends requests for members on other machines; no pairing
+takes its name.
 
 To unpair one, such as a lost laptop:
 
@@ -398,8 +402,12 @@ alpha = "lapuser"       # a joined machine's {gh_account}; else the herd's recor
 
 On a joined machine, `add` refuses when the repo isn't a directory there:
 `alpha's repo <path> isn't on laptop; clone it there or set [repos] alpha
-in config.toml`. `spawn`, `add` and `lead` take `--host <label>`; only this
-machine's label is accepted for now.
+in config.toml`. `add --host <label>` starts the member on that machine
+while its `loopherd host` runs, from any machine, and the herd's host
+sends that member's `tell`, `retire`, `release` and `restart` there; with
+`serve` down it says to start `loopherd authority serve`. `spawn` and
+`lead` take only this machine's label: a spawned member is in no herd, and
+a lead runs on its herd's host.
 
 ### Joining a herd as another person
 

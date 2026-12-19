@@ -103,6 +103,9 @@ pub struct Device {
     /// RFC 3339, UTC; a revoked device's token is refused, and the entry stays as history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<String>,
+    /// The serving machine's own CLI, which `serve` pairs itself under its label.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
 }
 
 /// A person and the names of their devices still paired.
@@ -161,6 +164,8 @@ pub enum Refused {
     BadDeviceName,
     BadCode,
     DeviceExists,
+    /// The name is the serving machine's own, which only its loopback device takes.
+    OwnName,
     /// A revoked device of another person's had the name; whoever took it would host its members.
     NameOfAnother,
 }
@@ -248,6 +253,9 @@ impl Trust {
             return Ok(Err(Refused::BadCode));
         }
         let mut store = self.store()?;
+        if store.devices.iter().any(|d| d.local && d.name == device) {
+            return Ok(Err(Refused::OwnName));
+        }
         if store
             .devices
             .iter()
@@ -276,10 +284,54 @@ impl Trust {
             paired_at: rfc3339(now),
             person: Some(person),
             revoked_at: None,
+            local: false,
         });
         self.save(&store)?;
         self.spend_code()?;
         Ok(Ok(token))
+    }
+
+    /// Pairs the serving machine's own CLI as `label`, under the owner person,
+    /// with a new token, and returns it. Its earlier token stops working, and
+    /// a device another pairing gave that name is revoked, since only `serve`
+    /// answers as `label`; whether one was is returned too.
+    pub fn pair_local(&self, label: &str, now: SystemTime) -> Result<(String, bool)> {
+        let _held = self.lock()?;
+        let mut store = self.store()?;
+        store.devices.retain(|d| !d.local);
+        let at = rfc3339(now);
+        let mut revoked = false;
+        for device in store
+            .devices
+            .iter_mut()
+            .filter(|d| d.is_paired() && d.name == label)
+        {
+            device.revoked_at = Some(at.clone());
+            revoked = true;
+        }
+        let owner = store.owner_or_new(&self.owner_name).id.clone();
+        let token = new_token();
+        store.devices.push(Device {
+            name: label.to_string(),
+            token_sha256: token_sha256(&token),
+            paired_at: rfc3339(now),
+            person: Some(owner),
+            revoked_at: None,
+            local: true,
+        });
+        self.save(&store)?;
+        Ok((token, revoked))
+    }
+
+    /// Unpairs the serving machine's own CLI, for a `serve` with no label to pair it as.
+    pub fn unpair_local(&self) -> Result<()> {
+        let _held = self.lock()?;
+        let mut store = self.store()?;
+        if store.devices.iter().any(|d| d.local) {
+            store.devices.retain(|d| !d.local);
+            self.save(&store)?;
+        }
+        Ok(())
     }
 
     /// Makes the owner person from `$USER` when the authority has no owner, and moves every device

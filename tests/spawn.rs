@@ -172,23 +172,30 @@ fn run_on_desk(args: &[&str]) -> Output {
 }
 
 #[test]
-fn a_member_placed_on_another_host_is_refused() {
-    let cases: [&[&str]; 2] = [
-        &["spawn", "--name", "a", "--host", "laptop"],
-        &["add", "h", "pr", "7", "--host", "laptop"],
-    ];
-    for args in cases {
-        let out = run_on_desk(args);
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
-        assert!(
-            err.contains(
-                "--host laptop: this machine is desk, and placing a member on another machine \
-                 isn't supported yet"
-            ),
-            "{args:?}: {err}"
-        );
-    }
+fn a_spawn_placed_on_another_host_is_refused_pointing_to_add() {
+    let out = run_on_desk(&["spawn", "--name", "a", "--host", "laptop"]);
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains(
+            "--host laptop: this machine is desk, and a spawned member is in no herd, whose log \
+             would carry the request to laptop; `loopherd add --host laptop` starts a herd's"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_add_placed_on_another_host_while_serve_is_down_says_to_start_it() {
+    let out = run_on_desk(&["add", "h", "pr", "7", "--host", "laptop"]);
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("local.json") && err.contains("start `loopherd authority serve`"),
+        "{err}"
+    );
 }
 
 #[test]
