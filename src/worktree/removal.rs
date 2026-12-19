@@ -132,15 +132,26 @@ fn in_use(e: &std::io::Error) -> bool {
     })
 }
 
-/// What holds the clone at `path`, as Windows tells it: processes holding
-/// its files, then processes working inside it, else what went unasked.
+/// What holds the clone at `path`, as Windows tells it.
 fn held(path: &Path, e: &std::io::Error) -> String {
-    let tries = BACKOFF.len() + 1;
     let files = files_in(path, ASKED_FILES + 1);
     let all_asked = files.len() <= ASKED_FILES;
     let asked = &files[..files.len().min(ASKED_FILES)];
     let file_holders = restart_manager::holders(asked);
     let working = crate::process::working_in(path);
+    holders_message(e, file_holders, all_asked, &working)
+}
+
+/// Names processes holding its files, then processes working inside it,
+/// else what went unasked: `file_holders` is `None` where Restart Manager
+/// couldn't say, and `all_asked` is false when only some files were asked.
+fn holders_message(
+    e: &std::io::Error,
+    file_holders: Option<Vec<String>>,
+    all_asked: bool,
+    working: &crate::process::WorkingIn,
+) -> String {
+    let tries = BACKOFF.len() + 1;
     let named: Vec<String> = file_holders
         .iter()
         .flatten()
@@ -299,5 +310,47 @@ mod restart_manager {
                 })
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::WorkingIn;
+
+    fn sharing_violation() -> std::io::Error {
+        let code = windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        std::io::Error::from_raw_os_error(code as i32)
+    }
+
+    #[test]
+    fn unread_processes_say_windows_didnt_say_where_they_work() {
+        let working = WorkingIn {
+            named: vec![],
+            unread: 3,
+        };
+
+        let message = holders_message(&sharing_violation(), Some(vec![]), true, &working);
+
+        assert!(
+            message.contains("where 3 processes work, such as one run elevated"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("no process holds a file in it"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn with_every_process_read_no_process_holds_it() {
+        let working = WorkingIn::default();
+
+        let message = holders_message(&sharing_violation(), Some(vec![]), true, &working);
+
+        assert!(
+            message.contains("no process holds a file in it"),
+            "{message}"
+        );
     }
 }
