@@ -279,10 +279,13 @@ Read each when its event comes:
   anything once the tab is already gone. Close it, then rerun.
 - On Windows never close a member's tab by hand (`herdr tab close`): its
   pane's processes keep running and hold the clone. For a tab retire keeps
-  (busy, moved, several panes), check it is the member's, then run
-  `loopherd retire --close <name> --tab <tab-id>`, which release's error
-  names. It closes that tab and stops what the member's pane started. A
-  lead can't pass `--tab`; it's the shepherd's or the human's.
+  (busy, moved, several panes), the shepherd runs `loopherd retire --close
+  <name> --tab <tab-id>`, which release's error names, only after the human
+  confirms the tab is the member's. It closes that tab and stops what the
+  member's pane started. A lead can't pass `--tab`. A tab whose agent
+  another session named after the member is refused; if it is the member
+  after all, close it by hand, then, if its clone is kept in use, end the
+  processes holding it.
 
 ## Lead
 

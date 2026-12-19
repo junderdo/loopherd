@@ -257,15 +257,26 @@ pub fn retire_and_close(
             out.extend(return_focus(herdr, procs, shepherd, &record, &pane_id));
             // On Windows what the pane started can outlive its tab, holding the clone.
             #[cfg(windows)]
-            let started = herdr
-                .shell_pid(&pane_id)
-                .ok()
-                .flatten()
-                .map(crate::process::tree);
+            let started = match herdr.shell_pid(&pane_id) {
+                Ok(Some(pid)) => crate::process::tree(pid),
+                unknown => {
+                    if confirmed_tab.is_some() {
+                        let why = match unknown {
+                            Err(e) => format!("{e:#}"),
+                            Ok(_) => "herdr shows no shell pid".into(),
+                        };
+                        out.push(format!(
+                            "warning: couldn't record {pane_id}'s processes ({why}); if \
+                             {name}'s clone is kept in use, end the processes holding it"
+                        ));
+                    }
+                    vec![]
+                }
+            };
             herdr.close_tab(&tab_id)?;
             out.push(format!("closed tab {tab_id}"));
             #[cfg(windows)]
-            crate::process::stop_tree(&started.unwrap_or_default());
+            crate::process::stop_tree(&started);
             None
         }
         TabFate::Kept { tab_id, reason, .. } | TabFate::Taken { tab_id, reason } => {
@@ -476,10 +487,19 @@ pub fn open_tab(
             relabel(&tab_id),
         ),
         // Another session's agent most likely isn't the member, so unnaming it comes first.
-        TabFate::NameHeld(tab_id) => Some(format!(
-            "herdr agent rename {name} --clear  # {name}: tab {tab_id} is open: {NAME_HELD}; \
-             if that agent is {name}, close its tab instead: herdr tab close {tab_id}"
-        )),
+        TabFate::NameHeld(tab_id) => {
+            // `--tab` refuses this tab, so its pane's processes outlive a hand close.
+            let held = match cfg!(windows) {
+                true => format!(
+                    ", then, if {name}'s clone is kept in use, end the processes holding it"
+                ),
+                false => String::new(),
+            };
+            Some(format!(
+                "herdr agent rename {name} --clear  # {name}: tab {tab_id} is open: {NAME_HELD}; \
+                 if that agent is {name}, close its tab instead: herdr tab close {tab_id}{held}"
+            ))
+        }
         TabFate::Unidentified { tab_id, pane_id } => close(
             &tab_id,
             format!("tab {tab_id} is open: {UNIDENTIFIED}"),
@@ -781,7 +801,15 @@ fn confirmed(
                 let why = format!("pane {} belongs to {}", pane.id, other.name);
                 return Err(not_its(&tab_id, &why));
             }
-            if agents.iter().any(|a| a.pane_id == pane.id) {
+            let agent = agents.iter().find(|a| a.pane_id == pane.id);
+            if agent.is_some_and(|a| same_session(a, record)) {
+                bail!(
+                    "refused: herdr shows {name}'s session in pane {} of tab {tab_id}, \
+                     not in its pane {pane_id}",
+                    pane.id
+                );
+            }
+            if agent.is_some() {
                 let why = format!("pane {} hosts another agent", pane.id);
                 return Err(not_its(&tab_id, &why));
             }
@@ -3955,6 +3983,29 @@ mod tests {
     }
 
     #[test]
+    fn close_refuses_a_confirmed_tab_naming_the_member_seen_outside_its_recorded_pane() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        ledger.0.get_mut("a").unwrap().session_id = Some("sess-a".into());
+        let recorded = reused_after_restart(&herdr, &mut ledger, &wt, true);
+        let split = herdr.split("w1:t2", &wt);
+        let herdr = herdr.with_live_agent(None, Some("sess-a"), &split);
+
+        let (result, _) = close_confirming(&herdr, &mut ledger, "w1:t2", None);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            format!(
+                "refused: herdr shows a's session in pane {split} of tab w1:t2, \
+                 not in its pane {recorded}"
+            )
+        );
+        assert!(!ledger.0["a"].retired);
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
     fn close_closes_a_confirmed_tab_whose_other_pane_is_a_plain_shell() {
         let root = tempfile::tempdir().unwrap();
         let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
@@ -4749,5 +4800,86 @@ mod windows_tests {
                 process.pid
             );
         }
+    }
+
+    /// `retire --close a --tab w1:t1`'s output, `state` holding its reports and launches.
+    fn close_confirmed(herdr: &FakeHerdr, ledger: &mut MemLedger, state: &Path) -> Vec<String> {
+        let mut out = vec![];
+        retire_and_close(
+            herdr,
+            &FakeProcs::default(),
+            ledger,
+            &MemShepherd::default(),
+            &guard(state),
+            "a",
+            noon(),
+            Outcome::Retired,
+            &FileMailboxes::at(&state.join("reports")),
+            None,
+            None,
+            Some("w1:t1"),
+            &mut out,
+        )
+        .unwrap();
+        out
+    }
+
+    fn warned_before_closing(out: &[String], warning: &str) {
+        let closed = out.iter().position(|l| l == "closed tab w1:t1");
+        let before = closed
+            .and_then(|at| at.checked_sub(1))
+            .map(|at| out[at].as_str());
+        assert_eq!(before, Some(warning), "{out:?}");
+    }
+
+    #[test]
+    fn closing_a_confirmed_tab_warns_when_herdr_shows_no_shell_for_its_pane() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, pane) = retired_in_a_busy_pane(root.path(), None);
+
+        let out = close_confirmed(&herdr, &mut ledger, root.path());
+
+        warned_before_closing(
+            &out,
+            &format!(
+                "warning: couldn't record {pane}'s processes (herdr shows no shell pid); \
+                 if a's clone is kept in use, end the processes holding it"
+            ),
+        );
+    }
+
+    #[test]
+    fn closing_a_confirmed_tab_warns_when_herdr_fails_to_give_its_pane_s_shell() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut herdr, mut ledger, pane) = retired_in_a_busy_pane(root.path(), None);
+        herdr.fail_shell_pid_of = Some((pane.clone(), 0));
+
+        let out = close_confirmed(&herdr, &mut ledger, root.path());
+
+        warned_before_closing(
+            &out,
+            &format!(
+                "warning: couldn't record {pane}'s processes (herdr pane process-info failed); \
+                 if a's clone is kept in use, end the processes holding it"
+            ),
+        );
+    }
+
+    #[test]
+    fn the_fix_for_a_name_another_session_holds_says_to_end_what_holds_the_clone() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, ledger, pane) = retired_in_a_busy_pane(root.path(), None);
+        let herdr = herdr.with_live_agent(Some("a"), Some("theirs"), &pane);
+
+        let fix = open_tab(&herdr, &ledger.0["a"], &BTreeMap::new()).unwrap();
+
+        assert_eq!(
+            fix.as_deref(),
+            Some(
+                "herdr agent rename a --clear  # a: tab w1:t1 is open: the name is held by \
+                 another session; if that agent is a, close its tab instead: herdr tab close \
+                 w1:t1, then, if a's clone is kept in use, end the processes holding it"
+            )
+        );
     }
 }
