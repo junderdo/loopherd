@@ -199,11 +199,12 @@ enum Command {
     /// `1.5M`), the two limits also a percentage of the window (`65%`),
     /// `lead_defaults.review_rounds`, each lead's review-round limit,
     /// `shepherd.self_restart`, `herdr_plugin.revive_on_startup` or
-    /// `doctor.release_check` (`true` or `false`), `shepherd.self_restart_quiet`, the minutes the self-restart
-    /// waits for no prompt (1 to 25, default 5; a pause of over 30 seconds in
-    /// its checks, such as a sleep, restarts them, so a long window may run
-    /// past the 30-minute give-up), `view.theme`, `loopherd view`'s palette: `purple-orange`,
-    /// `phosphor` or `catppuccin`, or `view.layout`, how the view and the
+    /// `doctor.release_check` (`true` or `false`), `shepherd.self_restart_quiet`,
+    /// the minutes the self-restart waits for no prompt (1 to 25, default 5; a
+    /// pause of over 30 seconds in its checks, such as a sleep, restarts them,
+    /// so a long window may run past the 30-minute give-up), `view.theme`,
+    /// `loopherd view`'s palette: `purple-orange`, `phosphor` or
+    /// `catppuccin`, or `view.layout`, how the view and the
     /// shepherd share a tab: `side-by-side` (the default) or `stacked`.
     Config {
         #[command(subcommand)]
@@ -4300,7 +4301,7 @@ fn run_install_hook(
     // First, so a skill that can't be written leaves the settings untouched.
     match &layout {
         Some(layout) => install_or_remove_skill(remove, layout, settings_given, &settings)
-            .map_err(hint_a_bare_install)?,
+            .map_err(|e| hint_a_bare_install(e, remove))?,
         None => println!("{} is not set, so the skill was left out", dirs::HOME),
     }
     let outcome = match remove {
@@ -4310,7 +4311,7 @@ fn run_install_hook(
             install_hook::install(&settings, &exe, SystemTime::now())
         }
     }
-    .map_err(hint_a_bare_install)?;
+    .map_err(|e| hint_a_bare_install(e, remove))?;
     let events = install_hook::events();
     let done = match remove {
         true => format!("removed loopherd's {events} hooks from"),
@@ -4328,8 +4329,9 @@ fn run_install_hook(
     Ok(0)
 }
 
-/// A write a lead's sandbox refuses only succeeds as a bare `scripts/install` (D272).
-fn hint_a_bare_install(err: anyhow::Error) -> anyhow::Error {
+/// A write a lead's sandbox refuses only succeeds as a bare `scripts/install`,
+/// with `--remove` when that is what failed (D272).
+fn hint_a_bare_install(err: anyhow::Error, remove: bool) -> anyhow::Error {
     let refused = err.chain().any(|cause| {
         cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
             matches!(
@@ -4338,9 +4340,13 @@ fn hint_a_bare_install(err: anyhow::Error) -> anyhow::Error {
             )
         })
     });
+    let install = match remove {
+        true => "scripts/install --remove",
+        false => "scripts/install",
+    };
     match refused {
         true => anyhow::anyhow!(
-            "{err:#}; if this runs inside a lead's sandbox, run `scripts/install` bare, as its own Bash call"
+            "{err:#}; if this runs inside a lead's sandbox, run `{install}` bare, as its own Bash call"
         ),
         false => err,
     }
@@ -5033,5 +5039,37 @@ mod tests {
             let _ = child.wait();
         }
         assert_eq!(holding, Vec::<u32>::new(), "bystanders inherited a claim");
+    }
+
+    fn refused_by(kind: std::io::ErrorKind) -> anyhow::Error {
+        anyhow::Error::from(std::io::Error::from(kind)).context("write /x/SKILL.md")
+    }
+
+    #[test]
+    fn a_read_only_file_system_hints_a_bare_install() {
+        let err = hint_a_bare_install(refused_by(std::io::ErrorKind::ReadOnlyFilesystem), false);
+        assert!(
+            format!("{err:#}").ends_with(
+                "; if this runs inside a lead's sandbox, run `scripts/install` bare, as its own Bash call"
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_refused_remove_hints_a_bare_install_remove() {
+        let err = hint_a_bare_install(refused_by(std::io::ErrorKind::ReadOnlyFilesystem), true);
+        assert!(
+            format!("{err:#}").ends_with(
+                "; if this runs inside a lead's sandbox, run `scripts/install --remove` bare, as its own Bash call"
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn an_error_no_sandbox_causes_gets_no_hint() {
+        let err = hint_a_bare_install(refused_by(std::io::ErrorKind::NotFound), false);
+        assert!(!format!("{err:#}").contains("sandbox"), "{err:#}");
     }
 }

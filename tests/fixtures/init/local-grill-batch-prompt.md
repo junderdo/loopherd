@@ -47,7 +47,7 @@ With none on the issue:
    shepherd or lead who relays that answer checks out `origin/{branch}`
    detached in its own worktree, appends the answer under your batch in
    {path}, sets its `Status:` line back to `grilling grill:batch`, commits,
-   pushes with `git push origin HEAD:{branch}`, then runs
+   pushes as acme with `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:{branch}` and switches back, then runs
    `loopherd release --keep-branch {name}`. The next feed fast-forwards
    {branch} to origin's and starts a fresh member on it.
 
