@@ -1178,6 +1178,7 @@ pub fn watch(
     }
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mut caught_up = BTreeSet::new();
+    let mut publishers = BTreeMap::new();
     let mut lines = vec![];
     loop {
         if !lines.is_empty() && caught_up.len() == heads.len() {
@@ -1196,10 +1197,12 @@ pub fn watch(
         };
         match next {
             Ok(Followed::Event(event)) => {
-                let counts = event.body["kind"] != "request.done"
-                    || requests::answers_its_request(&*log, &herd, &event)?;
+                let woken = wake_lines(&herd, &event.body);
+                let counts = woken.is_empty()
+                    || event.body["kind"] != "request.done"
+                    || requests::answers_its_request(&*log, &herd, &event, &mut publishers)?;
                 if counts {
-                    lines.extend(wake_lines(&herd, &event.body));
+                    lines.extend(woken);
                 }
                 read.insert(herd, event.seq);
             }

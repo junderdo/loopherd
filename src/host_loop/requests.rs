@@ -318,10 +318,15 @@ fn publisher(write_id: &str) -> Option<&str> {
 
 /// Finds the requests with no `request.done` yet of each herd defined here
 /// or no other writer publishes, and runs each once, in `seq` order.
+/// The verbs a joined machine runs when addressed; the rest are the herd's host's.
+const MEMBER_HOST_VERBS: [&str; 1] = ["tell"];
+
 pub struct Requests {
     writer: Writer,
     /// Runs the requests addressed to no host too, as the herd's host does; a joined machine runs only its own.
     unaddressed: bool,
+    /// This machine's label, the one requests are addressed to, as first read: it never changes mid-run.
+    label: Option<Option<String>>,
     publishers: Publishers,
     /// Where each herd's place is kept between runs, `<herd>.json`; `None` rereads every log from its start.
     store: Option<PathBuf>,
@@ -348,6 +353,7 @@ impl Requests {
         Requests {
             writer,
             unaddressed: true,
+            label: None,
             publishers: Publishers::default(),
             store,
             stop: Arc::default(),
@@ -360,8 +366,13 @@ impl Requests {
     /// Answers as `writer` only the requests addressed to this machine's
     /// label, in every herd: a joined machine's, for its own members.
     pub(super) fn addressed(writer: Writer, store: Option<PathBuf>) -> Self {
+        let label = match &writer {
+            Writer::Device(device) => Some(Some(device.clone())),
+            Writer::Authority => None,
+        };
         Requests {
             unaddressed: false,
+            label,
             ..Requests::new(writer, store)
         }
     }
@@ -411,12 +422,29 @@ impl Requests {
     }
 
     fn catch_up(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
-        self.read_new(log, herd, desk.authority.ledger().host())?;
+        let label = self
+            .label
+            .get_or_insert_with(|| desk.authority.ledger().host().map(str::to_string))
+            .clone();
+        self.read_new(log, herd, label.as_deref())?;
         let mut dropped = self.send_unsent(log, herd)?;
         while !self.stop.load(Ordering::SeqCst)
             && let Some((seq, body)) = self.waiting.entry(herd.into()).or_default().pop_first()
         {
-            let (mut done, logged) = desk.run(herd, &body);
+            let verb = body["verb"].as_str().unwrap_or_default();
+            let (mut done, logged) = match self.unaddressed || MEMBER_HOST_VERBS.contains(&verb) {
+                true => desk.run(herd, &body),
+                false => {
+                    let refused = Done {
+                        code: REFUSED,
+                        message: format!(
+                            "refused: a member's host runs only {} of the requests addressed to it, not {verb}",
+                            MEMBER_HOST_VERBS.join(", ")
+                        ),
+                    };
+                    (refused, None)
+                }
+            };
             if let Some(logged) = logged {
                 let id = self.writer.id(&format!("{}-{seq}", logged.name));
                 if let Err(e) = log.append(herd, &id, logged.body) {
@@ -638,8 +666,14 @@ pub(super) fn answered(event: &Event, host: &Answerer) -> Option<u64> {
 
 /// Whether `done`, a `request.done` in `herd`'s log, answers its request:
 /// from the host the request is addressed to, else from the herd's publisher.
-/// One whose request is gone from the log, compacted or never written, doesn't.
-pub(crate) fn answers_its_request(log: &dyn HerdLog, herd: &str, done: &Event) -> Result<bool> {
+/// One whose request is gone from the log, compacted or never written,
+/// doesn't. `publishers` keeps each herd's publisher once read.
+pub(crate) fn answers_its_request(
+    log: &dyn HerdLog,
+    herd: &str,
+    done: &Event,
+    publishers: &mut BTreeMap<String, Writer>,
+) -> Result<bool> {
     let Some(seq) = done.body["request"].as_u64() else {
         return Ok(false);
     };
@@ -653,7 +687,14 @@ pub(crate) fn answers_its_request(log: &dyn HerdLog, herd: &str, done: &Event) -
     };
     let by = match addressee(&request.body) {
         Some(host) => Answerer::Host(host.into()),
-        None => Answerer::Publisher(publisher_of(log, herd).map_err(|e| anyhow!(e))?),
+        None => match publishers.get(herd) {
+            Some(publisher) => Answerer::Publisher(publisher.clone()),
+            None => {
+                let publisher = publisher_of(log, herd).map_err(|e| anyhow!(e))?;
+                publishers.insert(herd.into(), publisher.clone());
+                Answerer::Publisher(publisher)
+            }
+        },
     };
     Ok(answers(done, seq, &by))
 }
@@ -1008,14 +1049,16 @@ impl Desk<'_> {
 
     /// Who sent `body`: the `actor` `serve` stamped on it from the token. A
     /// request with none was written on the host, and one through a remote
-    /// authority names people this host can't read: each is the host's own person.
+    /// authority names people this host can't read: each is the host's own
+    /// person, in the role its authority stamped, an owner's when none was.
     fn actor(&self, body: &Value) -> Result<Actor> {
         let id = body["actor"]["person"].as_str();
         let device = body["actor"]["device"].as_str().map(str::to_string);
         let Some(id) = id.filter(|_| self.people == People::Local) else {
+            let role = serde_json::from_value(body["actor"]["role"].clone());
             return Ok(Actor {
                 requester: Requester::host(self.paths.config_dir()),
-                role: Role::Owner,
+                role: role.unwrap_or(Role::Owner),
                 device,
             });
         };
@@ -1887,6 +1930,56 @@ mod tests {
 
     fn tell(text: &str) -> Value {
         json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": text})
+    }
+
+    #[test]
+    fn a_host_reading_no_people_tells_an_attended_member_only_for_a_stamped_owner() {
+        let host = Host::new();
+        attended_by(&host, "p-dana", "dana");
+        let from = |role: &str| {
+            let mut tell = tell_grill();
+            tell["actor"] = json!({"person": "p-alice", "device": "phone", "role": role});
+            tell
+        };
+        host.send("alpha", "phone-1", from("operator"));
+        host.send("alpha", "phone-2", from("owner"));
+        let mut requests = Requests::new(Writer::Device("desktop".into()), None);
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let dones = host.dones("alpha");
+        assert_eq!(dones[0].1["code"], 2, "{dones:?}");
+        assert_eq!(dones[1].1["code"], 0, "{dones:?}");
+        assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn a_joined_host_runs_only_a_tell_of_the_requests_addressed_to_it() {
+        let host = Host::new();
+        std::fs::write(host.state().join("config.toml"), "host = \"laptop\"\n").unwrap();
+        let mut pause =
+            json!({"kind": "request", "verb": "pause", "reason": null, "host": "laptop"});
+        host.send("alpha", "phone-1", pause.clone());
+        pause.as_object_mut().unwrap().remove("host");
+        host.send("alpha", "phone-2", pause);
+        host.send("alpha", "phone-3", tell_to("laptop", "rebase"));
+        let mut requests = Requests::addressed(Writer::Device("laptop".into()), None);
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let dones: Vec<(u64, i64)> = host
+            .dones("alpha")
+            .iter()
+            .map(|(_, d)| (d["request"].as_u64().unwrap(), d["code"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(dones, [(1, 2), (3, 0)]);
+        assert!(
+            host.desk()
+                .authority
+                .paused()
+                .read("alpha")
+                .pause()
+                .is_none()
+        );
+        assert_eq!(host.herdr.prompts().len(), 1);
     }
 
     #[test]

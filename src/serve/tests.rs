@@ -1231,7 +1231,7 @@ fn serve_stamps_each_request_with_its_tokens_person_and_device_over_any_actor_in
     assert_eq!(
         bodies,
         [
-            json!({"kind": "request", "verb": "tell", "actor": {"person": alice, "device": "phone"}}),
+            json!({"kind": "request", "verb": "tell", "actor": {"person": alice, "device": "phone", "role": "operator"}}),
             json!({"kind": "note", "actor": "kept"}),
         ]
     );
@@ -1270,7 +1270,7 @@ fn a_devices_answer_to_a_request_is_stamped_with_its_actor_and_refused_from_an_o
         .id;
     assert_eq!(
         events[0].body["actor"],
-        json!({"person": owner_id, "device": "laptop"})
+        json!({"person": owner_id, "device": "laptop", "role": "owner"})
     );
 }
 
@@ -1960,7 +1960,7 @@ fn a_joined_host_runs_a_tell_addressed_to_it_once_and_refuses_one_naming_another
     served
         .append("alpha", "authority:adopt-1", definition)
         .unwrap();
-    let lh_1 = json!({"kind": "ledger.member_set", "member": "lh-1", "record": hosted_member("lh-1", Some("desk"))});
+    let lh_1 = json!({"kind": "ledger.member_set", "member": "lh-1", "record": hosted_member("lh-1", None)});
     served.append("alpha", "authority:adopt-2", lh_1).unwrap();
 
     let laptop_dir = TempDir::new().unwrap();
@@ -2051,7 +2051,11 @@ fn a_joined_host_runs_a_tell_addressed_to_it_once_and_refuses_one_naming_another
         [("pr-7".to_string(), "rebase".to_string())]
     );
     assert_eq!(elsewhere.code, 2);
-    assert_eq!(elsewhere.message, "refused: lh-1 runs on desk, not laptop");
+    // A desktop record names no host, so the laptop's fold gives it the authority URL's.
+    assert_eq!(
+        elsewhere.message,
+        "refused: lh-1 runs on 127.0.0.1, not laptop"
+    );
     let events = served.read_after("alpha", 0).unwrap();
     let answers: Vec<&str> = events
         .iter()
@@ -2070,4 +2074,58 @@ fn hosted_member(name: &str, host: Option<&str>) -> Value {
         "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
         "created": "2026-12-19T00:00:00Z", "herd": "alpha", "host": host,
     })
+}
+
+#[test]
+fn a_retry_of_an_addressed_request_that_landed_is_a_duplicate_once_its_host_is_gone() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+    laptop
+        .append("alpha", "laptop-0", json!({"kind": "note"}))
+        .unwrap();
+    let resume = json!({"kind": "request", "verb": "resume", "host": "laptop"});
+    let mut hosting = laptop.follow_as_host("alpha", 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+    let first = laptop.append("alpha", "laptop-1", resume.clone()).unwrap();
+    hosting.drop_connection();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut probes = 0;
+    let mut gone = || {
+        probes += 1;
+        let probe = laptop.append("alpha", &format!("laptop-probe-{probes}"), resume.clone());
+        matches!(probe, Err(LogError::HostNotConnected(_)))
+    };
+    while !gone() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let retried = laptop.append("alpha", "laptop-1", resume);
+
+    assert!(matches!(first, Appended::New(_)), "{first:?}");
+    assert_eq!(retried.unwrap(), Appended::Duplicate(2));
+}
+
+#[test]
+fn an_operators_hosting_follow_does_not_connect_its_device() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let operator = client(
+        &running,
+        &paired(&running, dir.path(), Some("alice"), "alices-laptop"),
+    );
+    let owner = client(&running, TOKEN);
+    owner
+        .append("alpha", "laptop-0", json!({"kind": "note"}))
+        .unwrap();
+    let mut hosting = operator.follow_as_host("alpha", 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+
+    let to_alice = json!({"kind": "request", "verb": "resume", "host": "alices-laptop"});
+    let refused = owner.append("alpha", "laptop-1", to_alice);
+
+    assert!(
+        matches!(&refused, Err(LogError::HostNotConnected(host)) if host == "alices-laptop"),
+        "{refused:?}"
+    );
 }

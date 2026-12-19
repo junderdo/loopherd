@@ -212,6 +212,7 @@ impl Session<'_> {
         if body["kind"] == "request"
             && let Some(host) = body["host"].as_str()
             && !self.hosts.connected(host, self.herd)
+            && !self.landed(write_id)
         {
             let error = LogError::HostNotConnected(host.into());
             let mut frame = error_frame(error.code(), &error.to_string(), Some(write_id));
@@ -229,6 +230,18 @@ impl Session<'_> {
             }
             Err(error) => self.refuse(&error, Some(write_id)),
         }
+    }
+
+    /// Whether a write under `write_id` is in the log already, so a retry of
+    /// it is acked as a duplicate rather than refused.
+    fn landed(&self, write_id: &str) -> bool {
+        let events = match self.log.read_after(self.herd, 0) {
+            Err(LogError::CursorCompacted { compacted, .. }) => {
+                self.log.read_after(self.herd, compacted)
+            }
+            read => read,
+        };
+        events.is_ok_and(|events| events.iter().any(|e| e.write_id == write_id))
     }
 
     fn snapshot(&mut self) -> Flow {
@@ -256,11 +269,14 @@ impl Session<'_> {
                 };
                 self.follow = Some(last);
                 if message["host"] == true {
-                    let device = match self.current_holder() {
-                        Ok(holder) => holder.device,
+                    let holder = match self.current_holder() {
+                        Ok(holder) => holder,
                         Err(end) => return Some(end),
                     };
-                    self.hosting = Some(self.hosts.follow(&device, self.herd));
+                    // An operator's device can't answer, so it hosts nothing.
+                    if holder.role == super::Role::Owner {
+                        self.hosting = Some(self.hosts.follow(&holder.device, self.herd));
+                    }
                 }
                 self.reply(&json!({"type": "caught_up", "cursor": last}))
             }

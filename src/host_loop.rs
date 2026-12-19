@@ -125,12 +125,13 @@ impl MembersHost<'_> {
                 true => self.desk.herdr.agents().ok(),
                 false => None,
             };
-            followed.open(&*self.log, &self.hosting, self.poll);
             if let Some(agents) = &agents {
                 herdrs_panes = agents.iter().map(|a| a.pane_id.clone()).collect();
             }
             let (mut panes, failed) =
                 self.pass(&mut fold, &mut requests, agents.as_deref(), &mut rebased);
+            let synced = |herd: &str| fold.states().get(herd).map_or(0, |s| s.cursor);
+            followed.open(&*self.log, &self.hosting, &synced, self.poll);
             for failure in failed.iter().filter(|f| !said.contains(f)) {
                 eprintln!("loopherd: {failure}");
             }
@@ -210,8 +211,15 @@ struct Following {
 }
 
 impl Following {
-    /// Follows each herd of `log` not followed yet, reopening a follow that fails after `poll`.
-    fn open(&self, log: &dyn HerdLog, hosting: &Arc<Follows>, poll: Duration) {
+    /// Follows each herd of `log` not followed yet, from its `synced`
+    /// cursor, reopening a follow that fails after `poll`.
+    fn open(
+        &self,
+        log: &dyn HerdLog,
+        hosting: &Arc<Follows>,
+        synced: &dyn Fn(&str) -> u64,
+        poll: Duration,
+    ) {
         let Ok(herds) = log.herds() else {
             return;
         };
@@ -219,10 +227,10 @@ impl Following {
             if !self.herds.borrow_mut().insert(herd.clone()) {
                 continue;
             }
-            let (hosting, stop) = (hosting.clone(), self.stop.clone());
+            let (hosting, stop, cursor) = (hosting.clone(), self.stop.clone(), synced(&herd));
             // Detached: a follow blocks until its next frame, which mustn't hold up a stop.
             std::thread::spawn(move || {
-                let mut follow = hosting(&herd, 0);
+                let mut follow = hosting(&herd, cursor);
                 while !stop.load(Ordering::SeqCst) {
                     if follow.next().is_err() {
                         std::thread::sleep(poll);

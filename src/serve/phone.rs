@@ -166,6 +166,11 @@ pub fn request(
     if !VERBS.contains(&verb) {
         return Err(bad(&format!("the phone sends {}", VERBS.join(", "))));
     }
+    if request.contains_key("host") {
+        return Err(bad(
+            "the phone addresses its requests to the herd's host, never a host",
+        ));
+    }
     if write_id.starts_with("authority:") {
         return Err(Failure::new(
             400,
