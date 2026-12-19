@@ -15,7 +15,7 @@ use crate::herd_view::{
 use crate::herdr::{AgentStatus, Herdr, MalformedReply};
 use crate::ledger::{AgentRecord, Ledger};
 use crate::pause;
-use crate::report::{Body, Mailboxes};
+use crate::report::Mailboxes;
 use crate::stall;
 pub use crate::subagents::Subagents;
 use crate::watch::{WatchLocks, line, printable};
@@ -465,30 +465,11 @@ pub fn mark_reviews_in(
         let reviewable = entries.get(&member.name).is_some_and(herd::holds_slot);
         let stopped = matches!(member.status, AgentStatus::Idle | AgentStatus::Done);
         let done = (reviewable && stopped && !member.gone)
-            .then(|| done_report_since_start(mailboxes, &member.name))
+            .then(|| crate::report::done_since_start(mailboxes, &member.name))
             .flatten();
         member.in_review = done.is_some();
         member.done_at = done.and_then(|at| humantime::parse_rfc3339_weak(&at).ok());
     }
-}
-
-/// The time of `name`'s latest report since its latest start, if it is a done
-/// report; an unreadable mailbox says none.
-fn done_report_since_start(mailboxes: &dyn Mailboxes, name: &str) -> Option<String> {
-    let Ok((mut entries, _)) = mailboxes.history(name) else {
-        return None;
-    };
-    // An older release may still append to the flat file, which reads first.
-    entries.sort_by(|a, b| a.at.cmp(&b.at));
-    entries
-        .iter()
-        .rev()
-        .find_map(|e| match (&e.body, e.report()) {
-            (Body::Start { .. }, _) => Some(None),
-            (_, Some((kind, _))) => Some((kind == crate::report::Kind::Done).then(|| e.at.clone())),
-            _ => None,
-        })
-        .flatten()
 }
 
 /// Marks each open lead waiting on a question or gate request with its age.
