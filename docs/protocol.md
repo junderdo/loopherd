@@ -272,14 +272,15 @@ stores and credentials, and appends a `request.done` answering it.
 | `mark_set` | `member`; `mark`, the mark's kind; `text` | writes `member`'s `mark` with `text` |
 | `mark_removed` | `member`; `mark` | removes `member`'s `mark` |
 | `handoff_written` | `member`; `written_at`, an RFC 3339 time | appends `handoff.written`; the handoff stays on its host |
+| `handoff_set_aside` | `member` | appends `handoff.set_aside` |
 | `pane_state` | `member`; `state`, as `pane.state` gives it | appends `pane.state` |
 
-The last seven are **host verbs** (D328): a member's host sends them to
+The last eight are **host verbs** (D328): a member's host sends them to
 write that member's stores on the desktop, one per event family, and the
-desktop publishes each change as it would its own. `handoff_written` and
-`pane_state` have no file on the desktop, so the runner appends the event
-itself, as `authority:handoff-<seq>` or `authority:pane-<seq>` for the
-request's `seq`.
+desktop publishes each change as it would its own. `handoff_written`,
+`handoff_set_aside` and `pane_state` have no file on the desktop, so the
+runner appends the event itself, as `authority:handoff-<seq>` or
+`authority:pane-<seq>` for the request's `seq`.
 
 Every request body is `{"kind": "request", "verb": …}` plus its fields and
 the `actor` `serve` stamps on it (above), and names its herd by the log it

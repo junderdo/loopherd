@@ -90,6 +90,9 @@ pub enum Request {
         member: String,
         written_at: String,
     },
+    HandoffSetAside {
+        member: String,
+    },
     PaneState {
         member: String,
         state: String,
@@ -97,13 +100,14 @@ pub enum Request {
 }
 
 /// The verbs a member's host sends to write that member's stores here.
-pub const HOST_VERBS: [&str; 7] = [
+pub const HOST_VERBS: [&str; 8] = [
     "member_set",
     "member_removed",
     "mailbox_append",
     "mark_set",
     "mark_removed",
     "handoff_written",
+    "handoff_set_aside",
     "pane_state",
 ];
 
@@ -121,6 +125,7 @@ impl Request {
             Request::MarkSet { .. } => "mark_set",
             Request::MarkRemoved { .. } => "mark_removed",
             Request::HandoffWritten { .. } => "handoff_written",
+            Request::HandoffSetAside { .. } => "handoff_set_aside",
             Request::PaneState { .. } => "pane_state",
         }
     }
@@ -134,6 +139,7 @@ impl Request {
             | Request::MarkSet { member, .. }
             | Request::MarkRemoved { member, .. }
             | Request::HandoffWritten { member, .. }
+            | Request::HandoffSetAside { member }
             | Request::PaneState { member, .. } => Some(member),
             Request::Tell { .. }
             | Request::Feed { .. }
@@ -160,7 +166,7 @@ impl Request {
             Request::Pause { reason } => body["reason"] = json!(reason),
             Request::Resume | Request::MarkRead => {}
             Request::MemberSet { record, .. } => body["record"] = json!(record),
-            Request::MemberRemoved { .. } => {}
+            Request::MemberRemoved { .. } | Request::HandoffSetAside { .. } => {}
             Request::MailboxAppend { index, entry, .. } => {
                 body["index"] = json!(index);
                 body["entry"] = json!(entry);
@@ -232,6 +238,9 @@ impl Request {
             Some("handoff_written") => Ok(Request::HandoffWritten {
                 member: text("member")?,
                 written_at: text("written_at")?,
+            }),
+            Some("handoff_set_aside") => Ok(Request::HandoffSetAside {
+                member: text("member")?,
             }),
             Some("pane_state") => Ok(Request::PaneState {
                 member: text("member")?,
@@ -790,6 +799,10 @@ impl Desk<'_> {
             Request::HandoffWritten { member, written_at } => event(
                 "handoff",
                 json!({"kind": "handoff.written", "member": member, "written_at": written_at, "actor": "host"}),
+            ),
+            Request::HandoffSetAside { member } => event(
+                "handoff",
+                json!({"kind": "handoff.set_aside", "member": member, "actor": "host"}),
             ),
             Request::PaneState { member, state } => event(
                 "pane",
@@ -2147,6 +2160,31 @@ mod tests {
         let state = host.log.snapshot("alpha").unwrap().state;
         assert_eq!(state["panes"]["lt-1"], "working");
         assert_eq!(state["handoffs"]["lt-1"], json!({"written_at": at}));
+    }
+
+    #[test]
+    fn a_laptops_handoff_set_aside_leaves_the_fold_and_again_changes_nothing() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let at = "2026-12-17T10:00:00Z";
+        let written = host_verb("handoff_written", "lt-1", json!({"written_at": at}));
+        let set_aside = host_verb("handoff_set_aside", "lt-1", json!({}));
+        host.send("alpha", "laptop-1", laptop(written));
+        host.send("alpha", "laptop-2", laptop(set_aside.clone()));
+        host.send("alpha", "laptop-3", laptop(set_aside));
+
+        for _ in 0..3 {
+            host.pass(&mut Requests::new(Writer::Authority, None));
+        }
+        publish(&host);
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [(0, String::new()), (0, String::new()), (0, String::new())]
+        );
+        let state = host.log.snapshot("alpha").unwrap().state;
+        assert_eq!(state["handoffs"].get("lt-1"), None, "{state}");
     }
 
     #[test]

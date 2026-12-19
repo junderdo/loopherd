@@ -553,13 +553,14 @@ impl Sent {
 }
 
 /// Each event family a member's host writes, and the host verb that writes it.
-const HOST_VERBS: [(&str, &str); 7] = [
+const HOST_VERBS: [(&str, &str); 8] = [
     ("ledger.member_set", "member_set"),
     ("ledger.member_removed", "member_removed"),
     ("mailbox.appended", "mailbox_append"),
     ("marks.set", "mark_set"),
     ("marks.removed", "mark_removed"),
     ("handoff.written", "handoff_written"),
+    ("handoff.set_aside", "handoff_set_aside"),
     ("pane.state", "pane_state"),
 ];
 
@@ -971,5 +972,34 @@ mod tests {
         let set = ("\"member_set\"".to_string(), "\"pr-7\"".to_string());
         let removed = ("\"member_removed\"".to_string(), "\"pr-7\"".to_string());
         assert_eq!(queued_verbs(root.path()), [set, removed]);
+    }
+
+    #[test]
+    fn a_handoff_set_aside_is_queued_as_its_host_verb() {
+        let root = tempfile::tempdir().unwrap();
+        let mut authority = hosting(root.path());
+        let outbox = Outbox::in_state(root.path());
+        authority.ledger_mut().record(member("pr-7")).unwrap();
+        let path = crate::handoff::path(root.path(), "pr-7");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "at step 3").unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+
+        let handoff = authority.handoffs().find("pr-7").unwrap();
+        authority.handoffs().set_aside("pr-7", &handoff).unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+
+        let verbs: Vec<String> = queued_verbs(root.path())
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(
+            verbs,
+            [
+                "\"member_set\"",
+                "\"handoff_written\"",
+                "\"handoff_set_aside\""
+            ]
+        );
     }
 }
