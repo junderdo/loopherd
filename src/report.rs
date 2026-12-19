@@ -2893,14 +2893,19 @@ mod tests {
         let target = dir.path().join("settings.json");
         fs::write(&target, "the human's settings").unwrap();
         fs::create_dir(dir.path().join("lh-1")).unwrap();
-        fs::hard_link(&target, dir.path().join("lh-1/mailbox.jsonl")).unwrap();
+        let mailbox = dir.path().join("lh-1/mailbox.jsonl");
+        fs::hard_link(&target, &mailbox).unwrap();
         let entry = Entry::new(at("2026-11-01T10:00:00Z"), Body::report(Kind::Note, "hi"));
 
         let err = FileMailboxes::at(dir.path())
             .append("lh-1", &entry)
             .unwrap_err();
 
-        assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!("{}: isn't a plain file", mailbox.display())),
+            "{err}"
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
     }
 
@@ -2939,14 +2944,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("settings.json");
         fs::write(&target, "the human's settings").unwrap();
-        fs::hard_link(&target, dir.path().join("watch-lead.fired")).unwrap();
+        let mark = dir.path().join("watch-lead.fired");
+        fs::hard_link(&target, &mark).unwrap();
 
         let err = FileMailboxes::at(dir.path())
             .marks()
             .append("watch-lead", "fired", "resumed\n")
             .unwrap_err();
 
-        assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!("{}: isn't a plain file", mark.display())),
+            "{err}"
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
     }
 
