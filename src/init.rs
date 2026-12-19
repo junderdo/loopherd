@@ -651,6 +651,14 @@ fn settle(
         choice => choice,
     };
     let mut tracker = tracker::resolve(&repo, choice)?;
+    for (role, cell) in &tracker.labels.unmapped {
+        eprintln!(
+            "note: {} maps {role} to {cell:?}, which isn't one label, so init writes {} where \
+             that label goes",
+            tracker::LABELS_DOC,
+            tracker::UNMAPPED
+        );
+    }
     if tracker.kind == tracker::Kind::Local && !has_origin(&repo) {
         bail!(
             "{} has no origin remote; a herd's members branch from origin and push to it, \

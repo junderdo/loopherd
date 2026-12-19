@@ -383,6 +383,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D374](decisions/D374.md) | From LH-1473, amends D270 and D296. `land` merges only when the base's tip is still the commit its gate merged with, which `Gated::Passed` carries; a moved tip is gated again up to `[lead] regate_rounds` times (default 2, `0` skips the check, resolving like `review_rounds`), then wakes the lead: `its base moved from <old> to <new> while its gate ran; gate it again`. |
 | [D375](decisions/D375.md) | From LH-1233: `lead-defaults --set` refuses, changing nothing, defaults under which a herd valid now would fail its checks, naming each with `loopherd herd set <herd> lead.merge true`; a herd already invalid is neither blamed nor named; refuse, not warn. |
 | [D376](decisions/D376.md) | From LH-1242. The herd view draws the grazing sheep over `the herd is paused` when every shown herd is paused and every shown row is an idle lead (herdr idle or done); an unpaused herd, an open worker or a listed stray keeps the space blank, and an empty view still says `the herd is quiet`. |
+| [D377](decisions/D377.md) | From LH-1251: a triage-labels cell with whitespace or inner backticks is prose, never a label name; a GitHub or local tracker refuses it, naming the doc, role and cell, and any other tracker writes `(fill in)` where the label goes, with a note, never the default label. |
 
 ## Emerging model
 
