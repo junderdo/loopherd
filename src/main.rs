@@ -2594,7 +2594,11 @@ fn run_op(
     op: &broker::Op,
 ) -> Result<i32> {
     let paths = Paths::of(authority).context("herd")?;
-    let (elsewhere, reserver) = (elsewhere(), reserver());
+    let reserver = match op {
+        broker::Op::Feed { .. } => reserver()?,
+        _ => None,
+    };
+    let elsewhere = elsewhere();
     // A second handle, since the ledger is borrowed mutably throughout.
     let shepherd = authority.clone();
     let mut ctx = broker::Ctx {
@@ -2875,7 +2879,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         unsafe { std::env::set_var(name, value) };
     }
     let authority = authority?;
-    let (elsewhere, reserver) = (elsewhere(), reserver());
+    let (elsewhere, reserver) = (elsewhere(), reserver()?);
     let host = broker::Host {
         herdr: &CliHerdr,
         procs: &process::ProcFs,
@@ -4872,12 +4876,18 @@ fn elsewhere() -> Option<addressed::Addressed> {
 }
 
 /// Where feed reserves names: the authority a herd has, which an embedded one isn't.
-fn reserver() -> Option<addressed::Addressed> {
-    let config = herd::config_dir_from_env()?;
-    match config::read(&config.join("config.toml")).ok()?.authority? {
-        config::AuthoritySetting::Embedded => None,
-        _ => elsewhere(),
-    }
+/// A `config.toml` that can't be read is an error, since feeding unreserved
+/// there could start a task another machine's feed starts too.
+fn reserver() -> Result<Option<addressed::Addressed>> {
+    let Some(config) = herd::config_dir_from_env() else {
+        return Ok(None);
+    };
+    let file = config::read(&config.join("config.toml"))
+        .context("feed can't tell where to reserve names")?;
+    Ok(match file.authority {
+        None | Some(config::AuthoritySetting::Embedded) => None,
+        Some(_) => elsewhere(),
+    })
 }
 
 fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> {
