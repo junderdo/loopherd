@@ -2678,6 +2678,7 @@ mod tests {
         std::fs::write(&file, "{}").unwrap();
         AgentRecord {
             started_by: None,
+            host: None,
             name: "w1".into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,

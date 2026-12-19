@@ -154,3 +154,71 @@ fn a_repo_git_names_is_ignored_without_a_dot_git_above_the_dir() {
     );
     assert!(!stderr.contains("/nonexistent/checkout"), "{stderr}");
 }
+
+/// `loopherd <args>` on a machine whose `config.toml` labels it `desk`.
+fn run_on_desk(args: &[&str]) -> Output {
+    let config = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    fs::write(config.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .args(args)
+        .env_clear()
+        .envs(fakes::base_env())
+        .env("HOME", config.path())
+        .env("LOOPHERD_CONFIG_DIR", config.path())
+        .env("XDG_STATE_HOME", state.path())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_member_placed_on_another_host_is_refused() {
+    let cases: [&[&str]; 2] = [
+        &["spawn", "--name", "a", "--host", "laptop"],
+        &["add", "h", "pr", "7", "--host", "laptop"],
+    ];
+    for args in cases {
+        let out = run_on_desk(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(
+            err.contains(
+                "--host laptop: this machine is desk, and placing a member on another machine \
+                 isn't supported yet"
+            ),
+            "{args:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_lead_placed_on_another_host_is_refused() {
+    let out = run_on_desk(&["lead", "h", "--host", "laptop"]);
+
+    assert_eq!(
+        (
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            out.status.code()
+        ),
+        (
+            "loopherd lead: a lead runs on its herd's host (D211)\n",
+            Some(1)
+        )
+    );
+}
+
+#[test]
+fn a_host_naming_this_machine_goes_on_to_the_herd() {
+    for args in [
+        &["add", "h", "pr", "7", "--host", "desk"][..],
+        &["lead", "h", "--host", "desk"],
+    ] {
+        let out = run_on_desk(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("--host") && !err.contains("D211"),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("h.toml"), "{args:?}: {err}");
+    }
+}

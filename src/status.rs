@@ -109,7 +109,7 @@ fn read_with(
     };
     let pinned = Branches::default();
     let branch = |record: &AgentRecord| branches.then(|| pinned.of(record)).flatten();
-    let mut view = view(&entries, agents.as_deref(), options, branch);
+    let mut view = view(&entries, agents.as_deref(), ledger.host(), options, branch);
     view.herdr_reachable = agents.is_some() || malformed;
     if let Some((mailboxes, list_subagents)) = mailboxes {
         if list_subagents {
@@ -666,6 +666,7 @@ fn label_aged(member: &Member, aged: bool) -> String {
         (Some("unknown"), _) => "retired".into(),
         (Some(at), _) => format!("retired {at}"),
         (None, true) => "gone".into(),
+        (None, false) if let Some(host) = &member.host => format!("on {host}"),
         (None, false) => {
             let status = match member.stalled {
                 _ if member.trust_dialog => TRUST_DIALOG.into(),
@@ -782,6 +783,7 @@ mod tests {
     fn entry(name: &str, herd: Option<&str>, worktree: &str) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: format!("w1:p{name}"),
             env_pane_id: None,
@@ -1469,6 +1471,43 @@ prs
             serde_json::json!({"person": "p-alice", "name": "alice"})
         );
         assert_eq!(started_by("zpr-2"), serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_shows_its_host_in_place_of_a_pane_state() {
+        let herdr = herdr().with_raw_agent(agent(Some("lap-1"), "w1:plap-1", AgentStatus::Working));
+        let mut ledger = ledger();
+        let mut away = entry("lap-1", Some("prs"), "lap-1");
+        away.host = Some("laptop".into());
+        ledger.0.insert(away.name.clone(), away);
+        let run = |format| {
+            let out = status(
+                &herdr,
+                &ledger,
+                &not_paused(),
+                None,
+                Options::default(),
+                format,
+                None,
+                &no_watches(),
+            );
+            out.unwrap().stdout
+        };
+
+        let text = run(PLAIN);
+        let json: serde_json::Value = serde_json::from_str(&run(Format::Json)).unwrap();
+
+        let row = text.lines().find(|l| l.contains("lap-1")).unwrap();
+        assert_eq!(
+            row.split_whitespace().take(3).collect::<Vec<_>>(),
+            ["lap-1", "on", "laptop"]
+        );
+        let members = json["herds"][0]["members"].as_array().unwrap();
+        let away = members.iter().find(|m| m["name"] == "lap-1").unwrap();
+        assert_eq!(
+            (away["host"].as_str(), &away["gone"]),
+            (Some("laptop"), &serde_json::json!(false))
+        );
     }
 
     #[test]

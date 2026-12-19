@@ -160,7 +160,10 @@ fn a_laptop_pairs_joins_is_listed_and_is_revoked() {
     let client = read_json(&laptop.config().join("authority/client.json"));
     assert_eq!(client["device"], "laptop");
     let config = std::fs::read_to_string(laptop.config().join("config.toml")).unwrap();
-    assert_eq!(config, format!("authority = \"{url}\"\n"));
+    assert_eq!(
+        config,
+        format!("authority = \"{url}\"\nhost = \"laptop\"\n")
+    );
     assert!(!pairing.exists());
 
     let (said, err, code) = desktop.run(&["devices"], "");
@@ -381,19 +384,16 @@ fn a_joined_laptop_reads_the_desktops_herds_live() {
 }
 
 #[test]
-fn a_joined_laptop_refuses_the_hosts_commands_keeps_hooks_silent_and_checks_the_authority() {
+fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_authority() {
     let desktop = desktop_with_a_herd();
     let laptop = Machine::new();
     let (served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
 
-    let refused: [&[&str]; 13] = [
-        &["spawn", "--name", "x"],
-        &["add", "alpha", "pr", "7"],
+    let refused: [&[&str]; 10] = [
         &["retire", "lh-1"],
         &["release", "lh-1"],
         &["revive"],
-        &["lead", "alpha"],
         &["restart", "lh-1"],
         &["view"],
         &["init"],
@@ -417,6 +417,15 @@ fn a_joined_laptop_refuses_the_hosts_commands_keeps_hooks_silent_and_checks_the_
             "{args:?}"
         );
     }
+    let (out, err, code) = laptop.run_loopherd(&["lead", "alpha"], "");
+    assert_eq!(
+        (out.as_str(), err.as_str(), code),
+        (
+            "",
+            "loopherd lead: a lead runs on its herd's host (D211)\n",
+            Some(1)
+        )
+    );
     assert!(desktop.config().join("herds/alpha.toml").is_file());
     let (out, err, code) = laptop.run_loopherd(&["shepherd", "claim", "--split", "alpha"], "");
     let said = format!(

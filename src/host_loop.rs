@@ -1,18 +1,31 @@
 //! The host loop: runs the requests sent to this machine's herds and
-//! publishes its state files and herdr panes to their logs, as one writer (D328).
+//! publishes its state files and herdr panes to their logs, as one writer
+//! (D328). On a machine joined to an authority, it sends its own members'
+//! writes instead.
 
 mod mirror;
+pub mod outbox;
 pub mod requests;
 
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
+use anyhow::{Context, Result, bail};
+
+use crate::authority::Authority;
 use crate::herd_log::HerdLog;
-use crate::tui::watcher::Watch;
+use crate::herdr::{Agent, Herdr};
+use crate::joined::{Dirs, JoinedAuthority, Members};
+use crate::lock::{self, Lock};
+use crate::tui::watcher::{Signal, Watch};
 use mirror::Mirror;
+use outbox::Outbox;
 use requests::{Desk, Requests, Writer};
 
 /// How often the publisher reads the state files, which nothing announces a change to.
@@ -62,6 +75,119 @@ impl HostLoop<'_> {
             }
         });
     }
+}
+
+/// The host loop of a machine joined to an authority, for its own members
+/// of the authority's herds: it keeps the herds' fold on disk for every
+/// other read, queues its members' pane states, and sends the outbox.
+pub struct MembersHost<'a> {
+    /// The authority this machine joined.
+    pub log: Arc<dyn HerdLog>,
+    /// Tells the authority's places on this machine apart: its pin, or its URL's hash.
+    pub key: [u8; 32],
+    pub url: &'a str,
+    pub dirs: Dirs<'a>,
+    pub herdr: &'a dyn Herdr,
+    /// herdr's pushes; pane states are queued only after one.
+    pub watch: Watch,
+    pub poll: Duration,
+}
+
+impl MembersHost<'_> {
+    /// Passes every `poll`, and at once on a herdr push, until `stop` is
+    /// set; refuses while another holds this machine's host lock.
+    pub fn run(&self, stop: &AtomicBool) -> Result<()> {
+        let _held = take_host_lock(self.dirs.state)?;
+        let mut fold = JoinedAuthority::new(self.log.clone(), self.dirs.state, &self.key);
+        let mut sent = BTreeMap::new();
+        let mut said: Vec<String> = vec![];
+        let mut herdr_changed = true;
+        let mut herdrs_panes: Vec<String> = vec![];
+        while !stop.load(Ordering::SeqCst) {
+            let agents = match std::mem::take(&mut herdr_changed) {
+                true => self.herdr.agents().ok(),
+                false => None,
+            };
+            if let Some(agents) = &agents {
+                herdrs_panes = agents.iter().map(|a| a.pane_id.clone()).collect();
+            }
+            let (mut panes, failed) = self.pass(&mut fold, agents.as_deref(), &mut sent);
+            for failure in failed.iter().filter(|f| !said.contains(f)) {
+                eprintln!("loopherd: {failure}");
+            }
+            said = failed;
+            panes.retain(|pane| herdrs_panes.contains(pane));
+            self.watch.show(panes);
+            match self.watch.signals.recv_timeout(self.poll) {
+                Ok(Signal::Invalidated) => herdr_changed = true,
+                Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(self.poll),
+            }
+        }
+        Ok(())
+    }
+
+    /// Syncs the fold, queues what changed, and sends; returns the panes of
+    /// this machine's unretired members and what failed.
+    fn pass(
+        &self,
+        fold: &mut JoinedAuthority,
+        agents: Option<&[Agent]>,
+        sent: &mut BTreeMap<String, usize>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut failed = vec![];
+        if let Err(e) = fold.sync() {
+            failed.push(format!("sync the authority's herds: {e:#}"));
+        }
+        let outbox = Outbox::in_state(self.dirs.state);
+        let mut panes = vec![];
+        let queued = crate::joined::hosting(self.dirs, &self.key, self.url, Members::Own).and_then(
+            |hosting| {
+                let entries = hosting.ledger().entries()?;
+                let own = entries.values().filter(|r| !r.retired && r.herd.is_some());
+                panes = own.map(|r| r.pane_id.clone()).collect();
+                outbox.queue(&hosting, self.dirs.home, agents)
+            },
+        );
+        if let Err(e) = queued {
+            failed.push(format!("queue this machine's members' writes: {e:#}"));
+        }
+        failed.extend(outbox.send(&*self.log, sent));
+        (panes, failed)
+    }
+}
+
+/// `$STATE/authority/host.lock`, which [`MembersHost`] holds for its life.
+fn host_lock_path(state: &Path) -> PathBuf {
+    state.join("authority").join("host.lock")
+}
+
+fn take_host_lock(state: &Path) -> Result<Lock> {
+    let path = host_lock_path(state);
+    std::fs::create_dir_all(path.parent().unwrap_or(state))
+        .with_context(|| format!("create {}", state.display()))?;
+    let file = lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+    match Lock::try_take(file).with_context(|| format!("lock {}", path.display()))? {
+        Some(held) => Ok(held),
+        None => {
+            let holder =
+                lock::live_holder(&path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
+            bail!("another loopherd host{holder} holds {}", path.display())
+        }
+    }
+}
+
+/// Whether a [`MembersHost`] runs for the state in `state`, probed with the
+/// same non-blocking take it uses.
+pub fn members_host_running(state: &Path) -> Result<bool> {
+    let path = host_lock_path(state);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+    };
+    let free = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?;
+    Ok(free.is_none())
 }
 
 #[cfg(test)]
@@ -169,5 +295,87 @@ mod tests {
             herdr.prompts(),
             [("lh-1".to_string(), "rebase".to_string())]
         );
+    }
+
+    /// The `request` bodies `log` holds for `herd`, as `(write_id, verb)`.
+    fn requests(log: &InProcessLog, herd: &str) -> Vec<(String, String)> {
+        let events = log.read_after(herd, 0).unwrap();
+        let requests = events.into_iter().filter(|e| e.body["kind"] == "request");
+        requests
+            .map(|e| (e.write_id, e.body["verb"].as_str().unwrap().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_joined_hosts_loop_sends_its_members_writes_once_and_holds_the_host_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, config) = (root.path().join("state"), root.path().join("config"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "host = \"laptop\"\n").unwrap();
+        let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
+        let defined =
+            json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+        log.append("alpha", "authority:sync-1", defined).unwrap();
+        let mut stores = EmbeddedAuthority::new(&state, Some(&config));
+        let record = serde_json::from_value(json!({
+            "name": "pr-7", "pane_id": PANE, "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-19T00:00:00Z", "herd": "alpha", "host": "laptop",
+        }))
+        .unwrap();
+        stores.ledger_mut().record(record).unwrap();
+        let herdr = FakeHerdr::new(&[("w9", "desk")]).with_agent("pr-7");
+        let host = || MembersHost {
+            log: log.clone(),
+            key: [3; 32],
+            url: "https://desk:7443",
+            dirs: Dirs {
+                state: &state,
+                config: &config,
+                home: root.path(),
+            },
+            herdr: &herdr,
+            watch: crate::tui::watcher::watch(FakeSubscriber::default()),
+            poll: Duration::from_millis(10),
+        };
+        let run_until_sent = |verbs: usize| {
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let running = scope.spawn(|| host().run(&stop));
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let sent = || requests(&log, "alpha").len() >= verbs;
+                while !(sent() && members_host_running(&state).unwrap())
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let held = members_host_running(&state).unwrap();
+                let second = host().run(&AtomicBool::new(true));
+                stop.store(true, Ordering::SeqCst);
+                running.join().unwrap().unwrap();
+                (held, second)
+            })
+        };
+
+        let (held, second) = run_until_sent(2);
+        let first = requests(&log, "alpha");
+        // A restart sends the whole outbox again, ahead of what's new.
+        let entry = crate::report::Entry::new(
+            std::time::SystemTime::now(),
+            crate::report::Body::report(crate::report::Kind::Done, "merged"),
+        );
+        stores.mailboxes().append("pr-7", &entry).unwrap();
+        let (held_again, _) = run_until_sent(3);
+
+        assert!(held && held_again);
+        let refused = format!("{:#}", second.unwrap_err());
+        assert!(refused.starts_with("another loopherd host"), "{refused}");
+        assert!(!members_host_running(&state).unwrap());
+        let verbs: Vec<&str> = first.iter().map(|(_, verb)| verb.as_str()).collect();
+        assert_eq!(verbs, ["member_set", "pane_state"]);
+        let again = requests(&log, "alpha");
+        assert_eq!(again[..2], first);
+        assert_eq!(again[2].1, "mailbox_append");
+        assert_eq!(again.len(), 3);
     }
 }
