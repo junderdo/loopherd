@@ -75,11 +75,23 @@ lines, a `start` from it should follow within three minutes, else your watch say
 does (it forgot `--self`, or `--self` refused), or a `self-restart` note
 arrives, restart the lead yourself; the locks make that safe beside a
 waiter. A note naming a revive's start is the exception: after a revive,
-forcing it is the human's, only as `loopherd docs revive` says. A lead getting ready for a revive
-keeps its watch armed, so its handoff gets no `finished` and no `start`: its
-stops read `paused` while the watch runs. Don't restart it; after the
-revive it is left or told to re-arm, since only a lead that handed off on
-`<herd> drained` is forced (`loopherd docs revive`). For anyone else, wait for its `finished` line, then `loopherd
+forcing it is the human's, only as `loopherd docs revive` says.
+
+A lead getting ready for a revive keeps its watch armed, so its handoff
+gets no `finished` and no `start`, and its stops read `paused` while the
+watch runs. Your watch prints no line for a lead's pauses, so look for the
+sign in `loopherd reports --all <lead>`: a `handoff` whose text starts
+`for revive:`, followed by `paused` stops, is a lead getting ready for a
+revive. Leave it: don't restart it; after the revive it is left or told to
+re-arm, since only a lead that handed off on `<herd> drained` is forced
+(`loopherd docs revive`). A `handoff` without that label, followed by
+`paused` stops and no `finished` or `start`, is a lead that ran `restart
+--self` with its watch up (or forgot the label): `loopherd tell` it to
+stop its watch and background shells and end its turn, so the waiter
+restarts it, or run `loopherd restart <name>` once its stop reads
+`finished`.
+
+For anyone else, wait for its `finished` line, then `loopherd
 restart <name>`. It
 sends `/clear`, waits for the ledger to follow the new session, and prompts
 the member to read its handoff, which it moves to `prev.md` beside it so no

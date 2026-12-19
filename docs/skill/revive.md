@@ -102,4 +102,8 @@ start makes a plain `loopherd restart` refuse you anyway, so the report
 is what the shepherd or human checks in `loopherd reports --all <name>`
 before `loopherd restart <name> --force`, which the human runs only
 after you handed off on `<herd> drained`, and only when you show no
-work since the revive.
+work since the revive. Start the text of the handoff report you write
+while getting ready for a revive with `for revive:` (`loopherd report
+--kind handoff "for revive: …"`): your stops read `paused` while your
+watch runs, and the label is what tells the shepherd you from a lead
+that ran `restart --self` with its watch up.

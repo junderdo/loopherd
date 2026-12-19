@@ -827,26 +827,26 @@ fn a_handoff_lists_a_still_running_post_merge_verification_under_state() {
 }
 
 #[test]
-fn d365_closes_a_closed_prs_follow_up_and_records_next_pr_routing_on_the_card() {
+fn d366_closes_a_closed_prs_follow_up_and_records_next_pr_routing_on_the_card() {
     let decisions = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/decisions");
-    let d365 = fs::read_to_string(decisions.join("D365.md")).unwrap();
-    let d365 = d365.split_whitespace().collect::<Vec<_>>().join(" ");
+    let d366 = fs::read_to_string(decisions.join("D366.md")).unwrap();
+    let d366 = d366.split_whitespace().collect::<Vec<_>>().join(" ");
     for rule in [
         "Amends D184",
         "A PR closed unmerged closes its gathered follow-up",
         "Next-PR routing is recorded on the card",
         "## Why",
     ] {
-        assert!(d365.contains(rule), "D365 misses {rule:?}");
+        assert!(d366.contains(rule), "D366 misses {rule:?}");
     }
     let d184 = fs::read_to_string(decisions.join("D184.md")).unwrap();
-    assert!(d184.contains("Amended by D245, D365."), "{d184}");
+    assert!(d184.contains("Amended by D245, D366."), "{d184}");
     let wayfinding =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/wayfinding.md"))
             .unwrap();
     assert!(
-        wayfinding.lines().any(|line| line.starts_with("| [D365]")),
-        "no D365 row"
+        wayfinding.lines().any(|line| line.starts_with("| [D366]")),
+        "no D366 row"
     );
 }
 
@@ -1210,6 +1210,7 @@ fn a_lead_getting_ready_for_a_revive_keeps_its_watch_and_reports_every_handoff()
         "## A lead getting ready for a revive Keep your watch armed and keep working until the human quits your Claude",
         "Stopping every background shell and Monitor you started, your watch among them, applies only before `restart --self` or on `<herd> drained`, where your stop must read finished",
         "Any handoff you write, for any reason, is followed by `loopherd report --kind handoff`, never a plain `note`",
+        "Start the text of the handoff report you write while getting ready for a revive with `for revive:`",
     ] {
         assert!(lead.contains(rule), "{rule}: {lead}");
     }
@@ -1394,6 +1395,15 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
         "{revive}"
     );
     assert!(
+        revive.contains(
+            "Start the text of the handoff report you write while getting ready for a revive with \
+             `for revive:` (`loopherd report --kind handoff \"for revive: …\"`): your stops read \
+             `paused` while your watch runs, and the label is what tells the shepherd you from a \
+             lead that ran `restart --self` with its watch up."
+        ),
+        "{revive}"
+    );
+    assert!(
         !revive.contains("hasn't handed off since it started"),
         "{revive}"
     );
@@ -1413,9 +1423,16 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
     let handoffs = flat_section(&printed, "# Handoffs\n", "\n# Notifying the human\n");
     for rule in [
         "A lead getting ready for a revive keeps its watch armed, so its handoff gets no \
-         `finished` and no `start`: its stops read `paused` while the watch runs. Don't \
-         restart it; after the revive it is left or told to re-arm, since only a lead that handed \
-         off on `<herd> drained` is forced (`loopherd docs revive`).",
+         `finished` and no `start`, and its stops read `paused` while the watch runs. Your watch \
+         prints no line for a lead's pauses, so look for the sign in `loopherd reports --all \
+         <lead>`: a `handoff` whose text starts `for revive:`, followed by `paused` stops, is a \
+         lead getting ready for a revive. Leave it: don't restart it; after the revive it is left \
+         or told to re-arm, since only a lead that handed off on `<herd> drained` is forced \
+         (`loopherd docs revive`).",
+        "A `handoff` without that label, followed by `paused` stops and no `finished` or \
+         `start`, is a lead that ran `restart --self` with its watch up (or forgot the label): \
+         `loopherd tell` it to stop its watch and background shells and end its turn, so the \
+         waiter restarts it, or run `loopherd restart <name>` once its stop reads `finished`.",
         "or a `self-restart` note arrives, restart the lead yourself; the locks make that safe \
          beside a waiter. A note naming a revive's start is the exception: after a revive, \
          forcing it is the human's, only as `loopherd docs revive` says.",
