@@ -5429,14 +5429,14 @@ args = ["--model", "opus"]
     #[test]
     fn the_documented_loopherd_cards_lead_parses() {
         let table = include_str!("../docs/examples/loopherd-cards-lead.toml");
-        let config = Config::with(&[("loopherd-cards", &format!("{LEAD_HERD}{table}"))]);
+        let config = Config::with(&[("loopherd-core", &format!("{LEAD_HERD}{table}"))]);
         fs::write(
-            config.path().join("herds/loopherd-cards-lead.md"),
+            config.path().join("herds/loopherd-core-lead.md"),
             include_str!("../docs/examples/loopherd-cards-lead.md"),
         )
         .unwrap();
 
-        let lead = lead_config(&config.paths(), "loopherd-cards").unwrap();
+        let lead = lead_config(&config.paths(), "loopherd-core").unwrap();
         assert!(
             lead.prompt
                 .text
@@ -5487,7 +5487,7 @@ args = ["--model", "opus"]
         let table = include_str!("../docs/examples/loopherd-cards-grill.toml")
             .replace("<gh-user>", "snuedev");
         let herd = format!("repo = {:?}\n{table}", repo.display().to_string());
-        let config = Config::with(&[("loopherd-cards", &herd)]);
+        let config = Config::with(&[("loopherd-core", &herd)]);
         let prompt_dir = config.path().join("herds/docs/agents");
         fs::create_dir_all(&prompt_dir).unwrap();
         fs::write(
@@ -5497,7 +5497,7 @@ args = ["--model", "opus"]
         .unwrap();
         let req = AddRequest {
             return_pane: Some("w1:p9".into()),
-            ..request("loopherd-cards", "grill", &["345", "docs", "side-sessions"])
+            ..request("loopherd-core", "grill", &["345", "docs", "side-sessions"])
         };
 
         let (herdr, ledger, name) = add_ok(&config, &req);
@@ -5526,7 +5526,7 @@ args = ["--model", "opus"]
         assert!(prompt.contains("then echo ERROR; break; fi"), "{prompt}");
         assert_eq!(prompt.matches("gh auth token --user snuedev").count(), 3);
         assert!(!prompt.contains("junderdo"), "{prompt}");
-        let (checks, _) = lead_checks(&config.paths(), "loopherd-cards").unwrap();
+        let (checks, _) = lead_checks(&config.paths(), "loopherd-core").unwrap();
         assert!(checks.done.contains_key("grill"));
         assert!(checks.merged.contains_key("grill"));
         let (report, _) = herds(&config.paths(), &config.settings()).unwrap();

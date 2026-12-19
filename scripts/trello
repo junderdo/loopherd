@@ -20,7 +20,7 @@ LABELS=(
   "ready-for-agent green_dark"
   "need-human orange"
   "blocked red_dark"
-  "herd:loopherd-cards yellow"
+  "herd:loopherd-core yellow"
 )
 
 usage() {
