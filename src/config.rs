@@ -231,7 +231,8 @@ pub fn self_restart_quiet(config: &Path) -> Result<u64> {
 }
 
 pub const SELF_RESTART_QUIET_DEFAULT: u64 = 5;
-/// Ends the window before the self-restart's 30-minute give-up.
+/// Ends the window before the self-restart's 30-minute give-up, unless a pause
+/// in the waiter's checks restarts it.
 const QUIET_RANGE: std::ops::RangeInclusive<u64> = 1..=25;
 
 fn check_quiet(minutes: Option<u64>) -> Result<()> {
