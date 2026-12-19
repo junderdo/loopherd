@@ -1378,7 +1378,7 @@ mod tests {
         let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
         herdr.set_screen(
             "w1:p2",
-            "Trust this folder?\n❯ 1. Yes, proceed\n  2. No, exit\n",
+            " Trust this folder?\n\n /repo\n\n ❯ No, exit\n   Yes, I trust this folder\n",
         );
 
         let summoned = summon(
