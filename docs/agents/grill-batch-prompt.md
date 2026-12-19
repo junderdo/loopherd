@@ -29,7 +29,8 @@ With none on the card:
    full (title, labels, description), saying which would get
    `ready-for-agent`. End with: "Reply on this card: `accept all`, or
    override by number (`3: <your answer>`), or `discuss <n>` to take a
-   question back out." A comment holds about 16,000 characters; split a
+   question back out. Then tell the shepherd you replied: nothing watches
+   this card for it." A comment holds about 16,000 characters; split a
    longer batch over several, each headed
    `Batch grill LH-{card}, round <k> (part <j> of <m>)`.
 3. Stop cleanly, in this order, since moving the card lets the herd reap
@@ -43,10 +44,14 @@ With none on the card:
 
 Take the comments after the latest `Batch grill LH-{card}, round <k>` (its
 last part) as the human's answer, leaving out your own: those starting
-`claimed by` or `No answer found`.
+`claimed by`, `No answer found` or `No accept all`.
 
 - **No comment after it:** nothing was answered. Comment "No answer found
   after round <k>", and stop cleanly as in step 3 above.
+- **Comments, but none is `accept all`, an override or `discuss`** (a
+  triage note, a PR link): don't read them as an answer. Comment "No accept
+  all, override or discuss found after round <k>", and stop cleanly as in
+  step 3 above.
 - **`discuss <n>`:** answer the human's points on those questions, re-check
   any pick they change, and post round <k+1> with every question (the
   settled ones marked as such), then stop cleanly again.
