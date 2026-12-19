@@ -86,7 +86,8 @@ offer_skills() {
     read -r -p "Install the $skills_plugin plugin ($skills_id)$where? [Y/n] " answer || answer=
     [[ "$answer" != [nN]* ]] || { echo "skipped the $skills_plugin plugin"; record_extra skills no; return 0; }
   fi
-  # Neither call asks anything, and Bun on macOS fails on a terminal stdin (kqueue EINVAL).
+  # Bun on macOS fails on a terminal stdin (kqueue EINVAL). Neither call asks while the plugin's
+  # marketplace entry is a GitHub source; a command source or headersHelper asks, and exits 1 off a terminal.
   if [[ -z "$(skills_marketplace_dir)" ]]; then
     claude plugin marketplace add "$skills_marketplace_repo" </dev/null || {
       echo "install: could not add the $skills_marketplace_repo marketplace" >&2
