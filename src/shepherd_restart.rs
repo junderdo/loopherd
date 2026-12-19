@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::authority::{Handoffs, ShepherdRecord};
 use crate::context;
@@ -48,76 +48,79 @@ pub struct Switches {
     pub quiet: Duration,
 }
 
+/// The shepherd whose self-restart is armed, and where its pane is labelled.
+pub struct Arming<'a> {
+    pub state: &'a Path,
+    pub shepherd: &'a dyn ShepherdRecord,
+    /// The caller's pane, herdr and Claude, which must match the record of its handoff.
+    pub place: &'a Place,
+    pub switches: &'a Switches,
+    pub herdr: &'a dyn Herdr,
+    /// Where pane labels are marked, so the human's next prompt clears one.
+    pub mailboxes: &'a dyn Mailboxes,
+}
+
 /// A pending self-restart, claimed until the waiter holding `waiter` exits.
-pub struct Armed {
-    pub waiter: Lock,
-    pub message: String,
+struct Armed {
+    waiter: Lock,
+    message: String,
 }
 
-/// What `restart --self` did.
-pub enum Arm {
-    Armed(Armed),
-    /// A waiter already holds a pending attempt; nothing changed.
-    AlreadyArmed(String),
-}
-
-/// What a shepherd's stop at its recorded place does with its self-restart.
-pub enum AtStop {
-    /// Nothing to do: the record is used, holds an attempt, or has no handoff and no notice due.
-    Nothing,
-    Off,
-    /// The reason, for the pane's label; a notification has gone for the refusals that need one.
-    Refused(String),
-    Armed(Armed),
-    /// No handoff followed the handoff line recorded at this time, and the human was notified.
-    NoHandoff(String),
-}
-
-enum Arming {
+enum Outcome {
     Armed(Armed),
     AlreadyArmed(String),
     Off,
     Refused(String),
+    /// Refused by [`GUARD`]: the one refusal `restart --self` also notifies.
+    Guarded(String),
 }
 
 const NO_PROMPT_HOOK: &str = "loopherd's UserPromptSubmit hook isn't installed, so a prompt couldn't stop a self-restart \
      (fix: loopherd install-hook)";
+const RE_ARM: &str =
+    "or, once that no longer holds, ask the shepherd to run `loopherd restart --self`";
 
-/// Arms a self-restart for the shepherd at `place`, the caller's pane,
-/// herdr and Claude, which must match the record of its handoff. Refuses
-/// when the switch is off, the UserPromptSubmit hook that cancels it is
-/// missing, no handoff was written since the record, or one already ran
-/// within [`GUARD`]; that last also goes to `notify`. A pending attempt
-/// whose waiter still runs is left as it is.
+/// Arms a self-restart, labels the pane, and starts its waiter with
+/// `spawn`, returning what to tell the shepherd. Refuses when the switch is
+/// off, the UserPromptSubmit hook that cancels it is missing, no handoff
+/// was written since the record, or one already ran within [`GUARD`]; that
+/// last also goes to `notify`, as does a waiter that fails to start. A
+/// pending attempt whose waiter still runs is left as it is.
 pub fn arm(
-    state: &Path,
-    shepherd: &dyn ShepherdRecord,
-    place: &Place,
-    switches: &Switches,
+    a: &Arming,
     clock: &mut dyn Clock,
     notify: &mut dyn FnMut(&str),
-) -> Result<Arm> {
-    match arming(state, shepherd, place, switches, clock, notify)? {
-        Arming::Armed(armed) => Ok(Arm::Armed(armed)),
-        Arming::AlreadyArmed(message) => Ok(Arm::AlreadyArmed(message)),
-        Arming::Off => bail!("[shepherd] self_restart is off in config.toml; {MANUAL}"),
-        Arming::Refused(why) => bail!("{why}; {MANUAL}"),
+    spawn: impl FnOnce(Lock) -> Result<()>,
+) -> Result<String> {
+    let armed = match outcome(a, clock)? {
+        Outcome::Armed(armed) => armed,
+        Outcome::AlreadyArmed(message) => return Ok(message),
+        Outcome::Off => bail!("[shepherd] self_restart is off in config.toml; {MANUAL}"),
+        Outcome::Refused(why) => bail!("{why}; {MANUAL}"),
+        Outcome::Guarded(why) => {
+            notify(&format!("self-restart refused: {why}"));
+            bail!("{why}; {MANUAL}")
+        }
+    };
+    if let Some(why) = start(a, clock.now(), armed.waiter, spawn, notify)? {
+        bail!("self-restart gave up: {why}");
     }
+    Ok(armed.message)
 }
 
-/// Arms the self-restart when the shepherd's stop at `place` is the first
-/// since its handoff was written. Its refusals reach the human by label and
-/// notification, since a Stop hook's output isn't shown.
+/// Arms the self-restart when the shepherd's stop at its place is the first
+/// since its handoff was written, starting its waiter with `spawn`. The
+/// outcome goes on the pane's label, and refusals to `notify`, since a Stop
+/// hook's output isn't shown. A refusal is recorded as given up before it
+/// is told, so no later stop on this record arms or tells it again.
 pub fn arm_at_stop(
-    state: &Path,
-    shepherd: &dyn ShepherdRecord,
-    place: &Place,
-    switches: &Switches,
+    a: &Arming,
     clock: &mut dyn Clock,
     notify: &mut dyn FnMut(&str),
-) -> Result<AtStop> {
+    spawn: impl FnOnce(Lock) -> Result<()>,
+) -> Result<()> {
     let now = clock.now();
-    let found = shepherd.update(place, |r| {
+    let found = a.shepherd.update(a.place, |r| {
         if r.used || r.restart.self_restart.is_some() {
             None
         } else if r.handoff_written {
@@ -132,29 +135,27 @@ pub fn arm_at_stop(
             notify(&format!(
                 "handoff asked at {since}, none written; resume by hand"
             ));
-            return Ok(AtStop::NoHandoff(since));
+            label(a, &format!("shepherd: no handoff since {since}"));
+            return Ok(());
         }
-        None => return Ok(AtStop::Nothing),
+        None => return Ok(()),
     }
-    if !switches.enabled {
-        return Ok(AtStop::Off);
-    }
-    if !switches.prompt_hook {
-        notify(&format!("self-restart refused: {NO_PROMPT_HOOK}"));
-        record_unstarted(shepherd, place, now, NO_PROMPT_HOOK)?;
-        return Ok(AtStop::Refused(NO_PROMPT_HOOK.into()));
-    }
-    Ok(
-        match arming(state, shepherd, place, switches, clock, notify)? {
-            Arming::Armed(armed) => AtStop::Armed(armed),
-            Arming::AlreadyArmed(_) => AtStop::Nothing,
-            Arming::Off => AtStop::Off,
-            Arming::Refused(why) => {
-                record_unstarted(shepherd, place, now, &why)?;
-                AtStop::Refused(why)
-            }
-        },
-    )
+    let why = match outcome(a, clock)? {
+        Outcome::Armed(armed) => return start(a, now, armed.waiter, spawn, notify).map(drop),
+        Outcome::AlreadyArmed(_) => return Ok(()),
+        Outcome::Off => {
+            label(a, "shepherd: handoff written; /clear and send go to resume");
+            return Ok(());
+        }
+        Outcome::Refused(why) | Outcome::Guarded(why) => why,
+    };
+    record_unstarted(a.shepherd, a.place, now, &why)?;
+    notify(&format!("self-restart refused: {why}; {RE_ARM}"));
+    label(
+        a,
+        &format!("shepherd: self-restart refused: {why}; /clear and send go, {RE_ARM}"),
+    );
+    Ok(())
 }
 
 enum Found {
@@ -173,7 +174,7 @@ fn no_handoff_notice(r: &mut Recorded, now: SystemTime) -> Option<String> {
 }
 
 /// Records an attempt that never started, as given up, so no later stop arms this record.
-pub fn record_unstarted(
+fn record_unstarted(
     shepherd: &dyn ShepherdRecord,
     place: &Place,
     now: SystemTime,
@@ -189,48 +190,53 @@ pub fn record_unstarted(
     Ok(())
 }
 
-pub enum Spawned {
-    Started,
-    /// Not started, and recorded as given up with this reason.
-    Failed(String),
+/// Labels the pane armed, then starts the waiter, so a label the waiter
+/// gives up with lands after ours. A start that fails gives up as the
+/// waiter would, returning why.
+fn start(
+    a: &Arming,
+    now: SystemTime,
+    waiter: Lock,
+    spawn: impl FnOnce(Lock) -> Result<()>,
+    notify: &mut dyn FnMut(&str),
+) -> Result<Option<String>> {
+    label(
+        a,
+        &format!(
+            "shepherd: self-restart in {} min; any prompt here stops it",
+            a.switches.quiet.as_secs() / 60
+        ),
+    );
+    let Err(e) = spawn(waiter) else {
+        return Ok(None);
+    };
+    let why = format!("its waiter couldn't start: {e:#}");
+    // Before the write, which can fail, so the armed label never outlives the failed start.
+    label(a, &format!("shepherd: self-restart gave up: {why}"));
+    record_unstarted(a.shepherd, a.place, now, &why).with_context(|| why.clone())?;
+    notify(&format!("self-restart gave up: {why}"));
+    Ok(Some(why))
 }
 
-/// Starts an armed restart's waiter with `spawn`; a failed start is recorded as given up.
-pub fn spawn_armed(
-    shepherd: &dyn ShepherdRecord,
-    place: &Place,
-    now: SystemTime,
-    armed: Armed,
-    spawn: impl FnOnce(Lock) -> Result<()>,
-) -> Result<Spawned> {
-    match spawn(armed.waiter) {
-        Ok(()) => Ok(Spawned::Started),
-        Err(e) => {
-            let why = format!("its waiter couldn't start: {e:#}");
-            record_unstarted(shepherd, place, now, &why)?;
-            Ok(Spawned::Failed(why))
-        }
+/// Best effort: the restart is armed or refused either way.
+fn label(a: &Arming, text: &str) {
+    if let Err(e) = pane_label::label_until_prompted(a.herdr, a.mailboxes, &a.place.pane, text) {
+        eprintln!("loopherd: warning: label the shepherd's pane: {e:#}");
     }
 }
 
-fn arming(
-    state: &Path,
-    shepherd: &dyn ShepherdRecord,
-    place: &Place,
-    switches: &Switches,
-    clock: &mut dyn Clock,
-    notify: &mut dyn FnMut(&str),
-) -> Result<Arming> {
+fn outcome(a: &Arming, clock: &mut dyn Clock) -> Result<Outcome> {
+    let (shepherd, place, switches) = (a.shepherd, a.place, a.switches);
     if !switches.enabled {
-        return Ok(Arming::Off);
+        return Ok(Outcome::Off);
     }
     if !switches.prompt_hook {
-        return Ok(Arming::Refused(NO_PROMPT_HOOK.into()));
+        return Ok(Outcome::Refused(NO_PROMPT_HOOK.into()));
     }
-    let waiter = match claim(state, shepherd, place, clock)? {
+    let waiter = match claim(a.state, shepherd, place, clock)? {
         Claim::Taken(lock) => lock,
         Claim::Pending(armed) => {
-            return Ok(Arming::AlreadyArmed(format!(
+            return Ok(Outcome::AlreadyArmed(format!(
                 "already armed at {}; restarts after {} quiet minutes",
                 humantime::format_rfc3339_seconds(armed),
                 switches.quiet.as_secs() / 60
@@ -247,7 +253,7 @@ fn arming(
             )
         })?;
     match armed {
-        Ok(()) => Ok(Arming::Armed(Armed {
+        Ok(()) => Ok(Outcome::Armed(Armed {
             waiter,
             message: format!(
                 "Armed: you restart yourself in pane {} once this turn ends and the human sends no \
@@ -259,10 +265,7 @@ fn arming(
             ),
         })),
         Err(Refused::Plain(why)) => bail!("{why}; {MANUAL}"),
-        Err(Refused::Guard(why)) => {
-            notify(&format!("self-restart refused: {why}"));
-            Ok(Arming::Refused(why))
-        }
+        Err(Refused::Guard(why)) => Ok(Outcome::Guarded(why)),
     }
 }
 
@@ -280,7 +283,6 @@ fn pending_since(shepherd: &dyn ShepherdRecord, place: &Place) -> Result<Option<
 
 enum Refused {
     Plain(String),
-    /// Also sent as a notification.
     Guard(String),
 }
 
@@ -409,6 +411,8 @@ pub fn wait(w: &Waiter, clock: &mut dyn Clock, notify: &mut dyn FnMut(&str)) -> 
             Gate::Stop => return Ok(Waited::Stopped),
             Gate::Cancel(why) => {
                 set_state(w, AttemptState::Cancelled, Some(why))?;
+                // Best effort: the waiter is stopped either way.
+                let _ = pane_label::clear(w.herdr, w.mailboxes, &w.place.pane);
                 return Ok(Waited::Stopped);
             }
             Gate::GiveUp(why) => return give_up(w, &why, notify),
@@ -686,8 +690,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
+    use crate::shepherd_resume::NewResume;
     use crate::subagent_view::screens::MAIN_VIEW;
 
     const PANE: &str = "w1:p1";
@@ -763,6 +770,7 @@ mod tests {
         notified: RefCell<Vec<String>>,
         /// The claims of the waiters armed, held as a running waiter holds its own.
         claims: RefCell<Vec<Lock>>,
+        spawn_fails: Cell<bool>,
     }
 
     impl World {
@@ -799,6 +807,7 @@ mod tests {
                 suspended: Rc::default(),
                 notified: RefCell::default(),
                 claims: RefCell::default(),
+                spawn_fails: Cell::default(),
             }
         }
 
@@ -806,16 +815,28 @@ mod tests {
             self.state.path()
         }
 
-        fn arm_at(&self, now: &str, switches: Switches) -> Result<Arm> {
+        fn arm_at(&self, now: &str, switches: Switches) -> Result<String> {
+            self.arm_on(&place(), &mut clock_at(now, |_| {}), switches)
+        }
+
+        fn arm_on(
+            &self,
+            place: &Place,
+            clock: &mut dyn Clock,
+            switches: Switches,
+        ) -> Result<String> {
+            let authority = EmbeddedAuthority::at(self.path());
+            let mailboxes = self.mailboxes();
+            let arming = Arming {
+                state: self.path(),
+                shepherd: authority.shepherd(),
+                place,
+                switches: &switches,
+                herdr: &self.herdr,
+                mailboxes: &mailboxes,
+            };
             let mut notify = |text: &str| self.notified.borrow_mut().push(text.into());
-            arm(
-                self.path(),
-                EmbeddedAuthority::at(self.path()).shepherd(),
-                &place(),
-                &switches,
-                &mut clock_at(now, |_| {}),
-                &mut notify,
-            )
+            arm(&arming, clock, &mut notify, |waiter| self.start(waiter))
         }
 
         fn arm(&self) -> String {
@@ -823,28 +844,57 @@ mod tests {
         }
 
         fn arm_with(&self, switches: Switches) -> String {
-            let Arm::Armed(armed) = self.arm_at(ARMED, switches).unwrap() else {
-                panic!("found a restart already armed");
-            };
-            self.claims.borrow_mut().push(armed.waiter);
-            armed.message
+            let message = self.arm_at(ARMED, switches).unwrap();
+            assert!(message.starts_with("Armed:"), "{message}");
+            message
         }
 
-        fn arm_at_stop_with(&self, switches: Switches) -> AtStop {
+        /// Starts a waiter as a detached one would, holding its claim.
+        fn start(&self, waiter: Lock) -> Result<()> {
+            if self.spawn_fails.get() {
+                bail!("no spawn here");
+            }
+            self.claims.borrow_mut().push(waiter);
+            Ok(())
+        }
+
+        fn arm_at_stop_with(&self, switches: Switches) -> Option<String> {
             self.arm_at_stop_at(ARMED, switches)
         }
 
-        fn arm_at_stop_at(&self, now: &str, switches: Switches) -> AtStop {
-            let mut notify = |text: &str| self.notified.borrow_mut().push(text.into());
-            arm_at_stop(
-                self.path(),
-                EmbeddedAuthority::at(self.path()).shepherd(),
-                &place(),
-                &switches,
-                &mut clock_at(now, |_| {}),
-                &mut notify,
-            )
+        /// The label a shepherd's stop at `now` left on its pane, if it labelled it.
+        fn arm_at_stop_at(&self, now: &str, switches: Switches) -> Option<String> {
+            let authority = EmbeddedAuthority::at(self.path());
+            self.arm_at_stop_on(authority.shepherd(), now, switches, |waiter| {
+                self.start(waiter)
+            })
             .unwrap()
+        }
+
+        fn arm_at_stop_on(
+            &self,
+            shepherd: &dyn ShepherdRecord,
+            now: &str,
+            switches: Switches,
+            spawn: impl FnOnce(Lock) -> Result<()>,
+        ) -> Result<Option<String>> {
+            let mailboxes = self.mailboxes();
+            let arming = Arming {
+                state: self.path(),
+                shepherd,
+                place: &place(),
+                switches: &switches,
+                herdr: &self.herdr,
+                mailboxes: &mailboxes,
+            };
+            let labelled = self.herdr.label_calls();
+            let mut notify = |text: &str| self.notified.borrow_mut().push(text.into());
+            arm_at_stop(&arming, &mut clock_at(now, |_| {}), &mut notify, spawn)?;
+            Ok((self.herdr.label_calls() > labelled).then(|| self.herdr.label(PANE).unwrap()))
+        }
+
+        fn mailboxes(&self) -> FileMailboxes {
+            FileMailboxes::at(&self.path().join("reports"))
         }
 
         fn stop(&self, now: SystemTime, shells: usize) {
@@ -907,7 +957,7 @@ mod tests {
                 }
                 Ok(self.enabled.get())
             };
-            let mailboxes = FileMailboxes::at(&self.path().join("reports"));
+            let mailboxes = self.mailboxes();
             let authority = EmbeddedAuthority::at(self.path());
             let waiter = Waiter {
                 herdr: &self.herdr,
@@ -953,6 +1003,7 @@ mod tests {
         let message = w.arm();
         assert!(message.contains("any prompt here stops it"), "{message}");
         assert_eq!(w.saved()["self_restart"]["state"], "pending");
+        assert_eq!(w.herdr.label(PANE).as_deref(), Some(ARMED_LABEL));
         w.stop(at(ARMED) + Duration::from_secs(5), 0);
 
         let mut sent_at = None;
@@ -972,20 +1023,22 @@ mod tests {
         assert!(saved["last_self_restart"].is_string(), "{saved}");
         assert!(w.path().join("handoffs/shepherd/prev.md").is_file());
         assert!(w.notified.borrow().is_empty());
+        assert_eq!(w.herdr.label(PANE), None);
     }
+
+    const ARMED_LABEL: &str = "shepherd: self-restart in 5 min; any prompt here stops it";
 
     #[test]
     fn the_first_stop_after_the_handoff_arms_a_restart_that_a_later_stop_completes() {
         let w = World::new();
-        let AtStop::Armed(armed) = w.arm_at_stop_with(on()) else {
-            panic!("the stop after the handoff didn't arm a restart");
-        };
-        w.claims.borrow_mut().push(armed.waiter);
+        assert_eq!(w.arm_at_stop_with(on()).as_deref(), Some(ARMED_LABEL));
+        assert_eq!(w.claims.borrow().len(), 1);
         assert_eq!(w.saved()["self_restart"]["state"], "pending");
         w.stop(at(ARMED) + Duration::from_secs(5), 0);
 
         assert_eq!(w.wait(|_| w.resume_on_clear()), Waited::Restarted);
         assert_eq!(w.sent(), ["/clear", "go"]);
+        assert_eq!(w.herdr.label(PANE), None);
     }
 
     #[test]
@@ -995,7 +1048,7 @@ mod tests {
         assert!(w.prompt("wait, one more thing").is_some());
         assert_eq!(w.saved()["self_restart"]["state"], "cancelled");
 
-        assert!(matches!(w.arm_at_stop_with(on()), AtStop::Nothing));
+        assert_eq!(w.arm_at_stop_with(on()), None);
         assert_eq!(w.saved()["self_restart"]["state"], "cancelled");
     }
 
@@ -1004,7 +1057,7 @@ mod tests {
         let w = World::new();
         fs::remove_file(w.path().join("handoffs/shepherd/handoff.md")).unwrap();
 
-        assert!(matches!(w.arm_at_stop_with(on()), AtStop::Nothing));
+        assert_eq!(w.arm_at_stop_with(on()), None);
         assert!(w.saved().get("self_restart").is_none());
         assert!(w.notified.borrow().is_empty());
     }
@@ -1017,27 +1070,21 @@ mod tests {
         w
     }
 
-    fn no_handoff_since(stop: AtStop) -> String {
-        let AtStop::NoHandoff(since) = stop else {
-            panic!("the stop didn't report the missing handoff");
-        };
-        since
+    fn no_handoff_since(since: &str) -> Option<String> {
+        Some(format!("shepherd: no handoff since {since}"))
     }
 
     #[test]
     fn a_stop_30_minutes_after_the_handoff_line_with_no_handoff_notifies_once() {
         let w = without_handoff();
 
-        let since = no_handoff_since(w.arm_at_stop_at("2026-11-19T10:30:00Z", on()));
+        let label = w.arm_at_stop_at("2026-11-19T10:30:00Z", on());
 
-        assert_eq!(since, "2026-11-19T10:00:00Z");
+        assert_eq!(label, no_handoff_since("2026-11-19T10:00:00Z"));
         assert_eq!(*w.notified.borrow(), [NO_HANDOFF]);
         assert!(w.saved()["no_handoff_notice"].is_string(), "{}", w.saved());
         assert!(w.saved().get("self_restart").is_none());
-        assert!(matches!(
-            w.arm_at_stop_at("2026-11-19T11:30:00Z", on()),
-            AtStop::Nothing
-        ));
+        assert_eq!(w.arm_at_stop_at("2026-11-19T11:30:00Z", on()), None);
         assert_eq!(w.notified.borrow().len(), 1);
     }
 
@@ -1045,10 +1092,7 @@ mod tests {
     fn a_stop_under_30_minutes_after_the_handoff_line_says_nothing() {
         let w = without_handoff();
 
-        assert!(matches!(
-            w.arm_at_stop_at("2026-11-19T10:29:59Z", on()),
-            AtStop::Nothing
-        ));
+        assert_eq!(w.arm_at_stop_at("2026-11-19T10:29:59Z", on()), None);
         assert!(w.notified.borrow().is_empty());
         assert!(w.saved().get("no_handoff_notice").is_none());
     }
@@ -1063,33 +1107,30 @@ mod tests {
         })
         .unwrap();
 
-        assert!(matches!(
-            w.arm_at_stop_at("2026-11-19T10:30:00Z", on()),
-            AtStop::Nothing
-        ));
+        assert_eq!(w.arm_at_stop_at("2026-11-19T10:30:00Z", on()), None);
         assert!(w.notified.borrow().is_empty());
     }
 
     #[test]
     fn a_new_handoff_line_gets_its_own_no_handoff_notice() {
         let w = without_handoff();
-        no_handoff_since(w.arm_at_stop_at("2026-11-19T10:30:00Z", on()));
+        w.arm_at_stop_at("2026-11-19T10:30:00Z", on()).unwrap();
         EmbeddedAuthority::at(w.path())
             .shepherd()
             .record(&place(), None, "s-next", at("2026-11-19T11:00:00Z"))
             .unwrap();
         assert!(w.saved().get("no_handoff_notice").is_none());
 
-        let since = no_handoff_since(w.arm_at_stop_at("2026-11-19T11:30:00Z", on()));
+        let label = w.arm_at_stop_at("2026-11-19T11:30:00Z", on());
 
-        assert_eq!(since, "2026-11-19T11:00:00Z");
+        assert_eq!(label, no_handoff_since("2026-11-19T11:00:00Z"));
         assert_eq!(w.notified.borrow().len(), 2);
     }
 
     #[test]
     fn a_handoff_written_after_the_no_handoff_notice_still_arms() {
         let w = without_handoff();
-        no_handoff_since(w.arm_at_stop_at("2026-11-19T10:30:00Z", on()));
+        w.arm_at_stop_at("2026-11-19T10:30:00Z", on()).unwrap();
         let handoff = handoff::path(w.path(), context::SHEPHERD);
         fs::write(&handoff, "## Next steps\n").unwrap();
         fs::File::options()
@@ -1099,10 +1140,9 @@ mod tests {
             .set_modified(at("2026-11-19T10:40:00Z"))
             .unwrap();
 
-        let AtStop::Armed(armed) = w.arm_at_stop_at("2026-11-19T10:41:00Z", on()) else {
-            panic!("the late handoff didn't arm a restart");
-        };
-        w.claims.borrow_mut().push(armed.waiter);
+        let label = w.arm_at_stop_at("2026-11-19T10:41:00Z", on());
+
+        assert_eq!(label.as_deref(), Some(ARMED_LABEL));
         assert_eq!(w.saved()["self_restart"]["state"], "pending");
     }
 
@@ -1114,28 +1154,46 @@ mod tests {
             ..on()
         };
 
-        assert!(matches!(w.arm_at_stop_with(off), AtStop::Off));
+        assert_eq!(
+            w.arm_at_stop_with(off).as_deref(),
+            Some("shepherd: handoff written; /clear and send go to resume")
+        );
         assert!(w.saved().get("self_restart").is_none());
         assert!(w.notified.borrow().is_empty());
     }
 
-    #[test]
-    fn a_stop_without_the_prompt_hook_refuses_and_notifies() {
-        let w = World::new();
-        let no_hook = Switches {
+    const HOOK_MISSING: &str = "loopherd's UserPromptSubmit hook isn't installed, so a prompt \
+        couldn't stop a self-restart (fix: loopherd install-hook)";
+    const ASK_TO_RE_ARM: &str =
+        "or, once that no longer holds, ask the shepherd to run `loopherd restart --self`";
+
+    fn no_hook() -> Switches {
+        Switches {
             prompt_hook: false,
             ..on()
-        };
+        }
+    }
 
-        let AtStop::Refused(why) = w.arm_at_stop_with(no_hook) else {
-            panic!("the stop didn't refuse");
-        };
-        assert!(
-            why.contains("UserPromptSubmit hook isn't installed"),
-            "{why}"
+    #[test]
+    fn a_stop_without_the_prompt_hook_refuses_naming_how_to_re_arm() {
+        let w = World::new();
+
+        let label = w.arm_at_stop_with(no_hook());
+
+        assert_eq!(
+            label,
+            Some(format!(
+                "shepherd: self-restart refused: {HOOK_MISSING}; /clear and send go, {ASK_TO_RE_ARM}"
+            ))
         );
-        assert_eq!(w.notified.borrow().len(), 1);
+        assert_eq!(
+            *w.notified.borrow(),
+            [format!(
+                "self-restart refused: {HOOK_MISSING}; {ASK_TO_RE_ARM}"
+            )]
+        );
         assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
+        assert!(w.claims.borrow().is_empty());
     }
 
     #[test]
@@ -1147,13 +1205,14 @@ mod tests {
                 r.restart.last_self_restart = Some("2026-11-19T09:40:00Z".into())
             })
             .unwrap();
-        assert!(matches!(w.arm_at_stop_with(on()), AtStop::Refused(_)));
+        let label = w.arm_at_stop_with(on()).unwrap();
+        assert!(
+            label.starts_with("shepherd: self-restart refused: "),
+            "{label}"
+        );
         assert_eq!(w.notified.borrow().len(), 1);
 
-        assert!(matches!(
-            w.arm_at_stop_at("2026-11-19T10:11:00Z", on()),
-            AtStop::Nothing
-        ));
+        assert_eq!(w.arm_at_stop_at("2026-11-19T10:11:00Z", on()), None);
         assert_eq!(w.notified.borrow().len(), 1);
         assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
     }
@@ -1161,64 +1220,188 @@ mod tests {
     #[test]
     fn a_stop_without_the_prompt_hook_notifies_once_for_its_record() {
         let w = World::new();
-        let no_hook = Switches {
-            prompt_hook: false,
-            ..on()
-        };
-        assert!(matches!(w.arm_at_stop_with(no_hook), AtStop::Refused(_)));
-        let no_hook = Switches {
-            prompt_hook: false,
-            ..on()
-        };
-        assert!(matches!(w.arm_at_stop_with(no_hook), AtStop::Nothing));
+        assert!(w.arm_at_stop_with(no_hook()).is_some());
+        assert_eq!(w.arm_at_stop_with(no_hook()), None);
         assert_eq!(w.notified.borrow().len(), 1);
     }
 
-    #[test]
-    fn a_waiter_that_fails_to_start_is_recorded_as_given_up() {
-        let w = World::new();
-        let AtStop::Armed(armed) = w.arm_at_stop_with(on()) else {
-            panic!("the stop didn't arm a restart");
-        };
+    /// The record, with its updates failing from the `nth` on.
+    struct FailsFrom<'a> {
+        record: &'a dyn ShepherdRecord,
+        updates: AtomicU32,
+        nth: u32,
+    }
 
-        let spawned = spawn_armed(
-            EmbeddedAuthority::at(w.path()).shepherd(),
-            &place(),
-            at(ARMED),
-            armed,
-            |_| Err(anyhow!("no spawn here")),
-        )
-        .unwrap();
-
-        let Spawned::Failed(why) = spawned else {
-            panic!("a failed start reported as started");
-        };
-        assert!(why.contains("no spawn here"), "{why}");
-        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
-        assert!(matches!(w.arm_at_stop_with(on()), AtStop::Nothing));
+    impl ShepherdRecord for FailsFrom<'_> {
+        fn record(&self, _: &Place, _: Option<Process>, _: &str, _: SystemTime) -> Result<()> {
+            unreachable!()
+        }
+        fn update_with(
+            &self,
+            place: &Place,
+            change: &mut dyn FnMut(&mut Recorded),
+        ) -> Result<bool> {
+            if self.updates.fetch_add(1, Ordering::SeqCst) + 1 >= self.nth {
+                bail!("disk full");
+            }
+            self.record.update_with(place, change)
+        }
+        fn place(&self) -> Option<(Place, Option<Process>)> {
+            unreachable!()
+        }
+        fn session_started(
+            &self,
+            _: &Place,
+            _: &[u8],
+            _: &dyn Fn(&str) -> String,
+        ) -> Result<Option<String>> {
+            unreachable!()
+        }
+        fn new_resume(&self, _: Option<&Path>) -> Result<Option<NewResume>> {
+            unreachable!()
+        }
+        fn undo_resume(&self, _: NewResume) -> Result<()> {
+            unreachable!()
+        }
     }
 
     #[test]
-    fn a_waiter_that_starts_leaves_its_restart_pending() {
+    fn a_refusal_whose_record_isnt_written_tells_nobody_until_a_stop_writes_it() {
         let w = World::new();
-        let AtStop::Armed(armed) = w.arm_at_stop_with(on()) else {
-            panic!("the stop didn't arm a restart");
+        let authority = EmbeddedAuthority::at(w.path());
+        let failing = FailsFrom {
+            record: authority.shepherd(),
+            updates: AtomicU32::new(0),
+            nth: 2,
         };
 
-        let spawned = spawn_armed(
-            EmbeddedAuthority::at(w.path()).shepherd(),
-            &place(),
-            at(ARMED),
-            armed,
-            |waiter| {
-                w.claims.borrow_mut().push(waiter);
-                Ok(())
-            },
-        )
-        .unwrap();
+        let e = w
+            .arm_at_stop_on(&failing, ARMED, no_hook(), |_| unreachable!())
+            .unwrap_err();
 
-        assert!(matches!(spawned, Spawned::Started));
-        assert_eq!(w.saved()["self_restart"]["state"], "pending");
+        assert!(format!("{e:#}").contains("disk full"), "{e:#}");
+        assert!(w.notified.borrow().is_empty());
+        assert_eq!(w.herdr.label(PANE), None);
+        assert!(w.arm_at_stop_with(no_hook()).is_some());
+        assert_eq!(w.notified.borrow().len(), 1);
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
+    }
+
+    #[test]
+    fn a_guard_refusal_whose_record_isnt_written_tells_nobody() {
+        let w = World::new();
+        let authority = EmbeddedAuthority::at(w.path());
+        authority
+            .shepherd()
+            .update(&place(), |r| {
+                r.restart.last_self_restart = Some("2026-11-19T09:40:00Z".into())
+            })
+            .unwrap();
+        // The stop's read and the arming's guard check pass; the refusal's write fails.
+        let failing = FailsFrom {
+            record: authority.shepherd(),
+            updates: AtomicU32::new(0),
+            nth: 3,
+        };
+
+        let e = w
+            .arm_at_stop_on(&failing, ARMED, on(), |_| unreachable!())
+            .unwrap_err();
+
+        assert!(format!("{e:#}").contains("disk full"), "{e:#}");
+        assert!(w.notified.borrow().is_empty());
+        assert_eq!(w.herdr.label(PANE), None);
+    }
+
+    const NO_SPAWN: &str = "its waiter couldn't start: no spawn here";
+
+    #[test]
+    fn a_failed_start_whose_record_isnt_written_still_gives_up_on_the_label() {
+        let w = World::new();
+        w.spawn_fails.set(true);
+        let authority = EmbeddedAuthority::at(w.path());
+        // The stop's read and the arming pass; the give-up's write fails.
+        let failing = FailsFrom {
+            record: authority.shepherd(),
+            updates: AtomicU32::new(0),
+            nth: 3,
+        };
+
+        let e = w
+            .arm_at_stop_on(&failing, ARMED, on(), |waiter| w.start(waiter))
+            .unwrap_err();
+
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("disk full") && e.contains("no spawn here"),
+            "{e}"
+        );
+        assert_eq!(
+            w.herdr.label(PANE),
+            Some(format!("shepherd: self-restart gave up: {NO_SPAWN}"))
+        );
+        assert!(w.notified.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_waiter_that_fails_to_start_at_a_stop_gives_up_on_the_label() {
+        let w = World::new();
+        w.spawn_fails.set(true);
+
+        let label = w.arm_at_stop_with(on());
+
+        assert_eq!(
+            label,
+            Some(format!("shepherd: self-restart gave up: {NO_SPAWN}"))
+        );
+        assert_eq!(
+            *w.notified.borrow(),
+            [format!("self-restart gave up: {NO_SPAWN}")]
+        );
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
+        assert_eq!(w.arm_at_stop_with(on()), None);
+    }
+
+    #[test]
+    fn a_waiter_that_fails_to_start_on_restart_self_errs_and_gives_up_on_the_label() {
+        let w = World::new();
+        w.spawn_fails.set(true);
+
+        let e = w.arm_at(ARMED, on()).unwrap_err();
+
+        assert_eq!(
+            format!("{e:#}"),
+            format!("self-restart gave up: {NO_SPAWN}")
+        );
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
+        assert_eq!(
+            w.herdr.label(PANE),
+            Some(format!("shepherd: self-restart gave up: {NO_SPAWN}"))
+        );
+        assert_eq!(
+            *w.notified.borrow(),
+            [format!("self-restart gave up: {NO_SPAWN}")]
+        );
+    }
+
+    #[test]
+    fn a_waiter_that_gives_up_on_its_first_check_keeps_its_label_over_the_arming_one() {
+        let w = World::new();
+        w.alive.set(false);
+        let authority = EmbeddedAuthority::at(w.path());
+
+        let label = w
+            .arm_at_stop_on(authority.shepherd(), ARMED, on(), |waiter| {
+                w.claims.borrow_mut().push(waiter);
+                w.wait(|_| {});
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            label.as_deref(),
+            Some("shepherd: self-restart gave up: its Claude (pid 30) exited")
+        );
     }
 
     #[test]
@@ -1231,10 +1414,10 @@ mod tests {
             })
             .unwrap();
 
-        let AtStop::Refused(why) = w.arm_at_stop_with(on()) else {
-            panic!("the stop didn't refuse");
-        };
-        assert!(why.contains("09:40:00"), "{why}");
+        let label = w.arm_at_stop_with(on()).unwrap();
+
+        assert!(label.contains("09:40:00"), "{label}");
+        assert!(label.ends_with(ASK_TO_RE_ARM), "{label}");
         assert_eq!(w.notified.borrow().len(), 1);
         assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
     }
@@ -1529,9 +1712,7 @@ mod tests {
         let w = World::new();
         w.arm();
 
-        let Arm::AlreadyArmed(message) = w.arm_at("2026-11-19T10:04:00Z", on()).unwrap() else {
-            panic!("armed a second waiter");
-        };
+        let message = w.arm_at("2026-11-19T10:04:00Z", on()).unwrap();
 
         assert_eq!(
             message,
@@ -1547,6 +1728,7 @@ mod tests {
             "2026-11-19T10:02:00.000000000Z"
         );
         assert!(w.notified.borrow().is_empty());
+        assert_eq!(w.claims.borrow().len(), 1);
     }
 
     #[test]
@@ -1562,19 +1744,14 @@ mod tests {
                 .update(&place(), |r| arm_record(r, at(ARMED)).ok())
                 .unwrap();
         };
-        let mut notify = |_: &str| {};
 
-        let Arm::AlreadyArmed(message) = arm(
-            w.path(),
-            EmbeddedAuthority::at(w.path()).shepherd(),
-            &place(),
-            &on(),
-            &mut clock_at("2026-11-19T10:02:01Z", &mut other_records),
-            &mut notify,
-        )
-        .unwrap() else {
-            panic!("armed a second waiter");
-        };
+        let message = w
+            .arm_on(
+                &place(),
+                &mut clock_at("2026-11-19T10:02:01Z", &mut other_records),
+                on(),
+            )
+            .unwrap();
 
         assert!(
             message.starts_with(&format!("already armed at {ARMED}")),
@@ -1593,9 +1770,9 @@ mod tests {
         w.claims.borrow_mut().clear();
 
         let again = "2026-11-19T10:04:00Z";
-        let Arm::Armed(_) = w.arm_at(again, on()).unwrap() else {
-            panic!("named a pending attempt with no waiter");
-        };
+        let message = w.arm_at(again, on()).unwrap();
+
+        assert!(message.starts_with("Armed:"), "{message}");
 
         assert_eq!(
             w.saved()["self_restart"]["armed"],
@@ -1666,17 +1843,9 @@ mod tests {
             pane: "w1:p2".into(),
             ..place()
         };
-        let mut notify = |_: &str| {};
-        let e = arm(
-            w.path(),
-            EmbeddedAuthority::at(w.path()).shepherd(),
-            &elsewhere,
-            &on(),
-            &mut clock_at(ARMED, |_| {}),
-            &mut notify,
-        )
-        .err()
-        .unwrap();
+        let e = w
+            .arm_on(&elsewhere, &mut clock_at(ARMED, |_| {}), on())
+            .unwrap_err();
         assert!(format!("{e:#}").contains("no handoff of yours"), "{e:#}");
     }
 
@@ -1979,7 +2148,7 @@ mod tests {
         w.with_waiter(|waiter, notify| refused(waiter, "no claim", notify).unwrap());
 
         assert_eq!(w.saved()["self_restart"]["state"], "pending");
-        assert_eq!(w.herdr.label(PANE), None);
+        assert_eq!(w.herdr.label(PANE).as_deref(), Some(ARMED_LABEL));
         assert_eq!(
             *w.notified.borrow(),
             ["a self-restart waiter was refused: no claim; the one already waiting carries on"]
@@ -2029,9 +2198,10 @@ mod tests {
     }
 
     #[test]
-    fn turning_the_switch_off_stops_a_waiting_restart() {
+    fn turning_the_switch_off_stops_a_waiting_restart_and_clears_its_label() {
         let w = World::new();
         w.arm();
+        assert_eq!(w.herdr.label(PANE).as_deref(), Some(ARMED_LABEL));
         w.stop(at(ARMED), 0);
         let off = at(ARMED) + minutes(1);
 
@@ -2050,6 +2220,7 @@ mod tests {
             "[shepherd] self_restart was turned off"
         );
         assert!(w.notified.borrow().is_empty());
+        assert_eq!(w.herdr.label(PANE), None);
     }
 
     #[test]

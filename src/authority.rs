@@ -2266,8 +2266,7 @@ fn c() {}
         // The view panes revive reopens, each pinned to this state dir.
         ("main.rs", "run_revive"),
         // Restart claims, liveness locks kept on this host.
-        ("main.rs", "arm_shepherd"),
-        ("main.rs", "arm_shepherd_at_stop"),
+        ("main.rs", "shepherd_arming"),
         ("main.rs", "run_restart_wait"),
         // Land claims, liveness locks kept on this host.
         ("main.rs", "run_land_wait"),
