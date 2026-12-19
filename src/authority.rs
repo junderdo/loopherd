@@ -2546,15 +2546,23 @@ fn c() {}
         strays
     }
 
-    /// Whether `code` borrows a binding's `state` or `paused` dir as an
-    /// argument, as in `read_dir(&p.state)`.
+    /// Whether `code` borrows a `Paths` binding's `state` or `paused` dir,
+    /// as in `read_dir(&p.state)` or `let s = &paths.state;`. A `Paths` is
+    /// known by its name: `p`, `paths`, or a `paths()` call.
     fn lends_a_state_dir(code: &str) -> bool {
         [".state", ".paused"].iter().any(|field| {
             code.match_indices(field).any(|(at, _)| {
-                let after = code[at + field.len()..].chars().next();
-                let path = code[..at]
+                let after = &code[at + field.len()..];
+                let before = code[..at]
                     .trim_end_matches(|c: char| c.is_alphanumeric() || "_.()".contains(c));
-                matches!(after, Some(')' | ',')) && path.ends_with('&')
+                let binding = &code[before.len()..at];
+                let last = binding.rsplit('.').next().unwrap_or_default();
+                let is_paths =
+                    ["p", "paths", "paths()"].contains(&last) || last.ends_with("_paths()");
+                let ends = [")", ",", "]", " }", ";"]
+                    .iter()
+                    .any(|end| after.starts_with(end));
+                is_paths && ends && (before.ends_with('&') || before.ends_with("&mut "))
             })
         })
     }
@@ -2648,6 +2656,45 @@ fn run_more(p: &Paths) {
                 "main.rs: run_more: let lent = list(&p.paused, &self.paths().state);",
             ]
         );
+    }
+
+    #[test]
+    fn the_state_path_check_catches_a_state_dir_lent_into_a_binding_list_struct_or_take() {
+        let text = "fn run_other(p: &mut Paths, paths: &Paths) {
+    let s = &p.state;
+    let dirs = vec![&p.paused];
+    let probe = ProbeDir { dir: &paths.state };
+    let gone = std::mem::take(&mut p.paused);
+    let owned = take(&mut setup.paths().state, &own_paths().paused);
+}
+";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            [
+                "main.rs: run_other: let s = &p.state;",
+                "main.rs: run_other: let dirs = vec![&p.paused];",
+                "main.rs: run_other: let probe = ProbeDir { dir: &paths.state };",
+                "main.rs: run_other: let gone = std::mem::take(&mut p.paused);",
+                "main.rs: run_other: let owned = take(&mut setup.paths().state, &own_paths().paused);",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_passes_other_bindings_state_and_paused_fields() {
+        let text = "fn run_other(app: &App, log: &Log, req: &Request) -> Result<()> {
+    let normal = matches!(&app.state, Mode::Normal);
+    draw(&self.state);
+    let folded = serde_json::to_string(&log.state)?;
+    let s = &attempt.state;
+    let held = vec![&records.paused];
+    let next = Request { paused: &req.paused };
+    let was = std::mem::take(&mut req.paused);
+}
+";
+
+        assert_eq!(state_path_strays("main.rs", text), Vec::<String>::new());
     }
 
     #[test]
