@@ -150,8 +150,8 @@ static MIGRATIONS: [Migration; 11] = [
     },
     Migration {
         id: "wayfinding",
-        explanation: "Adds [template.wayfinding] and routes the queue's wayfinding:research, :domain\n\
-                      and :prototype tasks to it, resolved with that skill on a docs/ branch.",
+        explanation: "Adds [template.wayfinding] and routes wayfinding:research, :domain and :prototype tasks\n\
+                      to it on a docs/ branch, with the labels and docs section init writes for them.",
         lead_reads_at_start: false,
         state: wayfinding,
     },
@@ -1957,8 +1957,8 @@ merge = false # the human merges
         assert_eq!(
             printed,
             format!(
-                "wayfinding — Adds [template.wayfinding] and routes the queue's wayfinding:research, :domain\n\
-                 and :prototype tasks to it, resolved with that skill on a docs/ branch.\n\
+                "wayfinding — Adds [template.wayfinding] and routes wayfinding:research, :domain and :prototype tasks\n\
+                 to it on a docs/ branch, with the labels and docs section init writes for them.\n\
                  --- {file}\n\
                  +++ {file}\n\
                  @@ -2,9 +2,9 @@\n \

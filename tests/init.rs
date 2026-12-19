@@ -9152,6 +9152,73 @@ fn herd_upgrade_creates_a_github_herds_missing_wayfinding_labels_as_init_does() 
     );
 }
 
+const WAYFINDING_DOCS: [&str; 2] = ["docs/agents/issue-tracker.md", "docs/agents/loopherd.md"];
+
+#[test]
+fn herd_upgrade_adds_the_wayfinding_sections_init_writes_in_the_repos_docs() {
+    for with in [
+        &["--with", "groom"][..],
+        &["--with", "groom", "--with", "grill-batch"],
+    ] {
+        let routed = Fixture::new(&["acme"]);
+        assert_ok(&routed.init(&[with, &["--with", "wayfinding"]].concat()));
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(with));
+
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n")
+        else {
+            return;
+        };
+
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        for doc in WAYFINDING_DOCS {
+            let read = |fixture: &Fixture| fs::read_to_string(fixture.repo().join(doc)).unwrap();
+            assert_eq!(read(&fixture), read(&routed), "{with:?} {doc}\n{shown}");
+            assert!(
+                shown.contains(&format!(
+                    "added the Wayfinding tasks section to {doc} (uncommitted)"
+                )),
+                "{shown}"
+            );
+        }
+    }
+}
+
+#[test]
+fn herd_upgrade_shows_the_wayfinding_section_for_a_doc_whose_end_was_edited_by_hand() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    let loopherd_doc = fixture.repo().join("docs/agents/loopherd.md");
+    let edited = format!(
+        "{}\n## Batch grills\n\nOurs.\n",
+        fs::read_to_string(&loopherd_doc).unwrap()
+    );
+    fs::write(&loopherd_doc, &edited).unwrap();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert_eq!(fs::read_to_string(&loopherd_doc).unwrap(), edited);
+    assert!(
+        shown.contains(
+            "Not changed: docs/agents/loopherd.md, whose Batch grills section isn't the one \
+             init writes at its end. Add this section to it:"
+        ),
+        "{shown}"
+    );
+    assert!(shown.contains("  ## Wayfinding tasks"), "{shown}");
+    assert!(
+        shown.contains(
+            "added the Wayfinding tasks section to docs/agents/issue-tracker.md (uncommitted)"
+        ),
+        "{shown}"
+    );
+}
+
 /// The route line init wrote before it ordered the wayfinding labels.
 const API_ORDER_ROUTE: &str = r#"([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0])"#;
 
