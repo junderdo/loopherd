@@ -1623,7 +1623,7 @@ impl Borrowed {
             let held = self
                 .unheld(
                     repo,
-                    vec![(branch.clone(), head)],
+                    vec![(branch.clone(), head.clone())],
                     &[],
                     None,
                     &mut origin_tips,
@@ -1636,7 +1636,12 @@ impl Borrowed {
                         "can't tell whether {branch}'s changes are all in {base}: {why}"
                     )));
                 }
-                _ => return Ok(Some(format!("{branch} has commits {NOT_HELD}"))),
+                // A squashed commit whose hunk the base edited again conflicts
+                // in merge-tree, but git cherry still finds its patch there.
+                _ if git_seeing(repo, &objects, &["cherry", &base, &head])?
+                    .lines()
+                    .all(|line| line.starts_with('-')) => {}
+                _ => return Ok(Some(format!("{branch}'s changes aren't all in {base}"))),
             }
         }
         let unheld = self.unheld(repo, self.other_refs()?, &[], None, &mut origin_tips)?;
@@ -4057,6 +4062,23 @@ mod tests {
     }
 
     #[test]
+    fn a_squash_merged_clone_whose_hunk_main_edited_since_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        commit_file(&wt, "f", "one\n");
+        push_head(&wt, "feat/x");
+        land_on_origin(root.path(), "feat/x", "--squash");
+        let landing = root.path().join("landing-clone");
+        commit_file(&landing, "f", "one, edited on main\n");
+        push_head(&landing, "main");
+        git_in(&wt, &["push", "--quiet", "origin", "--delete", "feat/x"]);
+
+        assert_eq!(remove_if_merged(&repo, &wt).unwrap(), Removal::Removed);
+        assert!(!wt.exists());
+    }
+
+    #[test]
     fn a_clone_whose_commit_is_on_no_branch_of_origin_is_kept() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -4069,7 +4091,7 @@ mod tests {
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
-            Removal::Kept("feat/x has commits neither the main checkout nor origin holds".into())
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
         );
         assert!(wt.exists());
     }
@@ -4164,7 +4186,7 @@ mod tests {
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
-            Removal::Kept("feat/x has commits neither the main checkout nor origin holds".into())
+            Removal::Kept("feat/x's changes aren't all in origin/main".into())
         );
         assert!(wt.exists());
     }
@@ -4180,7 +4202,7 @@ mod tests {
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
-            Removal::Kept("side has commits neither the main checkout nor origin holds".into())
+            Removal::Kept("side's changes aren't all in origin/main".into())
         );
     }
 
@@ -4228,9 +4250,7 @@ mod tests {
 
         assert_eq!(
             remove_if_merged(&repo, &wt).unwrap(),
-            Removal::Kept(
-                "its detached HEAD has commits neither the main checkout nor origin holds".into()
-            )
+            Removal::Kept("its detached HEAD's changes aren't all in origin/main".into())
         );
     }
 
