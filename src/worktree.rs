@@ -3259,7 +3259,7 @@ fn core_ssh_command_unset(repo: &Path) -> bool {
 /// asking git, which would follow a `commondir` file anyone who can write the
 /// shared `.git` (a sandboxed lead) can plant. A `.git` file must be a plain
 /// one: a member can make its clone's a FIFO, which a read would block on.
-fn git_dir(checkout: &Path) -> Result<PathBuf> {
+pub(crate) fn git_dir(checkout: &Path) -> Result<PathBuf> {
     let dot_git = checkout.join(".git");
     if dot_git.is_dir() {
         return Ok(dot_git);
