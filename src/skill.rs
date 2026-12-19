@@ -951,7 +951,7 @@ pub(crate) mod tests {
             );
         }
         let read = own.find("reports --all --since").unwrap();
-        let write = own.find("Write your handoff to").unwrap();
+        let write = own.find("Write your handoff with").unwrap();
         assert!(read < write, "reading reports comes after writing: {own}");
     }
 

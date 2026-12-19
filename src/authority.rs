@@ -330,6 +330,14 @@ pub trait Paused: Sync {
 /// Where the shepherd's Claude last ran, and the handoff it resumes from.
 /// `Sync`, as a broker's lanes share it.
 pub trait ShepherdRecord: Sync {
+    /// The shepherd the record is of: `shepherd` or `shepherd-<name>`.
+    fn name(&self) -> &str;
+    /// The record of each named shepherd kept beside this one.
+    fn named(&self) -> Vec<Box<dyn ShepherdRecord>>;
+    /// Shepherd `name`'s record, kept beside this one.
+    fn of(&self, name: &str) -> Box<dyn ShepherdRecord>;
+    /// Removes the record, once its pane's session has taken another name.
+    fn forget(&self) -> Result<()>;
     /// Replaces any earlier record with an unused one for `session` at
     /// `place`, whose pane runs `shell`.
     fn record(
@@ -431,6 +439,22 @@ impl EmbeddedAuthority {
     /// The handoffs, for a request that owns what it runs with.
     pub fn shared_handoffs(&self) -> Arc<dyn Handoffs + Send> {
         Arc::new(self.handoffs.clone())
+    }
+
+    /// This authority as shepherd `name` sees it: its own record and handoff.
+    pub fn as_shepherd(&self, name: &str) -> Self {
+        let state = self.shepherd.state();
+        EmbeddedAuthority {
+            shepherd: FileShepherd::named(state, name),
+            ..self.clone()
+        }
+    }
+
+    /// [`Self::as_shepherd`] for each shepherd with a record, in
+    /// [`crate::shepherd_resume::recorded`]'s order.
+    pub fn recorded_shepherds(&self) -> Vec<Self> {
+        let names = crate::shepherd_resume::recorded(self.shepherd.state());
+        names.iter().map(|name| self.as_shepherd(name)).collect()
     }
 
     /// The watches' liveness locks, kept on this host beside the mailboxes.
@@ -967,6 +991,24 @@ struct MemRecord {
 
 #[cfg(test)]
 impl ShepherdRecord for MemShepherd {
+    fn name(&self) -> &str {
+        crate::context::SHEPHERD
+    }
+
+    fn named(&self) -> Vec<Box<dyn ShepherdRecord>> {
+        vec![]
+    }
+
+    /// A fresh record: this double keeps one shepherd's.
+    fn of(&self, _: &str) -> Box<dyn ShepherdRecord> {
+        Box::new(MemShepherd::default())
+    }
+
+    fn forget(&self) -> Result<()> {
+        *self.0.lock().unwrap() = None;
+        Ok(())
+    }
+
     fn record(&self, place: &Place, shell: Option<Process>, _: &str, at: SystemTime) -> Result<()> {
         *self.0.lock().unwrap() = Some(MemRecord {
             place: place.clone(),

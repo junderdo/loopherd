@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Key, Table, TableLike, Value};
 
 use super::{CredentialsRefusal, Fix, HerdFile, Paths, check, one_default};
+use crate::authority::{Backed, Backups};
 use crate::line_ending;
 
 /// The value at dotted `key` in `herd`'s file, as TOML; an error when unset.
@@ -48,7 +49,7 @@ pub fn set(paths: &Paths, herd: &str, key: &str, value: &str) -> Result<()> {
             return Err(e).with_context(|| format!("{value} is not a TOML value; quote a string"));
         }
     };
-    edit(paths, herd, |doc| {
+    edit(paths, herd, None, |doc| {
         let mut table = doc.as_table_mut() as &mut dyn TableLike;
         for k in parents {
             let item = table.entry_format(k).or_insert_with(|| {
@@ -80,7 +81,7 @@ pub fn set(paths: &Paths, herd: &str, key: &str, value: &str) -> Result<()> {
 pub fn unset(paths: &Paths, herd: &str, key: &str) -> Result<bool> {
     let keys = parse_key(key)?;
     let (last, parents) = keys.split_last().context("empty key")?;
-    edit(paths, herd, |doc| {
+    edit(paths, herd, None, |doc| {
         let mut table = Some(doc.as_table_mut() as &mut dyn TableLike);
         for k in parents {
             table = table
@@ -109,10 +110,12 @@ pub fn rewrite(paths: &Paths, herd: &str, was: &str, now: &str) -> Result<()> {
 
 /// Applies `change` to `herd`'s definition under its lock and, when it
 /// returns true, replaces the definition with the result, once that passes
-/// the checks `loopherd herds` makes.
+/// the checks `loopherd herds` makes. Given `backups`, the definition is
+/// backed up only once the result passes, so a refused change leaves none.
 pub(super) fn edit(
     paths: &Paths,
     herd: &str,
+    backups: Option<&mut Backups>,
     change: impl FnOnce(&mut DocumentMut) -> Result<bool>,
 ) -> Result<bool> {
     paths.definitions.update(
@@ -122,7 +125,13 @@ pub(super) fn edit(
             if !change(&mut doc)? {
                 return Ok(None);
             }
-            checked(paths, herd, file, original, &doc.to_string()).map(Some)
+            let text = checked(paths, herd, file, original, &doc.to_string())?;
+            if let Some(backups) = backups {
+                paths
+                    .definitions
+                    .back_up(Backed::Definition(herd), backups)?;
+            }
+            Ok(Some(text))
         }),
     )
 }
