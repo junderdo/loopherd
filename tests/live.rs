@@ -1733,6 +1733,9 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
         .env("HERDR_SOCKET_PATH", &server.socket)
         .env_remove("HERDR_PANE_ID")
         .env_remove("LOOPHERD_BROKER_OF")
+        // Else the Claude running this test, past the shepherd's limit, gets a
+        // handoff line and exit 0 in place of the timeout.
+        .env_remove("CLAUDE_PID")
         .output()
         .unwrap();
     // Under another lead's Claude the watch refuses before it checks the hooks, so only
