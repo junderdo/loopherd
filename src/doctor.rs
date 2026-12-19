@@ -4280,6 +4280,7 @@ mod tests {
             m.paths(),
             &crate::pause::FilePaused::new(&m.paths().paused),
             &m.install.settings,
+            &|_| Ok(None),
         )
         .unwrap();
         let file = m.paths().herds_dir().join("bad.toml");
