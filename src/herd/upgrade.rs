@@ -14,6 +14,7 @@ use super::{Paths, SwitchValues, expand_home, lead_defaults, load};
 use crate::authority::{Backed, Backups};
 use prompt::{Anchored, Place, Placed, PromptEdit};
 
+mod gh_account;
 mod prompt;
 mod squash;
 
@@ -76,7 +77,8 @@ struct Herd<'a> {
 enum State {
     /// Already there, or not for this herd.
     Current,
-    Pending(Change),
+    /// Made together on one yes.
+    Pending(Vec<Change>),
     /// The change can't be placed without guessing, so it's shown, not made.
     Tailored {
         reason: String,
@@ -97,7 +99,7 @@ enum Change {
     },
 }
 
-static MIGRATIONS: [Migration; 9] = [
+static MIGRATIONS: [Migration; 10] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -161,7 +163,111 @@ static MIGRATIONS: [Migration; 9] = [
         lead_reads_at_start: true,
         state: |herd| lead_prompt(herd, &squash::SquashMerge),
     },
+    Migration {
+        id: "gh-account",
+        explanation: "Writes {gh_account} where the prompts name the herd's gh account, so a member pushes\n\
+                      as the account of the host that runs it. Checks and the queue keep the login.",
+        lead_reads_at_start: true,
+        state: gh_account_prompts,
+    },
 ];
+
+/// Only in a herd init wrote, whose prompts each name the one account it
+/// recorded; a hand-written prompt is the human's to change.
+fn gh_account_prompts(herd: &Herd) -> State {
+    let by_init = herd
+        .doc
+        .to_string()
+        .lines()
+        .take_while(|line| line.starts_with('#'))
+        .any(|line| line.contains("Written by `loopherd init`"));
+    if !by_init || crate::init::recorded_account(herd.paths, herd.name).is_none() {
+        return State::Current;
+    }
+    let mut changes = vec![];
+    if placeholders_inline(&mut herd.doc.clone()) {
+        changes.push(Change::Herd(Box::new(|doc| {
+            placeholders_inline(doc);
+        })));
+    }
+    // Prompts naming two logins, or whose quoting can't hold the change.
+    let mut unplaced = vec![];
+    let mut files = BTreeSet::new();
+    for (name, table) in prompt_tables(herd.doc) {
+        let inline = table.get("prompt").and_then(Item::as_value);
+        if let Some(Placed::Unplaced { .. } | Placed::Unquotable) =
+            inline.and_then(|prompt| gh_account::GhAccount.place_in_toml(prompt))
+        {
+            unplaced.push(format!("{name}'s prompt"));
+        }
+        if let Some(file) = table.get("prompt_file").and_then(Item::as_str) {
+            files.insert(expand_home(file, &herd.paths.home));
+        }
+    }
+    for file in files {
+        let Ok(text) = herd.paths.definitions.read_prompt(&file) else {
+            continue;
+        };
+        match gh_account::GhAccount.place(&text) {
+            Placed::Edited(_) => changes.push(Change::Prompt {
+                file,
+                edit: &gh_account::GhAccount,
+            }),
+            Placed::Unplaced { .. } => {
+                let path = herd.paths.definitions.prompt_location(&file);
+                unplaced.push(path.display().to_string());
+            }
+            _ => {}
+        }
+    }
+    match (changes.is_empty(), unplaced.is_empty()) {
+        (false, _) => State::Pending(changes),
+        (true, true) => State::Current,
+        (true, false) => State::Tailored {
+            reason: "it names more than one gh account, or its quoting can't hold the change"
+                .into(),
+            place: unplaced.join(", "),
+            snippet: "{gh_account}, in place of the login each command runs gh as".into(),
+        },
+    }
+}
+
+/// Each `[template.<name>]` and the `[lead]`, the tables that hold a prompt, by name.
+fn prompt_tables(doc: &DocumentMut) -> impl Iterator<Item = (String, &dyn toml_edit::TableLike)> {
+    let templates = (doc
+        .get("template")
+        .and_then(Item::as_table_like)
+        .into_iter())
+    .flat_map(|templates| templates.iter())
+    .filter_map(|(name, t)| Some((format!("[template.{name}]"), t.as_table_like()?)));
+    let lead = doc.get("lead").and_then(Item::as_table_like);
+    templates.chain(lead.map(|lead| ("[lead]".to_string(), lead)))
+}
+
+/// Writes `{gh_account}` into each inline prompt that takes it; whether any did.
+fn placeholders_inline(doc: &mut DocumentMut) -> bool {
+    let place = |table: &mut dyn toml_edit::TableLike| {
+        let edited = (table.get("prompt").and_then(Item::as_value))
+            .and_then(|prompt| gh_account::GhAccount.place_in_toml(prompt));
+        let Some(Placed::Edited(new)) = edited else {
+            return false;
+        };
+        table.insert("prompt", Item::Value(new));
+        true
+    };
+    let mut placed = false;
+    if let Some(templates) = doc.get_mut("template").and_then(Item::as_table_like_mut) {
+        for (_, template) in templates.iter_mut() {
+            if let Some(template) = template.as_table_like_mut() {
+                placed |= place(template);
+            }
+        }
+    }
+    if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
+        placed |= place(lead);
+    }
+    placed
+}
 
 /// A local source cuts each id to fit; elsewhere `<herd>-grill-batch-<number>`
 /// must. Not for a herd whose tracker can't be read, which init couldn't render it for.
@@ -361,7 +467,9 @@ fn lead_prompt(herd: &Herd, edit: &'static dyn PromptEdit) -> State {
             match inline.as_value().and_then(|v| edit.place_in_toml(v)) {
                 None | Some(Placed::Has) => return State::Current,
                 Some(Placed::Edited(_)) => {
-                    return State::Pending(Change::Herd(Box::new(|doc| place_inline(doc, edit))));
+                    return State::Pending(vec![Change::Herd(Box::new(|doc| {
+                        place_inline(doc, edit)
+                    }))]);
                 }
                 Some(Placed::Unplaced { matches }) => (Some(matches), source, prompt),
                 Some(Placed::Unquotable) => (None, source, prompt),
@@ -380,7 +488,7 @@ fn lead_prompt(herd: &Herd, edit: &'static dyn PromptEdit) -> State {
             let source = path.display().to_string();
             match edit.place(&text) {
                 Placed::Has => return State::Current,
-                Placed::Edited(_) => return State::Pending(Change::Prompt { file, edit }),
+                Placed::Edited(_) => return State::Pending(vec![Change::Prompt { file, edit }]),
                 Placed::Unplaced { matches } => (Some(matches), source, text),
                 Placed::Unquotable => (None, source, text),
             }
@@ -442,11 +550,11 @@ fn follow_ups_ready(herd: &Herd) -> State {
     let on = herd.defaults.follow_ups_ready.unwrap_or(false);
     match herd.doc.get("lead").and_then(Item::as_table_like) {
         Some(lead) if !lead.contains_key("follow_ups_ready") => {
-            State::Pending(Change::Herd(Box::new(move |doc| {
+            State::Pending(vec![Change::Herd(Box::new(move |doc| {
                 if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
                     lead.insert("follow_ups_ready", value(on));
                 }
-            })))
+            }))])
         }
         _ => State::Current,
     }
@@ -614,7 +722,7 @@ fn upgrade_herd(
         let header = format!("{} — {}", migration.id, migration.explanation);
         let decline = match state(migration, &doc) {
             State::Current => continue,
-            State::Pending(change) => {
+            State::Pending(changes) => {
                 writeln!(out, "{header}")?;
                 if migration.lead_reads_at_start && how.running_leads.contains(herd) {
                     writeln!(
@@ -622,72 +730,35 @@ fn upgrade_herd(
                         "lead-{herd} is running; it reads this at its next restart or revive."
                     )?;
                 }
-                let (shown, was, now) = match &change {
-                    Change::Herd(change) => {
-                        let mut after = doc.clone();
-                        change(&mut after);
-                        (file.clone(), doc.to_string(), after.to_string())
-                    }
-                    Change::Prompt { file, edit } => match placed_in_file(paths, file, *edit)? {
-                        Some((was, now)) => (paths.definitions.prompt_location(file), was, now),
-                        None => continue,
-                    },
-                };
-                let shown = shown.display().to_string();
-                let diff = similar::TextDiff::from_lines(&was, &now);
-                write!(out, "{}", diff.unified_diff().header(&shown, &shown))?;
-                if ask(input, out, "Apply?", true)? {
-                    match change {
-                        Change::Herd(_) => {
-                            // Worked out again under the lock, so a hand edit
-                            // made while the offer waited is kept.
-                            let mut why = NO_LONGER_TAKES;
-                            let applied = edit(paths, herd, |doc| match state(migration, doc) {
-                                State::Pending(Change::Herd(change)) => {
-                                    paths
-                                        .definitions
-                                        .back_up(Backed::Definition(herd), backups)?;
-                                    change(doc);
-                                    Ok(true)
-                                }
-                                State::Current => {
-                                    // Current also means the migration is no longer for this herd.
-                                    why = "changed and no longer needs it";
-                                    Ok(false)
-                                }
-                                _ => Ok(false),
-                            })?;
-                            if !applied {
-                                not_applied(out, &file, why)?;
-                            }
+                let mut offered = vec![];
+                for change in changes {
+                    let (shown, was, now) = match &change {
+                        Change::Herd(change) => {
+                            let mut after = doc.clone();
+                            change(&mut after);
+                            (file.clone(), doc.to_string(), after.to_string())
                         }
                         Change::Prompt { file, edit } => {
-                            let mut has = false;
-                            let applied = paths.definitions.update_prompt(
-                                &file,
-                                Box::new(|was, _| match edit.place(was) {
-                                    Placed::Edited(now) => {
-                                        paths
-                                            .definitions
-                                            .back_up(Backed::Prompt(&file), backups)?;
-                                        Ok(Some(now))
-                                    }
-                                    placed => {
-                                        has = placed == Placed::Has;
-                                        Ok(None)
-                                    }
-                                }),
-                            )?;
-                            if !applied {
-                                let path = paths.definitions.prompt_location(&file);
-                                let why = if has {
-                                    "already has this change"
-                                } else {
-                                    NO_LONGER_TAKES
-                                };
-                                not_applied(out, &path, why)?;
+                            match placed_in_file(paths, file, *edit)? {
+                                Some((was, now)) => {
+                                    (paths.definitions.prompt_location(file), was, now)
+                                }
+                                None => continue,
                             }
                         }
+                    };
+                    let shown = shown.display().to_string();
+                    let diff = similar::TextDiff::from_lines(&was, &now);
+                    write!(out, "{}", diff.unified_diff().header(&shown, &shown))?;
+                    offered.push(change);
+                }
+                if offered.is_empty() {
+                    continue;
+                }
+                if ask(input, out, "Apply?", true)? {
+                    for change in offered {
+                        let pending = |doc: &DocumentMut| state(migration, doc);
+                        apply(paths, herd, &pending, change, backups, out)?;
                     }
                     false
                 } else {
@@ -883,6 +954,75 @@ fn upgrade_herd(
                 add_declined(doc, migration.id);
                 Ok(true)
             })?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes `change`, worked out again as its file reads now, so a hand edit
+/// made while the offer waited is kept; `pending` is the migration's state
+/// over a herd file.
+fn apply(
+    paths: &Paths,
+    herd: &str,
+    pending: &dyn Fn(&DocumentMut) -> State,
+    change: Change,
+    backups: &mut Backups,
+    out: &mut dyn Write,
+) -> Result<()> {
+    match change {
+        Change::Herd(_) => {
+            let mut why = NO_LONGER_TAKES;
+            let applied = edit(paths, herd, |doc| {
+                let change = match pending(doc) {
+                    State::Pending(changes) => changes.into_iter().find_map(|c| match c {
+                        Change::Herd(change) => Some(change),
+                        Change::Prompt { .. } => None,
+                    }),
+                    State::Current => {
+                        // Current also means the migration is no longer for this herd.
+                        why = "changed and no longer needs it";
+                        None
+                    }
+                    _ => None,
+                };
+                let Some(change) = change else {
+                    return Ok(false);
+                };
+                paths
+                    .definitions
+                    .back_up(Backed::Definition(herd), backups)?;
+                change(doc);
+                Ok(true)
+            })?;
+            if !applied {
+                not_applied(out, &paths.definitions.location(herd)?, why)?;
+            }
+        }
+        Change::Prompt { file, edit } => {
+            let mut has = false;
+            let applied = paths.definitions.update_prompt(
+                &file,
+                Box::new(|was, _| match edit.place(was) {
+                    Placed::Edited(now) => {
+                        paths.definitions.back_up(Backed::Prompt(&file), backups)?;
+                        Ok(Some(now))
+                    }
+                    placed => {
+                        has = placed == Placed::Has;
+                        Ok(None)
+                    }
+                }),
+            )?;
+            if !applied {
+                let path = paths.definitions.prompt_location(&file);
+                let why = if has {
+                    "already has this change"
+                } else {
+                    NO_LONGER_TAKES
+                };
+                not_applied(out, &path, why)?;
+            }
         }
     }
     Ok(())
@@ -2497,5 +2637,86 @@ merge = false # the human merges
                 "{prompt}"
             );
         }
+    }
+
+    const BY_INIT: &str = "# Herd h: one worker per ready GitHub issue in acme/widgets.\n\
+        # Written by `loopherd init`; yours to edit.\n";
+
+    const PUSH_AS_ACME: &str =
+        "Push as acme with `GH_TOKEN=$(gh auth token --user acme) git push`.\n";
+
+    const MERGED_AS_ACME: &str =
+        "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets";
+
+    fn issue_herd(prompt: &str, merged: &str) -> String {
+        format!(
+            "repo = \"/src/repo\"\n\n[queue]\ntemplate = \"issue\"\nsource = \"list\"\nmax = 2\n\n\
+             [template.issue]\nparams = [\"number\"]\nprompt = '''\n{prompt}'''\nmerged = {merged:?}\n"
+        )
+    }
+
+    fn offers_gh_account(herd: &str) -> bool {
+        let (_dir, paths) = herds(herd);
+        let pending = pending(&paths, &|_| Some(false)).unwrap();
+        pending.iter().any(|(_, ids)| ids.contains(&"gh-account"))
+    }
+
+    #[test]
+    fn gh_account_is_offered_only_to_a_herd_init_wrote_that_records_an_account() {
+        let herd = issue_herd(PUSH_AS_ACME, MERGED_AS_ACME);
+        assert!(offers_gh_account(&format!("{BY_INIT}{herd}")));
+
+        assert!(!offers_gh_account(&herd), "hand-written");
+        let unrecorded = issue_herd(PUSH_AS_ACME, "gh pr list --repo acme/widgets");
+        assert!(!offers_gh_account(&format!("{BY_INIT}{unrecorded}")));
+        let placed = issue_herd(
+            "Push with `gh auth token --user {gh_account}`.\n",
+            MERGED_AS_ACME,
+        );
+        assert!(!offers_gh_account(&format!("{BY_INIT}{placed}")));
+    }
+
+    #[test]
+    fn a_prompt_naming_two_logins_is_shown_for_a_hand_edit_not_skipped() {
+        let prompt = "Push with `gh auth token --user acme)` or `gh auth token --user bot)`.\n";
+        let herd = format!("{BY_INIT}{}", issue_herd(prompt, MERGED_AS_ACME));
+        let (_dir, paths) = herds(&herd);
+
+        let shown = answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+        assert!(
+            shown.contains(
+                "Not applied: it names more than one gh account, or its quoting can't hold the \
+                 change. It belongs in [template.issue]'s prompt:\n  \
+                 {gh_account}, in place of the login each command runs gh as\n"
+            ),
+            "{shown}"
+        );
+        let after: toml::Table = text(&paths).parse().unwrap();
+        assert_eq!(after["template"]["issue"]["prompt"].as_str(), Some(prompt));
+    }
+
+    #[test]
+    fn a_yes_to_gh_account_rewrites_the_prompt_and_keeps_the_check() {
+        let (_dir, paths) = herds(&format!(
+            "{BY_INIT}{}",
+            issue_herd(PUSH_AS_ACME, MERGED_AS_ACME)
+        ));
+
+        let shown = answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+        assert!(
+            shown.contains("gh-account — Writes {gh_account}"),
+            "{shown}"
+        );
+        let herd: toml::Table = text(&paths).parse().unwrap();
+        let issue = &herd["template"]["issue"];
+        assert_eq!(
+            issue["prompt"].as_str(),
+            Some(
+                "Push as {gh_account} with `GH_TOKEN=$(gh auth token --user {gh_account}) git push`.\n"
+            )
+        );
+        assert_eq!(issue["merged"].as_str(), Some(MERGED_AS_ACME));
     }
 }

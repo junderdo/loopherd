@@ -384,8 +384,8 @@ You're {name}, working the local issue {path} on branch {branch} in
 the top holds its triage state, and comments go under a `## Comments` heading
 at the bottom.
 
-Run every gh command as acme, prefixed with
-`GH_TOKEN=$(gh auth token --user acme)` as in the commands below.
+Run every gh command as {gh_account}, prefixed with
+`GH_TOKEN=$(gh auth token --user {gh_account})` as in the commands below.
 
 1. Read {path} in full, comments included.
 2. Claim it: set its `Status:` line to `claimed`, append `claimed by {name}`
@@ -397,9 +397,9 @@ Run every gh command as acme, prefixed with
 5. Set the issue's `Status:` line to `resolved`, append a one-line summary of
    the work under `## Comments`, and commit, so the issue closes when your
    branch merges.
-6. Push the branch as acme:
-   `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
-   Open a PR with `GH_TOKEN=$(gh auth token --user acme) gh pr create --repo acme/widgets --base main --head {branch} --assignee acme --title "<title>" --body "<summary>"`.
+6. Push the branch as {gh_account}:
+   `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+   Open a PR with `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account} --title "<title>" --body "<summary>"`.
 7. Finish with `loopherd report --kind done "<PR link and one-line summary>"`.
 
 If main moves under you, merge origin/main into your branch; never
@@ -454,8 +454,8 @@ You're {name}, the lead of herd {herd}, in {worktree}, a detached checkout of
 acme/widgets you never commit in. No human is in this pane.
 
 Read `loopherd --skill --section lead` in full. Tasks are issue files under `.scratch/` on origin's main. A worker's branch sets its issue's `Status:` line to `resolved`, so the issue closes when the branch merges.
-Run every gh command as acme, prefixed with
-`GH_TOKEN=$(gh auth token --user acme)`. You run the shepherd's loop for {herd}'s workers: feed, watch, verify
+Run every gh command as {gh_account}, prefixed with
+`GH_TOKEN=$(gh auth token --user {gh_account})`. You run the shepherd's loop for {herd}'s workers: feed, watch, verify
 each worker's PR with a reviewer subagent, send only blocking findings back
 to the member, and the after-merge steps.
 
@@ -488,7 +488,7 @@ Start now:
 When you need the human, run `loopherd report --kind question "<the exact
 question>"` and end your turn. With merge off, a merge question carries the PR
 link, any PR that must merge first, and the line
-`! GH_TOKEN=$(gh auth token --user acme) gh pr merge <n> --repo acme/widgets --squash --match-head-commit <full sha>`
+`! GH_TOKEN=$(gh auth token --user {gh_account}) gh pr merge <n> --repo acme/widgets --squash --match-head-commit <full sha>`
 for the head your reviewer verified. Single-quote that question ('...', not
 "..."): double quotes run the $(...) and leak the token.
 == AGENTS.md

@@ -918,6 +918,29 @@ fn shared_host_credentials(herd: &str, people: usize) -> Check {
     )
 }
 
+/// D350's warning: on an authority several people share, a template prompt
+/// naming the herd's account pushes as it on every person's host.
+fn literal_account(paths: &Paths, herd: &str, people: usize) -> Option<Check> {
+    let (account, templates) = crate::herd::gh_account::templates_naming_account(paths, herd)?;
+    if templates.is_empty() {
+        return None;
+    }
+    let file = paths.definitions.location(herd).unwrap_or_default();
+    Some(warning(
+        &format!("herd {herd} prompt names {account}"),
+        format!(
+            "{people} people share this authority, and template {}'s prompt runs gh as {account} \
+             on whichever host runs it",
+            templates.join(", ")
+        ),
+        format!(
+            "write {{gh_account}} for {account} in those prompts ({}), or loopherd herd upgrade \
+             {herd} for a herd init wrote",
+            file.display()
+        ),
+    ))
+}
+
 fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
     let herds = match only {
         Some(herd) => vec![herd.to_string()],
@@ -1004,6 +1027,9 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
             && !crate::herd::guards_by_credentials(paths, &herd).unwrap_or(false)
         {
             checks.push(shared_host_credentials(&herd, people));
+        }
+        if let Ok(people @ 2..) = people {
+            checks.extend(literal_account(paths, &herd, people));
         }
         let lead = crate::herd::lead_sandbox(paths, &herd);
         if paths.native_windows {
@@ -7153,6 +7179,53 @@ mod tests {
         let repo = m.herd("h");
         m.herd_file("h", &format!("repo = {:?}\n", repo.to_str().unwrap()));
         assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+
+        add_people(&m, &["bob"]);
+
+        assert_eq!(problems(&m, &herdr()), [SHARED_HOST_CREDENTIALS]);
+    }
+
+    fn herd_pushing_as(m: &Machine, push: &str) {
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[template.issue]\nparams = []\n\
+                 prompt = \"Push with `GH_TOKEN=$(gh auth token --user {push}) git push`.\"\n\
+                 merged = \"GH_TOKEN=$(gh auth token --user acme) gh pr list\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+    }
+
+    #[test]
+    fn a_prompt_naming_the_herds_account_is_warned_of_once_two_people_share_the_authority() {
+        let m = machine(&ALL);
+        herd_pushing_as(&m, "acme");
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+
+        add_people(&m, &["bob"]);
+
+        let file = m.paths().definitions.location("h").unwrap();
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                SHARED_HOST_CREDENTIALS.to_string(),
+                format!(
+                    "warning herd h prompt names acme: 2 people share this authority, and \
+                     template issue's prompt runs gh as acme on whichever host runs it; \
+                     fix: write {{gh_account}} for acme in those prompts ({}), or loopherd herd \
+                     upgrade h for a herd init wrote",
+                    file.display()
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn a_prompt_writing_gh_account_is_not_warned_of_on_a_shared_authority() {
+        let m = machine(&ALL);
+        herd_pushing_as(&m, "{gh_account}");
 
         add_people(&m, &["bob"]);
 

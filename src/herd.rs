@@ -19,6 +19,7 @@ use crate::worker_sandbox::WorkerSandbox;
 
 mod edit;
 mod files;
+pub mod gh_account;
 mod remove;
 mod upgrade;
 
@@ -1048,10 +1049,19 @@ pub struct LeadConfig {
     pub args: Vec<String>,
     pub switches: Switches,
     pub review_rounds: u32,
+    /// `{gh_account}` and the herd's recorded account, when the prompt uses it.
+    pub gh_account: Option<(String, String)>,
 }
 
 /// Placeholders a lead's prompt may use.
-pub const LEAD_KEYS: [&str; 5] = ["name", "herd", "worktree", "switches", "review_rounds"];
+pub const LEAD_KEYS: [&str; 6] = [
+    "name",
+    "herd",
+    "worktree",
+    "switches",
+    "review_rounds",
+    GH_ACCOUNT,
+];
 
 pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
     let file = load(paths, herd).context("herd")?;
@@ -1060,6 +1070,7 @@ pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
     let prompt = read_prompt(&lead.prompt, &lead.prompt_file, paths).context("lead")?;
     check_lead_prompt(&prompt).context("lead")?;
+    let gh_account = gh_account(paths, herd, &prompt).context("lead")?;
     let defaults = lead_defaults(paths)?;
     Ok(LeadConfig {
         repo: expand_home(&file.repo, &paths.home),
@@ -1068,6 +1079,7 @@ pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
         switches: lead.switches().over(&defaults),
         review_rounds: lead.switches().review_rounds_over(&defaults).0,
         args: lead.args.unwrap_or(file.args),
+        gh_account,
     })
 }
 
@@ -3317,6 +3329,62 @@ args = ["--model", "opus"]
             ),
             "{err}"
         );
+    }
+
+    /// Each prompt `add` resolves for every template of the herd in `fixture`,
+    /// one of init's, then its lead's, with the temp dir shown as `<root>`.
+    fn resolved_prompts(fixture: &str) -> Vec<String> {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let config = Config::with(&[]);
+        let fixture = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/init")
+                .join(fixture),
+        )
+        .unwrap()
+        .replace(
+            "\"<root>/widgets\"",
+            &format!("{:?}", repo.display().to_string()),
+        );
+        for section in format!("\n{fixture}").split("\n== ").skip(1) {
+            let (name, body) = section.split_once('\n').unwrap();
+            fs::write(config.path().join("herds").join(name), body).unwrap();
+        }
+        let paths = config.paths();
+        let templates = [
+            ("issue", &["7", "feat", "tdd", "frob"][..]),
+            ("wayfinding", &["8", "docs", "research", "survey"]),
+            ("grill-batch", &["9", "docs", "grilling", "pick"]),
+            ("grill", &["10", "pick"]),
+            ("groom", &[]),
+        ];
+        let mut prompts: Vec<String> = templates
+            .iter()
+            .map(|(template, params)| {
+                let req = request("widgets", template, params);
+                let report = dry_run(&herdr(), &paths, &req, Some("w1")).unwrap();
+                report.split_once("\nprompt\n").unwrap().1.to_string()
+            })
+            .collect();
+        let lead = crate::lead::rendered(&paths, "widgets", "lead-widgets", Path::new("/wt"));
+        prompts.push(lead.unwrap().text);
+        let root = root.path().display().to_string();
+        prompts.iter().map(|p| p.replace(&root, "<root>")).collect()
+    }
+
+    #[test]
+    fn add_fills_an_init_herds_gh_account_so_its_prompts_act_as_before_init_wrote_it() {
+        let before = resolved_prompts("github-before-gh-account.txt");
+
+        let now = resolved_prompts("github-every-template.txt");
+
+        // The claim check now lowercases the filled account itself.
+        let now: Vec<String> = (now.iter())
+            .map(|p| p.replace(r#"("acme" | ascii_downcase)"#, r#""acme""#))
+            .collect();
+        assert_eq!(now, before);
+        assert!(before.iter().all(|p| !p.contains("{gh_account}")));
     }
 
     #[test]
