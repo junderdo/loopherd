@@ -264,6 +264,25 @@ pub fn report(
 
 const DIR: &str = "reports";
 
+/// The time of `name`'s latest report since its latest start, if it is a done
+/// report; an unreadable mailbox says none.
+pub fn done_since_start(mailboxes: &dyn Mailboxes, name: &str) -> Option<String> {
+    let Ok((mut entries, _)) = mailboxes.history(name) else {
+        return None;
+    };
+    // An older release may still append to the flat file, which reads first.
+    entries.sort_by(|a, b| a.at.cmp(&b.at));
+    entries
+        .iter()
+        .rev()
+        .find_map(|e| match (&e.body, e.report()) {
+            (Body::Start { .. }, _) => Some(None),
+            (_, Some((kind, _))) => Some((kind == Kind::Done).then(|| e.at.clone())),
+            _ => None,
+        })
+        .flatten()
+}
+
 /// The members' mailboxes and the cursors that read them.
 pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     /// Whether `name` has a mailbox in either layout.
