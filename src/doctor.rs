@@ -2852,9 +2852,10 @@ pub fn members_host_check(
             ));
         }
     };
+    // Only a record stamped with this machine's label is queued for the authority.
     let here = ledger.host();
     let live = (entries.values())
-        .filter(|r| !r.retired && r.hosted_elsewhere(here).is_none())
+        .filter(|r| !r.retired && here.is_some() && r.host.as_deref() == here)
         .count();
     if live == 0 {
         return None;
@@ -4404,6 +4405,30 @@ mod tests {
         assert_eq!(details, refused);
         assert!(checks.iter().all(|c| c.status == Status::Warning));
         assert!(checks[0].fix.as_deref().unwrap().contains("loopherd host"));
+    }
+
+    #[test]
+    fn a_joined_machine_counts_only_the_members_stamped_with_its_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        ledger
+            .record(member("pr-1", "alpha", "w1:p1", None))
+            .unwrap();
+
+        assert!(members_host_check(&ledger, Ok(false)).is_none());
+
+        let own = AgentRecord {
+            host: Some("laptop".into()),
+            ..member("pr-7", "alpha", "w1:p2", None)
+        };
+        ledger.record(own).unwrap();
+        let stopped = members_host_check(&ledger, Ok(false)).unwrap();
+        assert!(
+            stopped.detail.starts_with("1 members run here"),
+            "{}",
+            stopped.detail
+        );
     }
 
     #[test]
