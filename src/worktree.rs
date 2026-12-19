@@ -4111,7 +4111,15 @@ mod tests {
 
     /// Merges `rev` into `dir`'s branch as a merge commit that also writes `file`.
     fn merge_writing(dir: &Path, rev: &str, file: &str) {
-        git_in(dir, &["merge", "--quiet", "--no-ff", "--no-commit", rev]);
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git_in(
+            dir,
+            &[
+                &id[..],
+                &["merge", "--quiet", "--no-ff", "--no-commit", rev],
+            ]
+            .concat(),
+        );
         commit_file(dir, file, "only in the merge\n");
     }
 
