@@ -1670,7 +1670,7 @@ fn checked(herd: &str, paths: &Paths) -> std::result::Result<HerdFile, String> {
         .read(herd)
         // The store's read names the file; this message names it already.
         .map_err(|e| anyhow::anyhow!("{}", e.root_cause()))
-        .and_then(|text| check(herd, &text, paths, Fix::Commands))
+        .and_then(|text| check(herd, &text, paths))
         .and_then(|parsed| one_default(paths, herd, &parsed).map(|()| parsed))
         .map_err(|e| {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
@@ -1678,19 +1678,72 @@ fn checked(herd: &str, paths: &Paths) -> std::result::Result<HerdFile, String> {
         })
 }
 
-/// How a refusal from `check` tells its reader to fix the herd.
-#[derive(Clone, Copy)]
+/// How a `CredentialsRefusal` tells its reader to fix the herd.
+#[derive(Debug, Clone, Copy)]
 enum Fix {
     /// Commands that edit the file as it stands.
     Commands,
-    /// What the edit must leave, for a `herd set` or `herd unset` of a valid
-    /// file, which a refusal leaves unchanged.
+    /// What the edit must leave, for a `herd set` or `herd unset`, which a
+    /// refusal leaves unchanged.
     Edit,
 }
 
+/// The rule a credentials lead's herd breaks.
+#[derive(Debug, Clone, Copy)]
+enum CredentialsRule {
+    /// The `lead` or `worker` table opens every Unix socket.
+    Sockets(&'static str),
+    /// The workers may run unsandboxed.
+    Workers(WorkerSandbox),
+}
+
+impl CredentialsRule {
+    fn same_as(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Sockets(table), Self::Sockets(other)) => table == other,
+            (Self::Workers(_), Self::Workers(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// `check`'s refusal of a credentials lead, typed so an edit can tell
+/// whether the file broke the same rule before it.
+#[derive(Debug)]
+struct CredentialsRefusal {
+    herd: String,
+    rule: CredentialsRule,
+    fix: Fix,
+}
+
+impl std::fmt::Display for CredentialsRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let herd = &self.herd;
+        match self.rule {
+            CredentialsRule::Sockets("lead") => write!(
+                f,
+                "lead: can't start with merge_guard = \"credentials\": {}",
+                sockets_refusal(herd, "lead", self.fix)
+            ),
+            CredentialsRule::Sockets(table) => write!(
+                f,
+                "{table}: can't start sandboxed with merge_guard = \"credentials\": {}",
+                sockets_refusal(herd, table, self.fix)
+            ),
+            CredentialsRule::Workers(sandbox) => write!(
+                f,
+                "lead: can't start with merge_guard = \"credentials\": {}",
+                workers_refusal(herd, sandbox, self.fix)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CredentialsRefusal {}
+
 /// `text` parsed as a herd file and checked as far as `add` and `lead` would
 /// before knowing any params.
-fn check(herd: &str, text: &str, paths: &Paths, fix: Fix) -> Result<HerdFile> {
+fn check(herd: &str, text: &str, paths: &Paths) -> Result<HerdFile> {
     let parsed = parse(text)?;
     if let Some(key) = &parsed.shepherd {
         crate::context::check_shepherd_key(key)?;
@@ -1703,11 +1756,13 @@ fn check(herd: &str, text: &str, paths: &Paths, fix: Fix) -> Result<HerdFile> {
         prompt.and_then(|p| check_lead_prompt(&p)).context("lead")?;
         check_mcp_servers(&lead.mcp_servers).context("lead")?;
         let credentials = lead.guards_by_credentials(paths);
+        let refuse = |rule| CredentialsRefusal {
+            herd: herd.to_string(),
+            rule,
+            fix: Fix::Commands,
+        };
         if credentials && lead.unix_sockets == Some(UnixSockets::All) {
-            bail!(
-                "lead: can't start with merge_guard = \"credentials\": {}",
-                sockets_refusal(herd, "lead", fix)
-            );
+            return Err(refuse(CredentialsRule::Sockets("lead")).into());
         }
         let worker = parsed.worker.as_ref();
         if credentials
@@ -1715,17 +1770,11 @@ fn check(herd: &str, text: &str, paths: &Paths, fix: Fix) -> Result<HerdFile> {
                 w.sandbox != WorkerSandbox::Off && w.unix_sockets == Some(UnixSockets::All)
             })
         {
-            bail!(
-                "worker: can't start sandboxed with merge_guard = \"credentials\": {}",
-                sockets_refusal(herd, "worker", fix)
-            );
+            return Err(refuse(CredentialsRule::Sockets("worker")).into());
         }
         let workers = worker.map(|w| w.sandbox).unwrap_or_default();
         if credentials && workers != WorkerSandbox::Require {
-            bail!(
-                "lead: can't start with merge_guard = \"credentials\": {}",
-                workers_refusal(herd, workers, fix)
-            );
+            return Err(refuse(CredentialsRule::Workers(workers)).into());
         }
     }
     if let Some(worker) = &parsed.worker {

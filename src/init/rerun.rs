@@ -210,6 +210,7 @@ fn settled(
         grill: recorded.grill,
         wayfinding: recorded.wayfinding,
         grill_batch: recorded.grill_batch,
+        dropped: vec![],
         default: recorded.default,
         literal_account: recorded.literal_account,
         tracker,
