@@ -433,6 +433,15 @@ pub fn watch(
                 }
             }
         }
+        // Their lead's watch owns their events, but their flight can hold off `all drained`.
+        for member in led_members.iter().filter(|m| !m.gone) {
+            if agents_read {
+                seen_live.insert(member.name.clone());
+            }
+            if member.status != AgentStatus::Unknown {
+                last.insert(member.name.clone(), member.status);
+            }
+        }
         // An empty filter means every mailbox.
         if !names.is_empty() {
             // Stops first: a stop is appended after its report, so any stop
@@ -10230,6 +10239,32 @@ mod tests {
         assert_eq!(world.shepherd(), None);
         world.herdr.set_status("groom-cards", AgentStatus::Idle);
         assert_eq!(world.shepherd().unwrap(), ["all drained"]);
+    }
+
+    #[test]
+    fn a_led_herds_slot_less_member_seen_working_gets_one_more_poll_for_its_stop_to_land() {
+        let world = Checked::paused_with_slotless("groom-cards", false, AgentStatus::Working);
+        let (woke, polls) = world.shepherd_until(None, |poll| {
+            if poll == 1 {
+                world.herdr.set_status("groom-cards", AgentStatus::Idle);
+            }
+        });
+        assert_eq!(woke.unwrap(), ["all drained"]);
+        assert_eq!(
+            polls, 2,
+            "drained on the first idle poll, with no grace poll"
+        );
+    }
+
+    #[test]
+    fn a_led_herds_slot_less_member_gone_after_the_watch_saw_it_live_holds_off_all_drained() {
+        let world = Checked::paused_with_slotless("groom-cards", false, AgentStatus::Working);
+        let (woke, _) = world.shepherd_until(Some(Duration::from_secs(10)), |poll| {
+            if poll == 1 {
+                world.herdr.remove_agent("groom-cards");
+            }
+        });
+        assert_eq!(woke, None);
     }
 
     #[test]
