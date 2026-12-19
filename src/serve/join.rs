@@ -187,7 +187,8 @@ pub fn host_label(config_dir: Option<&Path>) -> Option<String> {
     configured.or_else(|| default_device_name().ok())
 }
 
-fn paired_device(config_dir: &Path) -> Option<String> {
+/// The device name in `config_dir`'s `authority/client.json`, if this machine holds a pairing.
+pub fn paired_device(config_dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(config_dir.join("authority").join("client.json")).ok()?;
     let client: serde_json::Value = serde_json::from_str(&text).ok()?;
     client["device"].as_str().map(str::to_string)

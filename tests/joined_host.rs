@@ -317,3 +317,38 @@ fn a_hook_without_a_pairing_stays_silent_and_a_report_says_why_it_fails() {
         "{err}"
     );
 }
+
+#[test]
+fn loopherd_host_refuses_on_a_machine_joined_to_no_authority() {
+    let laptop = Laptop::new(json!({}));
+    fs::write(laptop.config().join("config.toml"), "host = \"laptop\"\n").unwrap();
+
+    let out = laptop.run(&["host"], "");
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("`loopherd authority join <url>` joins one"),
+        "{err}"
+    );
+    assert!(
+        err.contains("`loopherd authority join <url> --host`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn loopherd_host_refuses_a_host_label_other_than_the_paired_device() {
+    let laptop = Laptop::new(json!({}));
+    let config = format!("authority = {URL:?}\nhost = \"tablet\"\n");
+    fs::write(laptop.config().join("config.toml"), config).unwrap();
+
+    let out = laptop.run(&["host"], "");
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("config.toml's host is tablet, but this machine is paired as laptop"),
+        "{err}"
+    );
+}

@@ -1,7 +1,7 @@
 //! A joined machine's outbox: its own members' writes, queued as host verbs
 //! for `loopherd host` to send to the authority in order (D328).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::authority::Authority;
+use crate::herd_log::HerdLog;
 use crate::herd_state;
 use crate::herdr::Agent;
 use crate::joined::write_replacing;
@@ -52,7 +53,7 @@ impl Outbox {
             .filter_map(|r| r.herd.clone())
             .collect();
         // A herd whose members here all left the ledger still owes their removal.
-        herds.extend(self.queued_herds()?);
+        herds.extend(self.herds_with(".queued")?);
         let mut ids = WriteIds::load(&self.dir.join("ids.json"), label)?;
         for herd in &herds {
             let shadow = self.dir.join(format!("{herd}.queued"));
@@ -83,13 +84,52 @@ impl Outbox {
         Ok(())
     }
 
-    fn queued_herds(&self) -> Result<Vec<String>> {
+    /// Sends each herd's queued writes after its first `sent[herd]`, one at a
+    /// time and in order; a duplicate counts as sent. A write that fails
+    /// stops its herd until the next call; returns why, one line per herd.
+    pub fn send(&self, log: &dyn HerdLog, sent: &mut BTreeMap<String, usize>) -> Vec<String> {
+        let herds = match self.herds_with(".jsonl") {
+            Err(_) if !self.dir.exists() => vec![],
+            Err(e) => return vec![format!("{e:#}")],
+            Ok(herds) => herds,
+        };
+        let mut failed = vec![];
+        for herd in herds {
+            let done = sent.entry(herd.clone()).or_default();
+            if let Err(e) = self.send_herd(log, &herd, done) {
+                failed.push(format!("send {herd}'s queued writes: {e:#}"));
+            }
+        }
+        failed
+    }
+
+    fn send_herd(&self, log: &dyn HerdLog, herd: &str, done: &mut usize) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Queued {
+            write_id: String,
+            body: Value,
+        }
+        let path = self.dir.join(format!("{herd}.jsonl"));
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        // A line still being written has no newline yet.
+        let lines = text.split_inclusive('\n').filter(|l| l.ends_with('\n'));
+        for line in lines.skip(*done) {
+            let queued: Queued = serde_json::from_str(line)
+                .with_context(|| format!("parse line {} of {}", *done + 1, path.display()))?;
+            log.append(herd, &queued.write_id, queued.body)
+                .with_context(|| format!("write {}", queued.write_id))?;
+            *done += 1;
+        }
+        Ok(())
+    }
+
+    fn herds_with(&self, suffix: &str) -> Result<Vec<String>> {
         let listed =
             fs::read_dir(&self.dir).with_context(|| format!("read {}", self.dir.display()))?;
         let mut herds = vec![];
         for entry in listed {
             let name = entry?.file_name().to_string_lossy().to_string();
-            if let Some(herd) = name.strip_suffix(".queued") {
+            if let Some(herd) = name.strip_suffix(suffix) {
                 herds.push(herd.to_string());
             }
         }

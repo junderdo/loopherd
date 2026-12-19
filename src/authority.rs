@@ -2405,6 +2405,9 @@ fn c() {}
         ("main.rs", "run_authority_serve"),
         // The host loop's place in each remote herd log, kept under this host's state dir.
         ("main.rs", "run_host"),
+        // A joined machine's fold, outbox and host lock, kept under this host's state dir.
+        ("main.rs", "run_members_host"),
+        ("main.rs", "run_doctor"),
         // The LFS lock ledger, shared by every herd on this host (D299).
         ("feed.rs", "take_locks"),
         ("feed.rs", "release_unstarted"),

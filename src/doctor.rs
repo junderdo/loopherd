@@ -2792,6 +2792,47 @@ pub fn json(checks: &[Check]) -> String {
     .to_string()
 }
 
+/// On a joined machine: fails while members of its own are live here and
+/// `loopherd host`, per `running`, isn't sending their writes to the
+/// authority; `None` when no member runs here.
+pub fn members_host_check(
+    ledger: &dyn crate::ledger::Ledger,
+    running: Result<bool>,
+) -> Option<Check> {
+    let entries = match ledger.entries() {
+        Ok(entries) => entries,
+        Err(e) => {
+            return Some(failure(
+                "host",
+                format!("ledger: {e:#}"),
+                "loopherd host".into(),
+            ));
+        }
+    };
+    let here = ledger.host();
+    let live = (entries.values())
+        .filter(|r| !r.retired && r.hosted_elsewhere(here).is_none())
+        .count();
+    if live == 0 {
+        return None;
+    }
+    Some(match running {
+        Ok(true) => ok(
+            "host",
+            format!("loopherd host sends the writes of {live} members here"),
+        ),
+        Ok(false) => failure(
+            "host",
+            format!(
+                "{live} members run here, but no loopherd host sends their writes, \
+                 so the authority doesn't see their reports"
+            ),
+            "loopherd host".into(),
+        ),
+        Err(e) => failure("host", format!("{e:#}"), "loopherd host".into()),
+    })
+}
+
 /// 0 when clean or only warnings, 1 on any failure.
 pub fn exit_code(checks: &[Check]) -> i32 {
     match count(checks, Status::Failure) {
@@ -4172,6 +4213,40 @@ mod tests {
             "created": "2026-11-01T00:00:00Z", "herd": herd, "socket": socket,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_joined_machine_with_a_live_member_of_its_own_fails_until_loopherd_host_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        let own = AgentRecord {
+            host: Some("laptop".into()),
+            ..member("pr-7", "alpha", "w1:p1", None)
+        };
+        ledger.record(own).unwrap();
+
+        let stopped = members_host_check(&ledger, Ok(false)).unwrap();
+        let running = members_host_check(&ledger, Ok(true)).unwrap();
+
+        assert_eq!(stopped.status, Status::Failure, "{}", stopped.detail);
+        assert_eq!(stopped.fix.as_deref(), Some("loopherd host"));
+        assert_eq!(running.status, Status::Ok, "{}", running.detail);
+    }
+
+    #[test]
+    fn a_joined_machine_whose_members_are_retired_needs_no_loopherd_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        let retired = AgentRecord {
+            host: Some("laptop".into()),
+            retired: true,
+            ..member("pr-7", "alpha", "w1:p1", None)
+        };
+        ledger.record(retired).unwrap();
+
+        assert!(members_host_check(&ledger, Ok(false)).is_none());
     }
 
     #[test]

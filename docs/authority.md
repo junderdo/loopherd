@@ -311,7 +311,22 @@ from what this machine last read from the host, with no network needed.
 `add` refuses a name another host's member holds, and counts that host's
 members against the queue's `max`. Each such command queues the writes it
 made for the host in `$STATE/authority/outbox/<herd>.jsonl`; a `spawn`
-outside any herd queues nothing.
+outside any herd queues nothing. Hooks, `report` and `handoff` see only this
+machine's members, so a pane id the host's member also has never matches it.
+
+`loopherd host` sends the outbox, keeping running until stopped:
+
+```sh
+loopherd host
+```
+
+Each second, and at once when herdr shows a change, it reads the host's
+herds into this machine's copy, queues its members' pane states from this
+machine's herdr, and sends each herd's queued writes in order, one at a
+time. A write that fails holds up the rest of its herd until the next pass.
+It refuses on a machine that isn't joined, and when `config.toml`'s `host`
+isn't the device it paired as. `doctor` fails on a joined machine with live
+members of its own while no `loopherd host` runs.
 
 Commands that stop or change members or herd files run only on the host,
 and refuse here, naming the host:

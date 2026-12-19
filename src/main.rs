@@ -631,7 +631,10 @@ enum Command {
     },
     /// Publish this machine's herds to the remote authority `[authority] url`
     /// names in config.toml, and run the requests other devices write there,
-    /// once each. Runs until stopped; `authority join <url> --host` sets it up.
+    /// once each; `authority join <url> --host` sets it up. On a machine
+    /// joined with `authority join <url>`, send its own members' writes and
+    /// pane states to the authority instead, and keep its herds' fold here.
+    /// Runs until stopped.
     Host,
     /// Serve herd logs over TLS to paired devices (docs/protocol.md).
     Authority {
@@ -3796,6 +3799,13 @@ fn run_doctor(
     };
     if let Some(joined) = joined_url() {
         checks.push(authority_check(&joined.url));
+        if let Ok(setup) = &setup {
+            let running = host_loop::members_host_running(&setup.paths.state);
+            checks.extend(doctor::members_host_check(
+                setup.authority.ledger(),
+                running,
+            ));
+        }
     }
     match json {
         true => println!("{}", doctor::json(&checks)),
@@ -4203,9 +4213,13 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
 fn run_host() -> Result<i32> {
     let paths = Paths::from_env()?;
     let config = paths.config_dir().join("config.toml");
+    if let Some(url) = config::joined_authority(&config)? {
+        return run_members_host(&paths, &url);
+    }
     let Some(url) = config::hosted_authority(&config)? else {
         bail!(
-            "this machine hosts its herds on no remote authority: \
+            "this machine is joined to no authority and hosts its herds on none: \
+             `loopherd authority join <url>` joins one, and \
              `loopherd authority join <url> --host` sets [authority] url in {}",
             config.display()
         );
@@ -4238,6 +4252,47 @@ fn run_host() -> Result<i32> {
         HOST_POLL,
         stop,
     )?;
+    eprintln!("stopped hosting on {url}");
+    Ok(0)
+}
+
+/// Sends this joined machine's own members' writes to the authority it
+/// joined, keeping the herds' fold here, until stopped.
+fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
+    let config = paths.config_dir();
+    if let Some(paired) = serve::paired_url(config).filter(|paired| paired != url) {
+        bail!(
+            "config.toml joins {url}, but this machine is paired with {paired}; \
+             run `loopherd authority join {url}`"
+        );
+    }
+    let label = serve::host_label(Some(config)).unwrap_or_default();
+    if let Some(device) = serve::paired_device(config).filter(|device| *device != label) {
+        bail!(
+            "config.toml's host is {label}, but this machine is paired as {device}; \
+             set host = \"{device}\" in {}",
+            config.join("config.toml").display()
+        );
+    }
+    let pairing = serve::joined(config)?;
+    let home = dirs::home(dirs::env).context(dirs::Unset::Home)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    stop_signal::catch(stop.clone())?;
+    let host = host_loop::MembersHost {
+        log: Arc::new(pairing.log.clone()),
+        key: pairing.key,
+        url,
+        dirs: joined::Dirs {
+            state: &paths.state,
+            config,
+            home: &home,
+        },
+        herdr: &CliHerdr,
+        watch: tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket())),
+        poll: HOST_POLL,
+    };
+    eprintln!("hosting this machine's members of {url}'s herds as {label}");
+    host.run(&stop)?;
     eprintln!("stopped hosting on {url}");
     Ok(0)
 }
