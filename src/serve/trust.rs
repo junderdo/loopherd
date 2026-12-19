@@ -566,8 +566,9 @@ impl Store {
     }
 }
 
-/// The request verbs D277 gives a joined client, all of them operators' rights (D278 item 2).
-const OPERATOR_VERBS: [&str; 5] = ["tell", "feed", "pause", "resume", "mark_read"];
+/// The request verbs D277 gives a joined client, all of them operators' rights (D278 item 2),
+/// and `reserve`, as feeding is (D369 item 8).
+const OPERATOR_VERBS: [&str; 6] = ["tell", "feed", "pause", "resume", "mark_read", "reserve"];
 
 impl Role {
     /// Whether a person with this role may send a request with `verb`; any verb an operator

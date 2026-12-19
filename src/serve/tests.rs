@@ -1125,7 +1125,7 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
         "handoff_set_aside",
         "pane_state",
     ];
-    for verb in ["tell", "feed", "pause", "resume", "mark_read"]
+    for verb in ["tell", "feed", "pause", "resume", "mark_read", "reserve"]
         .into_iter()
         .chain(host_verbs)
     {
@@ -1143,7 +1143,7 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
             "{verb}: {refused:?}"
         );
     }
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 13);
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 14);
     assert!(
         owner
             .append("alpha", "own-stub", request("stub_shape"))
@@ -2607,6 +2607,7 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
             elsewhere: Some(&elsewhere),
+            reserve: None,
         };
         let mut printed = Printed::default();
         let code = crate::broker::run(&mut ctx, None, op, &mut printed).unwrap();
@@ -3070,4 +3071,168 @@ fn a_host_the_log_says_is_connected_but_isnt_since_serve_started_is_published_di
 
     assert_eq!(hosts["laptop"]["connected"], false, "{hosts}");
     assert_ne!(hosts["laptop"]["since"], "2026-12-01T00:00:00Z");
+}
+
+/// Runs a feed of herd `alpha` on the machine whose stores are `authority`,
+/// reserving through `reserve`, with what it printed.
+fn feed_on(
+    authority: &crate::authority::EmbeddedAuthority,
+    herdr: &crate::herdr::fake::FakeHerdr,
+    reserve: &dyn crate::feed::Reserve,
+) -> (i32, Vec<String>) {
+    use crate::authority::Authority;
+
+    let paths = crate::herd::Paths::of(authority).unwrap();
+    let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    let process = crate::ledger::Process {
+        pid,
+        start: crate::process::Procs::start(&crate::process::ProcFs, pid).unwrap(),
+    };
+    let (mut stores, a) = (authority.clone(), authority.clone());
+    let mut ctx = crate::broker::Ctx {
+        herdr,
+        ledger: stores.ledger_mut(),
+        shepherd: a.shepherd(),
+        mailboxes: a.mailboxes(),
+        handoffs: a.handoffs(),
+        paused: a.paused(),
+        locks: a.locks(),
+        gates: a.gates(),
+        paths: &paths,
+        procs: &crate::process::ProcFs,
+        claude_dir: None,
+        caller: crate::broker::Caller {
+            pane: None,
+            socket: None,
+            lineage: vec![],
+            workspace: None,
+            process,
+            lead: None,
+            requested: None,
+            requester: None,
+        },
+        live: |session| session.to_string(),
+        spawn_waiter: |_, _| Ok(()),
+        prs: &prs,
+        lfs: &crate::lfs_lock::GitLfs,
+        elsewhere: None,
+        reserve: Some(reserve),
+    };
+    let feed = crate::broker::Op::Feed {
+        herd: "alpha".into(),
+        dry_run: false,
+        ready_timeout_secs: 5,
+    };
+    let mut printed = Printed::default();
+    let code = crate::broker::run(&mut ctx, None, &feed, &mut printed).unwrap();
+    (code, printed.0)
+}
+
+#[test]
+fn two_feeds_from_two_devices_for_the_same_card_start_one_member() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::addressed::Addressed;
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::herdr::fake::FakeHerdr;
+    use crate::host_loop::HostLoop;
+    use crate::host_loop::requests::{Desk, People, Writer};
+
+    let repo = TempDir::new().unwrap();
+    let definition = format!(
+        "repo = {:?}\nworkspace = \"app\"\n\
+         [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n\
+         [queue]\ntemplate = \"pr\"\nsource = \"echo 7\"\nmax = 2\n",
+        repo.path()
+    );
+    let desk_dir = TempDir::new().unwrap();
+    std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let desk = EmbeddedAuthority::at(desk_dir.path());
+    desk.herds().create("alpha", &definition, &[]).unwrap();
+    let laptop_dir = TempDir::new().unwrap();
+    let laptop = EmbeddedAuthority::at(laptop_dir.path());
+    laptop.herds().create("alpha", &definition, &[]).unwrap();
+    let (desk_herdr, laptop_herdr) = (
+        FakeHerdr::new(&[("w1", "app")]),
+        FakeHerdr::new(&[("w1", "app")]),
+    );
+    let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    write_devices(desk_dir.path(), &[("laptop", "tok-laptop")]);
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: desk_dir.path().join("authority"),
+        log: served.clone(),
+        head_timeout: super::HEAD_TIMEOUT,
+    })
+    .unwrap();
+    let desk_paths = crate::herd::Paths::under(desk_dir.path());
+    let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    let runner = HostLoop {
+        log: &*served,
+        label: Writer::Authority,
+        desk: Desk {
+            authority: desk.clone(),
+            paths: &desk_paths,
+            herdr: &desk_herdr,
+            procs: &crate::process::ProcFs,
+            process: crate::ledger::Process {
+                pid,
+                start: crate::process::Procs::start(&crate::process::ProcFs, pid).unwrap(),
+            },
+            claude_dir: None,
+            live: |session| session.to_string(),
+            spawn_waiter: |_, _| Ok(()),
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people: People::Local,
+        },
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        places: None,
+        request_poll: Duration::from_millis(10),
+    };
+    let through_loopback = Addressed::serving(desk_dir.path().to_path_buf(), "desk".into());
+    let (address, key) = (running.addrs()[0], running.fingerprint());
+    let pairing = Box::new(move || {
+        Ok(super::Joined {
+            url: format!("https://{address}"),
+            device: "laptop".into(),
+            key,
+            log: RemoteLog::new(address.into(), Certificate::Pinned(key), "tok-laptop")?,
+        })
+    });
+    let through_pairing = Addressed::new("laptop".into(), pairing, "check the authority", false);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (on_laptop, on_desk) = std::thread::scope(|scope| {
+        let stopping = stop.clone();
+        scope.spawn(move || runner.run(stopping));
+        let _stop = StopOnDrop(&stop);
+        let on_laptop = feed_on(&laptop, &laptop_herdr, &through_pairing);
+        let on_desk = feed_on(&desk, &desk_herdr, &through_loopback);
+        (on_laptop, on_desk)
+    });
+
+    assert_eq!(on_laptop.0, 0, "{on_laptop:?}");
+    assert_eq!(on_laptop.1[0], "added pr-7", "{on_laptop:?}");
+    assert_eq!(on_desk.0, 0, "{on_desk:?}");
+    assert_eq!(
+        on_desk.1[0], "skipped pr-7: reserved by laptop",
+        "{on_desk:?}"
+    );
+    let started: Vec<_> = [&laptop_herdr, &desk_herdr]
+        .into_iter()
+        .flat_map(|herdr| crate::herdr::Herdr::agents(herdr).unwrap())
+        .filter(|agent| agent.name.as_deref() == Some("pr-7"))
+        .collect();
+    assert_eq!(started.len(), 1, "{started:?}");
+    let reservations: Vec<Value> = served
+        .read_after("alpha", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.body["kind"] == "reservation")
+        .map(|e| e.body["host"].clone())
+        .collect();
+    assert_eq!(reservations, [json!("laptop")]);
 }

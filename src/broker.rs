@@ -161,6 +161,8 @@ pub struct Ctx<'a> {
     pub lfs: &'a dyn crate::lfs_lock::LockServers,
     /// How this machine reaches the hosts of members on other machines; `None` refuses them.
     pub elsewhere: Option<&'a dyn Elsewhere>,
+    /// Where a feed reserves each name before it spawns; `None` on a herd with no authority.
+    pub reserve: Option<&'a dyn crate::feed::Reserve>,
 }
 
 /// A lead's step on a member whose host is disconnected waits for it (D328 item 8).
@@ -954,6 +956,7 @@ fn feed_request<'a>(
         requester: caller.requester.clone(),
         // Only an authority this machine serves takes its ledger writes for another host's member.
         elsewhere: ctx.elsewhere.filter(|e| e.serves()),
+        reserve: ctx.reserve.filter(|_| !dry_run),
     })
 }
 
@@ -1417,6 +1420,7 @@ pub struct Host<'a> {
     /// started. It pays off a restart owed for that `PATH`, or for none named.
     pub path: Option<String>,
     pub elsewhere: Option<&'a (dyn Elsewhere + Sync)>,
+    pub reserve: Option<&'a (dyn crate::feed::Reserve + Sync)>,
 }
 
 /// How a broker follows a reinstall of the loopherd on its PATH.
@@ -2062,6 +2066,7 @@ impl Broker<'_> {
             prs: self.host.prs,
             lfs: self.host.lfs,
             elsewhere: self.host.elsewhere.map(|e| e as &dyn Elsewhere),
+            reserve: self.host.reserve.map(|r| r as &dyn crate::feed::Reserve),
         };
         let mut kept = Kept::default();
         let carried = op.carry_out(&mut ctx, &mut kept);
@@ -4692,6 +4697,7 @@ mod tests {
                         spawn_waiter,
                         path: kept_path(&paths),
                         elsewhere: elsewhere.as_deref().map(|e| e as &(dyn Elsewhere + Sync)),
+                        reserve: None,
                         ..host(&herdr)
                     },
                     &MemAuthority::new(ledger).with_mailboxes(&mailboxes),
@@ -4801,6 +4807,7 @@ mod tests {
             leash: None,
             path: None,
             elsewhere: None,
+            reserve: None,
         }
     }
 
@@ -4868,6 +4875,7 @@ mod tests {
             prs: &NO_PRS,
             lfs,
             elsewhere,
+            reserve: None,
         };
         let mut kept = Kept::default();
         let code = run(&mut ctx, client, op, &mut kept)?;
@@ -5951,6 +5959,7 @@ mod tests {
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
             elsewhere: None,
+            reserve: None,
         };
 
         let req = feed_request(&ctx, "h", false, 60).unwrap();
@@ -5999,6 +6008,7 @@ mod tests {
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
             elsewhere: None,
+            reserve: None,
         };
         let mut kept = Kept::default();
 
@@ -6046,6 +6056,7 @@ mod tests {
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
             elsewhere: None,
+            reserve: None,
         };
         let mut kept = Kept::default();
 
@@ -6105,6 +6116,7 @@ mod tests {
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
             elsewhere: None,
+            reserve: None,
         };
         let mut kept = Kept::default();
 
@@ -6170,6 +6182,7 @@ mod tests {
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
             elsewhere: None,
+            reserve: None,
         };
         let mut kept = Kept::default();
 
@@ -6231,6 +6244,7 @@ mod tests {
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
             elsewhere: None,
+            reserve: None,
         };
         let mut kept = Kept::default();
 
@@ -9409,6 +9423,7 @@ mod tests {
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
             elsewhere: None,
+            reserve: None,
         };
         let mut kept = Kept::default();
 

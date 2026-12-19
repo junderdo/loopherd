@@ -2589,7 +2589,7 @@ fn run_op(
     op: &broker::Op,
 ) -> Result<i32> {
     let paths = Paths::of(authority).context("herd")?;
-    let elsewhere = elsewhere();
+    let (elsewhere, reserver) = (elsewhere(), reserver());
     // A second handle, since the ledger is borrowed mutably throughout.
     let shepherd = authority.clone();
     let mut ctx = broker::Ctx {
@@ -2621,6 +2621,7 @@ fn run_op(
         prs: &github::GhCli::default(),
         lfs: &crate::lfs_lock::GitLfs,
         elsewhere: elsewhere.as_ref().map(|e| e as &dyn broker::Elsewhere),
+        reserve: reserver.as_ref().map(|r| r as &dyn feed::Reserve),
     };
     broker::run(&mut ctx, client, op, &mut Printed)
 }
@@ -2869,7 +2870,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         unsafe { std::env::set_var(name, value) };
     }
     let authority = authority?;
-    let elsewhere = elsewhere();
+    let (elsewhere, reserver) = (elsewhere(), reserver());
     let host = broker::Host {
         herdr: &CliHerdr,
         procs: &process::ProcFs,
@@ -2895,6 +2896,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         elsewhere: elsewhere
             .as_ref()
             .map(|e| e as &(dyn broker::Elsewhere + Sync)),
+        reserve: reserver.as_ref().map(|r| r as &(dyn feed::Reserve + Sync)),
     };
     let served = broker::serve(
         &host,
@@ -4862,6 +4864,15 @@ fn elsewhere() -> Option<addressed::Addressed> {
         Ok(Some(config::AuthoritySetting::Hosts(_))) => addressed::Addressed::paired(config, label),
         _ => addressed::Addressed::serving(config, label),
     })
+}
+
+/// Where feed reserves names: the authority a herd has, which an embedded one isn't.
+fn reserver() -> Option<addressed::Addressed> {
+    let config = herd::config_dir_from_env()?;
+    match config::read(&config.join("config.toml")).ok()?.authority? {
+        config::AuthoritySetting::Embedded => None,
+        _ => elsewhere(),
+    }
 }
 
 const LEAD_OFF_HOST: &str = "a lead runs on its herd's host (D211)";

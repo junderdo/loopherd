@@ -5917,6 +5917,7 @@ mod tests {
                 leash: None,
                 path: None,
                 elsewhere: None,
+                reserve: None,
             };
             let poll = Duration::from_millis(10);
             crate::broker::serve(

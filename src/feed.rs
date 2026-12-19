@@ -67,6 +67,22 @@ pub struct FeedRequest<'a> {
     /// How feed reaches the hosts of the herd's members on other machines;
     /// `None` leaves those members alone.
     pub elsewhere: Option<&'a dyn Elsewhere>,
+    /// Where each name is reserved before it spawns, so no other machine's
+    /// feed starts the same task; `None` spawns unreserved.
+    pub reserve: Option<&'a dyn Reserve>,
+}
+
+/// Reserves a member name for this machine through its herd's authority (D369 item 1).
+pub trait Reserve {
+    /// Reserves `member`, fed for the task `card`.
+    fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<Reserved>;
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Reserved {
+    Granted,
+    /// The host named holds the name: an unretired member, or its live reservation.
+    HeldBy(String),
 }
 
 /// A lead, with the herd its launch record names.
@@ -292,6 +308,23 @@ pub fn feed(
                 }
             }
             continue;
+        }
+        if let Some(reserve) = req.reserve {
+            match reserve.reserve(&req.herd, &name, task) {
+                Ok(Reserved::Granted) => {}
+                Ok(Reserved::HeldBy(host)) => {
+                    lines.push(format!("skipped {name}: reserved by {host}"));
+                    skipped += 1;
+                    free += 1;
+                    continue;
+                }
+                Err(e) => {
+                    lines.push(format!("error: {task}: reserve {name}: {e:#}; stopping"));
+                    errors += 1;
+                    code = 1;
+                    break;
+                }
+            }
         }
         let locked = match take_locks(req, paths, &queue, &wanted, &name) {
             Ok(Taking::Taken(locked)) => locked,
@@ -1831,6 +1864,7 @@ mod tests {
                         lfs: &crate::lfs_lock::GitLfs,
                         requester: None,
                         elsewhere: None,
+                        reserve: None,
                     };
                     task_request(
                         &self.paths(),
@@ -3928,6 +3962,7 @@ mod tests {
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,
+            reserve: None,
         };
         let herdr = herdr();
         let mut ledger = MemLedger::default();
@@ -4064,6 +4099,7 @@ mod tests {
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,
+            reserve: None,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -4140,6 +4176,7 @@ mod tests {
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,
+            reserve: None,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -4291,6 +4328,7 @@ mod tests {
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,
+            reserve: None,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -4420,6 +4458,119 @@ mod tests {
         away
     }
 
+    /// An authority whose reservations are `held`, each name by its host;
+    /// unreachable when `down`.
+    struct Reservations {
+        held: Vec<(&'static str, &'static str)>,
+        down: bool,
+        asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Reservations {
+        fn holding(held: &[(&'static str, &'static str)]) -> Reservations {
+            Reservations {
+                held: held.to_vec(),
+                down: false,
+                asked: Default::default(),
+            }
+        }
+
+        fn down() -> Reservations {
+            Reservations {
+                down: true,
+                ..Reservations::holding(&[])
+            }
+        }
+
+        /// Each `<member> <card>` asked for, in order.
+        fn asked(&self) -> Vec<String> {
+            self.asked.borrow().clone()
+        }
+    }
+
+    impl Reserve for Reservations {
+        fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<Reserved> {
+            assert_eq!(herd, "prs");
+            self.asked.borrow_mut().push(format!("{member} {card}"));
+            if self.down {
+                bail!("the authority is down");
+            }
+            Ok(match self.held.iter().find(|(name, _)| *name == member) {
+                Some((_, host)) => Reserved::HeldBy(host.to_string()),
+                None => Reserved::Granted,
+            })
+        }
+    }
+
+    impl Setup {
+        fn feed_reserving(
+            &self,
+            herdr: &FakeHerdr,
+            ledger: &mut MemLedger,
+            dry_run: bool,
+            authority: &Reservations,
+        ) -> Fed {
+            let req = FeedRequest {
+                reserve: Some(authority),
+                ..self.request(dry_run, None)
+            };
+            feed(herdr, ledger, &self.paths(), &req, Some("w1")).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_name_another_host_reserved_is_skipped_and_its_slot_fed_the_next_task() {
+        let setup = Setup::new("printf '1\\n2\\n'", 1);
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+        let authority = Reservations::holding(&[("zpr-1", "laptop")]);
+
+        let fed = setup.feed_reserving(&herdr, &mut ledger, false, &authority);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "skipped zpr-1: reserved by laptop",
+                "added zpr-2",
+                "prs: 0 retired, 1 added, 1 skipped, 0 errors",
+            ]
+        );
+        assert_eq!(authority.asked(), ["zpr-1 1", "zpr-2 2"]);
+        assert_eq!(herdr.prompts(), [("zpr-2".into(), "review 2".into())]);
+    }
+
+    #[test]
+    fn a_reserve_that_fails_stops_the_feed_before_it_spawns() {
+        let setup = Setup::new("printf '1\\n2\\n'", 2);
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+
+        let fed = setup.feed_reserving(&herdr, &mut ledger, false, &Reservations::down());
+
+        assert_eq!(
+            fed.lines,
+            [
+                "error: 1: reserve zpr-1: the authority is down; stopping",
+                "prs: 0 retired, 0 added, 0 skipped, 1 error",
+            ]
+        );
+        assert_eq!(fed.code, 1);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_dry_run_reserves_nothing() {
+        let setup = Setup::new("printf '1\\n'", 1);
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+        let authority = Reservations::holding(&[("zpr-1", "laptop")]);
+
+        let fed = setup.feed_reserving(&herdr, &mut ledger, true, &authority);
+
+        assert_eq!(fed.lines[0], "would add zpr-1 (template pr)");
+        assert!(authority.asked().is_empty());
+    }
+
     /// The hosts a feed reaches, answering each request with `answer`, or
     /// failing to send it with that error.
     struct Hosts {
@@ -4528,6 +4679,7 @@ mod tests {
         fn feed_reaching(&self, herdr: &FakeHerdr, ledger: &mut MemLedger, hosts: &Hosts) -> Fed {
             let req = FeedRequest {
                 elsewhere: Some(hosts),
+                reserve: None,
                 ..self.request(false, None)
             };
             let mut fed = feed(herdr, ledger, &self.paths(), &req, Some("w1")).unwrap();
@@ -4720,6 +4872,7 @@ mod tests {
         let hosts = Hosts::answering(0, "retired zpr-1; tab closed");
         let req = FeedRequest {
             elsewhere: Some(&hosts),
+            reserve: None,
             ..setup.request(false, None)
         };
 
@@ -5530,6 +5683,7 @@ mod tests {
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,
+            reserve: None,
         }
     }
 
@@ -6676,6 +6830,7 @@ mod clone_tests {
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,
+            reserve: None,
         };
         let paths = Paths::under(config.path());
         let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
