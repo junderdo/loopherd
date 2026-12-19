@@ -1,11 +1,11 @@
 //! `loopherd status`: ledger members grouped by herd with herdr's live status.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 
 use crate::away::HerdsAway;
 use crate::feed::{claimable_count, run_in_repo, run_source};
@@ -20,7 +20,6 @@ use crate::report::Mailboxes;
 use crate::stall;
 pub use crate::subagents::Subagents;
 use crate::watch::{WatchLocks, line, printable};
-use crate::worktree::PinnedGit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -525,43 +524,29 @@ fn mark_waits(view: &mut View, mailboxes: &Subagents) {
     }
 }
 
-/// Members' branches, each repo's git pinned and its worktree config checked
-/// once, and why any were refused: one line per refused repo, and one per
-/// member whose own checkout was refused.
+/// Members' branches, and why any are unknown: one line per member whose
+/// checkout's HEAD can't be read or names no branch or commit.
 #[derive(Default)]
 pub(crate) struct Branches {
-    pinned: RefCell<HashMap<PathBuf, Option<PinnedGit>>>,
     refusals: RefCell<Vec<String>>,
 }
 
 impl Branches {
     /// The worktree's checked-out branch, `detached`, or `None` when there's no
-    /// worktree or git can't say. The repo's own branch says nothing about the agent's.
-    /// The worktree may be a lead's to write, so git runs in its guarded form.
+    /// worktree or it can't be read. The repo's own branch says nothing about the agent's.
+    /// The worktree may be a member's to write, and git blocks on a HEAD made a
+    /// FIFO, so its HEAD is read from the file, never by git.
     pub(crate) fn of(&self, record: &AgentRecord) -> Option<String> {
         let dir = record.worktree.as_deref().filter(|d| d.is_dir())?;
-        let mut pinned = self.pinned.borrow_mut();
-        let git = pinned.entry(record.repo.clone()).or_insert_with(|| {
-            PinnedGit::new(&record.repo)
-                .inspect_err(|e| {
-                    self.refusals.borrow_mut().push(format!(
-                        "warning: branches in {} are unknown: {e:#}",
-                        record.repo.display()
-                    ))
-                })
-                .ok()
-        });
-        let command = git
-            .as_ref()?
-            .command(dir)
+        crate::worktree::git_dir(dir)
+            .and_then(|git_dir| branch_in_head_file(&git_dir.join("HEAD")))
             .inspect_err(|e| {
                 self.refusals.borrow_mut().push(format!(
                     "warning: {}'s branch is unknown: {e:#}",
                     record.name
                 ))
             })
-            .ok()?;
-        branch_in(command)
+            .ok()
     }
 
     pub(crate) fn into_refusals(self) -> Vec<String> {
@@ -569,22 +554,46 @@ impl Branches {
     }
 }
 
-/// The branch `git`, run guarded in a worktree, says is checked out there.
-fn branch_in(mut git: std::process::Command) -> Option<String> {
-    let out = git
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        // These override -C, so every row would show the same branch.
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .ok()?;
-    match out.status.code() {
-        Some(0) => Some(String::from_utf8_lossy(&out.stdout).trim().to_string()),
-        // symbolic-ref --quiet exits 1 only for a detached HEAD.
-        Some(1) => Some("detached".into()),
-        _ => None,
+/// The branch a `HEAD` file names, or `detached` for a commit, opened only
+/// when it is a plain file.
+fn branch_in_head_file(head: &Path) -> Result<String> {
+    let mut text = String::new();
+    let file = crate::report::plain_file_to_read(head)
+        .with_context(|| format!("open {}", head.display()))?;
+    std::io::Read::read_to_string(&mut std::io::Read::take(file, 1 << 10), &mut text)
+        .with_context(|| format!("read {}", head.display()))?;
+    let text = text.trim();
+    if text == "ref: refs/heads/.invalid" {
+        bail!(
+            "{} is a reftable repo's, whose refs loopherd doesn't read",
+            head.display()
+        );
     }
+    let branch = text
+        .strip_prefix("ref:")
+        .and_then(|target| target.trim_start().strip_prefix("refs/heads/"));
+    match branch {
+        Some(branch) if is_branch_name(branch) => Ok(branch.to_string()),
+        None if matches!(text.len(), 40 | 64) && text.chars().all(|c| c.is_ascii_hexdigit()) => {
+            Ok("detached".into())
+        }
+        _ => bail!("{} names no branch or commit", head.display()),
+    }
+}
+
+/// Whether git would take `name` as a branch name: no part empty, leading
+/// with `.` or ending `.lock`, and none of the characters git refuses.
+fn is_branch_name(name: &str) -> bool {
+    name != "@"
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || " ~^:?*[\\".contains(c))
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 /// Member sections in display order, each with its header.
@@ -2809,88 +2818,15 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     #[test]
-    fn a_repo_whose_worktree_config_a_lead_could_have_set_is_reported_once_and_shows_no_branch() {
+    fn a_config_worktree_a_lead_could_have_set_is_never_read_so_branches_still_show() {
         use crate::worktree::testing::{git_in, repo_with_origin};
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let linked = root.path().join("proj/worktrees/feat-x");
-        git_in(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "-b",
-                "feat/x",
-                linked.to_str().unwrap(),
-            ],
-        );
+        let linked = linked_worktree(&repo, &root.path().join("proj/worktrees/feat-x"));
         git_in(&repo, &["config", "extensions.worktreeConfig", "true"]);
-        let planted = repo.join(".git/worktrees/feat-x/config.worktree");
-        std::fs::write(&planted, "[core]\n\tfsmonitor = true\n").unwrap();
-        let mut ledger = MemLedger::default();
-        for e in [
-            checkout("lh-1", &repo, &repo),
-            checkout("lh-2", &repo, &linked),
-        ] {
-            ledger.0.insert(e.name.clone(), e);
-        }
-        let herdr = FakeHerdr::new(&[("w1", "main")]);
-
-        let out = status(
-            &herdr,
-            &ledger,
-            &not_paused(),
-            None,
-            Options::default(),
-            PLAIN,
-            None,
-            &no_watches(),
-            &HerdsAway::default(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            out.stderr.matches("sets core.fsmonitor").count(),
-            1,
-            "{}",
-            out.stderr
-        );
-        assert!(
-            out.stderr.contains(&planted.display().to_string()),
-            "{}",
-            out.stderr
-        );
-        let read = read(&herdr, &ledger, &not_paused(), Options::default(), None).unwrap();
-        assert!(read.view.ungrouped.iter().all(|m| m.branch.is_none()));
-        assert_eq!(read.view.ungrouped.len(), 2);
-    }
-
-    #[test]
-    fn a_checkout_whose_own_git_dir_a_lead_could_have_set_is_reported_and_shows_no_branch() {
-        use crate::worktree::testing::{git_in, repo_with_origin};
-        let root = tempfile::tempdir().unwrap();
-        let repo = repo_with_origin(root.path());
-        let linked = root.path().join("proj/worktrees/feat-x");
-        git_in(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "-b",
-                "feat/x",
-                linked.to_str().unwrap(),
-            ],
-        );
-        git_in(&repo, &["config", "extensions.worktreeConfig", "true"]);
-        let redirected = root.path().join("gd");
-        std::fs::create_dir(&redirected).unwrap();
-        let planted = redirected.join("config.worktree");
-        std::fs::write(&planted, "[core]\n\tfsmonitor = true\n").unwrap();
         std::fs::write(
-            linked.join(".git"),
-            format!("gitdir: {}\n", redirected.display()),
+            repo.join(".git/worktrees/feat-x/config.worktree"),
+            "[core]\n\tfsmonitor = true\n",
         )
         .unwrap();
         let mut ledger = MemLedger::default();
@@ -2904,23 +2840,56 @@ gone: no live agent matches it; `loopherd revive` can bring it back
 
         let read = read(&herdr, &ledger, &not_paused(), Options::default(), None).unwrap();
 
-        let problem = read.problem.unwrap_or_default();
-        assert_eq!(
-            problem.matches("sets core.fsmonitor").count(),
-            1,
-            "{problem}"
-        );
-        assert!(
-            problem.contains(&planted.display().to_string()),
-            "{problem}"
-        );
+        assert_eq!(read.problem, None);
         let branches: Vec<_> = read
             .view
             .ungrouped
             .iter()
             .map(|m| (m.name.as_str(), m.branch.as_deref()))
             .collect();
-        assert_eq!(branches, [("lh-1", Some("main")), ("lh-2", None)]);
+        assert_eq!(branches, [("lh-1", Some("main")), ("lh-2", Some("feat/x"))]);
+    }
+
+    /// A linked worktree of `repo` at `at`, on a new branch `feat/x`.
+    fn linked_worktree(repo: &Path, at: &Path) -> std::path::PathBuf {
+        crate::worktree::testing::git_in(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feat/x",
+                at.to_str().unwrap(),
+            ],
+        );
+        at.to_path_buf()
+    }
+
+    #[test]
+    fn a_head_file_naming_what_git_would_refuse_as_a_branch_shows_no_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        for head in [
+            "ref: refs/heads/*",
+            "ref: refs/heads/a\x1b[31mb",
+            "ref: refs/heads/a b",
+            "ref: refs/heads/a..b",
+            "ref: refs/heads/a.lock",
+            "ref: refs/remotes/origin/main",
+            "not a ref",
+        ] {
+            std::fs::write(clone.join(".git/HEAD"), format!("{head}\n")).unwrap();
+            let branches = Branches::default();
+
+            assert_eq!(
+                branches.of(&checkout("lh-1", &repo, &clone)),
+                None,
+                "{head}"
+            );
+            assert_eq!(branches.into_refusals().len(), 1, "{head}");
+        }
     }
 
     #[cfg(unix)]
@@ -2938,9 +2907,38 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &clone));
     }
 
+    #[test]
+    fn a_reftable_clone_shows_no_branch_and_says_why() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        std::fs::write(clone.join(".git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        let branches = Branches::default();
+
+        assert_eq!(branches.of(&checkout("lh-1", &repo, &clone)), None);
+        let refusals = branches.into_refusals();
+        assert!(
+            refusals.len() == 1 && refusals[0].contains("reftable"),
+            "{refusals:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_member_clone_whose_config_worktree_is_a_fifo_shows_no_branch_without_blocking() {
+    fn a_member_clone_whose_head_is_a_fifo_shows_no_branch_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let head = clone.join(".git/HEAD");
+        std::fs::remove_file(&head).unwrap();
+        make_fifo(&head);
+
+        assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &clone));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_clone_whose_config_worktree_is_a_fifo_shows_its_branch_without_blocking() {
         use crate::worktree::testing::{git_in, repo_with_origin};
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -2948,7 +2946,42 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
         make_fifo(&clone.join(".git/config.worktree"));
 
+        let (branch, refusals) = branch_without_blocking(checkout("lh-1", &repo, &clone));
+
+        assert_eq!(branch.as_deref(), Some("feat/x"));
+        assert_eq!(refusals, Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_clone_whose_dot_git_leads_to_a_fifo_head_shows_no_branch_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let moved = clone.join("moved");
+        std::fs::rename(clone.join(".git"), &moved).unwrap();
+        std::fs::remove_file(moved.join("HEAD")).unwrap();
+        make_fifo(&moved.join("HEAD"));
+
+        std::fs::write(clone.join(".git"), "gitdir: moved\n").unwrap();
         assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &clone));
+
+        std::fs::remove_file(clone.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&moved, clone.join(".git")).unwrap();
+        assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &clone));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_worktree_whose_head_is_a_fifo_shows_no_branch_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let linked = linked_worktree(&repo, &root.path().join("proj/worktrees/feat-x"));
+        let head = repo.join(".git/worktrees/feat-x/HEAD");
+        std::fs::remove_file(&head).unwrap();
+        make_fifo(&head);
+
+        assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &linked));
     }
 
     #[cfg(unix)]
@@ -2958,22 +2991,27 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     }
 
-    /// `record`'s branch is unknown and its refusal names it, failing the
-    /// test rather than hanging when the lookup blocks.
+    /// `record`'s branch is unknown and its refusal names it.
     fn assert_shows_no_branch_without_blocking(record: AgentRecord) {
+        let (branch, refusals) = branch_without_blocking(record);
+
+        assert_eq!(branch, None);
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(refusals[0].contains("lh-1"), "{refusals:?}");
+    }
+
+    /// `record`'s branch and the refusals its lookup made, failing the test
+    /// rather than hanging when the lookup blocks.
+    fn branch_without_blocking(record: AgentRecord) -> (Option<String>, Vec<String>) {
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let branches = Branches::default();
             let branch = branches.of(&record);
             send.send((branch, branches.into_refusals()))
         });
-        let (branch, refusals) = receive
+        receive
             .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("blocked on the FIFO .git");
-
-        assert_eq!(branch, None);
-        assert_eq!(refusals.len(), 1, "{refusals:?}");
-        assert!(refusals[0].contains("lh-1"), "{refusals:?}");
+            .expect("blocked on a FIFO in .git")
     }
 
     #[test]
