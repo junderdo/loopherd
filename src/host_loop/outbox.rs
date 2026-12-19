@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::requests::{RATE_LIMITED_MIN_WAIT, answered, publisher_of};
+use super::requests::{Answerer, RATE_LIMITED_MIN_WAIT, answered, publisher_of};
 use crate::authority::Authority;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
 use crate::herd_state;
@@ -280,6 +280,7 @@ impl Outbox {
         let mut refused = vec![];
         if !answers.is_empty() {
             let host = publisher_of(log, herd).with_context(|| format!("read {herd}'s host"))?;
+            let host = Answerer::Publisher(host);
             for answer in answers {
                 let Some(request) = answered(answer, &host) else {
                     continue;
@@ -356,15 +357,44 @@ impl Outbox {
         Ok(herds)
     }
 
+    /// Appends `lines` after the last whole line: a crash mid-append left
+    /// any part line before `<herd>.queued` moved, so it is queued again.
     fn append(&self, herd: &str, lines: &str) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
         let path = self.dir.join(format!("{herd}.jsonl"));
+        // Not append mode: Windows refuses to truncate through an append-only handle.
         let mut file = fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
             .open(&path)
             .with_context(|| format!("open {}", path.display()))?;
-        file.write_all(lines.as_bytes())
-            .and_then(|()| file.sync_all())
+        // The whole file is read only after a crash left a part line.
+        let whole_lines = |file: &mut fs::File| -> std::io::Result<u64> {
+            let len = file.seek(SeekFrom::End(0))?;
+            let mut last = [0u8];
+            if len == 0 {
+                return Ok(0);
+            }
+            file.seek(SeekFrom::Start(len - 1))?;
+            file.read_exact(&mut last)?;
+            if last == *b"\n" {
+                return Ok(len);
+            }
+            let mut held = vec![];
+            file.seek(SeekFrom::Start(0))?;
+            file.read_to_end(&mut held)?;
+            let end = held.iter().rposition(|&b| b == b'\n');
+            Ok(end.map_or(0, |at| at + 1) as u64)
+        };
+        whole_lines(&mut file)
+            .and_then(|whole| {
+                file.set_len(whole)?;
+                file.seek(SeekFrom::Start(whole))?;
+                file.write_all(lines.as_bytes())?;
+                file.sync_all()
+            })
             .with_context(|| format!("write {}", path.display()))
     }
 }
@@ -553,13 +583,14 @@ impl Sent {
 }
 
 /// Each event family a member's host writes, and the host verb that writes it.
-const HOST_VERBS: [(&str, &str); 7] = [
+const HOST_VERBS: [(&str, &str); 8] = [
     ("ledger.member_set", "member_set"),
     ("ledger.member_removed", "member_removed"),
     ("mailbox.appended", "mailbox_append"),
     ("marks.set", "mark_set"),
     ("marks.removed", "mark_removed"),
     ("handoff.written", "handoff_written"),
+    ("handoff.set_aside", "handoff_set_aside"),
     ("pane.state", "pane_state"),
 ];
 
@@ -971,5 +1002,55 @@ mod tests {
         let set = ("\"member_set\"".to_string(), "\"pr-7\"".to_string());
         let removed = ("\"member_removed\"".to_string(), "\"pr-7\"".to_string());
         assert_eq!(queued_verbs(root.path()), [set, removed]);
+    }
+
+    #[test]
+    fn a_handoff_set_aside_is_queued_as_its_host_verb() {
+        let root = tempfile::tempdir().unwrap();
+        let mut authority = hosting(root.path());
+        let outbox = Outbox::in_state(root.path());
+        authority.ledger_mut().record(member("pr-7")).unwrap();
+        let path = crate::handoff::path(root.path(), "pr-7");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "at step 3").unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+
+        let handoff = authority.handoffs().find("pr-7").unwrap();
+        authority.handoffs().set_aside("pr-7", &handoff).unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+
+        let verbs: Vec<String> = queued_verbs(root.path())
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(
+            verbs,
+            [
+                "\"member_set\"",
+                "\"handoff_written\"",
+                "\"handoff_set_aside\""
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_cut_short_by_a_crash_is_dropped_before_the_next_append() {
+        let root = tempfile::tempdir().unwrap();
+        let mut authority = hosting(root.path());
+        let outbox = Outbox::in_state(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        authority.ledger_mut().record(member("pr-7")).unwrap();
+        fs::create_dir_all(root.path().join("authority/outbox")).unwrap();
+        fs::write(
+            root.path().join("authority/outbox/alpha.jsonl"),
+            r#"{"write_id": "laptop-0-1", "bo"#,
+        )
+        .unwrap();
+
+        outbox.queue(&authority, root.path(), None).unwrap();
+
+        let set = ("\"member_set\"".to_string(), "\"pr-7\"".to_string());
+        assert_eq!(queued_verbs(root.path()), [set]);
+        assert!(outbox.send(&log, NOW).is_empty());
     }
 }

@@ -1357,8 +1357,8 @@ fn main() -> ExitCode {
         Command::Docs { topic } => ("docs", run_docs(topic)),
         Command::Host => ("host", run_host()),
         Command::Authority { action } => {
-            let live_herds = || Ok(serve::live_herds(&state()?.ledger().entries()?));
-            ("authority", run_authority(action, live_herds))
+            let members = || state()?.ledger().entries();
+            ("authority", run_authority(action, members))
         }
         Command::Update { check, version } => ("update", run_update(check, version, state())),
         Command::InstallHerdrKeys { remove } => {
@@ -1630,7 +1630,7 @@ fn send_requests(
     let mut worst = 0;
     for herd in herds {
         let id = ids.next_id();
-        let done = authority.send(&follow, herd, &id, request, REQUEST_WAIT)?;
+        let done = authority.send(&follow, herd, &id, request, None, REQUEST_WAIT)?;
         for line in done.message.lines() {
             match done.code {
                 0 => println!("{line}"),
@@ -4223,7 +4223,7 @@ fn install_or_remove_skill(
 
 fn run_authority(
     action: AuthorityAction,
-    live_herds: impl FnOnce() -> Result<Vec<String>>,
+    members: impl FnOnce() -> Result<std::collections::BTreeMap<String, ledger::AgentRecord>>,
 ) -> Result<i32> {
     let dir = || -> Result<PathBuf> { Ok(Paths::from_env()?.config_dir().join("authority")) };
     let trust = || -> Result<serve::Trust> {
@@ -4269,12 +4269,12 @@ fn run_authority(
                 None => serve::default_device_name()?,
             };
             let config_dir = Paths::from_env()?.config_dir().to_path_buf();
-            let live_herds = live_herds().context("read this machine's herds")?;
+            let members = members().context("read this machine's members")?;
             let join = serve::Join {
                 url: &url,
                 device: &device,
                 config_dir: &config_dir,
-                live_herds: &live_herds,
+                members: &members,
                 host,
             };
             serve::join(&join, &mut std::io::stdin().lock(), &mut std::io::stdout())?;
@@ -4419,11 +4419,7 @@ fn run_host() -> Result<i32> {
         );
     }
     let label = Writer::Device(pairing.device.clone());
-    let places = paths
-        .state
-        .join("authority")
-        .join("host")
-        .join(&serve::hex(&pairing.key)[..16]);
+    let places = host_places(&paths, &pairing.key);
     let stop = Arc::new(AtomicBool::new(false));
     stop_signal::catch(stop.clone())?;
     eprintln!(
@@ -4442,8 +4438,15 @@ fn run_host() -> Result<i32> {
     Ok(0)
 }
 
-/// Sends this joined machine's own members' writes to the authority it
-/// joined, keeping the herds' fold here, until stopped.
+/// Where a host keeps its place in each herd of the authority `key` tells apart.
+fn host_places(paths: &Paths, key: &[u8; 32]) -> PathBuf {
+    let prefix = &serve::hex(key)[..16];
+    paths.state.join("authority").join("host").join(prefix)
+}
+
+/// Runs the requests addressed to this joined machine and sends its own
+/// members' writes to the authority it joined, keeping the herds' fold
+/// here, until stopped.
 fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
     let config = paths.config_dir();
     if let Some(paired) = serve::paired_url(config).filter(|paired| paired != url) {
@@ -4462,18 +4465,42 @@ fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
     }
     let pairing = serve::joined(config)?;
     let home = dirs::home(dirs::env).context(dirs::Unset::Home)?;
+    let dirs = joined::Dirs {
+        state: &paths.state,
+        config,
+        home: &home,
+    };
+    let own = joined::hosting(dirs, &pairing.key, url, joined::Members::Own)?;
+    let own_paths = Paths {
+        home: home.clone(),
+        ..Paths::of(&own)?
+    };
+    let prs = github::GhCli::default();
     let stop = Arc::new(AtomicBool::new(false));
     stop_signal::catch(stop.clone())?;
+    let remote = pairing.log.clone();
     let host = host_loop::MembersHost {
         log: Arc::new(pairing.log.clone()),
+        hosting: Arc::new(move |herd: &str, cursor: u64| {
+            Box::new(remote.follow_as_host(herd, cursor)) as Box<dyn herd_log::Follow>
+        }),
         key: pairing.key,
         url,
-        dirs: joined::Dirs {
-            state: &paths.state,
-            config,
-            home: &home,
+        dirs,
+        desk: Desk {
+            authority: own,
+            paths: &own_paths,
+            herdr: &CliHerdr,
+            procs: &process::ProcFs,
+            process: own_process()?,
+            claude_dir: install_hook::claude_dir().ok(),
+            live: live_session,
+            spawn_waiter,
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people: People::Remote,
         },
-        herdr: &CliHerdr,
+        places: Some(host_places(paths, &pairing.key)),
         watch: tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket())),
         poll: HOST_POLL,
     };

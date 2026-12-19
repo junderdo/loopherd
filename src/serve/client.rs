@@ -137,7 +137,17 @@ impl RemoteLog {
             log: self.clone(),
             herd: herd.to_string(),
             cursor,
+            hosting: false,
             socket: None,
+        }
+    }
+
+    /// Follows as [`RemoteLog::follow`] does, as a host of `herd`'s members:
+    /// while it's open, requests addressed to this device are taken.
+    pub fn follow_as_host(&self, herd: &str, cursor: u64) -> Follower {
+        Follower {
+            hosting: true,
+            ..self.follow(herd, cursor)
         }
     }
 }
@@ -150,6 +160,7 @@ pub struct Follower {
     log: RemoteLog,
     herd: String,
     cursor: u64,
+    hosting: bool,
     socket: Option<Socket>,
 }
 
@@ -165,10 +176,11 @@ impl Follower {
             Some(socket) => socket,
             None => {
                 let mut socket = self.log.socket(&self.herd)?;
-                send(
-                    &mut socket,
-                    &json!({"type": "follow", "cursor": self.cursor}),
-                )?;
+                let mut follow = json!({"type": "follow", "cursor": self.cursor});
+                if self.hosting {
+                    follow["host"] = json!(true);
+                }
+                send(&mut socket, &follow)?;
                 self.socket.insert(socket)
             }
         };
@@ -540,6 +552,9 @@ fn error_of(frame: &Value, herd: &str, write_id: Option<&str>) -> LogError {
             cursor: frame["cursor"].as_u64().unwrap_or_default(),
             compacted: frame["compacted"].as_u64().unwrap_or_default(),
         },
+        "host_not_connected" => {
+            LogError::HostNotConnected(frame["host"].as_str().unwrap_or_default().into())
+        }
         "internal" => LogError::Internal(message),
         code => LogError::Transport(format!("{code}: {message}")),
     }
