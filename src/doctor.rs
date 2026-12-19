@@ -910,7 +910,7 @@ fn windows_lead_checks(herd: &str, lead: Option<(Switches, SandboxMode)>) -> Vec
 
 /// D278 item 5's warning: on an authority several people share, a herd not guarded by
 /// credentials has members that push and merge as the host's GitHub account for everyone.
-fn shared_host_credentials(herd: &str, people: usize) -> Check {
+fn shared_host_credentials(paths: &Paths, herd: &str, people: usize) -> Check {
     warning(
         &format!("herd {herd} people"),
         format!(
@@ -918,8 +918,8 @@ fn shared_host_credentials(herd: &str, people: usize) -> Check {
              this host's credentials (D278), whoever asked"
         ),
         format!(
-            "loopherd herd set {herd} lead.merge_guard '\"credentials\"' with merge off, so no \
-             member holds credentials that merge"
+            "{} with merge off, so no member holds credentials that merge",
+            crate::herd::set_credentials_guard(paths, herd)
         ),
     )
 }
@@ -1000,14 +1000,15 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
             true => ok(&name, repo.display().to_string()),
         });
         match crate::herd::merge_guard(paths, &herd) {
-            Ok(Some(MergeGuard::Hook)) => checks.push(warning(
+            // Native Windows refuses credentials, so hook is its only guard.
+            Ok(Some(MergeGuard::Hook)) if !paths.native_windows => checks.push(warning(
                 &format!("herd {herd} merge_guard"),
                 "hook: its lead holds your GitHub credentials, so its merges and force-pushes \
                  are stopped only for an honest lead"
                     .into(),
                 format!(
-                    "loopherd herd set {herd} lead.merge_guard '\"credentials\"', then \
-                     loopherd merge-guard {herd}"
+                    "{}, then loopherd merge-guard {herd}",
+                    crate::herd::set_credentials_guard(paths, &herd)
                 ),
             )),
             Ok(Some(MergeGuard::Credentials)) if paths.native_windows => {
@@ -1032,7 +1033,7 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
         if let Ok(people @ 2..) = people
             && !crate::herd::guards_by_credentials(paths, &herd).unwrap_or(false)
         {
-            checks.push(shared_host_credentials(&herd, people));
+            checks.push(shared_host_credentials(paths, &herd, people));
         }
         if let Ok(people @ 2..) = people {
             checks.extend(literal_account(paths, &herd, people));
@@ -4556,6 +4557,20 @@ mod tests {
     }
 
     #[test]
+    fn on_native_windows_a_hook_lead_is_not_told_to_switch_to_credentials() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"");
+
+        let problems = problems(&m, &herdr());
+
+        assert!(
+            !problems.iter().any(|p| p.contains("merge_guard")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
     fn on_native_windows_prefer_leads_fold_into_the_no_sandbox_fact_without_warnings() {
         let mut m = machine(&ALL);
         on_windows(&mut m);
@@ -7321,9 +7336,33 @@ mod tests {
             [
                 "warning herd h merge_guard: hook: its lead holds your GitHub credentials, so \
                  its merges and force-pushes are stopped only for an honest lead; \
-                 fix: loopherd herd set h lead.merge_guard '\"credentials\"', then loopherd \
-                 merge-guard h"
+                 fix: loopherd herd set h worker.sandbox '\"require\"', then loopherd herd set \
+                 h lead.merge_guard '\"credentials\"', then loopherd merge-guard h"
             ]
+        );
+    }
+
+    #[test]
+    fn a_hook_herd_whose_workers_already_require_the_sandbox_is_told_only_to_switch_the_guard() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\n[worker]\nsandbox = \"require\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        assert!(
+            problems(&m, &herdr()).contains(
+                &"warning herd h merge_guard: hook: its lead holds your GitHub credentials, so \
+                  its merges and force-pushes are stopped only for an honest lead; \
+                  fix: loopherd herd set h lead.merge_guard '\"credentials\"', then loopherd \
+                  merge-guard h"
+                    .to_string()
+            ),
+            "{:?}",
+            problems(&m, &herdr())
         );
     }
 
@@ -7339,8 +7378,9 @@ mod tests {
 
     const SHARED_HOST_CREDENTIALS: &str = "warning herd h people: 2 people share this authority, \
          and every member pushes and merges with this host's credentials (D278), whoever asked; \
-         fix: loopherd herd set h lead.merge_guard '\"credentials\"' with merge off, so no member \
-         holds credentials that merge";
+         fix: loopherd herd set h worker.sandbox '\"require\"', then loopherd herd set h \
+         lead.merge_guard '\"credentials\"' with merge off, so no member holds credentials that \
+         merge";
 
     #[test]
     fn an_unled_herd_on_an_authority_with_two_people_is_warned_of_the_hosts_credentials() {

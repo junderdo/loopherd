@@ -6942,6 +6942,7 @@ fn a_lead_with_merge_off_is_guarded_by_hook_unless_init_is_told_credentials() {
         herd_toml(&hook)["lead"]["merge_guard"].as_str(),
         Some("hook")
     );
+    assert!(herd_toml(&hook).get("worker").is_none());
 
     let credentials = Fixture::new(&["acme"]);
     let out = credentials.init(&["--merge-guard", "credentials"]);
@@ -6950,6 +6951,10 @@ fn a_lead_with_merge_off_is_guarded_by_hook_unless_init_is_told_credentials() {
     assert_eq!(
         herd_toml(&credentials)["lead"]["merge_guard"].as_str(),
         Some("credentials")
+    );
+    assert_eq!(
+        herd_toml(&credentials)["worker"]["sandbox"].as_str(),
+        Some("require")
     );
     let stdout = text(&out.stdout);
     let setup = stdout.find("loopherd merge-guard widgets").expect(&stdout);

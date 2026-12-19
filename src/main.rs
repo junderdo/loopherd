@@ -2285,6 +2285,11 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
         herds,
         local_mailboxes: report::local::dir(&state),
         config,
+        // A popup with no readable cwd still opens, its `s` taking the default.
+        cwd: match &view_pane {
+            Some(view) => view.cwd.clone(),
+            None => workspace_cwd().unwrap_or_default(),
+        },
         view_pane,
     };
     let forget = || {
