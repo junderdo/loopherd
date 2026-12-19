@@ -9219,6 +9219,38 @@ fn herd_upgrade_shows_the_wayfinding_section_for_a_doc_whose_end_was_edited_by_h
     );
 }
 
+#[test]
+fn herd_upgrade_shows_the_wayfinding_section_for_a_tracker_doc_init_didnt_write() {
+    let fixture = Fixture::new(&["acme"]);
+    let tracker_doc = fixture.repo().join("docs/agents/issue-tracker.md");
+    fs::create_dir_all(tracker_doc.parent().unwrap()).unwrap();
+    let ours = "# Issue tracker: GitHub\n\nIssues live on GitHub.\n";
+    fs::write(&tracker_doc, ours).unwrap();
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    fs::remove_file(fixture.repo().join("docs/agents/loopherd.md")).unwrap();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert_eq!(fs::read_to_string(&tracker_doc).unwrap(), ours);
+    assert!(
+        shown.contains(
+            "Not changed: docs/agents/issue-tracker.md, which isn't the one init writes. \
+             Add this section to it:"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "Not changed: docs/agents/loopherd.md, which the repo lacks. Add this section to it:"
+        ),
+        "{shown}"
+    );
+}
+
 /// The route line init wrote before it ordered the wayfinding labels.
 const API_ORDER_ROUTE: &str = r#"([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0])"#;
 

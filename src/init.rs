@@ -1990,6 +1990,12 @@ fn routed(paths: &Paths, herd: &mut Herd, template: Template) -> Result<herd::Ne
 fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
     let github = (herd.github.clone()).filter(|_| herd.tracker.kind == tracker::Kind::GitHub);
     let repo = herd.repo.clone();
+    let tracker_body = (tracker::built_in(&repo, "").ok())
+        .and_then(|docs| {
+            docs.into_iter()
+                .find(|doc| doc.path == tracker::TRACKER_DOC)
+        })
+        .map(|doc| doc.text);
     let section = sections(herd.tracker.kind, true, false, "", "");
     let batch = sections(
         herd.tracker.kind,
@@ -1999,10 +2005,13 @@ fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
         &relay_push(push_account(herd), "<branch>"),
     );
     Box::new(move || {
-        let mut done: Vec<_> = [tracker::TRACKER_DOC, agents::LOOPHERD_DOC]
-            .into_iter()
-            .filter_map(|doc| add_wayfinding_section(&repo, doc, &section, &batch))
-            .collect();
+        let tracker_doc = |body: &str| tracker_body.as_deref() == Some(body);
+        let added = [
+            add_wayfinding_section(&repo, tracker::TRACKER_DOC, &tracker_doc, &section, &batch),
+            // Init records no checks, which loopherd.md names, so any body is taken as init's.
+            add_wayfinding_section(&repo, agents::LOOPHERD_DOC, &|_| true, &section, &batch),
+        ];
+        let mut done: Vec<_> = added.into_iter().flatten().collect();
         if let Some(github) = &github {
             let wanted = wayfinding_labels();
             match create_labels(&github.token, &github.slug, &wanted) {
@@ -2021,12 +2030,13 @@ fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
 }
 
 /// Adds `section` to the repo's `doc` where init writes it: before init's
-/// `batch` section ending the doc, else at its end. Says what it did, or
-/// shows the section when where it goes is the human's call; none when the
-/// doc already has it.
+/// `batch` section ending the doc, else at its end, when `by_init` takes the
+/// doc's text above them. Says what it did, or shows the section when where
+/// it goes is the human's call; none when the doc already has it.
 fn add_wayfinding_section(
     repo: &Path,
     doc: &str,
+    by_init: &dyn Fn(&str) -> bool,
     section: &str,
     batch: &str,
 ) -> Option<(String, String)> {
@@ -2037,13 +2047,15 @@ fn add_wayfinding_section(
             section.trim().to_string(),
         ))
     };
-    let is_file = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
-    let text = match is_file && agents::lands_inside(repo, doc).unwrap_or(false) {
-        true => fs::read_to_string(&path).ok(),
-        false => None,
-    };
-    let Some(text) = text else {
-        return not_changed("which isn't a file in the repo");
+    let text = match fs::symlink_metadata(&path) {
+        Err(_) => return not_changed("which the repo lacks"),
+        Ok(m) if m.is_file() && agents::lands_inside(repo, doc).unwrap_or(false) => {
+            match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) => return not_changed(&format!("as reading it failed: {e}")),
+            }
+        }
+        Ok(_) => return not_changed("which isn't a file in the repo"),
     };
     let has = |heading: &str| text.lines().any(|line| line.trim_end() == heading);
     if has("## Wayfinding tasks") {
@@ -2051,12 +2063,19 @@ fn add_wayfinding_section(
     }
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let (section, batch) = (section.replace('\n', nl), batch.replace('\n', nl));
-    let added = match text.strip_suffix(batch.as_str()) {
-        Some(head) if has("## Batch grills") => format!("{head}{section}{batch}"),
+    let (body, tail) = match text.strip_suffix(batch.as_str()) {
+        Some(head) if has("## Batch grills") => (head, batch.as_str()),
         _ if has("## Batch grills") => {
             return not_changed("whose Batch grills section isn't the one init writes at its end");
         }
-        _ => format!("{}{nl}{section}", text.trim_end_matches(['\r', '\n'])),
+        _ => (text.as_str(), ""),
+    };
+    if !by_init(&body.replace("\r\n", "\n")) {
+        return not_changed("which isn't the one init writes");
+    }
+    let added = match tail {
+        "" => format!("{}{nl}{section}", body.trim_end_matches(['\r', '\n'])),
+        _ => format!("{body}{section}{tail}"),
     };
     match fs::write(&path, added) {
         Ok(()) => Some((
