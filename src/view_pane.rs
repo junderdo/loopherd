@@ -204,7 +204,9 @@ fn beside_shepherd(
 fn beside(herdr: &dyn Herdr, pane: &str, side: Side, env: &[(&str, &str)]) -> Result<How> {
     let target = herdr.pane(pane)?;
     // A shell pane can carry the view's name; herdr refuses to plugin-focus it.
+    // Unlisted counts as none: the human asked for a view, so one opens.
     if let Some(view) = views_in_tab_of(herdr, &target)
+        .unwrap_or_default()
         .into_iter()
         .find(|view| herdr.focus_plugin_pane(view).is_ok())
     {
@@ -235,13 +237,13 @@ fn beside(herdr: &dyn Herdr, pane: &str, side: Side, env: &[(&str, &str)]) -> Re
     )
 }
 
-fn views_in_tab_of(herdr: &dyn Herdr, target: &Pane) -> Vec<String> {
-    let panes = herdr.panes_in(&target.workspace_id).unwrap_or_default();
-    panes
+fn views_in_tab_of(herdr: &dyn Herdr, target: &Pane) -> Result<Vec<String>> {
+    let panes = herdr.panes_in(&target.workspace_id)?;
+    Ok(panes
         .into_iter()
         .filter(|p| p.tab_id == target.tab_id && p.label.as_deref() == Some(VIEW_TITLE))
         .map(|p| p.id)
-        .collect()
+        .collect())
 }
 
 #[cfg(all(test, unix))]
