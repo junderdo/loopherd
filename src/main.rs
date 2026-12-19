@@ -2630,7 +2630,7 @@ fn own_lead(authority: &EmbeddedAuthority) -> Option<broker::Found> {
     let paths = Paths::of(authority).ok()?;
     let ledger = authority.ledger();
     let id = own_pane();
-    let shepherd = || shepherd_here(authority.shepherd(), id.as_deref()).is_some();
+    let shepherd = || own_shepherd(authority, id.as_deref()).is_some();
     let lineage = own_lineage();
     let socket = socket_from_env();
     let pane = id.as_deref().map(|id| tool_hook::Pane {
@@ -2665,9 +2665,9 @@ fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
     let caller =
         sandbox::calling_lead(&Paths::of(authority)?, &process::ProcFs, std::process::id());
     if matches!(caller, Ok(None))
-        && let Some(place) = shepherd_here(authority.shepherd(), own_pane().as_deref())
+        && let Some((shepherd, place)) = own_shepherd(authority, own_pane().as_deref())
     {
-        println!("{}", arm_shepherd(authority, &place)?);
+        println!("{}", arm_shepherd(&shepherd, &place)?);
         return Ok(0);
     }
     run_routed(authority, &broker::Op::RestartSelf)
@@ -2677,12 +2677,13 @@ fn arm_shepherd(authority: &EmbeddedAuthority, place: &shepherd_resume::Place) -
     let config = Paths::of(authority)?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
-    let mut notify = |text: &str| notify_self_restart(text, Some(place), &config, mailboxes);
+    let name = authority.shepherd().name();
+    let mut notify = |text: &str| notify_self_restart(name, text, &config, mailboxes);
     shepherd_restart::arm(
         &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
         &mut notify,
-        |waiter| spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), waiter),
+        |waiter| spawn_waiter(broker::Waiter::Restart(name), waiter),
     )
 }
 
@@ -2694,12 +2695,13 @@ fn arm_shepherd_at_stop(
     let config = Paths::of(authority)?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
-    let mut notify = |text: &str| notify_self_restart(text, Some(place), &config, mailboxes);
+    let name = authority.shepherd().name();
+    let mut notify = |text: &str| notify_self_restart(name, text, &config, mailboxes);
     shepherd_restart::arm_at_stop(
         &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
         &mut notify,
-        |waiter| spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), waiter),
+        |waiter| spawn_waiter(broker::Waiter::Restart(name), waiter),
     )
 }
 
@@ -2976,9 +2978,8 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
     let mailboxes = authority.mailboxes().shared();
     // A second handle, since the ledger is borrowed mutably below.
     let handoffs = authority.clone();
-    // No member may be named `shepherd`.
-    if name == context::SHEPHERD {
-        return run_shepherd_wait(&authority, fd);
+    if let Some(shepherd) = shepherd_waiting(&authority, name) {
+        return run_shepherd_wait(&shepherd, fd);
     }
     let _claim = restart::adopt_claim(&state, name, fd)?;
     let paths = Paths::of(&authority).inspect_err(|e| {
@@ -3015,12 +3016,10 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
     let state = authority.local_paths().state;
     let mailboxes = authority.mailboxes();
     let config_file = Paths::of(authority).map(|p| p.config_dir().join("config.toml"));
+    let name = authority.shepherd().name();
     let recorded = authority.shepherd().place();
     let mut notify = |text: &str| match &config_file {
-        Ok(config_file) => {
-            let place = recorded.as_ref().map(|(place, _)| place);
-            notify_self_restart(text, place, config_file, mailboxes)
-        }
+        Ok(config_file) => notify_self_restart(name, text, config_file, mailboxes),
         Err(e) => eprintln!("loopherd restart-wait: warning: sent no notification: {e:#}"),
     };
     let Some((place, _)) = recorded.clone() else {
@@ -3052,7 +3051,7 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
         enabled: &enabled,
         quiet: Duration::from_secs(quiet * 60),
     };
-    let _claim = match restart::adopt_claim(state, context::SHEPHERD, fd) {
+    let _claim = match restart::adopt_claim(state, name, fd) {
         Ok(claim) => claim,
         Err(e) => {
             if let Err(unsaid) = shepherd_restart::refused(&waiter, &format!("{e:#}"), &mut notify)
@@ -3066,23 +3065,11 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
     Ok(0)
 }
 
-/// Sends `text` as the `self_restart` notification of the shepherd at
-/// `place`, a named one's while herdr names its pane `shepherd-<name>`.
-fn notify_self_restart(
-    text: &str,
-    place: Option<&shepherd_resume::Place>,
-    config: &Path,
-    mailboxes: &dyn report::Mailboxes,
-) {
-    // Pane ids repeat across herdrs, so only the recorded one's names count.
-    let agents = |p: &shepherd_resume::Place| {
-        let recorded = CliHerdr.socket().as_deref() == Some(p.socket.as_path());
-        recorded.then(|| CliHerdr.agents().ok()).flatten()
-    };
-    let named = place.and_then(|p| shepherd_claim::named_shepherd(&agents(p)?, &p.pane));
+/// Sends `text` as shepherd `name`'s `self_restart` notification.
+fn notify_self_restart(name: &str, text: &str, config: &Path, mailboxes: &dyn report::Mailboxes) {
     let waiting = notify::Waiting {
         herd: None,
-        member: named.unwrap_or_else(|| context::SHEPHERD.into()),
+        member: name.into(),
         kind: notify::Kind::SelfRestart,
         text: text.into(),
         at: Some(humantime::format_rfc3339_nanos(SystemTime::now()).to_string()),
@@ -3159,24 +3146,61 @@ fn run_handoff(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         .read_to_string(&mut text)
         .context("read the handoff from stdin")?;
     let authority = authority?;
-    let ledger = authority.ledger();
-    let name = match own_broker(&authority) {
-        Some(broker) => broker.lead().to_string(),
-        None => {
-            let own_pane = own_pane();
-            let own_socket = socket_from_env();
-            let who = Reporter {
-                own_pane: own_pane.as_deref(),
-                own_lineage: &own_lineage(),
-                own_socket: own_socket.as_deref(),
-                as_name: None,
-            };
-            report::reporter(ledger, &who)?
+    let state = authority.local_paths().state;
+    let own_pane = own_pane();
+    let entries = authority.ledger().entries()?;
+    let socket = socket_from_env();
+    let member = own_pane.as_deref().and_then(|pane| {
+        let found = report::member_of_own_pane(&entries, pane, &own_lineage(), socket.as_deref());
+        found.map(|e| e.name.clone())
+    });
+    let of = handoff_of(
+        own_broker(&authority).map(|b| b.lead().to_string()),
+        own_shepherd(&authority, own_pane.as_deref()).map(|(s, _)| s.shepherd().name().to_string()),
+        member,
+        || pane_shepherd(&authority).map(|s| s.shepherd().name().to_string()),
+    );
+    let Some(of) = of else {
+        let pane = own_pane.context("no HERDR_PANE_ID; run it in your herdr pane")?;
+        match socket {
+            Some(socket) => bail!("pane {pane} of {} is not a member", socket.display()),
+            None => bail!("pane {pane} is not a member"),
         }
     };
-    let written = handoff::write(authority.local_paths().state, &name, &text)?;
+    let written = match of {
+        HandoffOf::Member(name) => handoff::write(state, &name, &text)?,
+        HandoffOf::Shepherd(name) => handoff::write_shepherds(state, &name, &text)?,
+    };
     println!("wrote {}", written.display());
     Ok(0)
+}
+
+#[derive(Debug, PartialEq)]
+enum HandoffOf {
+    Member(String),
+    Shepherd(String),
+}
+
+/// Whose handoff `loopherd handoff` writes: the calling lead's; else the
+/// shepherd whose record places this pane, since a shepherd's pane may
+/// carry a dead member's old id after a herdr restart; else the pane's
+/// member's; else the shepherd herdr names the pane. `None` for a stray pane.
+fn handoff_of(
+    lead: Option<String>,
+    recorded: Option<String>,
+    member: Option<String>,
+    named: impl FnOnce() -> Option<String>,
+) -> Option<HandoffOf> {
+    if let Some(lead) = lead {
+        return Some(HandoffOf::Member(lead));
+    }
+    if let Some(shepherd) = recorded {
+        return Some(HandoffOf::Shepherd(shepherd));
+    }
+    if let Some(member) = member {
+        return Some(HandoffOf::Member(member));
+    }
+    named().map(HandoffOf::Shepherd)
 }
 
 fn run_lock(authority: &EmbeddedAuthority, path: &str) -> Result<i32> {
@@ -3553,9 +3577,10 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let local = authority.local_paths().state.to_path_buf();
     let state = local.clone();
     let handoffs = authority.clone();
-    if let Some(place) = shepherd_here(authority.shepherd(), Some(pane.id)) {
+    if let Some((shepherd, place)) = own_shepherd(&authority, Some(pane.id)) {
+        let authority = &shepherd;
         // Armed before the stop is recorded: the waiter takes only a stop at or after its arming.
-        if let Err(e) = arm_shepherd_at_stop(&authority, &place) {
+        if let Err(e) = arm_shepherd_at_stop(authority, &place) {
             eprintln!("loopherd stop-hook: warning: arm the shepherd's self-restart: {e:#}");
         }
         if let Err(e) =
@@ -3682,16 +3707,58 @@ fn shepherd_resume(
     let Some(place) = own_place(Some(pane.id)) else {
         return Ok(None);
     };
+    for named in shepherd.named() {
+        match named.session_started(&place, input, &live_session) {
+            Ok(None) => {}
+            Ok(resume) => return Ok(resume),
+            // Another shepherd's broken record mustn't keep this one from resuming.
+            Err(e) => eprintln!(
+                "loopherd session-hook: warning: {}'s resume: {e:#}",
+                named.name()
+            ),
+        }
+    }
     shepherd.session_started(&place, input, &live_session)
 }
 
-/// [`own_place`] when the shepherd's handoff record names it.
-fn shepherd_here(
-    shepherd: &dyn ShepherdRecord,
+/// The shepherd whose handoff record names this pane's [`own_place`], and that place.
+fn own_shepherd(
+    authority: &EmbeddedAuthority,
     pane: Option<&str>,
-) -> Option<shepherd_resume::Place> {
-    let (recorded, _) = shepherd.place()?;
-    own_place(pane).filter(|place| *place == recorded)
+) -> Option<(EmbeddedAuthority, shepherd_resume::Place)> {
+    let place = own_place(pane)?;
+    shepherd_at(authority, &place).map(|shepherd| (shepherd, place))
+}
+
+/// The shepherd whose last record names `place`, a named one before the default.
+fn shepherd_at(
+    authority: &EmbeddedAuthority,
+    place: &shepherd_resume::Place,
+) -> Option<EmbeddedAuthority> {
+    authority.recorded_shepherds().into_iter().find(|shepherd| {
+        shepherd
+            .shepherd()
+            .place()
+            .is_some_and(|(p, _)| p == *place)
+    })
+}
+
+/// `restart-wait <name>`'s shepherd, when `name` is one's rather than a
+/// member's: no member may take a shepherd's name.
+fn shepherd_waiting(authority: &EmbeddedAuthority, name: &str) -> Option<EmbeddedAuthority> {
+    context::valid_shepherd_name(name).then(|| authority.as_shepherd(name))
+}
+
+/// The shepherd this pane runs: [`own_shepherd`]'s, else the one herdr
+/// names the pane; `None` in no shepherd's pane.
+fn pane_shepherd(authority: &EmbeddedAuthority) -> Option<EmbeddedAuthority> {
+    let pane = own_pane()?;
+    if let Some((shepherd, _)) = own_shepherd(authority, Some(&pane)) {
+        return Some(shepherd);
+    }
+    let agents = CliHerdr.agents().ok()?;
+    let name = agents.into_iter().find(|a| a.pane_id == pane)?.name?;
+    context::valid_shepherd_name(&name).then(|| authority.as_shepherd(&name))
 }
 
 /// This pane, herdr and the Claude this process runs under, as a shepherd
@@ -3771,13 +3838,17 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let ledger = authority.ledger();
     // The shepherd's restart claim is a liveness lock, kept on this host.
     let state = authority.local_paths().state.to_path_buf();
-    if let Some(place) = shepherd_here(authority.shepherd(), Some(&pane)) {
+    if let Some((shepherd, place)) = own_shepherd(&authority, Some(&pane)) {
+        let authority = &shepherd;
+        let name = authority.shepherd().name();
         let mailboxes = authority.mailboxes();
-        let mut notify = |text: &str| match Paths::of(&authority) {
-            Ok(paths) => {
-                let config = paths.config_dir().join("config.toml");
-                notify_self_restart(text, Some(&place), &config, mailboxes)
-            }
+        let mut notify = |text: &str| match Paths::of(authority) {
+            Ok(paths) => notify_self_restart(
+                name,
+                text,
+                &paths.config_dir().join("config.toml"),
+                mailboxes,
+            ),
             Err(e) => eprintln!("loopherd prompt-hook: warning: sent no notification: {e:#}"),
         };
         match shepherd_restart::prompted(&state, authority.shepherd(), &place, &input, &mut notify)
@@ -5017,6 +5088,75 @@ fn inherited_workspace(ledger: &dyn Ledger) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_handoff_is_the_leads_then_a_recorded_shepherds_then_the_members_then_a_named_shepherds() {
+        use super::HandoffOf::{Member, Shepherd};
+        let s = |t: &str| Some(t.to_string());
+        let of = |lead, recorded, member, named: Option<String>| {
+            super::handoff_of(lead, recorded, member, || named)
+        };
+
+        assert_eq!(
+            of(s("lead-h"), s("shepherd"), None, None),
+            Some(Member("lead-h".into()))
+        );
+        let recorded = of(None, s("shepherd-caelum"), s("lh-1"), None);
+        assert_eq!(recorded, Some(Shepherd("shepherd-caelum".into())));
+        let member = of(None, None, s("lh-1"), s("shepherd-caelum"));
+        assert_eq!(member, Some(Member("lh-1".into())));
+        let named = of(None, None, None, s("shepherd-caelum"));
+        assert_eq!(named, Some(Shepherd("shepherd-caelum".into())));
+        assert_eq!(of(None, None, None, None), None);
+    }
+
+    #[test]
+    fn restart_wait_for_a_shepherds_name_waits_on_that_shepherds_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(dir.path());
+        let waits_as = |name: &str| {
+            super::shepherd_waiting(&authority, name).map(|s| s.shepherd().name().to_string())
+        };
+
+        assert_eq!(
+            waits_as("shepherd-caelum").as_deref(),
+            Some("shepherd-caelum")
+        );
+        assert_eq!(waits_as("shepherd").as_deref(), Some("shepherd"));
+        assert_eq!(waits_as("lh-1"), None);
+        assert_eq!(waits_as("shepherd-Not_A_Key"), None);
+    }
+
+    #[test]
+    fn restart_self_from_a_named_shepherds_pane_arms_that_shepherd() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(dir.path());
+        let place = |pane: &str| shepherd_resume::Place {
+            pane: pane.into(),
+            socket: "/run/herdr.sock".into(),
+            process: ledger::Process {
+                pid: 40,
+                start: 400,
+            },
+        };
+        let at = SystemTime::UNIX_EPOCH;
+        let record = |name: &str, pane: &str| {
+            let shepherd = authority.as_shepherd(name);
+            shepherd
+                .shepherd()
+                .record(&place(pane), None, "s1", at)
+                .unwrap();
+        };
+        record("shepherd", "w1:p1");
+        record("shepherd-caelum", "w2:p1");
+        let at_pane = |pane: &str| {
+            super::shepherd_at(&authority, &place(pane)).map(|s| s.shepherd().name().to_string())
+        };
+
+        assert_eq!(at_pane("w2:p1").as_deref(), Some("shepherd-caelum"));
+        assert_eq!(at_pane("w1:p1").as_deref(), Some("shepherd"));
+        assert_eq!(at_pane("w3:p1"), None);
+    }
+
     use super::*;
     use std::collections::BTreeSet;
 

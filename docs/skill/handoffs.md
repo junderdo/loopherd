@@ -170,8 +170,16 @@ model isn't in the table, have the human set its `context_windows.<model>`. When
    reports from an attended member other than its `done`, and reports an earlier wake already
    printed (so marked read) that you never acted on. `reports --all`
    marks nothing read, so it takes nothing from the next watch.
-3. Write your handoff to `$XDG_STATE_HOME/loopherd/handoffs/shepherd/handoff.md`
-   (`~/.local/state` when it's unset; no member may be named `shepherd`), in the outline above: what each
+3. Write your handoff with `loopherd handoff <<'EOF'` from your pane. It
+   writes `$XDG_STATE_HOME/loopherd/handoffs/<you>/handoff.md`
+   (`~/.local/state` when it's unset), where `<you>` is the name
+   `loopherd shepherd claim` gave you, `shepherd` or `shepherd-<name>`, and
+   stamps that name in its first line; it prints the path. If it says
+   your pane is not a member (no watch has recorded you yet, and herdr
+   left your pane unnamed), write the file yourself at
+   `$XDG_STATE_HOME/loopherd/handoffs/<you>/handoff.md`, `<you>` being
+   `shepherd` unless `shepherd claim` named you otherwise. No member may
+   take a shepherd's name. Write it in the outline above: what each
    member is doing and what you owe it (verifications running, PRs to
    check after merge, and whether each PR's minors and nits are gathered),
    with each report from step 2 listed under State,
@@ -181,12 +189,15 @@ model isn't in the table, have the human set its `context_windows.<model>`. When
    > Run `/clear`, then send any message (e.g. `go`), and I resume from it.
    >
    > If I don't, paste this after the `/clear` instead:
-   > `continue as the loopherd shepherd from /home/<you>/.local/state/loopherd/handoffs/shepherd/handoff.md`
+   > `continue as the loopherd shepherd from <the path loopherd handoff printed>`
 
    and end your turn. Never `/clear` yourself. The watch that told you
    recorded your pane, Claude and session, so the first `/clear` of this
-   session after your handoff is written moves it to `handoffs/shepherd/prev.md` and adds the
-   resume to the new session's context.
+   session after your handoff is written moves it to `handoffs/<you>/prev.md` and adds the
+   resume, which names you, to the new session's context. Each shepherd
+   has its own record, `shepherd.json` for the default and
+   `shepherd-<name>.json` for a named one, so two shepherds hand off and
+   restart side by side.
 
    Self-restart is on unless `config.toml` sets
    `[shepherd] self_restart = false`
