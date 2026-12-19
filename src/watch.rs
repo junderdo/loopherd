@@ -6053,6 +6053,27 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_hosted_elsewhere_on_this_pane_and_socket_reads_as_the_shepherd() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ledger, _herdr) = socketed_lead(dir.path());
+        let req = Request {
+            own_socket: Some(Path::new("/run/live.sock")),
+            ..from_pane("w9:p0")
+        };
+        assert!(matches!(
+            reader(&ledger, &req, &mut |_| {}).unwrap(),
+            Reader::Lead { .. }
+        ));
+
+        ledger.0.get_mut("lead-cards").unwrap().host = Some("laptop".into());
+
+        assert!(matches!(
+            reader(&ledger, &req, &mut |_| {}).unwrap(),
+            Reader::Shepherd(_)
+        ));
+    }
+
+    #[test]
     fn a_lead_hosted_elsewhere_in_this_pane_id_warns_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (mut ledger, herdr) = socketed_lead(dir.path());

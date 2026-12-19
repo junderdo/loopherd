@@ -1068,6 +1068,12 @@ mod tests {
             inherited_under(&stranger, &ledger, &lead.pane_id, "w1", FAKE_SOCKET).as_deref(),
             Some("w1")
         );
+        ledger.0.get_mut("lead-a").unwrap().host = Some("laptop".into());
+        assert_eq!(
+            inherited(&ledger, &lead.pane_id, "w1", FAKE_SOCKET).as_deref(),
+            Some("w1"),
+            "a member hosted elsewhere"
+        );
     }
 
     #[test]
