@@ -7339,25 +7339,37 @@ mod tests {
                 std::thread::sleep(POLL);
             }
             let client = world.client();
+            // Bounded without panicking: a panic here waits on the serving thread, which
+            // exits only once retired, so a missing note would hang instead of failing.
+            let given_up = Instant::now() + Duration::from_secs(10);
+            let noted = |count: usize| {
+                while vanished().len() < count && Instant::now() < given_up {
+                    std::thread::sleep(POLL);
+                }
+                vanished().len() >= count
+            };
 
             for n in 0..4 {
                 if n == 2 {
-                    while vanished().is_empty() {
-                        std::thread::sleep(POLL);
+                    if !noted(1) {
+                        break;
                     }
                     moved.store(true, Ordering::SeqCst);
                 }
                 assert_eq!(client.call(&tell("lh-1", &format!("hi {n}"))).unwrap().2, 0);
             }
-            while vanished().len() < 2 {
-                std::thread::sleep(POLL);
-            }
+            noted(2);
 
             world.retire("lead-h");
             assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
         });
         let vanished = vanished();
-        assert_eq!(vanished.len(), 2, "{vanished:?}");
+        assert!(!vanished.is_empty(), "no note for the vanish at loopherd");
+        assert_eq!(
+            vanished.len(),
+            2,
+            "no note for the vanish at loopherd-2: {vanished:?}"
+        );
         assert!(vanished[1].contains("loopherd-2"), "{vanished:?}");
     }
 
