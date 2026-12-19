@@ -716,10 +716,20 @@ fn plain_file(path: &Path, options: &mut OpenOptions, create: Create) -> std::io
         }
         file => file?,
     };
-    if !file.metadata()?.is_file() || links(&file)? != 1 {
+    refuse_unless_plain(file)
+}
+
+/// Refuses `file` unless it is a plain file with one name. One with none was
+/// removed between its open and this check, so it is refused as missing.
+fn refuse_unless_plain(file: fs::File) -> std::io::Result<fs::File> {
+    if !file.metadata()?.is_file() {
         return Err(not_plain());
     }
-    Ok(file)
+    match links(&file)? {
+        0 => Err(std::io::Error::new(ErrorKind::NotFound, Removed)),
+        1 => Ok(file),
+        _ => Err(not_plain()),
+    }
 }
 
 #[cfg(unix)]
@@ -754,6 +764,17 @@ pub fn refused_as_not_plain(e: &anyhow::Error) -> bool {
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>()?.get_ref())
         .any(|inner| inner.is::<NotPlain>())
 }
+
+#[derive(Debug)]
+struct Removed;
+
+impl std::fmt::Display for Removed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("was removed as it was opened")
+    }
+}
+
+impl std::error::Error for Removed {}
 
 /// How to fix a mailbox file at `path` that `e` couldn't read. A link, FIFO,
 /// hard link or directory there is refused whatever its mode, so it has to go.
@@ -2880,6 +2901,20 @@ mod tests {
 
         assert!(format!("{err:#}").contains("watch-lead.fired"), "{err:#}");
         assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
+    }
+
+    #[test]
+    fn a_file_removed_as_it_is_opened_is_refused_as_missing_not_as_not_plain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch-lead.fired");
+        fs::write(&path, "resumed\n").unwrap();
+        let file = fs::File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let err = refuse_unless_plain(file).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::NotFound, "{err}");
+        assert_eq!(err.to_string(), "was removed as it was opened");
     }
 
     #[test]
