@@ -88,7 +88,9 @@ run_offers() {
   [[ -n "$settings" || ("$herdr_plugin$herdr_keys" == nono && "$agents" != --update) ]] || check_herdr=1
   # The other offers read what's installed through jq; without it they'd misreport.
   if ! command -v jq >/dev/null; then
-    [[ -z "$check_herdr" ]] || herdr_below_minimum "$loopherd" || :
+    if [[ -n "$check_herdr" ]] && herdr_below_minimum "$loopherd" && [[ "$agents" != --update ]]; then
+      say_herdr_offers_skipped
+    fi
     [[ "$skills$herdr_plugin$herdr_keys" == nonono ]] ||
       echo "skipped the mattpocock-skills plugin and the herdr offers: they need jq; install it, then run this installer again"
     offer_allows "$allows" "$loopherd" "$settings" || status=1
@@ -162,6 +164,7 @@ herdr_below_minimum() {
 say_herdr_offers_skipped() {
   local again="run scripts/install --with-herdr-plugin --with-herdr-keys"
   [[ -z "${LOOPHERD_EXTRAS_RELEASE:-}" ]] || again="run this installer again"
+  [[ -t 0 || -z "${LOOPHERD_EXTRAS_NO_TERMINAL:-}" ]] || again=$LOOPHERD_EXTRAS_NO_TERMINAL
   echo "skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then $again"
 }
 

@@ -268,7 +268,7 @@ upgraded, run the installer again, or from source `scripts/install
 --with-herdr-plugin --with-herdr-keys`. `loopherd update`, which offers
 neither, gives the same warning.
 
-It adds a `loopherd: herd status` action and a `loopherd: open herd view`
+The plugin adds a `loopherd: herd status` action and a `loopherd: open herd view`
 action, which opens `loopherd view` in a popup over most of the screen;
 `q` or Escape quits the view and closes the popup.
 
