@@ -1054,10 +1054,13 @@ impl HerdRound<'_> {
         warn_once(&mut warned.lock_waits, problem, warn);
         let locked = locked.unwrap_or_default();
         let budget = self.budget;
-        let workers = ledger
-            .entries()?
-            .into_values()
-            .filter(|e| !e.retired && !e.may_be_lead() && e.herd.as_deref() == Some(herd));
+        // Feed keeps a worker hosted elsewhere, and its slot; its own host checks it.
+        let workers = ledger.entries()?.into_values().filter(|e| {
+            !e.retired
+                && !e.may_be_lead()
+                && e.herd.as_deref() == Some(herd)
+                && e.hosted_elsewhere(ledger.host()).is_none()
+        });
         let after_merge = queue.as_ref().is_some_and(|q| !q.after_merge.is_empty());
         let mut events = vec![];
         let mut failing = vec![];
@@ -7059,6 +7062,18 @@ mod tests {
             world.touch("merged-1", "");
             world.touch("done-1", "");
             assert_eq!(world.once("w9:p0").unwrap(), woke, "max {max}");
+        }
+    }
+
+    #[test]
+    fn a_worker_hosted_elsewhere_frees_no_slot_and_is_never_said_merged() {
+        for file in ["merged-1", "done-1"] {
+            let mut world = Checked::new();
+            world.edit_herd(|herd| herd.replace("max = 2", "max = 1"));
+            world.ledger.0.get_mut("lh-1").unwrap().host = Some("laptop".into());
+            world.touch("tasks", "1\n2\n3\n");
+            world.touch(file, "");
+            assert_eq!(world.once("w9:p0"), None, "{file}");
         }
     }
 
