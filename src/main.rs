@@ -2862,6 +2862,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
     if check {
         sandbox::Lead::kept(&paths, lead)?
             .with_context(|| format!("{lead} has no launch record, so its broker has no herd"))?;
+        reserver()?;
         return Ok(0);
     }
     let path = env
