@@ -1750,6 +1750,7 @@ mod tests {
     fn member(name: &str, pane: &str, herd: Option<&str>, retired: bool) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: pane.into(),
             env_pane_id: None,

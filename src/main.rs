@@ -2342,6 +2342,7 @@ fn run_pr(authority: &dyn Authority, url: Option<String>, popup: bool) -> Result
                 &ledger.entries()?,
                 mailboxes,
                 &CliHerdr,
+                ledger.host(),
                 width,
             )
         })();

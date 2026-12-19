@@ -740,6 +740,7 @@ mod tests {
     fn record(name: &str) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,

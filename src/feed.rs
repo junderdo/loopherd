@@ -616,8 +616,10 @@ fn reap(
     } else {
         late_merge_candidates(ledger, req)?
     };
+    let here = ledger.host().map(str::to_string);
     let members = ledger.entries().context("ledger")?.into_values();
-    let workers = members.filter(|e| !e.retired && !e.is_lead());
+    let workers = members
+        .filter(|e| !e.retired && !e.is_lead() && e.hosted_elsewhere(here.as_deref()).is_none());
     for member in workers.filter(|e| e.herd.as_deref() == Some(&req.herd)) {
         let name = &member.name;
         if member.may_be_lead() {
@@ -806,6 +808,7 @@ fn late_merge_candidates(ledger: &dyn Ledger, req: &FeedRequest) -> Result<Vec<A
             && e.after_merge.is_none()
             && e.released_at.is_none()
             && recent(&e.retired_at)
+            && e.hosted_elsewhere(ledger.host()).is_none()
     });
     Ok(candidates.collect())
 }
@@ -1582,6 +1585,7 @@ mod tests {
     fn member(name: &str, herd: Option<&str>, retired: bool) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p9".into(),
             env_pane_id: None,
@@ -3990,6 +3994,29 @@ mod tests {
 
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(fed.lines[0], "added zpr-1");
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_holds_its_slot_and_is_never_checked_or_retired() {
+        let setup = Setup::with_done("printf '2\\n'", 1, "touch checked; true");
+        let herdr = herdr();
+        let mut away = member("zpr-1", Some("prs"), false);
+        away.host = Some("laptop".into());
+        away.params = Some([("number".to_string(), "1".to_string())].into());
+        let mut ledger = ledger(&[away]);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "skipped: no slot zpr-2",
+                "prs: 0 retired, 0 added, 1 skipped, 0 errors"
+            ]
+        );
+        assert!(!ledger.0["zpr-1"].retired);
+        assert!(!setup.repo.path().join("checked").exists());
+        assert_eq!(herdr.mutations(), 0);
     }
 
     #[test]

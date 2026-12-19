@@ -160,7 +160,10 @@ fn a_laptop_pairs_joins_is_listed_and_is_revoked() {
     let client = read_json(&laptop.config().join("authority/client.json"));
     assert_eq!(client["device"], "laptop");
     let config = std::fs::read_to_string(laptop.config().join("config.toml")).unwrap();
-    assert_eq!(config, format!("authority = \"{url}\"\n"));
+    assert_eq!(
+        config,
+        format!("authority = \"{url}\"\nhost = \"laptop\"\n")
+    );
     assert!(!pairing.exists());
 
     let (said, err, code) = desktop.run(&["devices"], "");

@@ -194,7 +194,8 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
 
 `herd` and `paused` are `null` when there is none. `ledger` holds the
 herd's members, each a ledger record as `ledger.json` stores it, retired
-ones included. The other per-member keys hold only members in `ledger`,
+ones included; a record's `host`, when set, is the label of the machine it
+runs on, and only that machine sets its `panes` entry. The other per-member keys hold only members in `ledger`,
 and only those with something to hold.
 
 **Events.** Every body names its `kind`; `member` is a ledger name.

@@ -508,6 +508,10 @@ fn join_shows_and_pins_the_certificate_and_keeps_the_token_owner_only() {
     assert_eq!(client_json["url"], url);
     let config = laptop.path().join("config.toml");
     assert_eq!(crate::config::joined_authority(&config).unwrap(), Some(url));
+    assert_eq!(
+        crate::config::read(&config).unwrap().host.as_deref(),
+        Some("laptop-2")
+    );
 }
 
 #[test]

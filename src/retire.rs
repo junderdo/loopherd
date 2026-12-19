@@ -52,6 +52,15 @@ pub fn refuse_own_lead(
     Ok(())
 }
 
+/// Fails when `record` runs on a machine other than `here`, whose herdr and
+/// worktrees are that machine's to act on.
+pub fn refuse_hosted_elsewhere(record: &AgentRecord, here: Option<&str>) -> Result<()> {
+    match record.hosted_elsewhere(here) {
+        Some(host) => bail!("refused: {} runs on {host}; run it there", record.name),
+        None => Ok(()),
+    }
+}
+
 const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Fails when `name` isn't retired yet and herdr shows its agent working or
@@ -942,6 +951,7 @@ mod tests {
     fn record(name: &str) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,

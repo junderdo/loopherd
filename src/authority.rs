@@ -398,7 +398,7 @@ impl EmbeddedAuthority {
     pub fn new(state: &Path, config: Option<&Path>) -> Self {
         EmbeddedAuthority {
             config: config.map(Path::to_path_buf),
-            ledger: FileLedger::new(state.join("ledger.json")),
+            ledger: FileLedger::hosted(state.join("ledger.json"), crate::serve::host_label(config)),
             shepherd: FileShepherd::new(state),
             mailboxes: FileMailboxes::in_state(state),
             handoffs: FileHandoffs::new(state),

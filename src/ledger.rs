@@ -83,6 +83,9 @@ pub struct AgentRecord {
     /// and in ledgers written before members recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<StartedBy>,
+    /// The label of the machine it runs on; missing is its herd's host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// Set on a member of an attended template, whose pane the human sits in (D112).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attended: Option<Attended>,
@@ -217,6 +220,12 @@ impl AgentRecord {
         matches!(self.role, Some(Role::Lead | Role::Unknown(_)))
     }
 
+    /// The host it runs on when that isn't `here`, the label of the machine
+    /// reading it; `None` for a member of this machine's.
+    pub fn hosted_elsewhere(&self, here: Option<&str>) -> Option<&str> {
+        self.host.as_deref().filter(|host| Some(*host) != here)
+    }
+
     /// Whether it runs on the herdr whose socket is `here`. A record without a
     /// socket runs on any; one with a socket runs on no herdr whose socket is
     /// unknown. Two spellings of one file, as through a symlink, are one socket.
@@ -287,6 +296,11 @@ pub trait Ledger {
     }
     /// The directory whose permissions decide [`Ledger::read_only`].
     fn dir_shown(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The host label of the machine whose members these are: a record
+    /// naming another host is that host's to act on.
+    fn host(&self) -> Option<&str> {
         None
     }
 }
@@ -380,11 +394,18 @@ fn remove_herd_from(
 #[derive(Clone)]
 pub struct FileLedger {
     path: PathBuf,
+    host: Option<String>,
 }
 
 impl FileLedger {
+    #[cfg(test)]
     pub fn new(path: PathBuf) -> Self {
-        FileLedger { path }
+        FileLedger { path, host: None }
+    }
+
+    /// The ledger at `path` of the machine labelled `host`.
+    pub fn hosted(path: PathBuf, host: Option<String>) -> Self {
+        FileLedger { path, host }
     }
 
     #[cfg(test)]
@@ -472,6 +493,10 @@ impl Ledger for FileLedger {
 
     fn dir_shown(&self) -> Option<PathBuf> {
         self.dir().ok()
+    }
+
+    fn host(&self) -> Option<&str> {
+        self.host.as_deref()
     }
 
     fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
@@ -668,6 +693,7 @@ mod tests {
     fn record(name: &str, prompt_sent: bool) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,

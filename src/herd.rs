@@ -5565,6 +5565,7 @@ args = ["--model", "opus"]
     fn record(herd: Option<&str>, template: Option<&str>, lead: bool) -> AgentRecord {
         AgentRecord {
             started_by: None,
+            host: None,
             name: "m".into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,

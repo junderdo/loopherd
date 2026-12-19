@@ -107,6 +107,7 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         }
         false => {
             crate::config::set_joined_authority(&config, &url)?;
+            crate::config::set_host(&config, join.device)?;
             writeln!(out, "joined {url} as {}", join.device)?;
         }
     }
@@ -161,6 +162,22 @@ pub fn paired_url(config_dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(config_dir.join("authority").join("client.json")).ok()?;
     let client: serde_json::Value = serde_json::from_str(&text).ok()?;
     client["url"].as_str().map(str::to_string)
+}
+
+/// This machine's host label: `config.toml`'s `host`, else the device it
+/// paired as, else its hostname; `None` when none of them reads.
+pub fn host_label(config_dir: Option<&Path>) -> Option<String> {
+    let configured = config_dir.and_then(|dir| {
+        let file = crate::config::read(&dir.join("config.toml")).ok()?;
+        file.host.or_else(|| paired_device(dir))
+    });
+    configured.or_else(|| default_device_name().ok())
+}
+
+fn paired_device(config_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(config_dir.join("authority").join("client.json")).ok()?;
+    let client: serde_json::Value = serde_json::from_str(&text).ok()?;
+    client["device"].as_str().map(str::to_string)
 }
 
 fn unhex(text: &str) -> Result<[u8; 32]> {
@@ -267,6 +284,20 @@ mod tests {
         ]
         .into();
         assert_eq!(live_herds(&ledger), ["alpha", "loner (no herd)"]);
+    }
+
+    #[test]
+    fn a_machines_label_is_its_configured_host_else_the_device_it_paired_as() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("authority")).unwrap();
+        std::fs::write(
+            dir.path().join("authority/client.json"),
+            r#"{"url": "https://desktop.lan:7443", "device": "laptop-2", "token": "t"}"#,
+        )
+        .unwrap();
+        assert_eq!(host_label(Some(dir.path())).as_deref(), Some("laptop-2"));
+        std::fs::write(dir.path().join("config.toml"), "host = \"laptop-3\"\n").unwrap();
+        assert_eq!(host_label(Some(dir.path())).as_deref(), Some("laptop-3"));
     }
 
     #[test]

@@ -123,7 +123,8 @@ joined https://192.168.1.20:7443 as laptop
 
 `join` then keeps the certificate's fingerprint and this machine's token in
 the config dir's `authority/client.json`, and sets
-`authority = "https://192.168.1.20:7443"` in its `config.toml`. Every
+`authority = "https://192.168.1.20:7443"` and `host = "<device name>"` in
+its `config.toml`. Every
 later connection to the host refuses any other certificate. A later `join`
 doesn't use the kept one: it trusts no earlier fingerprint, so compare the
 fingerprints again on every `join`, re-pairing included.
@@ -140,7 +141,13 @@ pairing code:
 
 - **The device name** is how the host lists this machine. It defaults to
   the hostname; pass `--device <name>` to pick another (letters, digits,
-  `-`, `_` and `.`, up to 64).
+  `-`, `_` and `.`, up to 64). It is also this machine's host label, the
+  `host` a member running here records in the ledger (D328). The serving
+  machine's label is its own `config.toml` `host`, defaulting to its
+  hostname; a record without `host` runs on its herd's host. Each machine
+  acts on the panes, worktrees and herdr of its own members only:
+  `status` shows another host's member as `on <host>`, and `retire` or
+  `release` of one refuses with `<name> runs on <host>; run it there`.
 - **A wrong or expired code** fails with `bad_pairing_code` and leaves a
   good code good, so retype it, or run `pair` again if 10 minutes passed.
   A name already paired fails with `device_exists`; pick another with
