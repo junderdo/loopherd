@@ -995,8 +995,9 @@ impl Paused for MemPaused {
 }
 
 #[cfg(test)]
+/// The default shepherd's record, or the named one's `of` gives.
 #[derive(Default)]
-pub struct MemShepherd(std::sync::Mutex<Option<MemRecord>>);
+pub struct MemShepherd(std::sync::Mutex<Option<MemRecord>>, Option<String>);
 
 #[cfg(test)]
 struct MemRecord {
@@ -1010,16 +1011,16 @@ struct MemRecord {
 #[cfg(test)]
 impl ShepherdRecord for MemShepherd {
     fn name(&self) -> &str {
-        crate::context::SHEPHERD
+        self.1.as_deref().unwrap_or(crate::context::SHEPHERD)
     }
 
     fn named(&self) -> Vec<Box<dyn ShepherdRecord>> {
         vec![]
     }
 
-    /// A fresh record: this double keeps one shepherd's.
-    fn of(&self, _: &str) -> Box<dyn ShepherdRecord> {
-        Box::new(MemShepherd::default())
+    /// A fresh record of `name`: this double keeps only the default's.
+    fn of(&self, name: &str) -> Box<dyn ShepherdRecord> {
+        Box::new(MemShepherd(Default::default(), Some(name.into())))
     }
 
     fn forget(&self) -> Result<()> {

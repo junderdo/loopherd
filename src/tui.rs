@@ -81,7 +81,8 @@ pub enum Request {
     Read(Options),
     Focus(String),
     SaveTheme(Palette),
-    Shepherd,
+    /// `s`, with the selected row's herd.
+    Shepherd(Option<String>),
     SwitchLayout,
 }
 
@@ -89,7 +90,8 @@ pub enum Response {
     Read(Options, Result<Box<(Read, Mail, Outlines, Gates)>>),
     Focus(String, Result<()>),
     SavedTheme(Result<()>),
-    Shepherd(Result<Summoned>),
+    /// The shepherd `s` brought up, and how.
+    Shepherd(String, Result<Summoned>),
     SwitchedLayout(Result<Switch>),
 }
 
@@ -102,6 +104,9 @@ pub struct Dirs {
     pub config: PathBuf,
     /// The pane `s` splits a shepherd off; `None` in a popup, which has no pane.
     pub view_pane: Option<ViewPane>,
+    /// The view's workspace cwd, which picks the shepherd `s` brings up
+    /// when the selected row is in no herd.
+    pub cwd: PathBuf,
 }
 
 pub fn serve(
@@ -138,13 +143,18 @@ pub fn serve(
             Response::Focus(pane, result)
         }
         Request::SaveTheme(palette) => save_theme(&dirs.config, palette),
-        Request::Shepherd => Response::Shepherd(shepherd_pane::summon(
-            herdr,
-            &crate::process::ProcFs,
-            authority.shepherd(),
-            dirs.view_pane.as_ref(),
-            crate::config::view_layout(&dirs.config).0,
-        )),
+        Request::Shepherd(herd) => {
+            let name = shepherd_pane::shepherd_for(&dirs.herds, herd.as_deref(), &dirs.cwd);
+            let named = (name != crate::context::SHEPHERD).then(|| authority.shepherd().of(&name));
+            let summoned = shepherd_pane::summon(
+                herdr,
+                &crate::process::ProcFs,
+                named.as_deref().unwrap_or(authority.shepherd()),
+                dirs.view_pane.as_ref(),
+                crate::config::view_layout(&dirs.config).0,
+            );
+            Response::Shepherd(name, summoned)
+        }
         Request::SwitchLayout => {
             Response::SwitchedLayout(switch_layout(herdr, authority.shepherd(), dirs))
         }
@@ -460,29 +470,28 @@ impl App {
             Response::Focus(pane, Err(e)) => self.message = Some(format!("focus {pane}: {e:#}")),
             Response::SavedTheme(Ok(())) => {}
             Response::SavedTheme(Err(e)) => self.message = Some(format!("save theme: {e:#}")),
-            Response::Shepherd(result) => {
+            Response::Shepherd(name, result) => {
                 self.summoning = false;
                 self.quit = self.quit_after_summon;
-                self.message = Some(match result {
-                    Ok(Summoned::Focused(pane)) => format!("focused the shepherd in {pane}"),
-                    Ok(Summoned::Started(pane)) => format!("started the shepherd in {pane}"),
+                let how = match result {
+                    Ok(Summoned::Focused(pane)) => format!("live in {pane}"),
+                    Ok(Summoned::Started(pane)) => format!("started in {pane}"),
                     Ok(Summoned::Unfocused(pane, e)) => {
-                        format!("started the shepherd in {pane}; focus failed: {e}")
+                        format!("started in {pane}; focus failed: {e}")
                     }
                     Ok(Summoned::Unprompted(pane, why)) => {
-                        format!("started the shepherd in {pane}, but {why}")
+                        format!("started in {pane}, but {why}")
                     }
                     Ok(Summoned::Elsewhere(place)) => format!(
-                        "the shepherd's Claude (pid {}) runs in {} on {}; not starting another",
+                        "its Claude (pid {}) runs in {} on {}; not starting another",
                         place.process.pid,
                         place.pane,
                         place.socket.display()
                     ),
-                    Ok(Summoned::NoPane) => {
-                        "no live shepherd; open the view as a pane to start one".into()
-                    }
-                    Err(e) => format!("shepherd: {e:#}"),
-                })
+                    Ok(Summoned::NoPane) => "not live; open the view as a pane to start it".into(),
+                    Err(e) => format!("{e:#}"),
+                };
+                self.message = Some(format!("s: {name}, {how}"));
             }
             Response::SwitchedLayout(result) => {
                 self.message = Some(match result {
@@ -519,7 +528,7 @@ impl App {
             KeyCode::Char('s') if self.summoning => {}
             KeyCode::Char('s') => {
                 self.summoning = true;
-                return Some(Request::Shepherd);
+                return Some(Request::Shepherd(self.selected_herd()));
             }
             KeyCode::Char('v') => return Some(Request::SwitchLayout),
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1),
@@ -863,6 +872,20 @@ impl App {
 
     fn keys_in_order(&self) -> Vec<Key> {
         self.targets().iter().map(Target::key).collect()
+    }
+
+    /// The herd whose section holds the selected row.
+    fn selected_herd(&self) -> Option<String> {
+        let Some(Key::Member(name)) = &self.selected_key else {
+            return None;
+        };
+        let read = self.read.as_ref()?;
+        let herd = read
+            .view
+            .herds
+            .iter()
+            .find(|h| h.members.iter().any(|m| &m.name == name))?;
+        Some(herd.name.clone())
     }
 
     /// A focus request for the selected agent, or the reason there's none.
@@ -2062,6 +2085,7 @@ max = 3
             herds: plain_herds(),
             config: "/nonexistent/config.toml".into(),
             view_pane: None,
+            cwd: "/repo".into(),
         }
     }
 
@@ -4240,6 +4264,32 @@ max = 3
         );
     }
 
+    #[test]
+    fn a_long_pause_reason_widens_the_list_but_never_stacks_the_detail() {
+        let now = Instant::now();
+        let reason = "hold every merge until the release branch is cut, tagged, \
+                      published and announced, then resume the herd";
+        let app = paused_app(
+            &format!(r#"{{"since": "2026-11-05T09:00:00Z", "reason": "{reason}"}}"#),
+            now,
+        );
+
+        // The unpaused threshold holds: 39 columns go through the 6-column branch.
+        let beside = render_at(&app, now, 81, 20);
+        assert_eq!(pos(&beside, "╭ b ").0, 40, "{:#?}", lines(&beside));
+        let narrow = render_at(&app, now, 80, 20);
+        assert_eq!(pos(&narrow, "╭ b ").0, 1, "stacked: {:#?}", lines(&narrow));
+
+        // All the room goes to the list, leaving the detail its 40 columns.
+        let wide = render_at(&app, now, 140, 20);
+        assert_eq!(pos(&wide, "╭ b ").0, 99, "{:#?}", lines(&wide));
+        assert!(
+            title_row(&wide, "prs").starts_with("│╭ prs  ⏸ hold every merge until the release"),
+            "the reason shows until the list's edge cuts it: {:#?}",
+            lines(&wide)
+        );
+    }
+
     /// The fixture's herds with `a`'s worktree on a 25-column branch, so its
     /// list needs 71 columns whole and 41 to show the columns through
     /// `feat/LH-`, and `b`'s detail selected.
@@ -5726,7 +5776,130 @@ max = 3
 
         assert_eq!(herdr.focused(), ["w1:ps"]);
         assert_eq!(herdr.mutations(), 0);
-        assert!(shown.contains("focused the shepherd"), "{shown}");
+        assert!(shown.contains("s: shepherd, live in w1:ps"), "{shown}");
+    }
+
+    /// Herd `caelumwise` names `shepherd-caelum` and `loopherd-cards` the
+    /// default; each has a member, and `c` is in no herd.
+    struct TwoShepherds {
+        root: tempfile::TempDir,
+        ledger: MemLedger,
+    }
+
+    fn two_shepherds() -> TwoShepherds {
+        let root = config_dir(
+            &[
+                (
+                    "caelumwise",
+                    "repo = \"/src/caelum\"\nshepherd = \"caelum\"\n",
+                ),
+                ("loopherd-cards", "repo = \"/src/cards\"\n"),
+            ],
+            None,
+        );
+        let mut ledger = MemLedger::default();
+        for e in [
+            entry("cw-1", Some("caelumwise")),
+            entry("lc-1", Some("loopherd-cards")),
+            entry("c", None),
+        ] {
+            ledger.0.insert(e.name.clone(), e);
+        }
+        TwoShepherds { root, ledger }
+    }
+
+    impl TwoShepherds {
+        /// The view in pane `view`, its workspace at `cwd`.
+        fn dirs(&self, view: Option<&str>, cwd: &str) -> Dirs {
+            Dirs {
+                herds: herd::Paths::under(self.root.path()),
+                cwd: cwd.into(),
+                ..shepherd_dirs(view)
+            }
+        }
+
+        /// What `s` shows with `member`'s row selected.
+        fn press_s(&self, herdr: &FakeHerdr, member: &str, dirs: &Dirs) -> String {
+            let now = Instant::now();
+            let mut app = app_in(self.root.path(), herdr, &self.ledger, now);
+            select_member(&mut app, member, now);
+            let request = app.press(KeyCode::Char('s'), now).unwrap();
+            let authority = MemAuthority::new(self.ledger.clone()).herds_in(self.root.path());
+            app.apply(serve_in(request, herdr, authority, dirs), now)
+                .unwrap();
+            lines(&render_tall(&app, now)).concat()
+        }
+    }
+
+    fn both_shepherds_live() -> FakeHerdr {
+        FakeHerdr::new(&[("w1", "main"), ("w7", "caelum")])
+            .with_live_agent(Some("shepherd"), None, "w1:p5")
+            .with_live_agent(Some("shepherd-caelum"), None, "w7:pZ")
+    }
+
+    #[test]
+    fn s_focuses_the_shepherd_the_selected_rows_herd_names() {
+        let world = two_shepherds();
+        let herdr = both_shepherds_live();
+        let dirs = world.dirs(Some("w1:pv"), "/src/cards");
+
+        let shown = world.press_s(&herdr, "cw-1", &dirs);
+
+        assert_eq!(herdr.focused(), ["w7:pZ"]);
+        assert!(
+            shown.contains("s: shepherd-caelum, live in w7:pZ"),
+            "{shown}"
+        );
+
+        let shown = world.press_s(&herdr, "lc-1", &dirs);
+
+        assert_eq!(herdr.focused(), ["w7:pZ", "w1:p5"]);
+        assert!(shown.contains("s: shepherd, live in w1:p5"), "{shown}");
+        assert_eq!(herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn s_on_a_row_in_no_herd_brings_up_the_shepherd_of_the_herds_the_views_cwd_holds() {
+        let world = two_shepherds();
+        let herdr = both_shepherds_live();
+
+        let shown = world.press_s(&herdr, "c", &world.dirs(None, "/src/caelum/docs"));
+
+        assert_eq!(herdr.focused(), ["w7:pZ"]);
+        assert!(
+            shown.contains("s: shepherd-caelum, live in w7:pZ"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn s_on_a_row_in_no_herd_with_a_cwd_no_herd_holds_brings_up_the_default() {
+        let world = two_shepherds();
+        let herdr = both_shepherds_live();
+
+        let shown = world.press_s(&herdr, "c", &world.dirs(None, "/tmp"));
+
+        assert_eq!(herdr.focused(), ["w1:p5"]);
+        assert!(shown.contains("s: shepherd, live in w1:p5"), "{shown}");
+    }
+
+    #[test]
+    fn s_with_the_herds_shepherd_not_live_starts_it_by_name_beside_the_view() {
+        let world = two_shepherds();
+        let herdr =
+            FakeHerdr::new(&[("w1", "main")]).with_live_agent(Some("shepherd"), None, "w1:p5");
+        let view = herdr.add_tab("w1", "view", std::path::Path::new("/repo"), true);
+
+        let shown = world.press_s(&herdr, "cw-1", &world.dirs(Some(&view), "/src/cards"));
+
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(split.from, view);
+        let [started] = herdr.started().try_into().unwrap();
+        assert_eq!(started.name, "shepherd-caelum");
+        assert!(
+            shown.contains(&format!("s: shepherd-caelum, started in {}", split.pane)),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -5744,13 +5917,16 @@ max = 3
             (view.as_str(), Side::Left)
         );
         assert!(
-            shown.contains(&format!("started the shepherd in {}", split.pane)),
+            shown.contains(&format!("s: shepherd, started in {}", split.pane)),
             "{shown}"
         );
         let shown = press_shepherd(&mut app, &herdr, &ledger, &dirs);
         assert_eq!(herdr.started().len(), 1);
         assert_eq!(herdr.focused().last(), Some(&split.pane));
-        assert!(shown.contains("focused the shepherd"), "{shown}");
+        assert!(
+            shown.contains(&format!("s: shepherd, live in {}", split.pane)),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -5785,7 +5961,7 @@ max = 3
 
         assert_eq!(herdr.focused(), ["w1:ps"]);
         assert_eq!(herdr.mutations(), 0);
-        assert!(shown.contains("focused the shepherd in w1:ps"), "{shown}");
+        assert!(shown.contains("s: shepherd, live in w1:ps"), "{shown}");
     }
 
     #[test]
@@ -5837,7 +6013,7 @@ max = 3
 
         assert_eq!(herdr.mutations(), 0);
         assert!(
-            shown.contains("open the view as a pane to start one"),
+            shown.contains("s: shepherd, not live; open the view as a pane to start it"),
             "{shown}"
         );
     }
