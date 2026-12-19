@@ -58,6 +58,7 @@ pub struct Running {
     fingerprint: [u8; 32],
     stop: Arc<AtomicBool>,
     accepting: Vec<JoinHandle<()>>,
+    publishing: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
 }
 
@@ -95,7 +96,7 @@ pub fn start(config: Config) -> Result<Running> {
     .context("pair this machine's own CLI")?;
     let stop = Arc::new(AtomicBool::new(false));
     let (publishing, stopping, started) = (shared.clone(), stop.clone(), SystemTime::now());
-    thread::spawn(move || {
+    let publishing = thread::spawn(move || {
         let Shared { log, hosts, .. } = &*publishing;
         host_states::run(log.as_ref(), hosts, started, &stopping)
     });
@@ -111,6 +112,7 @@ pub fn start(config: Config) -> Result<Running> {
         fingerprint: identity.fingerprint,
         stop,
         accepting,
+        publishing: Some(publishing),
         shared,
     })
 }
@@ -143,6 +145,10 @@ impl Drop for Running {
         self.shared.hosts.wake();
         for addr in &self.addrs {
             let _ = TcpStream::connect(wake_address(*addr));
+        }
+        // Joined so no host.state lands in the log once the serve has stopped.
+        if let Some(publishing) = self.publishing.take() {
+            let _ = publishing.join();
         }
     }
 }

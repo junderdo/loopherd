@@ -36,8 +36,15 @@ pub type CurrentHolder<'a> = &'a dyn Fn() -> anyhow::Result<Option<Holder>>;
 /// last changed, and every change is signalled.
 pub struct Hosts {
     pub(super) label: Option<String>,
-    links: Mutex<BTreeMap<(String, String), Link>>,
+    links: Mutex<Links>,
     changed: Condvar,
+}
+
+#[derive(Default)]
+struct Links {
+    by_device_and_herd: BTreeMap<(String, String), Link>,
+    /// Counts changes and wakes, so a waiter sees one made while it wasn't waiting.
+    changes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -71,17 +78,27 @@ impl Hosts {
     pub(super) fn link(&self, host: &str, herd: &str) -> Option<(bool, SystemTime)> {
         let key = (host.to_string(), herd.to_string());
         let links = self.links.lock().unwrap();
-        links.get(&key).map(|link| (link.sockets > 0, link.since))
+        let link = links.by_device_and_herd.get(&key);
+        link.map(|link| (link.sockets > 0, link.since))
     }
 
-    /// Blocks until a link changes or `timeout` passes.
-    pub(super) fn wait_for_change(&self, timeout: Duration) {
+    /// How many changes and wakes there have been, to pass to [`Hosts::wait_for_change`].
+    pub(super) fn changes(&self) -> u64 {
+        self.links.lock().unwrap().changes
+    }
+
+    /// Blocks until a link changes or a wake comes after `seen` [`Hosts::changes`],
+    /// or `timeout` passes.
+    pub(super) fn wait_for_change(&self, seen: u64, timeout: Duration) {
         let links = self.links.lock().unwrap();
-        let _ = self.changed.wait_timeout(links, timeout);
+        let _ = self
+            .changed
+            .wait_timeout_while(links, timeout, |links| links.changes == seen);
     }
 
     /// Wakes every [`Hosts::wait_for_change`].
     pub(super) fn wake(&self) {
+        self.links.lock().unwrap().changes += 1;
         self.changed.notify_all();
     }
 
@@ -93,7 +110,7 @@ impl Hosts {
 
     fn relink(&self, key: &(String, String), by: isize) {
         let mut links = self.links.lock().unwrap();
-        let link = links.entry(key.clone()).or_insert(Link {
+        let link = links.by_device_and_herd.entry(key.clone()).or_insert(Link {
             sockets: 0,
             since: SystemTime::now(),
         });
@@ -101,6 +118,7 @@ impl Hosts {
         link.sockets = link.sockets.saturating_add_signed(by);
         if was != (link.sockets > 0) {
             link.since = SystemTime::now();
+            links.changes += 1;
             self.changed.notify_all();
         }
     }

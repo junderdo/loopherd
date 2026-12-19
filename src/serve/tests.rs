@@ -2990,6 +2990,68 @@ fn a_hosts_connection_is_published_to_each_herd_with_an_unretired_member_on_it()
 }
 
 #[test]
+fn a_host_the_log_says_went_before_serve_started_keeps_when_it_went() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    log.append(
+        "alpha",
+        "authority:adopt-1",
+        member_on("alpha", "lh-1", "laptop", false),
+    )
+    .unwrap();
+    let went = json!({"kind": "host.state", "host": "laptop", "connected": false, "since": "2026-12-01T00:00:00Z"});
+    log.append("alpha", "authority:host-2", went).unwrap();
+    // The publisher passes herds in order, so zeta's state means alpha's pass is done.
+    log.append(
+        "zeta",
+        "authority:adopt-1",
+        member_on("zeta", "lh-2", "laptop", false),
+    )
+    .unwrap();
+
+    let _running = serve_with_token(dir.path(), log.clone(), TOKEN);
+    host_state(&*log, "zeta", "laptop", false);
+
+    let hosts = log.snapshot("alpha").unwrap().state["hosts"].clone();
+    assert_eq!(hosts["laptop"]["since"], "2026-12-01T00:00:00Z", "{hosts}");
+    assert_eq!(host_states(&*log, "alpha").len(), 1);
+}
+
+#[test]
+fn a_host_that_reconnects_is_published_with_when_it_did_though_the_log_says_connected() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    log.append(
+        "alpha",
+        "authority:adopt-1",
+        member_on("alpha", "lh-1", "laptop", false),
+    )
+    .unwrap();
+    let was = json!({"kind": "host.state", "host": "laptop", "connected": true, "since": "2026-12-01T00:00:00Z"});
+    log.append("alpha", "authority:host-2", was).unwrap();
+    let running = serve_with_token(dir.path(), log.clone(), TOKEN);
+    let laptop = client(&running, TOKEN);
+
+    let mut hosting = laptop.follow_as_host("alpha", 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let hosts = loop {
+        let hosts = log.snapshot("alpha").unwrap().state["hosts"].clone();
+        let fresh = hosts["laptop"]["connected"] == true
+            && hosts["laptop"]["since"] != "2026-12-01T00:00:00Z";
+        if fresh || Instant::now() > deadline {
+            break hosts;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    assert_eq!(hosts["laptop"]["connected"], true, "{hosts}");
+    assert_ne!(hosts["laptop"]["since"], "2026-12-01T00:00:00Z", "{hosts}");
+}
+
+#[test]
 fn a_host_the_log_says_is_connected_but_isnt_since_serve_started_is_published_disconnected() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();

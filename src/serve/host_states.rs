@@ -17,15 +17,17 @@ const POLL: Duration = Duration::from_secs(1);
 /// Publishes until `stop` is set: at once when a link changes, else every [`POLL`].
 pub fn run(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime, stop: &AtomicBool) {
     while !stop.load(Ordering::SeqCst) {
+        let seen = hosts.changes();
         for failure in publish(log, hosts, started) {
             eprintln!("loopherd: host states: {failure}");
         }
-        hosts.wait_for_change(POLL);
+        hosts.wait_for_change(seen, POLL);
     }
 }
 
 /// Appends a `host.state` to each herd whose fold differs from a link's
-/// state now. A host with no link since `started` is disconnected since then.
+/// state now. A host with no link since `started` is disconnected since then,
+/// unless the fold already holds it disconnected since earlier.
 fn publish(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime) -> Vec<String> {
     let herds = match log.herds() {
         Ok(herds) => herds,
@@ -43,12 +45,14 @@ fn publish(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime) -> Vec<String>
         let state = &snapshot.state;
         let mut seq = snapshot.cursor;
         for host in away(state, hosts.label.as_deref()) {
-            let (connected, since) = hosts.link(&host, &herd).unwrap_or((false, started));
-            if state["hosts"][&host]["connected"] == connected {
+            let link = hosts.link(&host, &herd);
+            let (connected, since) = link.unwrap_or((false, started));
+            let since = humantime::format_rfc3339_seconds(since).to_string();
+            let folded = &state["hosts"][&host];
+            if folded["connected"] == connected && (link.is_none() || folded["since"] == since) {
                 continue;
             }
             seq += 1;
-            let since = humantime::format_rfc3339_seconds(since).to_string();
             let body =
                 json!({"kind": "host.state", "host": host, "connected": connected, "since": since});
             if let Err(e) = log.append(&herd, &format!("authority:host-{seq}"), body) {

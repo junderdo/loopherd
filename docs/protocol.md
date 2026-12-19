@@ -295,7 +295,8 @@ described under [Host states](#host-states).
   records name, once when `serve` first sees the herd and again each time
   the connection changes, and only when its fold's `hosts` entry differs.
   `since` is when the connection last changed; a host not seen since
-  `serve` started is disconnected since then. `serve` appends them under
+  `serve` started is disconnected since then, unless the fold already says
+  it is disconnected, whose `since` is kept. `serve` appends them under
   `authority:host-<n>`, numbered from the last `seq` its snapshot held.
 - **Waits.** A step the herd's host leaves for a member until its host
   comes back is a `wait.set`, which the herd's host writes through its own
