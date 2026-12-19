@@ -136,8 +136,10 @@ beside the devices:
   An operator's `request.done` is refused the same way: only an owner's
   device answers a request (D334).
 - **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
-  `{"person": <person id>, "device": <device name>}` from the sending
-  token, replacing any `actor` the body carried (D278, D325, D334). The events
+  `{"person": <person id>, "device": <device name>, "role": "owner"|"operator"}`
+  from the sending token, replacing any `actor` the body carried (D278,
+  D325, D334, D365). A host that can't read the authority's people runs a
+  request in the stamped `role`, an owner's when it has none. The events
   `serve` writes from the desktop's files carry `"actor": "host"`, since a
   file change can't say who made it.
 
@@ -331,7 +333,7 @@ line per line. Its write ID is `authority:done-<seq>`, or
   only a crash during a run may run it again. An answer the authority refuses for good, such as
   `forbidden`, is logged and dropped, so it can't hold up the requests
   behind it. The host can't read the authority's people, so each request
-  runs as the host's own person, as an owner.
+  runs as the host's own person, in the role stamped on its `actor`.
 - **Addressed requests.** The herd's host runs only the requests
   addressed to no host or to its own label (its `config.toml`'s `host`,
   else its hostname). A machine joined to the authority runs, in its
@@ -341,16 +343,20 @@ line per line. Its write ID is `authority:done-<seq>`, or
   under its own write ID, `authority:done-<seq>` from `serve` and
   `<device>-done-<seq>` from a joined machine, and the answer's `actor` has
   that machine's label as `device`: the authority stamps a device's, and
-  `serve` writes its own. A request naming a member whose record has another
-  `host` is refused `<member> runs on <host>, not <label>`.
+  `serve` writes its own. A joined machine runs only `tell` of the verbs
+  addressed to it, refusing the rest with code 2; the herd's host runs
+  every verb. A request naming a member whose record has another `host`
+  is refused `<member> runs on <host>, not <label>`.
 - **Addressed, refused at once.** An authority takes a `request` with a
   `host` only while that host is connected: the label is the serving
-  machine's own, or a socket of the device so named follows the herd's
-  log as its host (`{"type": "follow", …, "host": true}`, [The log
-  socket](#the-log-socket)). Otherwise it refuses the write with
+  machine's own, or a socket of the device so named, an owner's, follows
+  the herd's log as its host (`{"type": "follow", …, "host": true}`, [The
+  log socket](#the-log-socket)). Otherwise it refuses the write with
   `host_not_connected`, carrying `host`, and the request never reaches the
-  log. A client exits with code 2, printing `refused: host <label> is not
-  connected`.
+  log; a retry of a write already in the log is acknowledged as a
+  duplicate instead. A client exits with code 2, printing `refused: host
+  <label> is not connected`. The phone page addresses no host: a phone
+  request with `host` is refused with `bad_message`.
 - **Counted answers.** A reader, the client waiting on its request or a
   `watch`, counts a `request.done` for an addressed request only when its
   `actor.device` is the request's `host`, and for any other only from the
@@ -470,7 +476,8 @@ A client that reads sends one of these, once per socket:
   cursor.
 - A `follow` may add `"host": true`: the device follows the herd as a
   host of its members, and while the socket stays open, requests addressed
-  to the device's name are taken ([Requests](#requests)).
+  to the device's name are taken ([Requests](#requests)). An operator's
+  device can't answer a request, so its hosting follow counts for nothing.
 - To `follow`, the server sends every event after `cursor`, then
   `{"type": "caught_up", "cursor": <last seq sent>}`, then keeps following.
   `caught_up` is what lets a client read a finite backlog and stop.
