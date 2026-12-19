@@ -28,8 +28,8 @@ use ratatui::{Frame, Terminal};
 use crate::authority::{Authority, ShepherdRecord};
 use crate::herd;
 use crate::herd_view::{Member, Options, RunningSubagent, Stray};
-use crate::herdr::Herdr;
 use crate::herdr::events::Subscriber;
+use crate::herdr::{AgentStatus, Herdr};
 use crate::ledger::Ledger;
 use crate::pause::Pauses;
 use crate::shepherd_pane::{self, Summoned, Switch, ViewPane};
@@ -777,19 +777,38 @@ impl App {
                 out[(body.x + x, body.y + y)] = page[(x, scroll + y)].clone();
             }
         }
-        if self.read.is_some() && self.targets().is_empty() {
+        if let Some(line) = self.at_rest() {
             let below = Rect {
                 y: body.y + height.min(body.height),
                 height: body.height.saturating_sub(height),
                 ..body
             };
-            self.draw_quiet(out, below, body.height >= QUIET_SHEEP_MIN_HEIGHT);
+            // The sheep, a blank and the line, else the line alone.
+            let fits = below.height >= SHEEP.len() as u16 + 2;
+            let sheep = fits && body.height >= QUIET_SHEEP_MIN_HEIGHT;
+            self.draw_quiet(out, below, line, sheep);
         }
     }
 
-    /// A grazing sheep from the install splash over `the herd is quiet`,
-    /// centered in `area`.
-    fn draw_quiet(&self, out: &mut Buffer, area: Rect, sheep: bool) {
+    /// The line under the sheep when nothing is at work: the view shows no
+    /// agent, or only idle leads of herds that are all paused.
+    fn at_rest(&self) -> Option<&'static str> {
+        let read = self.read.as_ref()?;
+        let targets = self.targets();
+        if targets.is_empty() {
+            return Some("the herd is quiet");
+        }
+        let idle_lead = |t: &Target| {
+            matches!(t, Target::Member(m)
+                if m.lead && matches!(m.status, AgentStatus::Idle | AgentStatus::Done))
+        };
+        let herds = &read.view.herds;
+        let paused = !herds.is_empty() && herds.iter().all(|h| h.paused.is_some());
+        (paused && targets.iter().all(idle_lead)).then_some("the herd is paused")
+    }
+
+    /// A grazing sheep from the install splash over `line`, centered in `area`.
+    fn draw_quiet(&self, out: &mut Buffer, area: Rect, line: &'static str, sheep: bool) {
         let mut lines: Vec<Line> = vec![];
         if sheep {
             let width = SHEEP.iter().map(|r| r.chars().count()).max().unwrap_or(0);
@@ -800,7 +819,7 @@ impl App {
             );
             lines.push(Line::default());
         }
-        lines.push(Line::styled("the herd is quiet", self.theme.label()));
+        lines.push(Line::styled(line, self.theme.label()));
         let [area] = Layout::vertical([Constraint::Length(lines.len() as u16)])
             .flex(Flex::Center)
             .areas(area);
@@ -1836,6 +1855,19 @@ max = 3
     ) -> App {
         let mut app = App::new(Options::default(), truecolor());
         let request = app.tick(now).unwrap();
+        app.apply(serve_under(root, mail, request, herdr, ledger), now)
+            .unwrap();
+        app
+    }
+
+    /// `request` served with herd files and pauses under `root`.
+    fn serve_under(
+        root: &std::path::Path,
+        mail: &std::path::Path,
+        request: Request,
+        herdr: &FakeHerdr,
+        ledger: &MemLedger,
+    ) -> Response {
         let dirs = Dirs {
             local_mailboxes: mail.into(),
             herds: herd::Paths::under(root),
@@ -1845,9 +1877,7 @@ max = 3
         let authority = MemAuthority::new(ledger.clone())
             .paused_in(&root.join("paused"))
             .herds_in(root);
-        app.apply(serve_in(request, herdr, authority, &dirs), now)
-            .unwrap();
-        app
+        serve_in(request, herdr, authority, &dirs)
     }
 
     /// The top border of the box titled `herd`.
@@ -3092,6 +3122,150 @@ max = 3
         let shown = text(&terminal);
         assert!(shown.iter().any(|l| l == "the herd is quiet"), "{shown:#?}");
         assert!(!shown.iter().any(|l| l.contains("▄█▄")), "{shown:#?}");
+    }
+
+    /// Herd files for `herds`, each led by an idle `<herd>-lead`, pausing those marked.
+    fn led_herds(herds: &[(&str, bool)]) -> (tempfile::TempDir, FakeHerdr, MemLedger) {
+        let files: Vec<(&str, &str)> = herds.iter().map(|(h, _)| (*h, "repo = \"/r\"\n")).collect();
+        let root = config_dir(&files, None);
+        std::fs::create_dir(root.path().join("paused")).unwrap();
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        let mut ledger = MemLedger::default();
+        for (herd, paused) in herds {
+            if *paused {
+                let pause = r#"{"since": "2026-11-05T09:00:00Z"}"#;
+                std::fs::write(root.path().join(format!("paused/{herd}")), pause).unwrap();
+            }
+            let mut lead = entry(&format!("{herd}-lead"), Some(herd));
+            lead.role = Some(crate::ledger::Role::Lead);
+            herdr = herdr.with_raw_agent(agent(Some(&lead.name), &lead.pane_id, AgentStatus::Idle));
+            ledger.0.insert(lead.name.clone(), lead);
+        }
+        (root, herdr, ledger)
+    }
+
+    fn shows_paused(terminal: &Terminal<TestBackend>) -> bool {
+        text(terminal)
+            .iter()
+            .any(|l| l.contains("the herd is paused") || l.contains("▄█▄"))
+    }
+
+    #[test]
+    fn a_paused_herd_whose_lead_is_idle_or_done_grazes_a_sheep_over_the_herd_is_paused() {
+        for status in [AgentStatus::Idle, AgentStatus::Done] {
+            let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+            herdr.set_status("prs-lead", status);
+            let now = Instant::now();
+
+            let terminal = render_at(&app_in(root.path(), &herdr, &ledger, now), now, 72, 36);
+
+            let shown = lines(&terminal);
+            let (_, lead_row) = pos(&terminal, "prs-lead");
+            let (_, top) = pos(&terminal, SHEEP[0]);
+            assert!(top > lead_row + 1, "{status:?}: {shown:#?}");
+            for (i, row) in SHEEP.iter().enumerate() {
+                assert!(shown[top as usize + i].contains(row), "{shown:#?}");
+            }
+            let (x, y) = pos(&terminal, "the herd is paused");
+            assert_eq!(y, top + 5, "{shown:#?}");
+            assert!(x.abs_diff(72 - x - 18) <= 1, "centered: {shown:#?}");
+            assert!(!shown.iter().any(|l| l.contains("the herd is quiet")));
+        }
+    }
+
+    #[test]
+    fn a_paused_herd_whose_lead_is_working_shows_no_sheep() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+        herdr.set_status("prs-lead", AgentStatus::Working);
+        let now = Instant::now();
+
+        let terminal = render_at(&app_in(root.path(), &herdr, &ledger, now), now, 72, 36);
+
+        assert!(!shows_paused(&terminal), "{:#?}", lines(&terminal));
+    }
+
+    #[test]
+    fn a_paused_herd_with_an_open_worker_shows_no_sheep() {
+        let (root, herdr, mut ledger) = led_herds(&[("prs", true)]);
+        let worker = entry("prs-1", Some("prs"));
+        let herdr = herdr.with_raw_agent(agent(Some("prs-1"), &worker.pane_id, AgentStatus::Idle));
+        ledger.0.insert(worker.name.clone(), worker);
+        let now = Instant::now();
+
+        let terminal = render_at(&app_in(root.path(), &herdr, &ledger, now), now, 72, 36);
+
+        assert!(!shows_paused(&terminal), "{:#?}", lines(&terminal));
+    }
+
+    #[test]
+    fn of_two_herds_with_idle_leads_only_one_paused_shows_no_sheep() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true), ("docs", false)]);
+        let now = Instant::now();
+
+        let terminal = render_at(&app_in(root.path(), &herdr, &ledger, now), now, 72, 36);
+
+        assert!(!shows_paused(&terminal), "{:#?}", lines(&terminal));
+    }
+
+    #[test]
+    fn a_listed_stray_sends_the_paused_herds_sheep_away() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+        let herdr = herdr.with_raw_agent(agent(None, "w2:p7", AgentStatus::Idle));
+        let now = Instant::now();
+        let mut app = app_in(root.path(), &herdr, &ledger, now);
+        let mail = quiet_mail(&ledger);
+
+        let request = app.press(KeyCode::Char('x'), now).expect("x rereads");
+        app.apply(
+            serve_under(root.path(), mail.path(), request, &herdr, &ledger),
+            now,
+        )
+        .unwrap();
+
+        let terminal = render_at(&app, now, 72, 36);
+        assert!(text(&terminal).iter().any(|l| l.contains("w2:p7")));
+        assert!(!shows_paused(&terminal), "{:#?}", lines(&terminal));
+    }
+
+    #[test]
+    fn under_10_rows_of_body_the_paused_herd_shows_only_its_line() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+        let now = Instant::now();
+
+        let terminal = render_at(&app_in(root.path(), &herdr, &ledger, now), now, 120, 13);
+
+        let shown = text(&terminal);
+        assert!(
+            shown.iter().any(|l| l.contains("the herd is paused")),
+            "{shown:#?}"
+        );
+        assert!(!shown.iter().any(|l| l.contains("▄█▄")), "{shown:#?}");
+    }
+
+    #[test]
+    fn under_the_leads_detail_the_paused_line_shows_and_the_sheep_only_whole() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+        let now = Instant::now();
+        let app = app_in(root.path(), &herdr, &ledger, now);
+        for (width, height) in [(80, 24), (120, 15), (120, 19), (120, 20)] {
+            let shown = text(&render_at(&app, now, width, height));
+            assert!(
+                shown.iter().any(|l| l.contains("the herd is paused")),
+                "{width}x{height}: {shown:#?}"
+            );
+        }
+        for width in [72, 80, 120] {
+            for height in 13..=36 {
+                let shown = text(&render_at(&app, now, width, height));
+                let rows = SHEEP
+                    .iter()
+                    .filter(|r| shown.iter().any(|l| l.contains(r.trim())));
+                assert!(
+                    [0, SHEEP.len()].contains(&rows.count()),
+                    "{width}x{height}: {shown:#?}"
+                );
+            }
+        }
     }
 
     #[test]

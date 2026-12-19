@@ -137,6 +137,17 @@ pub fn read(config: &Path) -> Result<ConfigFile> {
     check(&read_text(config)?).with_context(|| config.display().to_string())
 }
 
+/// Whether `config_dir`'s `config.toml` joins an authority or hosts its
+/// herds on a remote one, so this machine reaches it through a pairing.
+pub fn paired(config_dir: &Path) -> bool {
+    matches!(
+        read(&config_dir.join("config.toml")).map(|f| f.authority),
+        Ok(Some(
+            AuthoritySetting::Joined(_) | AuthoritySetting::Hosts(_)
+        ))
+    )
+}
+
 /// The addresses `[authority] listen` names, none when `config` has no such table.
 pub fn authority_listen(config: &Path) -> Result<Vec<SocketAddr>> {
     match read(config)?.authority {

@@ -1032,6 +1032,9 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
             }));
         }
     }
+    deny.extend(
+        crate::sandbox::serving_authority(config).map(|dir| crate::sandbox::read_rule(&dir)),
+    );
     let mut allow = vec!["WebFetch(domain:*)".to_string()];
     allow.extend(own.iter().map(|dir| edit_rule(dir)));
     let paths_of = |list: &[PathBuf]| -> Vec<String> {
@@ -1046,7 +1049,7 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
             "filesystem": {
                 "allowWrite": paths_of(&allow_write),
                 "denyWrite": paths_of(&deny_write),
-                "denyRead": [paths.locks_dir().display().to_string()],
+                "denyRead": paths_of(&crate::sandbox::unreadable(paths)),
             },
         },
         "permissions": {
@@ -1253,6 +1256,34 @@ mod tests {
             let rule = format!("Edit(/{dir}/**)");
             assert!(deny.contains(&rule), "{rule}: {deny:?}");
         }
+    }
+
+    #[test]
+    fn a_worker_on_the_serving_machine_cant_read_its_authority_dir() {
+        let h = herd("sandbox = \"require\"");
+        let worktree = h.repo.parent().unwrap().join("worktrees/feat-x");
+        let authority = h.paths.config_dir().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(authority.join("local.json"), "{}").unwrap();
+
+        prepare(
+            &h.paths,
+            "w1",
+            &member(Some(&worktree)),
+            ArgsFrom::Fresh,
+            &blocked,
+        )
+        .unwrap();
+
+        let settings = read_json(&settings_file(&h.paths, "w1"));
+        let deny_read = strings(&settings["sandbox"]["filesystem"]["denyRead"]);
+        assert!(
+            deny_read.contains(&authority.display().to_string()),
+            "{deny_read:?}"
+        );
+        let deny = strings(&settings["permissions"]["deny"]);
+        let read = format!("Read(/{}/**)", authority.display());
+        assert!(deny.contains(&read), "{deny:?}");
     }
 
     #[test]
@@ -2196,7 +2227,8 @@ mod tests {
         ];
         assert_eq!(deny_read[..12], hidden);
         let locks = h.paths.locks_dir().display().to_string();
-        assert_eq!(deny_read.last(), Some(&locks));
+        let authority = h.paths.config_dir().join("authority").display().to_string();
+        assert_eq!(deny_read[deny_read.len() - 2..], [locks, authority]);
         let deny = strings(&settings["permissions"]["deny"]);
         for rule in [
             "Read(//home/me/.ssh/**)",
@@ -2503,11 +2535,12 @@ mod tests {
             let settings = read_json(&settings_file(&h.paths, "w1"));
             assert_eq!(settings.get("env"), None, "{lead}");
             assert_eq!(settings["sandbox"]["filesystem"].get("allowRead"), None);
-            assert!(
-                !settings["permissions"]["deny"]
-                    .to_string()
-                    .contains("Read(")
-            );
+            let authority = h.paths.config_dir().join("authority");
+            let reads: Vec<String> = strings(&settings["permissions"]["deny"])
+                .into_iter()
+                .filter(|rule| rule.starts_with("Read("))
+                .collect();
+            assert_eq!(reads, [format!("Read(/{}/**)", authority.display())]);
         }
     }
 
