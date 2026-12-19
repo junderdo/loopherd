@@ -1533,3 +1533,181 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
         [("lh-1".to_string(), "rebase".to_string())]
     );
 }
+
+#[test]
+fn a_joined_hosts_worker_and_its_done_report_reach_the_desktops_ledger_mailbox_and_log_once() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::host_loop::outbox::Outbox;
+    use crate::host_loop::requests::{Desk, People, Writer};
+    use crate::host_loop::{HostLoop, MembersHost};
+    use crate::joined::{Dirs, JoinedAuthority, Members};
+    use crate::process::Procs;
+    use crate::report::{Body, Entry, Kind};
+
+    let desk_dir = TempDir::new().unwrap();
+    std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let desk = EmbeddedAuthority::at(desk_dir.path());
+    desk.herds()
+        .create("alpha", "repo = \"/src/app\"\n", &[])
+        .unwrap();
+    let desk_paths = crate::herd::Paths::under(desk_dir.path());
+    let desk_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "desk")]);
+    let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    let process = crate::ledger::Process {
+        pid,
+        start: crate::process::ProcFs.start(pid).unwrap(),
+    };
+    let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    write_devices(desk_dir.path(), &[("laptop", "tok-laptop")]);
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: desk_dir.path().join("authority"),
+        log: served.clone(),
+        head_timeout: super::HEAD_TIMEOUT,
+    })
+    .unwrap();
+    let desktop = HostLoop {
+        log: &*served,
+        label: Writer::Authority,
+        desk: Desk {
+            authority: desk.clone(),
+            paths: &desk_paths,
+            herdr: &desk_herdr,
+            procs: &crate::process::ProcFs,
+            process,
+            claude_dir: None,
+            live: |session| session.to_string(),
+            spawn_waiter: |_, _| Ok(()),
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people: People::Local,
+        },
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        places: None,
+        request_poll: Duration::from_millis(10),
+    };
+
+    let laptop_dir = TempDir::new().unwrap();
+    let (state, config) = (
+        laptop_dir.path().join("state"),
+        laptop_dir.path().join("config"),
+    );
+    std::fs::create_dir_all(&config).unwrap();
+    let url = format!("https://{}", running.addrs()[0]);
+    let joined = format!("authority = {url:?}\nhost = \"laptop\"\n");
+    std::fs::write(config.join("config.toml"), joined).unwrap();
+    let key = running.fingerprint();
+    let laptop_log: Arc<dyn HerdLog> = Arc::new(client(&running, "tok-laptop"));
+    let dirs = Dirs {
+        state: &state,
+        config: &config,
+        home: laptop_dir.path(),
+    };
+    let laptop_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "lap")]);
+    let outbox = Outbox::in_state(&state);
+    let worker = serde_json::from_value(json!({
+        "name": "pr-7", "pane_id": "w1:p1", "session_id": null, "repo": "/src/app",
+        "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+        "created": "2026-12-19T00:00:00Z", "herd": "alpha",
+    }))
+    .unwrap();
+    let done = Entry::new(SystemTime::now(), Body::report(Kind::Done, "merged"));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let laptop_stop = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    std::thread::scope(|scope| {
+        let stopping = stop.clone();
+        scope.spawn(move || desktop.run(stopping));
+        let mut fold = JoinedAuthority::new(laptop_log.clone(), &state, &key);
+        while !fold.states().contains_key("alpha") && Instant::now() < deadline {
+            let _ = fold.sync();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut adding = crate::joined::hosting(dirs, &key, &url, Members::Every).unwrap();
+        adding.ledger_mut().record(worker).unwrap();
+        outbox.queue(&adding, dirs.home, None).unwrap();
+        let reporting = crate::joined::hosting(dirs, &key, &url, Members::Own).unwrap();
+        reporting.mailboxes().append("pr-7", &done).unwrap();
+        outbox.queue(&reporting, dirs.home, None).unwrap();
+
+        let laptop = MembersHost {
+            log: laptop_log.clone(),
+            key,
+            url: &url,
+            dirs,
+            herdr: &laptop_herdr,
+            watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+            poll: Duration::from_millis(10),
+        };
+        scope.spawn(|| {
+            let reached = || {
+                let (history, _) = desk.mailboxes().history("pr-7").unwrap();
+                let answers = answers(&*served);
+                let fold = served
+                    .snapshot("alpha")
+                    .map(|s| s.state)
+                    .unwrap_or_default();
+                let published = fold["mailboxes"]["pr-7"]
+                    .as_array()
+                    .is_some_and(|m| !m.is_empty());
+                !history.is_empty()
+                    && published
+                    && !answers.is_empty()
+                    && answers.iter().all(Option::is_some)
+            };
+            while !reached() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            laptop_stop.store(true, Ordering::SeqCst);
+        });
+        laptop.run(&laptop_stop).unwrap();
+        // As a restart does, before it keeps a place in the outbox.
+        assert_eq!(
+            outbox.send(&*laptop_log, &mut BTreeMap::new()),
+            Vec::<String>::new()
+        );
+        // Past a mirror pass, so the desktop runs and publishes anything sent twice.
+        std::thread::sleep(Duration::from_millis(1500));
+        stop.store(true, Ordering::SeqCst);
+    });
+
+    let ledger = desk.ledger().entries().unwrap();
+    assert_eq!(ledger["pr-7"].host.as_deref(), Some("laptop"));
+    let (history, _) = desk.mailboxes().history("pr-7").unwrap();
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(history[0].body, done.body);
+    let events = served.read_after("alpha", 0).unwrap();
+    let published = |kind: &str| {
+        let of_worker = events.iter().filter(|e| e.body["member"] == "pr-7");
+        of_worker
+            .filter(|e| e.body["kind"] == kind)
+            .map(|e| e.write_id.starts_with("authority:"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(published("ledger.member_set"), [true]);
+    assert_eq!(published("mailbox.appended"), [true]);
+    let answers = answers(&*served);
+    assert!(
+        !answers.is_empty() && answers.iter().all(|code| *code == Some(0)),
+        "{answers:?}"
+    );
+}
+
+/// alpha's requests, each with the code of its `request.done`, if answered.
+fn answers(log: &dyn HerdLog) -> Vec<Option<i64>> {
+    let events = log.read_after("alpha", 0).unwrap_or_default();
+    let code = |seq: u64| {
+        let done = events
+            .iter()
+            .find(|e| e.body["kind"] == "request.done" && e.body["request"].as_u64() == Some(seq));
+        done.and_then(|e| e.body["code"].as_i64())
+    };
+    let requests = events.iter().filter(|e| e.body["kind"] == "request");
+    requests.map(|e| code(e.seq)).collect()
+}
