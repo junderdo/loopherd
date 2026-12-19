@@ -2588,9 +2588,17 @@ pub struct WatchLocks(PathBuf);
 impl WatchLocks {
     /// The locks under `reports` in the state dir, beside the mailboxes.
     pub fn in_state(state: &Path) -> WatchLocks {
-        WatchLocks::in_dir(&crate::report::local::dir(state))
+        WatchLocks(crate::report::local::dir(state))
     }
 
+    /// The locks beside `mailboxes`, wherever that store keeps its files.
+    pub fn beside(mailboxes: &crate::report::FileMailboxes) -> WatchLocks {
+        WatchLocks(mailboxes.dir().to_path_buf())
+    }
+
+    /// Test-only: production code passing a state dir here would probe a
+    /// lock no watch takes, so it goes through [`Self::in_state`] or [`Self::beside`].
+    #[cfg(test)]
     pub fn in_dir(dir: &Path) -> WatchLocks {
         WatchLocks(dir.to_path_buf())
     }
@@ -9598,6 +9606,16 @@ mod tests {
             ["lh-1 merged"],
             "neither `out of work` nor a `done` check"
         );
+    }
+
+    #[test]
+    fn watch_locks_beside_a_mailbox_store_sit_in_its_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = WatchLocks::beside(&FileMailboxes::at(dir.path()));
+        assert_eq!(locks.lead("lead-a"), dir.path().join("watch-lead-a.lock"));
+        assert!(!locks.running("lead-a").unwrap());
+        let _held = hold_lead_watch(dir.path(), "lead-a");
+        assert!(locks.running("lead-a").unwrap());
     }
 
     #[test]

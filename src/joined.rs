@@ -1105,7 +1105,7 @@ fn herds_status(authority: &JoinedAuthority, options: Options, format: Format) -
         options,
         format,
         Some(&subagents),
-        &WatchLocks::in_dir(&authority.place.mailboxes),
+        &WatchLocks::beside(&authority.mailboxes.0),
     )
 }
 
