@@ -88,6 +88,7 @@ mod tests {
             lead: false,
             attended: false,
             started_by: None,
+            host: None,
             unsandboxed: None,
             sockets_unblocked: None,
             template: None,

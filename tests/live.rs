@@ -4379,7 +4379,7 @@ fn s_starts_the_shepherd_then_focuses_it(layout: Option<&str>) {
     );
     poll(90, || {
         visible(&view)
-            .contains("started the shepherd")
+            .contains("s: shepherd, started in")
             .then_some(())
     })
     .unwrap_or_else(|| panic!("{}", visible(&view)));
@@ -4388,7 +4388,7 @@ fn s_starts_the_shepherd_then_focuses_it(layout: Option<&str>) {
 
     poll(15, || {
         visible(&view)
-            .contains("focused the shepherd")
+            .contains("s: shepherd, live in")
             .then_some(())
     })
     .unwrap_or_else(|| panic!("{}", visible(&view)));
