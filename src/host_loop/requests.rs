@@ -45,7 +45,7 @@ pub enum People {
     /// The people in this host's `authority/devices.json`, as `serve` keeps them.
     Local,
     /// A remote authority's, which a host publishing to it can't read; every
-    /// request runs as this host's own person, as an owner.
+    /// request runs under this host's name, in the role stamped on its `actor`.
     Remote,
 }
 
@@ -753,39 +753,44 @@ pub(super) fn answered(event: &Event, host: &Answerer) -> Option<u64> {
     }
 }
 
-/// Whether `done`, a `request.done` in `herd`'s log, answers its request:
-/// from the host the request is addressed to, else from the herd's publisher.
-/// One whose request is gone from the log, compacted or never written,
-/// doesn't. `publishers` keeps each herd's publisher once read.
+/// The `host` request `seq` of `herd`'s log is addressed to, `Some(None)`
+/// for none; `None` when it can't be read: compacted, never written, or the
+/// read failed.
+pub(crate) fn request_host(log: &dyn HerdLog, herd: &str, seq: u64) -> Option<Option<String>> {
+    let events = log.read_after(herd, seq.saturating_sub(1)).ok()?;
+    let request = events.into_iter().next();
+    let request = request.filter(|e| e.seq == seq && e.body["kind"] == "request")?;
+    Some(addressee(&request.body).map(str::to_string))
+}
+
+/// Whether `done`, a `request.done` in `herd`'s log answering a request
+/// addressed to `host`, answers it: from that host, else from the herd's
+/// publisher. `publishers` keeps each herd's publisher once read; one that
+/// can't be read counts no answer.
 pub(crate) fn answers_its_request(
     log: &dyn HerdLog,
     herd: &str,
     done: &Event,
+    host: Option<&str>,
     publishers: &mut BTreeMap<String, Writer>,
-) -> Result<bool> {
+) -> bool {
     let Some(seq) = done.body["request"].as_u64() else {
-        return Ok(false);
+        return false;
     };
-    let events = match log.read_after(herd, seq.saturating_sub(1)) {
-        Err(LogError::CursorCompacted { .. }) => return Ok(false),
-        read => read.map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?,
-    };
-    let request = events.into_iter().next();
-    let Some(request) = request.filter(|e| e.seq == seq && e.body["kind"] == "request") else {
-        return Ok(false);
-    };
-    let by = match addressee(&request.body) {
+    let by = match host {
         Some(host) => Answerer::Host(host.into()),
         None => match publishers.get(herd) {
             Some(publisher) => Answerer::Publisher(publisher.clone()),
             None => {
-                let publisher = publisher_of(log, herd).map_err(|e| anyhow!(e))?;
+                let Ok(publisher) = publisher_of(log, herd) else {
+                    return false;
+                };
                 publishers.insert(herd.into(), publisher.clone());
                 Answerer::Publisher(publisher)
             }
         },
     };
-    Ok(answers(done, seq, &by))
+    answers(done, seq, &by)
 }
 
 /// The writer that publishes `herd`, whose answers alone count: the last whose
@@ -2277,6 +2282,8 @@ mod tests {
             "{:?}",
             codes(&host, "gamma")
         );
+        // The stamp names no person this host can read, so the member records no starter.
+        assert_eq!(entry().unwrap().started_by, None);
         pass(
             "phone-restart",
             json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": true}),

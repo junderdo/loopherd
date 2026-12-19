@@ -372,9 +372,10 @@ line per line. Its write ID is `authority:done-<seq>`, or
 - **Counted answers.** A reader, the client waiting on its request or a
   `watch`, counts a `request.done` for an addressed request only when its
   `actor.device` is the request's `host`, and for any other only from the
-  herd's publisher (above). A `watch` reads the answered request to tell
-  which; an answer whose request it can't read, compacted or never written,
-  wakes nothing.
+  herd's publisher (above). A `watch` tells which from the request, as it
+  followed it or, for one from before the watch began, read from the log.
+  An answer whose request it can't read (compacted, never written, or the
+  read failed) wakes nothing, and the `watch` goes on.
 - **A client** writes the request, retrying a write that may not have
   landed under the same ID, then follows the log after the request's `seq`
   until its `request.done` comes, and exits with its `code`. With no

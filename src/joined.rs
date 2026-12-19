@@ -1179,6 +1179,8 @@ pub fn watch(
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mut caught_up = BTreeSet::new();
     let mut publishers = BTreeMap::new();
+    // The host of each request followed here, so its answer needs no read of the log.
+    let mut followed: BTreeMap<(String, u64), Option<String>> = BTreeMap::new();
     let mut lines = vec![];
     loop {
         if !lines.is_empty() && caught_up.len() == heads.len() {
@@ -1197,10 +1199,14 @@ pub fn watch(
         };
         match next {
             Ok(Followed::Event(event)) => {
+                if event.body["kind"] == "request" {
+                    let host = event.body["host"].as_str().map(str::to_string);
+                    followed.insert((herd.clone(), event.seq), host);
+                }
                 let woken = wake_lines(&herd, &event.body);
                 let counts = woken.is_empty()
                     || event.body["kind"] != "request.done"
-                    || requests::answers_its_request(&*log, &herd, &event, &mut publishers)?;
+                    || answered(&*log, &herd, &event, &followed, &mut publishers);
                 if counts {
                     lines.extend(woken);
                 }
@@ -1220,6 +1226,27 @@ pub fn watch(
             Err(e) => return Err(anyhow::Error::new(e).context(format!("follow {herd}"))),
         }
     }
+}
+
+/// Whether `done` answers its request, read from the log only when it came
+/// before this watch began; an answer whose request can't be read counts for nothing.
+fn answered(
+    log: &dyn HerdLog,
+    herd: &str,
+    done: &Event,
+    followed: &BTreeMap<(String, u64), Option<String>>,
+    publishers: &mut BTreeMap<String, requests::Writer>,
+) -> bool {
+    let Some(seq) = done.body["request"].as_u64() else {
+        return false;
+    };
+    let host = match followed.get(&(herd.to_string(), seq)) {
+        Some(host) => Some(host.clone()),
+        None => requests::request_host(log, herd, seq),
+    };
+    host.is_some_and(|host| {
+        requests::answers_its_request(log, herd, done, host.as_deref(), publishers)
+    })
 }
 
 /// The lines an event of `herd`'s wakes a watch with; none for most.
@@ -1644,6 +1671,102 @@ mod watch_tests {
             watched(&desktop, state.path(), &[]).unwrap(),
             ["request tell done (herd alpha): exit 0, told pr-7"]
         );
+    }
+
+    /// The desktop's log, but a read after `fail_at` fails as a dropped link would.
+    struct FailingRead {
+        log: Arc<InProcessLog>,
+        fail_at: u64,
+    }
+
+    impl HerdLog for FailingRead {
+        fn append(
+            &self,
+            herd: &str,
+            id: &str,
+            body: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            self.log.append(herd, id, body)
+        }
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            match cursor == self.fail_at {
+                true => Err(LogError::Transport("connection reset".into())),
+                false => self.log.read_after(herd, cursor),
+            }
+        }
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    fn watched_failing_at(desktop: &Desktop, state: &Path, fail_at: u64) -> Option<Vec<String>> {
+        let log = Arc::new(FailingRead {
+            log: desktop.log.clone(),
+            fail_at,
+        });
+        let mut joined = JoinedAuthority::new(log, state, &PIN);
+        let wake = watch(&mut joined, desktop.follows(), &[], Some(QUIET)).unwrap()?;
+        wake.mark_read(joined.place()).unwrap();
+        Some(wake.lines)
+    }
+
+    fn tell_to_laptop() -> Value {
+        json!({"kind": "request", "verb": "tell", "member": "pr-7", "text": "hi", "host": "laptop"})
+    }
+
+    fn laptops_answer(request: u64) -> Value {
+        json!({
+            "kind": "request.done", "verb": "tell", "code": 0, "message": "told pr-7",
+            "request": request, "actor": {"device": "laptop"},
+        })
+    }
+
+    #[test]
+    fn an_answer_to_a_request_the_watch_followed_wakes_it_without_reading_the_request_again() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        desktop.pane("alpha", "lh-1", "idle");
+        desktop
+            .log
+            .append("alpha", "phone-1", tell_to_laptop())
+            .unwrap();
+        desktop
+            .log
+            .append("alpha", "laptop-done-3", laptops_answer(3))
+            .unwrap();
+
+        assert_eq!(
+            watched_failing_at(&desktop, state.path(), 2).unwrap(),
+            ["request tell done (herd alpha): exit 0, told pr-7"]
+        );
+    }
+
+    #[test]
+    fn an_answer_whose_request_cant_be_read_wakes_nothing_and_fails_no_watch() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        desktop
+            .log
+            .append("alpha", "phone-1", tell_to_laptop())
+            .unwrap();
+        desktop.pane("alpha", "lh-2", "blocked");
+        assert!(watched(&desktop, state.path(), &[]).is_some());
+        desktop
+            .log
+            .append("alpha", "laptop-done-2", laptops_answer(2))
+            .unwrap();
+
+        assert_eq!(watched_failing_at(&desktop, state.path(), 1), None);
     }
 
     #[test]
