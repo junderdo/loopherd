@@ -142,9 +142,12 @@ struct State {
     /// A prompted agent stays as it was, rather than going `working` as
     /// Claude does on any prompt but a slash command.
     idle_on_prompt: bool,
-    /// A prompted agent reads `done` before a wait sees it `working`, as when
-    /// it takes the prompt and finishes, or its turn ends as the paste lands.
+    /// An agent that takes a prompt and would go `working` reads `done`
+    /// instead, as when it finishes before a wait sees it working.
     done_on_prompt: bool,
+    /// A prompted agent reads `done` whether or not it takes the prompt, as
+    /// when its own turn ends as the paste lands.
+    turn_ends_on_prompt: bool,
     /// Submissions (a prompt's own Enter, or a later one) left to swallow,
     /// leaving the text in the input box and the agent idle.
     enters_to_swallow: u32,
@@ -424,6 +427,10 @@ impl FakeHerdr {
         self.state.lock().unwrap().done_on_prompt = true;
     }
 
+    pub fn set_turn_ends_on_prompt(&self) {
+        self.state.lock().unwrap().turn_ends_on_prompt = true;
+    }
+
     /// The next `count` submissions leave the text unsubmitted in the agent's
     /// input box, as Claude does with an Enter that arrives too early.
     pub fn swallow_enters(&self, count: u32) {
@@ -447,6 +454,10 @@ impl FakeHerdr {
             return Ok(());
         }
         let working = !state.idle_on_prompt && !text.starts_with('/');
+        let taken = match state.done_on_prompt {
+            true => AgentStatus::Done,
+            false => AgentStatus::Working,
+        };
         let was_typed = state
             .screens
             .iter()
@@ -456,7 +467,7 @@ impl FakeHerdr {
             self.set_screen(&pane, &input_box(""));
         }
         if working {
-            self.set_status(name, AgentStatus::Working);
+            self.set_status(name, taken);
         }
         Ok(())
     }
@@ -1363,7 +1374,7 @@ impl Herdr for FakeHerdr {
             .prompts
             .push((name.to_string(), text.to_string()));
         self.enter(name, text)?;
-        if self.state.lock().unwrap().done_on_prompt {
+        if self.state.lock().unwrap().turn_ends_on_prompt {
             self.set_status(name, AgentStatus::Done);
         }
         if self.prompt_opens_dialog {

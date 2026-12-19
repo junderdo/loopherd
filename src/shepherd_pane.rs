@@ -1082,6 +1082,28 @@ mod tests {
     }
 
     #[test]
+    fn a_shepherd_that_finishes_its_prompt_inside_the_wait_is_confirmed_by_done() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "main")]);
+        herdr.set_done_on_prompt();
+        let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+        herdr.set_screen_on_prompt("w1:p2", MAIN_VIEW);
+
+        let summoned = summon(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::Stacked,
+        )
+        .unwrap();
+
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(summoned, Summoned::Started(split.pane));
+        assert!(herdr.submits().is_empty());
+    }
+
+    #[test]
     fn a_start_blocked_on_a_dialog_is_focused_and_prompted_once_the_dialog_clears() {
         let state = tempfile::tempdir().unwrap();
         let mut herdr = FakeHerdr::new(&[("w1", "main")]);
