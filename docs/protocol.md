@@ -292,7 +292,7 @@ described under [Host states](#host-states).
 ### Host states
 
 `serve` keeps each host's connection to each herd and publishes it there
-(D328 item 8, D378), so every device reads the same answer.
+(D328 item 8, D382), so every device reads the same answer.
 
 - **Connected** means a socket of that device follows the herd's log as its
   host ([The log socket](#the-log-socket)); the label is the one requests

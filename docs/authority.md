@@ -411,7 +411,7 @@ feed's notes and retire as `note` and `reap`; with
 a lead runs on its herd's host.
 
 While a machine hosting members is disconnected, the herd's host waits for
-it ([D378](decisions/D378.md)). Feed leaves a member's `after_merge` and
+it ([D382](decisions/D382.md)). Feed leaves a member's `after_merge` and
 retire for its next run, and a lead's `tell`, `retire`, `release` or
 `restart` on one exits 6, running nothing; the member keeps its slot.
 `status`, on any machine, says so:
